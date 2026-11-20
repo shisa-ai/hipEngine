@@ -25,7 +25,7 @@ def test_capture_and_artifact_bind_distinct_declared_arms(monkeypatch, tmp_path,
     model = tmp_path / "model.gguf"
     model.touch()
     args = gate.build_parser().parse_args([
-        "--model", str(model), "--candidate", candidate,
+        "--model", str(model), "--candidate", candidate, "--backend", "hip_gfx1100",
         "--prefill-entry", "packed_slot_local", "--decode-steps", "1",
         "--prompts", str(tmp_path / "suite.jsonl"),
     ])
