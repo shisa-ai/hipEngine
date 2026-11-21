@@ -58,8 +58,10 @@ improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
 129-token cases. Greedy IDs matched, but full logits differed. The default
 is unchanged. A [decode-only follow-up](results/2026-11-21-gfx1151-hy4-resident-decode-diagnostic.json)
 improved decode by 4.95% across four 129- and 513-token cases with exact
-prefill logits. The teacher-forced pilot matched all 93 top tokens, but
-long-context sparse key selections differed during decode.
+prefill logits. The [expanded numerical check](results/2026-11-21-gfx1151-hy4-resident-decode-numerics.json)
+found a maximum KL divergence of 0.15149, above the 0.05 limit. Sparse
+attention changed key order in 14 of 336 decode selections without changing
+which keys were selected. Host activation remains the default.
 
 At 512 input tokens, ROCm llama.cpp leads hipEngine by **17.39× in prefill**
 and **1.76× in decode** (geometric means across four prompts). Both engines
