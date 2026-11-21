@@ -210,16 +210,16 @@ def gguf_iq4_q5_pair_silu_bf16_bf16_out(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Launch the rows==1 (IQ4_XS gate, Q5_K up) pair + SiLU owner.
+    """Launch the (IQ4_XS gate, Q5_K up) pair + SiLU for independent rows.
 
     E6b-3: side A is the IQ4_XS local32 raw weight (unchanged split-K
     chain), side B the Q5_K T16 tiles whose chain is the tile8 single's
     exact 4-group emulation. Gate-first argument order already matches
-    the C geometry (IQ4 first), so no reorder is needed here.
-    Bit-exact with iq4 single + q5 tile8 single + silu_mul.
+    the C geometry (IQ4 first), so no reorder is needed here. The grid
+    keeps the scalar fused arithmetic for each row.
     """
-    if rows != 1:
-        raise ValueError("IQ4_XS/Q5_K pair + SiLU decode requires rows == 1")
+    if not 0 < rows <= 65535:
+        raise ValueError("IQ4_XS/Q5_K pair + SiLU requires 1..65535 rows")
     if in_features <= 0 or in_features % 256:
         raise ValueError("in_features must be a positive multiple of 256")
     if out_features <= 0 or out_features % 16:
