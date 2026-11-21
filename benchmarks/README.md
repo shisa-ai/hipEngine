@@ -47,7 +47,10 @@ prefill throughput rose 4.30% at 577 tokens and changed by +0.37% and
 −0.53% at 129 and 321 tokens. All 24 follow-up requests matched logits
 and greedy tokens. A [projection-stage screen](results/2026-11-21-gfx1151-hy4-ffn-input-group-stage.json)
 measured 1.22× throughput at one token and 1.11× at 32 tokens, with one
-fewer upload and one fewer readback per group. The default is unchanged.
+fewer upload and one fewer readback per group. The [production-route
+comparison](results/2026-11-21-gfx1151-hy4-ffn-input-production-ab.json)
+matched all 16 outputs and full-logit hashes but reduced 65-token prefill
+throughput by 3.43%. The default is unchanged.
 
 Pairing prompt routes to the same expert improved prefill by **14.6%**
 across four 65- and 129-token cases, from 11.86–14.13 to 14.02–15.82 tok/s.

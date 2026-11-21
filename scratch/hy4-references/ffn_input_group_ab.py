@@ -14,10 +14,11 @@ from hipengine.runtime.hy4_weights import Hy4Weights
 from scripts import hy4_ar_bench as bench
 
 ENGINE = 'hy4-ffn-input-group-ab'
+PRODUCTION_ENGINE = 'hy4-ffn-input-production-ab'
 ARMS = ('current', 'grouped')
 
 
-def grouped_ffn(session, layer, x):
+def diagnostic_ffn(session, layer, x, *, grouped):
     c, w = session.cfg, session.weights
     p = f'blk.{layer}.'
     logits = w.linear(p + 'ffn_gate_inp.weight', x)
@@ -26,14 +27,19 @@ def grouped_ffn(session, layer, x):
         ids, weights = select_experts(logits, bias, c.top_k, c.expert_scale)
     else:
         ids, weights = map(np.stack, zip(*(select_experts(row, bias, c.top_k, c.expert_scale) for row in logits)))
-    z, shared_gate, shared_up = w.dense_group(tuple(p + name for name in (
-        'ffn_routed_down.weight', 'ffn_gate_shexp.weight', 'ffn_up_shexp.weight')), x)
+    shared_names = (p + 'ffn_gate_shexp.weight', p + 'ffn_up_shexp.weight')
+    if grouped:
+        z, shared_gate, shared_up = w.dense_group((p + 'ffn_routed_down.weight', *shared_names), x)
+    else:
+        z = w.linear(p + 'ffn_routed_down.weight', x)
     limit = c.clamps[layer]
     gate, up = w.selected_pair(p + 'ffn_gate_exps.weight', p + 'ffn_up_exps.weight', z, ids)
     gate = np.minimum(gate, limit)
     up = np.clip(up, -limit, limit)
     routed = w.routed_tail(p + 'ffn_down_exps.weight', p + 'ffn_routed_up.weight',
                            gate * sigmoid(gate) * up, ids, weights)
+    if not grouped:
+        shared_gate, shared_up = w.dense_group(shared_names, x)
     shared = w.linear(p + 'ffn_down_shexp.weight', shared_gate * sigmoid(shared_gate) * shared_up)
     return rms(routed + shared, c.eps, w.host(p + 'post_ffw_norm.weight'))
 
@@ -43,6 +49,7 @@ def main():
 
     @contextmanager
     def native_ab(args):
+        production = args.engine == PRODUCTION_ENGINE
         native_args = SimpleNamespace(**{**vars(args), 'engine': 'hipengine'})
         with native(native_args) as generate:
             def call(tokens, outputs, arm):
@@ -74,7 +81,9 @@ def main():
                         assert w.prefill_rows * 3 * 1536 <= w._max_output
                         geometry.add(layer)
                     paths[rows] += 1
-                    return grouped_ffn(session, layer, x) if grouped else original(session, layer, x)
+                    if grouped == production:
+                        return original(session, layer, x)
+                    return diagnostic_ffn(session, layer, x, grouped=grouped)
 
                 def group(w, names, x):
                     if names[0].endswith('.ffn_routed_down.weight'):
@@ -95,11 +104,12 @@ def main():
                 assert len(geometry) == 41 and width == 32
                 assert paths == +expected and projections == outputs
                 assert groups == (paths if grouped else {})
-                return dict(row, ffn_by_width=dict(paths), grouped_by_width=dict(groups), logits_sha256=digest.hexdigest())
+                return dict(row, ffn_by_width=dict(paths), grouped_by_width=dict(groups),
+                            production_arm=ARMS[int(production)], logits_sha256=digest.hexdigest())
 
             yield call
 
-    with patch.dict(bench.AB_ARMS, {ENGINE: ARMS}), patch.object(bench, 'native', native_ab):
+    with patch.dict(bench.AB_ARMS, {ENGINE: ARMS, PRODUCTION_ENGINE: ARMS}), patch.object(bench, 'native', native_ab):
         bench.main()
 
 
