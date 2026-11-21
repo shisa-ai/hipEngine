@@ -66,6 +66,20 @@ def _is_device_linear(tensor) -> bool:
     return len(tensor.shape) >= 2 and tensor.ggml_type in _LINEAR_KEYS and not tensor.name.endswith(host_suffixes)
 
 
+def _expert_pair_map(ids: np.ndarray) -> np.ndarray:
+    """Pair routes to the same expert, keeping their original output indices."""
+    flat = ids.ravel()
+    order = flat.argsort(kind="stable")
+    sorted_ids = flat[order]
+    starts = np.r_[0, np.flatnonzero(sorted_ids[1:] != sorted_ids[:-1]) + 1, flat.size]
+    pos = np.arange(flat.size)
+    within = pos - np.repeat(starts[:-1], np.diff(starts))
+    first = pos[within % 2 == 0]
+    next_pos = np.minimum(first + 1, flat.size - 1)
+    partner = np.where((next_pos > first) & (sorted_ids[first] == sorted_ids[next_pos]), order[next_pos], -1)
+    return np.column_stack((sorted_ids[first], order[first], partner)).astype(np.int32)
+
+
 class Hy4Weights:
     """Own the HIP allocations; never map or upload the Engram table."""
 
@@ -132,8 +146,15 @@ class Hy4Weights:
         sum_key = KernelKey(backend, "moe_weighted_sum", "fp32", "ordered")
         self._routed_sum = (resolve(backend=backend, layer=sum_key.layer, quant=sum_key.quant,
                                     variant=sum_key.variant) if self._selected and is_registered(sum_key) else None)
+        pair_key = KernelKey(backend, "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32")
+        self._pair_rows = (resolve(backend=backend, layer=pair_key.layer, quant=pair_key.quant,
+                                   variant=pair_key.variant)
+                           if Q.Q4_K in self._selected and is_registered(pair_key) else None)
         self._max_selected = max(max_heads, cfg.top_k) * HY4_PREFILL_ROWS
         selected_bytes = 8 * self._max_selected if self._selected else 0
+        if self._pair_rows is not None:
+            selected_bytes = max(selected_bytes, 12 * cfg.top_k * HY4_PREFILL_ROWS)
+        self._index_bytes = selected_bytes
         route_weight_bytes = 4 * self._max_selected if self._routed_sum is not None else 0
         input_count *= HY4_PREFILL_ROWS
         output_count *= HY4_PREFILL_ROWS
@@ -278,6 +299,19 @@ class Hy4Weights:
         tile = self._selected_tiles.get(qtype) if n % 8 == 0 else None
         return tile or self._selected[qtype]
 
+    def _stage_expert_routes(self, qtype, n, ids):
+        """Upload a route map and return its compatible projection launch."""
+        pair_rows = self._pair_rows
+        if (pair_rows is not None and qtype == Q.Q4_K and ids.ndim == 2 and ids.shape[0] > 1
+                and ids.size <= np.iinfo(np.int32).max and ids.max() <= np.iinfo(np.int32).max):
+            pairs = _expert_pair_map(ids)
+            if len(pairs) < ids.size and pairs.nbytes <= self._index_bytes and len(pairs) <= 65535:
+                self.runtime.memcpy(self._indices, pairs.ctypes.data, pairs.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                return pair_rows, {"pair_count": len(pairs)}
+        selected = np.ascontiguousarray(ids, dtype=np.int64)
+        self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
+        return self._selected_launch(qtype, n), {}
+
     def selected_pair(self, first, second, x, indices):
         """Project two expert tensors using the same staged activations and routes."""
         if self._closed:
@@ -291,12 +325,10 @@ class Hy4Weights:
                 ids = np.asarray(indices)
                 count, x_rows = self._selected_geometry(first, shape, x, ids)
                 if x.size <= self._max_input and count <= self._max_selected and 2 * count * n <= self._max_output:
-                    selected = np.ascontiguousarray(ids, dtype=np.int64)
                     result = np.empty((2, *ids.shape, n), dtype=np.float32)
                     self.runtime.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
-                    self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
-                    launch = self._selected_launch(qtype, n)
-                    kw = {"runtime": self.runtime, "library": self._libraries[qtype]}
+                    launch, opts = self._stage_expert_routes(qtype, n, ids)
+                    kw = {"runtime": self.runtime, "library": self._libraries[qtype], **opts}
                     for i, ptr in enumerate((ptr_a, b[0])):
                         launch(self._input, self._indices, ptr, self._output + i * count * n * 4,
                                x_rows, count, shape[0], k, n, **kw)
@@ -325,17 +357,15 @@ class Hy4Weights:
                         and count <= self._max_selected
                         and max(x.size, tokens * n) <= self._max_input
                         and max(count * n, tokens * m) <= self._max_output):
-                    selected = np.ascontiguousarray(ids, dtype=np.int64)
                     route_weights = np.ascontiguousarray(route_weights)
                     result = np.empty((*ids.shape[:-1], m), dtype=np.float32)
                     rt = self.runtime
                     rt.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
-                    rt.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    down_launch, opts = self._stage_expert_routes(qtype_a, n, ids)
                     rt.memcpy(self._route_weights, route_weights.ctypes.data, route_weights.nbytes,
                               MemcpyKind.HOST_TO_DEVICE)
-                    self._selected_launch(qtype_a, n)(self._input, self._indices, ptr_a, self._output,
-                                                      x_rows, count, shape[0], k, n,
-                                                      runtime=rt, library=self._libraries[qtype_a])
+                    down_launch(self._input, self._indices, ptr_a, self._output,
+                                x_rows, count, shape[0], k, n, runtime=rt, library=self._libraries[qtype_a], **opts)
                     self._routed_sum(self._output, self._route_weights, self._input, tokens, routes, n,
                                      runtime=rt, library=self._routed_sum_library)
                     self._dense_launch(qtype_b, tokens, n, m)(self._input, ptr_b, self._output, tokens, n, m,

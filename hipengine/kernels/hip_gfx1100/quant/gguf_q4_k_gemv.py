@@ -1406,6 +1406,23 @@ gguf_q4_k_selected_gemv_f32_f32_out = _make_selected_wrapper(
 gguf_q4_k_selected_gemv_bf16_bf16_out = _make_selected_wrapper(_SYMBOL_SELECTED_BF16_BF16_OUT)
 
 
+def gguf_q4_k_selected_wavecol_pairrows_f32(
+    x_ptr: int, pairs_ptr: int, qweight_ptr: int, out_ptr: int,
+    x_rows: int, rows: int, num_experts: int, in_features: int, out_features: int,
+    *, pair_count: int, stream: int = 0, library=None, runtime=None,
+) -> None:
+    """Screen FP32 expert weight reuse. The int32 map must cover each route once."""
+    library = library or build_gguf_q4_k_gemv()
+    runtime = runtime or get_hip_runtime()
+    fn = library.hipengine_gguf_q4_k_selected_wavecol_pairrows_f32
+    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 6 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    status = fn(x_ptr, pairs_ptr, qweight_ptr, out_ptr, x_rows, rows, num_experts,
+                in_features, out_features, pair_count, stream)
+    if status:
+        runtime.check(status)
+
+
 def gguf_q4_k_selected_grouped_prefill_compact_rowbatch8_bf16_bf16_out(
     x_ptr: int,
     expert_start_ptr: int,

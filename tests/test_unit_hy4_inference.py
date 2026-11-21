@@ -120,6 +120,16 @@ def test_hy4_dense_group_shares_transfers():
     assert w.dense_group(('a', 'b'), x) == ('a', 'b')
 
 
+def test_hy4_expert_pair_map_keeps_original_routes_and_odd_tails():
+    from hipengine.runtime.hy4_weights import _expert_pair_map
+
+    ids = np.array([[3, 1, 2], [2, 3, 0], [3, 1, 4]], dtype=np.int64)
+    actual = _expert_pair_map(ids)
+    assert actual.dtype == np.int32 and actual.flags.c_contiguous
+    np.testing.assert_array_equal(actual, [[0, 5, -1], [1, 1, 7], [2, 2, 3],
+                                          [3, 0, 4], [3, 6, -1], [4, 8, -1]])
+
+
 def test_hy4_paired_selected_projections_share_transfers():
     import ctypes
 
@@ -144,6 +154,7 @@ def test_hy4_paired_selected_projections_share_transfers():
     weights._closed = False
     weights._device = {'gate': (3, (3, 8, 256), Q.Q4_K, 3456), 'up': (4, (3, 8, 256), Q.Q4_K, 3456)}
     weights._selected = {Q.Q4_K: launch}
+    weights._pair_rows = None
     weights._selected_tiles = {}
     weights._libraries = {Q.Q4_K: None}
     weights._input, weights._indices, weights._output = 1, 2, scratch.ctypes.data
@@ -212,6 +223,7 @@ def test_hy4_routed_tail_keeps_intermediate_on_device(batched):
     weights.runtime = SimpleNamespace(memcpy=copy)
     weights._selected = {Q.Q4_K: project_down}
     weights._routed_sum = reduce
+    weights._pair_rows = None
     weights._launch = {Q.Q8_0: project_up}
     actual = weights.routed_tail('down', 'up', x, ids, routing)
     assert actual.shape == (*ids.shape[:-1], m)

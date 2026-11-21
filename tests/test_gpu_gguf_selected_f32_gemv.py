@@ -16,6 +16,53 @@ from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from tests._gguf_synthetic_weights import make_q4_k_weight, make_q8_0_weight
 
 
+@pytest.mark.parametrize('x_rows', (1, 4, 8))
+def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows):
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError as exc:
+        pytest.skip(f'HIP unavailable: {exc}')
+    if 'gfx1151' not in selected_device_arches():
+        pytest.skip('requires a gfx1151 HIP device')
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import gguf_q4_k_selected_wavecol_pairrows_f32
+
+    load_backend_kernel_package('hip_gfx1151')
+    base = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
+                   variant='selected_wavecol_gemv_f32_f32_out')
+    rt = get_hip_runtime()
+    n, k = 13, 768
+    raw = make_q4_k_weight(4 * n, k).reshape(4, n, -1)
+    ids = np.array([3, 1, 3, 0, 3, 1, 2, 2], dtype=np.int64)
+    pairs = np.array([[3, 0, 2], [0, 3, -1], [3, 4, -1], [1, 1, 5], [2, 6, 7]], dtype=np.int32)
+    x = np.random.default_rng(589).standard_normal((x_rows, k), dtype=np.float32)
+    out = np.empty((len(ids), n), dtype=np.float32)
+    ref = np.empty_like(out)
+    with hip_target_arch_environment('gfx1151'):
+        lib = build_gguf_q4_k_gemv()
+    with ExitStack() as stack:
+        arena = DeviceMemoryArena.create(raw.nbytes + x.nbytes + 6 * 4096, runtime=rt)
+        stack.callback(arena.close)
+
+        def upload(a):
+            ptr = arena.allocate(a.nbytes).ptr
+            rt.memcpy(ptr, a.ctypes.data, a.nbytes, MemcpyKind.HOST_TO_DEVICE)
+            return ptr
+
+        wp, xp, ip, pp = map(upload, (raw, x, ids, pairs))
+        yp = arena.allocate(out.nbytes).ptr
+        opts = dict(library=lib, runtime=rt)
+        base(xp, ip, wp, yp, x_rows, len(ids), len(raw), k, n, **opts)
+        rt.memcpy(ref.ctypes.data, yp, ref.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        gguf_q4_k_selected_wavecol_pairrows_f32(xp, pp, wp, yp, x_rows, len(ids), len(raw), k, n,
+                                               pair_count=len(pairs), **opts)
+        rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+    np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
+    dense = dequantize_gguf_data(raw[ids], GGMLQuantizationType.Q4_K)
+    activations = np.repeat(x, len(ids) // x_rows, axis=0)
+    np.testing.assert_allclose(out, np.einsum('rnk,rk->rn', dense, activations, dtype=np.float64),
+                               atol=2e-4, rtol=2e-5)
+
+
 @pytest.mark.parametrize("qtype,builder,make_weight,k,variant,n", [
     (GGMLQuantizationType.Q4_K, build_gguf_q4_k_gemv, make_q4_k_weight, 768,
      "selected_gemv_f32_f32_out", 13),

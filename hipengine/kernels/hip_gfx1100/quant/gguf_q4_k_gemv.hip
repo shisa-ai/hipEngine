@@ -1256,6 +1256,65 @@ __global__ void gguf_q4_k_selected_wavecol_f32_kernel(
   }
 }
 
+// Each map entry is (expert, original route, second route or -1).
+// Both accumulators follow the single-route wave-column reduction order.
+__launch_bounds__(128, 2)
+__global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
+    const float* __restrict__ x, const int32_t* __restrict__ map,
+    const uint8_t* __restrict__ qweight, float* __restrict__ out,
+    int x_rows, int rows, int experts, int k, int n) {
+  const int lane = threadIdx.x & 31;
+  const int col = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (col >= n) return;
+  const int32_t* entry = map + 3 * blockIdx.y;
+  const int expert = entry[0], first = entry[1], second = entry[2];
+  if (expert < 0 || expert >= experts || first < 0 || first >= rows ||
+      second < -1 || second >= rows || second == first) return;
+  const int lanes = rows / x_rows;
+  const float* x1 = x + static_cast<int64_t>(first / lanes) * k;
+  const float* x2 = second < 0 ? x1 : x + static_cast<int64_t>(second / lanes) * k;
+  const int blocks = k / QK_K;
+  const uint8_t* weight = qweight + (static_cast<int64_t>(expert) * n + col) * blocks * Q4_K_BLOCK_BYTES;
+  float a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+  for (int b = 0; b < blocks; ++b) {
+    const uint8_t* block = weight + static_cast<int64_t>(b) * Q4_K_BLOCK_BYTES;
+    const float d = fp16_bytes_to_float(block), dm = fp16_bytes_to_float(block + 2);
+    const uint8_t* scales = block + 4;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int sub = half * 4;
+      const uint8_t q01 = block[16 + half * 64 + lane], q23 = block[48 + half * 64 + lane];
+      const int i = b * QK_K + half * 128 + lane;
+      const float w0 = d * static_cast<float>(gguf_q4_k_scale(scales, sub + 0)) * (q01 & 15) -
+                       dm * static_cast<float>(gguf_q4_k_min(scales, sub + 0));
+      const float w1 = d * static_cast<float>(gguf_q4_k_scale(scales, sub + 1)) * (q01 >> 4) -
+                       dm * static_cast<float>(gguf_q4_k_min(scales, sub + 1));
+      const float w2 = d * static_cast<float>(gguf_q4_k_scale(scales, sub + 2)) * (q23 & 15) -
+                       dm * static_cast<float>(gguf_q4_k_min(scales, sub + 2));
+      const float w3 = d * static_cast<float>(gguf_q4_k_scale(scales, sub + 3)) * (q23 >> 4) -
+                       dm * static_cast<float>(gguf_q4_k_min(scales, sub + 3));
+      a0 += x1[i] * w0;
+      a1 += x1[i + 32] * w1;
+      a2 += x1[i + 64] * w2;
+      a3 += x1[i + 96] * w3;
+      if (second >= 0) {
+        b0 += x2[i] * w0;
+        b1 += x2[i + 32] * w1;
+        b2 += x2[i + 64] * w2;
+        b3 += x2[i + 96] * w3;
+      }
+    }
+  }
+  a0 = warp_reduce_sum(a0); a1 = warp_reduce_sum(a1);
+  a2 = warp_reduce_sum(a2); a3 = warp_reduce_sum(a3);
+  if (lane == 0) out[static_cast<int64_t>(first) * n + col] = (((0.0f + a0) + a1) + a2) + a3;
+  if (second >= 0) {
+    b0 = warp_reduce_sum(b0); b1 = warp_reduce_sum(b1);
+    b2 = warp_reduce_sum(b2); b3 = warp_reduce_sum(b3);
+    if (lane == 0) out[static_cast<int64_t>(second) * n + col] = (((0.0f + b0) + b1) + b2) + b3;
+  }
+}
+
 template <typename scalar_t, typename out_t>
 int launch_gguf_q4_k_selected_dual_gemv_out(
     const scalar_t* x,
@@ -2971,6 +3030,23 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_gemv_f32_f32_out(
   hipLaunchKernelGGL(gguf_q4_k_selected_wavecol_f32_kernel, grid, dim3(128), 0, stream,
                     x, selected, qweight, out, static_cast<int>(x_rows), static_cast<int>(rows),
                     static_cast<int>(num_experts), static_cast<int>(in_features), static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  if (!x || !map || !qweight || !out || x_rows <= 0 || rows <= 0 || rows > INT32_MAX ||
+      rows % x_rows || experts <= 0 || experts > INT32_MAX || k <= 0 || k > INT32_MAX || k % QK_K ||
+      n <= 0 || n > INT32_MAX || pairs <= 0 || pairs > 65535 || pairs > rows || pairs < (rows + 1) / 2 ||
+      experts * n > INT64_MAX / (k / QK_K * Q4_K_BLOCK_BYTES)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(static_cast<unsigned int>((n + 3) / 4), static_cast<unsigned int>(pairs));
+  hipLaunchKernelGGL(gguf_q4_k_selected_wavecol_pairrows_f32_kernel, grid, dim3(128), 0, stream,
+                    x, map, qweight, out, static_cast<int>(x_rows), static_cast<int>(rows),
+                    static_cast<int>(experts), static_cast<int>(k), static_cast<int>(n));
   return static_cast<int>(hipGetLastError());
 }
 

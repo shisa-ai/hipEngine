@@ -1346,7 +1346,9 @@ projection launches while writing the latent cache and updating the indexer
 in token order. Each decode step advances one token. The runner composes
 registered linears with host attention. Independent attention and feed-forward
 projections that share an input can use a single upload and readback without
-changing their kernels. On gfx1151, the expert down outputs stay on the
+changing their kernels. On gfx1151, Q4_K expert projections can share
+weight reads between two prompt routes to the same expert and still write
+outputs in the original route order. The expert down outputs stay on the
 GPU through the ordered FP32 reduction and routed up projection. The weight
 owner reuses linear scratch for the intermediate results and falls back to
 the host reduction if the device chain cannot run.

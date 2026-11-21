@@ -37,7 +37,8 @@ AB_ARMS = {'ab': ('independent', 'grouped'),
            'wavecol-ab': ('pack8', 'wavecol'),
            'selected-pair-ab': ('separate', 'paired'),
            'routed-tail-ab': ('host', 'device'),
-           'dense-group-ab': ('separate', 'shared')}
+           'dense-group-ab': ('separate', 'shared'),
+           'expert-pairrows-ab': ('wavecol', 'pairrows')}
 
 
 def completion_row(response, prompt, outputs):
@@ -134,6 +135,9 @@ def native(args):
             def dense_separate(names, x):
                 return tuple(weights.linear(name, x) for name in names)
 
+        pair_rows = getattr(weights, '_pair_rows', None)
+        if args.engine == 'expert-pairrows-ab' and pair_rows is None:
+            raise RuntimeError('Expert pairrows A/B requires the paired-route FP32 kernel')
         routed_sum = getattr(weights, '_routed_sum', None)
         if args.engine == 'routed-tail-ab' and routed_sum is None:
             raise RuntimeError('Routed-tail A/B requires the device reducer and host fallback')
@@ -159,6 +163,9 @@ def native(args):
                 weights._routed_sum = routed_sum if mode == 'device' else None
             elif args.engine == 'dense-group-ab':
                 weights.dense_group = dense_group if mode == 'shared' else dense_separate
+            if args.engine in AB_ARMS:
+                # Keep the pre-existing A/B controls on their original expert schedule.
+                weights._pair_rows = pair_rows if args.engine == 'expert-pairrows-ab' and mode == 'pairrows' else None
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.

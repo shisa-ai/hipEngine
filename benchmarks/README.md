@@ -40,6 +40,12 @@ per-case results. Both figures are geometric means of paired throughput
 ratios. All full-logit hashes and greedy IDs matched.
 [Shared dense projection timings](results/2026-11-21-gfx1151-hy4-dense-group-diagnostic.json).
 
+Pairing prompt routes to the same expert improved prefill by **14.6%**
+across four 65- and 129-token cases, from 11.86–14.13 to 14.02–15.82 tok/s.
+All full-logit hashes and greedy IDs matched. Decode uses the same kernel
+in both arms; its timing differences do not measure a decode optimization.
+[Paired expert projection timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
+
 At 512 input tokens, the earlier wave-per-column route still trails ROCm
 llama.cpp. Both engines ran the same four prompts three times, with 32 decode
 transitions per request. All 33 greedy output IDs matched on each prompt.
