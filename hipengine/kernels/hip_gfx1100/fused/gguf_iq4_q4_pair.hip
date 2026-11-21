@@ -748,12 +748,14 @@ extern "C" int hipengine_gguf_iq4nl_q5_pair_silu(const void* x, const void* wa,
 // E6 same-quant closeout: (IQ4_NL gate, IQ4_NL up) pair + SiLU owner.
 // Side A = A_KIND=2 (the NL local32 single's split-K verbatim), side B
 // = B_KIND=4 (the same body mirrored into side B), GATE from side A.
+// Each grid row retains the scalar projection and SiLU arithmetic.
 extern "C" int hipengine_gguf_iq4nl_nl_pair_silu(const void* x, const void* wa,
     const void* wb, void* out, int64_t rows, int64_t K, int64_t N, int waves,
     void* stream) {
-    if (!x || !wa || !wb || !out || rows != 1 || K <= 0 || K % 256 || N <= 0 || N % 16)
+    if (!x || !wa || !wb || !out || rows <= 0 || rows > 65535 || K <= 0 ||
+        K % 256 || N <= 0 || N % 16)
         return int(hipErrorInvalidValue);
-    const dim3 grid(unsigned((N + COLS - 1) / COLS));
+    const dim3 grid(unsigned((N + COLS - 1) / COLS), unsigned(rows));
     const hipStream_t s = (hipStream_t)stream;
     int err;
     switch (waves) {

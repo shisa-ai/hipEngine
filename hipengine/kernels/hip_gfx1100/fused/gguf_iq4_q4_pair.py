@@ -423,21 +423,13 @@ def gguf_iq4nl_nl_pair_silu_bf16_bf16_out(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Launch the rows==1 (IQ4_NL gate, IQ4_NL up) pair + SiLU owner.
+    """Launch fused IQ4_NL gate/up projections and SiLU for independent rows.
 
-    E6 same-quant closeout family (the only remaining same-quant combo
-    without a fused owner - Q4_K/Q4_K already runs the dense-dual
-    route, Q5_K/Q5_K closed negative in E6a, Q3_K/Q3_K has no A-side
-    strict kind). The route passes gate-first (both sides IQ4_NL raw,
-    session local32 decode owners), which matches the C geometry - no
-    reorder: wa is the gate (A_KIND=2, the NL single's split-K
-    verbatim), wb the up (B_KIND=4, the same split-K body mirrored
-    into side B - staging only); GATE_IS_Q4=false takes the gate from
-    side A. Bit-exact with iq4_nl local32 single + iq4_nl local32
-    single + silu_mul.
+    Both weights use raw IQ4_NL layout, in gate-then-up order. Each
+    grid row uses the scalar fused reduction and BF16 rounding.
     """
-    if rows != 1:
-        raise ValueError("IQ4_NL/IQ4_NL pair + SiLU decode requires rows == 1")
+    if not 1 <= rows <= 65535:
+        raise ValueError("rows must be in [1, 65535]")
     if in_features <= 0 or in_features % 256:
         raise ValueError("in_features must be a positive multiple of 256")
     if out_features <= 0 or out_features % 16:
