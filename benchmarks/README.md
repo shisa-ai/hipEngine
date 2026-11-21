@@ -53,6 +53,11 @@ multiplies](results/2026-11-21-gfx1151-hy4-bulk-scores-diagnostic.json) did not
 improve prefill at 129 or 513 tokens. Both matched full logits in their
 request benchmarks.
 
+A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
+improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
+129-token cases. Greedy IDs matched, but full logits differed. The default
+is unchanged.
+
 At 512 input tokens, ROCm llama.cpp leads hipEngine by **17.39× in prefill**
 and **1.76× in decode** (geometric means across four prompts). Both engines
 ran the same GGUF files and token IDs three times, with 32 decode transitions

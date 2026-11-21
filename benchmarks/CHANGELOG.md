@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the expert chain on the GPU improved decode by 3.83% but slowed prefill by 1.56% across four 65- and 129-token cases. Greedy IDs matched; full logits differed. Default unchanged. [Timing and numerical pilot](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: batching host attention scores did not improve any of four 129- or 513-token prefill cases (−0.36% geometric mean). Full-logit hashes and greedy IDs matched; the default is unchanged. [Paired timings](results/2026-11-21-gfx1151-hy4-bulk-scores-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in-place host attention preserved exact logits but did not improve public throughput across four 129- and 257-token cases (−0.02% prefill, −0.10% decode). Default unchanged. [Host profile and paired timings](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json).
