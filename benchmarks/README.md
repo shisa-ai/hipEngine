@@ -66,7 +66,9 @@ in both arms; its timing differences do not measure a decode optimization.
 [Reusing expert route uploads](results/2026-11-21-gfx1151-hy4-expert-route-reuse-screen.json)
 saved one upload per routed expert chain and preserved bitwise outputs.
 The chain ran 5.20% faster at one token and 0.57% faster at 32 tokens;
-request throughput was not measured in this screen.
+a [public decode comparison](results/2026-11-21-gfx1151-hy4-expert-route-reuse-ab.json)
+measured 0.55% higher decode throughput at 65 and 545 input tokens, with
+identical logits and greedy tokens in all 16 requests. The default is unchanged.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
