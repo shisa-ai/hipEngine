@@ -17,8 +17,9 @@ A wave-per-column Q4_K expert kernel raised prefill from **6.67–6.73 to
 IDs. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-q4-wavecol-diagnostic.json).
 
 A [BLAS router diagnostic](results/2026-11-21-gfx1151-hy4-router-blas-diagnostic.json)
-raised prefill by 6.25% at 257 input tokens. Greedy IDs matched, but full
-logits differed. The diagnostic does not change the default router.
+raised prefill by 6.25% at 257 input tokens. It did not become the default:
+the [numerical check](results/2026-11-21-gfx1151-hy4-router-blas-numerics.json)
+found a long-context KL divergence of 0.146, above the 0.05 limit.
 
 The most recent same-file comparison at 512 input tokens predates the
 wave-per-column kernel and favors llama.cpp. Both engines ran the same four

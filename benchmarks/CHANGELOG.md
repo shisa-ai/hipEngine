@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the experimental BLAS router failed its long-context numerical gate (maximum KL 0.146 vs. a 0.05 limit). All 557 top tokens matched; the shipping router is unchanged. [Numerical evidence](results/2026-11-21-gfx1151-hy4-router-blas-numerics.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: experimental BLAS router improved prefill by 6.25% and decode by 0.47% at 257 inputs across four prompts. Greedy IDs matched and each arm repeated exactly, but full logits differed across arms. Default unchanged. [Paired diagnostic](results/2026-11-21-gfx1151-hy4-router-blas-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: wave-per-column Q4_K expert projections improved prefill by 84.7% and decode by 49.1% (geometric means at 65 and 129 inputs). All 16 measurements matched full logits and greedy IDs within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-q4-wavecol-diagnostic.json).
