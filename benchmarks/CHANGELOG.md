@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: sharing attention and feed-forward input staging improved decode by 3.2% at 65 and 129 input tokens. Prefill changed by +0.4% with mixed per-case results; all full-logit hashes and greedy IDs matched. [Paired timings](results/2026-11-21-gfx1151-hy4-dense-group-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the expert reduction and routed up projection on device sped up the stage by 1.28× at one token and 1.11× at 32 tokens. End-to-end throughput changed by +0.60% prefill and +0.47% decode, with mixed per-case results and exact logits. [Stage and request timings](results/2026-11-21-gfx1151-hy4-routed-tail-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: sharing routed gate/up transfers raised prefill by 2.7% and decode by 3.3% across four 65- and 129-token cases, with identical full-logit hashes and greedy IDs. [Paired transfer results](results/2026-11-21-gfx1151-hy4-selected-pair-diagnostic.json).

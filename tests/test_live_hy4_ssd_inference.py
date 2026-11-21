@@ -13,6 +13,7 @@ from hipengine.kernels.backends import selected_device_arches
 from hipengine.loading.gguf import scan_gguf
 from hipengine.loading.hy4_engram import ENGRAM_TABLE
 from hipengine.runtime.hy4_runner import Hy4Session
+from hipengine.runtime.hy4_weights import Hy4Weights
 
 
 @pytest.fixture
@@ -45,8 +46,28 @@ def hy4_model(monkeypatch):
     return path, offsets
 
 
-def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model):
+def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
     path, offsets = hy4_model
+    group, linear = Hy4Weights.dense_group, Hy4Weights.linear
+    in_group = False
+    dispatched = set()
+
+    def check_group(self, names, x):
+        nonlocal in_group
+        in_group = True
+        try:
+            result = group(self, names, x)
+        finally:
+            in_group = False
+        dispatched.add((len(names), x.ndim))
+        return result
+
+    def check_linear(self, *args, **kwargs):
+        assert not in_group, 'the grouped projection unexpectedly fell back'
+        return linear(self, *args, **kwargs)
+
+    monkeypatch.setattr(Hy4Weights, 'dense_group', check_group)
+    monkeypatch.setattr(Hy4Weights, 'linear', check_linear)
     llm = LLM(path, backend="hip_gfx1151", max_sequence_length=256)
     try:
         # Raw prompt and two greedy steps from llama.cpp PR #32517 at b7c3f5da.
@@ -56,6 +77,7 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model):
         assert out.generated_token_ids == (5586, 23990)
         assert out.finish_details.sampler_mode == "greedy_fast"
         assert 0 < len(offsets) <= 6 * 4 * 16
+        assert dispatched == {(2, 1), (2, 2), (3, 1), (3, 2)}
     finally:
         llm.close()
 

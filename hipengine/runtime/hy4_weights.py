@@ -235,6 +235,36 @@ class Hy4Weights:
                 return tile[1]
         return self._launch[qtype]
 
+    def dense_group(self, names: tuple[str, ...], x: np.ndarray) -> tuple[np.ndarray, ...]:
+        """Share staging across independent dense projections of one activation."""
+        if self._closed:
+            raise RuntimeError("Hy4 weights are closed")
+        mats = tuple(self._device.get(name) for name in names)
+        if len(mats) > 1 and all(mat is not None and len(mat[1]) == 2 for mat in mats):
+            x = np.ascontiguousarray(x, dtype=np.float32)
+            k = mats[0][1][1]
+            if (x.ndim in (1, 2) and x.size and x.shape[-1] == k
+                    and all(shape[1] == k and shape[0] % 8 == 0 for _, shape, _, _ in mats)):
+                rows = x.size // k
+                size = rows * sum(shape[0] for _, shape, _, _ in mats)
+                if x.size <= self._max_input and size <= self._max_output:
+                    output = np.empty(size, dtype=np.float32)
+                    rt = self.runtime
+                    rt.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    offset = 0
+                    results = []
+                    for ptr, (n, _), qtype, _ in mats:
+                        self._dense_launch(qtype, rows, k, n)(
+                            self._input, ptr, self._output + offset * output.itemsize, rows, k, n,
+                            runtime=rt, library=self._libraries[qtype],
+                        )
+                        end = offset + rows * n
+                        results.append(output[offset:end].reshape(*x.shape[:-1], n))
+                        offset = end
+                    rt.memcpy(output.ctypes.data, self._output, output.nbytes, MemcpyKind.DEVICE_TO_HOST)
+                    return tuple(results)
+        return tuple(self.linear(name, x) for name in names)
+
     def _selected_geometry(self, name, shape, x, ids):
         n, k = shape[-2:]
         if (len(shape) != 3 or ids.ndim not in (1, 2) or not ids.size

@@ -81,6 +81,45 @@ def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
     assert weights._dense_launch(Q.Q8_0, 32, 3072, 8192) == 'scalar-q8'
 
 
+def test_hy4_dense_group_shares_transfers():
+    import ctypes
+
+    from hipengine.core.runtime import MemcpyKind
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    w = object.__new__(Hy4Weights)
+    w._closed = False
+    w._device = {'a': (3, (8, 32), Q.Q8_0, 0), 'b': (4, (16, 32), Q.Q8_0, 0)}
+    scratch = np.empty(48, dtype=np.float32)
+    w._input, w._output = 1, scratch.ctypes.data
+    w._max_input, w._max_output = 64, 48
+    w._dense_tiles, w._libraries = {}, {Q.Q8_0: None}
+    events = []
+
+    def copy(dst, src, size, kind):
+        events.append((kind, size))
+        if kind == MemcpyKind.DEVICE_TO_HOST:
+            ctypes.memmove(dst, src, size)
+
+    def launch(x, weight, out, rows, k, n, **kwargs):
+        assert (x, rows, k) == (1, 2, 32)
+        np.ctypeslib.as_array((ctypes.c_float * (rows * n)).from_address(out)).fill(weight)
+        events.append(weight)
+
+    w.runtime = SimpleNamespace(memcpy=copy)
+    w._launch = {Q.Q8_0: launch}
+    x = np.ones((2, 32), dtype=np.float32)
+    a, b = w.dense_group(('a', 'b'), x)
+    assert a.shape == (2, 8) and b.shape == (2, 16)
+    np.testing.assert_array_equal(a, 3)
+    np.testing.assert_array_equal(b, 4)
+    assert events == [(MemcpyKind.HOST_TO_DEVICE, x.nbytes), 3, 4,
+                      (MemcpyKind.DEVICE_TO_HOST, scratch.nbytes)]
+    w._max_output -= 1
+    w.linear = lambda name, _: name
+    assert w.dense_group(('a', 'b'), x) == ('a', 'b')
+
+
 def test_hy4_paired_selected_projections_share_transfers():
     import ctypes
 
@@ -243,6 +282,7 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
 
     weights = SimpleNamespace(embedding=lambda t: dense['token_embd.weight'][t],
                               host=dense.__getitem__, optional_host=dense.get, linear=linear,
+                              dense_group=lambda names, x: tuple(linear(name, x) for name in names),
                               selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)),
                               routed_tail=routed_tail)
     requested = []

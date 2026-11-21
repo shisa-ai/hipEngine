@@ -33,6 +33,13 @@ the GPU sped up that stage by **1.28× at one token** and **1.11× at 32 tokens*
 and +0.47%, with mixed per-case results. All full-logit hashes matched.
 [Stage and request timings](results/2026-11-21-gfx1151-hy4-routed-tail-diagnostic.json).
 
+Staging one input for the attention Q-A, KV-A, and gate projections, and
+for the feed-forward gate and up projections, improved decode by **3.2%**
+across four 65- and 129-token cases. Prefill changed by +0.4%, with mixed
+per-case results. Both figures are geometric means of paired throughput
+ratios. All full-logit hashes and greedy IDs matched.
+[Shared dense projection timings](results/2026-11-21-gfx1151-hy4-dense-group-diagnostic.json).
+
 At 512 input tokens, the earlier wave-per-column route still trails ROCm
 llama.cpp. Both engines ran the same four prompts three times, with 32 decode
 transitions per request. All 33 greedy output IDs matched on each prompt.

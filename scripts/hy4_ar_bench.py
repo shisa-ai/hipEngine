@@ -36,7 +36,8 @@ AB_ARMS = {'ab': ('independent', 'grouped'),
            'selected-ab': ('grouped', 'pack8'),
            'wavecol-ab': ('pack8', 'wavecol'),
            'selected-pair-ab': ('separate', 'paired'),
-           'routed-tail-ab': ('host', 'device')}
+           'routed-tail-ab': ('host', 'device'),
+           'dense-group-ab': ('separate', 'shared')}
 
 
 def completion_row(response, prompt, outputs):
@@ -127,6 +128,12 @@ def native(args):
             def separate(first, second, x, indices):
                 return weights.linear(first, x, indices), weights.linear(second, x, indices)
 
+        if args.engine == 'dense-group-ab':
+            dense_group = weights.dense_group
+
+            def dense_separate(names, x):
+                return tuple(weights.linear(name, x) for name in names)
+
         routed_sum = getattr(weights, '_routed_sum', None)
         if args.engine == 'routed-tail-ab' and routed_sum is None:
             raise RuntimeError('Routed-tail A/B requires the device reducer and host fallback')
@@ -150,6 +157,8 @@ def native(args):
                 weights.selected_pair = paired if mode == 'paired' else separate
             elif args.engine == 'routed-tail-ab':
                 weights._routed_sum = routed_sum if mode == 'device' else None
+            elif args.engine == 'dense-group-ab':
+                weights.dense_group = dense_group if mode == 'shared' else dense_separate
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.

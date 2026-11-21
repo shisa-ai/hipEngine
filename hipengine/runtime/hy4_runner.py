@@ -127,11 +127,12 @@ class Hy4Session:
         p = f"blk.{i}."
         n_heads = c.heads[i]
         base = c.swa_rope_base if c.sliding[i] else c.rope_base
-        qr = rms(w.linear(p + "attn_q_a.weight", x), c.eps, w.host(p + "attn_q_a_norm.weight"))
+        qr, kv, gate = w.dense_group((p + "attn_q_a.weight", p + "attn_kv_a_mqa.weight",
+                                      p + "attn_gate.weight"), x)
+        qr = rms(qr, c.eps, w.host(p + "attn_q_a_norm.weight"))
         q = w.linear(p + "attn_q_b.weight", qr).reshape(n_heads, c.qk)
         q_nope = w.linear(p + "attn_k_b.weight", q[:, :-c.rope], np.arange(n_heads))
         query = np.concatenate((q_nope, rope(q[:, -c.rope:], pos, base)), axis=1)
-        kv = w.linear(p + "attn_kv_a_mqa.weight", x)
         latent = rms(kv[:c.kv_rank], c.eps, w.host(p + "attn_kv_a_norm.weight"))
         keys = self.keys[i]
         row = keys[pos % len(keys)]
@@ -144,8 +145,7 @@ class Hy4Session:
         v = mla_attend(query, active, active[:, :c.kv_rank], w.host(p + "attn_sinks.weight"),
                        np.float32(1 / np.sqrt(c.qk)))
         v = w.linear(p + "attn_v_b.weight", v, np.arange(n_heads)).reshape(-1)
-        gate = sigmoid(w.linear(p + "attn_gate.weight", x))
-        out = w.linear(p + "attn_output.weight", v * gate)
+        out = w.linear(p + "attn_output.weight", v * sigmoid(gate))
         return rms(out, c.eps, w.host(p + "post_attention_norm.weight"))
 
     def _attention_chunk(self, i, x):
@@ -155,11 +155,12 @@ class Hy4Session:
         base = c.swa_rope_base if c.sliding[i] else c.rope_base
         positions = np.arange(self.position, self.position + len(x))
         ids = np.broadcast_to(np.arange(heads), (len(x), heads))
-        qr = rms(w.linear(p + "attn_q_a.weight", x), c.eps, w.host(p + "attn_q_a_norm.weight"))
+        qr, kv, gate = w.dense_group((p + "attn_q_a.weight", p + "attn_kv_a_mqa.weight",
+                                      p + "attn_gate.weight"), x)
+        qr = rms(qr, c.eps, w.host(p + "attn_q_a_norm.weight"))
         q = w.linear(p + "attn_q_b.weight", qr).reshape(len(x), heads, c.qk)
         q_nope = w.linear(p + "attn_k_b.weight", q[..., :-c.rope], ids)
         query = np.concatenate((q_nope, rope(q[..., -c.rope:], positions[:, None], base)), axis=-1)
-        kv = w.linear(p + "attn_kv_a_mqa.weight", x)
         latent = rms(kv[:, :c.kv_rank], c.eps, w.host(p + "attn_kv_a_norm.weight"))
         kr = rope(kv[:, c.kv_rank:], positions, base)
         index = self._indexer_operands(i, x, qr, positions, base) if i in self.pools else None
@@ -178,8 +179,8 @@ class Hy4Session:
                 active = keys[self._indexer_select(i, int(pos), base, values[j], gates[j], iq, iw)]
             v[j] = mla_attend(query[j], active, active[:, :c.kv_rank], sinks, scale)
         v = w.linear(p + "attn_v_b.weight", v, ids).reshape(len(x), -1)
-        gate = sigmoid(w.linear(p + "attn_gate.weight", x))
-        return rms(w.linear(p + "attn_output.weight", v * gate), c.eps, w.host(p + "post_attention_norm.weight"))
+        out = w.linear(p + "attn_output.weight", v * sigmoid(gate))
+        return rms(out, c.eps, w.host(p + "post_attention_norm.weight"))
 
     def _indexer_operands(self, i, x, qr, positions, base):
         c, w = self.cfg, self.weights
@@ -226,8 +227,7 @@ class Hy4Session:
         p = f"blk.{i}."
 
         def ffn(suffix):
-            gate = w.linear(p + f"ffn_gate{suffix}.weight", x)
-            up = w.linear(p + f"ffn_up{suffix}.weight", x)
+            gate, up = w.dense_group((p + f"ffn_gate{suffix}.weight", p + f"ffn_up{suffix}.weight"), x)
             return w.linear(p + f"ffn_down{suffix}.weight", gate * sigmoid(gate) * up)
 
         if i < c.dense_layers:
