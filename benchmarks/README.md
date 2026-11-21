@@ -75,9 +75,15 @@ transitions. Prefill continues to stage the gate/up and down routes separately.
 [Batching expert selection](results/2026-11-21-gfx1151-hy4-expert-selection-diagnostic.json)
 improved 65-token prefill throughput by 1.76% but reduced it by 0.41% at
 545 tokens. All 16 requests matched logits and greedy IDs. The default
-still selects experts one token at a time. In an [activation-only screen](results/2026-11-21-gfx1151-hy4-expert-activation-screen.json),
-reusing CPU buffers with `np.where` ran at 1.108× reference throughput and
-matched activation bits in all 18 samples. This does not measure request throughput.
+still selects experts one token at a time.
+
+[Reusing CPU activation buffers](results/2026-11-21-gfx1151-hy4-expert-activation-ab.json)
+improved prefill throughput by **10.19%** across four 65- and 545-token
+cases and reduced request latency by **6.04%** (geometric means). All 16
+requests matched the previous production logits and greedy tokens. The
+candidate used 9.75 MiB of host scratch per request at width 32 and did not
+change decode. The [activation-only screen](results/2026-11-21-gfx1151-hy4-expert-activation-screen.json)
+matched activation bits on all 18 operand sets.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and

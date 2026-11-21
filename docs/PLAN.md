@@ -1354,6 +1354,9 @@ expert projections can share weight reads between two prompt routes to the
 same expert and still write outputs in the original route order. Multi-token
 FP32 router projections split independent expert outputs across a weight-owned
 CPU worker pool when four CPUs are available; singleton projections stay serial.
+For multi-token prefill, the session lazily allocates and reuses host scratch
+for routed expert activation. The routed tail consumes the activation before
+that scratch can be reused. Singleton prompts and decode do not allocate it.
 The expert down outputs stay on the GPU through the ordered FP32 reduction and
 routed up projection. During decode, the weight owner can reuse the gate/up
 route indices for the down projection within the same expert chain. The weight

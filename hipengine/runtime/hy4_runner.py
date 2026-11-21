@@ -27,6 +27,7 @@ class Hy4Session:
                 np.empty((cfg.pool, cfg.index_key), dtype=np.float32))
             for i, indexed in enumerate(cfg.indexed) if indexed
         }
+        self._activation_scratch = None
         self.failed = False
 
     def step(self, token: int, *, logits: bool = True) -> np.ndarray | None:
@@ -229,6 +230,29 @@ class Hy4Session:
             iw = w.linear(p + "indexer.proj.weight", x) * np.float32(1 / np.sqrt(c.index_key * c.index_heads))
         return self._indexer_select(i, pos, base, v, g, iq, iw)
 
+    def _prefill_expert_activation(self, gate, up, limit):
+        """Borrow request-local scratch until the blocking routed tail returns."""
+        if gate.dtype != np.float32 or up.dtype != np.float32:
+            gate = np.minimum(gate, limit)
+            return gate * sigmoid(gate) * np.clip(up, -limit, limit)
+        size = gate.size
+        scratch = self._activation_scratch
+        if scratch is None or scratch[0].size < size:
+            scratch = tuple(np.empty(size, dtype=dtype) for dtype in (np.float32,) * 3 + (np.bool_,))
+            self._activation_scratch = scratch
+        out, numerator, denominator, positive = (buf[:size].reshape(gate.shape) for buf in scratch)
+        np.minimum(gate, limit, out=out)
+        np.abs(out, out=numerator)
+        np.negative(numerator, out=numerator)
+        np.exp(numerator, out=numerator)
+        np.add(1, numerator, out=denominator)
+        np.greater_equal(out, 0, out=positive)
+        np.divide(np.where(positive, 1, numerator), denominator, out=numerator)
+        np.multiply(out, numerator, out=out)
+        np.clip(up, -limit, limit, out=numerator)
+        np.multiply(out, numerator, out=out)
+        return out
+
     def _feedforward(self, i, x):
         c, w = self.cfg, self.weights
         p = f"blk.{i}."
@@ -262,9 +286,12 @@ class Hy4Session:
                 shared = w.linear(p + "ffn_down_shexp.weight", shared_gate * sigmoid(shared_gate) * shared_up)
             else:
                 gate, up = w.selected_pair(gate_name, up_name, z, ids)
-                gate = np.minimum(gate, limit)
-                up = np.clip(up, -limit, limit)
-                routed = w.routed_tail(down_name, final_name, gate * sigmoid(gate) * up, ids, weights)
+                if x.ndim == 2:
+                    activation = self._prefill_expert_activation(gate, up, limit)
+                else:
+                    gate = np.minimum(gate, limit)
+                    activation = gate * sigmoid(gate) * np.clip(up, -limit, limit)
+                routed = w.routed_tail(down_name, final_name, activation, ids, weights)
                 shared = ffn("_shexp")
             out = routed + shared
         return rms(out, c.eps, w.host(p + "post_ffw_norm.weight"))

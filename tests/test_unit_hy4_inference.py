@@ -43,6 +43,35 @@ def test_hy4_engram_value_gate_and_router_selection_bias():
     np.testing.assert_allclose(weights, 4 * baseline / baseline.sum())
 
 
+@pytest.mark.parametrize('rows', [2, 7, 32])
+def test_hy4_expert_activation_scratch_matches_reference(rows):
+    from hipengine.kernels.cpu_reference.hy4 import sigmoid
+    from hipengine.runtime.hy4_runner import Hy4Session
+
+    def session():
+        cfg = SimpleNamespace(context=64, sliding=(), indexed=())
+        return Hy4Session(cfg, None, None, 64)
+
+    a, b = session(), session()
+    rng = np.random.default_rng(84)
+    gate, up = rng.standard_normal((2, rows, 4, 64), dtype=np.float32)
+    gate[0, 0, :8] = [-120., -97., -7., -0., 0., 1., 8., 120.]
+    gate_copy, up_copy = gate.copy(), up.copy()
+    limit = 7.
+    clipped_gate = np.minimum(gate, limit)
+    expected = clipped_gate * sigmoid(clipped_gate) * np.clip(up, -limit, limit)
+    first = a._prefill_expert_activation(gate, up, limit)
+    np.testing.assert_array_equal(first.view('u4'), expected.view('u4'))
+    isolated = b._prefill_expert_activation(gate, up, limit)
+    assert not np.shares_memory(first, isolated)
+    # Smaller tails reuse the allocation without touching the inputs.
+    tail = a._prefill_expert_activation(gate[:2], up[:2], limit)
+    assert np.shares_memory(first, tail)
+    np.testing.assert_array_equal(tail.view('u4'), expected[:2].view('u4'))
+    np.testing.assert_array_equal(gate.view('u4'), gate_copy.view('u4'))
+    np.testing.assert_array_equal(up.view('u4'), up_copy.view('u4'))
+
+
 def test_hy4_requires_finished_shards(tmp_path):
     first = tmp_path / "test-00001-of-00003.gguf"
     first.touch()
