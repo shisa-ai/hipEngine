@@ -66,8 +66,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('model', 'reference', 'output'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--uncapped-blas', action='store_true', help='require BLAS thread caps to be unset')
     args = parser.parse_args()
-    assert os.environ.get('OPENBLAS_NUM_THREADS') == os.environ.get('OMP_NUM_THREADS') == '1'
+    caps = {name: os.environ.get(name) for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS',
+                                                   'GOTO_NUM_THREADS', 'MKL_NUM_THREADS', 'BLIS_NUM_THREADS')}
+    if args.uncapped_blas:
+        assert all(value is None for value in caps.values()), caps
+    else:
+        assert caps['OPENBLAS_NUM_THREADS'] == caps['OMP_NUM_THREADS'] == '1', caps
     cpus = sorted(os.sched_getaffinity(0))
     assert len(cpus) >= 4
     ref = json.loads(args.reference.read_bytes())
@@ -116,7 +122,8 @@ def main():
                 controls[case['id']] = result.generated_token_ids
     finally:
         llm.close()
-    args.output.write_text(json.dumps(dict(cpus=cpus, controls=controls, rows=results), indent=2) + '\n')
+    args.output.write_text(json.dumps(dict(cpus=cpus, blas_caps=caps, numpy=np.__version__,
+                                            controls=controls, rows=results), indent=2) + '\n')
 
 
 if __name__ == '__main__':
