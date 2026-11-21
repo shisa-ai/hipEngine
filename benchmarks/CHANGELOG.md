@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: rocBLAS attention improved prefill throughput by 4.58% at 545 prompt tokens. Greedy tokens matched, but logits differed on both longer prompts. [Public A/B](results/2026-11-21-gfx1151-hy4-rocblas-mla-ab.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: FP32 rocBLAS ran latent attention at 2.84× and 3.69× host throughput at prompt offsets 224 and 480, including transfers and host softmax. At offset zero it ran at 0.78×. [Operator screen](results/2026-11-21-gfx1151-hy4-rocblas-mla-screen.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: hipEngine advanced from 14.82–14.90 to 16.18–16.84 prefill tok/s on four 512-token prompts. ROCm llama.cpp still led by 14.90× in prefill and 1.75× in decode; all 24 measured greedy continuations matched. [Same-file comparison](results/2026-11-21-gfx1151-hy4-activation-same-file-p512.json).

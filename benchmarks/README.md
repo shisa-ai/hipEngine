@@ -127,7 +127,12 @@ A [rocBLAS attention screen](results/2026-11-21-gfx1151-hy4-rocblas-mla-screen.j
 measured 2.84× and 3.69× the host attention throughput at prompt offsets 224
 and 480, including transfers and host softmax. It slowed to 0.78× at offset
 zero. Outputs differed by up to 4.53e-6. The operator screen did not feed
-candidate outputs into generation or measure request throughput.
+candidate outputs into generation or measure request throughput. A [public
+A/B](results/2026-11-21-gfx1151-hy4-rocblas-mla-ab.json) measured 4.58%
+higher prefill throughput and 3.68% lower request latency at 545 prompt
+tokens. All 16 requests repeated exactly within each arm and both arms
+produced the same greedy tokens, but logits differed on the longer prompts.
+The 65-token controls did not dispatch rocBLAS. The default is unchanged.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
