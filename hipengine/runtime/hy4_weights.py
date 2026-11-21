@@ -129,11 +129,16 @@ class Hy4Weights:
                            cfg.dense_ff, cfg.expert_ff * cfg.shared, (cfg.hc + 1) * cfg.hidden,
                            cfg.index_heads * cfg.index_key, cfg.top_k * cfg.latent, 2 * cfg.hc,
                            cfg.top_k * cfg.expert_ff, cfg.experts)
+        sum_key = KernelKey(backend, "moe_weighted_sum", "fp32", "ordered")
+        self._routed_sum = (resolve(backend=backend, layer=sum_key.layer, quant=sum_key.quant,
+                                    variant=sum_key.variant) if self._selected and is_registered(sum_key) else None)
         self._max_selected = max(max_heads, cfg.top_k) * HY4_PREFILL_ROWS
         selected_bytes = 8 * self._max_selected if self._selected else 0
+        route_weight_bytes = 4 * self._max_selected if self._routed_sum is not None else 0
         input_count *= HY4_PREFILL_ROWS
         output_count *= HY4_PREFILL_ROWS
-        scratch_bytes = _align(4 * input_count) + _align(4 * output_count) + _align(selected_bytes)
+        scratch_bytes = (_align(4 * input_count) + _align(4 * output_count) + _align(selected_bytes)
+                         + _align(route_weight_bytes))
         required = self.resident_bytes + scratch_bytes
         free, _ = self.runtime.mem_get_info()
         if required > free:
@@ -147,6 +152,10 @@ class Hy4Weights:
 
             builders = {Q.Q8_0: build_gguf_k_gemv, Q.Q4_K: build_gguf_q4_k_gemv, Q.BF16: build_dense_gemv}
             self._libraries = {qtype: builders[qtype]() for qtype in self._launch}
+            if self._routed_sum is not None:
+                from hipengine.kernels.hip_gfx1151.hy4_routed_sum import build_hy4_routed_sum
+
+                self._routed_sum_library = build_hy4_routed_sum()
         try:
             with ExitStack() as files:
                 fd_by_path = {}
@@ -188,6 +197,8 @@ class Hy4Weights:
             self._output = self._io.allocate(4 * output_count).ptr
             if selected_bytes:
                 self._indices = self._io.allocate(selected_bytes).ptr
+            if route_weight_bytes:
+                self._route_weights = self._io.allocate(route_weight_bytes).ptr
             path, _ = self._embedding
             self._embedding_fd = os.open(path, os.O_RDONLY)
             self._owned.callback(os.close, self._embedding_fd)
@@ -262,6 +273,47 @@ class Hy4Weights:
                     self.runtime.memcpy(result.ctypes.data, self._output, result.nbytes, MemcpyKind.DEVICE_TO_HOST)
                     return result[0], result[1]
         return self.linear(first, x, indices), self.linear(second, x, indices)
+
+    def routed_tail(self, down, up, x, indices, weights):
+        """Project experts, reduce their outputs in route order, and project up."""
+        if self._closed:
+            raise RuntimeError("Hy4 weights are closed")
+        a, b = self._device.get(down), self._device.get(up)
+        if self._routed_sum is not None and a is not None and b is not None and a[2] in self._selected:
+            ptr_a, shape, qtype_a, _ = a
+            ptr_b, shape_b, qtype_b, _ = b
+            n, k = shape[-2:]
+            if n > 1 and len(shape_b) == 2 and shape_b[1] == n:
+                x = np.ascontiguousarray(x, dtype=np.float32)
+                ids = np.asarray(indices)
+                count, x_rows = self._selected_geometry(down, shape, x, ids)
+                routes = ids.shape[-1]
+                tokens = count // routes
+                m = shape_b[0]
+                route_weights = np.asarray(weights)
+                if (route_weights.shape == ids.shape and route_weights.dtype == np.float32
+                        and count <= self._max_selected
+                        and max(x.size, tokens * n) <= self._max_input
+                        and max(count * n, tokens * m) <= self._max_output):
+                    selected = np.ascontiguousarray(ids, dtype=np.int64)
+                    route_weights = np.ascontiguousarray(route_weights)
+                    result = np.empty((*ids.shape[:-1], m), dtype=np.float32)
+                    rt = self.runtime
+                    rt.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    rt.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    rt.memcpy(self._route_weights, route_weights.ctypes.data, route_weights.nbytes,
+                              MemcpyKind.HOST_TO_DEVICE)
+                    self._selected_launch(qtype_a, n)(self._input, self._indices, ptr_a, self._output,
+                                                      x_rows, count, shape[0], k, n,
+                                                      runtime=rt, library=self._libraries[qtype_a])
+                    self._routed_sum(self._output, self._route_weights, self._input, tokens, routes, n,
+                                     runtime=rt, library=self._routed_sum_library)
+                    self._dense_launch(qtype_b, tokens, n, m)(self._input, ptr_b, self._output, tokens, n, m,
+                                                               runtime=rt, library=self._libraries[qtype_b])
+                    rt.memcpy(result.ctypes.data, self._output, result.nbytes, MemcpyKind.DEVICE_TO_HOST)
+                    return result
+        y = self.linear(down, x, indices)
+        return self.linear(up, np.sum(y * weights[..., None], axis=-2))
 
     def linear(self, name: str, x: np.ndarray, indices=None) -> np.ndarray:
         """Multiply dense rows or selected slices in token-major order."""

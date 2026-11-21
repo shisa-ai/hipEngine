@@ -35,7 +35,8 @@ AB_ARMS = {'ab': ('independent', 'grouped'),
            'dense-ab': ('scalar', 'tiled'),
            'selected-ab': ('grouped', 'pack8'),
            'wavecol-ab': ('pack8', 'wavecol'),
-           'selected-pair-ab': ('separate', 'paired')}
+           'selected-pair-ab': ('separate', 'paired'),
+           'routed-tail-ab': ('host', 'device')}
 
 
 def completion_row(response, prompt, outputs):
@@ -126,12 +127,17 @@ def native(args):
             def separate(first, second, x, indices):
                 return weights.linear(first, x, indices), weights.linear(second, x, indices)
 
+        routed_sum = getattr(weights, '_routed_sum', None)
+        if args.engine == 'routed-tail-ab' and routed_sum is None:
+            raise RuntimeError('Routed-tail A/B requires the device reducer and host fallback')
+
         def call(prompt, outputs, mode):
             nonlocal first_decode, position, digest
             if args.engine == 'ab':
                 weights.prefill_rows = 1  # Isolate projection grouping from prompt chunking.
                 weights._selected_tiles = {}  # Compare the original grouped kernel with independent calls.
                 weights._selected = grouped if mode == 'grouped' else {}
+                weights._routed_sum = None  # Do not vary the routed tail with projection grouping.
             elif args.engine == 'prefill-ab':
                 weights.prefill_rows = 1 if mode == 'serial' else HY4_PREFILL_ROWS
             elif args.engine == 'dense-ab':
@@ -142,6 +148,8 @@ def native(args):
                 weights._selected_tiles = wavecol_tiles if mode == 'wavecol' else pack8_tiles
             elif args.engine == 'selected-pair-ab':
                 weights.selected_pair = paired if mode == 'paired' else separate
+            elif args.engine == 'routed-tail-ab':
+                weights._routed_sum = routed_sum if mode == 'device' else None
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.

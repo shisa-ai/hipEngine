@@ -1343,8 +1343,11 @@ may cache those pages; no full-table mapping, repack, or upload is needed.
 `hipengine/runtime/hy4_runner.py` owns each request's token history, latent
 attention cache, and compressed indexer pools. Prompt chunks share layer
 projection launches while writing the latent cache and updating the indexer
-in token order. Decode still advances a single token per step. The runner
-composes registered linears with host attention; it adds no attention kernel ABI.
+in token order. Each decode step advances one token. The runner composes
+registered linears with host attention. On gfx1151, the expert down outputs stay on the
+GPU through the ordered FP32 reduction and routed up projection. The weight
+owner reuses linear scratch for the intermediate results and falls back to
+the host reduction if the device chain cannot run.
 
 ### PARO packed-prefill execution boundary
 

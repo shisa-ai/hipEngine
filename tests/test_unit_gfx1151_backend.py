@@ -329,6 +329,7 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
     backend.register_gfx1151_kernels()
 
     assert registered == [
+        KernelKey("hip_gfx1151", "moe_weighted_sum", "fp32", "ordered"),
         KernelKey(
             "hip_gfx1151", "linear", "gguf_q8_0",
             "staged_f32_bm128_bn64_bk32",

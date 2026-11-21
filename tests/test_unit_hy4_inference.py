@@ -125,6 +125,77 @@ def test_hy4_paired_selected_projections_share_transfers():
     assert fallback == ['gate', 'up']
 
 
+@pytest.mark.parametrize('batched', [False, True])
+def test_hy4_routed_tail_keeps_intermediate_on_device(batched):
+    import ctypes
+
+    from hipengine.core.runtime import MemcpyKind
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    rows, routes, experts, k, n, m = (2 if batched else 1), 2, 3, 256, 8, 16
+    x = np.ones((rows, routes, k) if batched else (routes, k), dtype=np.float32)
+    ids = np.broadcast_to([2, 0], (rows, routes) if batched else (routes,))
+    routing = np.full(ids.shape, .5, dtype=np.float32)
+    events = []
+    output = np.empty((rows, m), dtype=np.float32)
+    weights = object.__new__(Hy4Weights)
+    weights._closed = False
+    weights._device = {'down': (11, (experts, n, k), Q.Q4_K, 0),
+                       'up': (12, (m, n), Q.Q8_0, 0)}
+    weights._input, weights._indices, weights._route_weights = 1, 2, 3
+    weights._output = output.ctypes.data
+    weights._max_input, weights._max_selected, weights._max_output = x.size, ids.size, rows * routes * n
+    weights._libraries = {Q.Q4_K: None, Q.Q8_0: None}
+    weights._routed_sum_library = None
+    weights._selected_tiles = weights._dense_tiles = {}
+
+    def copy(dst, src, size, kind):
+        if kind == MemcpyKind.DEVICE_TO_HOST:
+            assert src == weights._output
+            ctypes.memmove(dst, src, size)
+            events.append(('read', size))
+        else:
+            events.append(('write', dst, size))
+
+    def project_down(*args, **kwargs):
+        assert args == (1, 2, 11, weights._output, ids.size, ids.size, experts, k, n)
+        events.append('down')
+
+    def reduce(*args, **kwargs):
+        assert args == (weights._output, 3, 1, rows, routes, n)
+        events.append('sum')
+
+    def project_up(*args, **kwargs):
+        assert args == (1, 12, weights._output, rows, n, m)
+        output.fill(7)
+        events.append('up')
+
+    weights.runtime = SimpleNamespace(memcpy=copy)
+    weights._selected = {Q.Q4_K: project_down}
+    weights._routed_sum = reduce
+    weights._launch = {Q.Q8_0: project_up}
+    actual = weights.routed_tail('down', 'up', x, ids, routing)
+    assert actual.shape == (*ids.shape[:-1], m)
+    np.testing.assert_array_equal(actual, 7)
+    assert events == [('write', 1, x.nbytes), ('write', 2, ids.nbytes), ('write', 3, routing.nbytes),
+                      'down', 'sum', 'up', ('read', output.nbytes)]
+
+    events.clear()
+    weights._max_output -= 1
+
+    def fallback(name, activation, indices=None):
+        events.append(name)
+        if name == 'down':
+            assert indices is ids
+            return np.full((*ids.shape, n), 2, dtype=np.float32)
+        np.testing.assert_array_equal(activation, 2)
+        return np.full((*ids.shape[:-1], m), 7, dtype=np.float32)
+
+    weights.linear = fallback
+    np.testing.assert_array_equal(weights.routed_tail('down', 'up', x, ids, routing), actual)
+    assert events == ['down', 'up']
+
+
 def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     from hipengine.loading.hy4_gguf import Hy4Config
     from hipengine.runtime.hy4_runner import Hy4Session
@@ -167,9 +238,13 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
         return np.einsum('...gnk,...gk->...gn', weights[indices],
                          x if x.ndim == indices.ndim + 1 else x[..., None, :])
 
+    def routed_tail(down, up, x, ids, route_weights):
+        return linear(up, np.sum(linear(down, x, ids) * route_weights[..., None], axis=-2))
+
     weights = SimpleNamespace(embedding=lambda t: dense['token_embd.weight'][t],
                               host=dense.__getitem__, optional_host=dense.get, linear=linear,
-                              selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)))
+                              selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)),
+                              routed_tail=routed_tail)
     requested = []
 
     def read_rows(ids, valid):

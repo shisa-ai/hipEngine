@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the expert reduction and routed up projection on device sped up the stage by 1.28× at one token and 1.11× at 32 tokens. End-to-end throughput changed by +0.60% prefill and +0.47% decode, with mixed per-case results and exact logits. [Stage and request timings](results/2026-11-21-gfx1151-hy4-routed-tail-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: sharing routed gate/up transfers raised prefill by 2.7% and decode by 3.3% across four 65- and 129-token cases, with identical full-logit hashes and greedy IDs. [Paired transfer results](results/2026-11-21-gfx1151-hy4-selected-pair-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S at 512 prompt tokens: hipEngine's wave-per-column default measured 12.23–13.59 prefill and 5.82–5.89 decode tok/s versus ROCm llama.cpp's 238.22–243.29 and 10.69–10.91 tok/s. Greedy IDs matched across four prompts and three repeats. [Same-file comparison](results/2026-11-21-gfx1151-hy4-wavecol-same-file-p512.json).

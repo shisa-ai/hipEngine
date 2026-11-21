@@ -244,6 +244,7 @@ class Hy4Session:
             gate, up = w.selected_pair(p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", z, ids)
             gate = np.minimum(gate, limit)
             up = np.clip(up, -limit, limit)
-            y = w.linear(p + "ffn_down_exps.weight", gate * sigmoid(gate) * up, ids)
-            out = w.linear(p + "ffn_routed_up.weight", np.sum(y * weights[..., None], axis=-2)) + ffn("_shexp")
+            routed = w.routed_tail(p + "ffn_down_exps.weight", p + "ffn_routed_up.weight",
+                                   gate * sigmoid(gate) * up, ids, weights)
+            out = routed + ffn("_shexp")
         return rms(out, c.eps, w.host(p + "post_ffw_norm.weight"))

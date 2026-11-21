@@ -26,6 +26,13 @@ Sharing transfers between the expert gate and up projections improved the four
 of paired throughput ratios). All full-logit hashes and greedy IDs matched.
 [Paired transfer timings and default-route check](results/2026-11-21-gfx1151-hy4-selected-pair-diagnostic.json).
 
+Keeping the expert down projection, weighted sum, and routed up projection on
+the GPU sped up that stage by **1.28× at one token** and **1.11× at 32 tokens**
+(geometric means across six real-operand comparisons per width). Across four
+65- and 129-token requests, end-to-end prefill and decode changed by +0.60%
+and +0.47%, with mixed per-case results. All full-logit hashes matched.
+[Stage and request timings](results/2026-11-21-gfx1151-hy4-routed-tail-diagnostic.json).
+
 At 512 input tokens, the earlier wave-per-column route still trails ROCm
 llama.cpp. Both engines ran the same four prompts three times, with 32 decode
 transitions per request. All 33 greedy output IDs matched on each prompt.

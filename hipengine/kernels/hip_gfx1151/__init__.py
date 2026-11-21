@@ -1985,6 +1985,12 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
 
     import_gfx1100_kernel_modules()
 
+    from hipengine.kernels.hip_gfx1151.hy4_routed_sum import hy4_routed_sum
+
+    sum_key = KernelKey(_capability("BACKEND"), "moe_weighted_sum", "fp32", "ordered")
+    if replace or not is_registered(sum_key):
+        register(sum_key, hy4_routed_sum, replace=replace)
+
     # LDS-staged f32 dense Q8_0 tile. A production-gate candidate, not a default:
     # it is measured 1.23x to 2.22x faster than the exact coltile leaf across all
     # six Q8_0 dense projections of a layer step (see
