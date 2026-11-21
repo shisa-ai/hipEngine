@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusing the expert route map saved one upload and sped up the routed projection chain by 5.20% at one token and 0.57% at 32 tokens, with identical outputs. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-route-reuse-screen.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: production decode-only feed-forward grouping improved decode throughput by 0.75% across four 65- and 545-token cases, with identical logits and greedy IDs. Prefill uses the previous schedule. [Production A/B](results/2026-11-21-gfx1151-hy4-ffn-input-decode-production.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: decode-only feed-forward grouping improved decode throughput by 1.13% at 65 and 545 input tokens, matching prefill and decode logits in all 16 requests. [Decode-only A/B](results/2026-11-21-gfx1151-hy4-ffn-input-decode-ab.json).

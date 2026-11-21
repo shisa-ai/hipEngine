@@ -63,6 +63,10 @@ across four 65- and 129-token cases, from 11.86–14.13 to 14.02–15.82 tok/s.
 All full-logit hashes and greedy IDs matched. Decode uses the same kernel
 in both arms; its timing differences do not measure a decode optimization.
 [Paired expert projection timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
+[Reusing expert route uploads](results/2026-11-21-gfx1151-hy4-expert-route-reuse-screen.json)
+saved one upload per routed expert chain and preserved bitwise outputs.
+The chain ran 5.20% faster at one token and 0.57% faster at 32 tokens;
+request throughput was not measured in this screen.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
