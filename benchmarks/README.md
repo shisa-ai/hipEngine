@@ -39,6 +39,10 @@ across four 65- and 129-token cases. Prefill changed by +0.4%, with mixed
 per-case results. Both figures are geometric means of paired throughput
 ratios. All full-logit hashes and greedy IDs matched.
 [Shared dense projection timings](results/2026-11-21-gfx1151-hy4-dense-group-diagnostic.json).
+A [three-projection feed-forward comparison](results/2026-11-21-gfx1151-hy4-ffn-input-group-diagnostic.json)
+raised prefill throughput by 4.56% at 513 prompt tokens but reduced it by
+0.99% at 129 tokens, with identical logits in all 16 requests. The default
+is unchanged.
 
 Pairing prompt routes to the same expert improved prefill by **14.6%**
 across four 65- and 129-token cases, from 11.86–14.13 to 14.02–15.82 tok/s.
