@@ -323,6 +323,12 @@ GGUF_DENSE_PAIR_SILU_DECODE_POLICIES = {
     (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_M", "gguf_ud_q4_k_m"): {
         (1, 5_120, 17_408): "dense_dual_local32_bf16_bf16_out",
     },
+    # The UD K_S scalar FFN has raw IQ4_XS gate/up pairs. Enter the pair
+    # resolver so it can fuse the two local32 projections and SiLU when both
+    # operands match. Wider rows keep their existing routes.
+    (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_S", "gguf_ud_q4_k_s"): {
+        (1, 5_120, 17_408): "dense_dual_local32_bf16_bf16_out",
+    },
     (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_S"): {
         (1, 5_120, 17_408): (
             "dense_dual_q8_1x2_split_weight_dp4a_bf16_bf16_out"
