@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: hipEngine advanced from 14.82–14.90 to 16.18–16.84 prefill tok/s on four 512-token prompts. ROCm llama.cpp still led by 14.90× in prefill and 1.75× in decode; all 24 measured greedy continuations matched. [Same-file comparison](results/2026-11-21-gfx1151-hy4-activation-same-file-p512.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: request-local activation scratch raised prefill throughput by 10.19% and reduced request latency by 6.04% across four 65- and 545-token cases. All 16 requests matched logits and greedy tokens. [Public A/B](results/2026-11-21-gfx1151-hy4-expert-activation-ab.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusable buffers with `np.where` ran the 32-token CPU expert activation at 1.108× reference throughput, with bitwise parity on all 18 samples. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-activation-screen.json).

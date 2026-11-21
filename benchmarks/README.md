@@ -134,20 +134,22 @@ found a maximum KL divergence of 0.15149, above the 0.05 limit. Sparse
 attention changed key order in 14 of 336 decode selections without changing
 which keys were selected. Host activation remains the default.
 
-At 512 input tokens, ROCm llama.cpp leads hipEngine by **16.67× in prefill**
-and **1.78× in decode** (geometric means across four prompts). Both engines
+At 512 input tokens, ROCm llama.cpp leads hipEngine by **14.90× in prefill**
+and **1.75× in decode** (geometric means across four prompts). Both engines
 ran the same GGUF files and token IDs three times, with 32 decode transitions
 per request. All 33 greedy output IDs matched on each prompt; full-logit and
 task-quality equivalence were not tested.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 14.82–14.90 | 6.26–6.28 |
-| llama.cpp (ROCm) | 244.20–250.05 | 11.01–11.25 |
+| hipEngine | 16.18–16.84 | 6.36–6.43 |
+| llama.cpp (ROCm) | 244.41–248.61 | 10.99–11.38 |
 
-[Inputs, timings, engine identities, and phase trace](results/2026-11-21-gfx1151-hy4-head-pairrows-same-file-p512.json).
-The [prior comparison before router threading and attention-head pairing](results/2026-11-21-gfx1151-hy4-pairrows-same-file-p512.json)
-used the same protocol.
+[Inputs, timings, and engine identities](results/2026-11-21-gfx1151-hy4-activation-same-file-p512.json).
+Against the [previous session](results/2026-11-21-gfx1151-hy4-head-pairrows-same-file-p512.json),
+hipEngine throughput was 11.69% higher in prefill and 1.77% higher in decode.
+The sessions differ by more than one optimization, so this does not isolate
+the effect of activation scratch.
 
 In a [separate batch-width sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json),
 ROCm llama.cpp still led prefill by **5.13×** at the same 32-token chunk width
@@ -158,8 +160,8 @@ A [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
 of one 512-token prompt at width 32 shows 13,665 host/device copy events in
 hipEngine prefill versus 485 in llama.cpp. The Q4_K projection kernels took
 8.79 s in hipEngine and 2.90 s in llama.cpp. These traces locate bottlenecks;
-the throughput table uses the unprofiled runs. A [refresh on the current
-runtime](results/2026-11-21-gfx1151-hy4-current-phase-profile.json) again
+the throughput table uses the unprofiled runs. A [second trace before
+activation buffer reuse](results/2026-11-21-gfx1151-hy4-current-phase-profile.json) again
 recorded 13,665 prefill copies and 8.80 s in Q4_K expert projections. A
 separate instrumented run attributed 5.20 s to host attention and 4.20 s to
 sigmoid.
