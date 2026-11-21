@@ -50,7 +50,10 @@ lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
 activation included. A separate [compact tiled gate/up screen](results/2026-11-21-gfx1151-hy4-expert-tiled-mmq-diagnostic.json)
 was 1.17× faster than paired FP32 across all 18 samples, with up to 2.03%
-relative L2 error after activation. Neither screen changes the default.
+relative L2 error after activation. In a [public generation comparison](results/2026-11-21-gfx1151-hy4-expert-tiled-ab-diagnostic.json),
+compact gate/up raised prefill throughput by 14.79% across four 129- and
+513-token cases, but changed the greedy continuation on one case. The FP32
+default is unchanged.
 
 Threading only the multi-token FP32 router improved prefill throughput by
 **2.43%** and reduced whole-request latency by **1.57%** across four 129- and
