@@ -320,6 +320,40 @@ def test_hy4_routed_tail_keeps_intermediate_on_device(batched):
     assert events == ['down', 'up']
 
 
+def test_hy4_decode_expert_chain_reuses_only_compatible_staging():
+    from hipengine.kernels.cpu_reference.hy4 import sigmoid
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    w = object.__new__(Hy4Weights)
+    w._device = {'gate': (10, (3, 8, 16), Q.Q4_K, 0),
+                 'down': (11, (3, 16, 8), Q.Q4_K, 0)}
+    x = np.ones(16, dtype=np.float32)
+    ids = np.array([2, 0], dtype=np.int64)
+    routing = np.array([.25, .75], dtype=np.float32)
+    gate = np.full((2, 8), 8, dtype=np.float32)
+    up = np.full((2, 8), -9, dtype=np.float32)
+    events = []
+
+    def pair(first, second, value, indices):
+        assert (first, second) == ('gate', 'up') and value is x and indices is ids
+        events.append('pair')
+        return gate, up, staged
+
+    def tail(down, final, value, indices, weights, *, reuse_routes=False):
+        assert (down, final) == ('down', 'final') and indices is ids and weights is routing
+        np.testing.assert_array_equal(value, np.full_like(gate, 2) * sigmoid(np.full_like(gate, 2)) * -2)
+        events.append(reuse_routes)
+        return x
+
+    w._selected_pair = pair
+    w._routed_tail = tail
+    for staged, codec, expected in ((True, Q.Q4_K, True), (False, Q.Q4_K, False), (True, Q.Q8_0, False)):
+        w._device['down'] = (11, (3, 16, 8), codec, 0)
+        assert w.decode_routed_experts('gate', 'up', 'down', 'final', x, ids, routing, 2.) is x
+        assert events == ['pair', expected]
+        events.clear()
+
+
 def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     from hipengine.loading.hy4_gguf import Hy4Config
     from hipengine.runtime.hy4_runner import Hy4Session
@@ -371,6 +405,13 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     def routed_tail(down, up, x, ids, route_weights):
         return linear(up, np.sum(linear(down, x, ids) * route_weights[..., None], axis=-2))
 
+    def decode_routed_experts(gate, up, down, final, x, ids, route_weights, limit):
+        from hipengine.kernels.cpu_reference.hy4 import sigmoid
+
+        g = np.minimum(linear(gate, x, ids), limit)
+        u = np.clip(linear(up, x, ids), -limit, limit)
+        return routed_tail(down, final, g * sigmoid(g) * u, ids, route_weights)
+
     def project_heads(name, x):
         return linear(name, x, np.broadcast_to(np.arange(x.shape[1]), x.shape[:2]))
 
@@ -379,7 +420,7 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
                               project_heads=project_heads,
                               dense_group=dense_group,
                               selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)),
-                              routed_tail=routed_tail)
+                              routed_tail=routed_tail, decode_routed_experts=decode_routed_experts)
     requested = []
 
     def read_rows(ids, valid):

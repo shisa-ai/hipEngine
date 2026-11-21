@@ -11,6 +11,7 @@ from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import DeviceMemoryArena
 from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.backends import hip_target_arch_environment, hip_target_arch_for_backend, load_backend_kernel_package
+from hipengine.kernels.cpu_reference.hy4 import sigmoid
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.hy4_engram import ENGRAM_TABLE
 from hipengine.loading.hy4_gguf import Hy4ModelMap
@@ -346,6 +347,10 @@ class Hy4Weights:
 
     def selected_pair(self, first, second, x, indices):
         """Project two expert tensors using the same staged activations and routes."""
+        gate, up, _ = self._selected_pair(first, second, x, indices)
+        return gate, up
+
+    def _selected_pair(self, first, second, x, indices):
         if self._closed:
             raise RuntimeError("Hy4 weights are closed")
         a, b = self._device.get(first), self._device.get(second)
@@ -365,11 +370,26 @@ class Hy4Weights:
                         launch(self._input, self._indices, ptr, self._output + i * count * n * 4,
                                x_rows, count, shape[0], k, n, **kw)
                     self.runtime.memcpy(result.ctypes.data, self._output, result.nbytes, MemcpyKind.DEVICE_TO_HOST)
-                    return result[0], result[1]
-        return self.linear(first, x, indices), self.linear(second, x, indices)
+                    return result[0], result[1], ids.ndim == 1 and not opts
+        return self.linear(first, x, indices), self.linear(second, x, indices), False
+
+    def decode_routed_experts(self, gate, up, down, final, x, ids, weights, limit):
+        """Keep the raw decode indices live only across this one expert chain."""
+        g, u, staged = self._selected_pair(gate, up, x, ids)
+        g = np.minimum(g, limit)
+        u = np.clip(u, -limit, limit)
+        activation = g * sigmoid(g) * u
+        # No device work between the pair and tail can overwrite the index scratch.
+        # The fallback pair never grants reuse, even if it uploaded indices.
+        down_ref = self._device.get(down)
+        reuse = staged and down_ref is not None and self._device[gate][2] == down_ref[2]
+        return self._routed_tail(down, final, activation, ids, weights, reuse_routes=reuse)
 
     def routed_tail(self, down, up, x, indices, weights):
         """Project experts, reduce their outputs in route order, and project up."""
+        return self._routed_tail(down, up, x, indices, weights)
+
+    def _routed_tail(self, down, up, x, indices, weights, *, reuse_routes=False):
         if self._closed:
             raise RuntimeError("Hy4 weights are closed")
         a, b = self._device.get(down), self._device.get(up)
@@ -393,7 +413,10 @@ class Hy4Weights:
                     result = np.empty((*ids.shape[:-1], m), dtype=np.float32)
                     rt = self.runtime
                     rt.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
-                    down_launch, opts = self._stage_expert_routes(qtype_a, n, ids)
+                    if reuse_routes:
+                        down_launch, opts = self._selected_launch(qtype_a, n), {}
+                    else:
+                        down_launch, opts = self._stage_expert_routes(qtype_a, n, ids)
                     rt.memcpy(self._route_weights, route_weights.ctypes.data, route_weights.nbytes,
                               MemcpyKind.HOST_TO_DEVICE)
                     down_launch(self._input, self._indices, ptr_a, self._output,

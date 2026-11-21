@@ -255,14 +255,16 @@ class Hy4Session:
             else:
                 z = w.linear(p + "ffn_routed_down.weight", x)
             limit = c.clamps[i]
-            gate, up = w.selected_pair(p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", z, ids)
-            gate = np.minimum(gate, limit)
-            up = np.clip(up, -limit, limit)
-            routed = w.routed_tail(p + "ffn_down_exps.weight", p + "ffn_routed_up.weight",
-                                   gate * sigmoid(gate) * up, ids, weights)
+            gate_name, up_name = p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight"
+            down_name, final_name = p + "ffn_down_exps.weight", p + "ffn_routed_up.weight"
             if decode:
+                routed = w.decode_routed_experts(gate_name, up_name, down_name, final_name, z, ids, weights, limit)
                 shared = w.linear(p + "ffn_down_shexp.weight", shared_gate * sigmoid(shared_gate) * shared_up)
             else:
+                gate, up = w.selected_pair(gate_name, up_name, z, ids)
+                gate = np.minimum(gate, limit)
+                up = np.clip(up, -limit, limit)
+                routed = w.routed_tail(down_name, final_name, gate * sigmoid(gate) * up, ids, weights)
                 shared = ffn("_shexp")
             out = routed + shared
         return rms(out, c.eps, w.host(p + "post_ffw_norm.weight"))

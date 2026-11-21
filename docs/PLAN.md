@@ -1355,8 +1355,10 @@ same expert and still write outputs in the original route order. Multi-token
 FP32 router projections split independent expert outputs across a weight-owned
 CPU worker pool when four CPUs are available; singleton projections stay serial.
 The expert down outputs stay on the GPU through the ordered FP32 reduction and
-routed up projection. The weight owner reuses linear scratch for the intermediate
-results and falls back to the host reduction if the device chain cannot run.
+routed up projection. During decode, the weight owner can reuse the gate/up
+route indices for the down projection within the same expert chain. The weight
+owner reuses linear scratch for intermediate results and falls back to the host
+reduction if the device chain cannot run.
 
 ### PARO packed-prefill execution boundary
 

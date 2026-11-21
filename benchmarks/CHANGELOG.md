@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: production expert route reuse improved decode throughput by 0.55% across four 65- and 545-token cases and saved 1,312 uploads per request. All 16 requests matched logits and greedy IDs. [Production A/B](results/2026-11-21-gfx1151-hy4-expert-route-reuse-production.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusing expert route uploads during decode increased throughput by 0.55% across four 65- and 545-token cases. All 16 requests matched logits and greedy IDs. [Public A/B](results/2026-11-21-gfx1151-hy4-expert-route-reuse-ab.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusing the expert route map saved one upload and sped up the routed projection chain by 5.20% at one token and 0.57% at 32 tokens, with identical outputs. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-route-reuse-screen.json).

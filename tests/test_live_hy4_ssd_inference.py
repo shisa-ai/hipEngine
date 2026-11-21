@@ -51,6 +51,8 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
     group, linear = Hy4Weights.dense_group, Hy4Weights.linear
     project = Hy4Weights._project_router_tiles
     original_heads = Hy4Weights.project_heads
+    original_stage = Hy4Weights._stage_expert_routes
+    staged_route_widths = []
     in_group = in_heads = False
     dispatched = set()
     routed_input_groups = []
@@ -92,6 +94,11 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
             decode_heads.append(name)
         return linear(self, name, x, indices)
 
+    def check_stage(self, codec, n, ids):
+        staged_route_widths.append(ids.ndim)
+        return original_stage(self, codec, n, ids)
+
+    monkeypatch.setattr(Hy4Weights, '_stage_expert_routes', check_stage)
     monkeypatch.setattr(Hy4Weights, 'dense_group', check_group)
     monkeypatch.setattr(Hy4Weights, 'linear', check_linear)
     monkeypatch.setattr(Hy4Weights, 'project_heads', check_heads)
@@ -112,6 +119,8 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
                               ('ffn_routed_down', 'ffn_gate_shexp', 'ffn_up_shexp'))
                         for layer in range(cfg.dense_layers, cfg.layers)]
         assert routed_input_groups == [(names, 1) for names in routed_names]
+        # Prefill stages twice per routed layer; decode stages once.
+        assert staged_route_widths == [2] * (2 * len(routed_names)) + [1] * len(routed_names)
         expected = [(5, cfg.hidden)] * (cfg.layers - cfg.dense_layers)
         assert router_shapes == (expected if generator.weights._threaded_router else [])
         expected_heads = [f'blk.{layer}.attn_{role}_b.weight' for layer in range(cfg.layers) for role in ('k', 'v')]

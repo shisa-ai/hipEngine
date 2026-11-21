@@ -11,7 +11,8 @@ PHASES = ('prefill', 'decode', 'wall')
 
 def summarize(run, reference):
     assert run['status'] == reference['status'] == 'complete'
-    assert run['engine'] == 'hy4-expert-route-decode-ab'
+    assert run['engine'] in ('hy4-expert-route-decode-ab', 'hy4-expert-route-decode-production-ab')
+    production = run['engine'].endswith('-production-ab')
     assert reference['engine'] == 'hy4-ffn-input-decode-production-ab'
     assert run['cases'] == reference['cases'] and len(run['cases']) == 4
     assert run['outputs'] == reference['outputs'] == 33 and len(run['rows']) == 16
@@ -38,6 +39,8 @@ def summarize(run, reference):
         for row in [*controls, *rows]:
             assert all(row[key] == control[key] for key in fields), name
         for row in rows:
+            if production:
+                assert row['production_arm'] == 'reuse'
             reused = expected_chains if row['arm'] == 'reuse' else 0
             assert row['expert_chains'] == expected_chains
             assert row['reused_route_uploads'] == reused
