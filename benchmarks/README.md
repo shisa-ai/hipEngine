@@ -52,7 +52,9 @@ activation included. A separate [compact tiled gate/up screen](results/2026-11-2
 was 1.17× faster than paired FP32 across all 18 samples, with up to 2.03%
 relative L2 error after activation. In a [public generation comparison](results/2026-11-21-gfx1151-hy4-expert-tiled-ab-diagnostic.json),
 compact gate/up raised prefill throughput by 14.79% across four 129- and
-513-token cases, but changed the greedy continuation on one case. The FP32
+513-token cases, but changed the greedy continuation on one case. In a
+[teacher-forced check](results/2026-11-21-gfx1151-hy4-expert-tiled-numerics.json),
+its maximum KL divergence was 0.574 nats against a 0.05 limit. The FP32
 default is unchanged.
 
 Threading only the multi-token FP32 router improved prefill throughput by
