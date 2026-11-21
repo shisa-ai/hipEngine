@@ -64,6 +64,93 @@ def test_hy4_weight_placement_prices_tail_padding_and_large_owners():
     assert assignment == [0, 1, 0, 2, 2]
 
 
+def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
+    from hipengine.loading.hy4_gguf import Hy4Config
+    from hipengine.runtime.hy4_runner import Hy4Session
+
+    # Small hybrid trunk: one sliding and one sparse layer, one dense layer and
+    # one routed layer, Engram on both; vocabulary ID 3 has no Engram entry.
+    rng = np.random.default_rng(411)
+
+    def hash_rows(layer, tokens, *, history):
+        stream = (*((0,) * (2 - len(history))), *history, *tokens)
+        rows = [[((a * 7 + b * 3 + c) if col == 0 else (b * 5 + c)) + 32 * layer
+                 for col in range(2)] for a, b, c in zip(stream, stream[1:], stream[2:])]
+        return np.asarray(rows), np.asarray(tokens) != 3
+
+    layout = SimpleNamespace(layers=(0, 1), ngram_size=3, row_count=128, width=2, columns=2,
+                             hash_rows=hash_rows)
+    cfg = Hy4Config(layers=2, hidden=8, vocab=11, context=20, hc=2, eps=1e-4, hc_eps=1e-4,
+                    hc_magnitude=2., q_rank=4, kv_rank=4, qk=6, value=4, rope=2,
+                    rope_base=10000., swa_rope_base=8000., heads=(2, 1), window=3,
+                    sliding=(True, False), indexed=(False, True), index_heads=2,
+                    index_key=4, index_top_k=4, pool=2, dense_layers=1, dense_ff=5,
+                    shared=1, experts=4, top_k=2, expert_ff=6, latent=4,
+                    expert_scale=2., clamps=(2., 2.), engram=layout)
+    dense = {name: rng.uniform(-.2, .2, shape).astype(np.float32)
+             for name, shape in cfg.expected_shapes().items()}
+    for name, arr in dense.items():
+        if arr.ndim == 1 and 'norm' in name:
+            arr.fill(1.)
+    batch_projections = []
+
+    def linear(name, x, indices=None):
+        weights = dense[name]
+        if indices is None:
+            if x.ndim == 2:
+                batch_projections.append((name, len(x)))
+            return np.einsum('nk,...k->...n', weights, x)
+        indices = np.asarray(indices)
+        if indices.ndim == 2:
+            batch_projections.append((name, len(indices)))
+        return np.einsum('...gnk,...gk->...gn', weights[indices],
+                         x if x.ndim == indices.ndim + 1 else x[..., None, :])
+
+    weights = SimpleNamespace(embedding=lambda t: dense['token_embd.weight'][t],
+                              host=dense.__getitem__, optional_host=dense.get, linear=linear)
+    requested = []
+
+    def read_rows(ids, valid):
+        requested.extend(tuple(int(v) for v in pair) for pair in ids[valid])
+        return dense['per_layer_token_embd.weight'][ids] * valid[:, None, None]
+
+    engram = SimpleNamespace(read_rows=read_rows)
+    tokens = (1, 2, 3, 4, 5, 6, 7, 3, 8, 1, 2)
+    serial = Hy4Session(cfg, weights, engram, 16)
+    expected = [serial.step(t) for t in tokens]
+    expected_rows = sorted(requested)
+    requested.clear()
+    batch_projections.clear()
+    chunked = Hy4Session(cfg, weights, engram, 16)
+    for first, end in ((0, 2), (2, 5), (5, 9)):
+        np.testing.assert_array_equal(chunked.prefill_chunk(tokens[first:end]), expected[end - 1])
+    np.testing.assert_array_equal(chunked.step(tokens[9]), expected[9])
+    np.testing.assert_array_equal(chunked.step(tokens[10]), expected[10])
+    assert sorted(requested) == expected_rows
+    assert chunked.position == serial.position and chunked.history == serial.history
+    for actual, target in zip(chunked.keys, serial.keys, strict=True):
+        np.testing.assert_array_equal(actual[:len(tokens)], target[:len(tokens)])
+    for actual, target in zip(chunked.pools[1], serial.pools[1], strict=True):
+        np.testing.assert_array_equal(actual[:len(tokens) // cfg.pool], target[:len(tokens) // cfg.pool])
+    assert ('blk.0.attn_k_b.weight', 4) in batch_projections
+    assert ('blk.1.ffn_down_exps.weight', 4) in batch_projections
+
+    interrupted = Hy4Session(cfg, weights, engram, 16)
+    checks = 0
+
+    def cancel_mid_chunk():
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            raise TimeoutError('interrupted prefill')
+
+    with pytest.raises(TimeoutError, match='interrupted prefill'):
+        interrupted.prefill_chunk(tokens[:3], check=cancel_mid_chunk)
+    assert interrupted.position == 0 and interrupted.history == ()
+    with pytest.raises(RuntimeError, match='incomplete step'):
+        interrupted.step(tokens[0])
+
+
 def test_hy4_generator_keeps_prompt_history_and_stops_without_advancing(monkeypatch):
     from threading import RLock
 

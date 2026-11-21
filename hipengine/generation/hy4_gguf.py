@@ -118,9 +118,18 @@ class Hy4GGUFGenerator:
                                     generated_token_ids=(), prompt_tokens=len(ids))
         self.prepare()
         session = Hy4Session(self.model.config, self.weights, self.engram, needed)
-        for i, token in enumerate(ids):
-            raise_if_generation_deadline_expired(request)
-            logits = session.step(token, logits=i == len(ids) - 1)
+        chunk_rows = getattr(self.weights, "prefill_rows", 1)
+        if chunk_rows == 1:
+            for i, token in enumerate(ids):
+                raise_if_generation_deadline_expired(request)
+                logits = session.step(token, logits=i == len(ids) - 1)
+        else:
+            def check():
+                raise_if_generation_deadline_expired(request)
+
+            for start in range(0, len(ids), chunk_rows):
+                chunk = ids[start:start + chunk_rows]
+                logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
         state = RowSamplingState(
             prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row,
             stop_token_sequences=request.stop_token_sequences,

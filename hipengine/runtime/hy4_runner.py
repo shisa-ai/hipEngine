@@ -43,17 +43,59 @@ class Hy4Session:
             x = x + self._attention(i, y)[None, :] * post[:, None]
             y, post = self._mix(i, "ffn", x)
             x = x + self._feedforward(i, y)[None, :] * post[:, None]
-        result = None
-        if logits:
-            w = self.weights
-            pre = w.linear("output_hc_fn.weight", rms(x.reshape(-1), c.eps))
-            pre = sigmoid(pre * w.host("output_hc_scale.weight") + w.host("output_hc_base.weight")) + c.hc_eps
-            y = rms(np.sum(x * pre[:, None], axis=0), c.eps, w.host("output_norm.weight"))
-            result = w.linear("output.weight", y)
+        result = self._logits(x) if logits else None
         self.history = (*self.history, token)[-(c.engram.ngram_size - 1):]
         self.position += 1
         self.failed = False
         return result
+
+    def prefill_chunk(self, tokens, *, logits=True, check=None):
+        """Evaluate prompt rows layer-first, committing the cursor only on success."""
+        tokens = tuple(tokens)
+        if self.failed:
+            raise RuntimeError("Hy4 session cannot be reused after an incomplete step")
+        if not tokens or self.position + len(tokens) > self.capacity:
+            raise ValueError("Hy4 prefill chunk must be nonempty and fit the remaining context")
+        if any(not 0 <= t < self.cfg.vocab for t in tokens):
+            raise ValueError("Hy4 prefill chunk contains a token outside the vocabulary")
+        if len(tokens) == 1:
+            if check is not None:
+                check()
+            return self.step(tokens[0], logits=logits)
+        self.failed = True
+        c, w = self.cfg, self.weights
+        x = np.repeat(np.stack([w.embedding(t) for t in tokens])[:, None, :], c.hc, axis=1)
+        for i in range(c.layers):
+            if check is not None:
+                check()
+            if i in c.engram.layers:
+                ids, valid = c.engram.hash_rows(i, tokens, history=self.history)
+                if valid.any():
+                    p = f"blk.{i}.engram_"
+                    eps = float(np.finfo(np.float32).eps)
+                    rows = rms(self.engram.read_rows(ids, valid)[valid], eps, w.host(p + "lookup_norm.weight"))
+                    kv = w.linear(p + "kv.weight", rows.reshape(len(rows), -1)).reshape(-1, c.hc + 1, c.hidden)
+                    kv += w.host(p + "kv_b.weight")
+                    x[valid] += engram_delta(x[valid], kv, w.host(p + "gate.weight"),
+                                             w.host(p + "pre_gamma.weight"), w.host(p + "hc_scale.weight"))
+            y, post = self._mix(i, "attn", x)
+            x = x + self._attention_chunk(i, y)[:, None, :] * post[..., None]
+            y, post = self._mix(i, "ffn", x)
+            x = x + self._feedforward(i, y)[:, None, :] * post[..., None]
+        if check is not None:
+            check()
+        result = self._logits(x[-1]) if logits else None
+        self.history = (*self.history, *tokens)[-(c.engram.ngram_size - 1):]
+        self.position += len(tokens)
+        self.failed = False
+        return result
+
+    def _logits(self, x):
+        c, w = self.cfg, self.weights
+        pre = w.linear("output_hc_fn.weight", rms(x.reshape(-1), c.eps))
+        pre = sigmoid(pre * w.host("output_hc_scale.weight") + w.host("output_hc_base.weight")) + c.hc_eps
+        y = rms(np.sum(x * pre[:, None], axis=0), c.eps, w.host("output_norm.weight"))
+        return w.linear("output.weight", y)
 
     def _engram(self, i, x, token):
         cfg, w = self.cfg, self.weights
@@ -73,11 +115,12 @@ class Hy4Session:
         c, w = self.cfg, self.weights
         p = f"blk.{i}."
         name = p + f"hc_{site}_"
-        mixes = w.linear(name + "fn.weight", rms(x.reshape(-1), c.eps)).reshape(2, c.hc)
+        flat = x.reshape(*x.shape[:-2], c.hc * c.hidden)
+        mixes = w.linear(name + "fn.weight", rms(flat, c.eps)).reshape(*x.shape[:-2], 2, c.hc)
         gates = sigmoid(mixes * w.host(name + "scale.weight")[:, None] + w.host(name + "base.weight").reshape(2, c.hc))
-        pre = gates[0] + c.hc_eps
-        post = gates[1] * c.hc_magnitude + c.hc_eps
-        return rms(np.sum(x * pre[:, None], axis=0), c.eps, w.host(p + site + "_norm.weight")), post
+        pre = gates[..., 0, :] + c.hc_eps
+        post = gates[..., 1, :] * c.hc_magnitude + c.hc_eps
+        return rms(np.sum(x * pre[..., None], axis=-2), c.eps, w.host(p + site + "_norm.weight")), post
 
     def _attention(self, i, x):
         c, w, pos = self.cfg, self.weights, self.position
@@ -105,25 +148,78 @@ class Hy4Session:
         out = w.linear(p + "attn_output.weight", v * gate)
         return rms(out, c.eps, w.host(p + "post_attention_norm.weight"))
 
-    def _update_indexer(self, i, x, qr, pos, base):
+    def _attention_chunk(self, i, x):
+        c, w = self.cfg, self.weights
+        p = f"blk.{i}."
+        heads = c.heads[i]
+        base = c.swa_rope_base if c.sliding[i] else c.rope_base
+        positions = np.arange(self.position, self.position + len(x))
+        ids = np.broadcast_to(np.arange(heads), (len(x), heads))
+        qr = rms(w.linear(p + "attn_q_a.weight", x), c.eps, w.host(p + "attn_q_a_norm.weight"))
+        q = w.linear(p + "attn_q_b.weight", qr).reshape(len(x), heads, c.qk)
+        q_nope = w.linear(p + "attn_k_b.weight", q[..., :-c.rope], ids)
+        query = np.concatenate((q_nope, rope(q[..., -c.rope:], positions[:, None], base)), axis=-1)
+        kv = w.linear(p + "attn_kv_a_mqa.weight", x)
+        latent = rms(kv[:, :c.kv_rank], c.eps, w.host(p + "attn_kv_a_norm.weight"))
+        kr = rope(kv[:, c.kv_rank:], positions, base)
+        index = self._indexer_operands(i, x, qr, positions, base) if i in self.pools else None
+        keys = self.keys[i]
+        sinks = w.host(p + "attn_sinks.weight")
+        scale = np.float32(1 / np.sqrt(c.qk))
+        v = np.empty((len(x), heads, c.kv_rank), dtype=np.float32)
+        # Update each ring slot and pool in causal order before its attention.
+        for j, pos in enumerate(positions):
+            row = keys[pos % len(keys)]
+            row[:c.kv_rank], row[c.kv_rank:] = latent[j], kr[j]
+            active = keys[:pos + 1]
+            if index is not None:
+                values, gates, first, queries, weights = index
+                iq, iw = (queries[j - first], weights[j - first]) if j >= first else (None, None)
+                active = keys[self._indexer_select(i, int(pos), base, values[j], gates[j], iq, iw)]
+            v[j] = mla_attend(query[j], active, active[:, :c.kv_rank], sinks, scale)
+        v = w.linear(p + "attn_v_b.weight", v, ids).reshape(len(x), -1)
+        gate = sigmoid(w.linear(p + "attn_gate.weight", x))
+        return rms(w.linear(p + "attn_output.weight", v * gate), c.eps, w.host(p + "post_attention_norm.weight"))
+
+    def _indexer_operands(self, i, x, qr, positions, base):
+        c, w = self.cfg, self.weights
+        p = f"blk.{i}."
+        k = rms(w.linear(p + "indexer.attn_k.weight", x), c.eps, w.host(p + "indexer.k_norm.weight"))
+        values = w.linear(p + "indexer_compressor_value.weight", k)
+        gates = w.linear(p + "indexer_compressor_gate.weight", k)
+        first_sparse = max(0, c.index_top_k - int(positions[0]))
+        iq = iw = None
+        if first_sparse < len(x):
+            iq = w.linear(p + "indexer.attn_q_b.weight", qr[first_sparse:]).reshape(-1, c.index_heads, c.index_key)
+            iq[..., -c.rope:] = rope(iq[..., -c.rope:], positions[first_sparse:, None], base)
+            iw = w.linear(p + "indexer.proj.weight", x[first_sparse:]) * np.float32(1 / np.sqrt(c.index_key * c.index_heads))
+        return values, gates, first_sparse, iq, iw
+
+    def _indexer_select(self, i, pos, base, value, gate, query, weights):
         c, w = self.cfg, self.weights
         p = f"blk.{i}."
         pools, values, gates = self.pools[i]
         group, slot = divmod(pos, c.pool)
-        k = rms(w.linear(p + "indexer.attn_k.weight", x), c.eps, w.host(p + "indexer.k_norm.weight"))
-        values[slot] = w.linear(p + "indexer_compressor_value.weight", k)
-        gates[slot] = w.linear(p + "indexer_compressor_gate.weight", k)
+        values[slot], gates[slot] = value, gate
         if slot == c.pool - 1:
             pooled = pool_key(values, gates, w.host(p + "indexer_compressor_ape.weight"),
                               w.host(p + "indexer_compressor_norm.weight"), c.eps)
             pooled[-c.rope:] = rope(pooled[-c.rope:], group * c.pool, base)
             pools[group] = pooled
-        if group <= c.index_top_k // c.pool - 1:
-            return slice(0, pos + 1)
-        iq = w.linear(p + "indexer.attn_q_b.weight", qr).reshape(c.index_heads, c.index_key)
-        iq[:, -c.rope:] = rope(iq[:, -c.rope:], pos, base)
-        iw = w.linear(p + "indexer.proj.weight", x) * np.float32(1 / np.sqrt(c.index_key * c.index_heads))
-        return selected_positions(pos, c.pool, c.index_top_k, pools, iq, iw)
+        return selected_positions(pos, c.pool, c.index_top_k, pools, query, weights)
+
+    def _update_indexer(self, i, x, qr, pos, base):
+        c, w = self.cfg, self.weights
+        p = f"blk.{i}."
+        k = rms(w.linear(p + "indexer.attn_k.weight", x), c.eps, w.host(p + "indexer.k_norm.weight"))
+        v = w.linear(p + "indexer_compressor_value.weight", k)
+        g = w.linear(p + "indexer_compressor_gate.weight", k)
+        iq = iw = None
+        if pos >= c.index_top_k:
+            iq = w.linear(p + "indexer.attn_q_b.weight", qr).reshape(c.index_heads, c.index_key)
+            iq[:, -c.rope:] = rope(iq[:, -c.rope:], pos, base)
+            iw = w.linear(p + "indexer.proj.weight", x) * np.float32(1 / np.sqrt(c.index_key * c.index_heads))
+        return self._indexer_select(i, pos, base, v, g, iq, iw)
 
     def _feedforward(self, i, x):
         c, w = self.cfg, self.weights
@@ -138,11 +234,15 @@ class Hy4Session:
             out = ffn("")
         else:
             logits = w.linear(p + "ffn_gate_inp.weight", x)
-            ids, weights = select_experts(logits, w.optional_host(p + "exp_probs_b.bias", 0), c.top_k, c.expert_scale)
+            bias = w.optional_host(p + "exp_probs_b.bias", 0)
+            if x.ndim == 1:
+                ids, weights = select_experts(logits, bias, c.top_k, c.expert_scale)
+            else:
+                ids, weights = map(np.stack, zip(*(select_experts(row, bias, c.top_k, c.expert_scale) for row in logits)))
             z = w.linear(p + "ffn_routed_down.weight", x)
             limit = c.clamps[i]
             gate = np.minimum(w.linear(p + "ffn_gate_exps.weight", z, ids), limit)
             up = np.clip(w.linear(p + "ffn_up_exps.weight", z, ids), -limit, limit)
             y = w.linear(p + "ffn_down_exps.weight", gate * sigmoid(gate) * up, ids)
-            out = w.linear(p + "ffn_routed_up.weight", np.sum(y * weights[:, None], axis=0)) + ffn("_shexp")
+            out = w.linear(p + "ffn_routed_up.weight", np.sum(y * weights[..., None], axis=-2)) + ffn("_shexp")
         return rms(out, c.eps, w.host(p + "post_ffw_norm.weight"))

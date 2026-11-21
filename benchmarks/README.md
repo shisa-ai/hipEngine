@@ -10,6 +10,17 @@ projections raised decode from **3.01–3.04 to 3.49–3.53 tok/s** for two
 full-vocabulary logits and token IDs. The model uses SSD-backed Engram, FP32
 latent KV, one request, and no speculation.
 
+With grouping held constant, 32-token prompt chunks improved prefill in all
+four 65- and 257-token cases (two prompts, two repeats, eight decode
+transitions per request). Full logits and generated IDs matched within each
+case. Decode medians were 0.7–1.2% lower in this short run; the decode schedule
+was unchanged. [Exact paired results](results/2026-11-21-gfx1151-hy4-chunk-prefill-diagnostic.json).
+
+| Prompt tokens | Serial prefill (tok/s) | Chunked prefill (tok/s) |
+| ---: | ---: | ---: |
+| 65 | 3.50–3.52 | 4.37 |
+| 257 | 3.38–3.42 | 4.13–4.22 |
+
 The separate same-file screen at 512 input tokens put the original hipEngine
 route at **2.89–2.90 prefill / 2.66–2.67 decode tok/s** and llama.cpp at
 **245–249 / 11.02–11.15 tok/s**. That screen used two prompts, one run each,

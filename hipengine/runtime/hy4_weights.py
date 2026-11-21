@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 from contextlib import ExitStack
-from math import prod
 
 import numpy as np
 
@@ -27,6 +26,8 @@ _LINEAR_KEYS = {
 _COPY_BYTES = 8 << 20
 _ARENA_BYTES = 64 << 20
 _ALIGNMENT = 4096
+# Bound intermediate activations and selected rows on both the host and device.
+HY4_PREFILL_ROWS = 32
 
 
 def _align(size: int) -> int:
@@ -63,6 +64,8 @@ def _is_device_linear(tensor) -> bool:
 
 class Hy4Weights:
     """Own the HIP allocations; never map or upload the Engram table."""
+
+    prefill_rows = HY4_PREFILL_ROWS
 
     def __init__(self, model: Hy4ModelMap, backend: str):
         load_backend_kernel_package(backend)
@@ -105,8 +108,10 @@ class Hy4Weights:
                            cfg.dense_ff, cfg.expert_ff * cfg.shared, (cfg.hc + 1) * cfg.hidden,
                            cfg.index_heads * cfg.index_key, cfg.top_k * cfg.latent, 2 * cfg.hc,
                            cfg.top_k * cfg.expert_ff, cfg.experts)
-        self._max_selected = max(max_heads, cfg.top_k)
+        self._max_selected = max(max_heads, cfg.top_k) * HY4_PREFILL_ROWS
         selected_bytes = 8 * self._max_selected if self._selected else 0
+        input_count *= HY4_PREFILL_ROWS
+        output_count *= HY4_PREFILL_ROWS
         scratch_bytes = _align(4 * input_count) + _align(4 * output_count) + _align(selected_bytes)
         required = self.resident_bytes + scratch_bytes
         free, _ = self.runtime.mem_get_info()
@@ -191,45 +196,58 @@ class Hy4Weights:
         return dequantize_gguf_data(np.frombuffer(data, dtype=numpy_storage_dtype(tensor.ggml_type)), tensor.ggml_type)
 
     def linear(self, name: str, x: np.ndarray, indices=None) -> np.ndarray:
-        """Multiply one activation or one activation per selected rank-3 slice."""
+        """Multiply dense rows or selected slices in token-major order."""
         if self._closed:
             raise RuntimeError("Hy4 weights are closed")
         if name in self._host:
             mat = self._host[name]
             if indices is not None:
-                act = np.broadcast_to(x, (len(indices), mat.shape[-1]))
-                return np.einsum("ijk,ik->ij", mat[indices], act)
-            return np.einsum("ij,j->i", mat, x)
+                ids = np.asarray(indices)
+                if x.ndim == ids.ndim:
+                    x = x[..., None, :]
+                return np.einsum("...ijk,...ik->...ij", mat[ids], x)
+            return np.einsum("ij,...j->...i", mat, x)
         ptr, shape, qtype, size = self._device[name]
         n, k = shape[-2:]
         x = np.ascontiguousarray(x, dtype=np.float32)
-        count = len(indices) if indices is not None else 1
-        if x.shape != (k,) and (indices is None or x.shape != (count, k)):
-            raise ValueError(f"Hy4 linear {name} has incompatible activation shape {x.shape}")
-        if indices is None and len(shape) != 2:
-            raise ValueError(f"Hy4 linear {name} needs selected slice indices")
-        if indices is not None and (len(shape) != 3 or not count or min(indices) < 0 or max(indices) >= shape[0]):
-            raise ValueError(f"Hy4 linear {name} has invalid slice indices")
+        if indices is None:
+            if len(shape) != 2:
+                raise ValueError(f"Hy4 linear {name} needs selected slice indices")
+            if x.ndim not in (1, 2) or x.shape[-1] != k or not x.size:
+                raise ValueError(f"Hy4 linear {name} has incompatible activation shape {x.shape}")
+            out_shape = (*x.shape[:-1], n)
+            count = x.size // k
+            x_rows = count
+        else:
+            ids = np.asarray(indices)
+            if (len(shape) != 3 or ids.ndim not in (1, 2) or not ids.size
+                    or ids.dtype.kind not in 'iu' or ids.min() < 0 or ids.max() >= shape[0]):
+                raise ValueError(f"Hy4 linear {name} has invalid slice indices")
+            if x.shape not in ((*ids.shape[:-1], k), (*ids.shape, k)):
+                raise ValueError(f"Hy4 linear {name} has incompatible activation shape {x.shape}")
+            count, x_rows = ids.size, x.size // k
+            out_shape = (*ids.shape, n)
         if x.size > self._max_input or count * n > self._max_output:
             raise ValueError(f"Hy4 linear {name} exceeds the planned input or output scratch")
-        result = np.empty((count, n), dtype=np.float32)
+        result = np.empty(out_shape, dtype=np.float32)
         self.runtime.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
         launch = self._launch[qtype]
         kw = {"runtime": self.runtime, "library": self._libraries[qtype]}
         if indices is None:
-            launch(self._input, ptr, self._output, 1, k, n, **kw)
+            launch(self._input, ptr, self._output, count, k, n, **kw)
         elif count <= self._max_selected and qtype in self._selected:
-            selected = np.ascontiguousarray(indices, dtype=np.int64)
+            selected = np.ascontiguousarray(ids, dtype=np.int64)
             self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
             self._selected[qtype](self._input, self._indices, ptr, self._output,
-                                  1 if x.ndim == 1 else count, count, shape[0], k, n, **kw)
+                                  x_rows, count, shape[0], k, n, **kw)
         else:
-            stride = size // prod(shape[:-2])
-            for row, idx in enumerate(indices):
-                x_ptr = self._input if x.ndim == 1 else self._input + row * k * 4
+            stride = size // shape[0]
+            lanes = count // x_rows
+            for row, idx in enumerate(ids.flat):
+                x_ptr = self._input + (row // lanes) * k * 4
                 launch(x_ptr, ptr + int(idx) * stride, self._output + row * n * 4, 1, k, n, **kw)
         self.runtime.memcpy(result.ctypes.data, self._output, result.nbytes, MemcpyKind.DEVICE_TO_HOST)
-        return result[0] if indices is None else result
+        return result
 
     def close(self) -> None:
         if not self._closed:

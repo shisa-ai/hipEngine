@@ -13,9 +13,10 @@ def sigmoid(x: np.ndarray) -> np.ndarray:
     return np.where(x >= 0, 1 / (1 + z), z / (1 + z))
 
 
-def rope(x: np.ndarray, position: int, base: float) -> np.ndarray:
+def rope(x: np.ndarray, position: int | np.ndarray, base: float) -> np.ndarray:
     """Apply adjacent-pair text RoPE to the final axis."""
-    angle = position * np.power(base, -np.arange(0, x.shape[-1], 2, dtype=np.float64) / x.shape[-1])
+    angles_per_position = np.power(base, -np.arange(0, x.shape[-1], 2, dtype=np.float64) / x.shape[-1])
+    angle = np.asarray(position)[..., None] * angles_per_position
     c, s = np.cos(angle).astype(np.float32), np.sin(angle).astype(np.float32)
     a, b = x[..., ::2], x[..., 1::2]
     out = np.empty_like(x)
@@ -26,10 +27,10 @@ def rope(x: np.ndarray, position: int, base: float) -> np.ndarray:
 
 def engram_delta(streams, projected, gate_weight, gamma, hc_scale):
     eps = float(np.finfo(np.float32).eps)
-    keys, value = projected[:-1], projected[-1]
-    dot = (rms(streams, eps) * rms(keys, eps) * gate_weight).sum(-1) / np.float32(np.sqrt(value.size))
+    keys, value = projected[..., :-1, :], projected[..., -1, :]
+    dot = (rms(streams, eps) * rms(keys, eps) * gate_weight).sum(-1) / np.float32(np.sqrt(value.shape[-1]))
     gate = sigmoid(np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot))
-    return rms(value, eps, gamma) * (gate[:, None] + hc_scale)
+    return rms(value, eps, gamma)[..., None, :] * (gate[..., None] + hc_scale)
 
 
 def select_experts(logits, bias, k, scale):

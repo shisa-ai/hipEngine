@@ -507,11 +507,11 @@ finally:
     llm.close()
 ```
 
-This route uses serial autoregressive text inference with FP32 latent KV.
-Engram offload does not offload the expert weights. Greedy output is not
-necessarily identical to llama.cpp: the two runtimes use different projection
-arithmetic. The implementation does not include batched prefill, speculative
-drafting, vision, or tool-call serving.
+This route processes one prompt at a time in chunks of up to 32 tokens, then
+decodes one token at a time. Both phases use FP32 latent KV. Engram offload does
+not offload the expert weights. Greedy output is not necessarily identical to
+llama.cpp: the two runtimes use different projection arithmetic. The
+implementation does not include speculative drafting, vision, or tool-call serving.
 
 ## Endpoints
 

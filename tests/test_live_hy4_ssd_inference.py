@@ -55,7 +55,7 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model):
         (out,) = llm.generate_detailed(prompt, SamplingParams(max_tokens=2, temperature=0))
         assert out.generated_token_ids == (5586, 23990)
         assert out.finish_details.sampler_mode == "greedy_fast"
-        assert len(offsets) == 6 * 4 * 16
+        assert 0 < len(offsets) <= 6 * 4 * 16
     finally:
         llm.close()
 
@@ -67,24 +67,48 @@ def test_hy4_nace_crosses_sliding_and_sparse_boundaries(hy4_model, monkeypatch):
     observed = {}
     wrapped = set()
     sparse = set()
-    step, attention, indexer = Hy4Session.step, Hy4Session._attention, Hy4Session._update_indexer
+    step, prefill = Hy4Session.step, Hy4Session.prefill_chunk
+    attention, attention_chunk = Hy4Session._attention, Hy4Session._attention_chunk
+    indexer, select = Hy4Session._update_indexer, Hy4Session._indexer_select
+    bulk_widths = []
+
+    def record(pos, out):
+        if pos in checkpoints:
+            assert np.isfinite(out).all()
+            observed[pos] = int(out.argmax())
 
     def check_step(self, token, *, logits=True):
         pos = self.position
         out = step(self, token, logits=logits or pos in checkpoints)
-        if pos in checkpoints:
-            assert np.isfinite(out).all()
-            observed[pos] = int(out.argmax())
+        record(pos, out)
         return out if logits else None
 
-    def check_attention(self, layer, x):
-        if self.cfg.sliding[layer] and self.position >= self.cfg.window:
+    def check_prefill(self, tokens, *, logits=True, check=None):
+        start = self.position
+        end = start + len(tokens)
+        cuts = sorted({pos + 1 for pos in checkpoints if start <= pos < end} | {end})
+        bulk_widths.append(len(tokens))
+        for stop in cuts:
+            pos = self.position
+            out = prefill(self, tokens[pos - start:stop - start],
+                          logits=stop - 1 in checkpoints or (stop == end and logits), check=check)
+            record(stop - 1, out)
+        return out if logits else None
+
+    def check_window(self, layer, rows):
+        if self.cfg.sliding[layer] and self.position + rows > self.cfg.window:
             assert len(self.keys[layer]) == self.cfg.window
             wrapped.add(layer)
+
+    def check_attention(self, layer, x):
+        check_window(self, layer, 1)
         return attention(self, layer, x)
 
-    def check_indexer(self, layer, x, qr, pos, base):
-        active = indexer(self, layer, x, qr, pos, base)
+    def check_attention_chunk(self, layer, x):
+        check_window(self, layer, len(x))
+        return attention_chunk(self, layer, x)
+
+    def check_indices(self, layer, pos, active):
         if not isinstance(active, slice):
             assert len(active) <= self.cfg.index_top_k
             assert np.unique(active).size == active.size
@@ -92,9 +116,18 @@ def test_hy4_nace_crosses_sliding_and_sparse_boundaries(hy4_model, monkeypatch):
             sparse.add(layer)
         return active
 
+    def check_indexer(self, layer, x, qr, pos, base):
+        return check_indices(self, layer, pos, indexer(self, layer, x, qr, pos, base))
+
+    def check_select(self, layer, pos, base, *operands):
+        return check_indices(self, layer, pos, select(self, layer, pos, base, *operands))
+
     monkeypatch.setattr(Hy4Session, "step", check_step)
+    monkeypatch.setattr(Hy4Session, "prefill_chunk", check_prefill)
     monkeypatch.setattr(Hy4Session, "_attention", check_attention)
+    monkeypatch.setattr(Hy4Session, "_attention_chunk", check_attention_chunk)
     monkeypatch.setattr(Hy4Session, "_update_indexer", check_indexer)
+    monkeypatch.setattr(Hy4Session, "_indexer_select", check_select)
     llm = LLM(path, backend="hip_gfx1151", max_sequence_length=2304)
     try:
         sentence = ("A lantern lit the path from the river to the old stone bridge. "
@@ -109,6 +142,18 @@ def test_hy4_nace_crosses_sliding_and_sparse_boundaries(hy4_model, monkeypatch):
         assert out.prompt_tokens == len(ids)
         assert len(out.generated_token_ids) == 3
         assert out.finish_details.sampler_mode == "greedy_fast"
-        assert len(offsets) == (len(ids) + 2) * 4 * 16
+        assert sum(bulk_widths) == len(ids) and max(bulk_widths) > 1
+        # Chunked lookups may deduplicate rows, but must cover the same offsets
+        # as serial execution, including the transition into decode.
+        g = llm._get_text_generator()
+        layout = g.model.config.engram
+        sequence = (*ids, *out.generated_token_ids[:-1])
+        base = g.engram.tensor.data_offset
+        expected = set()
+        for layer in layout.layers:
+            rows, valid = layout.hash_rows(layer, sequence)
+            expected.update(base + 54 * int(row) for row in np.unique(rows[valid]))
+        assert set(offsets) == expected
+        assert len(expected) <= len(offsets) <= len(sequence) * layout.columns * len(layout.layers)
     finally:
         llm.close()

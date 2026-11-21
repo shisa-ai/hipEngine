@@ -1,7 +1,10 @@
+import hashlib
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
+from scripts import hy4_ar_bench
 from scripts.hy4_ar_bench import checked_output, completion_row, make_cases
 
 
@@ -25,6 +28,54 @@ def test_hy4_bench_exact_ab_requires_logits_and_output_identity():
         checked_output([original, dict(scalar, output_ids=[2])], True)
     with pytest.raises(ValueError, match='missing'):
         checked_output([dict(original, logits_sha256=None)], True)
+
+
+def test_hy4_bench_hashes_singleton_chunk_tail_once(monkeypatch):
+    weights = SimpleNamespace(prefill_rows=1)
+    rows = np.arange(6, dtype=np.float32).reshape(2, 3)
+
+    class Session:
+        position = 0
+
+        def step(self, token, *, logits=True):
+            self.position += 1
+            return self._logits(rows[token]) if logits else None
+
+        def _logits(self, row):
+            return row
+
+        def prefill_chunk(self, prompt, *, logits=True):
+            if len(prompt) == 1:
+                return self.step(prompt[0], logits=logits)
+            self.position += len(prompt)
+            return self._logits(rows[prompt[-1]]) if logits else None
+
+    def generate(prompt, _params):
+        session = Session()
+        width = weights.prefill_rows
+        for offset in range(0, len(prompt), width):
+            chunk = prompt[offset:offset + width]
+            last = offset + len(chunk) == len(prompt)
+            if width == 1:
+                session.step(chunk[0], logits=last)
+            else:
+                session.prefill_chunk(chunk, logits=last)
+        session.step(1)
+        return (SimpleNamespace(prompt_tokens=len(prompt), generated_token_ids=(1, 2),
+                                finish_details=SimpleNamespace(sampler_mode='greedy_fast')),)
+
+    llm = SimpleNamespace(prepare=lambda: None, close=lambda: None, generate_detailed=generate,
+                          _get_text_generator=lambda: SimpleNamespace(weights=weights))
+    original = Session._logits
+    monkeypatch.setattr(hy4_ar_bench, 'Hy4Session', Session)
+    monkeypatch.setattr(hy4_ar_bench, 'LLM', lambda *args, **kwargs: llm)
+    monkeypatch.setattr(hy4_ar_bench, 'HY4_PREFILL_ROWS', 2)
+    with hy4_ar_bench.native(SimpleNamespace(model=None, context=8, engine='prefill-ab')) as run:
+        serial = run([0, 0, 0], 2, 'serial')
+        chunked = run([0, 0, 0], 2, 'chunked')
+    assert serial['prefill_rows'] == 1 and chunked['prefill_rows'] == 2
+    assert serial['logits_sha256'] == chunked['logits_sha256'] == hashlib.sha256(rows.tobytes()).hexdigest()
+    assert Session._logits is original
 
 
 def test_hy4_bench_constructs_exact_length_token_prefixes(tmp_path):

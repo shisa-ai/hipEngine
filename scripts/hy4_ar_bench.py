@@ -25,6 +25,7 @@ from hipengine import LLM, SamplingParams  # noqa: E402
 from hipengine.loading.gguf import scan_gguf  # noqa: E402
 from hipengine.loading.hy4_gguf import hy4_shards  # noqa: E402
 from hipengine.runtime.hy4_runner import Hy4Session  # noqa: E402
+from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS  # noqa: E402
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer  # noqa: E402
 from hipengine.util.amdgpu_vram import VramSampler, select_card  # noqa: E402
 
@@ -67,21 +68,24 @@ def make_cases(tokenizer, fixture, depths, names):
 @contextmanager
 def native(args):
     llm = LLM(args.model, backend='hip_gfx1151', max_sequence_length=args.context, max_active_requests=1)
-    arm = 'grouped' if args.engine == 'ab' else 'default'
     position = first_decode = None
     digest = None
-    original = Hy4Session.step
+    original_step, original_logits = Hy4Session.step, Hy4Session._logits
 
     def step(self, token, *, logits=True):
         nonlocal first_decode
         if self.position == position:
             first_decode = time.perf_counter()
-        result = original(self, token, logits=logits)
-        if digest is not None and logits:
+        return original_step(self, token, logits=logits)
+
+    def logits(self, x):
+        # Observe each actual output projection once, including singleton tails.
+        result = original_logits(self, x)
+        if digest is not None:
             digest.update(memoryview(result).cast('B'))
         return result
 
-    Hy4Session.step = step
+    Hy4Session.step, Hy4Session._logits = step, logits
     try:
         llm.prepare()
         weights = llm._get_text_generator().weights
@@ -89,14 +93,17 @@ def native(args):
         if args.engine == 'ab' and not grouped:
             raise RuntimeError('A/B requires both the selected GEMV path and the independent fallback')
 
-        def call(prompt, outputs, mode=arm):
+        def call(prompt, outputs, mode):
             nonlocal first_decode, position, digest
             if args.engine == 'ab':
+                weights.prefill_rows = 1  # Isolate projection grouping from prompt chunking.
                 weights._selected = grouped if mode == 'grouped' else {}
+            elif args.engine == 'prefill-ab':
+                weights.prefill_rows = 1 if mode == 'serial' else HY4_PREFILL_ROWS
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.
-            digest = hashlib.sha256() if args.engine == 'ab' else None
+            digest = hashlib.sha256() if args.engine in ('ab', 'prefill-ab') else None
             start = time.perf_counter()
             result, = llm.generate_detailed(prompt, SamplingParams(
                 max_tokens=outputs, temperature=0, seed=12345, ignore_eos=True,
@@ -109,11 +116,12 @@ def native(args):
             return dict(output_ids=list(result.generated_token_ids), prefill_s=first_decode - start,
                         decode_s=end - first_decode, wall_s=end - start,
                         logits_sha256=digest.hexdigest() if digest is not None else None,
+                        prefill_rows=weights.prefill_rows,
                         selected_codecs=sorted(q.name for q in getattr(weights, '_selected', {})))
 
         yield call
     finally:
-        Hy4Session.step = original
+        Hy4Session.step, Hy4Session._logits = original_step, original_logits
         llm.close()
 
 
@@ -180,7 +188,7 @@ def file_sha256(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--engine', choices=('hipengine', 'llama.cpp', 'ab'), required=True)
+    parser.add_argument('--engine', choices=('hipengine', 'llama.cpp', 'ab', 'prefill-ab'), required=True)
     parser.add_argument('--model', type=Path, required=True, help='first GGUF shard')
     parser.add_argument('--llama-server', type=Path)
     parser.add_argument('--llama-source-revision')
@@ -202,7 +210,8 @@ def main():
     if (args.repeats < 1 or args.outputs < 2 or args.batch < 1 or not depths or min(depths) < 1
             or len(set(depths)) != len(depths) or max(depths) + args.outputs > args.context):
         parser.error('require unique positive depths, positive batch/repeats and context >= depth + outputs >= 3')
-    if args.engine == 'ab' and args.repeats % 2:
+    compare_arms = args.engine in ('ab', 'prefill-ab')
+    if compare_arms and args.repeats % 2:
         parser.error('A/B requires even repeats to balance order')
     command = None
     if args.engine == 'llama.cpp':
@@ -216,7 +225,8 @@ def main():
     info = scan_gguf(args.model)
     cases = make_cases(Hy4GGUFTokenizer.from_gguf_info(info), args.prompts, depths,
                        set(filter(None, args.cases.split(','))))
-    arms = ('independent', 'grouped') if args.engine == 'ab' else ('default',)
+    arms = {'ab': ('independent', 'grouped'),
+            'prefill-ab': ('serial', 'chunked')}.get(args.engine, ('default',))
     shards = [dict(path=str(p.path), size=p.path.stat().st_size,
                    sha256=file_sha256(p.path) if args.hash_model else None)
               for p in hy4_shards(args.model, info)]
@@ -266,7 +276,7 @@ def main():
                                        decode_tok_s=(args.outputs - 1) / row['decode_s'])
                             artifact['rows'].append(row)
                             save()
-                checked_output(artifact['rows'], args.engine == 'ab')
+                checked_output(artifact['rows'], compare_arms)
             artifact['status'] = 'complete'
         except Exception as exc:
             artifact.update(status='failed', error=repr(exc))

@@ -1341,8 +1341,10 @@ allocations for raw quantized linears, while `hipengine/loading/hy4_engram.py`
 reads only selected n-gram rows from the original table. The operating system
 may cache those pages; no full-table mapping, repack, or upload is needed.
 `hipengine/runtime/hy4_runner.py` owns each request's token history, latent
-attention cache, and compressed indexer pools. It composes existing registered
-linears with scalar host math; it does not add a new attention kernel ABI.
+attention cache, and compressed indexer pools. Prompt chunks share layer
+projection launches while writing the latent cache and updating the indexer
+in token order. Decode still advances a single token per step. The runner
+composes registered linears with host attention; it adds no attention kernel ABI.
 
 ### PARO packed-prefill execution boundary
 
