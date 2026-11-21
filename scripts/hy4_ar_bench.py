@@ -34,7 +34,8 @@ AB_ARMS = {'ab': ('independent', 'grouped'),
            'prefill-ab': ('serial', 'chunked'),
            'dense-ab': ('scalar', 'tiled'),
            'selected-ab': ('grouped', 'pack8'),
-           'wavecol-ab': ('pack8', 'wavecol')}
+           'wavecol-ab': ('pack8', 'wavecol'),
+           'selected-pair-ab': ('separate', 'paired')}
 
 
 def completion_row(response, prompt, outputs):
@@ -117,6 +118,14 @@ def native(args):
                                   variant='selected_wavecol_gemv_f32_f32_out')
                 wavecol_tiles = {**pack8_tiles, Q.Q4_K: wavecol}
 
+        if args.engine == 'selected-pair-ab':
+            if not grouped:
+                raise RuntimeError('Selected pair A/B requires grouped selected projections')
+            paired = weights.selected_pair
+
+            def separate(first, second, x, indices):
+                return weights.linear(first, x, indices), weights.linear(second, x, indices)
+
         def call(prompt, outputs, mode):
             nonlocal first_decode, position, digest
             if args.engine == 'ab':
@@ -131,6 +140,8 @@ def native(args):
                 weights._selected_tiles = pack8_tiles if mode == 'pack8' else {}
             elif args.engine == 'wavecol-ab':
                 weights._selected_tiles = wavecol_tiles if mode == 'wavecol' else pack8_tiles
+            elif args.engine == 'selected-pair-ab':
+                weights.selected_pair = paired if mode == 'paired' else separate
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.

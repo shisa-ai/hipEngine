@@ -224,6 +224,45 @@ class Hy4Weights:
                 return tile[1]
         return self._launch[qtype]
 
+    def _selected_geometry(self, name, shape, x, ids):
+        n, k = shape[-2:]
+        if (len(shape) != 3 or ids.ndim not in (1, 2) or not ids.size
+                or ids.dtype.kind not in 'iu' or ids.min() < 0 or ids.max() >= shape[0]):
+            raise ValueError(f"Hy4 linear {name} has invalid slice indices")
+        if x.shape not in ((*ids.shape[:-1], k), (*ids.shape, k)):
+            raise ValueError(f"Hy4 linear {name} has incompatible activation shape {x.shape}")
+        return ids.size, x.size // k
+
+    def _selected_launch(self, qtype, n):
+        tile = self._selected_tiles.get(qtype) if n % 8 == 0 else None
+        return tile or self._selected[qtype]
+
+    def selected_pair(self, first, second, x, indices):
+        """Project two expert tensors using the same staged activations and routes."""
+        if self._closed:
+            raise RuntimeError("Hy4 weights are closed")
+        a, b = self._device.get(first), self._device.get(second)
+        if a is not None and b is not None and a[1:3] == b[1:3]:
+            ptr_a, shape, qtype, _ = a
+            n, k = shape[-2:]
+            if qtype in self._selected:
+                x = np.ascontiguousarray(x, dtype=np.float32)
+                ids = np.asarray(indices)
+                count, x_rows = self._selected_geometry(first, shape, x, ids)
+                if x.size <= self._max_input and count <= self._max_selected and 2 * count * n <= self._max_output:
+                    selected = np.ascontiguousarray(ids, dtype=np.int64)
+                    result = np.empty((2, *ids.shape, n), dtype=np.float32)
+                    self.runtime.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    launch = self._selected_launch(qtype, n)
+                    kw = {"runtime": self.runtime, "library": self._libraries[qtype]}
+                    for i, ptr in enumerate((ptr_a, b[0])):
+                        launch(self._input, self._indices, ptr, self._output + i * count * n * 4,
+                               x_rows, count, shape[0], k, n, **kw)
+                    self.runtime.memcpy(result.ctypes.data, self._output, result.nbytes, MemcpyKind.DEVICE_TO_HOST)
+                    return result[0], result[1]
+        return self.linear(first, x, indices), self.linear(second, x, indices)
+
     def linear(self, name: str, x: np.ndarray, indices=None) -> np.ndarray:
         """Multiply dense rows or selected slices in token-major order."""
         if self._closed:
@@ -249,12 +288,7 @@ class Hy4Weights:
             x_rows = count
         else:
             ids = np.asarray(indices)
-            if (len(shape) != 3 or ids.ndim not in (1, 2) or not ids.size
-                    or ids.dtype.kind not in 'iu' or ids.min() < 0 or ids.max() >= shape[0]):
-                raise ValueError(f"Hy4 linear {name} has invalid slice indices")
-            if x.shape not in ((*ids.shape[:-1], k), (*ids.shape, k)):
-                raise ValueError(f"Hy4 linear {name} has incompatible activation shape {x.shape}")
-            count, x_rows = ids.size, x.size // k
+            count, x_rows = self._selected_geometry(name, shape, x, ids)
             out_shape = (*ids.shape, n)
         if x.size > self._max_input or count * n > self._max_output:
             raise ValueError(f"Hy4 linear {name} exceeds the planned input or output scratch")
@@ -266,9 +300,8 @@ class Hy4Weights:
         elif count <= self._max_selected and qtype in self._selected:
             selected = np.ascontiguousarray(ids, dtype=np.int64)
             self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
-            launch = self._selected_tiles.get(qtype) if n % 8 == 0 else None
-            (launch or self._selected[qtype])(self._input, self._indices, ptr, self._output,
-                                              x_rows, count, shape[0], k, n, **kw)
+            self._selected_launch(qtype, n)(self._input, self._indices, ptr, self._output,
+                                             x_rows, count, shape[0], k, n, **kw)
         else:
             launch = self._launch[qtype]
             stride = size // shape[0]

@@ -81,6 +81,50 @@ def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
     assert weights._dense_launch(Q.Q8_0, 32, 3072, 8192) == 'scalar-q8'
 
 
+def test_hy4_paired_selected_projections_share_transfers():
+    import ctypes
+
+    from hipengine.core.runtime import MemcpyKind
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    calls = []
+    scratch = np.empty((2, 4, 8), dtype=np.float32)
+
+    def copy(dst, src, size, kind):
+        calls.append((kind, size))
+        if kind == MemcpyKind.DEVICE_TO_HOST:
+            ctypes.memmove(dst, src, size)
+
+    def launch(x, ids, weight, out, x_rows, rows, experts, k, n, **kwargs):
+        assert (x, ids, x_rows, rows, experts, k, n) == (1, 2, 2, 4, 3, 256, 8)
+        values = np.ctypeslib.as_array((ctypes.c_float * (rows * n)).from_address(out))
+        values.fill(weight)
+        calls.append(weight)
+
+    weights = object.__new__(Hy4Weights)
+    weights._closed = False
+    weights._device = {'gate': (3, (3, 8, 256), Q.Q4_K, 3456), 'up': (4, (3, 8, 256), Q.Q4_K, 3456)}
+    weights._selected = {Q.Q4_K: launch}
+    weights._selected_tiles = {}
+    weights._libraries = {Q.Q4_K: None}
+    weights._input, weights._indices, weights._output = 1, 2, scratch.ctypes.data
+    weights._max_input, weights._max_selected, weights._max_output = 512, 4, 64
+    weights.runtime = SimpleNamespace(memcpy=copy)
+    x = np.ones((2, 256), dtype=np.float32)
+    ids = np.array([[2, 1], [0, 2]], dtype=np.int64)
+    gate, up = weights.selected_pair('gate', 'up', x, ids)
+    assert gate.shape == up.shape == (2, 2, 8)
+    np.testing.assert_array_equal(gate, 3)
+    np.testing.assert_array_equal(up, 4)
+    assert calls == [(MemcpyKind.HOST_TO_DEVICE, x.nbytes), (MemcpyKind.HOST_TO_DEVICE, ids.nbytes),
+                     3, 4, (MemcpyKind.DEVICE_TO_HOST, scratch.nbytes)]
+    weights._max_output = 32
+    fallback = []
+    weights.linear = lambda name, *_: fallback.append(name) or name
+    assert weights.selected_pair('gate', 'up', x, ids) == ('gate', 'up')
+    assert fallback == ['gate', 'up']
+
+
 def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     from hipengine.loading.hy4_gguf import Hy4Config
     from hipengine.runtime.hy4_runner import Hy4Session
@@ -124,7 +168,8 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
                          x if x.ndim == indices.ndim + 1 else x[..., None, :])
 
     weights = SimpleNamespace(embedding=lambda t: dense['token_embd.weight'][t],
-                              host=dense.__getitem__, optional_host=dense.get, linear=linear)
+                              host=dense.__getitem__, optional_host=dense.get, linear=linear,
+                              selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)))
     requested = []
 
     def read_rows(ids, valid):

@@ -21,7 +21,12 @@ raised prefill by 6.25% at 257 input tokens. It did not become the default:
 the [numerical check](results/2026-11-21-gfx1151-hy4-router-blas-numerics.json)
 found a long-context KL divergence of 0.146, above the 0.05 limit.
 
-At 512 input tokens, the shipping wave-per-column route still trails ROCm
+Sharing transfers between the expert gate and up projections improved the four
+65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
+of paired throughput ratios). All full-logit hashes and greedy IDs matched.
+[Paired transfer timings and default-route check](results/2026-11-21-gfx1151-hy4-selected-pair-diagnostic.json).
+
+At 512 input tokens, the earlier wave-per-column route still trails ROCm
 llama.cpp. Both engines ran the same four prompts three times, with 32 decode
 transitions per request. All 33 greedy output IDs matched on each prompt.
 That does not establish full-logit or task-quality equivalence.
