@@ -108,7 +108,9 @@ the throughput table uses the unprofiled runs.
 A [dense Q8_0 operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json)
 found a 1.10× geometric-mean speedup for three-plane tiled attention Q-B
 projection, including packing and readback. All 12 cases improved; this is
-not a request-level speedup. The default is unchanged.
+not a request-level speedup. In a [public A/B](results/2026-11-21-gfx1151-hy4-qb-mmq-ab-diagnostic.json)
+across four 129- and 513-token cases, the tiled path delivered 0.32% lower
+prefill throughput. The default is unchanged.
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
