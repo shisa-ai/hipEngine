@@ -64,6 +64,23 @@ def test_hy4_weight_placement_prices_tail_padding_and_large_owners():
     assert assignment == [0, 1, 0, 2, 2]
 
 
+def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    weights = object.__new__(Hy4Weights)
+    weights._launch = {Q.Q8_0: 'scalar-q8', Q.Q4_K: 'scalar-q4'}
+    weights._dense_tiles = {(Q.Q8_0, False): ('pack8', 'decode'),
+                            (Q.Q8_0, True): ('coltile', 'prefill')}
+    assert weights._dense_launch(Q.Q8_0, 1, 3072, 8192) == 'decode'
+    for rows in (2, 7, 31, 32):
+        assert weights._dense_launch(Q.Q8_0, rows, 3072, 8192) == 'prefill'
+    assert weights._dense_launch(Q.Q8_0, 32, 3072, 8194) == 'scalar-q8'
+    assert weights._dense_launch(Q.Q4_K, 32, 3072, 8192) == 'scalar-q4'
+    assert weights._dense_launch(Q.Q8_0, 33, 3072, 8192) == 'scalar-q8'
+    weights._dense_tiles.clear()
+    assert weights._dense_launch(Q.Q8_0, 32, 3072, 8192) == 'scalar-q8'
+
+
 def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     from hipengine.loading.hy4_gguf import Hy4Config
     from hipengine.runtime.hy4_runner import Hy4Session

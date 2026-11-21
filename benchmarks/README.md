@@ -21,6 +21,12 @@ was unchanged. [Exact paired results](results/2026-11-21-gfx1151-hy4-chunk-prefi
 | 65 | 3.50–3.52 | 4.37 |
 | 257 | 3.38–3.42 | 4.13–4.22 |
 
+Tiling dense Q8_0 projections raised prefill from **4.31–4.38 to 5.69–5.80 tok/s**
+and decode from **3.31–3.39 to 3.65–3.75 tok/s** at 65 and 129 input tokens.
+The four cases used two repeats and 16 decode transitions each. Both arms
+used 32-token chunks and matched full logits and generated IDs within each
+case. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json).
+
 The separate same-file screen at 512 input tokens put the original hipEngine
 route at **2.89–2.90 prefill / 2.66–2.67 decode tok/s** and llama.cpp at
 **245–249 / 11.02–11.15 tok/s**. That screen used two prompts, one run each,

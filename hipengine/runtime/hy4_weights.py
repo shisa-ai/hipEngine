@@ -23,6 +23,10 @@ _LINEAR_KEYS = {
     Q.Q4_K: ("linear", "gguf_q4_k", "gemv_f32_f32_out"),
     Q.BF16: ("dense_gemv", "bf16", "f32_hidden_f32_out"),
 }
+_DENSE_TILES = {
+    (Q.Q8_0, False): "pack8_gemv_f32_f32_out",
+    (Q.Q8_0, True): "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out",
+}
 _COPY_BYTES = 8 << 20
 _ARENA_BYTES = 64 << 20
 _ALIGNMENT = 4096
@@ -74,6 +78,7 @@ class Hy4Weights:
         self._host = {}
         self._device = {}
         self._launch = {}
+        self._dense_tiles = {}
         self._selected = {}
         self._closed = False
         gpu_refs = []
@@ -93,6 +98,14 @@ class Hy4Weights:
                     if is_registered(key):
                         self._selected[qtype] = resolve(backend=backend, layer=key.layer, quant=key.quant,
                                                         variant=key.variant)
+        for (qtype, multiple_rows), variant in _DENSE_TILES.items():
+            if qtype not in self._launch:
+                continue
+            layer, quant, _ = _LINEAR_KEYS[qtype]
+            if is_registered(KernelKey(backend, layer, quant, variant)):
+                self._dense_tiles[qtype, multiple_rows] = (
+                    variant, resolve(backend=backend, layer=layer, quant=quant, variant=variant),
+                )
         # Use separate bounded owners; one 80+ GiB hipMalloc exceeds the
         # per-allocation limit on some UMA setups. Keep raw GGUF quant bytes.
         capacities, placement = _placement([t.nbytes for t in gpu_refs])
@@ -195,6 +208,14 @@ class Hy4Weights:
             raise EOFError(f"{path}: short Hy4 token embedding read for ID {token}")
         return dequantize_gguf_data(np.frombuffer(data, dtype=numpy_storage_dtype(tensor.ggml_type)), tensor.ggml_type)
 
+    def _dense_launch(self, qtype, rows, k, n):
+        # Both raw Q8_0 leaves consume eight aligned output columns at a time.
+        if 1 <= rows <= HY4_PREFILL_ROWS and k % 32 == 0 and n % 8 == 0:
+            tile = self._dense_tiles.get((qtype, rows > 1))
+            if tile is not None:
+                return tile[1]
+        return self._launch[qtype]
+
     def linear(self, name: str, x: np.ndarray, indices=None) -> np.ndarray:
         """Multiply dense rows or selected slices in token-major order."""
         if self._closed:
@@ -231,16 +252,16 @@ class Hy4Weights:
             raise ValueError(f"Hy4 linear {name} exceeds the planned input or output scratch")
         result = np.empty(out_shape, dtype=np.float32)
         self.runtime.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
-        launch = self._launch[qtype]
         kw = {"runtime": self.runtime, "library": self._libraries[qtype]}
         if indices is None:
-            launch(self._input, ptr, self._output, count, k, n, **kw)
+            self._dense_launch(qtype, count, k, n)(self._input, ptr, self._output, count, k, n, **kw)
         elif count <= self._max_selected and qtype in self._selected:
             selected = np.ascontiguousarray(ids, dtype=np.int64)
             self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
             self._selected[qtype](self._input, self._indices, ptr, self._output,
                                   x_rows, count, shape[0], k, n, **kw)
         else:
+            launch = self._launch[qtype]
             stride = size // shape[0]
             lanes = count // x_rows
             for row, idx in enumerate(ids.flat):

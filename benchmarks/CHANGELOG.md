@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: tiled dense Q8_0 projections increased prefill by 31.9–32.7% and decode by 10.0–10.9% at 65 and 129 input tokens. All 16 rows matched full logits and greedy IDs within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 32-token chunks increased prefill throughput by 22.1–24.6% versus grouped serial prefill at 65 and 257 input tokens. All 16 measurements matched full logits and greedy IDs within their cases. [Paired results](results/2026-11-21-gfx1151-hy4-chunk-prefill-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: grouping FP32 head and expert projections improved short-context decode by 14.7–17.3% across two balanced, bit-identical public A/B cases. The original engine trailed llama.cpp in a separate same-file screen; no cross-engine win claimed. [Diagnostic results](results/2026-11-21-gfx1151-hy4-selected-f32-diagnostic.json).

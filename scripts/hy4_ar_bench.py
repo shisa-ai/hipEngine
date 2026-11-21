@@ -30,6 +30,11 @@ from hipengine.tokenization.gguf import Hy4GGUFTokenizer  # noqa: E402
 from hipengine.util.amdgpu_vram import VramSampler, select_card  # noqa: E402
 
 
+AB_ARMS = {'ab': ('independent', 'grouped'),
+           'prefill-ab': ('serial', 'chunked'),
+           'dense-ab': ('scalar', 'tiled')}
+
+
 def completion_row(response, prompt, outputs):
     timing = response['timings']
     if (response.get('truncated') or response['tokens_evaluated'] != len(prompt)
@@ -90,8 +95,11 @@ def native(args):
         llm.prepare()
         weights = llm._get_text_generator().weights
         grouped = getattr(weights, '_selected', None)
+        tiles = getattr(weights, '_dense_tiles', {})
         if args.engine == 'ab' and not grouped:
             raise RuntimeError('A/B requires both the selected GEMV path and the independent fallback')
+        if args.engine == 'dense-ab' and len(tiles) != 2:
+            raise RuntimeError('Dense A/B requires both registered Q8_0 tile kernels')
 
         def call(prompt, outputs, mode):
             nonlocal first_decode, position, digest
@@ -100,10 +108,12 @@ def native(args):
                 weights._selected = grouped if mode == 'grouped' else {}
             elif args.engine == 'prefill-ab':
                 weights.prefill_rows = 1 if mode == 'serial' else HY4_PREFILL_ROWS
+            elif args.engine == 'dense-ab':
+                weights._dense_tiles = tiles if mode == 'tiled' else {}
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.
-            digest = hashlib.sha256() if args.engine in ('ab', 'prefill-ab') else None
+            digest = hashlib.sha256() if args.engine in AB_ARMS else None
             start = time.perf_counter()
             result, = llm.generate_detailed(prompt, SamplingParams(
                 max_tokens=outputs, temperature=0, seed=12345, ignore_eos=True,
@@ -117,6 +127,7 @@ def native(args):
                         decode_s=end - first_decode, wall_s=end - start,
                         logits_sha256=digest.hexdigest() if digest is not None else None,
                         prefill_rows=weights.prefill_rows,
+                        dense_tiles=sorted(name for name, _ in getattr(weights, '_dense_tiles', {}).values()),
                         selected_codecs=sorted(q.name for q in getattr(weights, '_selected', {})))
 
         yield call
@@ -188,7 +199,7 @@ def file_sha256(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--engine', choices=('hipengine', 'llama.cpp', 'ab', 'prefill-ab'), required=True)
+    parser.add_argument('--engine', choices=('hipengine', 'llama.cpp', *AB_ARMS), required=True)
     parser.add_argument('--model', type=Path, required=True, help='first GGUF shard')
     parser.add_argument('--llama-server', type=Path)
     parser.add_argument('--llama-source-revision')
@@ -210,7 +221,7 @@ def main():
     if (args.repeats < 1 or args.outputs < 2 or args.batch < 1 or not depths or min(depths) < 1
             or len(set(depths)) != len(depths) or max(depths) + args.outputs > args.context):
         parser.error('require unique positive depths, positive batch/repeats and context >= depth + outputs >= 3')
-    compare_arms = args.engine in ('ab', 'prefill-ab')
+    compare_arms = args.engine in AB_ARMS
     if compare_arms and args.repeats % 2:
         parser.error('A/B requires even repeats to balance order')
     command = None
@@ -225,8 +236,7 @@ def main():
     info = scan_gguf(args.model)
     cases = make_cases(Hy4GGUFTokenizer.from_gguf_info(info), args.prompts, depths,
                        set(filter(None, args.cases.split(','))))
-    arms = {'ab': ('independent', 'grouped'),
-            'prefill-ab': ('serial', 'chunked')}.get(args.engine, ('default',))
+    arms = AB_ARMS.get(args.engine, ('default',))
     shards = [dict(path=str(p.path), size=p.path.stat().st_size,
                    sha256=file_sha256(p.path) if args.hash_model else None)
               for p in hy4_shards(args.model, info)]
