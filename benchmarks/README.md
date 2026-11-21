@@ -94,6 +94,11 @@ task-quality equivalence were not tested.
 The [prior comparison before router threading and attention-head pairing](results/2026-11-21-gfx1151-hy4-pairrows-same-file-p512.json)
 used the same protocol.
 
+In a [separate batch-width sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json),
+ROCm llama.cpp still led prefill by **5.13×** at the same 32-token chunk width
+as hipEngine. The 32- and 512-token widths matched all greedy continuations;
+at width 128, two of four prompts produced different continuations.
+
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
 Same-build HTTP measurements at `5efbe96f9`: one uncached request, BF16 KV,
