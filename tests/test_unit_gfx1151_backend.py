@@ -587,6 +587,37 @@ def test_gfx1151_q5_standard_prefill_shared8r3_is_scoped(
     ]
 
 
+@pytest.mark.parametrize(
+    ("rows", "shape", "use_shared"),
+    [
+        (239, (17_408, 5_120), False),
+        (240, (17_408, 5_120), True),
+        (247, (5_120, 1_024), True),
+        (256, (5_120, 6_144), True),
+        (257, (5_120, 10_240), True),
+        (263, (5_120, 12_288), True),
+        (272, (5_120, 17_408), True),
+        (273, (5_120, 17_408), False),
+        (351, (6_144, 5_120), True),
+        (256, (5_120, 4_096), False),
+    ],
+)
+def test_gfx1151_q5_f16_prefill_shared_weight_band(monkeypatch, rows, shape, use_shared):
+    calls = []
+    for suffix, expected in (("", False), ("shared8r3_", True)):
+        def launch(*args, stream, selected=expected):
+            calls.append((selected, args, stream))
+
+        monkeypatch.setattr(
+            gfx1151_backend,
+            f"gguf_q5_k_t16_wmma_prefill_{suffix}fp16_in_bf16_out",
+            launch,
+        )
+    args = (1, 2, 3, rows, *shape)
+    gfx1151_backend.gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(*args, stream=7)
+    assert calls == [(use_shared, args, 7)]
+
+
 def test_gfx1151_q6_shared3r1_is_scoped_to_rows33_48(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

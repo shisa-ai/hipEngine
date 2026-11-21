@@ -609,14 +609,21 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
     out_features: int,
     **kwargs,
 ):
-    """F16-staged twin of the Q5 dense prefill router (B2 P1)."""
+    """Select the measured shared or low-VGPR owner for F16-staged Q5."""
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
+    shared_min, shared_max = _capability("GGUF_Q5_T16_F16_SHARED8R3_ROW_BAND")
     if (
-        _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS") <= row_count
-        <= _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MAX_ROWS")
-        and shape in _capability("GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES")
+        (
+            _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS") <= row_count
+            <= _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MAX_ROWS")
+            and shape in _capability("GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES")
+        )
+        or (
+            shared_min <= row_count <= shared_max
+            and shape in _capability("GGUF_Q5_T16_F16_SHARED8R3_SHAPES")
+        )
     ):
         fn = gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out
     elif (

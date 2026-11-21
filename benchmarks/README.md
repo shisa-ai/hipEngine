@@ -13,6 +13,12 @@ the control/candidate/control comparison. These are same-host diagnostic
 measurements on a pinned patch, not a release-wide performance or MTP parity
 claim. [Protocol and results](results/2026-11-21-gfx1151-qwen38-ud-cooperative-prefill-diagnostic.json).
 
+Sharing decoded Q5 weights then raised 4K prefill from **300.00–300.07 to
+317.04 tok/s (+5.66% vs the faster control)** in a separate bracket. The
+128-output request fell from 24.49–24.50 to 23.77 s. Decode stayed near 11.73
+transitions/s, and all compared greedy output IDs matched. [Protocol and
+results](results/2026-11-21-gfx1151-qwen38-ud-shared-q5-prefill.json).
+
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
 A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),
