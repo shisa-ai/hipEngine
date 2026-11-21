@@ -32,12 +32,19 @@ Tiling selected attention-head and expert projections raised prefill from
 at 65 and 129 input tokens. All four paired cases matched full logits and
 output IDs. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-selected-pack8-diagnostic.json).
 
-The separate same-file screen at 512 input tokens put the original hipEngine
-route at **2.89–2.90 prefill / 2.66–2.67 decode tok/s** and llama.cpp at
-**245–249 / 11.02–11.15 tok/s**. That screen used two prompts, one run each,
-and 32 decode transitions. It is not a depth sweep or a measurement of the
-new grouped route at 512 tokens.
-[Inputs, timings, identities and correctness checks](results/2026-11-21-gfx1151-hy4-selected-f32-diagnostic.json).
+The same-file comparison at 512 input tokens still favors llama.cpp. Each
+engine ran the same four prompts three times, with 32 decode transitions per
+request. All 33 greedy output IDs matched on each prompt. That does not establish
+full-logit or task-quality equivalence.
+
+| Engine | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| hipEngine (chunked prefill and tiled projections) | 6.40–6.57 | 3.76–3.79 |
+| llama.cpp (ROCm) | 235.37–241.63 | 10.80–10.88 |
+
+[Inputs, timings and engine identities](results/2026-11-21-gfx1151-hy4-same-file-p512-diagnostic.json).
+The [original same-file screen](results/2026-11-21-gfx1151-hy4-selected-f32-diagnostic.json)
+includes the pre-optimization route and used one run per prompt.
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 

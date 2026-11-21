@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512 input tokens: the current hipEngine default measured 6.40–6.57 prefill and 3.76–3.79 decode tok/s versus ROCm llama.cpp at 235.37–241.63 and 10.80–10.88 tok/s. Greedy outputs matched on all four prompts and three repeats. [Same-file diagnostic](results/2026-11-21-gfx1151-hy4-same-file-p512-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: selected head and expert tiling increased prefill throughput by 16.9–17.4% and decode by 0.3–7.7% at 65 and 129 input tokens, with identical logits and greedy IDs across all 16 rows within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-selected-pack8-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: tiled dense Q8_0 projections increased prefill by 31.9–32.7% and decode by 10.0–10.9% at 65 and 129 input tokens. All 16 rows matched full logits and greedy IDs within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json).
