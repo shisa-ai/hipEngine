@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: three-projection feed-forward grouping raised 577-token prefill throughput by 4.30% on held-out prompts, with mixed results at 129 and 321 tokens. All 24 requests matched logits and greedy IDs. [Held-out A/B](results/2026-11-21-gfx1151-hy4-ffn-input-group-heldout.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: grouping routed-down and shared-expert gate/up raised prefill throughput by 4.56% at 513 tokens but reduced it by 0.99% at 129 tokens. All 16 requests matched logits and greedy IDs; default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-ffn-input-group-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at prompt offset 480, four-worker attention ran at 0.74× serial throughput with uncapped BLAS versus 2.81× with one BLAS thread. Outputs were bit-identical within each setting. [BLAS screen](results/2026-11-21-gfx1151-hy4-threaded-mla-blas.json).

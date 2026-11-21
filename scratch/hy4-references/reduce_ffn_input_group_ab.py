@@ -7,25 +7,37 @@ from statistics import geometric_mean, median
 
 ARMS = ('current', 'grouped')
 PHASES = ('prefill', 'decode', 'wall')
+HELDOUT_PROMPTS = {'general_ja_plan', 'mixed_ja_en_translate'}
+HELDOUT_DEPTHS = (129, 321, 577)
 
 
-def summarize(run, reference):
+def summarize(run, reference, *, heldout_cases=None):
     assert run['status'] == 'complete' and run['engine'] == 'hy4-ffn-input-group-ab'
-    assert run['outputs'] == 9 and len(run['rows']) == 16
-    assert run['cases'] == reference['cases'] and len(run['cases']) == 4
+    heldout = heldout_cases is not None
+    cases = heldout_cases if heldout else reference['cases']
+    depths = HELDOUT_DEPTHS if heldout else (129, 513)
+    assert len(cases) == (6 if heldout else 4) and run['cases'] == cases
+    assert run['outputs'] == 9 and len(run['rows']) == 4 * len(cases)
     for key in ('host', 'kernel', 'hipcc', 'backend', 'quant', 'kv', 'concurrency', 'context',
                 'environment', 'model_shards', 'prompt_fixture_sha256'):
         assert run[key] == reference[key], key
     assert run['power_at_start'] == run['power_at_end']
     order = [(ARMS[0], 0), (ARMS[1], 0), (ARMS[1], 1), (ARMS[0], 1)]
     summaries = []
-    for case in run['cases']:
+    for case in cases:
         name, depth = case['id'], len(case['tokens'])
-        assert depth in (129, 513) and depth % 32 == 1
+        assert depth in depths and depth % 32 == 1
         rows = [r for r in run['rows'] if r['case'] == name]
         assert [(r['arm'], r['repeat']) for r in rows] == order
-        controls = [r for r in reference['rows'] if r['case'] == name and r['arm'] == 'pairrows']
-        expected_ids, = {tuple(r['output_ids'][:run['outputs']]) for r in controls}
+        if heldout:
+            # Each held-out case takes its own shipping-arm control. Compare
+            # kernel metadata with the prior same-schedule benchmark.
+            expected_ids = tuple(rows[0]['output_ids'])
+            control = next(r for r in reference['rows'] if r['arm'] == 'pairrows')
+        else:
+            controls = [r for r in reference['rows'] if r['case'] == name and r['arm'] == 'pairrows']
+            expected_ids, = {tuple(r['output_ids'][:run['outputs']]) for r in controls}
+            control = controls[0]
         digest, = {r['logits_sha256'] for r in rows}
         assert len(digest) == 64 and len(bytes.fromhex(digest)) == 32
         counts = {'32': 41 * (depth // 32), '1': 41 * run['outputs']}
@@ -34,7 +46,7 @@ def summarize(run, reference):
             assert row['ffn_by_width'] == counts
             assert row['grouped_by_width'] == (counts if row['arm'] == ARMS[1] else {})
             for key in ('prefill_rows', 'dense_tiles', 'selected_tiles', 'selected_codecs'):
-                assert row[key] == controls[0][key], (name, key)
+                assert row[key] == control[key], (name, key)
             assert all(isfinite(row[f'{p}_s']) and row[f'{p}_s'] > 0 for p in PHASES)
             assert isclose(row['wall_s'], row['prefill_s'] + row['decode_s'], rel_tol=1e-9)
             assert isclose(row['prefill_tok_s'], depth / row['prefill_s'], rel_tol=1e-9)
@@ -54,5 +66,17 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run', type=Path)
     parser.add_argument('reference', type=Path)
+    parser.add_argument('--heldout', action='store_true', help='verify the six held-out prompts and depths')
     args = parser.parse_args()
-    print(json.dumps(summarize(json.loads(args.run.read_bytes()), json.loads(args.reference.read_bytes())), indent=2))
+    run = json.loads(args.run.read_bytes())
+    cases = None
+    if args.heldout:
+        from hipengine.loading.gguf import scan_gguf
+        from hipengine.tokenization.gguf import Hy4GGUFTokenizer
+        from scripts.hy4_ar_bench import ROOT, file_sha256, make_cases
+
+        fixture = ROOT / 'benchmarks/prompts/mtpbench-code-general-ja.jsonl'
+        assert file_sha256(fixture) == run['prompt_fixture_sha256']
+        info = scan_gguf(Path(run['model_shards'][0]['path']))
+        cases = make_cases(Hy4GGUFTokenizer.from_gguf_info(info), fixture, HELDOUT_DEPTHS, HELDOUT_PROMPTS)
+    print(json.dumps(summarize(run, json.loads(args.reference.read_bytes()), heldout_cases=cases), indent=2))
