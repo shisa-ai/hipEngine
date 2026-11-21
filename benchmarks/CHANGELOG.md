@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a 512-token production trace attributed 8.80 s to Q4_K expert projections; a separate host profile attributed 5.20 s to attention and 4.20 s to sigmoid. [Trace and host profile](results/2026-11-21-gfx1151-hy4-current-phase-profile.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: batched expert selection changed prefill throughput by +1.76% at 65 prompt tokens and −0.41% at 545. All 16 requests matched logits and greedy IDs; default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-expert-selection-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: production expert route reuse improved decode throughput by 0.55% across four 65- and 545-token cases and saved 1,312 uploads per request. All 16 requests matched logits and greedy IDs. [Production A/B](results/2026-11-21-gfx1151-hy4-expert-route-reuse-production.json).

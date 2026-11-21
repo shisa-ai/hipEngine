@@ -150,7 +150,11 @@ A [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
 of one 512-token prompt at width 32 shows 13,665 host/device copy events in
 hipEngine prefill versus 485 in llama.cpp. The Q4_K projection kernels took
 8.79 s in hipEngine and 2.90 s in llama.cpp. These traces locate bottlenecks;
-the throughput table uses the unprofiled runs.
+the throughput table uses the unprofiled runs. A [refresh on the current
+runtime](results/2026-11-21-gfx1151-hy4-current-phase-profile.json) again
+recorded 13,665 prefill copies and 8.80 s in Q4_K expert projections. A
+separate instrumented run attributed 5.20 s to host attention and 4.20 s to
+sigmoid.
 
 A [dense Q8_0 operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json)
 found a 1.10× geometric-mean speedup for three-plane tiled attention Q-B
