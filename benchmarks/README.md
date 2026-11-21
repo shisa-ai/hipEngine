@@ -46,18 +46,19 @@ All full-logit hashes and greedy IDs matched. Decode uses the same kernel
 in both arms; its timing differences do not measure a decode optimization.
 [Paired expert projection timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
 
-At 512 input tokens, the earlier wave-per-column route still trails ROCm
-llama.cpp. Both engines ran the same four prompts three times, with 32 decode
-transitions per request. All 33 greedy output IDs matched on each prompt.
-That does not establish full-logit or task-quality equivalence.
+At 512 input tokens, ROCm llama.cpp leads hipEngine by **17.39× in prefill**
+and **1.76× in decode** (geometric means across four prompts). Both engines
+ran the same GGUF files and token IDs three times, with 32 decode transitions
+per request. All 33 greedy output IDs matched on each prompt; full-logit and
+task-quality equivalence were not tested.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 12.23–13.59 | 5.82–5.89 |
-| llama.cpp (ROCm) | 238.22–243.29 | 10.69–10.91 |
+| hipEngine | 14.04–14.32 | 6.26–6.28 |
+| llama.cpp (ROCm) | 243.94–249.57 | 10.88–11.14 |
 
-[Inputs, timings and engine identities](results/2026-11-21-gfx1151-hy4-wavecol-same-file-p512.json).
-The [previous pack8 comparison](results/2026-11-21-gfx1151-hy4-same-file-p512-diagnostic.json)
+[Inputs, timings, engine identities, and phase trace](results/2026-11-21-gfx1151-hy4-pairrows-same-file-p512.json).
+The [previous single-route wave-column comparison](results/2026-11-21-gfx1151-hy4-wavecol-same-file-p512.json)
 used the same protocol.
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
