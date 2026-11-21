@@ -218,7 +218,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | --- | --- |
 | `quant/gguf_k_gemv.hip` | Raw Q5_K, Q6_K, and Q8_0 projections, including FP32 selected Q8_0 slices and their eight-column tile. |
 | `quant/gguf_q3_k_gemv.hip` | Raw Q3_K selected-expert projections. |
-| `quant/gguf_q4_k_gemv.hip` | Raw Q4_K projections, including FP32 selected slices, eight-column selected tiles, and paired, activation, and residual composites. |
+| `quant/gguf_q4_k_gemv.hip` | Raw Q4_K projections, including FP32 selected slices, eight-column tiles, wave-per-column tiles with the same 128-lane reduction order, and paired, activation, and residual composites. |
 | `quant/gguf_q4_k_moe_ffn_fused.hip` | Fused Q4_K selected-expert feed-forward chain. |
 | `quant/gguf_q4_k_prefill.hip` | Matrix-tiled Q4_K/Q6_K prefill projections. |
 | `quant/gguf_q4_k_selected_prefill.hip` | Q4_K selected-expert prefill projections. |

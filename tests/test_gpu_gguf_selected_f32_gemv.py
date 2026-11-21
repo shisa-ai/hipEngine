@@ -16,13 +16,17 @@ from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from tests._gguf_synthetic_weights import make_q4_k_weight, make_q8_0_weight
 
 
-@pytest.mark.parametrize("qtype,builder,make_weight,k", [
-    (GGMLQuantizationType.Q4_K, build_gguf_q4_k_gemv, make_q4_k_weight, 768),
-    (GGMLQuantizationType.Q8_0, build_gguf_k_gemv, make_q8_0_weight, 192),
-])
-@pytest.mark.parametrize("variant,n", [
-    ("selected_gemv_f32_f32_out", 13),
-    ("selected_pack8_gemv_f32_f32_out", 64),
+@pytest.mark.parametrize("qtype,builder,make_weight,k,variant,n", [
+    (GGMLQuantizationType.Q4_K, build_gguf_q4_k_gemv, make_q4_k_weight, 768,
+     "selected_gemv_f32_f32_out", 13),
+    (GGMLQuantizationType.Q4_K, build_gguf_q4_k_gemv, make_q4_k_weight, 768,
+     "selected_pack8_gemv_f32_f32_out", 64),
+    (GGMLQuantizationType.Q4_K, build_gguf_q4_k_gemv, make_q4_k_weight, 1536,
+     "selected_wavecol_gemv_f32_f32_out", 13),
+    (GGMLQuantizationType.Q8_0, build_gguf_k_gemv, make_q8_0_weight, 192,
+     "selected_gemv_f32_f32_out", 13),
+    (GGMLQuantizationType.Q8_0, build_gguf_k_gemv, make_q8_0_weight, 192,
+     "selected_pack8_gemv_f32_f32_out", 64),
 ])
 def test_selected_f32_gemv_matches_independent_launches(qtype, builder, make_weight, k, variant, n):
     try:

@@ -107,11 +107,13 @@ class Hy4Weights:
                 self._dense_tiles[qtype, multiple_rows] = (
                     variant, resolve(backend=backend, layer=layer, quant=quant, variant=variant),
                 )
-        variant = "selected_pack8_gemv_f32_f32_out"
         for qtype in self._selected:
             layer, quant, _ = _LINEAR_KEYS[qtype]
-            if is_registered(KernelKey(backend, layer, quant, variant)):
-                self._selected_tiles[qtype] = resolve(backend=backend, layer=layer, quant=quant, variant=variant)
+            variants = ("selected_wavecol_gemv_f32_f32_out", "selected_pack8_gemv_f32_f32_out")
+            for variant in variants:
+                if is_registered(KernelKey(backend, layer, quant, variant)):
+                    self._selected_tiles[qtype] = resolve(backend=backend, layer=layer, quant=quant, variant=variant)
+                    break
         # Use separate bounded owners; one 80+ GiB hipMalloc exceeds the
         # per-allocation limit on some UMA setups. Keep raw GGUF quant bytes.
         capacities, placement = _placement([t.nbytes for t in gpu_refs])

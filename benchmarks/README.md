@@ -4,37 +4,22 @@ Last updated: **2026-11-28 UTC**
 
 ## Hy4 Flash Q4_K_M — ZBook
 
-On the Radeon 8060S (`gfx1151`), grouping Hy4 attention-head and expert
-projections raised decode from **3.01–3.04 to 3.49–3.53 tok/s** for two
-64-token prompts with 16 decode transitions. Both orders produced identical
-full-vocabulary logits and token IDs. The model uses SSD-backed Engram, FP32
-latent KV, one request, and no speculation.
+Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
+FP32 latent KV and no speculation. Earlier gains came from
+[grouping projections](results/2026-11-21-gfx1151-hy4-selected-f32-diagnostic.json),
+[chunking prefill](results/2026-11-21-gfx1151-hy4-chunk-prefill-diagnostic.json),
+[tiling dense Q8_0](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json), and
+[tiling selected head and expert projections](results/2026-11-21-gfx1151-hy4-selected-pack8-diagnostic.json).
 
-With grouping held constant, 32-token prompt chunks improved prefill in all
-four 65- and 257-token cases (two prompts, two repeats, eight decode
-transitions per request). Full logits and generated IDs matched within each
-case. Decode medians were 0.7–1.2% lower in this short run; the decode schedule
-was unchanged. [Exact paired results](results/2026-11-21-gfx1151-hy4-chunk-prefill-diagnostic.json).
+A wave-per-column Q4_K expert kernel raised prefill from **6.67–6.73 to
+12.20–12.51 tok/s** and decode from **3.88–3.99 to 5.84–5.86 tok/s** at
+65 and 129 input tokens. All four paired cases matched full logits and greedy
+IDs. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-q4-wavecol-diagnostic.json).
 
-| Prompt tokens | Serial prefill (tok/s) | Chunked prefill (tok/s) |
-| ---: | ---: | ---: |
-| 65 | 3.50–3.52 | 4.37 |
-| 257 | 3.38–3.42 | 4.13–4.22 |
-
-Tiling dense Q8_0 projections raised prefill from **4.31–4.38 to 5.69–5.80 tok/s**
-and decode from **3.31–3.39 to 3.65–3.75 tok/s** at 65 and 129 input tokens.
-The four cases used two repeats and 16 decode transitions each. Both arms
-used 32-token chunks and matched full logits and generated IDs within each
-case. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json).
-
-Tiling selected attention-head and expert projections raised prefill from
-**5.66–5.77 to 6.62–6.78 tok/s** and decode from **3.66–3.98 to 3.92–3.99 tok/s**
-at 65 and 129 input tokens. All four paired cases matched full logits and
-output IDs. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-selected-pack8-diagnostic.json).
-
-The same-file comparison at 512 input tokens still favors llama.cpp. Each
-engine ran the same four prompts three times, with 32 decode transitions per
-request. All 33 greedy output IDs matched on each prompt. That does not establish
+The most recent same-file comparison at 512 input tokens predates the
+wave-per-column kernel and favors llama.cpp. Both engines ran the same four
+prompts three times, with 32 decode transitions per request. All 33 greedy
+output IDs matched on each prompt. That does not establish
 full-logit or task-quality equivalence.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |

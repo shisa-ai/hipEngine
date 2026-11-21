@@ -33,7 +33,8 @@ from hipengine.util.amdgpu_vram import VramSampler, select_card  # noqa: E402
 AB_ARMS = {'ab': ('independent', 'grouped'),
            'prefill-ab': ('serial', 'chunked'),
            'dense-ab': ('scalar', 'tiled'),
-           'selected-ab': ('grouped', 'pack8')}
+           'selected-ab': ('grouped', 'pack8'),
+           'wavecol-ab': ('pack8', 'wavecol')}
 
 
 def completion_row(response, prompt, outputs):
@@ -102,8 +103,19 @@ def native(args):
             raise RuntimeError('A/B requires both the selected GEMV path and the independent fallback')
         if args.engine == 'dense-ab' and len(tiles) != 2:
             raise RuntimeError('Dense A/B requires both registered Q8_0 tile kernels')
-        if args.engine == 'selected-ab' and not selected_tiles:
-            raise RuntimeError('Selected A/B requires registered FP32 pack8 kernels')
+        if args.engine in ('selected-ab', 'wavecol-ab'):
+            from hipengine.kernels.registry import resolve
+            from hipengine.quant.gguf import GGMLQuantizationType as Q
+
+            if Q.Q4_K not in selected_tiles:
+                raise RuntimeError('Selected Q4_K A/B requires tiled projections')
+            pack8 = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
+                            variant='selected_pack8_gemv_f32_f32_out')
+            pack8_tiles = {**selected_tiles, Q.Q4_K: pack8}
+            if args.engine == 'wavecol-ab':
+                wavecol = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
+                                  variant='selected_wavecol_gemv_f32_f32_out')
+                wavecol_tiles = {**pack8_tiles, Q.Q4_K: wavecol}
 
         def call(prompt, outputs, mode):
             nonlocal first_decode, position, digest
@@ -116,7 +128,9 @@ def native(args):
             elif args.engine == 'dense-ab':
                 weights._dense_tiles = tiles if mode == 'tiled' else {}
             elif args.engine == 'selected-ab':
-                weights._selected_tiles = selected_tiles if mode == 'pack8' else {}
+                weights._selected_tiles = pack8_tiles if mode == 'pack8' else {}
+            elif args.engine == 'wavecol-ab':
+                weights._selected_tiles = wavecol_tiles if mode == 'wavecol' else pack8_tiles
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.
