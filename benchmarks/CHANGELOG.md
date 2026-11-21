@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: three-plane tiled Q8_0 raised attention Q-B stage throughput by 10.07% at width 32 (12/12 wins). All 384 projection argmaxes matched FP32. Default unchanged. [Dense operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json).
+
 - **2026-11-21** — In separate Hy4 Flash Q4_K_M traces on `zbook` / Radeon 8060S at a 32-token chunk width, hipEngine prefill recorded 13,665 host/device copies versus 485 in ROCm llama.cpp; Q4_K projection dispatches took 8.79 s versus 2.90 s. Nine greedy output IDs matched. [Phase traces](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reducing ROCm llama.cpp's batch and microbatch widths from 512 to 32 lowered 512-token prefill from 247.43 to 76.24 tok/s (−69.19%), still 5.13× hipEngine at the same chunk width. Both widths matched greedy output IDs; width 128 diverged on two prompts. [Width sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).

@@ -105,6 +105,11 @@ hipEngine prefill versus 485 in llama.cpp. The Q4_K projection kernels took
 8.79 s in hipEngine and 2.90 s in llama.cpp. These traces locate bottlenecks;
 the throughput table uses the unprofiled runs.
 
+A [dense Q8_0 operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json)
+found a 1.10× geometric-mean speedup for three-plane tiled attention Q-B
+projection, including packing and readback. All 12 cases improved; this is
+not a request-level speedup. The default is unchanged.
+
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
 Same-build HTTP measurements at `5efbe96f9`: one uncached request, BF16 KV,
