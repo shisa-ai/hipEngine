@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: experimental BLAS router improved prefill by 6.25% and decode by 0.47% at 257 inputs across four prompts. Greedy IDs matched and each arm repeated exactly, but full logits differed across arms. Default unchanged. [Paired diagnostic](results/2026-11-21-gfx1151-hy4-router-blas-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: wave-per-column Q4_K expert projections improved prefill by 84.7% and decode by 49.1% (geometric means at 65 and 129 inputs). All 16 measurements matched full logits and greedy IDs within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-q4-wavecol-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512 input tokens: the hipEngine pack8 route measured 6.40–6.57 prefill and 3.76–3.79 decode tok/s versus ROCm llama.cpp at 235.37–241.63 and 10.80–10.88 tok/s. Greedy outputs matched on all four prompts and three repeats. [Same-file diagnostic](results/2026-11-21-gfx1151-hy4-same-file-p512-diagnostic.json).
