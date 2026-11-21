@@ -272,6 +272,8 @@ void iq4_q4_pair_silu_kernel(
           *reinterpret_cast<const uint16_t*>(ba + byteoff_nl + 6)};
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
+#pragma clang fp contract(off)
+        // The standalone IQ4_NL local32 owner rounds the product before adding.
         const int code_a = int((qn[j >> 1] >> (8 * (j & 1))) & 0xffu);
         acc_a[t] += xv[j] * (sd_a * s_cb[code_a + (nib << 8)]);
       }

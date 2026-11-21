@@ -665,7 +665,8 @@ def test_iq4nl_q5_mixed_pair_registered_as_pair_silu_owner() -> None:
     )
 
 
-def test_iq4nl_q5_pair_silu_is_bit_exact_with_singles_and_silu_mul() -> None:
+@pytest.mark.parametrize("n", (16, 8192))
+def test_iq4nl_q5_pair_silu_is_bit_exact_with_singles_and_silu_mul(n: int) -> None:
     """E6 closeout: (IQ4_NL gate, Q5_K up) fused owner vs unfused chain.
 
     Chain = IQ4_NL local32 single (gate) + Q5_K tile8 single (up) +
@@ -685,13 +686,19 @@ def test_iq4nl_q5_pair_silu_is_bit_exact_with_singles_and_silu_mul() -> None:
         pytest.skip(f"IQ4_NL fixture K={k} is not block-aligned")
 
     rng = np.random.default_rng(0xE6C2)
-    n = 16  # one resident Q5_T16 tile
     w_gate = np.ascontiguousarray(
         source[rng.integers(0, len(source), n) % len(source)]
     )
     if w_gate.shape[0] != n or n % 8:
         pytest.skip("IQ4_NL fixture rows are not (N, 8-compatible)")
-    raw_up = make_q5_k_weight(n, k)
+    # Repeat one tile of synthetic up weights; only the IQ4_NL side needs
+    # wide coverage here. Use varied half scales to stress BF16 rounding.
+    raw_up = np.tile(make_q5_k_weight(16, k), (n // 16, 1))
+    if n > 16:
+        blocks = w_gate.reshape(n, k // 32, 18)
+        scales = rng.uniform(0.0001, 0.031, blocks.shape[:2]).astype(np.float16)
+        blocks[..., :2] = scales.view(np.uint8).reshape(*scales.shape, 2)
+        blocks[..., 2:] = rng.integers(0, 256, blocks[..., 2:].shape, dtype=np.uint8)
     tiles_up = np.ascontiguousarray(repack_gguf_q5_k_tile16(raw_up[None, ...]).tiles)
 
     x_bits = bf16(rng.normal(0.0, 0.1, size=(1, k)))
