@@ -154,12 +154,11 @@ class Hy4Session:
         heads = c.heads[i]
         base = c.swa_rope_base if c.sliding[i] else c.rope_base
         positions = np.arange(self.position, self.position + len(x))
-        ids = np.broadcast_to(np.arange(heads), (len(x), heads))
         qr, kv, gate = w.dense_group((p + "attn_q_a.weight", p + "attn_kv_a_mqa.weight",
                                       p + "attn_gate.weight"), x)
         qr = rms(qr, c.eps, w.host(p + "attn_q_a_norm.weight"))
         q = w.linear(p + "attn_q_b.weight", qr).reshape(len(x), heads, c.qk)
-        q_nope = w.linear(p + "attn_k_b.weight", q[..., :-c.rope], ids)
+        q_nope = w.project_heads(p + "attn_k_b.weight", q[..., :-c.rope])
         query = np.concatenate((q_nope, rope(q[..., -c.rope:], positions[:, None], base)), axis=-1)
         latent = rms(kv[:, :c.kv_rank], c.eps, w.host(p + "attn_kv_a_norm.weight"))
         kr = rope(kv[:, c.kv_rank:], positions, base)
@@ -178,7 +177,7 @@ class Hy4Session:
                 iq, iw = (queries[j - first], weights[j - first]) if j >= first else (None, None)
                 active = keys[self._indexer_select(i, int(pos), base, values[j], gates[j], iq, iw)]
             v[j] = mla_attend(query[j], active, active[:, :c.kv_rank], sinks, scale)
-        v = w.linear(p + "attn_v_b.weight", v, ids).reshape(len(x), -1)
+        v = w.project_heads(p + "attn_v_b.weight", v).reshape(len(x), -1)
         out = w.linear(p + "attn_output.weight", v * sigmoid(gate))
         return rms(out, c.eps, w.host(p + "post_attention_norm.weight"))
 

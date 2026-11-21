@@ -113,6 +113,47 @@ def test_hy4_router_threads_only_multi_token_projections(shape):
             pool.submit(lambda: None)
 
 
+@pytest.mark.parametrize('tokens,registered', [(1, True), (5, False), (5, True)])
+def test_hy4_head_projection_dispatches_without_index_transfer(tokens, registered):
+    import ctypes
+
+    from hipengine.core.runtime import MemcpyKind
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    w = object.__new__(Hy4Weights)
+    w._closed = False
+    name = 'blk.0.attn_k_b.weight'
+    x = np.ones((tokens, 3, 32), dtype=np.float32)
+    output = np.full((tokens, 3, 8), 2., dtype=np.float32)
+    w._device = {name: (11, (3, 8, 32), Q.Q8_0, 0)}
+    w._input, w._output = 1, output.ctypes.data
+    w._max_input, w._max_output = x.size, output.size
+    w._libraries = {Q.Q8_0: None}
+    copies, launches, fallback = [], [], []
+
+    def copy(dst, src, size, kind):
+        copies.append((kind, size))
+        if kind == MemcpyKind.DEVICE_TO_HOST:
+            ctypes.memmove(dst, src, size)
+
+    def linear(weight, operand, indices):
+        assert weight == name and operand is x
+        np.testing.assert_array_equal(indices, np.broadcast_to(np.arange(3), (tokens, 3)))
+        fallback.append(weight)
+        return output
+
+    w.runtime = SimpleNamespace(memcpy=copy)
+    w.linear = linear
+    w._head_pairs = (lambda *args, **kw: launches.append(args)) if registered else None
+    np.testing.assert_array_equal(w.project_heads(name, x), output)
+    if tokens > 1 and registered:
+        assert not fallback
+        assert launches == [(1, 11, w._output, tokens, 3, 32, 8)]
+        assert copies == [(MemcpyKind.HOST_TO_DEVICE, x.nbytes), (MemcpyKind.DEVICE_TO_HOST, output.nbytes)]
+    else:
+        assert fallback == [name] and not launches and not copies
+
+
 def test_hy4_dense_group_shares_transfers():
     import ctypes
 
@@ -324,8 +365,12 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     def routed_tail(down, up, x, ids, route_weights):
         return linear(up, np.sum(linear(down, x, ids) * route_weights[..., None], axis=-2))
 
+    def project_heads(name, x):
+        return linear(name, x, np.broadcast_to(np.arange(x.shape[1]), x.shape[:2]))
+
     weights = SimpleNamespace(embedding=lambda t: dense['token_embd.weight'][t],
                               host=dense.__getitem__, optional_host=dense.get, linear=linear,
+                              project_heads=project_heads,
                               dense_group=lambda names, x: tuple(linear(name, x) for name in names),
                               selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)),
                               routed_tail=routed_tail)

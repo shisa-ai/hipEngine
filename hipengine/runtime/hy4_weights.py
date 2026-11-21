@@ -132,6 +132,10 @@ class Hy4Weights:
                 if is_registered(KernelKey(backend, layer, quant, variant)):
                     self._selected_tiles[qtype] = resolve(backend=backend, layer=layer, quant=quant, variant=variant)
                     break
+        head_key = KernelKey(backend, "linear", "gguf_q8_0", "head_pairrows_f32")
+        self._head_pairs = (resolve(backend=backend, layer=head_key.layer, quant=head_key.quant,
+                                    variant=head_key.variant)
+                            if Q.Q8_0 in self._selected_tiles and is_registered(head_key) else None)
         # Use separate bounded owners; one 80+ GiB hipMalloc exceeds the
         # per-allocation limit on some UMA setups. Keep raw GGUF quant bytes.
         capacities, placement = _placement([t.nbytes for t in gpu_refs])
@@ -289,6 +293,30 @@ class Hy4Weights:
                     rt.memcpy(output.ctypes.data, self._output, output.nbytes, MemcpyKind.DEVICE_TO_HOST)
                     return tuple(results)
         return tuple(self.linear(name, x) for name in names)
+
+    def project_heads(self, name: str, x: np.ndarray) -> np.ndarray:
+        """Project each head with its own matrix, preserving token-major order."""
+        if self._closed:
+            raise RuntimeError("Hy4 weights are closed")
+        tokens, heads, k = x.shape
+        device = self._device.get(name)
+        if self._head_pairs is not None and device is not None:
+            ptr, shape, qtype, _ = device
+            if len(shape) == 3:
+                n = shape[1]
+                if (qtype == Q.Q8_0 and shape == (heads, n, k) and 1 < tokens <= HY4_PREFILL_ROWS
+                        and 0 < heads <= 65535 and k > 0 and k % 32 == 0 and 0 < n and n % 8 == 0
+                        and x.size <= self._max_input and tokens * heads * n <= self._max_output):
+                    x = np.ascontiguousarray(x, dtype=np.float32)
+                    out = np.empty((tokens, heads, n), dtype=np.float32)
+                    rt = self.runtime
+                    rt.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    self._head_pairs(self._input, ptr, self._output, tokens, heads, k, n,
+                                     runtime=rt, library=self._libraries[qtype])
+                    rt.memcpy(out.ctypes.data, self._output, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+                    return out
+        ids = np.broadcast_to(np.arange(heads), (tokens, heads))
+        return self.linear(name, x, ids)
 
     def _selected_geometry(self, name, shape, x, ids):
         n, k = shape[-2:]

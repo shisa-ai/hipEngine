@@ -50,9 +50,22 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
     path, offsets = hy4_model
     group, linear = Hy4Weights.dense_group, Hy4Weights.linear
     project = Hy4Weights._project_router_tiles
-    in_group = False
+    original_heads = Hy4Weights.project_heads
+    in_group = in_heads = False
     dispatched = set()
     router_shapes = []
+    head_shapes = []
+    decode_heads = []
+
+    def check_heads(self, name, x):
+        nonlocal in_heads
+        in_heads = True
+        try:
+            out = original_heads(self, name, x)
+        finally:
+            in_heads = False
+        head_shapes.append((name, x.shape[0]))
+        return out
 
     def check_router(self, matrix, x):
         router_shapes.append(x.shape)
@@ -68,12 +81,17 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         dispatched.add((len(names), x.ndim))
         return result
 
-    def check_linear(self, *args, **kwargs):
+    def check_linear(self, name, x, indices=None):
         assert not in_group, 'the grouped projection unexpectedly fell back'
-        return linear(self, *args, **kwargs)
+        if name.endswith(('.attn_k_b.weight', '.attn_v_b.weight')):
+            assert not in_heads, 'the paired head projection unexpectedly fell back'
+            assert x.ndim == 2
+            decode_heads.append(name)
+        return linear(self, name, x, indices)
 
     monkeypatch.setattr(Hy4Weights, 'dense_group', check_group)
     monkeypatch.setattr(Hy4Weights, 'linear', check_linear)
+    monkeypatch.setattr(Hy4Weights, 'project_heads', check_heads)
     monkeypatch.setattr(Hy4Weights, '_project_router_tiles', check_router)
     llm = LLM(path, backend="hip_gfx1151", max_sequence_length=256)
     try:
@@ -89,6 +107,9 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         cfg = generator.model.config
         expected = [(5, cfg.hidden)] * (cfg.layers - cfg.dense_layers)
         assert router_shapes == (expected if generator.weights._threaded_router else [])
+        expected_heads = [f'blk.{layer}.attn_{role}_b.weight' for layer in range(cfg.layers) for role in ('k', 'v')]
+        assert head_shapes == [(name, 5) for name in expected_heads]
+        assert decode_heads == expected_heads
     finally:
         llm.close()
 

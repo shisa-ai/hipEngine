@@ -63,6 +63,48 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows):
                                atol=2e-4, rtol=2e-5)
 
 
+@pytest.mark.parametrize('tokens,heads,n,k', [(2, 3, 16, 192), (5, 2, 8, 512), (4, 3, 8, 32)])
+def test_q8_0_head_pairs_match_selected_pack8(tokens, heads, n, k):
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError as exc:
+        pytest.skip(f'HIP unavailable: {exc}')
+    if 'gfx1151' not in selected_device_arches():
+        pytest.skip('requires a gfx1151 HIP device')
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q8_0_head_pairrows_f32, gguf_q8_0_selected_pack8_gemv_f32_f32_out,
+    )
+
+    rt = get_hip_runtime()
+    raw = make_q8_0_weight(heads * n, k).reshape(heads, n, -1)
+    x = np.random.default_rng(412).standard_normal((tokens, heads, k), dtype=np.float32)
+    ids = np.tile(np.arange(heads, dtype=np.int64), tokens)
+    ref = np.empty((tokens, heads, n), dtype=np.float32)
+    out = np.empty_like(ref)
+    with hip_target_arch_environment('gfx1151'):
+        lib = build_gguf_k_gemv()
+    with ExitStack() as stack:
+        arena = DeviceMemoryArena.create(raw.nbytes + x.nbytes + ids.nbytes + out.nbytes + 5 * 4096, runtime=rt)
+        stack.callback(arena.close)
+
+        def upload(a):
+            ptr = arena.allocate(a.nbytes).ptr
+            rt.memcpy(ptr, a.ctypes.data, a.nbytes, MemcpyKind.HOST_TO_DEVICE)
+            return ptr
+
+        wp, xp, ip = map(upload, (raw, x, ids))
+        yp = arena.allocate(out.nbytes).ptr
+        opts = dict(library=lib, runtime=rt)
+        gguf_q8_0_selected_pack8_gemv_f32_f32_out(xp, ip, wp, yp, ids.size, ids.size, heads, k, n, **opts)
+        rt.memcpy(ref.ctypes.data, yp, ref.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        gguf_q8_0_head_pairrows_f32(xp, wp, yp, tokens, heads, k, n, **opts)
+        rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+    np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
+    dense = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0)
+    oracle = np.einsum('thk,hnk->thn', x, dense, dtype=np.float64)
+    np.testing.assert_allclose(out, oracle, atol=2e-4, rtol=2e-5)
+
+
 @pytest.mark.parametrize("qtype,builder,make_weight,k,variant,n", [
     (GGMLQuantizationType.Q4_K, build_gguf_q4_k_gemv, make_q4_k_weight, 768,
      "selected_gemv_f32_f32_out", 13),

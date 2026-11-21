@@ -3986,6 +3986,60 @@ __global__ void gguf_k_selected_pack8_prefill_out_kernel(
   }
 }
 
+// Head projections visit every head once per token, in token-major order.
+// Reuse the decoded weights for adjacent tokens while retaining the pack8 sum order.
+__launch_bounds__(128, 2)
+__global__ void gguf_q8_0_head_pairrows_f32_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ qweight,
+    float* __restrict__ out, int tokens, int heads, int in_features, int out_features) {
+  const int tid = threadIdx.x;
+  const int col = blockIdx.x * 8;
+  const int head = blockIdx.y;
+  const int token = blockIdx.z * 2;
+  const bool paired = token + 1 < tokens;
+  const int64_t row = static_cast<int64_t>(token) * heads + head;
+  const float* x0 = x + row * in_features;
+  const float* x1 = paired ? x0 + static_cast<int64_t>(heads) * in_features : x0;
+  const int row_bytes = gguf_k_row_bytes(8, in_features);
+  const uint8_t* weights = qweight + (static_cast<int64_t>(head) * out_features + col) * row_bytes;
+  float a[8] = {}, b[8] = {};
+  for (int k = tid; k < in_features; k += blockDim.x) {
+    const float v0 = x0[k];
+    const float v1 = paired ? x1[k] : 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      const float w = q8_0_weight(weights + c * row_bytes, k);
+      a[c] += v0 * w;
+      if (paired) b[c] += v1 * w;
+    }
+  }
+  __shared__ float sums[4][2][8];
+  #pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      a[c] += __shfl_down(a[c], offset);
+      if (paired) b[c] += __shfl_down(b[c], offset);
+    }
+    if ((tid & 31) == 0) {
+      sums[tid >> 5][0][c] = a[c];
+      if (paired) sums[tid >> 5][1][c] = b[c];
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      float r0 = 0.0f, r1 = 0.0f;
+      for (int wave = 0; wave < 4; ++wave) {
+        r0 += sums[wave][0][c];
+        if (paired) r1 += sums[wave][1][c];
+      }
+      out[row * out_features + col + c] = r0;
+      if (paired) out[(row + heads) * out_features + col + c] = r1;
+    }
+  }
+}
+
 template <typename out_t, int qtype>
 __launch_bounds__(256, 2)
 __global__ void gguf_k_selected_pack8_q8_1_dp4a_prefill_out_kernel(
@@ -5626,6 +5680,21 @@ extern "C" int hipengine_gguf_q8_0_selected_pack8_gemv_f32_f32_out(
     int64_t out_features, int64_t threads, hipStream_t stream) {
   return launch_gguf_k_selected_pack8_gemv_out<float, float, 8>(
       x, selected, qweight, out, x_rows, rows, num_experts, in_features, out_features, threads, stream);
+}
+
+extern "C" int hipengine_gguf_q8_0_head_pairrows_f32(
+    const float* x, const uint8_t* qweight, float* out, int64_t tokens,
+    int64_t heads, int64_t in_features, int64_t out_features, hipStream_t stream) {
+  if (!x || !qweight || !out || tokens < 2 || tokens > 131070 || heads < 1 || heads > 65535 ||
+      in_features < 32 || in_features > INT32_MAX / 2 || in_features % 32 ||
+      out_features < 8 || out_features > INT32_MAX || out_features % 8) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(out_features / 8, heads, (tokens + 1) / 2);
+  gguf_q8_0_head_pairrows_f32_kernel<<<grid, 128, 0, stream>>>(
+      x, qweight, out, static_cast<int>(tokens), static_cast<int>(heads),
+      static_cast<int>(in_features), static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_gguf_q8_0_selected_gemv_f32_f32_out(

@@ -52,6 +52,12 @@ Threading only the multi-token FP32 router improved prefill throughput by
 measured 0.07% slower. All 16 requests matched full-logit hashes and greedy IDs.
 [Paired router timings and default-route check](results/2026-11-21-gfx1151-hy4-threaded-router-diagnostic.json).
 
+Reusing Q8_0 attention-head weights across two prompt tokens improved
+prefill throughput by **1.81%** and reduced whole-request latency by **1.15%**
+across four 129- and 513-token cases (geometric means). Decode used the same
+kernel and measured 0.58% slower. All 16 requests matched full-logit hashes
+and greedy IDs. [Projection and request timings](results/2026-11-21-gfx1151-hy4-head-pairrows-diagnostic.json).
+
 Two host attention experiments left the default unchanged. [Reusing score
 buffers](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json) did not improve
 request throughput at 129 and 257 tokens. [Batching score

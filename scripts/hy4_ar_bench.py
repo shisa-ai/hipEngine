@@ -39,8 +39,9 @@ AB_ARMS = {'ab': ('independent', 'grouped'),
            'routed-tail-ab': ('host', 'device'),
            'dense-group-ab': ('separate', 'shared'),
            'expert-pairrows-ab': ('wavecol', 'pairrows'),
-           'router-prefill-ab': ('serial', 'threaded')}
-_LEGACY_AB_ARMS = frozenset(AB_ARMS) - {'router-prefill-ab'}
+           'router-prefill-ab': ('serial', 'threaded'),
+           'head-pairrows-ab': ('pack8', 'pairrows')}
+_LEGACY_AB_ARMS = frozenset(AB_ARMS) - {'router-prefill-ab', 'head-pairrows-ab'}
 
 
 def completion_row(response, prompt, outputs):
@@ -145,6 +146,9 @@ def native(args):
             raise RuntimeError('Routed-tail A/B requires the device reducer and host fallback')
         if args.engine == 'router-prefill-ab' and not weights._threaded_router:
             raise RuntimeError('Router prefill A/B requires at least four available CPUs')
+        head_pairs = getattr(weights, '_head_pairs', None)
+        if args.engine == 'head-pairrows-ab' and head_pairs is None:
+            raise RuntimeError('Head pairrows A/B requires the paired Q8_0 projection')
 
         def call(prompt, outputs, mode):
             nonlocal first_decode, position, digest
@@ -173,6 +177,8 @@ def native(args):
                 weights._threaded_router = False
             elif args.engine == 'router-prefill-ab':
                 weights._threaded_router = mode == 'threaded'
+            if args.engine in AB_ARMS:
+                weights._head_pairs = head_pairs if args.engine == 'head-pairrows-ab' and mode == 'pairrows' else None
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.

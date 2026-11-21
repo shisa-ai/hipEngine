@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: pairing Q8_0 attention-head projections raised prefill throughput by 1.81% and reduced request latency by 1.15% across four 129- and 513-token cases. Decode used the same kernel and measured 0.58% slower; full logits and greedy IDs matched. [Projection and request timings](results/2026-11-21-gfx1151-hy4-head-pairrows-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: threading the multi-token router improved prefill throughput by 2.43% and reduced request latency by 1.57% across four 129- and 513-token cases. Decode was unchanged in code and measured 0.07% slower. All 16 requests matched full-logit hashes and greedy IDs. [Paired timings](results/2026-11-21-gfx1151-hy4-threaded-router-diagnostic.json).
 
 - **2026-11-21** — The Hy4 Flash Q4_K_M GPU expert decode candidate exceeded the maximum KL limit on `zbook` / Radeon 8060S (0.15149 versus 0.05). Sparse key order changed in 14 of 336 decode selections; membership was unchanged. Host activation remains the default. [Expanded numerical check](results/2026-11-21-gfx1151-hy4-resident-decode-numerics.json).
