@@ -1354,6 +1354,7 @@ def _record_native(trace):
         row_views_keep_scalar_caps=False,
         stream=0,
         verify_f32_post_norm=None,
+        staged_mixed_pair_grid=False,
     ) -> None:
         trace["events"].append(
             {

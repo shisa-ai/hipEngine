@@ -324,6 +324,9 @@ _wmma_prefill_weight_filter: ContextVar[
 _GEMV_DECODE_ENV = "HIPENGINE_GGUF_GEMV_DECODE"
 _gemv_decode_session_enabled: bool | None = None
 _native_batch_decode_session_enabled = False
+_staged_mixed_pair_grid_enabled: ContextVar[bool] = ContextVar(
+    "gguf_staged_mixed_pair_grid_enabled", default=False
+)
 _target_verifier_rowtile_session_enabled: ContextVar[bool] = ContextVar(
     "gguf_target_verifier_rowtile_session_enabled",
     default=False,
@@ -2611,6 +2614,16 @@ def gguf_native_batch_decode_enabled() -> bool:
     """Return whether the current execution context owns native batch decode."""
 
     return _native_batch_decode_session_enabled
+
+
+@contextlib.contextmanager
+def staged_mixed_pair_grid_session(enabled: bool) -> Iterator[None]:
+    """Keep scalar fused activation arithmetic in staged verifier FFN rows."""
+    token = _staged_mixed_pair_grid_enabled.set(enabled)
+    try:
+        yield
+    finally:
+        _staged_mixed_pair_grid_enabled.reset(token)
 
 
 @contextlib.contextmanager
@@ -8217,10 +8230,16 @@ def _resolve_gguf_linear_pair_silu_plan(
         rows=rows,
     )
     if rows != 1:
-        if (
+        pair_quants = (dispatch_a.key.quant, dispatch_b.key.quant)
+        staged_mixed_pair = (
+            _staged_mixed_pair_grid_enabled.get()
+            and (*pair_quants, rows, in_features, out_features) in backend_package_capability(
+                resolved_backend, "GGUF_STAGED_SCALAR_PAIR_GRID_SHAPES", ()
+            )
+        )
+        if staged_mixed_pair or (
             _native_batch_decode_session_enabled
-            and {dispatch_a.key.quant, dispatch_b.key.quant}
-            == {"gguf_iq4_xs", "gguf_q4_k_t16_v1"}
+            and set(pair_quants) == {"gguf_iq4_xs", "gguf_q4_k_t16_v1"}
         ):
             # Mixed verifier rows share one launch but retain scalar projection
             # reductions and BF16 rounding before SiLU.
@@ -13437,6 +13456,7 @@ __all__ = [
     "prefill_f16_staging_session",
     "prefill_f16_staging_workspace",
     "q6_integer_mmq_for",
+    "staged_mixed_pair_grid_session",
     "target_verifier_rowtile_session",
     "target_verifier_production_q4_rowtile_session",
     "TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ENV",

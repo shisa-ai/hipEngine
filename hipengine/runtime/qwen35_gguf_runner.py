@@ -500,6 +500,7 @@ from hipengine.runtime.gguf_linear import (
     wide_f16_activation_session,
     resolve_gguf_linear_dispatch,
     resolve_q8_mmq_prefill_policy,
+    staged_mixed_pair_grid_session,
     target_verifier_production_q4_rowtile_session,
     target_verifier_rowtile_session,
     wmma_prefill_session,
@@ -7079,6 +7080,7 @@ class Qwen35GGUFFullStackRunner:
         row_views_keep_scalar_caps: bool = False,
         stream: int = 0,
         verify_f32_post_norm: bool | None = None,
+        staged_mixed_pair_grid: bool = False,
     ) -> None:
         """Run exact serial attention cores with row-bulk independent work.
 
@@ -7314,20 +7316,29 @@ class Qwen35GGUFFullStackRunner:
                         verify_f32_post_norm=verify_f32_post_norm,
                     )
         else:
-            self._run_post_attention_ffn_rows(
-                layer_id,
-                hidden_ptr,
-                scratch.attn_out.ptr,
-                out_ptr,
-                scratch,
-                rows=rows,
-                stream=stream,
-                hidden_f32_ptr=hidden_f32_ptr,
-                out_f32_ptr=out_f32_ptr,
-                next_norm_weight_ptr=next_norm_weight_ptr,
-                next_norm_out_ptr=next_norm_out_ptr,
-                verify_f32_post_norm=verify_f32_post_norm,
+            use_mixed_grid = (
+                staged_mixed_pair_grid
+                and staged_dense_linear
+                and rows == 4
+                and hidden_f32_ptr is None
+                and out_f32_ptr is None
+                and _use_gguf_full_attention_split_decode(start_position + rows)
             )
+            with staged_mixed_pair_grid_session(use_mixed_grid):
+                self._run_post_attention_ffn_rows(
+                    layer_id,
+                    hidden_ptr,
+                    scratch.attn_out.ptr,
+                    out_ptr,
+                    scratch,
+                    rows=rows,
+                    stream=stream,
+                    hidden_f32_ptr=hidden_f32_ptr,
+                    out_f32_ptr=out_f32_ptr,
+                    next_norm_weight_ptr=next_norm_weight_ptr,
+                    next_norm_out_ptr=next_norm_out_ptr,
+                    verify_f32_post_norm=verify_f32_post_norm,
+                )
 
     def _run_moe_physical_c2_linear_rows_exact(
         self,
@@ -21178,7 +21189,10 @@ class Qwen35GGUFResidentSession:
                         ),
                         output=_capture_verify_layer_output,
                     ),
-                    self.runner._run_native_attention_bulk_ffn_layer_rows,
+                    partial(
+                        self.runner._run_native_attention_bulk_ffn_layer_rows,
+                        staged_mixed_pair_grid=True,
+                    ),
                     self.runner._run_linear_attention_prefill_layer_rows,
                     self.runner._run_full_attention_decode_batch_layer_rows,
                     self.runner._run_full_attention_prefill_layer_aotriton,

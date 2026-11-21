@@ -221,6 +221,27 @@ def test_native_mixed_pair_batches_scalar_silu_arithmetic(monkeypatch, reverse, 
     assert _resolve(weight_a, weight_b, rows=rows).operation is None
 
 
+def test_staged_mixed_grid_requires_scope_shape_and_scalar_owner(monkeypatch):
+    iq4 = _Weight("a", IQ4_XS_DECODE.quant)
+    q5 = _Weight("b", Q5_TILE8_DECODE.quant)
+    _patch(monkeypatch, dispatch_a=_dispatch(IQ4_XS_DECODE),
+           dispatch_b=_dispatch(Q5_TILE8_DECODE),
+           backend_package_capability=lambda backend, name, default: (
+               {(IQ4_XS_DECODE.quant, Q5_TILE8_DECODE.quant, 4, 5120, 17408)}
+               if name == "GGUF_STAGED_SCALAR_PAIR_GRID_SHAPES" else default
+           ))
+    assert _resolve(iq4, q5, rows=4).operation is None
+    with gguf_linear_module.staged_mixed_pair_grid_session(True):
+        plan = _resolve(iq4, q5, rows=4)
+        assert plan.pair_key.variant == "iq4_q5_pair_silu_bf16_bf16_out"
+        assert plan.rows == 4
+        assert _resolve(iq4, q5, rows=2).operation is None
+        assert _resolve(iq4, q5, rows=4, out_features=8192).operation is None
+        monkeypatch.setattr(gguf_linear_module, "is_registered", lambda key: False)
+        assert _resolve(iq4, q5, rows=4).operation is None
+    assert _resolve(iq4, q5, rows=4).operation is None
+
+
 def test_pair_silu_plan_q8x2_workspace_boundary(monkeypatch):
     weight_a = _Weight("a", "gguf_q4_k_t16_v1")
     weight_b = _Weight("b", "gguf_q4_k_t16_v1")

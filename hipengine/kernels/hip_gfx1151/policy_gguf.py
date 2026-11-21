@@ -209,6 +209,10 @@ GGUF_FP16_RECURRENT_STATE_DEFAULT_FILE_TYPES = frozenset({"mostly_q4_k_s"})
 # ``HIPENGINE_GGUF_STAGED_LINEAR_ROWS_LONG=0``. Other file types keep the
 # row-wise route until their own packet is measured.
 GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES = frozenset({"mostly_q4_k_m"})
+# Preserve scalar gate/up rounding at the four-row dense verifier geometry.
+GGUF_STAGED_SCALAR_PAIR_GRID_SHAPES = frozenset({
+    ("gguf_iq4_xs", "gguf_q5_k_t16_v1", 4, 5120, 17408),
+})
 # Default AOTriton ON for gfx1151. An earlier 2026-08-20 slice measurement
 # (64..2048) claimed native causal_gqa_gate_bf16 was ~2-5% faster with no
 # crossover, which set this to False; but the native full-attention path scales
@@ -1416,6 +1420,7 @@ __all__ = [
     "GGUF_SPECDEC2_PHYSICAL_PROMPT_STREAMING_POLICIES",
     "GGUF_SPECDEC2_PROPOSAL_LM_HEAD_ROWTILE_POLICIES",
     "GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES",
+    "GGUF_STAGED_SCALAR_PAIR_GRID_SHAPES",
     "GGUF_T16_C1_VARIANTS_BY_QUANT_SHAPE",
     "GGUF_T16_F16_ROCBLAS_MAX_ROWS_BY_QUANT_SHAPE",
     "GGUF_T16_F16_ROCBLAS_VARIANT_POLICIES",
