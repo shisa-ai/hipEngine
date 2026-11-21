@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-worker host attention was 2.28× and 2.68× as fast as serial attention at prompt offsets 224 and 480, respectively, with identical outputs; the opening chunk was slower. [Operator screen](results/2026-11-21-gfx1151-hy4-threaded-mla-screen.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: compact tiled gate/up prefill exceeded the 0.05 maximum KL limit on 8 of 151 teacher-forced rows (maximum 0.574). FP32 remains the default. [Numerical pilot](results/2026-11-21-gfx1151-hy4-expert-tiled-numerics.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: compact tiled gate/up raised prefill throughput by 14.79% and reduced request latency by 12.37% at 129 and 513 input tokens. One of four greedy continuations differed. Default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-expert-tiled-ab-diagnostic.json).

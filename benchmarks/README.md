@@ -74,7 +74,10 @@ buffers](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json) did not improv
 request throughput at 129 and 257 tokens. [Batching score
 multiplies](results/2026-11-21-gfx1151-hy4-bulk-scores-diagnostic.json) did not
 improve prefill at 129 or 513 tokens. Both matched full logits in their
-request benchmarks.
+request benchmarks. A [parallel host attention screen](results/2026-11-21-gfx1151-hy4-threaded-mla-screen.json)
+matched serial outputs bit for bit. Four workers sped up attention at
+prompt offsets 224 and 480, but slowed it at offset zero; request speed
+was not measured in that screen.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
