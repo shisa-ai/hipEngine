@@ -2610,6 +2610,14 @@ extern "C" int hipengine_gguf_q4_k_gemv_bf16_bf16_out(
       x, qweight, out, rows, in_features, out_features, threads, stream);
 }
 
+extern "C" int hipengine_gguf_q4_k_selected_gemv_f32_f32_out(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_gemv_out<float, float>(
+      x, selected, qweight, out, x_rows, rows, num_experts, in_features, out_features, threads, stream);
+}
+
 extern "C" int hipengine_gguf_q4_k_selected_gemv_bf16_bf16_out(
     const uint16_t* x,
     const int64_t* selected,

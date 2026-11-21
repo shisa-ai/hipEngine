@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Compare Hy4 single-request prefill and plain decode on exact GGUF token IDs."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import platform
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from hipengine import LLM, SamplingParams  # noqa: E402
+from hipengine.loading.gguf import scan_gguf  # noqa: E402
+from hipengine.loading.hy4_gguf import hy4_shards  # noqa: E402
+from hipengine.runtime.hy4_runner import Hy4Session  # noqa: E402
+from hipengine.tokenization.gguf import Hy4GGUFTokenizer  # noqa: E402
+from hipengine.util.amdgpu_vram import VramSampler, select_card  # noqa: E402
+
+
+def completion_row(response, prompt, outputs):
+    timing = response['timings']
+    if (response.get('truncated') or response['tokens_evaluated'] != len(prompt)
+            or timing['prompt_n'] != len(prompt) or timing['cache_n'] != 0
+            or timing['predicted_n'] != outputs or len(response['tokens']) != outputs):
+        raise ValueError('llama.cpp did not evaluate the complete uncached prompt and output')
+    pp, tg = timing['prompt_ms'] / 1000, timing['predicted_ms'] / 1000
+    if not all(math.isfinite(t) and t > 0 for t in (pp, tg)):
+        raise ValueError('invalid phase timing')
+    return response['tokens'], pp, tg
+
+
+def make_cases(tokenizer, fixture, depths, names):
+    rows = [json.loads(line) for line in fixture.read_text().splitlines() if line.strip()]
+    found = {row['id'] for row in rows}
+    if names - found:
+        raise ValueError(f'unknown prompt IDs: {sorted(names - found)}')
+    cases = []
+    for row in rows:
+        if names and row['id'] not in names:
+            continue
+        unit = '\n'.join(m['content'] for m in row['messages']) + '\n\n'
+        if not unit.strip():
+            raise ValueError(f"empty prompt: {row['id']}")
+        # Encode before truncating so the two engines consume identical IDs.
+        tokens = tokenizer.encode(unit * (max(depths) // max(1, len(tokenizer.encode(unit))) + 2))
+        if len(tokens) < max(depths):
+            raise ValueError(f"cannot construct requested depth: {row['id']}")
+        for depth in depths:
+            cases.append(dict(id=f"{row['id']}-p{depth}", category=row['category'], tokens=tokens[:depth]))
+    if not cases:
+        raise ValueError('no benchmark cases')
+    return cases
+
+
+@contextmanager
+def native(args):
+    llm = LLM(args.model, backend='hip_gfx1151', max_sequence_length=args.context, max_active_requests=1)
+    arm = 'grouped' if args.engine == 'ab' else 'default'
+    position = first_decode = None
+    digest = None
+    original = Hy4Session.step
+
+    def step(self, token, *, logits=True):
+        nonlocal first_decode
+        if self.position == position:
+            first_decode = time.perf_counter()
+        result = original(self, token, logits=logits)
+        if digest is not None and logits:
+            digest.update(memoryview(result).cast('B'))
+        return result
+
+    Hy4Session.step = step
+    try:
+        llm.prepare()
+        weights = llm._get_text_generator().weights
+        grouped = getattr(weights, '_selected', None)
+        if args.engine == 'ab' and not grouped:
+            raise RuntimeError('A/B requires both the selected GEMV path and the independent fallback')
+
+        def call(prompt, outputs, mode=arm):
+            nonlocal first_decode, position, digest
+            if args.engine == 'ab':
+                weights._selected = grouped if mode == 'grouped' else {}
+            position = len(prompt)
+            first_decode = None
+            # Hashing is for exactness diagnostics only; it is symmetric in A/B.
+            digest = hashlib.sha256() if args.engine == 'ab' else None
+            start = time.perf_counter()
+            result, = llm.generate_detailed(prompt, SamplingParams(
+                max_tokens=outputs, temperature=0, seed=12345, ignore_eos=True,
+            ))
+            end = time.perf_counter()
+            if (first_decode is None or result.prompt_tokens != len(prompt)
+                    or len(result.generated_token_ids) != outputs
+                    or result.finish_details.sampler_mode != 'greedy_fast'):
+                raise RuntimeError('Hy4 did not perform the requested greedy prefill/decode')
+            return dict(output_ids=list(result.generated_token_ids), prefill_s=first_decode - start,
+                        decode_s=end - first_decode, wall_s=end - start,
+                        logits_sha256=digest.hexdigest() if digest is not None else None,
+                        selected_codecs=sorted(q.name for q in getattr(weights, '_selected', {})))
+
+        yield call
+    finally:
+        Hy4Session.step = original
+        llm.close()
+
+
+@contextmanager
+def llama(args, command):
+    with socket.socket() as sock:
+        if sock.connect_ex(('127.0.0.1', args.port)) == 0:
+            raise RuntimeError(f'port {args.port} is already in use')
+    base = f'http://127.0.0.1:{args.port}'
+    with args.output.with_suffix('.llama.log').open('wb') as log:
+        proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline and proc.poll() is None:
+                try:
+                    with urlopen(base + '/health', timeout=2) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    pass
+                time.sleep(.5)
+            else:
+                raise RuntimeError(f'llama-server failed to become ready; see {log.name}')
+
+            def call(prompt, outputs, _mode):
+                body = dict(prompt=prompt, n_predict=outputs, temperature=0, top_k=1,
+                            seed=12345, ignore_eos=True, cache_prompt=False, return_tokens=True)
+                request = Request(base + '/completion', data=json.dumps(body).encode(),
+                                  headers={'Content-Type': 'application/json'})
+                start = time.perf_counter()
+                with urlopen(request, timeout=600) as response:
+                    result = json.load(response)
+                wall = time.perf_counter() - start
+                ids, pp, tg = completion_row(result, prompt, outputs)
+                return dict(output_ids=ids, prefill_s=pp, decode_s=tg, wall_s=wall)
+
+            yield call
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def checked_output(rows, compare_arms):
+    """Require repeat determinism, and full logit identity for exact A/B."""
+    by_case = defaultdict(set)
+    for row in rows:
+        group = (row['case'], None if compare_arms else row['arm'])
+        by_case[group].add((tuple(row['output_ids']), row.get('logits_sha256')))
+    if any(len(values) != 1 for values in by_case.values()):
+        raise ValueError('generated IDs or full-logit digests differ between exact arms/repeats')
+    if compare_arms and any(not row.get('logits_sha256') for row in rows):
+        raise ValueError('missing full-logit digest for A/B')
+
+
+def file_sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--engine', choices=('hipengine', 'llama.cpp', 'ab'), required=True)
+    parser.add_argument('--model', type=Path, required=True, help='first GGUF shard')
+    parser.add_argument('--llama-server', type=Path)
+    parser.add_argument('--llama-source-revision')
+    parser.add_argument('--port', type=int, default=18784)
+    parser.add_argument('--batch', type=int, default=512)
+    parser.add_argument('--depths', default='512,1024,4096')
+    parser.add_argument('--cases', default='', help='comma-separated subset of prompt IDs')
+    parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--outputs', type=int, default=129, help='129 outputs means 128 decode transitions')
+    parser.add_argument('--context', type=int, default=4352)
+    parser.add_argument('--prompts', type=Path, default=ROOT / 'benchmarks/prompts/mtpbench-code-general-ja.jsonl')
+    parser.add_argument('--hash-model', action='store_true', help='record SHA-256 of every GGUF shard')
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        depths = tuple(int(n) for n in args.depths.split(','))
+    except ValueError:
+        parser.error('--depths must be comma-separated integers')
+    if (args.repeats < 1 or args.outputs < 2 or args.batch < 1 or not depths or min(depths) < 1
+            or len(set(depths)) != len(depths) or max(depths) + args.outputs > args.context):
+        parser.error('require unique positive depths, positive batch/repeats and context >= depth + outputs >= 3')
+    if args.engine == 'ab' and args.repeats % 2:
+        parser.error('A/B requires even repeats to balance order')
+    command = None
+    if args.engine == 'llama.cpp':
+        if args.llama_server is None or not args.llama_source_revision:
+            parser.error('llama.cpp requires --llama-server and --llama-source-revision')
+        command = [str(args.llama_server.resolve()), '-m', str(args.model), '-c', str(args.context),
+                   '-ngl', '999', '-np', '1', '-b', str(args.batch), '-ub', str(args.batch),
+                   '-ctk', 'f32', '-ctv', 'f32', '-fa', 'on', '--lazy-mode', 'on', '--no-warmup',
+                   '--no-cache-prompt', '--fit', 'off', '--spec-type', 'none', '--host', '127.0.0.1',
+                   '--port', str(args.port)]
+    info = scan_gguf(args.model)
+    cases = make_cases(Hy4GGUFTokenizer.from_gguf_info(info), args.prompts, depths,
+                       set(filter(None, args.cases.split(','))))
+    arms = ('independent', 'grouped') if args.engine == 'ab' else ('default',)
+    shards = [dict(path=str(p.path), size=p.path.stat().st_size,
+                   sha256=file_sha256(p.path) if args.hash_model else None)
+              for p in hy4_shards(args.model, info)]
+    git = lambda *cmd: subprocess.check_output(['git', *cmd], cwd=ROOT, text=True).strip()
+    kfd = subprocess.check_output(['rocm-smi', '--showpids'], text=True)
+    if 'No KFD PIDs currently running' not in kfd:
+        raise RuntimeError(f'GPU is not idle:\n{kfd}')
+    card = select_card()
+    power = card.sysfs_path / 'power_dpm_force_performance_level'
+    artifact = dict(schema=1, status='running', performance_claim=False, engine=args.engine,
+                    host=socket.gethostname(), kernel=platform.release(), backend='hip_gfx1151',
+                    hipcc=subprocess.check_output(['hipcc', '--version'], text=True).strip(),
+                    power_at_start=power.read_text().strip(), command=[sys.executable, *sys.argv],
+                    revision=git('rev-parse', 'HEAD'), tracked_diff_sha256=hashlib.sha256(
+                        subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=ROOT)).hexdigest(),
+                    server_command=command, llama_source_revision=args.llama_source_revision,
+                    llama_binary_sha256=file_sha256(args.llama_server) if args.llama_server else None,
+                    model_shards=shards,
+                    environment={k: os.environ[k] for k in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS',
+                                                           'HIPENGINE_HIP_ARCH', 'GPU_MAX_HW_QUEUES')
+                                 if k in os.environ},
+                    quant='gguf_q4_k_m', kv='fp32', context=args.context, concurrency=1,
+                    prompt_fixture_sha256=file_sha256(args.prompts), cases=cases, outputs=args.outputs,
+                    warmup='same shape once per case per arm', rows=[])
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+
+    def save():
+        temp = args.output.with_suffix('.tmp')
+        temp.write_text(json.dumps(artifact, indent=2) + '\n')
+        temp.replace(args.output)
+
+    save()
+    manager = native(args) if command is None else llama(args, command)
+    with VramSampler(card=card, interval_ms=100, memory_domain='gtt') as sampler:
+        try:
+            with manager as call:
+                for case in cases:
+                    for arm in arms:
+                        call(case['tokens'], args.outputs, arm)
+                    for repeat in range(args.repeats):
+                        for arm in arms if repeat % 2 == 0 else arms[::-1]:
+                            row = call(case['tokens'], args.outputs, arm)
+                            if min(row['prefill_s'], row['decode_s']) <= 0:
+                                raise ValueError('non-positive phase timing')
+                            row.update(case=case['id'], arm=arm, repeat=repeat,
+                                       prefill_tok_s=len(case['tokens']) / row['prefill_s'],
+                                       decode_tok_s=(args.outputs - 1) / row['decode_s'])
+                            artifact['rows'].append(row)
+                            save()
+                checked_output(artifact['rows'], args.engine == 'ab')
+            artifact['status'] = 'complete'
+        except Exception as exc:
+            artifact.update(status='failed', error=repr(exc))
+            raise
+        finally:
+            sampler.stop()
+            artifact.update(memory=sampler.result().to_dict(), power_at_end=power.read_text().strip())
+            save()
+    for case in cases:
+        for arm in arms:
+            rows = [r for r in artifact['rows'] if (r['case'], r['arm']) == (case['id'], arm)]
+            pp = len(case['tokens']) / statistics.median(r['prefill_s'] for r in rows)
+            tg = (args.outputs - 1) / statistics.median(r['decode_s'] for r in rows)
+            print(f"{case['id']} {arm}: prefill={pp:.3f} decode={tg:.3f} tok/s")
+
+
+if __name__ == '__main__':
+    main()

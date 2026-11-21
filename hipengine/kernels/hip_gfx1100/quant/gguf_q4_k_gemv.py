@@ -1400,6 +1400,9 @@ def _make_selected_wrapper(symbol: str):
     return wrapper
 
 
+gguf_q4_k_selected_gemv_f32_f32_out = _make_selected_wrapper(
+    "hipengine_gguf_q4_k_selected_gemv_f32_f32_out"
+)
 gguf_q4_k_selected_gemv_bf16_bf16_out = _make_selected_wrapper(_SYMBOL_SELECTED_BF16_BF16_OUT)
 
 
@@ -1535,6 +1538,7 @@ _EXTRA_Q4_K_WRAPPERS = {
     "gemv_f32_fp16_out": gguf_q4_k_gemv_f32_fp16_out,
     "gemv_fp16_fp16_out": gguf_q4_k_gemv_fp16_fp16_out,
     "gemv_bf16_fp16_out": gguf_q4_k_gemv_bf16_fp16_out,
+    "selected_gemv_f32_f32_out": gguf_q4_k_selected_gemv_f32_f32_out,
     "selected_gemv_bf16_bf16_out": gguf_q4_k_selected_gemv_bf16_bf16_out,
     "selected_dual_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_gemv_bf16_bf16_out,
     "selected_dual_silu_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_silu_gemv_bf16_bf16_out,

@@ -71,6 +71,7 @@ class Hy4Weights:
         self._host = {}
         self._device = {}
         self._launch = {}
+        self._selected = {}
         self._closed = False
         gpu_refs = []
         for name, (_, tensor) in model.weights.items():
@@ -84,6 +85,11 @@ class Hy4Weights:
                     if not is_registered(key):
                         raise ValueError(f"Hy4 requires kernel {key.display()}")
                     self._launch[qtype] = resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+                if len(tensor.shape) == 3 and qtype not in self._selected:
+                    key = KernelKey(backend, "linear", _LINEAR_KEYS[qtype][1], "selected_gemv_f32_f32_out")
+                    if is_registered(key):
+                        self._selected[qtype] = resolve(backend=backend, layer=key.layer, quant=key.quant,
+                                                        variant=key.variant)
         # Use separate bounded owners; one 80+ GiB hipMalloc exceeds the
         # per-allocation limit on some UMA setups. Keep raw GGUF quant bytes.
         capacities, placement = _placement([t.nbytes for t in gpu_refs])
@@ -99,7 +105,9 @@ class Hy4Weights:
                            cfg.dense_ff, cfg.expert_ff * cfg.shared, (cfg.hc + 1) * cfg.hidden,
                            cfg.index_heads * cfg.index_key, cfg.top_k * cfg.latent, 2 * cfg.hc,
                            cfg.top_k * cfg.expert_ff, cfg.experts)
-        scratch_bytes = _align(4 * input_count) + _align(4 * output_count)
+        self._max_selected = max(max_heads, cfg.top_k)
+        selected_bytes = 8 * self._max_selected if self._selected else 0
+        scratch_bytes = _align(4 * input_count) + _align(4 * output_count) + _align(selected_bytes)
         required = self.resident_bytes + scratch_bytes
         free, _ = self.runtime.mem_get_info()
         if required > free:
@@ -152,6 +160,8 @@ class Hy4Weights:
             self._io = self._arena(scratch_bytes)
             self._input = self._io.allocate(4 * input_count).ptr
             self._output = self._io.allocate(4 * output_count).ptr
+            if selected_bytes:
+                self._indices = self._io.allocate(selected_bytes).ptr
             path, _ = self._embedding
             self._embedding_fd = os.open(path, os.O_RDONLY)
             self._owned.callback(os.close, self._embedding_fd)
@@ -208,6 +218,11 @@ class Hy4Weights:
         kw = {"runtime": self.runtime, "library": self._libraries[qtype]}
         if indices is None:
             launch(self._input, ptr, self._output, 1, k, n, **kw)
+        elif count <= self._max_selected and qtype in self._selected:
+            selected = np.ascontiguousarray(indices, dtype=np.int64)
+            self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
+            self._selected[qtype](self._input, self._indices, ptr, self._output,
+                                  1 if x.ndim == 1 else count, count, shape[0], k, n, **kw)
         else:
             stride = size // prod(shape[:-2])
             for row, idx in enumerate(indices):

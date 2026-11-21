@@ -2,6 +2,21 @@
 
 Last updated: **2026-11-28 UTC**
 
+## Hy4 Flash Q4_K_M — ZBook
+
+On the Radeon 8060S (`gfx1151`), grouping Hy4 attention-head and expert
+projections raised decode from **3.01–3.04 to 3.49–3.53 tok/s** for two
+64-token prompts with 16 decode transitions. Both orders produced identical
+full-vocabulary logits and token IDs. The model uses SSD-backed Engram, FP32
+latent KV, one request, and no speculation.
+
+The separate same-file screen at 512 input tokens put the original hipEngine
+route at **2.89–2.90 prefill / 2.66–2.67 decode tok/s** and llama.cpp at
+**245–249 / 11.02–11.15 tok/s**. That screen used two prompts, one run each,
+and 32 decode transitions. It is not a depth sweep or a measurement of the
+new grouped route at 512 tokens.
+[Inputs, timings, identities and correctness checks](results/2026-11-21-gfx1151-hy4-selected-f32-diagnostic.json).
+
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
 Same-build HTTP measurements at `5efbe96f9`: one uncached request, BF16 KV,
