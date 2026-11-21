@@ -45,6 +45,10 @@ across four 65- and 129-token cases, from 11.86–14.13 to 14.02–15.82 tok/s.
 All full-logit hashes and greedy IDs matched. Decode uses the same kernel
 in both arms; its timing differences do not measure a decode optimization.
 [Paired expert projection timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
+An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
+lost all 18 stage comparisons at both tested workgroup sizes. The faster
+integer variant achieved 0.786× the paired FP32 throughput with staging and
+activation included. The default is unchanged.
 
 Threading only the multi-token FP32 router improved prefill throughput by
 **2.43%** and reduced whole-request latency by **1.57%** across four 129- and

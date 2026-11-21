@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the Q8_1 integer-dot gate/up candidate lost all 18 prefill-stage comparisons at 64 and 128 threads. The faster variant achieved 0.786× the FP32 stage throughput. Default unchanged. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M at 512 input tokens on `zbook` / Radeon 8060S: hipEngine measured 14.82–14.90 prefill and 6.26–6.28 decode tok/s after router threading and attention-head pairing. ROCm llama.cpp measured 244.20–250.05 and 11.01–11.25 tok/s. Greedy output IDs matched in all 24 requests. [Same-file comparison and trace](results/2026-11-21-gfx1151-hy4-head-pairrows-same-file-p512.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: pairing Q8_0 attention-head projections raised prefill throughput by 1.81% and reduced request latency by 1.15% across four 129- and 513-token cases. Decode used the same kernel and measured 0.58% slower; full logits and greedy IDs matched. [Projection and request timings](results/2026-11-21-gfx1151-hy4-head-pairrows-diagnostic.json).
