@@ -1,6 +1,17 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-11-12 UTC**
+Last updated: **2026-11-21 UTC**
+
+## Qwen3.8-27B UD-Q4_K_M prefill — Radeon 8060S desktop
+
+On host `gfx1151`, with one HTTP request, BF16 KV, no prefix reuse, and 128
+outputs after a 4,096-token prompt, the cooperative IQ4_XS prefill kernel
+raised prompt processing from **238.44–238.46 to 299.78 tok/s (+25.7%)**.
+Whole-request time fell from 28.02–28.04 to 24.50 s, while post-prefill decode
+stayed at about 11.74 transitions/s. All fixed-shape generated IDs matched in
+the control/candidate/control comparison. These are same-host diagnostic
+measurements on a pinned patch, not a release-wide performance or MTP parity
+claim. [Protocol and results](results/2026-11-21-gfx1151-qwen38-ud-cooperative-prefill-diagnostic.json).
 
 ## Qwen3.8-27B speculative diagnostics — ZBook
 

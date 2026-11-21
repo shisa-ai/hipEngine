@@ -3,9 +3,9 @@
 The route expands raw IQ blocks into fp16 WMMA operands and reads activations
 straight from the caller's bf16 buffer, so unlike the integer-MMQ route it has
 no quantized activation plane. Measured on real tensors it lands at the strict
-GEMV's accuracy (both at the bf16 output floor) while the integer MMQ sits
-~3.4x above; it is 1.4-2.1x slower than the integer MMQ and 5-8x faster than
-the GEMV, so it is registered but not routed by any dispatch policy.
+GEMV's accuracy (both at the bf16 output floor). The cooperative IQ4_XS
+variant shares weight expansion across waves without changing the one-wave
+accumulation order.
 """
 from __future__ import annotations
 
@@ -84,14 +84,8 @@ def test_is_the_dense_iq_prefill_default_on_both_hip_backends(backend):
     assert set(policy) == {"gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
                            "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs"}
     for quant, entry in policy.items():
-        # IQ4_XS routes to the cooperative shared-LDS owner on gfx1100
-        # (bit-exact sibling, same registered family); the one-wave variant
-        # remains the default for the other six quants and on gfx1151.
-        # gfx1100 routes by quant through the cooperative owners; the
-        # split quants (Q3_K, IQ2_S, IQ2_XS) and IQ3_S take the 32-column
-        # cooperative owner, IQ4_XS and IQ4_NL the 64-column one.
-        if backend == "hip_gfx1100" and quant in ("gguf_iq4_xs",
-                                                  "gguf_iq4_nl"):
+        # gfx1151 switches only IQ4_XS to the 64-column cooperative owner.
+        if quant == "gguf_iq4_xs" or (backend == "hip_gfx1100" and quant == "gguf_iq4_nl"):
             assert entry["variant"] == w4a16._COOP64_VARIANT, quant
         elif backend == "hip_gfx1100" and quant in ("gguf_q3_k", "gguf_iq3_s"):
             assert entry["variant"] == w4a16._COOP_VARIANT, quant
@@ -167,6 +161,7 @@ def test_matches_the_strict_gemv_on_real_rows(library, quant, rows):
     dense_lib = build_gguf_iq_dense()
     got = np.zeros((rows, n), dtype=np.uint16)
     ref = np.zeros((rows, n), dtype=np.uint16)
+    cooperative = np.empty_like(got) if quant == "IQ4_XS" else None
     bufs = []
     try:
         def dev(a):
@@ -182,10 +177,16 @@ def test_matches_the_strict_gemv_on_real_rows(library, quant, rows):
                      quant=qkey, library=library)
         copy_device_to_host(host_array_ptr(ref), r_b, ref.nbytes)
         copy_device_to_host(host_array_ptr(got), o_b, got.nbytes)
+        if cooperative is not None:
+            w4a16.launch_coop64(x_b.ptr, w_b.ptr, o_b.ptr, rows, k, n,
+                               quant=qkey, library=library)
+            copy_device_to_host(host_array_ptr(cooperative), o_b, cooperative.nbytes)
     finally:
         for b in reversed(bufs):
             free(b)
 
+    if cooperative is not None:
+        np.testing.assert_array_equal(cooperative, got)
     a = bf16_f32(ref).astype(np.float64)
     c = bf16_f32(got).astype(np.float64)
     assert np.isfinite(c).all()

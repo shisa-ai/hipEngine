@@ -100,20 +100,16 @@ def test_gfx1151_declares_the_same_dense_iq_strict_slot_pins(table_name):
     assert PINNED_ARTIFACT in target
 
 
-def test_gfx1151_prefill_policy_is_deliberately_not_the_gfx1100_prefill_policy():
-    """Guard the one place the two packages are *meant* to differ.
-
-    gfx1151 routes all seven dense-IQ quants through the one-wave W4A16 owner
-    while gfx1100 refines four of them to the cooperative owners. That is a
-    recorded gfx1151 choice, so the parity tests above must not be generalised
-    into "every dense-IQ policy matches".
-    """
-
+def test_gfx1151_prefill_uses_cooperative_iq4_xs_only():
     source = _cap(SOURCE, "GGUF_IQ_DENSE_PREFILL_POLICY")
     target = _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_POLICY")
     assert set(source) == set(target)
-    variants = {str(entry["variant"]) for entry in target.values()}
-    assert variants == {"dense_wmma_w4a16_prefill_bf16_bf16_out"}
+    for quant, entry in target.items():
+        assert entry["variant"] == (
+            "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
+            if quant == "gguf_iq4_xs"
+            else "dense_wmma_w4a16_prefill_bf16_bf16_out"
+        )
 
 
 # --------------------------------------------------------------------------
@@ -199,6 +195,25 @@ def test_gfx1151_decode_keeps_the_strict_owner_without_a_session():
         _strict_decode(), rows=1, out_features=5120, slot_path="layers.3.ffn_up"
     )
     assert held.key.variant == "gemv_bf16_bf16_out"
+
+
+def test_gfx1151_cooperative_iq4_xs_is_scoped_to_prefill():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    strict = _strict_decode("prefill_bf16_bf16_out")
+    shape = dict(in_features=5120, out_features=17408)
+    assert gl._iq_dense_prefill_dispatch(strict, rows=256, **shape) == strict
+    with iq_dense_mmq_session(True):
+        assert gl._iq_dense_prefill_dispatch(strict, rows=7, **shape) == strict
+        assert gl._iq_dense_prefill_dispatch(strict, rows=256, **shape).key.variant == (
+            "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
+        )
+        assert gl._iq_dense_decode_dispatch(_strict_decode(), rows=1, out_features=17408).key.variant == (
+            "local32_gemv_bf16_bf16_out"
+        )
+    assert gl._iq4_xs_admitted_prefill_variant(TARGET) is None
 
 
 def test_gfx1151_prefill_keeps_the_strict_owner_for_the_pinned_slot():

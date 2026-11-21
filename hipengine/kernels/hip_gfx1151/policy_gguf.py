@@ -714,6 +714,7 @@ GGUF_T16_TARGET_VERIFIER_TRUE_ROWTILE_VARIANTS = {
 # drop these three, or they will find no registered owner and fall through to
 # the strict GEMV - correct, but silently slower.
 _IQ_DENSE_W4A16_VARIANT = "dense_wmma_w4a16_prefill_bf16_bf16_out"
+_IQ_DENSE_W4A16_COOP64_VARIANT = "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
 _IQ_DENSE_INTEGER_MMQ_VARIANT = (
     "dense_mmq_i128_j128_k256_q8_1_ds4_prefill_bf16_bf16_out"
 )
@@ -727,8 +728,14 @@ GGUF_IQ_DENSE_PREFILL_POLICY = {
         "max_rows": 131072,
         "variant": _IQ_DENSE_W4A16_VARIANT,
     }
-    for quant in ("gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
+    for quant in ("gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
                  "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs")
+}
+# Share IQ4_XS weight expansion across waves without changing accumulation order.
+GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"] = {
+    "min_rows": 8,
+    "max_rows": 131072,
+    "variant": _IQ_DENSE_W4A16_COOP64_VARIANT,
 }
 # Q3_K, IQ2_S and IQ2_XS history: the integer-MMQ contract could never
 # express them (per-16 scales put their residuals at +/-128 and +/-1333),
