@@ -50,7 +50,10 @@ measured 1.22× throughput at one token and 1.11× at 32 tokens, with one
 fewer upload and one fewer readback per group. The [production-route
 comparison](results/2026-11-21-gfx1151-hy4-ffn-input-production-ab.json)
 matched all 16 outputs and full-logit hashes but reduced 65-token prefill
-throughput by 3.43%. The default is unchanged.
+throughput by 3.43%. A [decode-only comparison](results/2026-11-21-gfx1151-hy4-ffn-input-decode-ab.json)
+raised decode throughput by 1.13% at 65 and 545 input tokens, with
+identical prefill and decode logits in all 16 requests. Neither comparison
+changed the default.
 
 Pairing prompt routes to the same expert improved prefill by **14.6%**
 across four 65- and 129-token cases, from 11.86–14.13 to 14.02–15.82 tok/s.

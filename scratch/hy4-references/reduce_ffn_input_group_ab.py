@@ -12,17 +12,19 @@ HELDOUT_DEPTHS = (129, 321, 577)
 PRODUCTION_PROMPTS = {'code_topological_sort', 'general_en_explain'}
 PRODUCTION_DEPTHS = (65, 545)
 PRODUCTION_ENGINE = 'hy4-ffn-input-production-ab'
+DECODE_ENGINE = 'hy4-ffn-input-decode-ab'
 
 
 def summarize(run, reference, *, heldout_cases=None):
     production = run['engine'] == PRODUCTION_ENGINE
-    assert run['status'] == 'complete' and (production or run['engine'] == 'hy4-ffn-input-group-ab')
+    decode_only = run['engine'] == DECODE_ENGINE
+    assert run['status'] == 'complete' and (production or decode_only or run['engine'] == 'hy4-ffn-input-group-ab')
     heldout = heldout_cases is not None
-    assert not production or heldout
+    assert heldout or not (production or decode_only)
     cases = heldout_cases if heldout else reference['cases']
-    depths = PRODUCTION_DEPTHS if production else HELDOUT_DEPTHS if heldout else (129, 513)
-    assert len(cases) == (6 if heldout and not production else 4) and run['cases'] == cases
-    assert run['outputs'] == 9 and len(run['rows']) == 4 * len(cases)
+    depths = PRODUCTION_DEPTHS if production or decode_only else HELDOUT_DEPTHS if heldout else (129, 513)
+    assert len(cases) == (6 if heldout and not (production or decode_only) else 4) and run['cases'] == cases
+    assert run['outputs'] == (33 if decode_only else 9) and len(run['rows']) == 4 * len(cases)
     for key in ('host', 'kernel', 'hipcc', 'backend', 'quant', 'kv', 'concurrency', 'context',
                 'environment', 'model_shards', 'prompt_fixture_sha256'):
         assert run[key] == reference[key], key
@@ -46,19 +48,23 @@ def summarize(run, reference, *, heldout_cases=None):
         digest, = {r['logits_sha256'] for r in rows}
         assert len(digest) == 64 and len(bytes.fromhex(digest)) == 32
         counts = {'32': 41 * (depth // 32), '1': 41 * run['outputs']}
+        grouped_counts = {'1': 41 * (run['outputs'] - 1)} if decode_only else counts
+        if decode_only:
+            prefill_digest, = {r['prefill_logits_sha256'] for r in rows}
+            assert len(bytes.fromhex(prefill_digest)) == 32
         for row in rows:
             assert tuple(row['output_ids']) == expected_ids and len(row['output_ids']) == run['outputs']
             assert row['ffn_by_width'] == counts
-            assert row['grouped_by_width'] == (counts if row['arm'] == ARMS[1] else {})
-            if production:
-                assert row['production_arm'] == ARMS[1]
+            assert row['grouped_by_width'] == (grouped_counts if row['arm'] == ARMS[1] else {})
+            if production or decode_only:
+                assert row['production_arm'] == ARMS[int(production)]
             for key in ('prefill_rows', 'dense_tiles', 'selected_tiles', 'selected_codecs'):
                 assert row[key] == control[key], (name, key)
             assert all(isfinite(row[f'{p}_s']) and row[f'{p}_s'] > 0 for p in PHASES)
             assert isclose(row['wall_s'], row['prefill_s'] + row['decode_s'], rel_tol=1e-9)
             assert isclose(row['prefill_tok_s'], depth / row['prefill_s'], rel_tol=1e-9)
             assert isclose(row['decode_tok_s'], (run['outputs'] - 1) / row['decode_s'], rel_tol=1e-9)
-        item = dict(case=name, grouped_by_width=counts)
+        item = dict(case=name, grouped_by_width=grouped_counts)
         for phase in PHASES:
             times = {arm: median(row[f'{phase}_s'] for row in rows if row['arm'] == arm) for arm in ARMS}
             pairs = [{r['arm']: r[f'{phase}_s'] for r in rows if r['repeat'] == i} for i in range(2)]
@@ -77,7 +83,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     run = json.loads(args.run.read_bytes())
     cases = None
-    if args.heldout or run['engine'] == PRODUCTION_ENGINE:
+    if args.heldout or run['engine'] in (PRODUCTION_ENGINE, DECODE_ENGINE):
         from hipengine.loading.gguf import scan_gguf
         from hipengine.tokenization.gguf import Hy4GGUFTokenizer
         from scripts.hy4_ar_bench import ROOT, file_sha256, make_cases
@@ -85,7 +91,7 @@ if __name__ == '__main__':
         fixture = ROOT / 'benchmarks/prompts/mtpbench-code-general-ja.jsonl'
         assert file_sha256(fixture) == run['prompt_fixture_sha256']
         info = scan_gguf(Path(run['model_shards'][0]['path']))
-        if run['engine'] == PRODUCTION_ENGINE:
+        if run['engine'] in (PRODUCTION_ENGINE, DECODE_ENGINE):
             depths, prompts = PRODUCTION_DEPTHS, PRODUCTION_PROMPTS
         else:
             depths, prompts = HELDOUT_DEPTHS, HELDOUT_PROMPTS

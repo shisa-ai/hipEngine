@@ -15,6 +15,7 @@ from scripts import hy4_ar_bench as bench
 
 ENGINE = 'hy4-ffn-input-group-ab'
 PRODUCTION_ENGINE = 'hy4-ffn-input-production-ab'
+DECODE_ENGINE = 'hy4-ffn-input-decode-ab'
 ARMS = ('current', 'grouped')
 
 
@@ -50,20 +51,24 @@ def main():
     @contextmanager
     def native_ab(args):
         production = args.engine == PRODUCTION_ENGINE
+        decode_only = args.engine == DECODE_ENGINE
         native_args = SimpleNamespace(**{**vars(args), 'engine': 'hipengine'})
         with native(native_args) as generate:
             def call(tokens, outputs, arm):
                 assert arm in ARMS
                 paths, groups, geometry = Counter(), Counter(), set()
                 projections, digest = 0, sha256()
+                prefill_digest = None
                 logits = Hy4Session._logits
                 grouped = arm == ARMS[1]
 
                 def observe(session, x):
-                    nonlocal projections
+                    nonlocal projections, prefill_digest
                     out = logits(session, x)
                     assert np.isfinite(out).all()
                     digest.update(memoryview(out).cast('B'))
+                    if projections == 0:
+                        prefill_digest = digest.hexdigest()
                     projections += 1
                     return out
 
@@ -81,9 +86,11 @@ def main():
                         assert w.prefill_rows * 3 * 1536 <= w._max_output
                         geometry.add(layer)
                     paths[rows] += 1
-                    if grouped == production:
+                    active = grouped and (not decode_only or session.position >= len(tokens))
+                    if active == production:
                         return original(session, layer, x)
-                    return diagnostic_ffn(session, layer, x, grouped=grouped)
+                    assert not decode_only or (x.ndim == 1 and session.position >= len(tokens))
+                    return diagnostic_ffn(session, layer, x, grouped=active)
 
                 def group(w, names, x):
                     if names[0].endswith('.ffn_routed_down.weight'):
@@ -103,13 +110,16 @@ def main():
                     expected[tail] += 41
                 assert len(geometry) == 41 and width == 32
                 assert paths == +expected and projections == outputs
-                assert groups == (paths if grouped else {})
+                expected_groups = {1: 41 * (outputs - 1)} if decode_only else paths
+                assert groups == (expected_groups if grouped else {})
                 return dict(row, ffn_by_width=dict(paths), grouped_by_width=dict(groups),
-                            production_arm=ARMS[int(production)], logits_sha256=digest.hexdigest())
+                            production_arm=ARMS[int(production)], logits_sha256=digest.hexdigest(),
+                            prefill_logits_sha256=prefill_digest)
 
             yield call
 
-    with patch.dict(bench.AB_ARMS, {ENGINE: ARMS, PRODUCTION_ENGINE: ARMS}), patch.object(bench, 'native', native_ab):
+    engines = dict.fromkeys((ENGINE, PRODUCTION_ENGINE, DECODE_ENGINE), ARMS)
+    with patch.dict(bench.AB_ARMS, engines), patch.object(bench, 'native', native_ab):
         bench.main()
 
 

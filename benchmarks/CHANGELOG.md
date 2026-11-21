@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: decode-only feed-forward grouping improved decode throughput by 1.13% at 65 and 545 input tokens, matching prefill and decode logits in all 16 requests. [Decode-only A/B](results/2026-11-21-gfx1151-hy4-ffn-input-decode-ab.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: production feed-forward grouping reduced 65-token prefill throughput by 3.43% and raised 545-token prefill throughput by 0.27%. All 16 requests matched logits and greedy IDs; default unchanged. [Production A/B](results/2026-11-21-gfx1151-hy4-ffn-input-production-ab.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: three-projection feed-forward staging ran at 1.22× throughput at width one and 1.11× at width 32, with bit-identical outputs. [Projection-stage screen](results/2026-11-21-gfx1151-hy4-ffn-input-group-stage.json).
