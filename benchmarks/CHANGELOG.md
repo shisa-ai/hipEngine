@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: compact tiled Q4_K improved gate/up stage throughput by 17.45% at width 32 (18/18 wins); maximum activated-output relative L2 error was 2.03%. Default unchanged. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-tiled-mmq-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the three-plane tiled attention Q-B path changed prefill throughput by −0.32% and increased request time by 0.34% at 129 and 513 input tokens. Greedy IDs matched. Default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-qb-mmq-ab-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: three-plane tiled Q8_0 raised attention Q-B stage throughput by 10.07% at width 32 (12/12 wins). All 384 projection argmaxes matched FP32. Default unchanged. [Dense operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json).
