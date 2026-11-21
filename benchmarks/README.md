@@ -72,6 +72,10 @@ identical logits and greedy tokens in all 16 requests. The [production
 route](results/2026-11-21-gfx1151-hy4-expert-route-reuse-production.json)
 reproduced the 0.55% decode gain and saved 1,312 uploads per 32 decode
 transitions. Prefill continues to stage the gate/up and down routes separately.
+[Batching expert selection](results/2026-11-21-gfx1151-hy4-expert-selection-diagnostic.json)
+improved 65-token prefill throughput by 1.76% but reduced it by 0.41% at
+545 tokens. All 16 requests matched logits and greedy IDs. The default
+still selects experts one token at a time.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
