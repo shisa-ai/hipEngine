@@ -99,6 +99,12 @@ ROCm llama.cpp still led prefill by **5.13×** at the same 32-token chunk width
 as hipEngine. The 32- and 512-token widths matched all greedy continuations;
 at width 128, two of four prompts produced different continuations.
 
+A [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
+of one 512-token prompt at width 32 shows 13,665 host/device copy events in
+hipEngine prefill versus 485 in llama.cpp. The Q4_K projection kernels took
+8.79 s in hipEngine and 2.90 s in llama.cpp. These traces locate bottlenecks;
+the throughput table uses the unprofiled runs.
+
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
 Same-build HTTP measurements at `5efbe96f9`: one uncached request, BF16 KV,
