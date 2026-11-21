@@ -21,20 +21,19 @@ raised prefill by 6.25% at 257 input tokens. It did not become the default:
 the [numerical check](results/2026-11-21-gfx1151-hy4-router-blas-numerics.json)
 found a long-context KL divergence of 0.146, above the 0.05 limit.
 
-The most recent same-file comparison at 512 input tokens predates the
-wave-per-column kernel and favors llama.cpp. Both engines ran the same four
-prompts three times, with 32 decode transitions per request. All 33 greedy
-output IDs matched on each prompt. That does not establish
-full-logit or task-quality equivalence.
+At 512 input tokens, the shipping wave-per-column route still trails ROCm
+llama.cpp. Both engines ran the same four prompts three times, with 32 decode
+transitions per request. All 33 greedy output IDs matched on each prompt.
+That does not establish full-logit or task-quality equivalence.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine (chunked prefill and tiled projections) | 6.40–6.57 | 3.76–3.79 |
-| llama.cpp (ROCm) | 235.37–241.63 | 10.80–10.88 |
+| hipEngine | 12.23–13.59 | 5.82–5.89 |
+| llama.cpp (ROCm) | 238.22–243.29 | 10.69–10.91 |
 
-[Inputs, timings and engine identities](results/2026-11-21-gfx1151-hy4-same-file-p512-diagnostic.json).
-The [original same-file screen](results/2026-11-21-gfx1151-hy4-selected-f32-diagnostic.json)
-includes the pre-optimization route and used one run per prompt.
+[Inputs, timings and engine identities](results/2026-11-21-gfx1151-hy4-wavecol-same-file-p512.json).
+The [previous pack8 comparison](results/2026-11-21-gfx1151-hy4-same-file-p512-diagnostic.json)
+used the same protocol.
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 

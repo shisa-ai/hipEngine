@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S at 512 prompt tokens: hipEngine's wave-per-column default measured 12.23–13.59 prefill and 5.82–5.89 decode tok/s versus ROCm llama.cpp's 238.22–243.29 and 10.69–10.91 tok/s. Greedy IDs matched across four prompts and three repeats. [Same-file comparison](results/2026-11-21-gfx1151-hy4-wavecol-same-file-p512.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the experimental BLAS router failed its long-context numerical gate (maximum KL 0.146 vs. a 0.05 limit). All 557 top tokens matched; the shipping router is unchanged. [Numerical evidence](results/2026-11-21-gfx1151-hy4-router-blas-numerics.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: experimental BLAS router improved prefill by 6.25% and decode by 0.47% at 257 inputs across four prompts. Greedy IDs matched and each arm repeated exactly, but full logits differed across arms. Default unchanged. [Paired diagnostic](results/2026-11-21-gfx1151-hy4-router-blas-diagnostic.json).
