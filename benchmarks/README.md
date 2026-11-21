@@ -123,6 +123,11 @@ outputs matched in all 24 requests, including the 97-token controls that
 stayed serial. The default is unchanged: with [uncapped BLAS on real
 operands](results/2026-11-21-gfx1151-hy4-threaded-mla-blas.json), four workers
 ran at 0.74× serial attention throughput at prompt offset 480.
+A [rocBLAS attention screen](results/2026-11-21-gfx1151-hy4-rocblas-mla-screen.json)
+measured 2.84× and 3.69× the host attention throughput at prompt offsets 224
+and 480, including transfers and host softmax. It slowed to 0.78× at offset
+zero. Outputs differed by up to 4.53e-6. The operator screen did not feed
+candidate outputs into generation or measure request throughput.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
