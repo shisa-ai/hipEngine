@@ -27,6 +27,11 @@ The four cases used two repeats and 16 decode transitions each. Both arms
 used 32-token chunks and matched full logits and generated IDs within each
 case. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json).
 
+Tiling selected attention-head and expert projections raised prefill from
+**5.66–5.77 to 6.62–6.78 tok/s** and decode from **3.66–3.98 to 3.92–3.99 tok/s**
+at 65 and 129 input tokens. All four paired cases matched full logits and
+output IDs. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-selected-pack8-diagnostic.json).
+
 The separate same-file screen at 512 input tokens put the original hipEngine
 route at **2.89–2.90 prefill / 2.66–2.67 decode tok/s** and llama.cpp at
 **245–249 / 11.02–11.15 tok/s**. That screen used two prompts, one run each,

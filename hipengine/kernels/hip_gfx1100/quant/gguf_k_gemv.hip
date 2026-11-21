@@ -5620,6 +5620,14 @@ HIPENGINE_GGUF_K_EXPORTS(gguf_q8_0, 8)
 HIPENGINE_GGUF_K_EXPORTS(gguf_q5_k, 5)
 HIPENGINE_GGUF_K_EXPORTS(gguf_q6_k, 6)
 
+extern "C" int hipengine_gguf_q8_0_selected_pack8_gemv_f32_f32_out(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_k_selected_pack8_gemv_out<float, float, 8>(
+      x, selected, qweight, out, x_rows, rows, num_experts, in_features, out_features, threads, stream);
+}
+
 extern "C" int hipengine_gguf_q8_0_selected_gemv_f32_f32_out(
     const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
     int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,

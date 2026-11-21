@@ -32,7 +32,8 @@ from hipengine.util.amdgpu_vram import VramSampler, select_card  # noqa: E402
 
 AB_ARMS = {'ab': ('independent', 'grouped'),
            'prefill-ab': ('serial', 'chunked'),
-           'dense-ab': ('scalar', 'tiled')}
+           'dense-ab': ('scalar', 'tiled'),
+           'selected-ab': ('grouped', 'pack8')}
 
 
 def completion_row(response, prompt, outputs):
@@ -96,20 +97,26 @@ def native(args):
         weights = llm._get_text_generator().weights
         grouped = getattr(weights, '_selected', None)
         tiles = getattr(weights, '_dense_tiles', {})
+        selected_tiles = getattr(weights, '_selected_tiles', {})
         if args.engine == 'ab' and not grouped:
             raise RuntimeError('A/B requires both the selected GEMV path and the independent fallback')
         if args.engine == 'dense-ab' and len(tiles) != 2:
             raise RuntimeError('Dense A/B requires both registered Q8_0 tile kernels')
+        if args.engine == 'selected-ab' and not selected_tiles:
+            raise RuntimeError('Selected A/B requires registered FP32 pack8 kernels')
 
         def call(prompt, outputs, mode):
             nonlocal first_decode, position, digest
             if args.engine == 'ab':
                 weights.prefill_rows = 1  # Isolate projection grouping from prompt chunking.
+                weights._selected_tiles = {}  # Compare the original grouped kernel with independent calls.
                 weights._selected = grouped if mode == 'grouped' else {}
             elif args.engine == 'prefill-ab':
                 weights.prefill_rows = 1 if mode == 'serial' else HY4_PREFILL_ROWS
             elif args.engine == 'dense-ab':
                 weights._dense_tiles = tiles if mode == 'tiled' else {}
+            elif args.engine == 'selected-ab':
+                weights._selected_tiles = selected_tiles if mode == 'pack8' else {}
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.
@@ -128,6 +135,7 @@ def native(args):
                         logits_sha256=digest.hexdigest() if digest is not None else None,
                         prefill_rows=weights.prefill_rows,
                         dense_tiles=sorted(name for name, _ in getattr(weights, '_dense_tiles', {}).values()),
+                        selected_tiles=sorted(q.name for q in getattr(weights, '_selected_tiles', {})),
                         selected_codecs=sorted(q.name for q in getattr(weights, '_selected', {})))
 
         yield call

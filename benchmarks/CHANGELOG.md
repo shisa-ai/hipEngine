@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: selected head and expert tiling increased prefill throughput by 16.9–17.4% and decode by 0.3–7.7% at 65 and 129 input tokens, with identical logits and greedy IDs across all 16 rows within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-selected-pack8-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: tiled dense Q8_0 projections increased prefill by 31.9–32.7% and decode by 10.0–10.9% at 65 and 129 input tokens. All 16 rows matched full logits and greedy IDs within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 32-token chunks increased prefill throughput by 22.1–24.6% versus grouped serial prefill at 65 and 257 input tokens. All 16 measurements matched full logits and greedy IDs within their cases. [Paired results](results/2026-11-21-gfx1151-hy4-chunk-prefill-diagnostic.json).

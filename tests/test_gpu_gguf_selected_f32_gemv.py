@@ -20,7 +20,11 @@ from tests._gguf_synthetic_weights import make_q4_k_weight, make_q8_0_weight
     (GGMLQuantizationType.Q4_K, build_gguf_q4_k_gemv, make_q4_k_weight, 768),
     (GGMLQuantizationType.Q8_0, build_gguf_k_gemv, make_q8_0_weight, 192),
 ])
-def test_selected_f32_gemv_matches_independent_launches(qtype, builder, make_weight, k):
+@pytest.mark.parametrize("variant,n", [
+    ("selected_gemv_f32_f32_out", 13),
+    ("selected_pack8_gemv_f32_f32_out", 64),
+])
+def test_selected_f32_gemv_matches_independent_launches(qtype, builder, make_weight, k, variant, n):
     try:
         ctypes.CDLL("libamdhip64.so")
     except OSError as exc:
@@ -33,10 +37,9 @@ def test_selected_f32_gemv_matches_independent_launches(qtype, builder, make_wei
     load_backend_kernel_package(backend)
     dtype = f"gguf_{qtype.name.lower()}"
     scalar = resolve(backend=backend, layer="linear", quant=dtype, variant="gemv_f32_f32_out")
-    assert is_registered(KernelKey(backend, "linear", dtype, "selected_gemv_f32_f32_out"))
-    selected = resolve(backend=backend, layer="linear", quant=dtype, variant="selected_gemv_f32_f32_out")
+    assert is_registered(KernelKey(backend, "linear", dtype, variant))
+    selected = resolve(backend=backend, layer="linear", quant=dtype, variant=variant)
     runtime = get_hip_runtime()
-    n = 13
     ids = np.array([3, 1, 3, 0], dtype=np.int64)
     raw = make_weight(4 * n, k).reshape(4, n, -1)
     x = np.random.default_rng(412).standard_normal((len(ids), k), dtype=np.float32)
@@ -56,14 +59,17 @@ def test_selected_f32_gemv_matches_independent_launches(qtype, builder, make_wei
         ref = np.empty((len(ids), n), dtype=np.float32)
         out = np.empty_like(ref)
         rp, op = arena.allocate(ref.nbytes).ptr, arena.allocate(out.nbytes).ptr
-        for x_rows in (1, len(ids)):
+        for x_rows in (1, 2, len(ids)):
+            lanes = len(ids) // x_rows
             for i, idx in enumerate(ids):
-                scalar(xp + (i if x_rows > 1 else 0) * 4 * k, wp + int(idx) * raw[0].nbytes,
+                scalar(xp + (i // lanes) * 4 * k, wp + int(idx) * raw[0].nbytes,
                        rp + i * 4 * n, 1, k, n, **opts)
             selected(xp, ip, wp, op, x_rows, len(ids), len(raw), k, n, **opts)
             runtime.memcpy(ref.ctypes.data, rp, ref.nbytes, MemcpyKind.DEVICE_TO_HOST)
             runtime.memcpy(out.ctypes.data, op, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
             np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
             dense = dequantize_gguf_data(raw[ids], qtype)
-            expect = np.einsum("rnk,rk->rn", dense, x if x_rows > 1 else np.broadcast_to(x[:1], x.shape))
+            # Use a higher-precision oracle so NumPy's reduction order cannot
+            # dominate this tolerance. The GPU-to-GPU check above stays exact.
+            expect = np.einsum("rnk,rk->rn", dense, np.repeat(x[:x_rows], lanes, axis=0), dtype=np.float64)
             np.testing.assert_allclose(out, expect, atol=2e-4, rtol=2e-5)

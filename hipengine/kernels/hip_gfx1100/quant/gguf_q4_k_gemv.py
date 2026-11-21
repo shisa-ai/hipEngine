@@ -1503,6 +1503,9 @@ def gguf_q4_k_selected_grouped_prefill_staged_out8_bf16_bf16_out(
         runtime.check(int(err))
 
 
+gguf_q4_k_selected_pack8_gemv_f32_f32_out = _make_selected_wrapper(
+    "hipengine_gguf_q4_k_selected_pack8_gemv_f32_f32_out"
+)
 gguf_q4_k_selected_pack8_gemv_bf16_bf16_out = _make_selected_wrapper(
     _SYMBOL_SELECTED_PACK8_BF16_BF16_OUT
 )
@@ -1545,6 +1548,7 @@ _EXTRA_Q4_K_WRAPPERS = {
     "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_silu_logical128_t64_gemv_bf16_bf16_out,
     "selected_dual_q8_1_dp4a_silu_logical128_t64_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_q8_1_dp4a_silu_logical128_t64_gemv_bf16_bf16_out,
     "selected_dual_dp4a_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_dp4a_gemv_bf16_bf16_out,
+    "selected_pack8_gemv_f32_f32_out": gguf_q4_k_selected_pack8_gemv_f32_f32_out,
     "selected_pack8_gemv_bf16_bf16_out": gguf_q4_k_selected_pack8_gemv_bf16_bf16_out,
     "prefill_f32_f32_out": gguf_q4_k_prefill_f32_f32_out,
     "prefill_f32_fp16_out": gguf_q4_k_prefill_f32_fp16_out,

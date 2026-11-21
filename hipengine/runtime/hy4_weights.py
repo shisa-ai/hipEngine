@@ -80,6 +80,7 @@ class Hy4Weights:
         self._launch = {}
         self._dense_tiles = {}
         self._selected = {}
+        self._selected_tiles = {}
         self._closed = False
         gpu_refs = []
         for name, (_, tensor) in model.weights.items():
@@ -106,6 +107,11 @@ class Hy4Weights:
                 self._dense_tiles[qtype, multiple_rows] = (
                     variant, resolve(backend=backend, layer=layer, quant=quant, variant=variant),
                 )
+        variant = "selected_pack8_gemv_f32_f32_out"
+        for qtype in self._selected:
+            layer, quant, _ = _LINEAR_KEYS[qtype]
+            if is_registered(KernelKey(backend, layer, quant, variant)):
+                self._selected_tiles[qtype] = resolve(backend=backend, layer=layer, quant=quant, variant=variant)
         # Use separate bounded owners; one 80+ GiB hipMalloc exceeds the
         # per-allocation limit on some UMA setups. Keep raw GGUF quant bytes.
         capacities, placement = _placement([t.nbytes for t in gpu_refs])
@@ -258,8 +264,9 @@ class Hy4Weights:
         elif count <= self._max_selected and qtype in self._selected:
             selected = np.ascontiguousarray(ids, dtype=np.int64)
             self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
-            self._selected[qtype](self._input, self._indices, ptr, self._output,
-                                  x_rows, count, shape[0], k, n, **kw)
+            launch = self._selected_tiles.get(qtype) if n % 8 == 0 else None
+            (launch or self._selected[qtype])(self._input, self._indices, ptr, self._output,
+                                              x_rows, count, shape[0], k, n, **kw)
         else:
             launch = self._launch[qtype]
             stride = size // shape[0]
