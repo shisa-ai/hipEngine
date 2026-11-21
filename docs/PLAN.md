@@ -1346,7 +1346,9 @@ projection launches while writing the latent cache and updating the indexer
 in token order. Each decode step advances one token. The runner composes
 registered linears with host attention. Independent attention and feed-forward
 projections that share an input can use a single upload and readback without
-changing their kernels. On gfx1151, Q8_0 attention head projections reuse
+changing their kernels. During decode, the routed-down projection and the
+shared expert's gate and up projections share staging. Prefill, including a
+one-token prompt tail, keeps them separate. On gfx1151, Q8_0 attention head projections reuse
 weights between adjacent prompt tokens without staging head indices. Q4_K
 expert projections can share weight reads between two prompt routes to the
 same expert and still write outputs in the original route order. Multi-token

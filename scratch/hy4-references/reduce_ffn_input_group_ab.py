@@ -13,17 +13,20 @@ PRODUCTION_PROMPTS = {'code_topological_sort', 'general_en_explain'}
 PRODUCTION_DEPTHS = (65, 545)
 PRODUCTION_ENGINE = 'hy4-ffn-input-production-ab'
 DECODE_ENGINE = 'hy4-ffn-input-decode-ab'
+DECODE_PRODUCTION_ENGINE = 'hy4-ffn-input-decode-production-ab'
+REQUEST_FIXTURE_ENGINES = (PRODUCTION_ENGINE, DECODE_ENGINE, DECODE_PRODUCTION_ENGINE)
 
 
 def summarize(run, reference, *, heldout_cases=None):
-    production = run['engine'] == PRODUCTION_ENGINE
-    decode_only = run['engine'] == DECODE_ENGINE
-    assert run['status'] == 'complete' and (production or decode_only or run['engine'] == 'hy4-ffn-input-group-ab')
+    fixed_fixture = run['engine'] in REQUEST_FIXTURE_ENGINES
+    production = run['engine'] in (PRODUCTION_ENGINE, DECODE_PRODUCTION_ENGINE)
+    decode_only = run['engine'] in (DECODE_ENGINE, DECODE_PRODUCTION_ENGINE)
+    assert run['status'] == 'complete' and (fixed_fixture or run['engine'] == 'hy4-ffn-input-group-ab')
     heldout = heldout_cases is not None
-    assert heldout or not (production or decode_only)
+    assert heldout or not fixed_fixture
     cases = heldout_cases if heldout else reference['cases']
-    depths = PRODUCTION_DEPTHS if production or decode_only else HELDOUT_DEPTHS if heldout else (129, 513)
-    assert len(cases) == (6 if heldout and not (production or decode_only) else 4) and run['cases'] == cases
+    depths = PRODUCTION_DEPTHS if fixed_fixture else HELDOUT_DEPTHS if heldout else (129, 513)
+    assert len(cases) == (6 if heldout and not fixed_fixture else 4) and run['cases'] == cases
     assert run['outputs'] == (33 if decode_only else 9) and len(run['rows']) == 4 * len(cases)
     for key in ('host', 'kernel', 'hipcc', 'backend', 'quant', 'kv', 'concurrency', 'context',
                 'environment', 'model_shards', 'prompt_fixture_sha256'):
@@ -56,7 +59,7 @@ def summarize(run, reference, *, heldout_cases=None):
             assert tuple(row['output_ids']) == expected_ids and len(row['output_ids']) == run['outputs']
             assert row['ffn_by_width'] == counts
             assert row['grouped_by_width'] == (grouped_counts if row['arm'] == ARMS[1] else {})
-            if production or decode_only:
+            if fixed_fixture:
                 assert row['production_arm'] == ARMS[int(production)]
             for key in ('prefill_rows', 'dense_tiles', 'selected_tiles', 'selected_codecs'):
                 assert row[key] == control[key], (name, key)
@@ -83,7 +86,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     run = json.loads(args.run.read_bytes())
     cases = None
-    if args.heldout or run['engine'] in (PRODUCTION_ENGINE, DECODE_ENGINE):
+    if args.heldout or run['engine'] in REQUEST_FIXTURE_ENGINES:
         from hipengine.loading.gguf import scan_gguf
         from hipengine.tokenization.gguf import Hy4GGUFTokenizer
         from scripts.hy4_ar_bench import ROOT, file_sha256, make_cases
@@ -91,7 +94,7 @@ if __name__ == '__main__':
         fixture = ROOT / 'benchmarks/prompts/mtpbench-code-general-ja.jsonl'
         assert file_sha256(fixture) == run['prompt_fixture_sha256']
         info = scan_gguf(Path(run['model_shards'][0]['path']))
-        if run['engine'] in (PRODUCTION_ENGINE, DECODE_ENGINE):
+        if run['engine'] in REQUEST_FIXTURE_ENGINES:
             depths, prompts = PRODUCTION_DEPTHS, PRODUCTION_PROMPTS
         else:
             depths, prompts = HELDOUT_DEPTHS, HELDOUT_PROMPTS

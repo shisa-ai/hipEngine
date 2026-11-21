@@ -1,6 +1,6 @@
 """Measure shared staging for three independent Hy4 feed-forward projections."""
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,6 +16,7 @@ from scripts import hy4_ar_bench as bench
 ENGINE = 'hy4-ffn-input-group-ab'
 PRODUCTION_ENGINE = 'hy4-ffn-input-production-ab'
 DECODE_ENGINE = 'hy4-ffn-input-decode-ab'
+DECODE_PRODUCTION_ENGINE = 'hy4-ffn-input-decode-production-ab'
 ARMS = ('current', 'grouped')
 
 
@@ -50,8 +51,8 @@ def main():
 
     @contextmanager
     def native_ab(args):
-        production = args.engine == PRODUCTION_ENGINE
-        decode_only = args.engine == DECODE_ENGINE
+        production = args.engine in (PRODUCTION_ENGINE, DECODE_PRODUCTION_ENGINE)
+        decode_only = args.engine in (DECODE_ENGINE, DECODE_PRODUCTION_ENGINE)
         native_args = SimpleNamespace(**{**vars(args), 'engine': 'hipengine'})
         with native(native_args) as generate:
             def call(tokens, outputs, arm):
@@ -61,6 +62,13 @@ def main():
                 prefill_digest = None
                 logits = Hy4Session._logits
                 grouped = arm == ARMS[1]
+                in_decode = False
+                init = Hy4Session.__init__
+
+                def make_session(s, cfg, weights, engram, capacity, *, prompt_length):
+                    assert prompt_length == len(tokens)
+                    init(s, cfg, weights, engram, capacity,
+                         prompt_length=prompt_length if grouped else capacity)
 
                 def observe(session, x):
                     nonlocal projections, prefill_digest
@@ -73,6 +81,8 @@ def main():
                     return out
 
                 def feedforward(session, layer, x):
+                    nonlocal in_decode
+                    in_decode = session.position >= len(tokens)
                     if layer < session.cfg.dense_layers:
                         return original(session, layer, x)
                     w = session.weights
@@ -86,22 +96,31 @@ def main():
                         assert w.prefill_rows * 3 * 1536 <= w._max_output
                         geometry.add(layer)
                     paths[rows] += 1
-                    active = grouped and (not decode_only or session.position >= len(tokens))
-                    if active == production:
+                    if args.engine == DECODE_PRODUCTION_ENGINE:
                         return original(session, layer, x)
-                    assert not decode_only or (x.ndim == 1 and session.position >= len(tokens))
-                    return diagnostic_ffn(session, layer, x, grouped=active)
+                    if decode_only:
+                        if not in_decode or grouped == production:
+                            return original(session, layer, x)
+                        assert x.ndim == 1
+                    elif grouped == production:
+                        return original(session, layer, x)
+                    return diagnostic_ffn(session, layer, x, grouped=grouped)
 
                 def group(w, names, x):
                     if names[0].endswith('.ffn_routed_down.weight'):
                         assert len(names) == 3 and names[1].endswith('.ffn_gate_shexp.weight')
                         assert names[2].endswith('.ffn_up_shexp.weight')
+                        assert not decode_only or (in_decode and x.ndim == 1)
                         groups[1 if x.ndim == 1 else len(x)] += 1
                     return dense_group(w, names, x)
 
                 dense_group = Hy4Weights.dense_group
-                with patch.object(Hy4Session, '_feedforward', feedforward), \
-                     patch.object(Hy4Session, '_logits', observe), patch.object(Hy4Weights, 'dense_group', group):
+                with ExitStack() as stack:
+                    if args.engine == DECODE_PRODUCTION_ENGINE:
+                        stack.enter_context(patch.object(Hy4Session, '__init__', make_session))
+                    stack.enter_context(patch.object(Hy4Session, '_feedforward', feedforward))
+                    stack.enter_context(patch.object(Hy4Session, '_logits', observe))
+                    stack.enter_context(patch.object(Hy4Weights, 'dense_group', group))
                     row = generate(tokens, outputs, arm)
                 width = row['prefill_rows']
                 full, tail = divmod(len(tokens), width)
@@ -118,7 +137,7 @@ def main():
 
             yield call
 
-    engines = dict.fromkeys((ENGINE, PRODUCTION_ENGINE, DECODE_ENGINE), ARMS)
+    engines = dict.fromkeys((ENGINE, PRODUCTION_ENGINE, DECODE_ENGINE, DECODE_PRODUCTION_ENGINE), ARMS)
     with patch.dict(bench.AB_ARMS, engines), patch.object(bench, 'native', native_ab):
         bench.main()
 

@@ -117,7 +117,7 @@ class Hy4GGUFGenerator:
             return GenerationOutput("", finish_details=FinishDetails("length", length_limit=0),
                                     generated_token_ids=(), prompt_tokens=len(ids))
         self.prepare()
-        session = Hy4Session(self.model.config, self.weights, self.engram, needed)
+        session = Hy4Session(self.model.config, self.weights, self.engram, needed, prompt_length=len(ids))
         chunk_rows = getattr(self.weights, "prefill_rows", 1)
         if chunk_rows == 1:
             for i, token in enumerate(ids):

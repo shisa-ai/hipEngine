@@ -9,9 +9,12 @@ from hipengine.kernels.cpu_reference.hy4 import (
 
 
 class Hy4Session:
-    def __init__(self, cfg, weights, engram, capacity: int):
+    def __init__(self, cfg, weights, engram, capacity: int, *, prompt_length: int | None = None):
         if not 0 < capacity <= cfg.context:
             raise ValueError(f"Hy4 context must be between 1 and {cfg.context}")
+        if prompt_length is not None and not 0 < prompt_length <= capacity:
+            raise ValueError("Hy4 prompt length must fit the session capacity")
+        self._prompt_length = capacity if prompt_length is None else prompt_length
         self.cfg, self.weights, self.engram = cfg, weights, engram
         self.capacity = capacity
         self.position = 0
@@ -243,12 +246,23 @@ class Hy4Session:
                 ids, weights = select_experts(logits, bias, c.top_k, c.expert_scale)
             else:
                 ids, weights = map(np.stack, zip(*(select_experts(row, bias, c.top_k, c.expert_scale) for row in logits)))
-            z = w.linear(p + "ffn_routed_down.weight", x)
+            # A singleton prompt tail still uses the prefill schedule.
+            decode = x.ndim == 1 and self.position >= self._prompt_length
+            if decode:
+                z, shared_gate, shared_up = w.dense_group((p + "ffn_routed_down.weight",
+                                                          p + "ffn_gate_shexp.weight",
+                                                          p + "ffn_up_shexp.weight"), x)
+            else:
+                z = w.linear(p + "ffn_routed_down.weight", x)
             limit = c.clamps[i]
             gate, up = w.selected_pair(p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", z, ids)
             gate = np.minimum(gate, limit)
             up = np.clip(up, -limit, limit)
             routed = w.routed_tail(p + "ffn_down_exps.weight", p + "ffn_routed_up.weight",
                                    gate * sigmoid(gate) * up, ids, weights)
-            out = routed + ffn("_shexp")
+            if decode:
+                shared = w.linear(p + "ffn_down_shexp.weight", shared_gate * sigmoid(shared_gate) * shared_up)
+            else:
+                shared = ffn("_shexp")
+            out = routed + shared
         return rms(out, c.eps, w.host(p + "post_ffw_norm.weight"))

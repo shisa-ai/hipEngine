@@ -53,6 +53,7 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
     original_heads = Hy4Weights.project_heads
     in_group = in_heads = False
     dispatched = set()
+    routed_input_groups = []
     router_shapes = []
     head_shapes = []
     decode_heads = []
@@ -79,6 +80,8 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         finally:
             in_group = False
         dispatched.add((len(names), x.ndim))
+        if names[0].endswith('.ffn_routed_down.weight'):
+            routed_input_groups.append((names, x.ndim))
         return result
 
     def check_linear(self, name, x, indices=None):
@@ -105,6 +108,10 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         assert dispatched == {(2, 1), (2, 2), (3, 1), (3, 2)}
         generator = llm._get_text_generator()
         cfg = generator.model.config
+        routed_names = [tuple(f'blk.{layer}.{name}.weight' for name in
+                              ('ffn_routed_down', 'ffn_gate_shexp', 'ffn_up_shexp'))
+                        for layer in range(cfg.dense_layers, cfg.layers)]
+        assert routed_input_groups == [(names, 1) for names in routed_names]
         expected = [(5, cfg.hidden)] * (cfg.layers - cfg.dense_layers)
         assert router_shapes == (expected if generator.weights._threaded_router else [])
         expected_heads = [f'blk.{layer}.attn_{role}_b.weight' for layer in range(cfg.layers) for role in ('k', 'v')]

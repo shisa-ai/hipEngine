@@ -349,6 +349,12 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
         if arr.ndim == 1 and 'norm' in name:
             arr.fill(1.)
     batch_projections = []
+    routed_input_groups = []
+
+    def dense_group(names, x):
+        if names[0].endswith('.ffn_routed_down.weight'):
+            routed_input_groups.append((names, x.ndim))
+        return tuple(linear(name, x) for name in names)
 
     def linear(name, x, indices=None):
         weights = dense[name]
@@ -371,7 +377,7 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     weights = SimpleNamespace(embedding=lambda t: dense['token_embd.weight'][t],
                               host=dense.__getitem__, optional_host=dense.get, linear=linear,
                               project_heads=project_heads,
-                              dense_group=lambda names, x: tuple(linear(name, x) for name in names),
+                              dense_group=dense_group,
                               selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)),
                               routed_tail=routed_tail)
     requested = []
@@ -387,19 +393,22 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     expected_rows = sorted(requested)
     requested.clear()
     batch_projections.clear()
-    chunked = Hy4Session(cfg, weights, engram, 16)
-    for first, end in ((0, 2), (2, 5), (5, 9)):
+    chunked = Hy4Session(cfg, weights, engram, 16, prompt_length=9)
+    for first, end in ((0, 2), (2, 5), (5, 8), (8, 9)):
         np.testing.assert_array_equal(chunked.prefill_chunk(tokens[first:end]), expected[end - 1])
+    assert not routed_input_groups
     np.testing.assert_array_equal(chunked.step(tokens[9]), expected[9])
     np.testing.assert_array_equal(chunked.step(tokens[10]), expected[10])
+    routed_inputs = ('blk.1.ffn_routed_down.weight', 'blk.1.ffn_gate_shexp.weight', 'blk.1.ffn_up_shexp.weight')
+    assert routed_input_groups == [(routed_inputs, 1)] * 2
     assert sorted(requested) == expected_rows
     assert chunked.position == serial.position and chunked.history == serial.history
     for actual, target in zip(chunked.keys, serial.keys, strict=True):
         np.testing.assert_array_equal(actual[:len(tokens)], target[:len(tokens)])
     for actual, target in zip(chunked.pools[1], serial.pools[1], strict=True):
         np.testing.assert_array_equal(actual[:len(tokens) // cfg.pool], target[:len(tokens) // cfg.pool])
-    assert ('blk.0.attn_k_b.weight', 4) in batch_projections
-    assert ('blk.1.ffn_down_exps.weight', 4) in batch_projections
+    assert ('blk.0.attn_k_b.weight', 3) in batch_projections
+    assert ('blk.1.ffn_down_exps.weight', 3) in batch_projections
 
     interrupted = Hy4Session(cfg, weights, engram, 16)
     checks = 0
@@ -426,8 +435,8 @@ def test_hy4_generator_keeps_prompt_history_and_stops_without_advancing(monkeypa
     calls = []
 
     class Session:
-        def __init__(self, config, weights, engram, needed):
-            assert needed == 5
+        def __init__(self, config, weights, engram, needed, *, prompt_length):
+            assert needed == 5 and prompt_length == 2
 
         def step(self, token, *, logits=True):
             calls.append((token, logits))
