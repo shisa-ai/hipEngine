@@ -46,6 +46,10 @@ All full-logit hashes and greedy IDs matched. Decode uses the same kernel
 in both arms; its timing differences do not measure a decode optimization.
 [Paired expert projection timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
 
+An [in-place host attention experiment](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json)
+matched full logits but did not improve request throughput at 129 and 257
+tokens. The default is unchanged.
+
 At 512 input tokens, ROCm llama.cpp leads hipEngine by **17.39× in prefill**
 and **1.76× in decode** (geometric means across four prompts). Both engines
 ran the same GGUF files and token IDs three times, with 32 decode transitions

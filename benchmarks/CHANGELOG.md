@@ -1,3 +1,5 @@
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in-place host attention preserved exact logits but did not improve public throughput across four 129- and 257-token cases (−0.02% prefill, −0.10% decode). Default unchanged. [Host profile and paired timings](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S at 512 input tokens: hipEngine measured 14.04–14.32 prefill and 6.26–6.28 decode tok/s versus ROCm llama.cpp at 243.94–249.57 and 10.88–11.14 tok/s. All greedy IDs matched in 24 measured requests. [Same-file comparison and phase trace](results/2026-11-21-gfx1151-hy4-pairrows-same-file-p512.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: sharing Q4_K expert weights between prompt routes improved prefill by 14.6% at 65 and 129 tokens, from 11.86–14.13 to 14.02–15.82 tok/s. All full-logit hashes and greedy IDs matched; the decode kernel is unchanged. [Paired timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
