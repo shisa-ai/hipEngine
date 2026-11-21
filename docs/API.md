@@ -486,6 +486,33 @@ export HIPENGINE_API_KEY=local-secret
 curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 ```
 
+### Hy4 Flash text inference
+
+The `hy_v4_flash` GGUF plugin runs text generation on `gfx1151` with the
+Q4_K routed experts resident in GPU-accessible memory. It reads Engram rows
+on demand from the original GGUF on SSD. Keep all shards together and pass
+the first shard or a directory containing just that model.
+
+```python
+from hipengine import LLM, SamplingParams
+
+llm = LLM(
+    "/models/gguf/nace-ai-Hy4-flash-Q4_K_M",
+    backend="hip_gfx1151",
+    max_sequence_length=4096,
+)
+try:
+    print(llm.generate("The capital of Japan is", SamplingParams(temperature=0, max_tokens=16))[0])
+finally:
+    llm.close()
+```
+
+This route uses serial autoregressive text inference with FP32 latent KV.
+Engram offload does not offload the expert weights. Greedy output is not
+necessarily identical to llama.cpp: the two runtimes use different projection
+arithmetic. The implementation does not include batched prefill, speculative
+drafting, vision, or tool-call serving.
+
 ## Endpoints
 
 | Endpoint | Status | Notes |

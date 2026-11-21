@@ -1,0 +1,189 @@
+"""Native Hy4 Flash text generation with file-backed Engram lookups."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextlib import ExitStack
+from dataclasses import replace
+from pathlib import Path
+from threading import RLock
+
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.registry import FinishDetails, GenerationOutput, TokenLogprob, register_text_generator
+from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token, thinking_budget_state_from_params
+from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
+from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
+from hipengine.runtime.hy4_runner import Hy4Session
+from hipengine.runtime.hy4_weights import Hy4Weights
+from hipengine.tokenization.gguf import Hy4GGUFTokenizer
+
+
+def _raise_template_error(message):
+    raise ValueError(message)
+
+
+class Hy4GGUFGenerator:
+    server_plain_ar_max_active_requests = 1
+
+    def __init__(self, *, model_path, weight_index, backend, max_sequence_length=None):
+        self.model = build_hy4_map(hy4_shards(Path(model_path), weight_index))
+        self.backend = backend
+        self.context_length = self.model.config.context
+        self.max_sequence_length = min(self.context_length, 4096) if max_sequence_length is None else max_sequence_length
+        self._check_capacity(self.max_sequence_length)
+        self.tokenizer = Hy4GGUFTokenizer.from_gguf_info(weight_index)
+        self._lock = RLock()
+        self._owner = None
+        self._closed = False
+        self._template = None
+        if self.tokenizer.chat_template:
+            env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+            env.globals["raise_exception"] = _raise_template_error
+            self._template = env.from_string(self.tokenizer.chat_template)
+
+    def tokenize(self, text):
+        return tuple(self.tokenizer.encode(text))
+
+    def detokenize(self, token_ids, *, skip_special=False):
+        return self.tokenizer.decode(token_ids, skip_special=skip_special)
+
+    def render_chat_prompt(self, messages, *, tools=None, enable_thinking=False, add_generation_prompt=True):
+        if self._template is None:
+            raise ValueError("Hy4 chat requires an embedded GGUF chat template")
+        if tools:
+            raise NotImplementedError("Hy4 tool-call serving is not implemented")
+        return self._template.render(
+            messages=[dict(m) if isinstance(m, Mapping) else m.model_dump() for m in messages],
+            tools=None, reasoning_effort="high" if enable_thinking else "no_think",
+            add_generation_prompt=add_generation_prompt,
+        )
+
+    def _check_capacity(self, capacity):
+        if not 0 < capacity <= self.context_length:
+            raise ValueError(f"Hy4 context must be between 1 and {self.context_length}")
+
+    def prepare(self, *, max_sequence_length=None, sampling_params=None):
+        if sampling_params is not None:
+            self._validate_kv(sampling_params.kv_storage)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Hy4 generator is closed")
+            capacity = self.max_sequence_length if max_sequence_length is None else max_sequence_length
+            self._check_capacity(capacity)
+            if self._owner is None:
+                with ExitStack() as owner:
+                    path, tensor = self.model.weights[ENGRAM_TABLE]
+                    self.engram = owner.enter_context(EngramRowReader(path, tensor, self.model.config.engram))
+                    self.weights = Hy4Weights(self.model, self.backend)
+                    owner.callback(self.weights.close)
+                    self._owner = owner.pop_all()
+            self.max_sequence_length = capacity
+            return capacity
+
+    @staticmethod
+    def _validate_kv(storage):
+        if storage not in ("auto", "fp32"):
+            raise ValueError("Hy4 uses FP32 latent KV; choose --kv-storage auto on the server")
+
+    def validate_request(self, request):
+        self._validate_kv(request.kv_storage)
+        if request.grammar is not None or request.tool_call_constraint is not None:
+            raise NotImplementedError("Hy4 does not implement grammar or tool-call serving")
+        if request.resident_session_key is not None:
+            raise NotImplementedError("Hy4 does not implement reusable resident sessions")
+
+    def generate(self, request):
+        return [out.text for out in self.generate_detailed(request)]
+
+    def generate_detailed(self, request):
+        self.validate_request(request)
+        if request.eos_token_id is None:
+            request = replace(request, eos_token_id=self.tokenizer.eos_token_id)
+        with self._lock:
+            return [self._row(request, i) for i in range(len(request.prompts))]
+
+    def _row(self, request, row):
+        ids = request.prompt_token_ids(row, self.tokenize)
+        if not ids or any(not 0 <= t < self.model.config.vocab for t in ids):
+            raise ValueError("Hy4 needs a nonempty prompt with valid token IDs")
+        # The last sampled token is not evaluated unless the user requests one more.
+        needed = len(ids) + max(0, request.max_tokens - 1)
+        if needed > self.max_sequence_length:
+            raise ValueError(f"Hy4 needs {needed} positions but context is {self.max_sequence_length}")
+        raise_if_generation_deadline_expired(request)
+        if not request.max_tokens:
+            return GenerationOutput("", finish_details=FinishDetails("length", length_limit=0),
+                                    generated_token_ids=(), prompt_tokens=len(ids))
+        self.prepare()
+        session = Hy4Session(self.model.config, self.weights, self.engram, needed)
+        for i, token in enumerate(ids):
+            raise_if_generation_deadline_expired(request)
+            logits = session.step(token, logits=i == len(ids) - 1)
+        state = RowSamplingState(
+            prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row,
+            stop_token_sequences=request.stop_token_sequences,
+            forced_tokens_pending=request.forced_tokens_pending, forced_token_reason=request.forced_token_reason,
+            post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
+            post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
+            force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
+            force_sequence_completion_reason=request.force_sequence_completion_reason,
+            json_object_close_forcing=request.json_object_close_forcing,
+            thinking_budget=thinking_budget_state_from_params(request),
+        )
+        details = FinishDetails("length", length_limit=request.max_tokens)
+        logprobs = []
+        suppressed = 0
+        decode = self.detokenize
+        incremental = self.tokenizer.incremental_decoder()
+        for i in range(request.max_tokens):
+            raise_if_generation_deadline_expired(request)
+            sample = select_token(logits, request, state, token_text_for_id=lambda token: decode((token,)))
+            token = sample.token_id
+            state.observe_selected_token_text(incremental.feed((token,)), remaining_tokens=request.max_tokens - i - 1,
+                                              encode_text=self.tokenize)
+            generated = state.generated_tokens
+            if request.logprobs:
+                logprobs.append(TokenLogprob(
+                    token, decode((token,)), sample.logprob,
+                    tuple((t, decode((t,)), p) for t, p in sample.top_logprobs),
+                    tuple(self.tokenizer.decode_token_bytes(token)),
+                    tuple(tuple(self.tokenizer.decode_token_bytes(t)) for t, _ in sample.top_logprobs),
+                ))
+            if len(generated) >= request.min_tokens:
+                if not request.ignore_eos and token == request.eos_token_id:
+                    details, suppressed = FinishDetails("eos", eos_token_id=token), 1
+                    break
+                if token in request.stop_token_ids:
+                    details, suppressed = FinishDetails("stop", stop_sequence=(token,)), 1
+                    break
+                for stop in request.stop_token_sequences:
+                    if len(stop) <= len(generated) and tuple(generated[-len(stop):]) == stop:
+                        details, suppressed = FinishDetails("stop", stop_sequence=stop), len(stop)
+                        break
+                if suppressed:
+                    break
+            if i + 1 < request.max_tokens:
+                logits = session.step(token)
+        details = finish_details_with_sampling_state(replace(details, sampler_mode=sample.mode.value), state)
+        visible = len(state.generated_tokens) - suppressed
+        return GenerationOutput(
+            text=decode(state.generated_tokens[:visible]), token_logprobs=tuple(logprobs[:visible]),
+            finish_details=details, generated_token_ids=tuple(state.generated_tokens), prompt_tokens=len(ids),
+        )
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            if self._owner is not None:
+                owner, self._owner = self._owner, None
+                owner.close()
+
+
+def make_hy4_gfx1151(*, model_path, weight_index, model_plugin, max_sequence_length=None):
+    return Hy4GGUFGenerator(model_path=model_path, weight_index=weight_index, backend="hip_gfx1151",
+                            max_sequence_length=max_sequence_length)
+
+
+register_text_generator(model="hy4_gguf", backend="hip_gfx1151", quant="gguf_q4_k_m", factory=make_hy4_gfx1151)

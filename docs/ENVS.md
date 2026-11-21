@@ -924,6 +924,7 @@ artifacts or explicitly opt into GPU-gated suites. They are not product knobs.
 | `HIPENGINE_GEMMA4_GGUF` | unset | Text GGUF path for `tests/test_live_gemma4_vision.py`; both Gemma image artifact variables must point to existing files. |
 | `HIPENGINE_GEMMA4_MMPROJ` | unset | Gemma 4 vision-sidecar GGUF path for the live encoder-parity and public image-generation tests. |
 | `HIPENGINE_DMS_CAPTURE_TEST_MODEL` | unset | Compatible GGUF override for live offline DMS capture and public collector lifecycle tests. Each test keeps its own default fixture when unset. |
+| `HIPENGINE_HY4_MODEL` | unset | First shard of the local Nace Hy4 Flash Q4_K_M model for `tests/test_live_hy4_ssd_inference.py`. The tests verify greedy generation, bounded Engram reads, and the sliding-window and sparse-attention transitions on gfx1151. |
 | `HIPENGINE_TEST_GGUF_MODEL` | `/models/gguf/Qwen3.8-27B-Q4_K_M.gguf` | Dense Qwen hybrid GGUF fixture for `tests/test_live_gguf_singleton_verify_roots.py`. Set it to a locally installed compatible model; missing model or HIP runtime skips the tests. |
 | `HIPENGINE_TEST_QWEN38_GGUF` | unset | Target GGUF for `tests/test_live_qwen35_feature_provider_sessions.py`. Missing target, drafter, or HIP runtime skips the corresponding case. |
 | `HIPENGINE_TEST_EAGLE4_DRAFTER` / `HIPENGINE_TEST_DSPINE_DRAFTER` | unset | Local drafter snapshot directories for the public EAGLE-4/DSpine session-reuse tests. |

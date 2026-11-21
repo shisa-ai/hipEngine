@@ -46,6 +46,12 @@ _LAGUNA_QWEN2_SPLIT = (
 )
 _ADDED_TOKEN_TYPES = frozenset({3, 4})
 _BASE_TOKEN_TYPES = frozenset({1, 2, 6})
+_HY4_SPLITS = (
+    r"\p{N}{1,3}",
+    r"[一-龥぀-ゟ゠-ヿ]+",
+    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|"
+    r"[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+)
 _BYTE_TOKEN = re.compile(r"<0x[0-9A-Fa-f]{2}>")
 _GEMMA4_BYTE_TOKEN_TYPE = 6
 
@@ -359,6 +365,29 @@ class MuseGlimmerGGUFTokenizer(Qwen35GGUFTokenizer):
 
 
 @dataclass
+class Hy4GGUFTokenizer(Qwen35GGUFTokenizer):
+    """Hy4's three sequential splits over a GPT-2 byte BPE vocabulary."""
+
+    _encoder_recipe: ClassVar[str] = "hy4"
+    chat_template: str = ""
+
+    @classmethod
+    def from_gguf_info(cls, info: GGUFModelInfo) -> "Hy4GGUFTokenizer":
+        m = info.metadata
+        if (m.get("tokenizer.ggml.model"), m.get("tokenizer.ggml.pre")) != ("gpt2", "hy_v4"):
+            raise ValueError("Hy4 requires the GGUF gpt2/hy_v4 tokenizer")
+        if m.get("tokenizer.ggml.add_bos_token") or m.get("tokenizer.ggml.add_eos_token"):
+            raise ValueError("Hy4 tokenizer does not implement automatic BOS/EOS insertion")
+        return cls(
+            tokens=tuple(m["tokenizer.ggml.tokens"]), merges=tuple(m["tokenizer.ggml.merges"]),
+            token_types=tuple(m["tokenizer.ggml.token_type"]),
+            eos_token_id=_optional_int(m.get("tokenizer.ggml.eos_token_id")),
+            padding_token_id=_optional_int(m.get("tokenizer.ggml.padding_token_id")),
+            chat_template=str(m.get("tokenizer.chat_template", "")),
+        )
+
+
+@dataclass
 class Gemma4GGUFTokenizer(Qwen35GGUFTokenizer):
     """Gemma 4 SPM-style BPE reconstructed from GGUF metadata.
 
@@ -522,9 +551,8 @@ def _build_hf_encoder(
             raise ValueError(
                 "Qwen GGUF base vocabulary must precede added and unused tokens"
             )
-    elif recipe == "laguna":
-        # Laguna's source tokenizer keeps its low-ID added tokens in the BPE
-        # vocabulary and overlays AddedToken matching semantics on those IDs.
+    elif recipe in ("laguna", "hy4"):
+        # Preserve the IDs of control tokens that occur in the merge table.
         vocabulary = {token: token_id for token_id, token in enumerate(token_values)}
     elif recipe == "gemma4":
         # Gemma 4 keeps every token, including the control ones, in the BPE
@@ -585,6 +613,12 @@ def _build_hf_encoder(
             trim_offsets=False,
             use_regex=False,
         )
+    elif recipe == "hy4":
+        encoder.pre_tokenizer = hf_pre_tokenizers.Sequence([
+            *(hf_pre_tokenizers.Split(Regex(p), behavior="isolated") for p in _HY4_SPLITS),
+            hf_pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False),
+        ])
+        encoder.decoder = decoders.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False)
     elif recipe == "gemma4":
         encoder.normalizer = normalizers.Replace(" ", _GEMMA4_SPM_SPACE)
         encoder.pre_tokenizer = hf_pre_tokenizers.Split(
@@ -705,6 +739,7 @@ def _optional_int(value) -> int | None:
 __all__ = [
     "LagunaGGUFTokenizer",
     "Gemma4GGUFTokenizer",
+    "Hy4GGUFTokenizer",
     "MuseGlimmerGGUFTokenizer",
     "Qwen35GGUFTokenizer",
     "Qwen4ExpGGUFTokenizer",

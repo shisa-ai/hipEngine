@@ -1,0 +1,222 @@
+"""Hy4 Flash tensor execution: raw resident linears and small host operands."""
+from __future__ import annotations
+
+import os
+from contextlib import ExitStack
+from math import prod
+
+import numpy as np
+
+from hipengine.core.hip import get_hip_runtime
+from hipengine.core.memory import DeviceMemoryArena
+from hipengine.core.runtime import MemcpyKind
+from hipengine.kernels.backends import hip_target_arch_environment, hip_target_arch_for_backend, load_backend_kernel_package
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
+from hipengine.loading.hy4_engram import ENGRAM_TABLE
+from hipengine.loading.hy4_gguf import Hy4ModelMap
+from hipengine.quant.gguf import GGMLQuantizationType as Q, dequantize_gguf_data, numpy_storage_dtype
+
+
+# All three leaves preserve FP32 activations and accumulators. On gfx1151,
+# the backend package registers the corresponding RDNA3 implementation.
+_LINEAR_KEYS = {
+    Q.Q8_0: ("linear", "gguf_q8_0", "gemv_f32_f32_out"),
+    Q.Q4_K: ("linear", "gguf_q4_k", "gemv_f32_f32_out"),
+    Q.BF16: ("dense_gemv", "bf16", "f32_hidden_f32_out"),
+}
+_COPY_BYTES = 8 << 20
+_ARENA_BYTES = 64 << 20
+_ALIGNMENT = 4096
+
+
+def _align(size: int) -> int:
+    return (size + _ALIGNMENT - 1) & -_ALIGNMENT
+
+
+def _placement(sizes: list[int]) -> tuple[list[int], list[int]]:
+    """Plan bounded allocation owners, grouping small tensors in load order."""
+    owners, placement = [], []
+    small = None
+    used = 0
+    for nbytes in sizes:
+        if nbytes >= _ARENA_BYTES:
+            placement.append(len(owners))
+            owners.append(_align(nbytes))
+            continue
+        if small is None or _align(used) + nbytes > _ARENA_BYTES:
+            small, used = len(owners), 0
+            owners.append(0)
+        placement.append(small)
+        used = _align(used) + nbytes
+        owners[small] = _align(used)
+    return owners, placement
+
+
+def _is_device_linear(tensor) -> bool:
+    # Auxiliary vectors/matrices are read by the host math, not by GEMV.
+    host_suffixes = (
+        ".engram_gate.weight", ".engram_hc_scale.weight", ".engram_kv_b.weight",
+        ".engram_lookup_norm.weight", ".indexer_compressor_ape.weight",
+    )
+    return len(tensor.shape) >= 2 and tensor.ggml_type in _LINEAR_KEYS and not tensor.name.endswith(host_suffixes)
+
+
+class Hy4Weights:
+    """Own the HIP allocations; never map or upload the Engram table."""
+
+    def __init__(self, model: Hy4ModelMap, backend: str):
+        load_backend_kernel_package(backend)
+        self.runtime = get_hip_runtime()
+        self._owned = ExitStack()
+        self._host = {}
+        self._device = {}
+        self._launch = {}
+        self._closed = False
+        gpu_refs = []
+        for name, (_, tensor) in model.weights.items():
+            if name == ENGRAM_TABLE or name == "token_embd.weight":
+                continue
+            qtype = Q(tensor.ggml_type)
+            if _is_device_linear(tensor):
+                gpu_refs.append(tensor)
+                if qtype not in self._launch:
+                    key = KernelKey(backend, *_LINEAR_KEYS[qtype])
+                    if not is_registered(key):
+                        raise ValueError(f"Hy4 requires kernel {key.display()}")
+                    self._launch[qtype] = resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+        # Use separate bounded owners; one 80+ GiB hipMalloc exceeds the
+        # per-allocation limit on some UMA setups. Keep raw GGUF quant bytes.
+        capacities, placement = _placement([t.nbytes for t in gpu_refs])
+        owner_index = {t.name: idx for t, idx in zip(gpu_refs, placement, strict=True)}
+        self.resident_bytes = sum(capacities)
+        cfg = model.config
+        max_heads = max(cfg.heads)
+        input_count = max(max_heads * cfg.kv_rank, max_heads * (cfg.qk - cfg.rope),
+                          max_heads * cfg.value, cfg.dense_ff, cfg.expert_ff * cfg.shared,
+                          cfg.hidden * cfg.hc, cfg.engram.width * cfg.engram.columns, cfg.q_rank, cfg.index_key,
+                          cfg.top_k * cfg.expert_ff, cfg.top_k * cfg.latent)
+        output_count = max(cfg.vocab, max_heads * cfg.kv_rank, max_heads * cfg.qk, max_heads * cfg.value,
+                           cfg.dense_ff, cfg.expert_ff * cfg.shared, (cfg.hc + 1) * cfg.hidden,
+                           cfg.index_heads * cfg.index_key, cfg.top_k * cfg.latent, 2 * cfg.hc,
+                           cfg.top_k * cfg.expert_ff, cfg.experts)
+        scratch_bytes = _align(4 * input_count) + _align(4 * output_count)
+        required = self.resident_bytes + scratch_bytes
+        free, _ = self.runtime.mem_get_info()
+        if required > free:
+            raise MemoryError(f"Hy4 GPU weights and linear scratch need {required} bytes, HIP reports {free} free")
+        self._max_input, self._max_output = input_count, output_count
+        # Pin the selected backend's library once, before allocating weights.
+        with hip_target_arch_environment(hip_target_arch_for_backend(backend)):
+            from hipengine.kernels.hip_gfx1100.linear.dense_gemv import build_dense_gemv
+            from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import build_gguf_k_gemv
+            from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import build_gguf_q4_k_gemv
+
+            builders = {Q.Q8_0: build_gguf_k_gemv, Q.Q4_K: build_gguf_q4_k_gemv, Q.BF16: build_dense_gemv}
+            self._libraries = {qtype: builders[qtype]() for qtype in self._launch}
+        try:
+            with ExitStack() as files:
+                fd_by_path = {}
+                arenas: dict[int, DeviceMemoryArena] = {}
+                for name, (path, tensor) in model.weights.items():
+                    if name == ENGRAM_TABLE:
+                        continue
+                    if path not in fd_by_path:
+                        fd_by_path[path] = os.open(path, os.O_RDONLY)
+                        files.callback(os.close, fd_by_path[path])
+                    fd = fd_by_path[path]
+                    qtype = Q(tensor.ggml_type)
+                    if name == "token_embd.weight":
+                        # Token embeddings need only one row per position.
+                        self._embedding = path, tensor
+                        continue
+                    if name not in owner_index:
+                        data = os.pread(fd, tensor.nbytes, tensor.data_offset)
+                        if len(data) != tensor.nbytes:
+                            raise EOFError(f"short Hy4 tensor read for {name}")
+                        raw = np.frombuffer(data, dtype=numpy_storage_dtype(qtype)).reshape(tensor.byte_shape)
+                        self._host[name] = dequantize_gguf_data(raw, qtype)
+                        continue
+                    idx = owner_index[name]
+                    arena = arenas.get(idx)
+                    if arena is None:
+                        arena = arenas[idx] = self._arena(capacities[idx])
+                    buffer = arena.allocate(tensor.nbytes)
+                    self._device[name] = (buffer.ptr, tensor.shape, qtype, tensor.nbytes)
+                    for off in range(0, tensor.nbytes, _COPY_BYTES):
+                        size = min(_COPY_BYTES, tensor.nbytes - off)
+                        data = os.pread(fd, size, tensor.data_offset + off)
+                        if len(data) != size:
+                            raise EOFError(f"short Hy4 tensor read for {name} at byte {off}")
+                        address = np.frombuffer(data, dtype=np.uint8).ctypes.data
+                        self.runtime.memcpy(buffer.ptr + off, address, size, MemcpyKind.HOST_TO_DEVICE)
+            self._io = self._arena(scratch_bytes)
+            self._input = self._io.allocate(4 * input_count).ptr
+            self._output = self._io.allocate(4 * output_count).ptr
+            path, _ = self._embedding
+            self._embedding_fd = os.open(path, os.O_RDONLY)
+            self._owned.callback(os.close, self._embedding_fd)
+        except BaseException:
+            self.close()
+            raise
+
+    def _arena(self, size: int) -> DeviceMemoryArena:
+        arena = DeviceMemoryArena.create(size, runtime=self.runtime)
+        self._owned.callback(arena.close)
+        return arena
+
+    def host(self, name):
+        return self._host[name]
+
+    def optional_host(self, name, default):
+        return self._host.get(name, default)
+
+    def embedding(self, token: int) -> np.ndarray:
+        if self._closed:
+            raise RuntimeError("Hy4 weights are closed")
+        path, tensor = self._embedding
+        size = tensor.nbytes // tensor.shape[0]
+        data = os.pread(self._embedding_fd, size, tensor.data_offset + token * size)
+        if len(data) != size:
+            raise EOFError(f"{path}: short Hy4 token embedding read for ID {token}")
+        return dequantize_gguf_data(np.frombuffer(data, dtype=numpy_storage_dtype(tensor.ggml_type)), tensor.ggml_type)
+
+    def linear(self, name: str, x: np.ndarray, indices=None) -> np.ndarray:
+        """Multiply one activation or one activation per selected rank-3 slice."""
+        if self._closed:
+            raise RuntimeError("Hy4 weights are closed")
+        if name in self._host:
+            mat = self._host[name]
+            if indices is not None:
+                act = np.broadcast_to(x, (len(indices), mat.shape[-1]))
+                return np.einsum("ijk,ik->ij", mat[indices], act)
+            return np.einsum("ij,j->i", mat, x)
+        ptr, shape, qtype, size = self._device[name]
+        n, k = shape[-2:]
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        count = len(indices) if indices is not None else 1
+        if x.shape != (k,) and (indices is None or x.shape != (count, k)):
+            raise ValueError(f"Hy4 linear {name} has incompatible activation shape {x.shape}")
+        if indices is None and len(shape) != 2:
+            raise ValueError(f"Hy4 linear {name} needs selected slice indices")
+        if indices is not None and (len(shape) != 3 or not count or min(indices) < 0 or max(indices) >= shape[0]):
+            raise ValueError(f"Hy4 linear {name} has invalid slice indices")
+        if x.size > self._max_input or count * n > self._max_output:
+            raise ValueError(f"Hy4 linear {name} exceeds the planned input or output scratch")
+        result = np.empty((count, n), dtype=np.float32)
+        self.runtime.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
+        launch = self._launch[qtype]
+        kw = {"runtime": self.runtime, "library": self._libraries[qtype]}
+        if indices is None:
+            launch(self._input, ptr, self._output, 1, k, n, **kw)
+        else:
+            stride = size // prod(shape[:-2])
+            for row, idx in enumerate(indices):
+                x_ptr = self._input if x.ndim == 1 else self._input + row * k * 4
+                launch(x_ptr, ptr + int(idx) * stride, self._output + row * n * 4, 1, k, n, **kw)
+        self.runtime.memcpy(result.ctypes.data, self._output, result.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        return result[0] if indices is None else result
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._owned.close()

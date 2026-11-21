@@ -1333,6 +1333,17 @@ compatibility. The
 [runtime structure reference](reference/QWEN-GGUF-RUNTIME.md) describes these
 boundaries and the orchestration that remains in the runner.
 
+### Hy4 Flash text GGUF runtime ownership
+
+`hipengine/loading/hy4_gguf.py` validates the split inventory and binds tensor
+names to shard byte ranges. `hipengine/runtime/hy4_weights.py` owns HIP
+allocations for raw quantized linears, while `hipengine/loading/hy4_engram.py`
+reads only selected n-gram rows from the original table. The operating system
+may cache those pages; no full-table mapping, repack, or upload is needed.
+`hipengine/runtime/hy4_runner.py` owns each request's token history, latent
+attention cache, and compressed indexer pools. It composes existing registered
+linears with scalar host math; it does not add a new attention kernel ABI.
+
 ### PARO packed-prefill execution boundary
 
 `hipengine/runtime/qwen35_paro_packed_prefill.py` owns the four-operation
