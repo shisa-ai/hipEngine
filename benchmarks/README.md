@@ -75,19 +75,19 @@ found a maximum KL divergence of 0.15149, above the 0.05 limit. Sparse
 attention changed key order in 14 of 336 decode selections without changing
 which keys were selected. Host activation remains the default.
 
-At 512 input tokens, ROCm llama.cpp leads hipEngine by **17.39× in prefill**
-and **1.76× in decode** (geometric means across four prompts). Both engines
+At 512 input tokens, ROCm llama.cpp leads hipEngine by **16.67× in prefill**
+and **1.78× in decode** (geometric means across four prompts). Both engines
 ran the same GGUF files and token IDs three times, with 32 decode transitions
 per request. All 33 greedy output IDs matched on each prompt; full-logit and
 task-quality equivalence were not tested.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 14.04–14.32 | 6.26–6.28 |
-| llama.cpp (ROCm) | 243.94–249.57 | 10.88–11.14 |
+| hipEngine | 14.82–14.90 | 6.26–6.28 |
+| llama.cpp (ROCm) | 244.20–250.05 | 11.01–11.25 |
 
-[Inputs, timings, engine identities, and phase trace](results/2026-11-21-gfx1151-hy4-pairrows-same-file-p512.json).
-The [previous single-route wave-column comparison](results/2026-11-21-gfx1151-hy4-wavecol-same-file-p512.json)
+[Inputs, timings, engine identities, and phase trace](results/2026-11-21-gfx1151-hy4-head-pairrows-same-file-p512.json).
+The [prior comparison before router threading and attention-head pairing](results/2026-11-21-gfx1151-hy4-pairrows-same-file-p512.json)
 used the same protocol.
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
