@@ -76,8 +76,13 @@ multiplies](results/2026-11-21-gfx1151-hy4-bulk-scores-diagnostic.json) did not
 improve prefill at 129 or 513 tokens. Both matched full logits in their
 request benchmarks. A [parallel host attention screen](results/2026-11-21-gfx1151-hy4-threaded-mla-screen.json)
 matched serial outputs bit for bit. Four workers sped up attention at
-prompt offsets 224 and 480, but slowed it at offset zero; request speed
-was not measured in that screen.
+prompt offsets 224 and 480, but slowed it at offset zero. With BLAS
+limited to one thread, a [public request comparison](results/2026-11-21-gfx1151-hy4-threaded-mla-ab-diagnostic.json)
+measured **2.31% higher prefill throughput** and **2.21% lower request
+latency** across four 289- and 545-token cases. Full-logit hashes and
+outputs matched in all 24 requests, including the 97-token controls that
+stayed serial. The default is unchanged: uncapped BLAS caused a slowdown
+in a synthetic attention check.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and

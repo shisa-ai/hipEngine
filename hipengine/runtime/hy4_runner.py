@@ -163,10 +163,17 @@ class Hy4Session:
         latent = rms(kv[:, :c.kv_rank], c.eps, w.host(p + "attn_kv_a_norm.weight"))
         kr = rope(kv[:, c.kv_rank:], positions, base)
         index = self._indexer_operands(i, x, qr, positions, base) if i in self.pools else None
-        keys = self.keys[i]
         sinks = w.host(p + "attn_sinks.weight")
         scale = np.float32(1 / np.sqrt(c.qk))
-        v = np.empty((len(x), heads, c.kv_rank), dtype=np.float32)
+        v = self._attend_chunk(i, positions, query, latent, kr, index, sinks, scale, base)
+        v = w.project_heads(p + "attn_v_b.weight", v).reshape(len(x), -1)
+        out = w.linear(p + "attn_output.weight", v * sigmoid(gate))
+        return rms(out, c.eps, w.host(p + "post_attention_norm.weight"))
+
+    def _attend_chunk(self, i, positions, query, latent, kr, index, sinks, scale, base):
+        c = self.cfg
+        keys = self.keys[i]
+        v = np.empty((len(query), query.shape[1], c.kv_rank), dtype=np.float32)
         # Update each ring slot and pool in causal order before its attention.
         for j, pos in enumerate(positions):
             row = keys[pos % len(keys)]
@@ -177,9 +184,7 @@ class Hy4Session:
                 iq, iw = (queries[j - first], weights[j - first]) if j >= first else (None, None)
                 active = keys[self._indexer_select(i, int(pos), base, values[j], gates[j], iq, iw)]
             v[j] = mla_attend(query[j], active, active[:, :c.kv_rank], sinks, scale)
-        v = w.project_heads(p + "attn_v_b.weight", v).reshape(len(x), -1)
-        out = w.linear(p + "attn_output.weight", v * sigmoid(gate))
-        return rms(out, c.eps, w.host(p + "post_attention_norm.weight"))
+        return v
 
     def _indexer_operands(self, i, x, qr, positions, base):
         c, w = self.cfg, self.weights
