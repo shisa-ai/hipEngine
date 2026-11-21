@@ -38,7 +38,9 @@ AB_ARMS = {'ab': ('independent', 'grouped'),
            'selected-pair-ab': ('separate', 'paired'),
            'routed-tail-ab': ('host', 'device'),
            'dense-group-ab': ('separate', 'shared'),
-           'expert-pairrows-ab': ('wavecol', 'pairrows')}
+           'expert-pairrows-ab': ('wavecol', 'pairrows'),
+           'router-prefill-ab': ('serial', 'threaded')}
+_LEGACY_AB_ARMS = frozenset(AB_ARMS) - {'router-prefill-ab'}
 
 
 def completion_row(response, prompt, outputs):
@@ -141,6 +143,8 @@ def native(args):
         routed_sum = getattr(weights, '_routed_sum', None)
         if args.engine == 'routed-tail-ab' and routed_sum is None:
             raise RuntimeError('Routed-tail A/B requires the device reducer and host fallback')
+        if args.engine == 'router-prefill-ab' and not weights._threaded_router:
+            raise RuntimeError('Router prefill A/B requires at least four available CPUs')
 
         def call(prompt, outputs, mode):
             nonlocal first_decode, position, digest
@@ -163,9 +167,12 @@ def native(args):
                 weights._routed_sum = routed_sum if mode == 'device' else None
             elif args.engine == 'dense-group-ab':
                 weights.dense_group = dense_group if mode == 'shared' else dense_separate
-            if args.engine in AB_ARMS:
-                # Keep the pre-existing A/B controls on their original expert schedule.
+            if args.engine in _LEGACY_AB_ARMS:
+                # Keep the pre-existing A/B controls on their original expert and router schedules.
                 weights._pair_rows = pair_rows if args.engine == 'expert-pairrows-ab' and mode == 'pairrows' else None
+                weights._threaded_router = False
+            elif args.engine == 'router-prefill-ab':
+                weights._threaded_router = mode == 'threaded'
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.

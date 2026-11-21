@@ -81,6 +81,38 @@ def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
     assert weights._dense_launch(Q.Q8_0, 32, 3072, 8192) == 'scalar-q8'
 
 
+@pytest.mark.parametrize('shape', [(65,), (1, 65), (2, 65), (7, 65), (32, 65)])
+def test_hy4_router_threads_only_multi_token_projections(shape):
+    from contextlib import ExitStack
+
+    from hipengine.runtime.hy4_weights import Hy4Weights
+
+    rng = np.random.default_rng(43)
+    x = rng.standard_normal(shape, dtype=np.float32)
+    mat = rng.standard_normal((67, 65), dtype=np.float32)
+    name = 'blk.1.ffn_gate_inp.weight'
+    w = object.__new__(Hy4Weights)
+    w._owned = ExitStack()
+    w._closed = False
+    w._host = {name: mat, 'other.weight': mat}
+    w._threaded_router = True
+    w._router_pool = None
+    try:
+        expected = np.einsum('ij,...j->...i', mat, x)
+        np.testing.assert_array_equal(w.linear('other.weight', x).view('u4'), expected.view('u4'))
+        assert w._router_pool is None
+        np.testing.assert_array_equal(w.linear(name, x).view('u4'), expected.view('u4'))
+        pool = w._router_pool
+        assert (pool is not None) == (x.ndim == 2 and len(x) > 1)
+        np.testing.assert_array_equal(w.linear(name, x).view('u4'), expected.view('u4'))
+        assert w._router_pool is pool
+    finally:
+        w.close()
+    if pool is not None:
+        with pytest.raises(RuntimeError, match='shutdown'):
+            pool.submit(lambda: None)
+
+
 def test_hy4_dense_group_shares_transfers():
     import ctypes
 

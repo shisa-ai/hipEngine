@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 import numpy as np
@@ -96,6 +97,9 @@ class Hy4Weights:
         self._selected = {}
         self._selected_tiles = {}
         self._closed = False
+        affinity = getattr(os, 'sched_getaffinity', None)
+        self._threaded_router = (len(affinity(0)) if affinity is not None else (os.cpu_count() or 1)) >= 4
+        self._router_pool: ThreadPoolExecutor | None = None
         gpu_refs = []
         for name, (_, tensor) in model.weights.items():
             if name == ENGRAM_TABLE or name == "token_embd.weight":
@@ -375,6 +379,20 @@ class Hy4Weights:
         y = self.linear(down, x, indices)
         return self.linear(up, np.sum(y * weights[..., None], axis=-2))
 
+    def _project_router_tiles(self, matrix: np.ndarray, x: np.ndarray) -> np.ndarray:
+        """Split independent expert outputs without changing their reductions."""
+        pool = self._router_pool
+        if pool is None:
+            pool = self._router_pool = self._owned.enter_context(
+                ThreadPoolExecutor(max_workers=4, thread_name_prefix='hy4-router'))
+        edges = [i * matrix.shape[0] // 4 for i in range(5)]
+        out = np.empty((len(x), matrix.shape[0]), dtype=np.float32)
+        tiles = [(lo, hi, pool.submit(np.einsum, "ij,...j->...i", matrix[lo:hi], x))
+                 for lo, hi in zip(edges, edges[1:])]
+        for lo, hi, tile in tiles:
+            out[:, lo:hi] = tile.result()
+        return out
+
     def linear(self, name: str, x: np.ndarray, indices=None) -> np.ndarray:
         """Multiply dense rows or selected slices in token-major order."""
         if self._closed:
@@ -386,6 +404,10 @@ class Hy4Weights:
                 if x.ndim == ids.ndim:
                     x = x[..., None, :]
                 return np.einsum("...ijk,...ik->...ij", mat[ids], x)
+            if (name.endswith('.ffn_gate_inp.weight') and self._threaded_router
+                    and x.ndim == 2 and len(x) > 1 and mat.ndim == 2 and len(mat) >= 4
+                    and mat.dtype == x.dtype == np.float32):
+                return self._project_router_tiles(mat, x)
             return np.einsum("ij,...j->...i", mat, x)
         ptr, shape, qtype, size = self._device[name]
         n, k = shape[-2:]

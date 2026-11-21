@@ -1348,10 +1348,12 @@ registered linears with host attention. Independent attention and feed-forward
 projections that share an input can use a single upload and readback without
 changing their kernels. On gfx1151, Q4_K expert projections can share
 weight reads between two prompt routes to the same expert and still write
-outputs in the original route order. The expert down outputs stay on the
-GPU through the ordered FP32 reduction and routed up projection. The weight
-owner reuses linear scratch for the intermediate results and falls back to
-the host reduction if the device chain cannot run.
+outputs in the original route order. Multi-token FP32 router projections
+split independent expert outputs across a weight-owned CPU worker pool when
+four CPUs are available; singleton projections stay serial. The expert down
+outputs stay on the GPU through the ordered FP32 reduction and routed up
+projection. The weight owner reuses linear scratch for the intermediate
+results and falls back to the host reduction if the device chain cannot run.
 
 ### PARO packed-prefill execution boundary
 

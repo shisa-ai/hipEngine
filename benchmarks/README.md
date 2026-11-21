@@ -46,6 +46,12 @@ All full-logit hashes and greedy IDs matched. Decode uses the same kernel
 in both arms; its timing differences do not measure a decode optimization.
 [Paired expert projection timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
 
+Threading only the multi-token FP32 router improved prefill throughput by
+**2.43%** and reduced whole-request latency by **1.57%** across four 129- and
+513-token cases (geometric means). Decode stayed on the serial path and
+measured 0.07% slower. All 16 requests matched full-logit hashes and greedy IDs.
+[Paired router timings and default-route check](results/2026-11-21-gfx1151-hy4-threaded-router-diagnostic.json).
+
 Two host attention experiments left the default unchanged. [Reusing score
 buffers](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json) did not improve
 request throughput at 129 and 257 tokens. [Batching score

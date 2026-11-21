@@ -49,8 +49,14 @@ def hy4_model(monkeypatch):
 def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
     path, offsets = hy4_model
     group, linear = Hy4Weights.dense_group, Hy4Weights.linear
+    project = Hy4Weights._project_router_tiles
     in_group = False
     dispatched = set()
+    router_shapes = []
+
+    def check_router(self, matrix, x):
+        router_shapes.append(x.shape)
+        return project(self, matrix, x)
 
     def check_group(self, names, x):
         nonlocal in_group
@@ -68,6 +74,7 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
 
     monkeypatch.setattr(Hy4Weights, 'dense_group', check_group)
     monkeypatch.setattr(Hy4Weights, 'linear', check_linear)
+    monkeypatch.setattr(Hy4Weights, '_project_router_tiles', check_router)
     llm = LLM(path, backend="hip_gfx1151", max_sequence_length=256)
     try:
         # Raw prompt and two greedy steps from llama.cpp PR #32517 at b7c3f5da.
@@ -78,6 +85,10 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         assert out.finish_details.sampler_mode == "greedy_fast"
         assert 0 < len(offsets) <= 6 * 4 * 16
         assert dispatched == {(2, 1), (2, 2), (3, 1), (3, 2)}
+        generator = llm._get_text_generator()
+        cfg = generator.model.config
+        expected = [(5, cfg.hidden)] * (cfg.layers - cfg.dense_layers)
+        assert router_shapes == (expected if generator.weights._threaded_router else [])
     finally:
         llm.close()
 
