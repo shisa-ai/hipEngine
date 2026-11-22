@@ -39,7 +39,7 @@ Production uses serial host attention: the
 [four-worker comparison with BLAS caps unset](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json)
 slowed prefill and total requests at both tested lengths.
 
-[Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history)
+[Hy4 optimization history and operator replays](HISTORY.md#hy4-flash-optimization-history)
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 

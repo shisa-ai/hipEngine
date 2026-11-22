@@ -127,6 +127,11 @@ raised prefill throughput by 2.18% and lowered request latency by 2.01% over
 the scalar-header shuffle path. All eight pairs improved on both measures,
 and all 16 requests matched exactly. A default request trace confirmed
 lane shifts only in paired prefill, with unchanged singleton and decode paths.
+A [header-base replay](results/2026-11-22-gfx1151-hy4-paired-header-base-screen.json)
+computed the shared address before the block loop, cutting compiled lane-read
+instructions from four to two. Including staging and readback, throughput
+rose 1.04% for gate/up and 0.76% for down. All 36 projection outputs matched;
+the replay did not measure request throughput.
 
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
