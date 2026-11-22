@@ -86,8 +86,11 @@ change decode. The [activation-only screen](results/2026-11-21-gfx1151-hy4-exper
 matched activation bits on all 18 operand sets. A [parallel activation
 screen](results/2026-11-21-gfx1151-hy4-threaded-activation-screen.json)
 measured 1.70× serial activation throughput with four CPU workers, including
-submission and joining. All 18 outputs matched bit for bit. This is an
-operator result, not a request-level speedup.
+submission and joining. All 18 outputs matched bit for bit. In the [public
+comparison](results/2026-11-22-gfx1151-hy4-threaded-activation-ab.json), four
+workers ran the activation at 2.28× serial throughput but reduced prefill
+throughput by 1.07% across four 65- and 545-token cases. All 16 requests
+matched logits and greedy tokens. The default stays serial.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and

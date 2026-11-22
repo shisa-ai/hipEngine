@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four CPU workers sped up expert activation by 2.28× but reduced prefill throughput by 1.07% across four 65- and 545-token cases. All 16 requests matched logits and greedy tokens; serial stays the default. [Public A/B](results/2026-11-22-gfx1151-hy4-threaded-activation-ab.json).
+
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four CPU workers ran the 32-token expert activation at 1.70× serial throughput with bitwise parity on all 18 samples. [Operator screen](results/2026-11-21-gfx1151-hy4-threaded-activation-screen.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: rocBLAS attention reached 0.42340 maximum KL divergence against a 0.05 limit on a 2,061-token boundary trajectory. All 171 top tokens matched, but the host default stays. [Numerical check](results/2026-11-21-gfx1151-hy4-rocblas-mla-numerics.json).
