@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: shift-based row indexing improved prefill throughput and reduced request latency by 0.33% across 321- and 577-token held-out cases. All 32 requests matched saved logits and greedy tokens. [Held-out request comparison](results/2026-11-22-gfx1151-hy4-expert-row-shift-heldout.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: shift-based row indexing improved prefill by 0.67% and reduced request latency by 0.27% at 65 and 545 input tokens, with exact logits in all 16 requests. The 545-token result varied with run order; production still uses division. [Request comparison](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: shift-based row indexing raised staged paired-expert projection throughput by 1.44% for gate/up and 0.35% for down, with 36 bit-identical outputs. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json).

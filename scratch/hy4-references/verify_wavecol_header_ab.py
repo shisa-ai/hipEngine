@@ -10,7 +10,8 @@ PHASES = ('prefill_s', 'decode_s', 'wall_s')
 
 
 def verify(run, reference, *, engine='hy4-expert-header-ab',
-           reference_engine='hy4-expert-pair-map-ab', control_arm='repeat', arms=ARMS):
+           reference_engine='hy4-expert-pair-map-ab', control_arm='repeat', arms=ARMS,
+           depths=(65, 545), repeats=2, outputs=33):
     assert run['engine'] == engine
     assert reference['engine'] == reference_engine
     baseline, candidate = arms
@@ -19,16 +20,16 @@ def verify(run, reference, *, engine='hy4-expert-header-ab',
                 'model_shards', 'environment', 'prompt_fixture_sha256', 'cases', 'outputs', 'warmup'):
         assert run[key] == reference[key], key
     assert run['power_at_start'] == run['power_at_end'] == reference['power_at_start']
-    assert (len(run['cases']), len(run['rows']), run['outputs']) == (4, 16, 33)
+    assert (len(run['cases']), len(run['rows']), run['outputs']) == (4, 8 * repeats, outputs)
+    order = [(arm, i) for i in range(repeats) for arm in (arms if i % 2 == 0 else arms[::-1])]
     cases = []
     for case in run['cases']:
         name, depth = case['id'], len(case['tokens'])
-        assert depth in (65, 545)
+        assert depth in depths and depth % 32 == 1
         rows = [r for r in run['rows'] if r['case'] == name]
         controls = [r for r in reference['rows'] if r['case'] == name and r['arm'] == control_arm]
-        assert len(controls) == 2 and len(controls[0]['output_ids']) == 33
-        assert [(r['arm'], r['repeat']) for r in rows] == [
-            (baseline, 0), (candidate, 0), (candidate, 1), (baseline, 1)]
+        assert len(controls) == 2 and len(controls[0]['output_ids']) == outputs
+        assert [(r['arm'], r['repeat']) for r in rows] == order
         for field in ('output_ids', 'prefill_logits_sha256', 'logits_sha256', 'prefill_rows',
                       'dense_tiles', 'selected_tiles', 'selected_codecs'):
             assert all(r[field] == controls[0][field] for r in rows + controls), (name, field)
@@ -42,8 +43,8 @@ def verify(run, reference, *, engine='hy4-expert-header-ab',
             assert all(isfinite(row[f]) and row[f] > 0 for f in PHASES)
             assert isclose(row['wall_s'], row['prefill_s'] + row['decode_s'], rel_tol=1e-9)
             assert isclose(row['prefill_tok_s'], depth / row['prefill_s'], rel_tol=1e-9)
-            assert isclose(row['decode_tok_s'], 32 / row['decode_s'], rel_tol=1e-9)
-        pairs = [{r['arm']: r for r in rows if r['repeat'] == i} for i in range(2)]
+            assert isclose(row['decode_tok_s'], (outputs - 1) / row['decode_s'], rel_tol=1e-9)
+        pairs = [{r['arm']: r for r in rows if r['repeat'] == i} for i in range(repeats)]
         result = dict(case=name, depth=depth, paired_launches=counts)
         for field in PHASES:
             times = {arm: median(pair[arm][field] for pair in pairs) for arm in arms}
@@ -56,7 +57,7 @@ def verify(run, reference, *, engine='hy4-expert-header-ab',
                     paired_wins={f: sum(x > 1 for c in group for x in c[f]['paired_speedup']) for f in PHASES})
 
     by_depth = {}
-    for depth in (65, 545):
+    for depth in depths:
         group = [c for c in cases if c['depth'] == depth]
         assert len(group) == 2
         by_depth[depth] = reduce(group)

@@ -93,7 +93,10 @@ replaced division with a shift, improving staged throughput by 1.44% for
 gate/up and 0.35% for down with identical outputs. In [public generation](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json),
 prefill throughput rose 0.67% and request latency fell 0.27% across four cases.
 All 16 requests matched logits and greedy tokens, but results at 545 tokens
-varied with run order. Production still uses division.
+varied with run order. On [held-out requests](results/2026-11-22-gfx1151-hy4-expert-row-shift-heldout.json),
+shift-based indexing raised prefill throughput by 0.33% across four cases and
+won all eight 577-token pairs in both run orders. All 32 requests matched
+saved logits and greedy tokens. These comparisons did not change production.
 A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell
