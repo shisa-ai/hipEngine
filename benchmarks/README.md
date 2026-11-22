@@ -67,7 +67,10 @@ A [workgroup-size comparison](results/2026-11-22-gfx1151-hy4-expert-workgroup.js
 matched all 36 projection outputs bit for bit. Compared with 128 threads,
 64 threads raised gate/up throughput by 0.35% but lowered down-projection
 throughput by 0.42%, including transfers. The 256-thread version slowed
-both projections. Production keeps 128 threads.
+both projections. Production keeps 128 threads. A [grid-order comparison](results/2026-11-22-gfx1151-hy4-expert-grid.json)
+matched all 36 projection outputs but slowed gate/up by 2.09–2.85% and
+the down projection by 1.41–3.32%, including transfers. Production keeps
+its existing launch order.
 A [single gate/up launch](results/2026-11-22-gfx1151-hy4-dual-pairrows.json)
 removed 82–697 launches per prompt and preserved logits, but the registered
 candidate reduced prefill throughput by 0.22% and increased request latency
