@@ -7,22 +7,21 @@ Last updated: **2026-11-28 UTC**
 Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
 FP32 latent KV and no speculation in hipEngine.
 
-At 512 input tokens, ROCm llama.cpp was **13.74× faster in prefill** and
-**1.73× faster in decode** (geometric means across four prompts). Both engines
+At 512 input tokens, ROCm llama.cpp was **12.48× faster in prefill** and
+**1.70× faster in decode** (geometric means across four prompts). Both engines
 ran the same GGUF files and token IDs three times, with 32 decode transitions
 per request. All 24 requests matched the saved greedy continuations;
 full-logit and task-quality equivalence were not tested.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 17.90–18.19 | 6.45–6.46 |
-| llama.cpp (ROCm) | 244.85–249.68 | 11.04–11.32 |
+| hipEngine | 19.72–19.87 | 6.48–6.49 |
+| llama.cpp (ROCm) | 244.52–249.97 | 10.90–11.08 |
 
-[Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-decode-aligned-same-file-p512.json).
-The 512-token table predates the [partial router](results/2026-11-22-gfx1151-hy4-partial-router-production.json)
-and [scalar-header expert kernel](results/2026-11-22-gfx1151-hy4-expert-uniform-header-production.json).
-The latter raised prefill throughput by 5.71% and lowered request latency by
-5.13% at 321 and 577 input tokens, with exact logits and tokens in all 16 requests.
+[Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-uniform-header-same-file-p512.json).
+The [paired scalar-header comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-production.json)
+isolates that kernel change: 5.71% higher prefill throughput and 5.13% lower
+request latency at 321 and 577 input tokens, with exact logits and tokens.
 
 At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).
