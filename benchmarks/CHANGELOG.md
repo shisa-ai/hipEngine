@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: paired Q4_K prefill kernel time in separate 512-token traces fell from 8.95 s to 8.51 s with the same 1,968 launches. The prefill copy count stayed at 13,665. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-header-profile.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512-token same-file comparison: hipEngine prefill rose from 16.18–16.84 to 17.24–17.60 tok/s (+5.16%) and decode from 6.36–6.43 to 6.42–6.44 tok/s (+0.76%) across sessions. Pinned ROCm llama.cpp led by 14.18× in prefill and 1.72× in decode. All 24 requests matched greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-aligned-same-file-p512.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the registered aligned Q4_K kernel raised prefill throughput by 2.09% at 65 tokens and 5.03% at 545 tokens. All 16 requests matched logits and greedy tokens. Default dispatch and SSD Engram tests passed. [Production comparison](results/2026-11-22-gfx1151-hy4-expert-header-production.json).

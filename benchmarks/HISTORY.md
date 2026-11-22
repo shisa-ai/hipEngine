@@ -315,7 +315,11 @@ sigmoid. After activation scratch reuse, a [fresh trace](results/2026-11-22-gfx1
 of the same prompt found 8.95 s in paired Q4_K expert kernels and the same
 13,665 prefill copies. In a separate host profile, attention took 5.67 s
 and expert activation took 2.75 s. Both replays matched the nine saved greedy
-IDs; these are profiled phase timings, not throughput measurements.
+IDs; these are profiled phase timings, not throughput measurements. After
+aligned header loads, the [same prompt profile](results/2026-11-22-gfx1151-hy4-post-header-profile.json)
+recorded 8.51 s across 1,968 paired Q4_K kernel launches and again counted
+13,665 prefill copies. A separate host profile measured 5.50 s for attention
+and 2.58 s for expert activation. Both runs matched the saved greedy IDs.
 
 A [dense Q8_0 operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json)
 found a 1.10× geometric-mean speedup for three-plane tiled attention Q-B
