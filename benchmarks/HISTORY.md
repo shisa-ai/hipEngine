@@ -103,8 +103,11 @@ confirmed the shift for aligned, power-of-two fanout. Other shapes use division.
 In a [fixed-width loop replay](results/2026-11-22-gfx1151-hy4-expert-unroll-screen.json),
 unrolling two Q4_K blocks at a time raised staged throughput by 2.31% for
 gate/up and 1.99% for down. Full unrolling slowed both projections. All
-36 operand sets matched the registered kernel bit for bit; this replay did
-not change production.
+36 operand sets matched the registered kernel bit for bit. In [public generation](results/2026-11-22-gfx1151-hy4-expert-unroll-ab.json),
+the two-block candidate raised prefill throughput by 1.60% and reduced
+request latency by 1.49% at 321 and 577 input tokens. It won all 16 timing
+pairs for both measures, with identical logits and greedy tokens in all 32
+requests. Production was unchanged in the comparison.
 A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell
