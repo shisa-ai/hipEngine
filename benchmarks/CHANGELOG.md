@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a group-start scan matched 18 captured expert route maps and saved a median 4.60 μs per map. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: restricting the inference thread to four cores sharing L3 changed prefill throughput by +0.35% overall, with mixed short-prompt results. All 16 requests matched logits; production leaves scheduling unchanged. [Paired comparison](results/2026-11-22-gfx1151-hy4-caller-affinity.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 98.2–99.5% of the native activation arm's extra host attention time on the 545-token code prompt was accounted for by calling-thread CPU time. All four requests matched logits. [Timing and clock samples](results/2026-11-22-gfx1151-hy4-native-activation-clock.json).
