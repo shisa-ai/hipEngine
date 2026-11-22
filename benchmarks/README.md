@@ -7,31 +7,31 @@ Last updated: **2026-11-28 UTC**
 Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
 FP32 latent KV and no speculation in hipEngine.
 
-At 512 input tokens, ROCm llama.cpp was **13.72× faster in prefill** and
-**1.70× faster in decode** (geometric means across four prompts). Both engines
+At 512 input tokens, ROCm llama.cpp was **13.74× faster in prefill** and
+**1.73× faster in decode** (geometric means across four prompts). Both engines
 ran the same GGUF files and token IDs three times, with 32 decode transitions
 per request. All 24 requests matched the saved greedy continuations;
 full-logit and task-quality equivalence were not tested.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 17.93–18.12 | 6.45–6.46 |
-| llama.cpp (ROCm) | 245.20–249.59 | 10.85–11.07 |
+| hipEngine | 17.90–18.19 | 6.45–6.46 |
+| llama.cpp (ROCm) | 244.85–249.68 | 11.04–11.32 |
 
-[Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-checked-same-file-p512.json).
+[Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-decode-aligned-same-file-p512.json).
 The [paired checked dense Q8_0 comparison](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json)
 measured 3.32% higher prefill throughput and 3.10% lower request latency at
 321 and 577 input tokens, with exact logits in all 16 requests. A separate
 [aligned-header comparison](results/2026-11-22-gfx1151-hy4-decode-header-production.json)
 measured 0.78% higher decode throughput and 0.57% lower request latency at
 65 and 545 input tokens, with exact logits and greedy tokens in all 16
-requests. The 512-token cross-engine table predates this decode change.
+requests.
 
 At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).
 The [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
 identified more host/device copies and more time in Q4_K projections in
-hipEngine at that width. The [current 512-token trace](results/2026-11-22-gfx1151-hy4-post-checked-profile.json)
+hipEngine at that width. A [512-token trace before the decode change](results/2026-11-22-gfx1151-hy4-post-checked-profile.json)
 recorded 3.34 s in dense Q8_0 kernels, 8.09 s in paired experts, and 0.66 s in
 transfer activity. Production uses serial host attention: the
 [four-worker comparison with BLAS caps unset](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json)
