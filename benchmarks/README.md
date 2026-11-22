@@ -121,7 +121,11 @@ native activation saved 2.41 s on each 545-token case, but prefill took
 increase. A [follow-up on the 545-token code prompt](results/2026-11-22-gfx1151-hy4-native-activation-clock.json)
 found that 98.2–99.5% of the extra attention time was spent on the calling
 thread. CPU clock samples were lower in the native arm; these snapshots do
-not establish why attention slowed.
+not establish why attention slowed. Restricting the production inference
+thread to [four cores sharing L3](results/2026-11-22-gfx1151-hy4-caller-affinity.json)
+matched all 16 requests and changed prefill throughput by +0.35% overall,
+with opposite results on the two 65-token cases. Production leaves CPU
+scheduling unrestricted.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
