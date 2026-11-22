@@ -161,7 +161,11 @@ produced the same greedy tokens, but logits differed on the longer prompts.
 The 65-token controls did not dispatch rocBLAS. A [teacher-forced check](results/2026-11-21-gfx1151-hy4-rocblas-mla-numerics.json)
 reproduced the timing-run logits but found a maximum KL divergence of
 0.42340 nats on the 2,061-token boundary trajectory, above the 0.05 limit.
-Host attention remains the default.
+Host attention remains the default. A [value-only rocBLAS screen](results/2026-11-22-gfx1151-hy4-rocblas-value-screen.json)
+kept score calculation and softmax on the host. With transfers included, it
+ran at 1.13× and 1.20× host operator throughput at offsets 224 and 480,
+but at 0.83× at offset zero. The maximum absolute output difference was
+3.58e-6; this screen did not measure request throughput.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and

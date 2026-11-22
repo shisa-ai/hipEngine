@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: moving only the attention value multiplication to rocBLAS reached 1.13× and 1.20× host operator throughput at offsets 224 and 480, including transfers. Maximum absolute output difference was 3.58e-6. [Operator screen](results/2026-11-22-gfx1151-hy4-rocblas-value-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: packing latent attention values once per chunk preserved all 24 outputs bit for bit but ran at 0.962× strided throughput including the copy. [Operator screen](results/2026-11-22-gfx1151-hy4-packed-latent-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: prefill expert route reuse removed 82–697 uploads per request and matched logits and greedy tokens in all 16 requests, but reduced prefill throughput by 0.18%. Prefill stays unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-prefill-route-reuse-ab.json).
