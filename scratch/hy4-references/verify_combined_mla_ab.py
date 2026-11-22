@@ -9,15 +9,24 @@ from verify_wrapped_mla_ab import ARMS, PHASES, reduce_pairs
 
 
 def verify(run, reference):
-    assert (run['engine'], reference['engine']) == ('hy4-combined-mla-ab', 'hy4-wrapped-mla-ab')
-    assert run['status'] == reference['status'] == 'complete'
+    uncapped = run['engine'] == 'hy4-combined-mla-ab-uncapped'
+    expected_engine = 'hy4-combined-mla-ab' if uncapped else 'hy4-wrapped-mla-ab'
+    assert run['engine'] in ('hy4-combined-mla-ab', 'hy4-combined-mla-ab-uncapped')
+    assert reference['engine'] == expected_engine and reference['status'] == 'complete'
     for key in ('host', 'backend', 'kernel', 'hipcc', 'quant', 'kv', 'context', 'concurrency',
-                'model_shards', 'environment', 'prompt_fixture_sha256', 'cases', 'outputs', 'warmup'):
+                'model_shards', 'prompt_fixture_sha256', 'cases', 'outputs', 'warmup'):
         assert run[key] == reference[key], key
     assert run['power_at_start'] == run['power_at_end'] == reference['power_at_start']
     env = run['environment']
-    assert env['OPENBLAS_NUM_THREADS'] == env['OMP_NUM_THREADS'] == '1'
+    if uncapped:
+        assert env == {k: v for k, v in reference['environment'].items()
+                       if k not in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS')}
+    else:
+        assert env == reference['environment']
+        assert env['OPENBLAS_NUM_THREADS'] == env['OMP_NUM_THREADS'] == '1'
     assert (len(run['cases']), len(run['rows']), run['outputs']) == (4, 16, 9)
+    exact_requests = 0
+    cross_environment = []
     cases = []
     for case in run['cases']:
         name, depth = case['id'], len(case['tokens'])
@@ -27,11 +36,18 @@ def verify(run, reference):
         assert len(controls) == 2 and len(controls[0]['output_ids']) == run['outputs']
         assert [(row['arm'], row['repeat']) for row in rows] == [
             ('serial', 0), ('workers4', 0), ('workers4', 1), ('serial', 1)]
-        for key in ('output_ids', 'prefill_logits_sha256', 'logits_sha256', 'prefill_rows',
-                    'dense_tiles', 'selected_tiles', 'selected_codecs'):
+        for key in ('prefill_rows', 'dense_tiles', 'selected_tiles', 'selected_codecs'):
             assert all(row[key] == controls[0][key] for row in rows + controls), (name, key)
         for key in ('prefill_logits_sha256', 'logits_sha256'):
-            assert len(bytes.fromhex(controls[0][key])) == 32
+            assert all(len(bytes.fromhex(row[key])) == 32 for row in rows + controls)
+        assert all(len(row['output_ids']) == run['outputs'] for row in rows + controls)
+        fields = ('output_ids', 'prefill_logits_sha256', 'logits_sha256')
+        assert all(controls[0][k] == controls[1][k] for k in fields)
+        exact_requests += sum(all(row[k] == rows[0][k] for k in fields) for row in rows)
+        if uncapped:
+            cross_environment.append(dict(case=name, **{k: rows[0][k] == controls[0][k] for k in fields}))
+        else:
+            assert all(row[k] == controls[0][k] for row in rows for k in fields), name
         eligible = {'stable': 252} if depth == 321 else {'stable': 528, 'wrapped': 60}
         for row in rows:
             assert row['prefill_rows'] == 32
@@ -59,7 +75,16 @@ def verify(run, reference):
             geomean_speedup={f: geometric_mean(c[f]['speedup'] for c in selected) for f in fields},
             paired_wins={f: sum(x > 1 for c in selected for x in c[f]['paired_speedup']) for f in fields},
         )
-    return dict(exact_requests=len(run['rows']), by_depth=by_depth, cases=cases)
+    if not uncapped or exact_requests == len(run['rows']):
+        assert run['status'] == 'complete'
+    else:
+        # A complete capture may fail the harness's exactness gate after all
+        # request rows have been written. Keep timing diagnostic-only then.
+        assert run['status'] == 'complete' or (run['status'] == 'failed' and 'digests differ' in run['error'])
+    result = dict(exact_requests=exact_requests, by_depth=by_depth, cases=cases)
+    if uncapped:
+        result['cross_environment_serial'] = cross_environment
+    return result
 
 
 if __name__ == '__main__':

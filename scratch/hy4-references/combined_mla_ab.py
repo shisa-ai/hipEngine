@@ -27,14 +27,19 @@ def route(session, layer, start, rows, index):
 
 
 def main():
-    if os.environ.get('OPENBLAS_NUM_THREADS') != '1' or os.environ.get('OMP_NUM_THREADS') != '1':
-        raise RuntimeError('this comparison requires single-threaded BLAS')
+    caps = ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'GOTO_NUM_THREADS', 'MKL_NUM_THREADS',
+            'BLIS_NUM_THREADS', 'OPENBLAS_DEFAULT_NUM_THREADS', 'OMP_THREAD_LIMIT')
     assert len(os.sched_getaffinity(0)) >= WORKERS
     native = bench.native
     serial = Hy4Session._attend_chunk
 
     @contextmanager
     def native_ab(args):
+        if args.engine == ENGINE + '-uncapped':
+            if any(key in os.environ for key in caps):
+                raise RuntimeError('the uncapped comparison requires BLAS thread overrides to be unset')
+        elif os.environ.get('OPENBLAS_NUM_THREADS') != '1' or os.environ.get('OMP_NUM_THREADS') != '1':
+            raise RuntimeError('the capped comparison requires single-threaded BLAS')
         with native(SimpleNamespace(**{**vars(args), 'engine': 'hipengine'})) as generate, \
              ThreadPoolExecutor(WORKERS, thread_name_prefix='hy4-combined-ab') as pool:
             def call(tokens, outputs, arm):
@@ -95,7 +100,8 @@ def main():
 
             yield call
 
-    with patch.dict(bench.AB_ARMS, {ENGINE: ARMS}), patch.object(bench, 'native', native_ab):
+    with patch.dict(bench.AB_ARMS, {ENGINE: ARMS, ENGINE + '-uncapped': ARMS}), \
+         patch.object(bench, 'native', native_ab):
         bench.main()
 
 
