@@ -100,6 +100,11 @@ saved logits and greedy tokens. The [production comparison](results/2026-11-22-g
 raised prefill throughput by 0.92% and lowered request latency by 0.53% at 65
 and 545 input tokens. All 16 requests matched exactly, and the default trace
 confirmed the shift for aligned, power-of-two fanout. Other shapes use division.
+In a [fixed-width loop replay](results/2026-11-22-gfx1151-hy4-expert-unroll-screen.json),
+unrolling two Q4_K blocks at a time raised staged throughput by 2.31% for
+gate/up and 1.99% for down. Full unrolling slowed both projections. All
+36 operand sets matched the registered kernel bit for bit; this replay did
+not change production.
 A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell
