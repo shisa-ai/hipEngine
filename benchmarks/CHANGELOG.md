@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: full six-block unrolling raised expert decode kernel throughput by 9.73–9.87% across projection roles, or 2.96–5.54% including launch and readback without tracing. All 36 outputs matched. [Operator replay](results/2026-11-22-gfx1151-hy4-decode-fixed-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: workgroup-shared activation staging reduced paired expert projection throughput by 31.17% for gate/up and 29.67% for down, including staging and readback. All 36 outputs matched. Production keeps direct loads. [Operator replay](results/2026-11-22-gfx1151-hy4-paired-activation-lds-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 19.72–20.12 prefill tok/s and 6.59–6.60 decode tok/s. Pinned ROCm llama.cpp had 12.42× the prefill throughput and 1.69× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-22-gfx1151-hy4-paired-prefill-same-file-p512.json).

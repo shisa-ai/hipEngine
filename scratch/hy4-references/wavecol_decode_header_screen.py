@@ -75,7 +75,8 @@ def bind(lib, suffix='', *, aligned=False):
 
 
 def replay(runtime, kernels, args, n, count):
-    control, candidate = kernels
+    control, *candidates = kernels
+    assert candidates
     xp, ip, wp, yp, *_ = args
     assert wp % 16 == 0 and xp and ip and yp
     out = np.empty((count, n), np.float32)
@@ -87,20 +88,30 @@ def replay(runtime, kernels, args, n, count):
     issue(control)
     assert np.isfinite(out).all()
     expected = out.view('u4').copy()
-    issue(candidate)
-    np.testing.assert_array_equal(out.view('u4'), expected)
+    for candidate in candidates:
+        issue(candidate)
+        np.testing.assert_array_equal(out.view('u4'), expected)
     samples = {arm: [] for arm in kernels}
+    arms = tuple(kernels)
     for i in range(REPEATS):
-        for arm in kernels if i % 2 == 0 else reversed(kernels):
+        for arm in replay_order(arms, i):
             start = perf_counter_ns()
             issue(arm)
             samples[arm].append(perf_counter_ns() - start)
             np.testing.assert_array_equal(out.view('u4'), expected)
+    ratios = {arm: median(samples[control]) / median(samples[arm]) for arm in candidates}
     return dict(samples_ns=samples, output_sha256=sha256(expected.tobytes()).hexdigest(),
-                speedup=median(samples[control]) / median(samples[candidate]))
+                speedup=ratios[candidates[0]] if len(candidates) == 1 else ratios)
 
 
-def main(*, build_candidate=None):
+def replay_order(arms, repeat):
+    shift = (repeat // 2) % len(arms) if len(arms) > 2 else 0
+    order = arms[shift:] + arms[:shift]
+    return order if repeat % 2 == 0 else order[::-1]
+
+
+def main(*, build_candidate=None, make_kernels=None):
+    assert make_kernels is None or build_candidate is not None
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('model', 'reference', 'output'):
         parser.add_argument(name, type=Path)
@@ -140,7 +151,9 @@ def main(*, build_candidate=None):
                     return original_chain(w, gate, up, down, final, x, ids, weights, limit)
                 assert position in (129, 130) and ids.ndim == 1
                 labels = {w._device[name][0]: label for name, label in zip((gate, up, down), ('gate', 'up', 'down'))}
-                if build_candidate is None:
+                if make_kernels is not None:
+                    kernels = make_kernels(w._libraries[Q.Q4_K], candidate)
+                elif build_candidate is None:
                     kernels = {'bytes': bind(w._libraries[Q.Q4_K]), 'aligned': candidate}
                 else:
                     kernels = {'vector': bind(w._libraries[Q.Q4_K], aligned=True), 'uniform': candidate}
@@ -183,8 +196,13 @@ def main(*, build_candidate=None):
             assert out.generated_token_ids == expected and out.finish_details.sampler_mode == 'greedy_fast'
             assert seen == {(p, layer, role): 1 for p in (129, 130) for layer in LAYER_IDS for role in ('gate', 'up', 'down')}
             controls[case['id']] = expected
-    summary = {role: geometric_mean(row['speedup'] for row in rows if row['role'] == role)
-               for role in ('gate', 'up', 'down')}
+    roles = ('gate', 'up', 'down')
+    if isinstance(rows[0]['speedup'], dict):
+        summary = {arm: {role: geometric_mean(row['speedup'][arm] for row in rows if row['role'] == role)
+                         for role in roles} for arm in rows[0]['speedup']}
+    else:
+        summary = {role: geometric_mean(row['speedup'] for row in rows if row['role'] == role)
+                   for role in roles}
     with args.output.open('x') as f:
         json.dump(dict(rows=rows, controls=controls, summary=summary), f, indent=2, allow_nan=False)
     print(json.dumps(summary), flush=True)
