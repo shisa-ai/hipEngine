@@ -588,24 +588,31 @@ def test_gfx1151_q5_standard_prefill_shared8r3_is_scoped(
 
 
 @pytest.mark.parametrize(
-    ("rows", "shape", "use_shared"),
+    ("rows", "shape", "expected"),
     [
-        (239, (17_408, 5_120), False),
-        (240, (17_408, 5_120), True),
-        (247, (5_120, 1_024), True),
-        (256, (5_120, 6_144), True),
-        (257, (5_120, 10_240), True),
-        (263, (5_120, 12_288), True),
-        (272, (5_120, 17_408), True),
-        (273, (5_120, 17_408), False),
-        (351, (6_144, 5_120), True),
-        (256, (5_120, 4_096), False),
+        (239, (17_408, 5_120), ""),
+        (240, (17_408, 5_120), "shared8r3_"),
+        (247, (5_120, 1_024), "shared8r3_"),
+        (255, (5_120, 6_144), "shared8r3_"),
+        (256, (5_120, 1_024), "shared8r3_pair_"),
+        (256, (5_120, 6_144), "shared8r3_pair_"),
+        (256, (5_120, 10_240), "shared8r3_pair_"),
+        (256, (5_120, 12_288), "shared8r3_pair_"),
+        (256, (5_120, 17_408), "shared8r3_pair_"),
+        (256, (6_144, 5_120), "shared8r3_pair_"),
+        (256, (17_408, 5_120), "shared8r3_pair_"),
+        (257, (5_120, 10_240), "shared8r3_"),
+        (263, (5_120, 12_288), "shared8r3_"),
+        (272, (5_120, 17_408), "shared8r3_"),
+        (273, (5_120, 17_408), ""),
+        (351, (6_144, 5_120), "shared8r3_"),
+        (256, (5_120, 4_096), ""),
     ],
 )
-def test_gfx1151_q5_f16_prefill_shared_weight_band(monkeypatch, rows, shape, use_shared):
+def test_gfx1151_q5_f16_prefill_shared_weight_band(monkeypatch, rows, shape, expected):
     calls = []
-    for suffix, expected in (("", False), ("shared8r3_", True)):
-        def launch(*args, stream, selected=expected):
+    for suffix in ("", "shared8r3_", "shared8r3_pair_"):
+        def launch(*args, stream, selected=suffix):
             calls.append((selected, args, stream))
 
         monkeypatch.setattr(
@@ -615,7 +622,7 @@ def test_gfx1151_q5_f16_prefill_shared_weight_band(monkeypatch, rows, shape, use
         )
     args = (1, 2, 3, rows, *shape)
     gfx1151_backend.gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(*args, stream=7)
-    assert calls == [(use_shared, args, 7)]
+    assert calls == [(expected, args, 7)]
 
 
 def test_gfx1151_q6_shared3r1_is_scoped_to_rows33_48(

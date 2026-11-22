@@ -34,6 +34,12 @@ control)** in a separate 32-output bracket. Median request time fell from
 speculation matched plain greedy IDs on all 18 prompts in a separate
 1,290-token check. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-f16-staging.json).
 
+The default paired-column Q5 loader raised 4K prefill from **333.57 to
+347.61 tok/s (+4.21%)** and cut the 32-output HTTP request from 14.92 to
+14.42 s (−3.35%) versus the faster control. All 90 timed responses matched
+the greedy reference; a separate GPU trace confirmed default dispatch.
+[Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-paired-prefill.json).
+
 ## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
 
 For one uncached HTTP request with BF16 KV and 128 greedy outputs, the

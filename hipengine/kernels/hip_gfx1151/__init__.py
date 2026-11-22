@@ -77,6 +77,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q5_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out,
+    gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_lowvgpr48_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r3_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_lowvgpr_bf16_bf16_out,
@@ -618,6 +619,11 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
     shape = (int(in_features), int(out_features))
     shared_min, shared_max = _capability("GGUF_Q5_T16_F16_SHARED8R3_ROW_BAND")
     if (
+        row_count == _capability("GGUF_Q5_T16_F16_SHARED8R3_PAIR_ROWS")
+        and shape in _capability("GGUF_Q5_T16_F16_SHARED8R3_PAIR_SHAPES")
+    ):
+        fn = gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out
+    elif (
         (
             _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS") <= row_count
             <= _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MAX_ROWS")

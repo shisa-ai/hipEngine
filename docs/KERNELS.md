@@ -232,7 +232,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_q8_0_pack8_gemv.hip` | Packed Q8_0 matrix-vector projections. |
 | `quant/gguf_q6_k_t16_gemv.hip` | T16/qmicro Q6_K projections and head/residual composites. |
 | `quant/gguf_t16_selected_gemv.hip` | T16 selected-expert projections and weighted/residual composites; `selected_chunk8_gemv` is the Q4T16 production sibling (eight-k runs per thread, one wave per tile). |
-| `quant/gguf_k_t16_selected_prefill.hip` | T16 Q5_K/Q6_K selected-expert prefill projections. |
+| `quant/gguf_k_t16_selected_prefill.hip` | T16 selected-expert and dense prefill. The gfx1151 dense Q5_K FP16-input owner loads the two packed weight planes once per adjacent column pair for its full 256-row geometry. Other row counts retain single-column loading. |
 | `quant/gguf_q4_k_t16_selected_prefill.hip` | T16 Q4_K selected-expert prefill, including an LDS-transposed fused expert-major gate/up consumer. |
 | `quant/gguf_q5_k_qmicro_planar_gemv.hip` | Planar qmicro Q5_K selected-expert projections. |
 | `quant/gguf_q8_0_t16_gemv.hip` | T16 Q8_0 decode projections. |

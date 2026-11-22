@@ -2561,6 +2561,7 @@ __all__ = [
     "gguf_q5_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out",
+    "gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_shared8r2_bf16_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_shared8r4_bf16_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_shared8r3_bf16_bf16_out",
@@ -2635,4 +2636,7 @@ gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out = _f16_in_wrapper(
 )
 gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out = _f16_in_wrapper(
     "hipengine_gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out"
+)
+gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out = _f16_in_wrapper(
+    "hipengine_gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out"
 )
