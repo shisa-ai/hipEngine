@@ -179,7 +179,11 @@ maximum KL divergence was 0.02656 nats: below the 0.05 ceiling but above the
 0.02 review threshold. The [focused replay](results/2026-11-22-gfx1151-hy4-rocblas-value-outlier.json)
 reproduced the outlier. The five leading tokens were the same, but the top
 token's probability fell from 98.83% to 94.49%. The live cache was finite in
-both runs. Task quality remains untested; the default is unchanged.
+both runs. In an [18-task greedy comparison](results/2026-11-22-gfx1151-hy4-rocblas-value-tasks.json),
+five responses finished and matched exactly. Both arms reached the
+384-token cap on the other 13; 11 pairs matched up to the cap and two
+pairs diverged before it. Task non-inferiority is unresolved, so host
+attention remains the default.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
