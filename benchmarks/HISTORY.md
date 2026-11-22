@@ -112,7 +112,11 @@ trace confirmed scalar loads during decode and byte loads in the singleton
 prompt tail. In the [512-token same-file rerun](results/2026-11-22-gfx1151-hy4-scalar-decode-same-file-p512.json),
 hipEngine decode throughput rose 1.16% and prefill fell 1.19% compared with the
 [previous session](results/2026-11-22-gfx1151-hy4-uniform-header-same-file-p512.json).
-Those session-to-session differences do not isolate the decode change.
+Those session-to-session differences do not isolate the decode change. A
+[refreshed profile](results/2026-11-22-gfx1151-hy4-post-scalar-decode-profile.json)
+recorded 7.57 s in paired Q4_K experts and 3.42 s in dense Q8_0 during prefill.
+Host attention took 5.13 s in a separate run. Both profiles matched the saved
+nine-token continuation.
 
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
