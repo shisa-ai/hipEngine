@@ -36,7 +36,9 @@ paired Q4_K experts accounted for 7.57 s of GPU kernel time, followed by
 The [transfer profile on the current path](results/2026-11-22-gfx1151-hy4-copy-roles.json)
 recorded 18.17 GiB of requested host/device copies for one 512-token prefill.
 Expert gate/up, attention value and key projections, and the routed expert
-tail accounted for 69.34% of those bytes.
+tail accounted for 69.34% of those bytes. A [value-to-output replay](results/2026-11-22-gfx1151-hy4-attn-output-resident-screen.json)
+removed one readback per projection chain and raised stage throughput by
+6.41% across 24 exact prefill operand sets; it did not measure request throughput.
 The [production lane-shift comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
 raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens.
 Production uses serial host attention: the

@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the attention value projection on device through gating and output projection raised stage throughput by 6.41% across 24 exact prefill operand sets. The chain requested three copies instead of four. [Operator replay](results/2026-11-22-gfx1151-hy4-attn-output-resident-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one 512-token prefill requested 18.17 GiB in 15,826 blocking copy calls. Four projection stages accounted for 69.34% of requested bytes. Both profiling runs matched the saved greedy continuation. [Copy attribution](results/2026-11-22-gfx1151-hy4-copy-roles.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 20.21–20.30 prefill tok/s and 6.65–6.68 decode tok/s. Pinned ROCm llama.cpp had 12.23× the prefill throughput and 1.67× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json).
