@@ -422,7 +422,10 @@ at width 128, two of four prompts produced different continuations.
 In a [hipEngine-only comparison](results/2026-11-22-gfx1151-hy4-prefill-width64.json),
 64-token chunks reduced prefill throughput by 2.59% and increased request
 latency by 1.41% at 65 and 545 input tokens. All 16 requests matched the
-32-token baseline logits and greedy tokens. Production keeps 32-token chunks.
+32-token baseline logits and greedy tokens. A [16-token comparison](results/2026-11-22-gfx1151-hy4-prefill-width16.json)
+on the same host and prompt lengths reduced prefill throughput by 5.10% and
+increased request latency by 3.25%. All 16 requests matched full logits and
+all 33 greedy tokens. Production keeps 32-token chunks.
 A [residual update comparison](results/2026-11-22-gfx1151-hy4-prefill-residual.json)
 matched all 16 requests but reduced prefill throughput by 2.38% and increased
 request latency by 1.61%. Production keeps the allocating update.
