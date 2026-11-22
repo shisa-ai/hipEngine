@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: scalar Q4_K headers raised public decode throughput by 1.63% and lowered request latency by 0.55% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-decode-uniform-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: scalar Q4_K headers raised single-route decode kernel throughput by 30.69–30.87%, or 14.54–16.55% including launch and readback without tracing. All 36 outputs matched the aligned vector kernel. [Operator replay](results/2026-11-22-gfx1151-hy4-decode-uniform-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine reached 19.72–19.87 prefill tok/s and 6.48–6.49 decode tok/s. Pinned ROCm llama.cpp led by 12.48× in prefill and 1.70× in decode. All 24 requests matched saved greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-uniform-header-same-file-p512.json).

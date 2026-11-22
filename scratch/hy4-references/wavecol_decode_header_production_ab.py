@@ -14,18 +14,20 @@ from scripts import hy4_ar_bench as bench
 from wavecol_decode_header_ab import ARMS, ENGINE, expected_counts
 
 
-def main():
+def main(*, engine=ENGINE, arms=ARMS, build_candidate=None):
     native, select = bench.native, Hy4Weights._decode_expert_launch
 
     @contextmanager
     def variants(args):
+        candidate = build_candidate(args.output.parent) if build_candidate is not None else None
         with native(args) as run:
             digest = Hy4Session._logits
 
             def call(prompt, outputs, arm):
-                assert arm in ARMS
+                assert arm in arms
                 launches = Counter()
                 first = None
+                vector = {}
 
                 def observed_logits(session, x):
                     nonlocal first
@@ -37,12 +39,24 @@ def main():
                 def selected(weights, codec, n, ids, parent):
                     default = select(weights, codec, n, ids, parent)
                     assert default is aligned and codec == Q.Q4_K and ids.ndim == 1 and ids.size == 16 and n == 1536
-                    fn = default if arm == 'aligned' else parent
+                    fn = default if arm == arms[1] else parent
+                    if candidate is not None:
+                        from wavecol_decode_header_screen import bind
 
-                    def issue(x, ip, w, y, xr, rows, experts, k, n, **kw):
+                        library = weights._libraries[codec]
+                        if library not in vector:
+                            vector[library] = bind(library, aligned=True)
+                        raw = candidate if arm == arms[1] else vector[library]
+
+                    def issue(x, ip, w, y, xr, rows, experts, k, n, *, runtime, library):
                         assert rows == ids.size and k == n == 1536 and xr in (1, rows) and w % 16 == 0
                         launches['gate_up' if xr == 1 else 'down'] += 1
-                        fn(x, ip, w, y, xr, rows, experts, k, n, **kw)
+                        if candidate is None:
+                            fn(x, ip, w, y, xr, rows, experts, k, n, runtime=runtime, library=library)
+                        else:
+                            status = raw(x, ip, w, y, xr, rows, experts, k, n, 128, 0)
+                            if status:
+                                runtime.check(status)
 
                     return issue
 
@@ -54,7 +68,7 @@ def main():
 
             yield call
 
-    with patch.dict(bench.AB_ARMS, {ENGINE: ARMS}), patch.object(bench, 'native', variants):
+    with patch.dict(bench.AB_ARMS, {engine: arms}), patch.object(bench, 'native', variants):
         bench.main()
 
 

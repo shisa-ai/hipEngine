@@ -101,7 +101,10 @@ aligned loads during decode and byte loads in the singleton prompt tail.
 A [scalar-header decode replay](results/2026-11-22-gfx1151-hy4-decode-uniform-screen.json)
 matched all 36 projection outputs. Relative to aligned vector loads, kernel
 throughput rose 30.69–30.87% across roles; throughput including launch and
-readback rose 14.54–16.55% without tracing. This is not a request speedup.
+readback rose 14.54–16.55% without tracing. In the [public decode comparison](results/2026-11-22-gfx1151-hy4-decode-uniform-ab.json),
+scalar headers raised decode throughput by 1.63% at 65 and 545 input tokens,
+winning all eight decode pairs. All 16 requests matched logits and greedy
+tokens. Overall request latency fell 0.55%.
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
 gate/up and 0.35% for down with identical outputs. In [public generation](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json),
