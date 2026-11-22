@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: partial expert selection ran 6.30× as fast as scalar full sorting and 4.20× as fast as batched full sorting, with exact expert order and weight bits in all 18 batches. [Router replay](results/2026-11-22-gfx1151-hy4-partial-router-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 17.90–18.19 prefill tok/s and 6.45–6.46 decode tok/s after the aligned-header change. Pinned ROCm llama.cpp led by 13.74× in prefill and 1.73× in decode. All 24 requests matched the saved greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-decode-aligned-same-file-p512.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default aligned Q4_K decode headers raised decode throughput by 0.78% and reduced request latency by 0.57% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens; a default request trace verified decode-only dispatch. [Production comparison](results/2026-11-22-gfx1151-hy4-decode-header-production.json).
