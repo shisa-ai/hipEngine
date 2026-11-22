@@ -140,7 +140,11 @@ raised prefill throughput by 0.17% and lowered latency by 0.16% overall.
 Both measures improved in seven of eight pairs. At 577 tokens, prefill
 throughput rose 0.38%; at 321 tokens it was effectively flat (−0.04%).
 All 16 requests matched exactly, and the default trace confirmed unchanged
-singleton prefill and decode dispatch.
+singleton prefill and decode dispatch. In the [512-token same-file rerun](results/2026-11-22-gfx1151-hy4-paired-prefill-same-file-p512.json),
+hipEngine prefill throughput rose 1.67% and decode throughput rose 0.41%
+compared with the previous session. ROCm llama.cpp still had 12.42× the prefill
+throughput and 1.69× the decode throughput. All 24 greedy continuations
+matched; these session-to-session differences do not isolate either change.
 
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for

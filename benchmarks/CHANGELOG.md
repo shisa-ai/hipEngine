@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 19.72–20.12 prefill tok/s and 6.59–6.60 decode tok/s. Pinned ROCm llama.cpp had 12.42× the prefill throughput and 1.69× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-22-gfx1151-hy4-paired-prefill-same-file-p512.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default once-per-wave paired Q4_K header base raised prefill throughput by 0.17% and lowered request latency by 0.16% overall at 321 and 577 input tokens. All 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-production.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: calculating the paired Q4_K header base once per wave raised prefill throughput by 0.55% and lowered request latency by 0.50% at 321 and 577 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-ab.json).
