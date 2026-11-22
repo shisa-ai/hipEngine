@@ -109,7 +109,11 @@ decode throughput rose 2.03% over aligned vector loads and request latency
 fell 0.71%. The scalar path won all eight decode pairs and seven of eight
 request pairs, with exact logits and greedy tokens in all 16 runs. The default
 trace confirmed scalar loads during decode and byte loads in the singleton
-prompt tail.
+prompt tail. In the [512-token same-file rerun](results/2026-11-22-gfx1151-hy4-scalar-decode-same-file-p512.json),
+hipEngine decode throughput rose 1.16% and prefill fell 1.19% compared with the
+[previous session](results/2026-11-22-gfx1151-hy4-uniform-header-same-file-p512.json).
+Those session-to-session differences do not isolate the decode change.
+
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
 gate/up and 0.35% for down with identical outputs. In [public generation](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json),
