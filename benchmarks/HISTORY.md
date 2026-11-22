@@ -116,7 +116,10 @@ Those session-to-session differences do not isolate the decode change. A
 [refreshed profile](results/2026-11-22-gfx1151-hy4-post-scalar-decode-profile.json)
 recorded 7.57 s in paired Q4_K experts and 3.42 s in dense Q8_0 during prefill.
 Host attention took 5.13 s in a separate run. Both profiles matched the saved
-nine-token continuation.
+nine-token continuation. A [paired reduction replay](results/2026-11-22-gfx1151-hy4-paired-dpp-screen.json)
+replaced shuffles with lane shifts and preserved all 36 outputs. Throughput
+including staging and readback rose 2.93% for gate/up and 2.76% for down.
+Only the original kernel fed generation.
 
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for

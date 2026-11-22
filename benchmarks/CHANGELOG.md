@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: lane-shift reductions in the paired Q4_K expert replay raised throughput by 2.93% for gate/up and 2.76% for down, including staging and readback. All 36 outputs matched bit for bit. [Operator replay](results/2026-11-22-gfx1151-hy4-paired-dpp-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in the 512-token production prefill trace, paired Q4_K experts accounted for 7.57 s, dense Q8_0 for 3.42 s, and device copies for 0.67 s. The separate host profile measured 5.13 s in attention. Both profiles matched the saved greedy continuation. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-scalar-decode-profile.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 19.52–19.64 prefill tok/s and 6.56–6.57 decode tok/s. Pinned ROCm llama.cpp had 12.67× the prefill throughput and 1.67× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-22-gfx1151-hy4-scalar-decode-same-file-p512.json).

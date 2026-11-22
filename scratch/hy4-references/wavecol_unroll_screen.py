@@ -50,7 +50,7 @@ def build(directory, factor):
     return header.bind(lib, f'_unroll{factor}')
 
 
-def measure(w, names, x, ids, candidates):
+def measure(w, names, x, ids, candidates, *, bind_control=header.bind):
     mats = [w._device[name] for name in names]
     _, (experts, n, k), codec, _ = mats[0]
     assert k == 1536 and all(m[1:3] == mats[0][1:3] and m[0] % 16 == 0 for m in mats)
@@ -60,7 +60,7 @@ def measure(w, names, x, ids, candidates):
     outputs = {arm: np.empty((len(names), rows, n), dtype=np.float32) for arm in ARMS}
     assert outputs['dynamic'].size <= w._max_output
     rt = w.runtime
-    kernels = {'dynamic': header.bind(w._libraries[codec]), **candidates}
+    kernels = {'dynamic': bind_control(w._libraries[codec]), **candidates}
 
     def run(arm):
         rt.memcpy(w._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
