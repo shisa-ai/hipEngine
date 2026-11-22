@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: full six-block unrolling raised decode throughput by 0.68% at 65 and 545 input tokens, winning all eight decode pairs. Total request latency fell 0.09% overall. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-decode-fixed-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: full six-block unrolling raised expert decode kernel throughput by 9.73–9.87% across projection roles, or 2.96–5.54% including launch and readback without tracing. All 36 outputs matched. [Operator replay](results/2026-11-22-gfx1151-hy4-decode-fixed-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: workgroup-shared activation staging reduced paired expert projection throughput by 31.17% for gate/up and 29.67% for down, including staging and readback. All 36 outputs matched. Production keeps direct loads. [Operator replay](results/2026-11-22-gfx1151-hy4-paired-activation-lds-screen.json).

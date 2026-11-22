@@ -40,10 +40,10 @@ def bind(lib, suffix=''):
     return fn
 
 
-def build(directory):
+def build(directory, *, factors=(2, 6)):
     candidates = {}
     parent = SOURCE.read_text()
-    for factor in (2, 6):
+    for factor in factors:
         arm = f'unroll{factor}'
         path = directory / f'q4_k_decode_{arm}.hip'
         source = fixed_source(parent, factor)

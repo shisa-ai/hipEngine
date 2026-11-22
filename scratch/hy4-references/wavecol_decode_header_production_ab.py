@@ -14,8 +14,10 @@ from scripts import hy4_ar_bench as bench
 from wavecol_decode_header_ab import ARMS, ENGINE, expected_counts
 
 
-def main(*, engine=ENGINE, arms=ARMS, build_candidate=None, registered_uniform=None):
+def main(*, engine=ENGINE, arms=ARMS, build_candidate=None, registered_uniform=None,
+         bind_control=None, expected_default=None):
     assert build_candidate is None or registered_uniform is None
+    assert bind_control is None or build_candidate is not None
     native, select = bench.native, Hy4Weights._decode_expert_launch
 
     @contextmanager
@@ -28,7 +30,7 @@ def main(*, engine=ENGINE, arms=ARMS, build_candidate=None, registered_uniform=N
                 assert arm in arms
                 launches = Counter()
                 first = None
-                vector = {}
+                controls = {}
 
                 def observed_logits(session, x):
                     nonlocal first
@@ -39,7 +41,7 @@ def main(*, engine=ENGINE, arms=ARMS, build_candidate=None, registered_uniform=N
 
                 def selected(weights, codec, n, ids, parent):
                     default = select(weights, codec, n, ids, parent)
-                    assert default is (registered_uniform or aligned)
+                    assert default is (expected_default or registered_uniform or aligned)
                     assert codec == Q.Q4_K and ids.ndim == 1 and ids.size == 16 and n == 1536
                     control = aligned if registered_uniform is not None else parent
                     fn = default if arm == arms[1] else control
@@ -47,9 +49,10 @@ def main(*, engine=ENGINE, arms=ARMS, build_candidate=None, registered_uniform=N
                         from wavecol_decode_header_screen import bind
 
                         library = weights._libraries[codec]
-                        if library not in vector:
-                            vector[library] = bind(library, aligned=True)
-                        raw = candidate if arm == arms[1] else vector[library]
+                        if library not in controls:
+                            controls[library] = (bind_control(library) if bind_control is not None
+                                                 else bind(library, aligned=True))
+                        raw = candidate if arm == arms[1] else controls[library]
 
                     def issue(x, ip, w, y, xr, rows, experts, k, n, *, runtime, library):
                         assert rows == ids.size and k == n == 1536 and xr in (1, rows) and w % 16 == 0
