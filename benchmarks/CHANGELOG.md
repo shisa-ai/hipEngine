@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: wave-uniform header addressing raised staged paired gate/up throughput by 8.68% and down throughput by 7.42% without tracing. All 36 outputs matched; the compiler emitted scalar header loads. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, partial expert selection took 0.23 s in the host profile. The separate ROCm trace recorded 8.22 s in paired expert kernels and 3.39 s in checked dense Q8_0. Both runs matched the saved greedy continuation. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-partial-router-profile.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default partial expert selection raised prefill throughput by 1.21% and reduced latency by 1.14% at 321 and 577 input tokens. It won all eight pairs, with exact routes, logits, and greedy tokens in all 16 requests. [Production comparison](results/2026-11-22-gfx1151-hy4-partial-router-production.json).

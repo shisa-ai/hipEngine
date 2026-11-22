@@ -127,6 +127,10 @@ The [down-only request comparison](results/2026-11-22-gfx1151-hy4-expert-offset3
 measured 0.15% higher prefill throughput and 0.11% lower latency, with exact
 logits and greedy tokens in all 16 requests. The Japanese prompt improved only
 when the candidate ran second, so production keeps the current offsets.
+A [wave-uniform header replay](results/2026-11-22-gfx1151-hy4-expert-uniform-header-screen.json)
+replaced vector header loads with scalar loads and matched all 36 outputs.
+Staged throughput rose 8.68% for gate/up and 7.42% for down without tracing.
+This measures the paired projection, not request throughput.
 A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell
