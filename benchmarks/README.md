@@ -169,7 +169,11 @@ but at 0.83× at offset zero. The maximum absolute output difference was
 value-only offload improved prefill throughput by 1.33% at 545 input tokens
 and reduced whole-request latency by 1.21%. Greedy tokens matched in all
 16 requests. Logits differed at 545 tokens; the 65-token controls stayed
-on the host path and matched exactly. The default is unchanged.
+on the host path and matched exactly. A [fixed-token replay](results/2026-11-22-gfx1151-hy4-rocblas-value-numerics.json)
+matched all 171 top tokens, with a maximum KL divergence of 0.000929 nats.
+On the 2,061-token trajectory, 30 of 540 sparse selections changed which
+keys were selected, while replay and Engram lookups remained deterministic.
+This is a numerical pilot, not production qualification; the default is unchanged.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
