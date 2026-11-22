@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: calculating the paired Q4_K header base once per wave raised prefill throughput by 0.55% and lowered request latency by 0.50% at 321 and 577 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: computing the paired Q4_K header base once per wave raised projection throughput, including staging and readback, by 1.04% for gate/up and 0.76% for down. All 36 outputs matched bit for bit. [Operator replay](results/2026-11-22-gfx1151-hy4-paired-header-base-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default paired Q4_K lane-shift reductions raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens. All eight pairs improved on both measures; all 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json).

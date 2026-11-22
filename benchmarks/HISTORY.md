@@ -131,7 +131,10 @@ A [header-base replay](results/2026-11-22-gfx1151-hy4-paired-header-base-screen.
 computed the shared address before the block loop, cutting compiled lane-read
 instructions from four to two. Including staging and readback, throughput
 rose 1.04% for gate/up and 0.76% for down. All 36 projection outputs matched;
-the replay did not measure request throughput.
+the replay did not measure request throughput. In the [public comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-ab.json),
+prefill throughput rose 0.55% and request latency fell 0.50% at 321 and 577
+input tokens. The candidate won seven of eight prefill pairs and six of eight
+latency pairs; all 16 requests matched full logits and greedy tokens.
 
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
