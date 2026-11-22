@@ -113,6 +113,10 @@ the same workloads, with exact logits and greedy tokens in all 32 requests.
 A [checked 32-bit offset replay](results/2026-11-22-gfx1151-hy4-expert-offset32-screen.json)
 matched all 36 outputs. Staged down throughput rose 0.88% without tracing and
 1.18% with tracing. Gate/up was flat without tracing and 1.64% faster with it.
+The [down-only request comparison](results/2026-11-22-gfx1151-hy4-expert-offset32-down-ab.json)
+measured 0.15% higher prefill throughput and 0.11% lower latency, with exact
+logits and greedy tokens in all 16 requests. The Japanese prompt improved only
+when the candidate ran second, so production keeps the current offsets.
 A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell

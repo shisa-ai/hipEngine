@@ -16,7 +16,8 @@ from wavecol_header_screen import ARMS, bind, build_words
 ENGINE = 'hy4-expert-header-ab'
 
 
-def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words):
+def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words, candidate_role=None):
+    assert candidate_role in (None, 'gate_up', 'down')
     native = bench.native
     stage = Hy4Weights._stage_expert_routes
 
@@ -28,6 +29,7 @@ def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words):
             def call(tokens, outputs, arm):
                 assert arm in arms
                 launches = Counter()
+                candidate_launches = Counter()
                 digest = sha256()
                 first = None
                 projections = 0
@@ -38,7 +40,7 @@ def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words):
                     if launch is not w._pair_rows:
                         return launch, opts
                     assert codec == Q.Q4_K and ids.ndim == 2 and len(ids) > 1 and ids.shape[1] > 1
-                    fn = candidate if arm == arms[1] else bind(w._libraries[codec])
+                    parent = bind(w._libraries[codec])
 
                     def issue(x, routes, weight, out, x_rows, rows, experts, k, n, *,
                               pair_count, runtime, library):
@@ -47,6 +49,10 @@ def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words):
                         assert x_rows in (len(ids), ids.size)
                         role = 'down' if x_rows == rows else 'gate_up'
                         launches[role] += 1
+                        use_candidate = arm == arms[1] and candidate_role in (None, role)
+                        fn = candidate if use_candidate else parent
+                        if use_candidate:
+                            candidate_launches[role] += 1
                         status = fn(x, routes, weight, out, x_rows, rows, experts, k, n, pair_count, 0)
                         if status:
                             runtime.check(status)
@@ -71,8 +77,12 @@ def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words):
                 assert tail == 1
                 chains = 41 * full
                 assert launches == {'gate_up': 2 * chains, 'down': chains}
+                selected = ({role: count for role, count in launches.items() if candidate_role in (None, role)}
+                            if arm == arms[1] else {})
+                assert candidate_launches == selected
+                extra = dict(candidate_launches=dict(candidate_launches)) if candidate_role is not None else {}
                 return dict(row, paired_kernel=arm, paired_launches=dict(launches),
-                            prefill_logits_sha256=first, logits_sha256=digest.hexdigest())
+                            prefill_logits_sha256=first, logits_sha256=digest.hexdigest(), **extra)
 
             yield call
 

@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked down-projection offsets improved prefill by 0.15% and reduced request latency by 0.11% at 321 and 577 input tokens. All 16 requests matched exactly, but the Japanese prompt was sensitive to run order. Production is unchanged. [Public request comparison](results/2026-11-22-gfx1151-hy4-expert-offset32-down-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked 32-bit offsets improved staged paired down-projection throughput by 0.88% without tracing and 1.18% with tracing; gate/up was flat without tracing. All 36 outputs matched bit for bit. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-expert-offset32-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: dense Q8_0 kernel time fell from 4.11 s to 3.34 s in separate 512-token traces, with the same 6,944 launches. Paired experts still accounted for 8.09 s. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-checked-profile.json).
