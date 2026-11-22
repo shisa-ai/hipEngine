@@ -149,7 +149,7 @@ def _resolve(weight_a, weight_b, *, rows, **kwargs):
         rows=rows,
         in_features=kwargs.pop("in_features", 5120),
         out_features=kwargs.pop("out_features", 17408),
-        backend=BACKEND,
+        backend=kwargs.pop("backend", BACKEND),
         **kwargs,
     )
 
@@ -221,27 +221,38 @@ def test_native_mixed_pair_batches_scalar_silu_arithmetic(monkeypatch, reverse, 
     assert _resolve(weight_a, weight_b, rows=rows).operation is None
 
 
-def test_staged_mixed_grid_requires_scope_shape_and_scalar_owner(monkeypatch):
+@pytest.mark.parametrize("rows", (2, 4))
+def test_staged_mixed_grid_requires_scope_shape_and_scalar_owner(monkeypatch, rows):
+    backend = "hip_gfx1151"
     iq4 = _Weight("a", IQ4_XS_DECODE.quant)
     q5 = _Weight("b", Q5_TILE8_DECODE.quant)
-    _patch(monkeypatch, dispatch_a=_dispatch(IQ4_XS_DECODE),
-           dispatch_b=_dispatch(Q5_TILE8_DECODE),
-           backend_package_capability=lambda backend, name, default: (
-               {"linear_attention": {(IQ4_XS_DECODE.quant, Q5_TILE8_DECODE.quant, 4, 5120, 17408)}}
-               if name == "GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES" else default
-           ))
-    assert _resolve(iq4, q5, rows=4).operation is None
+    iq4.backend = q5.backend = backend
+    gate_key = KernelKey(backend, "linear", IQ4_XS_DECODE.quant, IQ4_XS_DECODE.variant)
+    up_key = KernelKey(backend, "linear", Q5_TILE8_DECODE.quant, Q5_TILE8_DECODE.variant)
+    _patch(monkeypatch, dispatch_a=_dispatch(gate_key), dispatch_b=_dispatch(up_key))
+
+    def resolve(*, rows=rows, **kwargs):
+        return _resolve(iq4, q5, rows=rows, backend=backend, **kwargs)
+
+    assert resolve().operation is None
     with gguf_linear_module.long_verifier_scalar_pair_grid_session("full_attention"):
-        assert _resolve(iq4, q5, rows=4).operation is None
+        assert resolve().operation is None
     with gguf_linear_module.long_verifier_scalar_pair_grid_session("linear_attention"):
-        plan = _resolve(iq4, q5, rows=4)
+        plan = resolve()
+        assert plan.operation == "registered_pair"
         assert plan.pair_key.variant == "iq4_q5_pair_silu_bf16_bf16_out"
-        assert plan.rows == 4
-        assert _resolve(iq4, q5, rows=2).operation is None
-        assert _resolve(iq4, q5, rows=4, out_features=8192).operation is None
+        assert plan.rows == rows
+        assert plan.operand_mode == "raw_tiles"
+        events = []
+        assert _execute(plan, iq4, q5, events=events, monkeypatch=monkeypatch)
+        calls = [event for event in events if event[0] == "call"]
+        assert len(calls) == 1 and calls[0][1][0] == backend
+        assert calls[0][2][3:7] == (200, rows, 5120, 17408)
+        assert resolve(rows=3).operation is None
+        assert resolve(out_features=8192).operation is None
         monkeypatch.setattr(gguf_linear_module, "is_registered", lambda key: False)
-        assert _resolve(iq4, q5, rows=4).operation is None
-    assert _resolve(iq4, q5, rows=4).operation is None
+        assert resolve().operation is None
+    assert resolve().operation is None
 
 
 @pytest.mark.parametrize("rows", (2, 3, 4))

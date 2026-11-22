@@ -212,6 +212,7 @@ GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES = frozenset({"mostly_q4_k_m"})
 # Preserve scalar gate/up arithmetic at the listed dense verifier geometries.
 GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES = {
     "linear_attention": frozenset({
+        ("gguf_iq4_xs", "gguf_q5_k_t16_v1", 2, 5120, 17408),
         ("gguf_iq4_xs", "gguf_q5_k_t16_v1", 4, 5120, 17408),
     }),
     "full_attention": frozenset({
