@@ -16,7 +16,8 @@ from wavecol_header_screen import ARMS, bind, build_words
 ENGINE = 'hy4-expert-header-ab'
 
 
-def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words, candidate_role=None):
+def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words, candidate_role=None,
+         bind_control=bind, registered_pair=None):
     assert candidate_role in (None, 'gate_up', 'down')
     native = bench.native
     stage = Hy4Weights._stage_expert_routes
@@ -40,13 +41,17 @@ def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words, candidate_rol
                     if launch is not w._pair_rows:
                         return launch, opts
                     assert codec == Q.Q4_K and ids.ndim == 2 and len(ids) > 1 and ids.shape[1] > 1
-                    parent = bind(w._libraries[codec])
+                    if registered_pair is not None:
+                        assert launch is registered_pair and ids.shape == (32, 16)
+                    parent = bind_control(w._libraries[codec])
 
                     def issue(x, routes, weight, out, x_rows, rows, experts, k, n, *,
                               pair_count, runtime, library):
                         assert weight % 16 == 0 and rows == ids.size
                         assert library is w._libraries[codec]
                         assert x_rows in (len(ids), ids.size)
+                        if registered_pair is not None:
+                            assert k == n == 1536
                         role = 'down' if x_rows == rows else 'gate_up'
                         launches[role] += 1
                         use_candidate = arm == arms[1] and candidate_role in (None, role)
