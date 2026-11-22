@@ -1718,6 +1718,23 @@ def test_q5_rowtile_uses_measured_loads_only_in_single_verifier(monkeypatch):
     ]
 
 
+def test_iq4_xs_two_columns_only_for_four_row_native_ffn(monkeypatch):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+
+    calls = []
+    monkeypatch.setattr(gfx1151_backend, "launch_local32_rows",
+                        lambda *a, **kw: calls.append(kw))
+    fn = resolve(backend="hip_gfx1151", layer="linear", quant="gguf_iq4_xs",
+                 variant="local32_rows_gemv_bf16_bf16_out")
+    fn(1, 2, 3, 4, 5120, 17408, stream=42)
+    with single_native_verifier_session(True):
+        for rows, k, n in ((4, 5120, 17408), (4, 17408, 5120),
+                           (4, 6144, 5120), (3, 5120, 17408), (2, 17408, 5120)):
+            fn(1, 2, 3, rows, k, n, stream=42)
+    assert [c.get("prefer_col2", False) for c in calls] == [False, True, True, False, False, False]
+    assert all(c["stream"] == 42 for c in calls)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_mixed_pair_shares_weights_only_in_single_native_verifier(monkeypatch, reverse):
     from hipengine.core.specdec2_scope import single_native_verifier_session

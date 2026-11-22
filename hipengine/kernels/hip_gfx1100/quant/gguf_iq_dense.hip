@@ -1063,12 +1063,10 @@ extern "C" int hipengine_gguf_iq4_xs_local32_gemv(const void* x,
 // a template parameter, so every row keeps the rows == 1 accumulation order and
 // each row's output is bit-identical to the rows == 1 owner's output for that
 // row. The host keeps the strict per-row GEMV registered as the fallback.
-template<int ROWS>
+template<int ROWS, int tile_cols = 4>
 int launch_iq4_xs_local32_rows(const void* x, const void* w, void* out,
     int64_t K, int64_t N, int waves, hipStream_t s) {
-    // Four columns reduce verifier accumulator pressure without changing
-    // any column's K partition, shuffle tree or ordered cross-wave sum.
-    constexpr int tile_cols = 4;
+    // Tile width changes neither the K partition nor the reduction order.
     const dim3 grid(unsigned((N + tile_cols - 1) / tile_cols));
     const uint16_t* xp = (const uint16_t*)x;
     const uint8_t* wp = (const uint8_t*)w;
@@ -1128,6 +1126,16 @@ extern "C" int hipengine_gguf_iq4_xs_local32_rows_gemv(const void* x,
         case 3: return launch_iq4_xs_local32_rows<3>(x, w, out, K, N, waves, s);
         default: return launch_iq4_xs_local32_rows<4>(x, w, out, K, N, waves, s);
     }
+}
+
+extern "C" int hipengine_gguf_iq4_xs_local32_rows_col2_gemv(const void* x,
+    const void* w, void* out, int64_t rows, int64_t K, int64_t N,
+    int waves, void* stream) {
+    if (!x || !w || !out || rows != 4 ||
+        !((K == 5120 && N == 17408 && waves == 2) ||
+          (K == 17408 && N == 5120 && waves == 4)))
+        return int(hipErrorInvalidValue);
+    return launch_iq4_xs_local32_rows<4, 2>(x, w, out, K, N, waves, (hipStream_t)stream);
 }
 
 extern "C" int hipengine_gguf_iq_split_local32_rows_gemv(const void* x,

@@ -317,6 +317,67 @@ def test_matches_the_strict_gemv_on_real_rows(waves_shape):
     assert float(np.corrcoef(a.ravel(), c.ravel())[0, 1]) >= 0.9999
 
 
+@pytest.mark.parametrize("k,n", ((5120, 17408), (17408, 5120)))
+def test_gfx1151_local32_rows_col2_matches_col4(k, n):
+    from contextlib import ExitStack
+
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import (copy_device_to_host, copy_host_array_to_device,
+                                       free, host_array_ptr, malloc)
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+    from hipengine.kernels.cpu_reference import gguf_quant_gemv
+    from hipengine.quant.gguf import GGMLQuantizationType
+
+    entries = json.loads((FIXTURE / "real_rows.json").read_text())["entries"]
+    entry = next(e for e in entries if e["type"] == "IQ4_XS" and e["shape"][1] == k)
+    rng = np.random.default_rng(79)
+    with np.load(FIXTURE / "real_rows.npz") as data:
+        blocks = data[entry["key"] + "_raw"].reshape(-1, 136)
+        indices = rng.integers(len(blocks), size=(n, k // 256))
+        raw = np.ascontiguousarray(blocks[indices].reshape(n, -1))
+    x = bf16(rng.normal(0, 0.1, (4, k)))
+    expected = np.empty((4, n), dtype=np.uint16)
+    actual = np.empty_like(expected)
+    runtime = get_hip_runtime()
+    load_backend_kernel_package("hip_gfx1151")
+    fn = resolve(backend="hip_gfx1151", layer="linear", quant="gguf_iq4_xs",
+                 variant="local32_rows_gemv_bf16_bf16_out")
+    dense_lib = gguf_iq_dense.build_gguf_iq_dense()
+    with ExitStack() as stack:
+        def allocate(nbytes):
+            buf = malloc(nbytes, runtime=runtime)
+            stack.callback(free, buf, runtime=runtime)
+            return buf
+
+        x_b, w_b = allocate(x.nbytes), allocate(raw.nbytes)
+        for buf, value in ((x_b, x), (w_b, raw)):
+            copy_host_array_to_device(buf, value, runtime=runtime)
+        ref_b, out_b = allocate(expected.nbytes), allocate(actual.nbytes)
+        stream = runtime.stream_create()
+        stack.callback(runtime.stream_destroy, stream)
+        stack.callback(runtime.stream_synchronize, stream)
+        opts = dict(library=dense_lib, runtime=runtime, stream=stream)
+        gguf_iq_dense.launch_local32_rows(x_b.ptr, w_b.ptr, ref_b.ptr, 4, k, n, **opts)
+        with single_native_verifier_session(True):
+            fn(x_b.ptr, w_b.ptr, out_b.ptr, 4, k, n, **opts)
+        runtime.stream_synchronize(stream)
+        for result, buf in ((expected, ref_b), (actual, out_b)):
+            copy_device_to_host(host_array_ptr(result), buf, runtime=runtime)
+    np.testing.assert_array_equal(actual, expected)
+    ref = gguf_quant_gemv(bf16_f32(x), raw[:64], GGMLQuantizationType.IQ4_XS)
+    got = bf16_f32(actual[:, :64])
+    assert np.isfinite(got).all()
+    assert np.mean(ref.argmax(axis=-1) == got.argmax(axis=-1)) >= 0.9
+
+    def log_softmax(values):
+        values = values.astype(np.float64)
+        values -= values.max(axis=-1, keepdims=True)
+        return values - np.log(np.exp(values).sum(axis=-1, keepdims=True))
+
+    ref_log, got_log = log_softmax(ref), log_softmax(got)
+    assert np.max(np.sum(np.exp(ref_log) * (ref_log - got_log), axis=-1)) <= 0.05
+
+
 @pytest.mark.parametrize("n", (64, 17408))
 def test_local32_dual_silu_is_bit_exact_with_singles_and_silu_mul(n):
     """The fused gate/up dual is bit-identical to the unfused path.

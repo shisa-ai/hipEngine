@@ -107,7 +107,7 @@ def launch_local32(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
 
 def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
                         out_features, *, quant='gguf_iq4_xs', output='bf16',
-                        stream=0, library=None, runtime=None):
+                        stream=0, library=None, runtime=None, prefer_col2=False):
     """Launch the rows 2-4 verifier sibling of the local32 IQ decode owner.
 
     One block owns ``rows`` prompt rows and shares the weight decode across
@@ -132,7 +132,9 @@ def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
     if not all((x_ptr, qweight_ptr, out_ptr)):
         raise ValueError('local32 dense IQ rows decode pointers must be nonzero')
     library = library or _default_library()
-    key = (id(library), quant)
+    col2 = (prefer_col2 and quant == 'gguf_iq4_xs' and rows == 4
+            and (in_features, out_features) in ((5120, 17408), (17408, 5120)))
+    key = (id(library), quant, col2)
     fn = _LOCAL32_ROWS_HANDLES.get(key)
     if fn is None:
         if quant in _LOCAL32_SPLIT_QUANTS:
@@ -143,6 +145,8 @@ def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
             symbol = ('hipengine_gguf_iq4_xs_local32_rows_gemv'
                       if quant == 'gguf_iq4_xs'
                       else 'hipengine_gguf_iq4_nl_local32_rows_gemv')
+            if col2:
+                symbol = 'hipengine_gguf_iq4_xs_local32_rows_col2_gemv'
             fn = getattr(library, symbol)
             fn.argtypes = ([ctypes.c_void_p] * 3 + [ctypes.c_int64] * 4
                            + [ctypes.c_void_p])

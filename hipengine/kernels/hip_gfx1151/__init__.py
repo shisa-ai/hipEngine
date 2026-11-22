@@ -44,7 +44,10 @@ from hipengine.kernels.hip_gfx1100.linear_attn.gdn import (
 from hipengine.kernels.hip_gfx1100.moe.router import (
     qwen35_router_logits_bf16_f32w,
 )
-from hipengine.kernels.hip_gfx1100.quant.gguf_iq_dense import launch_local32_dual_silu
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_dense import (
+    launch_local32_dual_silu,
+    launch_local32_rows,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
     gguf_q8_0_t16_wmma_prefill_auto_4wave_bf16_bf16_out,
     gguf_q8_0_t16_wmma_prefill_auto_4wave_f16w_bf16_bf16_out,
@@ -933,6 +936,20 @@ def gguf_q6_k_t16_qmicro_planar_wmma_prefill_gfx1151_bf16_bf16_out(
 
 
 
+def _gguf_iq4_xs_local32_rows_gfx1151(
+    x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, **kwargs
+):
+    prefer_col2 = (
+        rows == 4
+        and (in_features, out_features) in ((5120, 17408), (17408, 5120))
+        and single_native_verifier_enabled()
+    )
+    return launch_local32_rows(
+        x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+        quant="gguf_iq4_xs", prefer_col2=prefer_col2, **kwargs,
+    )
+
+
 def _gguf_mixed_pair_silu_gfx1151(
     x_ptr, gate_ptr, up_ptr, out_ptr, rows, in_features, out_features, *, reverse, **kwargs
 ):
@@ -1714,6 +1731,8 @@ _GFX1151_ALIAS_EXCLUSIONS = frozenset(
     }
 )
 _GFX1151_OVERRIDES = {
+    ("linear", "gguf_iq4_xs", "local32_rows_gemv_bf16_bf16_out"):
+        _gguf_iq4_xs_local32_rows_gfx1151,
     (
         "linear_pair_silu", "gguf_iq4_xs+gguf_q4_k_t16_v1", "iq4_q4_pair_silu_bf16_bf16_out",
     ): partial(_gguf_mixed_pair_silu_gfx1151, reverse=False),

@@ -67,6 +67,11 @@ plain greedy decoding, including the padded 1,290- and 4,096-token suites.
 Budget-three speculation was still slower than plain decoding on those padded
 suites. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-mixed-pair-verifier.json).
 
+Two-column IQ4_XS tiles for two four-row feed-forward shapes raised
+throughput to **20.131 output tok/s (+0.29% versus the faster control at
+20.072)** in a separate short bracket. Generated IDs and draft accounting
+were unchanged. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-col2-verifier.json).
+
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
 A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),
