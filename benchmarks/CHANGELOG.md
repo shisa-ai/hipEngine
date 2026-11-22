@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the route-map scan ran at 1.46× the original construction rate and matched all 16 requests, but prefill throughput fell 0.30% and request latency rose 0.19%. [Paired comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a group-start scan matched 18 captured expert route maps and saved a median 4.60 μs per map. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: restricting the inference thread to four cores sharing L3 changed prefill throughput by +0.35% overall, with mixed short-prompt results. All 16 requests matched logits; production leaves scheduling unchanged. [Paired comparison](results/2026-11-22-gfx1151-hy4-caller-affinity.json).
