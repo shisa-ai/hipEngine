@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token prefill trace, HIP copy calls occupied 15.93 s, including 13.80 s overlapping kernels and 0.66 s overlapping only transfers. Paired-expert kernel time fell from 8.51 s to 8.10 s in separate traces with identical dispatch counts. [Timeline attribution](results/2026-11-22-gfx1151-hy4-post-unroll-profile.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512-token same-file comparison: hipEngine prefill rose from 17.24–17.60 to 17.46–17.78 tok/s (+1.05% across sessions), with decode essentially unchanged (−0.04%). Pinned ROCm llama.cpp led by 14.07× in prefill and 1.72× in decode. All 24 requests matched greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-unroll-same-file-p512.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the registered two-block Q4_K unroll improved prefill throughput by 1.68% and reduced request latency by 1.60% at 321 and 577 input tokens. All 32 requests matched logits and greedy tokens. [Production comparison and default trace](results/2026-11-22-gfx1151-hy4-expert-unroll-production.json).

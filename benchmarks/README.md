@@ -31,7 +31,9 @@ At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).
 The [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
 identified more host/device copies and more time in Q4_K projections in
-hipEngine at that width. Production uses serial host attention: the
+hipEngine at that width. In the [current 512-token trace](results/2026-11-22-gfx1151-hy4-post-unroll-profile.json),
+most time inside HIP copy calls overlapped GPU kernels; transfer activity itself
+occupied 0.66 s. Production uses serial host attention: the
 [four-worker comparison with BLAS caps unset](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json)
 slowed prefill and total requests at both tested lengths.
 
