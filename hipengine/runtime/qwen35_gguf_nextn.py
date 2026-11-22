@@ -303,6 +303,7 @@ class _Qwen35GGUFNextNProposalGraph:
     graph: int
     graph_exec: int
     completion_event: int
+    seed_ready_event: int = 0
 
     def release(self, runtime: HipRuntime) -> None:
         """Destroy every handle not yet released, in dependency order.
@@ -312,6 +313,7 @@ class _Qwen35GGUFNextNProposalGraph:
         """
 
         releases = (
+            ("event_destroy", "seed_ready_event"),
             ("event_destroy", "completion_event"),
             ("graph_exec_destroy", "graph_exec"),
             ("graph_destroy", "graph"),
@@ -337,7 +339,7 @@ class _Qwen35GGUFNextNProposalGraph:
 
         return tuple(
             handle
-            for handle in (self.completion_event, self.graph_exec, self.graph, self.stream)
+            for handle in (self.seed_ready_event, self.completion_event, self.graph_exec, self.graph, self.stream)
             if int(handle) != 0
         )
 
@@ -1879,6 +1881,7 @@ class Qwen35GGUFNextNExecutor:
         graph_exec: int,
         completion_event: int,
         capturing: bool,
+        seed_ready_event: int = 0,
     ) -> list[BaseException]:
         """Own a failed capture's handles and release whatever the runtime accepts.
 
@@ -1902,6 +1905,7 @@ class Qwen35GGUFNextNExecutor:
             graph=int(graph) or abandoned,
             graph_exec=int(graph_exec),
             completion_event=int(completion_event),
+            seed_ready_event=int(seed_ready_event),
         )
         try:
             partial.release(runtime)
@@ -2011,6 +2015,7 @@ class Qwen35GGUFNextNExecutor:
         graph = 0
         graph_exec = 0
         completion_event = 0
+        seed_ready_event = 0
         capturing = False
         hidden_nbytes = self.hidden_size * DType.BF16.itemsize
         target_hidden_ptr = self._proposal_target_hidden.ptr + slot * hidden_nbytes
@@ -2095,6 +2100,9 @@ class Qwen35GGUFNextNExecutor:
             completion_event = runtime.event_create(flags=2)
             if not completion_event:
                 raise RuntimeError("HIP returned a null GGUF NextN proposal completion event")
+            seed_ready_event = runtime.event_create(flags=2)
+            if not seed_ready_event:
+                raise RuntimeError("HIP returned a null GGUF NextN proposal seed readiness event")
             return _Qwen35GGUFNextNProposalGraph(
                 slot=int(slot),
                 budget=int(budget),
@@ -2102,6 +2110,7 @@ class Qwen35GGUFNextNExecutor:
                 graph=int(graph),
                 graph_exec=int(graph_exec),
                 completion_event=int(completion_event),
+                seed_ready_event=int(seed_ready_event),
             )
         except BaseException as error:
             for detail in self._release_capture_partial(
@@ -2112,6 +2121,7 @@ class Qwen35GGUFNextNExecutor:
                 graph_exec=graph_exec,
                 completion_event=completion_event,
                 capturing=capturing,
+                seed_ready_event=seed_ready_event,
             ):
                 error.add_note(f"GGUF NextN capture cleanup: {describe_failure(detail)}")
             raise
@@ -2357,6 +2367,11 @@ class Qwen35GGUFNextNExecutor:
         token_host = self._token_host[slot : slot + 1]
         stream = graph.stream
         runtime = self.runtime
+        # The caller publishes the seed on the default stream. HIP's blocking
+        # D2D copy at that boundary need not finish before this nonblocking
+        # stream reads it. Order even an aliased seed before graph replay.
+        runtime.event_record(graph.seed_ready_event, 0)
+        runtime.stream_wait_event(stream, graph.seed_ready_event)
         if int(target_hidden.ptr) != int(target_hidden_ptr):
             runtime.memcpy_async(
                 target_hidden_ptr,

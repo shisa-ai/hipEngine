@@ -82,10 +82,11 @@ def test_capture_uses_each_depth_cap_and_restores_host_metadata(monkeypatch):
     obj._proposal_history_hidden = DeviceBuffer(600, 112)
     obj._token_buf = DeviceBuffer(700, 8)
     obj._proposal_graph_runtime_library = object()
+    events = iter((4, 5))
     obj.runtime = SimpleNamespace(
         stream_create=lambda: 1, device_synchronize=lambda: None,
         stream_begin_capture=lambda stream: None, stream_end_capture=lambda stream: 2,
-        graph_instantiate=lambda graph: 3, event_create=lambda **kw: 4,
+        graph_instantiate=lambda graph: 3, event_create=lambda **kw: next(events),
         memcpy_async=lambda *a: None,
     )
     calls = []
@@ -103,6 +104,7 @@ def test_capture_uses_each_depth_cap_and_restores_host_metadata(monkeypatch):
     assert calls == [1023, 1023, 1024]
     assert (position[0], context[0]) == (1021, 1022)
     assert graph.graph_exec == 3
+    assert (graph.completion_event, graph.seed_ready_event) == (4, 5)
 
 
 def test_schedule_rejects_out_of_capacity():

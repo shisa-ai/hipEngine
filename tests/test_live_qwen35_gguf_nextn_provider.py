@@ -708,7 +708,7 @@ def test_nextn_graph_launch_metadata_survives_delayed_host_upload(monkeypatch) -
     executor._proposal_graphs = nextn_mod.SpecGraphStageCache(max_entries=1)
     executor._proposal_graphs.capture(
         (0, 3), binding,
-        lambda: SimpleNamespace(stream=9, graph_exec=10, completion_event=11),
+        lambda: SimpleNamespace(stream=9, graph_exec=10, completion_event=11, seed_ready_event=12),
         lambda _graph: None,
     )
     scratch = SimpleNamespace(
@@ -735,6 +735,7 @@ def test_nextn_graph_launch_metadata_survives_delayed_host_upload(monkeypatch) -
     monkeypatch.setattr(nextn_mod, "set_decode_position_i64", set_position)
     executor.runtime = SimpleNamespace(
         memcpy_async=copy, graph_launch=lambda *_a: None, event_record=lambda *_a: None,
+        stream_wait_event=lambda stream, event: None,
     )
     hidden = Tensor.from_handle(0x4000, (1, 8), DType.BF16, Device("hip", 0))
     proposal = executor._launch_graph_chain_device(
