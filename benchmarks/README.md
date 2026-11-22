@@ -108,7 +108,11 @@ throughput by 1.07% across four 65- and 545-token cases. All 16 requests
 matched logits and greedy tokens. The default stays serial. A [serial tile
 screen](results/2026-11-22-gfx1151-hy4-tiled-activation-screen.json) cut
 reusable scratch from 9.75 to 3.28 MiB with bit-identical outputs, but the
-fastest tile ran at 0.996× the current activation throughput.
+fastest tile ran at 0.996× the current activation throughput. A [native CPU
+screen](results/2026-11-22-gfx1151-hy4-native-activation-screen.json) kept
+NumPy's exponential and fused the surrounding operations. The activation ran
+**5.84× faster** on 18 captured operand sets with bit-identical results. This
+is operator throughput, not an end-to-end speedup.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
