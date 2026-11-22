@@ -176,7 +176,10 @@ keys were selected, while replay and Engram lookups remained deterministic.
 This is a numerical pilot, not production qualification. An [expanded replay](results/2026-11-22-gfx1151-hy4-rocblas-value-categories.json)
 matched all 557 top tokens across four categories and held-out prompts. The
 maximum KL divergence was 0.02656 nats: below the 0.05 ceiling but above the
-0.02 review threshold. The default is unchanged.
+0.02 review threshold. The [focused replay](results/2026-11-22-gfx1151-hy4-rocblas-value-outlier.json)
+reproduced the outlier. The five leading tokens were the same, but the top
+token's probability fell from 98.83% to 94.49%. The live cache was finite in
+both runs. Task quality remains untested; the default is unchanged.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
