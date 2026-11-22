@@ -142,7 +142,11 @@ class Hy4Weights:
                     break
         self._decode_wavecol = None
         if Q.Q4_K in self._selected_tiles:
-            for variant in ("selected_wavecol_uniform_gemv_f32_f32_out", "selected_wavecol_aligned_gemv_f32_f32_out"):
+            for variant in (
+                "selected_wavecol_uniform_fixed_gemv_f32_f32_out",
+                "selected_wavecol_uniform_gemv_f32_f32_out",
+                "selected_wavecol_aligned_gemv_f32_f32_out",
+            ):
                 if is_registered(KernelKey(backend, "linear", "gguf_q4_k", variant)):
                     self._decode_wavecol = resolve(backend=backend, layer="linear", quant="gguf_q4_k", variant=variant)
                     break

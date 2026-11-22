@@ -8,7 +8,7 @@ import re
 from statistics import median
 
 
-def verify(run, reference, trace, *, uniform=False):
+def verify(run, reference, trace, *, uniform=False, fixed=False):
     assert run['engine'] == 'hipengine' and run['status'] == 'complete'
     assert run['power_at_start'] == run['power_at_end'] == reference['power_at_start']
     for key in ('host', 'backend', 'kernel', 'hipcc', 'quant', 'kv', 'context', 'concurrency',
@@ -23,9 +23,11 @@ def verify(run, reference, trace, *, uniform=False):
     assert len(saved) == 4 and all(row['output_ids'] == output for output in saved)
 
     flag = r'(true|false|1|0)'
-    tags = rf'{flag}\s*,\s*{flag}' if uniform else flag
+    tags = rf'{flag}\s*,\s*{flag}' if uniform or fixed else flag
+    if fixed:
+        tags += r'\s*,\s*(0|6)'
     symbol = re.compile(rf'gguf_q4_k_selected_wavecol_f32_kernel<\s*{tags}\s*>\s*\(')
-    candidate = 'uniform' if uniform else 'aligned'
+    candidate = 'unroll6' if fixed else 'uniform' if uniform else 'aligned'
     durations = {candidate: [], 'bytes': []}
     groups = []
     names = {}
@@ -37,8 +39,10 @@ def verify(run, reference, trace, *, uniform=False):
             assert 'gguf_q4_k_selected_wavecol_f32_kernel' not in name, name
             continue
         aligned = match[1] in ('true', '1')
-        if uniform:
+        if uniform or fixed:
             assert (match[2] in ('true', '1')) == aligned, name
+        if fixed:
+            assert (match[3] == '6') == aligned, name
         arm = candidate if aligned else 'bytes'
         ns = int(event['End_Timestamp']) - int(event['Start_Timestamp'])
         assert ns > 0 and int(event['Scratch_Size']) == 0
@@ -58,9 +62,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('run', 'reference', 'trace'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--uniform', action='store_true', help='require scalar headers during decode')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--uniform', action='store_true', help='require scalar headers during decode')
+    mode.add_argument('--fixed', action='store_true', help='require the fully unrolled scalar-header decode kernel')
     args = parser.parse_args()
     with args.trace.open(newline='') as f:
         result = verify(json.loads(args.run.read_bytes()), json.loads(args.reference.read_bytes()), csv.DictReader(f),
-                        uniform=args.uniform)
+                        uniform=args.uniform, fixed=args.fixed)
     print(json.dumps(result, indent=2, allow_nan=False))

@@ -117,7 +117,12 @@ versus 48 for the dynamic loop, with no scratch in either arm. Only the
 registered dynamic loop fed generation in the replay. In the [public request comparison](results/2026-11-22-gfx1151-hy4-decode-fixed-ab.json),
 full unrolling raised decode throughput by 0.68%, winning all eight timing
 pairs. Total request latency fell 0.09% overall, with mixed results by prompt
-length. All 16 requests matched full logits and greedy tokens. In the [512-token same-file rerun](results/2026-11-22-gfx1151-hy4-scalar-decode-same-file-p512.json),
+length. All 16 requests matched full logits and greedy tokens. The
+[registered unrolled kernel](results/2026-11-22-gfx1151-hy4-decode-fixed-production.json)
+raised decode throughput by 0.77% and lowered end-to-end latency by 0.29%,
+winning all eight pairs on both measures. All 16 requests matched exactly,
+and a default trace confirmed the paired and singleton prefill paths were
+unchanged. In the [512-token same-file rerun](results/2026-11-22-gfx1151-hy4-scalar-decode-same-file-p512.json),
 hipEngine decode throughput rose 1.16% and prefill fell 1.19% compared with the
 [previous session](results/2026-11-22-gfx1151-hy4-uniform-header-same-file-p512.json).
 Those session-to-session differences do not isolate the decode change. A
