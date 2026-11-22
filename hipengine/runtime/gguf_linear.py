@@ -12876,6 +12876,25 @@ def _iq_dense_prefill_dispatch(
         return dispatch
     if not admitted:
         return dispatch
+    # A backend may select a cooperative geometry while keeping its base
+    # W4A16 owner for smaller tails and other projection shapes.
+    cooperative = entry.get("cooperative")
+    if isinstance(cooperative, Mapping):
+        try:
+            use_cooperative = (
+                int(cooperative["min_rows"]) <= int(rows) <= int(cooperative["max_rows"])
+                and (int(in_features), int(out_features)) in cooperative["shapes"]
+            )
+            cooperative_variant = str(cooperative["variant"])
+        except (KeyError, TypeError, ValueError):
+            use_cooperative = False
+        if use_cooperative:
+            key = KernelKey(
+                dispatch.key.backend, dispatch.key.layer, dispatch.key.quant,
+                cooperative_variant,
+            )
+            if is_registered(key):
+                return GGUFLinearDispatch(key, dispatch.abi)
     if variant == _IQ_DENSE_INTEGER_MMQ_VARIANT and not iq_dense_mmq_has_workspace():
         return dispatch
     key = KernelKey(

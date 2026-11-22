@@ -241,7 +241,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_iq_dense.hip` | Raw IQ/Q3 dense projections and Q3_K embedding lookup. IQ4_XS local32 uses four output columns per block for rows 2–4 and eight for scalar decode, preserving each column's accumulation and reduction order. |
 | `quant/gguf_iq_gemv.hip` | Raw IQ selected-expert projections. |
 | `quant/gguf_iq_selected_prefill.hip` | IQ selected-expert prefill projections. |
-| `quant/gguf_iq_wmma_prefill.hip` | Matrix-tiled raw IQ dense prefill projections. |
+| `quant/gguf_iq_wmma_prefill.hip` | Matrix-tiled raw IQ dense prefill. On gfx1151, bulk IQ3_S, IQ4_NL, and Q3_K shapes can share weight expansion across waves; other shapes keep their prior route, including per-slot strict fallbacks. |
 | `quant/gguf_k_mmq_prefill.hip` | Activation quantization and integer Q5_K/Q6_K prefill projections. |
 | `quant/gguf_iq_source_mmq_prefill.hip` | Integer IQ selected-expert prefill projections. |
 | `quant/gguf_iq2_xs_mmq_prefill.hip` | Integer IQ2_XS prefill projections. |

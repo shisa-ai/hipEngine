@@ -1,6 +1,6 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-11-21 UTC**
+Last updated: **2026-11-22 UTC**
 
 ## Qwen3.8-27B UD-Q4_K_M prefill — Radeon 8060S desktop
 
@@ -18,6 +18,14 @@ Sharing decoded Q5 weights then raised 4K prefill from **300.00–300.07 to
 128-output request fell from 24.49–24.50 to 23.77 s. Decode stayed near 11.73
 transitions/s, and all compared greedy output IDs matched. [Protocol and
 results](results/2026-11-21-gfx1151-qwen38-ud-shared-q5-prefill.json).
+
+In a separate 4,096-input, 32-output bracket, cooperative IQ4_NL, IQ3_S,
+and Q3_K prefill raised prompt processing from **317.55–317.69 to 335.35
+tok/s (+5.56% versus the faster control)**. Whole-request time fell from
+15.56 to 14.88 s; post-prefill decode stayed near 11.71 transitions/s. The
+candidate preserved the parent’s greedy IDs in plain and speculative modes.
+On one 32-output prompt, both revisions’ speculative outputs differed from
+plain decode. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-cooperative-iq-tail.json).
 
 ## Qwen3.8-27B speculative diagnostics — ZBook
 

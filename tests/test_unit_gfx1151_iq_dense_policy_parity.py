@@ -100,7 +100,7 @@ def test_gfx1151_declares_the_same_dense_iq_strict_slot_pins(table_name):
     assert PINNED_ARTIFACT in target
 
 
-def test_gfx1151_prefill_uses_cooperative_iq4_xs_only():
+def test_gfx1151_prefill_keeps_the_incumbent_variants_outside_cooperative_scope():
     source = _cap(SOURCE, "GGUF_IQ_DENSE_PREFILL_POLICY")
     target = _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_POLICY")
     assert set(source) == set(target)
@@ -216,6 +216,34 @@ def test_gfx1151_cooperative_iq4_xs_is_scoped_to_prefill():
     assert gl._iq4_xs_admitted_prefill_variant(TARGET) is None
 
 
+@pytest.mark.parametrize("quant,n,k,variant", [
+    ("gguf_iq3_s", 5120, 17408, "coop64"),
+    ("gguf_iq3_s", 17408, 5120, "coop64"),
+    ("gguf_iq4_nl", 5120, 17408, "coop64"),
+    ("gguf_iq4_nl", 10240, 5120, "coop64"),
+    ("gguf_iq4_nl", 17408, 5120, "coop64"),
+    ("gguf_q3_k", 5120, 17408, "coop"),
+    ("gguf_q3_k", 17408, 5120, "coop"),
+])
+def test_gfx1151_prefill_selects_the_cooperative_shape_only(quant, n, k, variant):
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    base = gl.GGUFLinearDispatch(KernelKey(TARGET, "linear", quant, "prefill_bf16_bf16_out"), "raw")
+    shape = dict(in_features=k, out_features=n)
+    assert gl._iq_dense_prefill_dispatch(base, rows=256, **shape) == base
+    with iq_dense_mmq_session(True, strict_slots=("layers.0.ffn_up",)):
+        cooperative = f"dense_wmma_w4a16_prefill_{variant}_bf16_bf16_out"
+        for rows in (128, 256, 512):
+            assert gl._iq_dense_prefill_dispatch(base, rows=rows, **shape).key.variant == cooperative
+        incumbent = "dense_wmma_w4a16_prefill_bf16_bf16_out"
+        for rows in (127, 513):
+            assert gl._iq_dense_prefill_dispatch(base, rows=rows, **shape).key.variant == incumbent
+        assert gl._iq_dense_prefill_dispatch(base, rows=256, in_features=k, out_features=8192).key.variant == incumbent
+        assert gl._iq_dense_prefill_dispatch(base, rows=256, slot_path="layers.0.ffn_up", **shape) == base
+
+
 def test_gfx1151_prefill_keeps_the_strict_owner_for_the_pinned_slot():
     """``layers.0.ffn_up`` is the slot the gfx1100 gate pinned. Same kernels,
     same arithmetic, so gfx1151 must pin it too."""
@@ -236,7 +264,7 @@ def test_gfx1151_prefill_keeps_the_strict_owner_for_the_pinned_slot():
             slot_path="layers.14.ffn_up",
         )
     assert held.key.variant == "prefill_bf16_bf16_out"
-    assert routed.key.variant == "dense_wmma_w4a16_prefill_bf16_bf16_out"
+    assert routed.key.variant == "dense_wmma_w4a16_prefill_coop_bf16_bf16_out"
 
 
 # --------------------------------------------------------------------------

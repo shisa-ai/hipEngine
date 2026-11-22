@@ -736,6 +736,7 @@ GGUF_T16_TARGET_VERIFIER_TRUE_ROWTILE_VARIANTS = {
 # drop these three, or they will find no registered owner and fall through to
 # the strict GEMV - correct, but silently slower.
 _IQ_DENSE_W4A16_VARIANT = "dense_wmma_w4a16_prefill_bf16_bf16_out"
+_IQ_DENSE_W4A16_COOP_VARIANT = "dense_wmma_w4a16_prefill_coop_bf16_bf16_out"
 _IQ_DENSE_W4A16_COOP64_VARIANT = "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
 _IQ_DENSE_INTEGER_MMQ_VARIANT = (
     "dense_mmq_i128_j128_k256_q8_1_ds4_prefill_bf16_bf16_out"
@@ -759,6 +760,20 @@ GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"] = {
     "max_rows": 131072,
     "variant": _IQ_DENSE_W4A16_COOP64_VARIANT,
 }
+# Share weight expansion at the measured bulk geometries; keep one-wave
+# W4A16 for other shapes and small tails, and honor the strict slot pin.
+for _quant, _variant, _shapes in (
+    ("gguf_iq3_s", _IQ_DENSE_W4A16_COOP64_VARIANT, {(17408, 5120), (5120, 17408)}),
+    ("gguf_iq4_nl", _IQ_DENSE_W4A16_COOP64_VARIANT, {(17408, 5120), (5120, 10240), (5120, 17408)}),
+    ("gguf_q3_k", _IQ_DENSE_W4A16_COOP_VARIANT, {(17408, 5120), (5120, 17408)}),
+):
+    GGUF_IQ_DENSE_PREFILL_POLICY[_quant]["cooperative"] = {
+        "min_rows": 128,
+        "max_rows": 512,
+        "variant": _variant,
+        "shapes": frozenset(_shapes),
+    }
+del _quant, _variant, _shapes
 # Q3_K, IQ2_S and IQ2_XS history: the integer-MMQ contract could never
 # express them (per-16 scales put their residuals at +/-128 and +/-1333),
 # but W4A16 expands per element and has no such constraint. Routed unsplit
