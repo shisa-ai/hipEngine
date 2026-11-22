@@ -9,7 +9,7 @@ from statistics import median
 KERNEL = 'gguf_q4_k_selected_wavecol_pairrows_f32_kernel'
 
 
-def verify(run, reference, trace, *, shift=False, unroll=False, uniform=False, dpp=False):
+def verify(run, reference, trace, *, shift=False, unroll=False, uniform=False, dpp=False, hoist=False):
     assert run['engine'] == 'hipengine' and run['status'] == 'complete'
     assert run['power_at_start'] == run['power_at_end'] == reference['power_at_start']
     for key in ('host', 'backend', 'kernel', 'hipcc', 'quant', 'kv', 'context', 'concurrency',
@@ -33,13 +33,11 @@ def verify(run, reference, trace, *, shift=False, unroll=False, uniform=False, d
         if KERNEL not in name:
             continue
         true = r'(?:true|1)'
-        tags = rf'{true}\s*,\s*{true}' if shift or unroll or uniform or dpp else true
-        if unroll or uniform or dpp:
-            tags += r'\s*,\s*6'
-        if uniform or dpp:
-            tags += rf'\s*,\s*{true}'
-        if dpp:
-            tags += rf'\s*,\s*{true}'
+        flags = 5 if hoist else 4 if dpp else 3 if uniform else 2 if unroll or shift else 1
+        params = [true] * flags
+        if unroll or uniform or dpp or hoist:
+            params.insert(2, '6')
+        tags = r'\s*,\s*'.join(params)
         assert re.search(rf'{KERNEL}<\s*{tags}\s*>\s*\(', name), name
         assert [int(event[f'Workgroup_Size_{axis}']) for axis in 'XYZ'] == [128, 1, 1]
         ns = int(event['End_Timestamp']) - int(event['Start_Timestamp'])
@@ -65,8 +63,10 @@ if __name__ == '__main__':
     mode.add_argument('--unroll', action='store_true', help='require the fixed six-block kernel')
     mode.add_argument('--uniform', action='store_true', help='require the six-block scalar header kernel')
     mode.add_argument('--dpp', action='store_true', help='require the scalar header kernel with lane-shift reduction')
+    mode.add_argument('--hoist', action='store_true', help='require the shared header base with lane-shift reduction')
     args = parser.parse_args()
     with args.trace.open(newline='') as f:
         result = verify(json.loads(args.run.read_bytes()), json.loads(args.reference.read_bytes()),
-                        csv.DictReader(f), shift=args.shift, unroll=args.unroll, uniform=args.uniform, dpp=args.dpp)
+                        csv.DictReader(f), shift=args.shift, unroll=args.unroll, uniform=args.uniform, dpp=args.dpp,
+                        hoist=args.hoist)
     print(json.dumps(result, indent=2, allow_nan=False))

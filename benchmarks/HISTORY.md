@@ -134,7 +134,13 @@ rose 1.04% for gate/up and 0.76% for down. All 36 projection outputs matched;
 the replay did not measure request throughput. In the [public comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-ab.json),
 prefill throughput rose 0.55% and request latency fell 0.50% at 321 and 577
 input tokens. The candidate won seven of eight prefill pairs and six of eight
-latency pairs; all 16 requests matched full logits and greedy tokens.
+latency pairs; all 16 requests matched full logits and greedy tokens. The
+[registered path](results/2026-11-22-gfx1151-hy4-paired-header-base-production.json)
+raised prefill throughput by 0.17% and lowered latency by 0.16% overall.
+Both measures improved in seven of eight pairs. At 577 tokens, prefill
+throughput rose 0.38%; at 321 tokens it was effectively flat (−0.04%).
+All 16 requests matched exactly, and the default trace confirmed unchanged
+singleton prefill and decode dispatch.
 
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for

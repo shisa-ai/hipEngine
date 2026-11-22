@@ -1331,7 +1331,8 @@ __device__ inline float q4_pairrows_reduce(float value) {
 
 // Each map entry is (expert, original route, second route or -1).
 // Both accumulators follow the single-route wave-column reduction order.
-template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0, bool UniformHeader = false, bool Dpp = false>
+template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0, bool UniformHeader = false,
+          bool Dpp = false, bool HoistHeader = false>
 __launch_bounds__(128, 2)
 __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
     const float* __restrict__ x, const int32_t* __restrict__ map,
@@ -1352,13 +1353,17 @@ __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
   const int blocks = FixedBlocks ? FixedBlocks : k / QK_K;
   const uint8_t* weight = qweight + (static_cast<int64_t>(expert) * n + col) * blocks * Q4_K_BLOCK_BYTES;
   float a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+  const auto* header_base = HoistHeader ? q4_k_wavecol_header_address<UniformHeader>(weight) : weight;
 #pragma unroll (FixedBlocks ? 2 : 1)
   for (int b = 0; b < blocks; ++b) {
     const uint8_t* block = weight + static_cast<int64_t>(b) * Q4_K_BLOCK_BYTES;
     uint32_t header[4];
     float d, dm;
     if constexpr (AlignedHeader) {
-      const auto* header_address = q4_k_wavecol_header_address<UniformHeader>(block);
+      // The quantized payload continues to use the lane-local address.
+      const auto* header_address = HoistHeader
+          ? header_base + static_cast<int64_t>(b) * Q4_K_BLOCK_BYTES
+          : q4_k_wavecol_header_address<UniformHeader>(block);
       __builtin_memcpy(header, __builtin_assume_aligned(header_address, 16), sizeof(header));
       union { uint16_t u16; half_t f16; } d_bits, dm_bits;
       d_bits.u16 = static_cast<uint16_t>(header[0]);
@@ -3151,7 +3156,7 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out(
                                                 in_features, out_features, threads, stream, true);
 }
 
-template <bool UniformHeader, bool Dpp = false>
+template <bool UniformHeader, bool Dpp = false, bool HoistHeader = false>
 static int launch_gguf_q4_k_selected_wavecol_pairrows_f32(
     const float* x, const int32_t* map, const uint8_t* qweight, float* out,
     int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
@@ -3169,8 +3174,9 @@ static int launch_gguf_q4_k_selected_wavecol_pairrows_f32(
   // Preserve the byte-load fallback; specialize the common aligned route.
   const bool shift_rows = aligned && (fanout & (fanout - 1u)) == 0;
   const auto kernel = shift_rows
-      ? (k == 6 * QK_K ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6, UniformHeader, Dpp>
-                        : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true>)
+      ? (k == 6 * QK_K
+            ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6, UniformHeader, Dpp, HoistHeader>
+            : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true>)
       : aligned ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, false>
                 : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<false, false>;
   const int row_index_arg = shift_rows ? __builtin_ctz(fanout) : static_cast<int>(fanout);
@@ -3202,6 +3208,14 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_f32(
     int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
     int64_t pairs, hipStream_t stream) {
   return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true, true>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_hoist_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true, true, true>(
       x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
 }
 
