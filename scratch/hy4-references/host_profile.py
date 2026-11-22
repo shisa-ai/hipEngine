@@ -92,6 +92,8 @@ def main():
             for operator in ('mla_attend', 'select_experts', 'rms', 'rope', 'pool_key',
                              'selected_positions', 'sigmoid', 'engram_delta'):
                 patches.enter_context(wrap(runner, operator))
+            if hasattr(runner, '_select_experts_chunk'):
+                patches.enter_context(wrap(runner, '_select_experts_chunk', lambda *_: 'select_experts_chunk'))
             switch('prefill')
             result, = llm.generate_detailed(tokens, SamplingParams(max_tokens=9, temperature=0, seed=12345, ignore_eos=True))
             switch(None)
