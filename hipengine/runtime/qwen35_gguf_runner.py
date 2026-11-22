@@ -7321,7 +7321,7 @@ class Qwen35GGUFFullStackRunner:
                 and (staged_dense_linear or (
                     layer_type == FULL_ATTENTION and not self.weights.config.is_moe
                 ))
-                and rows == 4
+                and 2 <= rows <= 4
                 and hidden_f32_ptr is None
                 and out_f32_ptr is None
                 and _use_gguf_full_attention_split_decode(start_position + rows)
