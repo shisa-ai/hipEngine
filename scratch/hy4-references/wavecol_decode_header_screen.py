@@ -1,0 +1,173 @@
+"""Replay live Hy4 decode expert operands with aligned Q4_K header loads."""
+import argparse
+from collections import Counter
+from contextlib import closing
+import ctypes
+from hashlib import sha256
+import json
+from pathlib import Path
+from statistics import geometric_mean, median
+from time import perf_counter_ns
+from unittest.mock import patch
+
+import numpy as np
+
+from hipengine import LLM, SamplingParams
+from hipengine.core.build import build_hip
+from hipengine.core.runtime import MemcpyKind
+from hipengine.quant.gguf import GGMLQuantizationType as Q
+from hipengine.runtime.hy4_runner import Hy4Session
+from hipengine.runtime.hy4_weights import Hy4Weights
+from wavecol_header_screen import SOURCE
+
+STEM = 'gguf_q4_k_selected_wavecol'
+ENTRY = f'hipengine_{STEM}_gemv_f32_f32_out'
+LAYER_IDS = (1, 21, 41)
+REPEATS = 12
+
+
+def aligned_source(parent):
+    begin = parent.index(f'__global__ void {STEM}_f32_kernel(')
+    end = parent.index('// Each map entry', begin)
+    kernel = parent[begin:end]
+    helper_start = parent.index('template <int I, bool AlignedHeader>', end)
+    helper_end = parent.index('template <bool AlignedHeader, bool ShiftRows', helper_start)
+    helper = parent[helper_start:helper_end]
+    old = '''    const float d = fp16_bytes_to_float(block);
+    const float dm = fp16_bytes_to_float(block + 2);'''
+    assert kernel.count(old) == 1
+    kernel = kernel.replace(old, '''    uint32_t header[4];
+    __builtin_memcpy(header, __builtin_assume_aligned(block, 16), sizeof(header));
+    union { uint16_t u16; half_t f16; } d_bits, dm_bits;
+    d_bits.u16 = static_cast<uint16_t>(header[0]);
+    dm_bits.u16 = static_cast<uint16_t>(header[0] >> 16);
+    const float d = static_cast<float>(d_bits.f16);
+    const float dm = static_cast<float>(dm_bits.f16);''')
+    anchor = '      const int sub = half * 4;'
+    loads = [f'      float s{i}, m{i};\n      q4_k_pairrows_scale_min<{i}, true>(scales, header, half, s{i}, m{i});'
+             for i in range(4)]
+    assert kernel.count(anchor) == 1
+    kernel = kernel.replace(anchor, '\n'.join(loads))
+    for i in range(4):
+        for old, new in (('scale', f's{i}'), ('min', f'm{i}')):
+            expr = f'static_cast<float>(gguf_q4_k_{old}(scales, sub + {i}))'
+            assert kernel.count(expr) == 1
+            kernel = kernel.replace(expr, new)
+    source = parent[:begin] + kernel + parent[end:helper_start] + parent[helper_end:]
+    # Insert the helper before the declaration's launch bound attribute.
+    start = source.rindex('__launch_bounds__(128, 2)', 0, begin)
+    source = source[:start] + helper + source[start:]
+    begin = source.index(f'extern "C" int {ENTRY}(')
+    end = source.index('\nextern "C"', begin + 1)
+    launcher = source[begin:end]
+    assert launcher.count('!qweight ||') == 1
+    launcher = launcher.replace('!qweight ||', '!qweight || reinterpret_cast<uintptr_t>(qweight) % 16 ||')
+    source = source[:begin] + launcher + source[end:]
+    return source.replace(f'{STEM}_f32_kernel', f'{STEM}_aligned_decode_f32_kernel').replace(ENTRY, ENTRY + '_aligned')
+
+
+def bind(lib, suffix=''):
+    fn = getattr(lib, ENTRY + suffix)
+    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 6 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def replay(runtime, kernels, args, n, count):
+    xp, ip, wp, yp, *_ = args
+    assert wp % 16 == 0 and xp and ip and yp
+    out = np.empty((count, n), np.float32)
+
+    def issue(arm):
+        runtime.check(kernels[arm](*args))
+        runtime.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+
+    issue('bytes')
+    assert np.isfinite(out).all()
+    expected = out.view('u4').copy()
+    issue('aligned')
+    np.testing.assert_array_equal(out.view('u4'), expected)
+    samples = {arm: [] for arm in kernels}
+    for i in range(REPEATS):
+        for arm in kernels if i % 2 == 0 else reversed(kernels):
+            start = perf_counter_ns()
+            issue(arm)
+            samples[arm].append(perf_counter_ns() - start)
+            np.testing.assert_array_equal(out.view('u4'), expected)
+    return dict(samples_ns=samples, output_sha256=sha256(expected.tobytes()).hexdigest(),
+                speedup=median(samples['bytes']) / median(samples['aligned']))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('model', 'reference', 'output'):
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args()
+    ref = json.loads(args.reference.read_bytes())
+    cases = [c for c in ref['cases'] if len(c['tokens']) == 129]
+    assert len(cases) == 2
+    generated = args.output.parent / 'q4_k_aligned_decode.hip'
+    text = aligned_source(SOURCE.read_text())
+    if not generated.exists():
+        generated.write_text(text)
+    assert generated.read_text() == text
+    library = build_hip(sources=[generated], family='hy4_q4_k_aligned_decode_diagnostic',
+                        profile='decode', target_arch='gfx1151', output_name='hy4_q4_k_aligned_decode.so')
+    candidate = bind(library, '_aligned')
+    original_step = Hy4Session.step
+    original_chain, original_select = Hy4Weights.decode_routed_experts, Hy4Weights._selected_launch
+    rows, controls = [], {}
+    with closing(LLM(args.model, backend='hip_gfx1151', max_sequence_length=512, max_active_requests=1)) as llm:
+        llm.prepare()
+        for case in cases:
+            position = None
+            seen = Counter()
+
+            def step(s, token, **kw):
+                nonlocal position
+                position = s.position
+                return original_step(s, token, **kw)
+
+            def chain(w, gate, up, down, final, x, ids, weights, limit):
+                layer = int(gate.split('.')[1])
+                if layer not in LAYER_IDS:
+                    return original_chain(w, gate, up, down, final, x, ids, weights, limit)
+                assert position in (129, 130) and ids.ndim == 1
+                labels = {w._device[name][0]: label for name, label in zip((gate, up, down), ('gate', 'up', 'down'))}
+                kernels = {'bytes': bind(w._libraries[Q.Q4_K]), 'aligned': candidate}
+
+                def select(owner, codec, n):
+                    launch = original_select(owner, codec, n)
+                    if codec != Q.Q4_K:
+                        return launch
+
+                    def issue(xp, ip, wp, yp, xr, count, experts, k, out_cols, *, runtime, library):
+                        assert count == ids.size and out_cols == n and wp in labels and k == n == 1536
+                        role = labels[wp]
+                        assert xr == (count if role == 'down' else 1)
+                        seen[position, layer, role] += 1
+                        abi = (xp, ip, wp, yp, xr, count, experts, k, n, 128, 0)
+                        rows.append(dict(case=case['id'], position=position, layer=layer, role=role,
+                                         x_rows=xr, rows=count, n=n, k=k, **replay(runtime, kernels, abi, n, count)))
+                        launch(xp, ip, wp, yp, xr, count, experts, k, n, runtime=runtime, library=library)
+
+                    return issue
+
+                with patch.object(Hy4Weights, '_selected_launch', select):
+                    return original_chain(w, gate, up, down, final, x, ids, weights, limit)
+
+            with patch.object(Hy4Session, 'step', step), patch.object(Hy4Weights, 'decode_routed_experts', chain):
+                out, = llm.generate_detailed(case['tokens'], SamplingParams(max_tokens=3, temperature=0, ignore_eos=True))
+            expected, = {tuple(r['output_ids'][:3]) for r in ref['rows'] if r['case'] == case['id']}
+            assert out.generated_token_ids == expected and out.finish_details.sampler_mode == 'greedy_fast'
+            assert seen == {(p, layer, role): 1 for p in (129, 130) for layer in LAYER_IDS for role in ('gate', 'up', 'down')}
+            controls[case['id']] = expected
+    summary = {role: geometric_mean(row['speedup'] for row in rows if row['role'] == role)
+               for role in ('gate', 'up', 'down')}
+    with args.output.open('x') as f:
+        json.dump(dict(rows=rows, controls=controls, summary=summary), f, indent=2, allow_nan=False)
+    print(json.dumps(summary), flush=True)
+
+
+if __name__ == '__main__':
+    main()

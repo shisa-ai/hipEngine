@@ -88,6 +88,10 @@ with exact logits and greedy tokens in all 16 requests. Production dispatch
 was unchanged in this comparison. The [integrated kernel](results/2026-11-22-gfx1151-hy4-expert-header-production.json)
 raised prefill throughput by 2.09% at 65 tokens and 5.03% at 545 tokens.
 All 16 requests matched and a default request trace confirmed aligned loads.
+In the separate [single-route decode replay](results/2026-11-22-gfx1151-hy4-decode-header-screen.json),
+aligned header loads matched all 36 projection outputs. Across projection
+roles, kernel throughput rose 5.17–5.31% and throughput including readback
+rose 0.59–3.06% without tracing. Production decode is unchanged.
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
 gate/up and 0.35% for down with identical outputs. In [public generation](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json),
