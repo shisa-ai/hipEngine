@@ -130,7 +130,10 @@ when the candidate ran second, so production keeps the current offsets.
 A [wave-uniform header replay](results/2026-11-22-gfx1151-hy4-expert-uniform-header-screen.json)
 replaced vector header loads with scalar loads and matched all 36 outputs.
 Staged throughput rose 8.68% for gate/up and 7.42% for down without tracing.
-This measures the paired projection, not request throughput.
+In [public generation](results/2026-11-22-gfx1151-hy4-expert-uniform-header-ab.json),
+prefill throughput rose 5.64% and request latency fell 5.07% at 321 and 577
+input tokens. All eight timing pairs improved, and all 16 requests matched
+full logits and greedy tokens. This comparison did not change the default.
 A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell
