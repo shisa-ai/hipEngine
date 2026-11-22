@@ -8,6 +8,10 @@ from hipengine.kernels.cpu_reference.hy4 import (
 )
 
 
+def _select_experts_chunk(logits, bias, k, scale):
+    return tuple(map(np.stack, zip(*(select_experts(row, bias, k, scale) for row in logits))))
+
+
 class Hy4Session:
     def __init__(self, cfg, weights, engram, capacity: int, *, prompt_length: int | None = None):
         if not 0 < capacity <= cfg.context:
@@ -269,7 +273,7 @@ class Hy4Session:
             if x.ndim == 1:
                 ids, weights = select_experts(logits, bias, c.top_k, c.expert_scale)
             else:
-                ids, weights = map(np.stack, zip(*(select_experts(row, bias, c.top_k, c.expert_scale) for row in logits)))
+                ids, weights = _select_experts_chunk(logits, bias, c.top_k, c.expert_scale)
             # A singleton prompt tail still uses the prefill schedule.
             decode = x.ndim == 1 and self.position >= self._prompt_length
             if decode:

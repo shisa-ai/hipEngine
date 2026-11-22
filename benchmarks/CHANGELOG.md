@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: partial expert selection raised prefill throughput by 1.04% and reduced latency by 0.98% at 321 and 577 input tokens. It won all eight pairs, with exact routes, logits, and greedy tokens in all 16 requests. [Public request comparison](results/2026-11-22-gfx1151-hy4-partial-router-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: partial expert selection ran 6.30× as fast as scalar full sorting and 4.20× as fast as batched full sorting, with exact expert order and weight bits in all 18 batches. [Router replay](results/2026-11-22-gfx1151-hy4-partial-router-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 17.90–18.19 prefill tok/s and 6.45–6.46 decode tok/s after the aligned-header change. Pinned ROCm llama.cpp led by 13.74× in prefill and 1.73× in decode. All 24 requests matched the saved greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-decode-aligned-same-file-p512.json).
