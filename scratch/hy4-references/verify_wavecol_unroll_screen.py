@@ -12,7 +12,7 @@ ROLES = ('gate_up', 'down')
 KERNEL = 'gguf_q4_k_selected_wavecol_pairrows_f32'
 
 
-def verify(screen, traced, reference, trace):
+def verify(screen, traced, reference, trace, *, arms=ARMS, fixed_blocks=None):
     def key(row):
         return tuple(row[k] for k in ('case', 'offset', 'layer', 'role'))
 
@@ -23,7 +23,7 @@ def verify(screen, traced, reference, trace):
 
     def summarize(run):
         assert len(run['rows']) == 36 and {key(r) for r in run['rows']} == expected.keys()
-        ratios = {(arm, role): [] for arm in ARMS[1:] for role in ROLES}
+        ratios = {(arm, role): [] for arm in arms[1:] for role in ROLES}
         for row in run['rows']:
             ref = expected[key(row)]
             for field in ('rows', 'x_rows', 'pairs', 'n', 'k', 'output_sha256'):
@@ -31,15 +31,15 @@ def verify(screen, traced, reference, trace):
             assert row['exact'] is True and row['k'] == 1536
             assert len(bytes.fromhex(row['output_sha256'])) == 32
             samples = row['samples_ns']
-            assert set(samples) == set(ARMS)
+            assert set(samples) == set(arms)
             assert all(len(ns) == 12 and all(type(t) is int and t > 0 for t in ns)
                        for ns in samples.values())
-            for arm in ARMS[1:]:
+            for arm in arms[1:]:
                 ratio = median(samples['dynamic']) / median(samples[arm])
                 assert isclose(row['speedup'][arm], ratio, rel_tol=1e-12)
                 ratios[arm, row['role']].append(ratio)
         result = {}
-        for arm in ARMS[1:]:
+        for arm in arms[1:]:
             result[arm] = {}
             for role in ROLES:
                 values = ratios[arm, role]
@@ -49,21 +49,24 @@ def verify(screen, traced, reference, trace):
         return result
 
     timing, traced_timing = summarize(screen), summarize(traced)
-    kernels = {arm: KERNEL + ('' if arm == 'dynamic' else f'_{arm}') + '_kernel' for arm in ARMS}
-    events = {arm: [] for arm in ARMS}
+    kernels = {arm: KERNEL + ('' if arm == 'dynamic' else f'_{arm}') + '_kernel' for arm in arms}
+    events = {arm: [] for arm in arms}
+    tags = r'\s*(?:true|1)\s*,\s*(?:true|1)'
+    if fixed_blocks is not None:
+        tags += rf'\s*,\s*{fixed_blocks}'
     for row in trace:
         name = row['Kernel_Name']
         if KERNEL not in name:
             continue
         arm, = [a for a, symbol in kernels.items() if f'{symbol}<' in name]
-        assert re.search(r'_kernel<\s*(?:true|1)\s*,\s*(?:true|1)\s*>\s*\(', name), name
+        assert re.search(rf'_kernel<{tags}\s*>\s*\(', name), name
         assert tuple(int(row[f'Workgroup_Size_{axis}']) for axis in 'XYZ') == (128, 1, 1)
         ns = int(row['End_Timestamp']) - int(row['Start_Timestamp'])
         assert ns > 0
         events[arm].append((ns, int(row['VGPR_Count']), int(row['Scratch_Size'])))
     # One correctness pass and twelve timed passes; the control also feeds generation.
-    assert len(events['unroll2']) == len(events['unroll6']) == 3 * 18 * 13
-    assert len(events['dynamic']) > len(events['unroll2'])
+    assert all(len(events[arm]) == 3 * 18 * 13 for arm in arms[1:])
+    assert len(events['dynamic']) > 3 * 18 * 13
     resources = {arm: dict(launches=len(rows), median_ns=median(r[0] for r in rows),
                            vgprs=sorted({r[1] for r in rows}), scratch_bytes=sorted({r[2] for r in rows}))
                  for arm, rows in events.items()}

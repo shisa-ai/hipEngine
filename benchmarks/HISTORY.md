@@ -110,6 +110,9 @@ pairs for both measures, with identical logits and greedy tokens in all 32
 requests. The [registered specialization](results/2026-11-22-gfx1151-hy4-expert-unroll-production.json)
 raised prefill throughput by 1.68% and reduced request latency by 1.60% on
 the same workloads, with exact logits and greedy tokens in all 32 requests.
+A [checked 32-bit offset replay](results/2026-11-22-gfx1151-hy4-expert-offset32-screen.json)
+matched all 36 outputs. Staged down throughput rose 0.88% without tracing and
+1.18% with tracing. Gate/up was flat without tracing and 1.64% faster with it.
 A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell
