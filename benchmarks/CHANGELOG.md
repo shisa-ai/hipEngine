@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: dense Q8_0 kernel time fell from 4.11 s to 3.34 s in separate 512-token traces, with the same 6,944 launches. Paired experts still accounted for 8.09 s. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-checked-profile.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512-token same-file comparison: hipEngine prefill rose from 17.46–17.78 to 17.93–18.12 tok/s (+2.34% across sessions). Pinned ROCm llama.cpp led by 13.72× in prefill and 1.70× in decode. All 24 requests matched greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-checked-same-file-p512.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: registered checked dense Q8_0 dispatch improved prefill by 3.32% and reduced request latency by 3.10% at 321 and 577 input tokens. All 16 requests matched logits and greedy tokens. [Production comparison and default trace](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json).
