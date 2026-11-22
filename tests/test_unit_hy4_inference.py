@@ -369,13 +369,13 @@ def test_hy4_decode_expert_chain_reuses_only_compatible_staging():
     up = np.full((2, 8), -9, dtype=np.float32)
     events = []
 
-    def pair(first, second, value, indices):
-        assert (first, second) == ('gate', 'up') and value is x and indices is ids
+    def pair(first, second, value, indices, *, decode=False):
+        assert decode and (first, second) == ('gate', 'up') and value is x and indices is ids
         events.append('pair')
         return gate, up, staged
 
-    def tail(down, final, value, indices, weights, *, reuse_routes=False):
-        assert (down, final) == ('down', 'final') and indices is ids and weights is routing
+    def tail(down, final, value, indices, weights, *, reuse_routes=False, decode=False):
+        assert decode and (down, final) == ('down', 'final') and indices is ids and weights is routing
         np.testing.assert_array_equal(value, np.full_like(gate, 2) * sigmoid(np.full_like(gate, 2)) * -2)
         events.append(reuse_routes)
         return x
@@ -387,6 +387,22 @@ def test_hy4_decode_expert_chain_reuses_only_compatible_staging():
         assert w.decode_routed_experts('gate', 'up', 'down', 'final', x, ids, routing, 2.) is x
         assert events == ['pair', expected]
         events.clear()
+
+
+def test_hy4_aligned_expert_headers_keep_other_routes():
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    weights = object.__new__(Hy4Weights)
+    weights._decode_wavecol = object()
+    parent = object()
+    ids = np.arange(16)
+    pick = weights._decode_expert_launch
+    assert pick(Q.Q4_K, 1536, ids, parent) is weights._decode_wavecol
+    assert pick(Q.Q4_K, 1536, ids[None], parent) is parent
+    assert pick(Q.Q4_K, 13, ids, parent) is parent
+    assert pick(Q.Q8_0, 1536, ids, parent) is parent
+    weights._decode_wavecol = None
+    assert pick(Q.Q4_K, 1536, ids, parent) is parent
 
 
 def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():

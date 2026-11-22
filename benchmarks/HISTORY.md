@@ -94,7 +94,10 @@ roles, kernel throughput rose 5.17–5.31% and throughput including readback
 rose 0.59–3.06% without tracing. The [public decode comparison](results/2026-11-22-gfx1151-hy4-decode-header-ab.json)
 raised decode throughput by 0.43%, winning seven of eight pairs at 65 and
 545 input tokens. Total latency fell 0.09%. All 16 requests matched full logits
-and greedy tokens. This comparison did not change production dispatch.
+and greedy tokens. The [integrated decode path](results/2026-11-22-gfx1151-hy4-decode-header-production.json)
+raised decode throughput by 0.78% and reduced request latency by 0.57% over
+the same four cases, with exact outputs. A default request trace confirmed
+aligned loads during decode and byte loads in the singleton prompt tail.
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
 gate/up and 0.35% for down with identical outputs. In [public generation](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json),

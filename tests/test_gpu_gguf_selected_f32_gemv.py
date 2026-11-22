@@ -31,6 +31,10 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, w
     load_backend_kernel_package('hip_gfx1151')
     base = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
                    variant='selected_wavecol_gemv_f32_f32_out')
+    assert is_registered(KernelKey('hip_gfx1151', 'linear', 'gguf_q4_k',
+                                   'selected_wavecol_aligned_gemv_f32_f32_out'))
+    aligned = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
+                      variant='selected_wavecol_aligned_gemv_f32_f32_out')
     rt = get_hip_runtime()
     n = 13
     raw = make_q4_k_weight(4 * n, k).reshape(4, n, -1)
@@ -66,6 +70,9 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, w
         opts = dict(library=lib, runtime=rt)
         base(xp, ip, wp, yp, x_rows, len(ids), len(raw), k, n, **opts)
         rt.memcpy(ref.ctypes.data, yp, ref.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        aligned(xp, ip, paired_weight, yp, x_rows, len(ids), len(raw), k, n, **opts)
+        rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
         gguf_q4_k_selected_wavecol_pairrows_f32(xp, pp, paired_weight, yp, x_rows, len(ids), len(raw), k, n,
                                                pair_count=len(pairs), **opts)
         rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)

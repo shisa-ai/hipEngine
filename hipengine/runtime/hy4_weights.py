@@ -140,6 +140,11 @@ class Hy4Weights:
                 if is_registered(KernelKey(backend, layer, quant, variant)):
                     self._selected_tiles[qtype] = resolve(backend=backend, layer=layer, quant=quant, variant=variant)
                     break
+        decode_key = KernelKey(backend, "linear", "gguf_q4_k", "selected_wavecol_aligned_gemv_f32_f32_out")
+        self._decode_wavecol = (
+            resolve(backend=backend, layer=decode_key.layer, quant=decode_key.quant, variant=decode_key.variant)
+            if Q.Q4_K in self._selected_tiles and is_registered(decode_key) else None
+        )
         head_key = KernelKey(backend, "linear", "gguf_q8_0", "head_pairrows_f32")
         self._head_pairs = (resolve(backend=backend, layer=head_key.layer, quant=head_key.quant,
                                     variant=head_key.variant)
@@ -355,12 +360,17 @@ class Hy4Weights:
         self.runtime.memcpy(self._indices, selected.ctypes.data, selected.nbytes, MemcpyKind.HOST_TO_DEVICE)
         return self._selected_launch(qtype, n), {}
 
+    def _decode_expert_launch(self, qtype, n, ids, parent):
+        if ids.ndim == 1 and qtype == Q.Q4_K and n % 8 == 0 and self._decode_wavecol is not None:
+            return self._decode_wavecol
+        return parent
+
     def selected_pair(self, first, second, x, indices):
         """Project two expert tensors using the same staged activations and routes."""
         gate, up, _ = self._selected_pair(first, second, x, indices)
         return gate, up
 
-    def _selected_pair(self, first, second, x, indices):
+    def _selected_pair(self, first, second, x, indices, *, decode=False):
         if self._closed:
             raise RuntimeError("Hy4 weights are closed")
         a, b = self._device.get(first), self._device.get(second)
@@ -375,6 +385,8 @@ class Hy4Weights:
                     result = np.empty((2, *ids.shape, n), dtype=np.float32)
                     self.runtime.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
                     launch, opts = self._stage_expert_routes(qtype, n, ids)
+                    if decode and not opts:
+                        launch = self._decode_expert_launch(qtype, n, ids, launch)
                     kw = {"runtime": self.runtime, "library": self._libraries[qtype], **opts}
                     for i, ptr in enumerate((ptr_a, b[0])):
                         launch(self._input, self._indices, ptr, self._output + i * count * n * 4,
@@ -385,7 +397,7 @@ class Hy4Weights:
 
     def decode_routed_experts(self, gate, up, down, final, x, ids, weights, limit):
         """Keep the raw decode indices live only across this one expert chain."""
-        g, u, staged = self._selected_pair(gate, up, x, ids)
+        g, u, staged = self._selected_pair(gate, up, x, ids, decode=True)
         g = np.minimum(g, limit)
         u = np.clip(u, -limit, limit)
         activation = g * sigmoid(g) * u
@@ -393,13 +405,13 @@ class Hy4Weights:
         # The fallback pair never grants reuse, even if it uploaded indices.
         down_ref = self._device.get(down)
         reuse = staged and down_ref is not None and self._device[gate][2] == down_ref[2]
-        return self._routed_tail(down, final, activation, ids, weights, reuse_routes=reuse)
+        return self._routed_tail(down, final, activation, ids, weights, reuse_routes=reuse, decode=True)
 
     def routed_tail(self, down, up, x, indices, weights):
         """Project experts, reduce their outputs in route order, and project up."""
         return self._routed_tail(down, up, x, indices, weights)
 
-    def _routed_tail(self, down, up, x, indices, weights, *, reuse_routes=False):
+    def _routed_tail(self, down, up, x, indices, weights, *, reuse_routes=False, decode=False):
         if self._closed:
             raise RuntimeError("Hy4 weights are closed")
         a, b = self._device.get(down), self._device.get(up)
@@ -427,6 +439,8 @@ class Hy4Weights:
                         down_launch, opts = self._selected_launch(qtype_a, n), {}
                     else:
                         down_launch, opts = self._stage_expert_routes(qtype_a, n, ids)
+                    if decode and not opts:
+                        down_launch = self._decode_expert_launch(qtype_a, n, ids, down_launch)
                     rt.memcpy(self._route_weights, route_weights.ctypes.data, route_weights.nbytes,
                               MemcpyKind.HOST_TO_DEVICE)
                     down_launch(self._input, self._indices, ptr_a, self._output,

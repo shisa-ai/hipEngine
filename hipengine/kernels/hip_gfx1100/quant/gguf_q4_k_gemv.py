@@ -1404,6 +1404,9 @@ gguf_q4_k_selected_gemv_f32_f32_out = _make_selected_wrapper(
     "hipengine_gguf_q4_k_selected_gemv_f32_f32_out"
 )
 gguf_q4_k_selected_gemv_bf16_bf16_out = _make_selected_wrapper(_SYMBOL_SELECTED_BF16_BF16_OUT)
+gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out = _make_selected_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out"
+)
 
 
 def gguf_q4_k_selected_wavecol_pairrows_f32(
