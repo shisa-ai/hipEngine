@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: aligned Q4_K headers improved public decode throughput by 0.43% at 65 and 545 input tokens, winning seven of eight pairs. Total latency fell 0.09%; all 16 requests matched full logits and greedy tokens. [Public request comparison](results/2026-11-22-gfx1151-hy4-decode-header-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: aligned headers raised single-route decode expert kernel throughput by 5.17–5.31% by role, and by 0.59–3.06% including launch and readback without tracing. All 36 outputs matched. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-decode-header-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked down-projection offsets improved prefill by 0.15% and reduced request latency by 0.11% at 321 and 577 input tokens. All 16 requests matched exactly, but the Japanese prompt was sensitive to run order. Production is unchanged. [Public request comparison](results/2026-11-22-gfx1151-hy4-expert-offset32-down-ab.json).
