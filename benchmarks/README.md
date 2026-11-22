@@ -199,7 +199,11 @@ All 12 chunks matched attention outputs and final cache state bit for bit.
 Only serial output fed the replay. In [public generation](results/2026-11-22-gfx1151-hy4-wrapped-mla-ab.json),
 four workers sped up the wrapped stage by 2.10× at 577 input tokens, but
 prefill and total request time were essentially unchanged. All 16 requests
-matched saved logits and greedy tokens. Production stays serial.
+matched saved logits and greedy tokens. A [combined comparison](results/2026-11-22-gfx1151-hy4-combined-mla-ab.json)
+parallelized both the stable prefixes and wrapped windows with single-threaded
+BLAS. Prefill throughput rose **3.14% at 321 tokens** and **4.04% at 577 tokens**,
+and request latency fell 2.89% and 3.72%, respectively. All 16 requests matched
+saved logits and greedy tokens. Production still uses serial attention.
 A [rocBLAS attention screen](results/2026-11-21-gfx1151-hy4-rocblas-mla-screen.json)
 measured 2.84× and 3.69× the host attention throughput at prompt offsets 224
 and 480, including transfers and host softmax. It slowed to 0.78× at offset
