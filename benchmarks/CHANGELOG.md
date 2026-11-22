@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four workers ran wrapped-window attention at 2.10× serial throughput inside 577-token requests with single-threaded BLAS, but prefill and total request time were essentially unchanged. All 16 requests matched logits. [Paired comparison](results/2026-11-22-gfx1151-hy4-wrapped-mla-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four workers ran wrapped-window host attention at 2.58× serial throughput with single-threaded BLAS, including cache copies and synchronization. All 12 output chunks and final cache states matched. [Operator comparison](results/2026-11-22-gfx1151-hy4-wrapped-mla-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a persistent contiguous attention-value plane matched all 24 captured chunks but ran at 0.956× strided throughput including incremental writes. [Operator comparison](results/2026-11-22-gfx1151-hy4-persistent-latent-screen.json).

@@ -196,7 +196,10 @@ A [wrapped-window replay](results/2026-11-22-gfx1151-hy4-wrapped-mla-screen.json
 ran host attention at 2.58× serial throughput with four workers and
 single-threaded BLAS, including ring copies and thread synchronization.
 All 12 chunks matched attention outputs and final cache state bit for bit.
-Only serial output fed generation; request throughput was not measured.
+Only serial output fed the replay. In [public generation](results/2026-11-22-gfx1151-hy4-wrapped-mla-ab.json),
+four workers sped up the wrapped stage by 2.10× at 577 input tokens, but
+prefill and total request time were essentially unchanged. All 16 requests
+matched saved logits and greedy tokens. Production stays serial.
 A [rocBLAS attention screen](results/2026-11-21-gfx1151-hy4-rocblas-mla-screen.json)
 measured 2.84× and 3.69× the host attention throughput at prompt offsets 224
 and 480, including transfers and host softmax. It slowed to 0.78× at offset
