@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-token Q8_0 attention-head tiles raised projection throughput by 7.88% versus two-token tiles, including transfers. All 36 projections from 545-token prompts matched bit for bit and ran faster; no request speedup measured. [Operator replay](results/2026-11-22-gfx1151-hy4-head-fourrows-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one-buffer RMS normalization reduced prefill normalization time by 0.54%, but prefill throughput fell by 1.03% and request latency rose by 0.31% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens; production is unchanged. [Normalization comparison](results/2026-11-22-gfx1151-hy4-rms-buffer-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 16-token chunks reduced prefill throughput by 5.10% and increased request latency by 3.25% versus 32-token chunks at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. Production keeps 32-token chunks. [Chunk-width comparison](results/2026-11-22-gfx1151-hy4-prefill-width16.json).
