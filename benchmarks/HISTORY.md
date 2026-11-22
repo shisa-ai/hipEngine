@@ -98,6 +98,10 @@ and greedy tokens. The [integrated decode path](results/2026-11-22-gfx1151-hy4-d
 raised decode throughput by 0.78% and reduced request latency by 0.57% over
 the same four cases, with exact outputs. A default request trace confirmed
 aligned loads during decode and byte loads in the singleton prompt tail.
+A [scalar-header decode replay](results/2026-11-22-gfx1151-hy4-decode-uniform-screen.json)
+matched all 36 projection outputs. Relative to aligned vector loads, kernel
+throughput rose 30.69–30.87% across roles; throughput including launch and
+readback rose 14.54–16.55% without tracing. This is not a request speedup.
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
 gate/up and 0.35% for down with identical outputs. In [public generation](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json),
