@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: shift-based row indexing raised staged paired-expert projection throughput by 1.44% for gate/up and 0.35% for down, with 36 bit-identical outputs. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: paired Q4_K prefill kernel time in separate 512-token traces fell from 8.95 s to 8.51 s with the same 1,968 launches. The prefill copy count stayed at 13,665. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-header-profile.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512-token same-file comparison: hipEngine prefill rose from 16.18–16.84 to 17.24–17.60 tok/s (+5.16%) and decode from 6.36–6.43 to 6.42–6.44 tok/s (+0.76%) across sessions. Pinned ROCm llama.cpp led by 14.18× in prefill and 1.72× in decode. All 24 requests matched greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-aligned-same-file-p512.json).
