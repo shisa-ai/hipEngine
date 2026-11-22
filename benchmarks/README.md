@@ -239,6 +239,10 @@ In a [separate batch-width sweep](results/2026-11-21-gfx1151-hy4-llama-width-swe
 ROCm llama.cpp still led prefill by **5.13×** at the same 32-token chunk width
 as hipEngine. The 32- and 512-token widths matched all greedy continuations;
 at width 128, two of four prompts produced different continuations.
+In a [hipEngine-only comparison](results/2026-11-22-gfx1151-hy4-prefill-width64.json),
+64-token chunks reduced prefill throughput by 2.59% and increased request
+latency by 1.41% at 65 and 545 input tokens. All 16 requests matched the
+32-token baseline logits and greedy tokens. Production keeps 32-token chunks.
 
 A [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
 of one 512-token prompt at width 32 shows 13,665 host/device copy events in

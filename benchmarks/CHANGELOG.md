@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 64-token prefill chunks lost all eight pairs against 32-token chunks, reducing prefill throughput by 2.59% with exact logits. [Paired comparison](results/2026-11-22-gfx1151-hy4-prefill-width64.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: two tiled launch orders for paired experts matched all 36 outputs but slowed gate/up by 2.09–2.85% and down by 1.41–3.32%. Production keeps column-first order. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-grid.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 64-thread paired expert workgroups changed gate/up and down throughput by +0.35% and −0.42%, respectively; 256 threads slowed both. All 36 outputs matched; the default stays at 128 threads. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-workgroup.json).
