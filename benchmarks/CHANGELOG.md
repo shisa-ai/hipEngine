@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one-buffer RMS normalization reduced prefill normalization time by 0.54%, but prefill throughput fell by 1.03% and request latency rose by 0.31% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens; production is unchanged. [Normalization comparison](results/2026-11-22-gfx1151-hy4-rms-buffer-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 16-token chunks reduced prefill throughput by 5.10% and increased request latency by 3.25% versus 32-token chunks at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. Production keeps 32-token chunks. [Chunk-width comparison](results/2026-11-22-gfx1151-hy4-prefill-width16.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default six-block unrolling raised decode throughput by 0.77% and reduced request latency by 0.29% at 65 and 545 input tokens. All eight pairs improved on both measures, and all 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-22-gfx1151-hy4-decode-fixed-production.json).

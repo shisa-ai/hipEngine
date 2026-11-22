@@ -426,6 +426,10 @@ latency by 1.41% at 65 and 545 input tokens. All 16 requests matched the
 on the same host and prompt lengths reduced prefill throughput by 5.10% and
 increased request latency by 3.25%. All 16 requests matched full logits and
 all 33 greedy tokens. Production keeps 32-token chunks.
+A [one-buffer RMS normalization comparison](results/2026-11-22-gfx1151-hy4-rms-buffer-ab.json)
+matched full logits and greedy tokens in all 16 requests. Prefill
+normalization took 0.54% less time, but prefill throughput fell 1.03%
+and end-to-end latency rose 0.31%. Production keeps the original normalization.
 A [residual update comparison](results/2026-11-22-gfx1151-hy4-prefill-residual.json)
 matched all 16 requests but reduced prefill throughput by 2.38% and increased
 request latency by 1.61%. Production keeps the allocating update.
