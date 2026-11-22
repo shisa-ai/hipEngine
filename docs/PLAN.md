@@ -1349,9 +1349,9 @@ projections that share an input can use a single upload and readback without
 changing their kernels. During decode, the routed-down projection and the
 shared expert's gate and up projections share staging. Prefill, including a
 one-token prompt tail, keeps them separate. On gfx1151, Q8_0 attention head
-projections derive head indices from the launch geometry in both prefill and
-decode, and reuse weights between adjacent prompt tokens. Q4_K
-expert projections can share weight reads between two prompt routes to the
+projections derive head indices from launch geometry and reuse weights across
+complete four-token tiles. Partial tiles and singleton decode use the paired
+kernel. Q4_K expert projections can share weight reads between two prompt routes to the
 same expert and still write outputs in the original route order. Multi-token
 FP32 router projections split independent expert outputs across a weight-owned
 CPU worker pool when four CPUs are available; singleton projections stay serial.

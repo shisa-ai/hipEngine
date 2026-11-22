@@ -188,8 +188,13 @@ def test_hy4_router_threads_only_multi_token_projections(shape):
             pool.submit(lambda: None)
 
 
-@pytest.mark.parametrize('tokens,registered', [(1, True), (1, False), (5, False), (5, True)])
-def test_hy4_head_projection_dispatches_without_index_transfer(tokens, registered):
+@pytest.mark.parametrize('tokens,registered,four_registered,expected_variant', [
+    (1, True, True, 'pair'), (1, False, False, None),
+    (5, True, True, 'pair'), (5, False, False, None),
+    (4, True, True, 'four'), (32, True, True, 'four'),
+    (8, True, False, 'pair'),
+])
+def test_hy4_head_projection_dispatches_without_index_transfer(tokens, registered, four_registered, expected_variant):
     import ctypes
 
     from hipengine.core.runtime import MemcpyKind
@@ -219,11 +224,12 @@ def test_hy4_head_projection_dispatches_without_index_transfer(tokens, registere
 
     w.runtime = SimpleNamespace(memcpy=copy)
     w.linear = linear
-    w._head_pairs = (lambda *args, **kw: launches.append(args)) if registered else None
+    w._head_pairs = (lambda *args, **kw: launches.append(('pair', args))) if registered else None
+    w._head_fourrows = (lambda *args, **kw: launches.append(('four', args))) if four_registered else None
     np.testing.assert_array_equal(w.project_heads(name, x), output)
     if registered:
         assert not fallback
-        assert launches == [(1, 11, w._output, tokens, 3, 32, 8)]
+        assert launches == [(expected_variant, (1, 11, w._output, tokens, 3, 32, 8))]
         assert copies == [(MemcpyKind.HOST_TO_DEVICE, x.nbytes), (MemcpyKind.DEVICE_TO_HOST, output.nbytes)]
     else:
         assert fallback == [name] and not launches and not copies

@@ -1,6 +1,7 @@
 """Public Hy4 path on the pinned Nace artifact; opt in with HIPENGINE_HY4_MODEL."""
 from __future__ import annotations
 
+from collections import Counter
 import ctypes
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import numpy as np
 import pytest
 
 from hipengine import LLM, SamplingParams
+from hipengine.kernels import launch_census
 from hipengine.kernels.backends import selected_device_arches
 from hipengine.loading.gguf import scan_gguf
 from hipengine.loading.hy4_engram import ENGRAM_TABLE
@@ -58,6 +60,13 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
     routed_input_groups = []
     router_shapes = []
     head_shapes = []
+    head_launches = Counter()
+    record_launch = launch_census.record_launch
+
+    def check_launch(quant, symbol, rows, in_features, out_features, num_experts=1):
+        if symbol in ('hipengine_gguf_q8_0_head_pairrows_f32', 'hipengine_gguf_q8_0_head_fourrows_f32'):
+            head_launches[(symbol, rows // num_experts)] += 1
+        return record_launch(quant, symbol, rows, in_features, out_features, num_experts)
 
     def check_heads(self, name, x):
         out = original_heads(self, name, x)
@@ -89,6 +98,7 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         staged_route_widths.append(ids.ndim)
         return original_stage(self, codec, n, ids)
 
+    monkeypatch.setattr(launch_census, 'record_launch', check_launch)
     monkeypatch.setattr(Hy4Weights, '_stage_expert_routes', check_stage)
     monkeypatch.setattr(Hy4Weights, 'dense_group', check_group)
     monkeypatch.setattr(Hy4Weights, 'linear', check_linear)
@@ -116,6 +126,16 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         assert router_shapes == (expected if generator.weights._threaded_router else [])
         expected_heads = [f'blk.{layer}.attn_{role}_b.weight' for layer in range(cfg.layers) for role in ('k', 'v')]
         assert head_shapes == [(name, width) for width in (5, 1) for name in expected_heads]
+        assert head_launches == {('hipengine_gguf_q8_0_head_pairrows_f32', width): len(expected_heads)
+                                 for width in (5, 1)}
+
+        # Use the same prompt prefix at a complete four-token width. The
+        # launch census observes the default leaf, not a substituted dispatcher.
+        head_launches.clear()
+        (short,) = llm.generate_detailed([list(llm.tokenize(prompt)[:4])], SamplingParams(max_tokens=2, temperature=0))
+        assert short.finish_details.sampler_mode == 'greedy_fast'
+        assert head_launches == {('hipengine_gguf_q8_0_head_fourrows_f32', 4): len(expected_heads),
+                                 ('hipengine_gguf_q8_0_head_pairrows_f32', 1): len(expected_heads)}
     finally:
         llm.close()
 

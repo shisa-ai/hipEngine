@@ -179,6 +179,7 @@ def native(args):
                 weights._threaded_router = mode == 'threaded'
             if args.engine in AB_ARMS:
                 weights._head_pairs = head_pairs if args.engine == 'head-pairrows-ab' and mode == 'pairrows' else None
+                weights._head_fourrows = None  # Keep legacy comparisons on their original schedules.
             position = len(prompt)
             first_decode = None
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.

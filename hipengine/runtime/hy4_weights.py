@@ -154,6 +154,10 @@ class Hy4Weights:
         self._head_pairs = (resolve(backend=backend, layer=head_key.layer, quant=head_key.quant,
                                     variant=head_key.variant)
                             if Q.Q8_0 in self._selected_tiles and is_registered(head_key) else None)
+        four_key = KernelKey(backend, head_key.layer, head_key.quant, "head_fourrows_f32")
+        self._head_fourrows = (resolve(backend=backend, layer=four_key.layer, quant=four_key.quant,
+                                       variant=four_key.variant)
+                               if self._head_pairs is not None and is_registered(four_key) else None)
         # Use separate bounded owners; one 80+ GiB hipMalloc exceeds the
         # per-allocation limit on some UMA setups. Keep raw GGUF quant bytes.
         capacities, placement = _placement([t.nbytes for t in gpu_refs])
@@ -332,8 +336,9 @@ class Hy4Weights:
                     out = np.empty((tokens, heads, n), dtype=np.float32)
                     rt = self.runtime
                     rt.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
-                    self._head_pairs(self._input, ptr, self._output, tokens, heads, k, n,
-                                     runtime=rt, library=self._libraries[qtype])
+                    launch = (self._head_fourrows or self._head_pairs) if tokens % 4 == 0 else self._head_pairs
+                    launch(self._input, ptr, self._output, tokens, heads, k, n,
+                           runtime=rt, library=self._libraries[qtype])
                     rt.memcpy(out.ctypes.data, self._output, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
                     return out
         ids = np.broadcast_to(np.arange(heads), (tokens, heads))

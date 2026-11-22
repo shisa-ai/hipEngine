@@ -1985,7 +1985,9 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
 
     import_gfx1100_kernel_modules()
 
-    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import gguf_q8_0_head_pairrows_f32
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
+    )
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
         gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out,
         gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_hoist_f32,
@@ -1994,9 +1996,13 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     )
     from hipengine.kernels.hip_gfx1151.hy4_routed_sum import hy4_routed_sum
 
-    head_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "head_pairrows_f32")
-    if replace or not is_registered(head_key):
-        register(head_key, gguf_q8_0_head_pairrows_f32, replace=replace)
+    for variant, launch in (
+        ("head_pairrows_f32", gguf_q8_0_head_pairrows_f32),
+        ("head_fourrows_f32", gguf_q8_0_head_fourrows_f32),
+    ):
+        head_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", variant)
+        if replace or not is_registered(head_key):
+            register(head_key, launch, replace=replace)
 
     pair_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32")
     if replace or not is_registered(pair_key):

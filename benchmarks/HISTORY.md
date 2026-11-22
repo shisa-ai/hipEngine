@@ -40,7 +40,10 @@ tokens, lowering request latency by 0.47%. Results at 65 input tokens were
 mixed. In a [fresh process](results/2026-11-22-gfx1151-hy4-head-fourrows-repeat.json),
 all four 545-token pairs again improved, with request latency 0.59% lower.
 The short code prompt regression did not repeat. All 32 requests across the
-two runs matched full logits and greedy tokens.
+two runs matched full logits and greedy tokens. The [registered default](results/2026-11-22-gfx1151-hy4-head-fourrows-production.json)
+raised prefill throughput by 0.54% and lowered request latency by 0.44%
+across both depths. It matched all 16 requests bit for bit and retained the
+paired kernel for singleton decode and incomplete tiles.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means

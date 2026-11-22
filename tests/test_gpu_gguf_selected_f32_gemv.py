@@ -99,8 +99,9 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, w
 
 
 @pytest.mark.parametrize('tokens,heads,n,k', [(1, 32, 512, 192), (1, 64, 256, 512),
-                                              (2, 3, 16, 192), (5, 2, 8, 512), (4, 3, 8, 32)])
-def test_q8_0_head_pairs_match_selected_pack8(tokens, heads, n, k):
+                                              (2, 3, 16, 192), (5, 2, 8, 512), (4, 3, 8, 32),
+                                              (8, 2, 8, 512), (32, 64, 512, 192), (32, 32, 256, 512)])
+def test_q8_0_head_tiles_match_selected_pack8(tokens, heads, n, k):
     try:
         ctypes.CDLL('libamdhip64.so')
     except OSError as exc:
@@ -108,7 +109,7 @@ def test_q8_0_head_pairs_match_selected_pack8(tokens, heads, n, k):
     if 'gfx1151' not in selected_device_arches():
         pytest.skip('requires a gfx1151 HIP device')
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
-        gguf_q8_0_head_pairrows_f32, gguf_q8_0_selected_pack8_gemv_f32_f32_out,
+        gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32, gguf_q8_0_selected_pack8_gemv_f32_f32_out,
     )
 
     rt = get_hip_runtime()
@@ -133,9 +134,14 @@ def test_q8_0_head_pairs_match_selected_pack8(tokens, heads, n, k):
         opts = dict(library=lib, runtime=rt)
         gguf_q8_0_selected_pack8_gemv_f32_f32_out(xp, ip, wp, yp, ids.size, ids.size, heads, k, n, **opts)
         rt.memcpy(ref.ctypes.data, yp, ref.nbytes, MemcpyKind.DEVICE_TO_HOST)
-        gguf_q8_0_head_pairrows_f32(xp, wp, yp, tokens, heads, k, n, **opts)
-        rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
-    np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
+        leaves = (gguf_q8_0_head_pairrows_f32, gguf_q8_0_head_fourrows_f32) if tokens % 4 == 0 else (
+            gguf_q8_0_head_pairrows_f32,
+        )
+        for leaf in leaves:
+            rt.memset(yp, 0xFF, out.nbytes)
+            leaf(xp, wp, yp, tokens, heads, k, n, **opts)
+            rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+            np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
     dense = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0)
     oracle = np.einsum('thk,hnk->thn', x, dense, dtype=np.float64)
     np.testing.assert_allclose(out, oracle, atol=2e-4, rtol=2e-5)

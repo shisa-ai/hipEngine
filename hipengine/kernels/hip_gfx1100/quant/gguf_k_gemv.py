@@ -636,6 +636,20 @@ def gguf_q8_0_head_pairrows_f32(
     _check_launch(runtime or get_hip_runtime(), err)
 
 
+def gguf_q8_0_head_fourrows_f32(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, tokens: int, heads: int,
+    in_features: int, out_features: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Project all heads in complete four-token tiles, in token-major order."""
+    symbol = 'hipengine_gguf_q8_0_head_fourrows_f32'
+    launch_census.record_launch('gguf_q8_0', symbol, tokens * heads, in_features, out_features, heads)
+    lib = library or build_gguf_k_gemv()
+    fn = _cached_fn(lib, symbol, [_VOID] * 3 + [_I64] * 4 + [_VOID])
+    err = fn(x_ptr, qweight_ptr, out_ptr, tokens, heads, in_features, out_features, stream)
+    _check_launch(runtime or get_hip_runtime(), err)
+
+
 gguf_q8_0_selected_pack8_gemv_f32_f32_out = _make_selected_pack8_wrapper(
     "gguf_q8_0", _symbol("gguf_q8_0", "selected_pack8_gemv_f32_f32_out")
 )

@@ -4040,6 +4040,55 @@ __global__ void gguf_q8_0_head_pairrows_f32_kernel(
   }
 }
 
+// Four-token sibling of the paired head projection. The launcher admits only
+// complete tiles so all four rows can share the same decoded weights.
+__global__ void gguf_q8_0_head_fourrows_f32_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ qweight,
+    float* __restrict__ out, int heads, int in_features, int out_features) {
+  const int tid = threadIdx.x;
+  const int col = blockIdx.x * 8;
+  const int head = blockIdx.y;
+  const int token = blockIdx.z * 4;
+  const int64_t row = static_cast<int64_t>(token) * heads + head;
+  const float* first = x + row * in_features;
+  const int64_t stride = static_cast<int64_t>(heads) * in_features;
+  const int64_t row_bytes = gguf_k_row_bytes(8, in_features);
+  const uint8_t* weights = qweight + (static_cast<int64_t>(head) * out_features + col) * row_bytes;
+  float acc[4][8] = {};
+  for (int k = tid; k < in_features; k += blockDim.x) {
+    float input[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) input[r] = first[r * stride + k];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      const float w = q8_0_weight(weights + c * row_bytes, k);
+      #pragma unroll
+      for (int r = 0; r < 4; ++r) acc[r][c] += input[r] * w;
+    }
+  }
+  __shared__ float sums[4][4][8];
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      for (int offset = 16; offset > 0; offset >>= 1) acc[r][c] += __shfl_down(acc[r][c], offset);
+      if ((tid & 31) == 0) sums[tid >> 5][r][c] = acc[r][c];
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      #pragma unroll
+      for (int c = 0; c < 8; ++c) {
+        float value = 0.0f;
+        for (int wave = 0; wave < 4; ++wave) value += sums[wave][r][c];
+        out[(row + r * static_cast<int64_t>(heads)) * out_features + col + c] = value;
+      }
+    }
+  }
+}
+
 template <typename out_t, int qtype>
 __launch_bounds__(256, 2)
 __global__ void gguf_k_selected_pack8_q8_1_dp4a_prefill_out_kernel(
@@ -5694,6 +5743,27 @@ extern "C" int hipengine_gguf_q8_0_head_pairrows_f32(
   gguf_q8_0_head_pairrows_f32_kernel<<<grid, 128, 0, stream>>>(
       x, qweight, out, static_cast<int>(tokens), static_cast<int>(heads),
       static_cast<int>(in_features), static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_head_fourrows_f32(
+    const float* x, const uint8_t* qweight, float* out, int64_t tokens,
+    int64_t heads, int64_t in_features, int64_t out_features, hipStream_t stream) {
+  if (!x || !qweight || !out || tokens < 4 || tokens > 131068 || tokens % 4 ||
+      heads < 1 || heads > 65535 || in_features < 32 || in_features > INT32_MAX / 2 ||
+      in_features % 32 || out_features < 8 || out_features > INT32_MAX || out_features % 8) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int64_t row_bytes = (in_features / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES;
+  const int64_t rows = tokens * heads;
+  if (in_features > INT64_MAX / sizeof(float) / rows ||
+      out_features > INT64_MAX / sizeof(float) / rows ||
+      out_features > INT64_MAX / heads / row_bytes) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(out_features / 8, heads, tokens / 4);
+  gguf_q8_0_head_fourrows_f32_kernel<<<grid, 128, 0, stream>>>(
+      x, qweight, out, static_cast<int>(heads), static_cast<int>(in_features), static_cast<int>(out_features));
   return static_cast<int>(hipGetLastError());
 }
 
