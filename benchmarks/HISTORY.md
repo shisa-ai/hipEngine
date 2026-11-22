@@ -47,6 +47,12 @@ paired kernel for singleton decode and incomplete tiles. In the [512-token
 same-file rerun](results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json),
 pinned ROCm llama.cpp still led by 12.23× in prefill and 1.67× in decode.
 All 24 greedy continuations matched; full logits were not compared across engines.
+A [separate transfer profile](results/2026-11-22-gfx1151-hy4-copy-roles.json)
+attributed 18.17 GiB of requested prefill copies to projection stages. Expert
+gate/up, attention value and key projections, and the routed expert tail
+accounted for 69.34% of those bytes. Device copy events occupied 0.65 s of
+the trace; neither byte volume nor blocking copy-call time estimates the
+latency saved by removing copies.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means

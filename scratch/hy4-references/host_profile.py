@@ -9,6 +9,8 @@ from time import perf_counter_ns
 from unittest.mock import patch
 
 from hipengine import LLM, SamplingParams
+from hipengine.core.hip import HipRuntime
+from hipengine.core.runtime import MemcpyKind
 from hipengine.runtime import hy4_runner as runner
 from hipengine.runtime.hy4_weights import Hy4Weights
 from hipengine.loading.hy4_engram import EngramRowReader
@@ -19,6 +21,7 @@ def main():
     parser.add_argument('model', type=Path)
     parser.add_argument('fixture', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--copies', action='store_true', help='include blocking copy counts and bytes by caller')
     args = parser.parse_args()
     fixture = json.loads(args.fixture.read_text())
     case, = (c for c in fixture['cases'] if c['id'] == 'general_en_plan-p512')
@@ -28,6 +31,29 @@ def main():
     phases = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     wall = {}
     phase, start = None, 0
+    transfers = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
+    active_role = None
+    weights = None
+    memcpy = HipRuntime.memcpy
+
+    def observe_copy(rt, dst, src, nbytes, kind):
+        result = memcpy(rt, dst, src, nbytes, kind)
+        if phase is not None and rt is weights.runtime:
+            direction = MemcpyKind(kind)
+            if direction == MemcpyKind.HOST_TO_DEVICE:
+                payload = ('indices' if dst == weights._indices else
+                           'route_weights' if dst == weights._route_weights else 'activation')
+                assert payload != 'activation' or dst == weights._input
+            elif direction == MemcpyKind.DEVICE_TO_HOST:
+                payload = 'result'
+                assert src == weights._output
+            else:
+                raise AssertionError(f'Unexpected Hy4 copy direction: {direction}')
+            assert active_role is not None and nbytes > 0
+            entry = transfers[phase][active_role][payload]
+            entry[0] += 1
+            entry[1] += nbytes
+        return result
 
     def switch(label):
         nonlocal phase, start
@@ -49,19 +75,22 @@ def main():
         original = getattr(owner, method)
 
         @wraps(original)
-        def timed(*args, **kwargs):
-            nonlocal wrapper_depth
+        def timed(*operands, **kwargs):
+            nonlocal wrapper_depth, active_role
             if wrapper_depth:
-                return original(*args, **kwargs)
+                return original(*operands, **kwargs)
+            name = (role(*operands) if role else method) if phase is not None else None
+            if args.copies:
+                active_role = name
             before = perf_counter_ns()
             wrapper_depth += 1
             try:
-                value = original(*args, **kwargs)
+                value = original(*operands, **kwargs)
             finally:
                 wrapper_depth -= 1
+                active_role = None
             dt = perf_counter_ns() - before
-            if phase is not None:
-                name = role(*args) if role else method
+            if name is not None:
                 row = phases[phase][name]
                 row[0] += 1
                 row[1] += dt
@@ -78,6 +107,9 @@ def main():
         llm.prepare()
         llm.generate_detailed(tokens[:32], SamplingParams(max_tokens=2, temperature=0, ignore_eos=True))
         with ExitStack() as patches:
+            if args.copies:
+                weights = llm._get_text_generator().weights
+                patches.enter_context(patch.object(HipRuntime, 'memcpy', observe_copy))
             patches.enter_context(patch.object(runner.Hy4Session, 'step', phase_step))
             patches.enter_context(wrap(Hy4Weights, 'linear', linear_role))
             patches.enter_context(wrap(Hy4Weights, 'dense_group', lambda _w, names, _x:
@@ -108,6 +140,14 @@ def main():
         assert residual >= 0
         report[p] = dict(wall_ns=wall[p], unsampled_ns=residual,
                          ops={k: dict(calls=count, ns=ns) for k, (count, ns) in ops.items()})
+    if args.copies:
+        assert transfers.keys() == phases.keys()
+        for phase_name, roles in transfers.items():
+            assert roles.keys() <= report[phase_name]['ops'].keys()
+            report[phase_name]['copies'] = {
+                role: {payload: dict(calls=count, bytes=size) for payload, (count, size) in stats.items()}
+                for role, stats in roles.items()
+            }
     args.output.write_text(json.dumps(dict(case=case['id'], ids=expected, phases=report), indent=2) + '\n')
 
 
