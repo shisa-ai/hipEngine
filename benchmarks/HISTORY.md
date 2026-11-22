@@ -85,7 +85,10 @@ raised staged gate/up throughput by 7.06% and down throughput by 6.23%,
 with bit-identical outputs for all 36 operand sets. The [request comparison](results/2026-11-22-gfx1151-hy4-expert-header-ab.json)
 raised prefill throughput by 3.08% at 65 tokens and 5.54% at 545 tokens,
 with exact logits and greedy tokens in all 16 requests. Production dispatch
-was unchanged in this comparison. A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
+was unchanged in this comparison. The [integrated kernel](results/2026-11-22-gfx1151-hy4-expert-header-production.json)
+raised prefill throughput by 2.09% at 65 tokens and 5.03% at 545 tokens.
+All 16 requests matched and a default request trace confirmed aligned loads.
+A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell
 0.30% and request latency rose 0.19%. All 16 requests matched map digests,

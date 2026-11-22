@@ -16,8 +16,9 @@ from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from tests._gguf_synthetic_weights import make_q4_k_weight, make_q8_0_weight
 
 
+@pytest.mark.parametrize('weight_offset', (0, 1))
 @pytest.mark.parametrize('x_rows', (1, 4, 8))
-def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows):
+def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows, weight_offset):
     try:
         ctypes.CDLL('libamdhip64.so')
     except OSError as exc:
@@ -40,7 +41,7 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows):
     with hip_target_arch_environment('gfx1151'):
         lib = build_gguf_q4_k_gemv()
     with ExitStack() as stack:
-        arena = DeviceMemoryArena.create(raw.nbytes + x.nbytes + 6 * 4096, runtime=rt)
+        arena = DeviceMemoryArena.create(2 * raw.nbytes + x.nbytes + 6 * 4096, runtime=rt)
         stack.callback(arena.close)
 
         def upload(a):
@@ -49,11 +50,17 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows):
             return ptr
 
         wp, xp, ip, pp = map(upload, (raw, x, ids, pairs))
+        assert wp % 16 == 0
+        paired_weight = wp
+        if weight_offset:
+            paired_weight = arena.allocate(raw.nbytes + 16).ptr + weight_offset
+            assert paired_weight % 16 == weight_offset
+            rt.memcpy(paired_weight, raw.ctypes.data, raw.nbytes, MemcpyKind.HOST_TO_DEVICE)
         yp = arena.allocate(out.nbytes).ptr
         opts = dict(library=lib, runtime=rt)
         base(xp, ip, wp, yp, x_rows, len(ids), len(raw), k, n, **opts)
         rt.memcpy(ref.ctypes.data, yp, ref.nbytes, MemcpyKind.DEVICE_TO_HOST)
-        gguf_q4_k_selected_wavecol_pairrows_f32(xp, pp, wp, yp, x_rows, len(ids), len(raw), k, n,
+        gguf_q4_k_selected_wavecol_pairrows_f32(xp, pp, paired_weight, yp, x_rows, len(ids), len(raw), k, n,
                                                pair_count=len(pairs), **opts)
         rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
     np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))

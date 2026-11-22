@@ -1258,6 +1258,22 @@ __global__ void gguf_q4_k_selected_wavecol_f32_kernel(
 
 // Each map entry is (expert, original route, second route or -1).
 // Both accumulators follow the single-route wave-column reduction order.
+template <int I, bool AlignedHeader>
+__device__ inline void q4_k_pairrows_scale_min(
+    const uint8_t* scales, const uint32_t (&header)[4], int half, float& scale, float& minv) {
+  if constexpr (AlignedHeader) {
+    const uint32_t s = header[1] >> (8 * I);
+    const uint32_t m = header[2] >> (8 * I);
+    const uint32_t sm = header[3] >> (8 * I);
+    scale = static_cast<float>(half ? (sm & 15u) | ((s >> 2) & 48u) : s & 63u);
+    minv = static_cast<float>(half ? ((sm >> 4) & 15u) | ((m >> 2) & 48u) : m & 63u);
+  } else {
+    scale = static_cast<float>(gguf_q4_k_scale(scales, 4 * half + I));
+    minv = static_cast<float>(gguf_q4_k_min(scales, 4 * half + I));
+  }
+}
+
+template <bool AlignedHeader>
 __launch_bounds__(128, 2)
 __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
     const float* __restrict__ x, const int32_t* __restrict__ map,
@@ -1278,21 +1294,33 @@ __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
   float a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
   for (int b = 0; b < blocks; ++b) {
     const uint8_t* block = weight + static_cast<int64_t>(b) * Q4_K_BLOCK_BYTES;
-    const float d = fp16_bytes_to_float(block), dm = fp16_bytes_to_float(block + 2);
+    uint32_t header[4];
+    float d, dm;
+    if constexpr (AlignedHeader) {
+      __builtin_memcpy(header, __builtin_assume_aligned(block, 16), sizeof(header));
+      union { uint16_t u16; half_t f16; } d_bits, dm_bits;
+      d_bits.u16 = static_cast<uint16_t>(header[0]);
+      dm_bits.u16 = static_cast<uint16_t>(header[0] >> 16);
+      d = static_cast<float>(d_bits.f16);
+      dm = static_cast<float>(dm_bits.f16);
+    } else {
+      d = fp16_bytes_to_float(block);
+      dm = fp16_bytes_to_float(block + 2);
+    }
     const uint8_t* scales = block + 4;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      const int sub = half * 4;
       const uint8_t q01 = block[16 + half * 64 + lane], q23 = block[48 + half * 64 + lane];
       const int i = b * QK_K + half * 128 + lane;
-      const float w0 = d * static_cast<float>(gguf_q4_k_scale(scales, sub + 0)) * (q01 & 15) -
-                       dm * static_cast<float>(gguf_q4_k_min(scales, sub + 0));
-      const float w1 = d * static_cast<float>(gguf_q4_k_scale(scales, sub + 1)) * (q01 >> 4) -
-                       dm * static_cast<float>(gguf_q4_k_min(scales, sub + 1));
-      const float w2 = d * static_cast<float>(gguf_q4_k_scale(scales, sub + 2)) * (q23 & 15) -
-                       dm * static_cast<float>(gguf_q4_k_min(scales, sub + 2));
-      const float w3 = d * static_cast<float>(gguf_q4_k_scale(scales, sub + 3)) * (q23 >> 4) -
-                       dm * static_cast<float>(gguf_q4_k_min(scales, sub + 3));
+      float s0, s1, s2, s3, m0, m1, m2, m3;
+      q4_k_pairrows_scale_min<0, AlignedHeader>(scales, header, half, s0, m0);
+      q4_k_pairrows_scale_min<1, AlignedHeader>(scales, header, half, s1, m1);
+      q4_k_pairrows_scale_min<2, AlignedHeader>(scales, header, half, s2, m2);
+      q4_k_pairrows_scale_min<3, AlignedHeader>(scales, header, half, s3, m3);
+      const float w0 = d * s0 * (q01 & 15) - dm * m0;
+      const float w1 = d * s1 * (q01 >> 4) - dm * m1;
+      const float w2 = d * s2 * (q23 & 15) - dm * m2;
+      const float w3 = d * s3 * (q23 >> 4) - dm * m3;
       a0 += x1[i] * w0;
       a1 += x1[i + 32] * w1;
       a2 += x1[i + 64] * w2;
@@ -3043,8 +3071,12 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_f32(
       experts * n > INT64_MAX / (k / QK_K * Q4_K_BLOCK_BYTES)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+  static_assert(Q4_K_BLOCK_BYTES % 16 == 0, "Q4_K headers must retain base alignment");
+  const auto kernel = reinterpret_cast<uintptr_t>(qweight) % 16 == 0
+      ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true>
+      : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<false>;
   const dim3 grid(static_cast<unsigned int>((n + 3) / 4), static_cast<unsigned int>(pairs));
-  hipLaunchKernelGGL(gguf_q4_k_selected_wavecol_pairrows_f32_kernel, grid, dim3(128), 0, stream,
+  hipLaunchKernelGGL(kernel, grid, dim3(128), 0, stream,
                     x, map, qweight, out, static_cast<int>(x_rows), static_cast<int>(rows),
                     static_cast<int>(experts), static_cast<int>(k), static_cast<int>(n));
   return static_cast<int>(hipGetLastError());
