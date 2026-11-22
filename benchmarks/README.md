@@ -7,22 +7,20 @@ Last updated: **2026-11-28 UTC**
 Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
 FP32 latent KV and no speculation in hipEngine.
 
-In the November 21 same-file comparison at 512 input tokens, ROCm llama.cpp
-was **14.90× faster in prefill** and **1.75× faster in decode** (geometric
-means across four prompts). Both engines ran the same GGUF files and token
-IDs three times, with 32 decode transitions per request. All 33 greedy output
-IDs matched on each prompt; full-logit and task-quality equivalence were not
-tested.
+At 512 input tokens, ROCm llama.cpp was **14.18× faster in prefill** and
+**1.72× faster in decode** (geometric means across four prompts). Both engines
+ran the same GGUF files and token IDs three times, with 32 decode transitions
+per request. All 24 requests matched the saved greedy continuations;
+full-logit and task-quality equivalence were not tested.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 16.18–16.84 | 6.36–6.43 |
-| llama.cpp (ROCm) | 244.41–248.61 | 10.99–11.38 |
+| hipEngine | 17.24–17.60 | 6.42–6.44 |
+| llama.cpp (ROCm) | 245.20–248.65 | 10.98–11.16 |
 
-[Inputs, timings, and engine identities](results/2026-11-21-gfx1151-hy4-activation-same-file-p512.json).
-A later [paired hipEngine comparison](results/2026-11-22-gfx1151-hy4-expert-header-production.json)
-measured 2.09% higher prefill throughput at 65 input tokens and 5.03% at 545,
-with identical logits. It did not remeasure the cross-engine gap.
+[Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-aligned-same-file-p512.json).
+The [paired aligned-load benchmark](results/2026-11-22-gfx1151-hy4-expert-header-production.json)
+isolates that kernel change from the other changes between sessions.
 
 At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).
