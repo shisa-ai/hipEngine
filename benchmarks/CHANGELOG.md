@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a fresh four-token head-tiling comparison raised prefill throughput by 0.69% and reduced request latency by 0.59% at 545 input tokens. The short code prompt regression did not repeat; all 16 requests matched full logits and greedy tokens. [Independent repeat](results/2026-11-22-gfx1151-hy4-head-fourrows-repeat.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-token Q8_0 head tiles raised prefill throughput by 0.59% and reduced request latency by 0.47% at 545 input tokens, winning all four pairs on both measures. At 65 tokens only two of four pairs improved. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-head-fourrows-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-token Q8_0 attention-head tiles raised projection throughput by 7.88% versus two-token tiles, including transfers. All 36 projections from 545-token prompts matched bit for bit and ran faster; no request speedup measured. [Operator replay](results/2026-11-22-gfx1151-hy4-head-fourrows-screen.json).

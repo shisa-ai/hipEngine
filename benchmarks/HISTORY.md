@@ -37,7 +37,10 @@ across 36 key and value projections from two 545-token prompts. Every output
 matched bit for bit. In [public generation](results/2026-11-22-gfx1151-hy4-head-fourrows-ab.json),
 the four-token path won all four prefill and request timings at 545 input
 tokens, lowering request latency by 0.47%. Results at 65 input tokens were
-mixed. All 16 requests matched full logits and greedy tokens.
+mixed. In a [fresh process](results/2026-11-22-gfx1151-hy4-head-fourrows-repeat.json),
+all four 545-token pairs again improved, with request latency 0.59% lower.
+The short code prompt regression did not repeat. All 32 requests across the
+two runs matched full logits and greedy tokens.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
