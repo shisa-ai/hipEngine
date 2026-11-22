@@ -145,6 +145,11 @@ hipEngine prefill throughput rose 1.67% and decode throughput rose 0.41%
 compared with the previous session. ROCm llama.cpp still had 12.42× the prefill
 throughput and 1.69× the decode throughput. All 24 greedy continuations
 matched; these session-to-session differences do not isolate either change.
+A [shared activation replay](results/2026-11-22-gfx1151-hy4-paired-activation-lds-screen.json)
+matched all 36 outputs but lost every timing comparison. Including staging
+and readback, throughput fell 31.17% for gate/up and 29.67% for down. The
+candidate used 12 KiB of workgroup shared memory and 128 vector registers,
+versus no shared memory and 64 vector registers for the direct-load kernel.
 
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for

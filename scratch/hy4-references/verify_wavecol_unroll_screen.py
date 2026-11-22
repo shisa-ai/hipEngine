@@ -12,7 +12,8 @@ ROLES = ('gate_up', 'down')
 KERNEL = 'gguf_q4_k_selected_wavecol_pairrows_f32'
 
 
-def verify(screen, traced, reference, trace, *, arms=ARMS, fixed_blocks=None, uniform_header=False, dpp=False):
+def verify(screen, traced, reference, trace, *, arms=ARMS, fixed_blocks=None, uniform_header=False, dpp=False,
+           hoist=False):
     def key(row):
         return tuple(row[k] for k in ('case', 'offset', 'layer', 'role'))
 
@@ -58,6 +59,9 @@ def verify(screen, traced, reference, trace, *, arms=ARMS, fixed_blocks=None, un
         tags += r'\s*,\s*(?:true|1)'
     if dpp:
         assert uniform_header and fixed_blocks == 6
+        tags += r'\s*,\s*(?:true|1)'
+    if hoist:
+        assert dpp
         tags += r'\s*,\s*(?:true|1)'
     for row in trace:
         name = row['Kernel_Name']
