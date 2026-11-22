@@ -38,7 +38,9 @@ recorded 18.17 GiB of requested host/device copies for one 512-token prefill.
 Expert gate/up, attention value and key projections, and the routed expert
 tail accounted for 69.34% of those bytes. A [value-to-output replay](results/2026-11-22-gfx1151-hy4-attn-output-resident-screen.json)
 removed one readback per projection chain and raised stage throughput by
-6.41% across 24 exact prefill operand sets; it did not measure request throughput.
+6.41% across 24 exact prefill operand sets. In a [public comparison](results/2026-11-22-gfx1151-hy4-attn-output-resident-ab.json),
+the resident chain increased prefill throughput by 2.92% and reduced request
+latency by 1.79% across 65- and 545-token prompts, with exact logits and tokens.
 The [production lane-shift comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
 raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens.
 Production uses serial host attention: the

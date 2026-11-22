@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping attention values on the GPU raised prefill throughput by 2.92% and lowered request latency by 1.79% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-attn-output-resident-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the attention value projection on device through gating and output projection raised stage throughput by 6.41% across 24 exact prefill operand sets. The chain requested three copies instead of four. [Operator replay](results/2026-11-22-gfx1151-hy4-attn-output-resident-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one 512-token prefill requested 18.17 GiB in 15,826 blocking copy calls. Four projection stages accounted for 69.34% of requested bytes. Both profiling runs matched the saved greedy continuation. [Copy attribution](results/2026-11-22-gfx1151-hy4-copy-roles.json).

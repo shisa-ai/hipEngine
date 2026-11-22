@@ -55,7 +55,11 @@ the trace; neither byte volume nor blocking copy-call time estimates the
 latency saved by removing copies. A [value-to-output projection replay](results/2026-11-22-gfx1151-hy4-attn-output-resident-screen.json)
 kept projected values on the GPU through gate multiplication and removed one
 readback per chain. Stage throughput rose 6.41% over 24 bitwise-identical
-prefill operand sets. Only the control fed generation.
+prefill operand sets. Only the control fed generation in that replay. A
+[public comparison](results/2026-11-22-gfx1151-hy4-attn-output-resident-ab.json)
+raised prefill throughput by 2.92% and reduced end-to-end latency by 1.79%
+at 65 and 545 input tokens. The candidate won all eight pairs on both
+measures and matched full logits and greedy tokens in all 16 requests.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
