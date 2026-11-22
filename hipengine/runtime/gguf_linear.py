@@ -324,8 +324,8 @@ _wmma_prefill_weight_filter: ContextVar[
 _GEMV_DECODE_ENV = "HIPENGINE_GGUF_GEMV_DECODE"
 _gemv_decode_session_enabled: bool | None = None
 _native_batch_decode_session_enabled = False
-_staged_mixed_pair_grid_enabled: ContextVar[bool] = ContextVar(
-    "gguf_staged_mixed_pair_grid_enabled", default=False
+_long_verifier_scalar_pair_grid_scope: ContextVar[str | None] = ContextVar(
+    "gguf_long_verifier_scalar_pair_grid_scope", default=None
 )
 _target_verifier_rowtile_session_enabled: ContextVar[bool] = ContextVar(
     "gguf_target_verifier_rowtile_session_enabled",
@@ -2617,13 +2617,13 @@ def gguf_native_batch_decode_enabled() -> bool:
 
 
 @contextlib.contextmanager
-def staged_mixed_pair_grid_session(enabled: bool) -> Iterator[None]:
-    """Keep scalar fused activation arithmetic in staged verifier FFN rows."""
-    token = _staged_mixed_pair_grid_enabled.set(enabled)
+def long_verifier_scalar_pair_grid_session(layer_type: str | None) -> Iterator[None]:
+    """Allow backend-declared scalar pair grids in this verifier FFN."""
+    token = _long_verifier_scalar_pair_grid_scope.set(layer_type)
     try:
         yield
     finally:
-        _staged_mixed_pair_grid_enabled.reset(token)
+        _long_verifier_scalar_pair_grid_scope.reset(token)
 
 
 @contextlib.contextmanager
@@ -8231,18 +8231,19 @@ def _resolve_gguf_linear_pair_silu_plan(
     )
     if rows != 1:
         pair_quants = (dispatch_a.key.quant, dispatch_b.key.quant)
-        staged_mixed_pair = (
-            _staged_mixed_pair_grid_enabled.get()
-            and (*pair_quants, rows, in_features, out_features) in backend_package_capability(
-                resolved_backend, "GGUF_STAGED_SCALAR_PAIR_GRID_SHAPES", ()
-            )
+        grid_scope = _long_verifier_scalar_pair_grid_scope.get()
+        scalar_pair_grid = grid_scope is not None and (
+            (*pair_quants, rows, in_features, out_features)
+            in backend_package_capability(
+                resolved_backend, "GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES", {}
+            ).get(grid_scope, ())
         )
-        if staged_mixed_pair or (
+        if scalar_pair_grid or (
             _native_batch_decode_session_enabled
             and set(pair_quants) == {"gguf_iq4_xs", "gguf_q4_k_t16_v1"}
         ):
-            # Mixed verifier rows share one launch but retain scalar projection
-            # reductions and BF16 rounding before SiLU.
+            # Share a launch across verifier rows without changing the scalar
+            # fused activation arithmetic.
             with native_batch_decode_session(False):
                 scalar_plan = _resolve_gguf_linear_pair_silu_plan(
                     weight_a, weight_b, rows=1,
@@ -8879,8 +8880,9 @@ def _resolve_gguf_linear_pair_silu_plan(
     # the E6 closeout IQ4_NL gate routes on - and gate-first order
     # matches the C geometry: side A = A_KIND=2 (the NL single's
     # split-K verbatim), side B = B_KIND=4 (the same body mirrored
-    # into side B, staging only). Bit-exact with local32 + local32 +
-    # silu_mul. rows != 1 declines unchanged.
+    # into side B, staging only). The scalar fused arithmetic can differ from
+    # separate projections plus SiLU; qualified verifier grids use this same
+    # plan so they do not change the scalar result.
     iq4nl_nl_pair = KernelKey(
         resolved_backend,
         "linear_pair_silu",
@@ -13456,7 +13458,7 @@ __all__ = [
     "prefill_f16_staging_session",
     "prefill_f16_staging_workspace",
     "q6_integer_mmq_for",
-    "staged_mixed_pair_grid_session",
+    "long_verifier_scalar_pair_grid_session",
     "target_verifier_rowtile_session",
     "target_verifier_production_q4_rowtile_session",
     "TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ENV",

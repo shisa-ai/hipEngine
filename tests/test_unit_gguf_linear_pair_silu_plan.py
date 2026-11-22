@@ -227,11 +227,13 @@ def test_staged_mixed_grid_requires_scope_shape_and_scalar_owner(monkeypatch):
     _patch(monkeypatch, dispatch_a=_dispatch(IQ4_XS_DECODE),
            dispatch_b=_dispatch(Q5_TILE8_DECODE),
            backend_package_capability=lambda backend, name, default: (
-               {(IQ4_XS_DECODE.quant, Q5_TILE8_DECODE.quant, 4, 5120, 17408)}
-               if name == "GGUF_STAGED_SCALAR_PAIR_GRID_SHAPES" else default
+               {"linear_attention": {(IQ4_XS_DECODE.quant, Q5_TILE8_DECODE.quant, 4, 5120, 17408)}}
+               if name == "GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES" else default
            ))
     assert _resolve(iq4, q5, rows=4).operation is None
-    with gguf_linear_module.staged_mixed_pair_grid_session(True):
+    with gguf_linear_module.long_verifier_scalar_pair_grid_session("full_attention"):
+        assert _resolve(iq4, q5, rows=4).operation is None
+    with gguf_linear_module.long_verifier_scalar_pair_grid_session("linear_attention"):
         plan = _resolve(iq4, q5, rows=4)
         assert plan.pair_key.variant == "iq4_q5_pair_silu_bf16_bf16_out"
         assert plan.rows == 4
@@ -240,6 +242,35 @@ def test_staged_mixed_grid_requires_scope_shape_and_scalar_owner(monkeypatch):
         monkeypatch.setattr(gguf_linear_module, "is_registered", lambda key: False)
         assert _resolve(iq4, q5, rows=4).operation is None
     assert _resolve(iq4, q5, rows=4).operation is None
+
+
+def test_long_full_attention_grid_requires_scope_shape_and_scalar_owner(monkeypatch):
+    gate = _Weight("a", IQ4_NL_DECODE.quant)
+    up = _Weight("b", IQ4_NL_DECODE.quant)
+    _patch(
+        monkeypatch,
+        dispatch_a=_dispatch(IQ4_NL_DECODE),
+        dispatch_b=_dispatch(IQ4_NL_DECODE),
+        backend_package_capability=lambda backend, name, default: (
+            {"full_attention": {(IQ4_NL_DECODE.quant, IQ4_NL_DECODE.quant, 4, 5120, 17408)}}
+            if name == "GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES" else default
+        ),
+    )
+    assert _resolve(gate, up, rows=4).operation is None
+    with gguf_linear_module.long_verifier_scalar_pair_grid_session("linear_attention"):
+        assert _resolve(gate, up, rows=4).operation is None
+    with gguf_linear_module.long_verifier_scalar_pair_grid_session("full_attention"):
+        plan = _resolve(gate, up, rows=4)
+        assert plan.pair_key.variant == "iq4nl_nl_pair_silu_bf16_bf16_out"
+        assert plan.operand_mode == "raw_raw"
+        events = []
+        assert _execute(plan, gate, up, events=events, monkeypatch=monkeypatch)
+        assert len(events) == 1 and events[0][2][3:] == (200, 4, 5120, 17408)
+        assert _resolve(gate, up, rows=2).operation is None
+        assert _resolve(gate, up, rows=4, out_features=8192).operation is None
+        monkeypatch.setattr(gguf_linear_module, "is_registered", lambda key: False)
+        assert _resolve(gate, up, rows=4).operation is None
+    assert _resolve(gate, up, rows=4).operation is None
 
 
 def test_pair_silu_plan_q8x2_workspace_boundary(monkeypatch):
