@@ -118,7 +118,10 @@ greedy tokens. Prefill throughput fell 0.42% and request latency rose 0.52%.
 Production keeps the NumPy path. In a [paired prefill profile](results/2026-11-22-gfx1151-hy4-native-activation-profile.json),
 native activation saved 2.41 s on each 545-token case, but prefill took
 0.71–0.79 s longer. Host attention added 0.88–0.89 s, the largest measured
-increase. The profile does not establish why those operations slowed.
+increase. A [follow-up on the 545-token code prompt](results/2026-11-22-gfx1151-hy4-native-activation-clock.json)
+found that 98.2–99.5% of the extra attention time was spent on the calling
+thread. CPU clock samples were lower in the native arm; these snapshots do
+not establish why attention slowed.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
