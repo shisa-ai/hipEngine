@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: request-local rotary tables preserved exact logits and greedy tokens in 16 requests at 65 and 545 prompt tokens, but did not reduce whole-request latency (+0.09%). Default unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-rope-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: overlapping the host router with the GPU routed-input projection reduced prefill throughput by 0.73% across four 65- and 545-token cases. All 16 requests matched logits and greedy tokens; the default is unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-router-overlap-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: serial activation tiling cut reusable scratch from 9.75 to 3.28 MiB with exact outputs but ran at 0.996× current activation throughput. [Operator screen](results/2026-11-22-gfx1151-hy4-tiled-activation-screen.json).

@@ -122,6 +122,12 @@ across four 129- and 513-token cases (geometric means). Decode used the same
 kernel and measured 0.58% slower. All 16 requests matched full-logit hashes
 and greedy IDs. [Projection and request timings](results/2026-11-21-gfx1151-hy4-head-pairrows-diagnostic.json).
 
+In a [rotary coefficient reuse comparison](results/2026-11-22-gfx1151-hy4-rope-ab.json),
+request-local tables preserved all logits and greedy tokens across 16 requests.
+Throughput was essentially unchanged (+0.03% prefill, +0.07% decode), and
+whole-request latency rose 0.09%. The default still computes coefficients
+on demand.
+
 Two host attention experiments left the default unchanged. [Reusing score
 buffers](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json) did not improve
 request throughput at 129 and 257 tokens. [Batching score
