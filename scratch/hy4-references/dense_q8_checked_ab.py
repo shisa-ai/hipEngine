@@ -30,7 +30,7 @@ def counts_for(depth, outputs):
     return {'complete_tiles': DENSE_PER_CHUNK * full, 'singleton_tiles': DENSE_PER_CHUNK * outputs}
 
 
-def main():
+def main(*, registered=False):
     native, select = bench.native, Hy4Weights._dense_launch
 
     @contextmanager
@@ -45,11 +45,11 @@ def main():
 
                 def choose(w, codec, rows, k, n):
                     launch = select(w, codec, rows, k, n)
-                    if launch is PARENT:
+                    if launch is (CHECKED if registered else PARENT):
                         assert codec == Q.Q8_0 and rows == 32
                         assert q8.q8_0_coltile_checked_int32_admissible(rows, k, n)
                         counts['complete_tiles'] += 1
-                        return CHECKED if arm == 'checked' else launch
+                        return CHECKED if arm == 'checked' else PARENT
                     if launch is SINGLE:
                         assert codec == Q.Q8_0 and rows == 1
                         counts['singleton_tiles'] += 1

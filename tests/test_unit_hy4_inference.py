@@ -100,12 +100,18 @@ def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
     weights._launch = {Q.Q8_0: 'scalar-q8', Q.Q4_K: 'scalar-q4'}
     weights._dense_tiles = {(Q.Q8_0, False): ('pack8', 'decode'),
                             (Q.Q8_0, True): ('coltile', 'prefill')}
+    weights._dense_checked = 'checked'
     assert weights._dense_launch(Q.Q8_0, 1, 3072, 8192) == 'decode'
-    for rows in (2, 7, 31, 32):
+    for rows in (2, 7, 31):
         assert weights._dense_launch(Q.Q8_0, rows, 3072, 8192) == 'prefill'
+    for rows in (4, 12, 32):
+        assert weights._dense_launch(Q.Q8_0, rows, 3072, 8192) == 'checked'
+    assert weights._dense_launch(Q.Q8_0, 32, 3072, 1 << 28) == 'prefill'
     assert weights._dense_launch(Q.Q8_0, 32, 3072, 8194) == 'scalar-q8'
     assert weights._dense_launch(Q.Q4_K, 32, 3072, 8192) == 'scalar-q4'
     assert weights._dense_launch(Q.Q8_0, 33, 3072, 8192) == 'scalar-q8'
+    weights._dense_checked = None
+    assert weights._dense_launch(Q.Q8_0, 32, 3072, 8192) == 'prefill'
     weights._dense_tiles.clear()
     assert weights._dense_launch(Q.Q8_0, 32, 3072, 8192) == 'scalar-q8'
 

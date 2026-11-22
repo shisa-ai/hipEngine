@@ -12,6 +12,7 @@ from hipengine.core.memory import DeviceMemoryArena
 from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.backends import hip_target_arch_environment, hip_target_arch_for_backend, load_backend_kernel_package
 from hipengine.kernels.cpu_reference.hy4 import sigmoid
+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import q8_0_coltile_checked_int32_admissible
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.hy4_engram import ENGRAM_TABLE
 from hipengine.loading.hy4_gguf import Hy4ModelMap
@@ -29,6 +30,7 @@ _DENSE_TILES = {
     (Q.Q8_0, False): "pack8_gemv_f32_f32_out",
     (Q.Q8_0, True): "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out",
 }
+_DENSE_CHECKED_VARIANT = "coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
 _COPY_BYTES = 8 << 20
 _ARENA_BYTES = 64 << 20
 _ALIGNMENT = 4096
@@ -126,6 +128,11 @@ class Hy4Weights:
                 self._dense_tiles[qtype, multiple_rows] = (
                     variant, resolve(backend=backend, layer=layer, quant=quant, variant=variant),
                 )
+        checked_key = KernelKey(backend, "linear", "gguf_q8_0", _DENSE_CHECKED_VARIANT)
+        self._dense_checked = (
+            resolve(backend=backend, layer=checked_key.layer, quant=checked_key.quant, variant=checked_key.variant)
+            if (Q.Q8_0, True) in self._dense_tiles and is_registered(checked_key) else None
+        )
         for qtype in self._selected:
             layer, quant, _ = _LINEAR_KEYS[qtype]
             variants = ("selected_wavecol_gemv_f32_f32_out", "selected_pack8_gemv_f32_f32_out")
@@ -262,6 +269,9 @@ class Hy4Weights:
         if 1 <= rows <= HY4_PREFILL_ROWS and k % 32 == 0 and n % 8 == 0:
             tile = self._dense_tiles.get((qtype, rows > 1))
             if tile is not None:
+                if (qtype == Q.Q8_0 and rows > 1 and self._dense_checked is not None
+                        and q8_0_coltile_checked_int32_admissible(rows, k, n)):
+                    return self._dense_checked
                 return tile[1]
         return self._launch[qtype]
 

@@ -19,13 +19,9 @@ full-logit and task-quality equivalence were not tested.
 | llama.cpp (ROCm) | 244.25–250.07 | 10.99–11.15 |
 
 [Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-unroll-same-file-p512.json).
-The [paired aligned-load benchmark](results/2026-11-22-gfx1151-hy4-expert-header-production.json)
-isolates that kernel change from the other changes between sessions. A later
-[paired row-indexing benchmark](results/2026-11-22-gfx1151-hy4-expert-row-shift-production.json)
-measured 0.92% higher prefill throughput at 65 and 545 input tokens, with
-identical logits and greedy tokens in all 16 requests. The [two-block unrolling benchmark](results/2026-11-22-gfx1151-hy4-expert-unroll-production.json)
-measured 1.68% higher prefill throughput and 1.60% lower request latency at
-321 and 577 input tokens, with exact logits in all 32 requests.
+The later [checked dense Q8_0 comparison](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json)
+measured 3.32% higher prefill throughput and 3.10% lower request latency at
+321 and 577 input tokens, with exact logits in all 16 requests.
 
 At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).

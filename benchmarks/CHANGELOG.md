@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: registered checked dense Q8_0 dispatch improved prefill by 3.32% and reduced request latency by 3.10% at 321 and 577 input tokens. All 16 requests matched logits and greedy tokens. [Production comparison and default trace](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked full-row Q8_0 improved prefill by 3.41% and reduced request latency by 3.15% at 321 and 577 input tokens. All 16 requests matched logits and greedy tokens. [Public request comparison](results/2026-11-22-gfx1151-hy4-dense-q8-checked-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked full-row addressing raised staged dense Q8_0 throughput by 23.12% across 48 bit-identical projections. Eight-row tiling reduced throughput by 10.78%. [Operator comparison](results/2026-11-22-gfx1151-hy4-dense-q8-pipeline-screen.json).

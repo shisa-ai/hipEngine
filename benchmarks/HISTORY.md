@@ -355,6 +355,10 @@ measured 23.12% higher staged throughput for checked full-row addressing and
 bit for bit. In [public generation](results/2026-11-22-gfx1151-hy4-dense-q8-checked-ab.json),
 the checked kernel improved prefill by 3.41% and reduced request latency by
 3.15% at 321 and 577 input tokens, with exact outputs in all 16 requests.
+The [registered route](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json)
+improved prefill throughput by 3.32% and reduced request latency by 3.10%
+on the same workloads. All 16 requests matched logits and greedy tokens,
+and the default trace confirmed checked dispatch for complete row tiles.
 
 ## Qwen3.8 27B UD prefill experiments on Radeon 8060S
 
