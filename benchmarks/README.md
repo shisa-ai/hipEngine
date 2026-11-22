@@ -175,7 +175,9 @@ on demand.
 Host attention still uses strided latent values. [Packing them once per
 chunk](results/2026-11-22-gfx1151-hy4-packed-latent-screen.json) preserved
 all 24 outputs bit for bit but achieved only 0.962× the strided throughput
-including the copy. [Reusing score
+including the copy. A [persistent contiguous value plane](results/2026-11-22-gfx1151-hy4-persistent-latent-screen.json)
+also matched all 24 outputs but ran at 0.956× the strided throughput when
+it included the incremental row writes. [Reusing score
 buffers](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json) did not improve
 request throughput at 129 and 257 tokens. [Batching score
 multiplies](results/2026-11-21-gfx1151-hy4-bulk-scores-diagnostic.json) did not

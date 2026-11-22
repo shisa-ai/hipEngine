@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a persistent contiguous attention-value plane matched all 24 captured chunks but ran at 0.956× strided throughput including incremental writes. [Operator comparison](results/2026-11-22-gfx1151-hy4-persistent-latent-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the route-map scan ran at 1.46× the original construction rate and matched all 16 requests, but prefill throughput fell 0.30% and request latency rose 0.19%. [Paired comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a group-start scan matched 18 captured expert route maps and saved a median 4.60 μs per map. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json).
