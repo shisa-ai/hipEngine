@@ -33,9 +33,11 @@ found a long-context KL divergence of 0.146, above the 0.05 limit.
 
 In the [four-token head projection replay](results/2026-11-22-gfx1151-hy4-head-fourrows-screen.json),
 four-token tiles ran 7.88% faster than two-token tiles, including transfers,
-across 36 key and value projections
-from two 545-token prompts. Every output matched bit for bit. The result
-measures projection throughput, not request latency.
+across 36 key and value projections from two 545-token prompts. Every output
+matched bit for bit. In [public generation](results/2026-11-22-gfx1151-hy4-head-fourrows-ab.json),
+the four-token path won all four prefill and request timings at 545 input
+tokens, lowering request latency by 0.47%. Results at 65 input tokens were
+mixed. All 16 requests matched full logits and greedy tokens.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
