@@ -140,11 +140,12 @@ class Hy4Weights:
                 if is_registered(KernelKey(backend, layer, quant, variant)):
                     self._selected_tiles[qtype] = resolve(backend=backend, layer=layer, quant=quant, variant=variant)
                     break
-        decode_key = KernelKey(backend, "linear", "gguf_q4_k", "selected_wavecol_aligned_gemv_f32_f32_out")
-        self._decode_wavecol = (
-            resolve(backend=backend, layer=decode_key.layer, quant=decode_key.quant, variant=decode_key.variant)
-            if Q.Q4_K in self._selected_tiles and is_registered(decode_key) else None
-        )
+        self._decode_wavecol = None
+        if Q.Q4_K in self._selected_tiles:
+            for variant in ("selected_wavecol_uniform_gemv_f32_f32_out", "selected_wavecol_aligned_gemv_f32_f32_out"):
+                if is_registered(KernelKey(backend, "linear", "gguf_q4_k", variant)):
+                    self._decode_wavecol = resolve(backend=backend, layer="linear", quant="gguf_q4_k", variant=variant)
+                    break
         head_key = KernelKey(backend, "linear", "gguf_q8_0", "head_pairrows_f32")
         self._head_pairs = (resolve(backend=backend, layer=head_key.layer, quant=head_key.quant,
                                     variant=head_key.variant)

@@ -22,6 +22,9 @@ full-logit and task-quality equivalence were not tested.
 The [paired scalar-header comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-production.json)
 isolates that kernel change: 5.71% higher prefill throughput and 5.13% lower
 request latency at 321 and 577 input tokens, with exact logits and tokens.
+In a [separate paired decode comparison](results/2026-11-22-gfx1151-hy4-decode-uniform-production.json),
+scalar decode headers increased decode throughput by 2.03% and lowered
+request latency by 0.71% at 65 and 545 input tokens, with exact logits and tokens.
 
 At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).

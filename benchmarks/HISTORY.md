@@ -104,7 +104,12 @@ throughput rose 30.69–30.87% across roles; throughput including launch and
 readback rose 14.54–16.55% without tracing. In the [public decode comparison](results/2026-11-22-gfx1151-hy4-decode-uniform-ab.json),
 scalar headers raised decode throughput by 1.63% at 65 and 545 input tokens,
 winning all eight decode pairs. All 16 requests matched logits and greedy
-tokens. Overall request latency fell 0.55%.
+tokens. Overall request latency fell 0.55%. With [scalar headers selected by default](results/2026-11-22-gfx1151-hy4-decode-uniform-production.json),
+decode throughput rose 2.03% over aligned vector loads and request latency
+fell 0.71%. The scalar path won all eight decode pairs and seven of eight
+request pairs, with exact logits and greedy tokens in all 16 runs. The default
+trace confirmed scalar loads during decode and byte loads in the singleton
+prompt tail.
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for
 gate/up and 0.35% for down with identical outputs. In [public generation](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json),
