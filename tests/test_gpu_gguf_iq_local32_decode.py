@@ -25,7 +25,7 @@ from hipengine.kernels.backends import (
     load_backend_kernel_package,
 )
 from hipengine.kernels.hip_gfx1100.quant import gguf_iq_dense
-from hipengine.kernels.registry import KernelKey, is_registered
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
 
 FIXTURE = Path(__file__).parent / "fixtures/gguf_ud"
 
@@ -317,7 +317,8 @@ def test_matches_the_strict_gemv_on_real_rows(waves_shape):
     assert float(np.corrcoef(a.ravel(), c.ravel())[0, 1]) >= 0.9999
 
 
-def test_local32_dual_silu_is_bit_exact_with_singles_and_silu_mul():
+@pytest.mark.parametrize("n", (64, 17408))
+def test_local32_dual_silu_is_bit_exact_with_singles_and_silu_mul(n):
     """The fused gate/up dual is bit-identical to the unfused path.
 
     The reference runs the two local32 singles and the production
@@ -331,20 +332,17 @@ def test_local32_dual_silu_is_bit_exact_with_singles_and_silu_mul():
     from hipengine.kernels.hip_gfx1100.fused import silu_mul_separate_out_bf16
 
     entries = json.loads((FIXTURE / "real_rows.json").read_text())["entries"]
-    entry = next((e for e in entries if e["type"] == "IQ4_XS"), None)
-    if entry is None:
-        pytest.skip("no IQ4_XS fixture row")
+    entry = next((e for e in entries if e["type"] == "IQ4_XS"
+                  and (n == 64 or e["shape"][1] == 5120)), None)
+    assert entry is not None, f"missing IQ4_XS fixture for N={n}"
     with np.load(FIXTURE / "real_rows.npz") as data:
         source = data[entry["key"] + "_raw"]
         k = data[entry["key"] + "_f32"].shape[1]
-    if k % 256:
-        pytest.skip(f"IQ4_XS fixture K={k} is not block-aligned")
-    # Two independent weight matrices from the same real rows (the dual's
-    # arithmetic does not depend on the weights being distinct).
+    assert k % 256 == 0
+    # Expand two different real rows into both projection matrices.
     rng = np.random.default_rng(23)
-    wa = np.ascontiguousarray(source[rng.integers(0, len(source), 64) % len(source)])
-    wb = np.ascontiguousarray(source[rng.integers(0, len(source), 64) % len(source)])
-    n = len(wa)
+    wa = np.ascontiguousarray(source[rng.integers(0, len(source), n)])
+    wb = np.ascontiguousarray(source[rng.integers(0, len(source), n)])
 
     x = bf16(rng.normal(0, 0.1, (1, k)))
     got = np.zeros((1, n), dtype=np.uint16)
@@ -364,9 +362,10 @@ def test_local32_dual_silu_is_bit_exact_with_singles_and_silu_mul():
         gguf_iq_dense.launch_local32(x_b.ptr, wa_b.ptr, ga_b.ptr, 1, k, n)
         gguf_iq_dense.launch_local32(x_b.ptr, wb_b.ptr, ub_b.ptr, 1, k, n)
         silu_mul_separate_out_bf16(ga_b.ptr, ub_b.ptr, r_b.ptr, 1, n)
-        # fused dual + SiLU
-        gguf_iq_dense.launch_local32_dual_silu(
-            x_b.ptr, wa_b.ptr, wb_b.ptr, o_b.ptr, 1, k, n)
+        load_backend_kernel_package("hip_gfx1151")
+        pair = resolve(backend="hip_gfx1151", layer="linear_pair_silu",
+                       quant="gguf_iq4_xs", variant="local32_pair_silu_bf16_bf16_out")
+        pair(x_b.ptr, wa_b.ptr, wb_b.ptr, o_b.ptr, 1, k, n)
         copy_device_to_host(host_array_ptr(ref), r_b, ref.nbytes)
         copy_device_to_host(host_array_ptr(got), o_b, got.nbytes)
     finally:

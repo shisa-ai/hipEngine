@@ -34,6 +34,16 @@ control)** in a separate 32-output bracket. Median request time fell from
 speculation matched plain greedy IDs on all 18 prompts in a separate
 1,290-token check. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-f16-staging.json).
 
+## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
+
+For one uncached HTTP request with BF16 KV and 128 greedy outputs, the
+four-column IQ4_XS gate/up kernel reduced post-prefill time by **0.60–0.65%**
+in the 512- and 2,049-token prompt comparison. Whole-request time fell by
+0.54% and 0.42%, respectively, versus the faster neighboring control. All
+outputs matched the reference, and short budget-three throughput stayed
+within the control range. A separate trace confirmed that the ordinary
+server selects the new kernel. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-scalar-pair.json).
+
 ## Qwen3.8-27B UD-Q4_K_M speculative decode — Radeon 8060S desktop
 
 With one uncached request at a time and BF16 KV, the four-wave Q5 verifier

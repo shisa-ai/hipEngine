@@ -2215,6 +2215,40 @@ def test_gfx1151_fixed_norm_residual_policies_are_exact() -> None:
             )
 
 
+@pytest.mark.parametrize(
+    ("backend", "k", "n", "expected"),
+    [
+        ("hip_gfx1151", 5120, 17408, "col4"),
+        ("hip_gfx1151", 5120, 17416, "base"),
+        ("hip_gfx1151", 5376, 17408, "base"),
+        ("hip_gfx1100", 5120, 17408, "base"),
+    ],
+)
+def test_iq4_xs_scalar_pair_selects_backend_tile(monkeypatch, backend, k, n, expected):
+    from hipengine.kernels.hip_gfx1100.quant import gguf_iq_dense
+
+    calls = []
+
+    class Export:
+        def __init__(self, name):
+            self.name = name
+
+        def __call__(self, x, a, b, out, rows, k, n, waves, stream):
+            calls.append((self.name, rows, k, n, waves, stream.value))
+            return 0
+
+    monkeypatch.setattr(gguf_iq_dense, "_LOCAL32_DUAL_HANDLES", {})
+    library = SimpleNamespace(
+        hipengine_gguf_iq4_xs_local32_dual_silu=Export("base"),
+        hipengine_gguf_iq4_xs_local32_dual_silu_col4=Export("col4"),
+    )
+    register_gfx1151_kernels()
+    pair = resolve(backend=backend, layer="linear_pair_silu", quant="gguf_iq4_xs",
+                   variant="local32_pair_silu_bf16_bf16_out")
+    pair(20, 21, 22, 23, 1, k, n, stream=31, library=library)
+    assert calls == [(expected, 1, k, n, 2, 31)]
+
+
 def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
     register_qwen35_rmsnorm_kernels()
     register_gfx1151_kernels()

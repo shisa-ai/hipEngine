@@ -168,7 +168,7 @@ def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
 def launch_local32_dual_silu(x_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr,
                              rows, in_features, out_features, *,
                              quant='gguf_iq4_xs', output='bf16', stream=0,
-                             library=None, runtime=None):
+                             library=None, runtime=None, prefer_col4=False):
     """Launch the fused IQ4_XS gate/up dual local32 + SiLU decode GEMV.
 
     Bit-exact with the unfused single/single/silu_mul path: the per-column
@@ -187,16 +187,16 @@ def launch_local32_dual_silu(x_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr,
     if not all((x_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr)):
         raise ValueError('local32 dense IQ decode pointers must be nonzero')
     library = library or _default_library()
-    key = id(library)
+    col4 = prefer_col4 and (in_features, out_features) == (5120, 17408)
+    key = (id(library), col4)
     fn = _LOCAL32_DUAL_HANDLES.get(key)
     if fn is None:
-        fn = library.hipengine_gguf_iq4_xs_local32_dual_silu
+        fn = (library.hipengine_gguf_iq4_xs_local32_dual_silu_col4 if col4
+              else library.hipengine_gguf_iq4_xs_local32_dual_silu)
         fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 4 + [ctypes.c_void_p]
         fn.restype = ctypes.c_int
         _LOCAL32_DUAL_HANDLES[key] = fn
-    waves = 4 if out_features < 8192 else 2
-    while waves > 1 and in_features // 256 < 4 * waves:
-        waves //= 2
+    waves = _local32_waves(in_features, out_features)
     err = fn(ctypes.c_void_p(x_ptr), ctypes.c_void_p(qweight_a_ptr),
              ctypes.c_void_p(qweight_b_ptr), ctypes.c_void_p(out_ptr),
              rows, in_features, out_features, waves,

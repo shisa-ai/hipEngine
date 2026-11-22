@@ -517,13 +517,12 @@ void gguf_iq4_xs_local32_gemv_kernel(
 // buffers and computes 1/(1+expf(-g))*g*u in f32), so the fused owner is
 // bit-exact with it: same per-column accumulation as the single, same
 // rounding boundaries, same SiLU arithmetic.
-template<int WAVES>
+template<int WAVES, int COLS = GGUF_IQ_LOCAL32_COLS>
 __global__ __launch_bounds__(32 * WAVES, 16 / WAVES > 0 ? 16 / WAVES : 1)
 void gguf_iq4_xs_local32_dual_silu_kernel(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ wa,
     const uint8_t* __restrict__ wb, uint16_t* __restrict__ out,
     int64_t K, int64_t N) {
-    constexpr int COLS = GGUF_IQ_LOCAL32_COLS;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -775,6 +774,18 @@ extern "C" int hipengine_gguf_iq4_xs_local32_dual_silu(const void* x,
         default:
             return int(hipErrorInvalidValue);
     }
+}
+
+// Same accumulator order, only half as many output columns per block.
+extern "C" int hipengine_gguf_iq4_xs_local32_dual_silu_col4(const void* x,
+    const void* wa, const void* wb, void* out, int64_t rows,
+    int64_t K, int64_t N, int waves, void* stream) {
+    if (!x || !wa || !wb || !out || rows != 1 || K <= 0 || K % 256 || N <= 0 || N % 8 || waves != 2)
+        return int(hipErrorInvalidValue);
+    gguf_iq4_xs_local32_dual_silu_kernel<2, 4><<<dim3(unsigned(N / 4)), 64, 0, (hipStream_t)stream>>>(
+        (const uint16_t*)x, (const uint8_t*)wa, (const uint8_t*)wb,
+        (uint16_t*)out, K, N);
+    return int(hipGetLastError());
 }
 
 // Local32 decode GEMV for the split/scale IQ quants (decode lever 2b):

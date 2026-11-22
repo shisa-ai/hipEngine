@@ -39,6 +39,7 @@ from hipengine.kernels.hip_gfx1100.linear_attn.gdn import (
 from hipengine.kernels.hip_gfx1100.moe.router import (
     qwen35_router_logits_bf16_f32w,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_dense import launch_local32_dual_silu
 from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
     gguf_q8_0_t16_wmma_prefill_auto_4wave_bf16_bf16_out,
     gguf_q8_0_t16_wmma_prefill_auto_4wave_f16w_bf16_bf16_out,
@@ -1688,6 +1689,11 @@ _GFX1151_ALIAS_EXCLUSIONS = frozenset(
     }
 )
 _GFX1151_OVERRIDES = {
+    (
+        "linear_pair_silu",
+        "gguf_iq4_xs",
+        "local32_pair_silu_bf16_bf16_out",
+    ): partial(launch_local32_dual_silu, prefer_col4=True),
     # Source-faithful Vulkan DMMV output-row reuse, adapted without Vulkan's
     # rejected wave64/local64 geometry: one retained local256 block owns two
     # adjacent F16 columns, shares the BF16 activation load/conversion, and
