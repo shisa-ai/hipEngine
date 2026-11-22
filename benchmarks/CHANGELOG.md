@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: packing latent attention values once per chunk preserved all 24 outputs bit for bit but ran at 0.962× strided throughput including the copy. [Operator screen](results/2026-11-22-gfx1151-hy4-packed-latent-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: prefill expert route reuse removed 82–697 uploads per request and matched logits and greedy tokens in all 16 requests, but reduced prefill throughput by 0.18%. Prefill stays unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-prefill-route-reuse-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: after activation scratch reuse, a 512-token trace attributed 8.95 s to paired Q4_K expert kernels. A separate host profile measured 5.67 s for attention and 2.75 s for expert activation. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-activation-profile.json).
