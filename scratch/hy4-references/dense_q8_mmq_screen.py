@@ -91,7 +91,7 @@ def screen(w, name, x, original, library):
                            speedup={a: median(samples['fp32']) / median(samples[a]) for a in ARMS})
 
 
-def main():
+def main(*, screen_projection=screen, build_library=mmq.build_gguf_q8_0_mmq_prefill):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('model', 'reference', 'output'):
         parser.add_argument(name, type=Path)
@@ -100,7 +100,7 @@ def main():
     cases = [c for c in ref['cases'] if len(c['tokens']) == 129]
     assert len(cases) == 2
     with hip_target_arch_environment('gfx1151'):
-        library = mmq.build_gguf_q8_0_mmq_prefill()
+        library = build_library()
 
     depth = None
     results = []
@@ -127,7 +127,7 @@ def main():
                     return original(w, name, x, indices)
                 assert (depth, name) not in seen
                 seen.add((depth, name))
-                control, row = screen(w, name, x, original, library)
+                control, row = screen_projection(w, name, x, original, library)
                 results.append(dict(case=case['id'], depth=depth, **row))
                 print(case['id'], depth, name, row['speedup'], flush=True)
                 return control

@@ -349,6 +349,10 @@ projection, including packing and readback. All 12 cases improved; this is
 not a request-level speedup. In a [public A/B](results/2026-11-21-gfx1151-hy4-qb-mmq-ab-diagnostic.json)
 across four 129- and 513-token cases, the tiled path delivered 0.32% lower
 prefill throughput. The default is unchanged.
+A later [dense pipeline replay](results/2026-11-22-gfx1151-hy4-dense-q8-pipeline-screen.json)
+measured 23.12% higher staged throughput for checked full-row addressing and
+10.78% lower throughput for eight-row tiling. Both matched all 48 outputs
+bit for bit. The replay measured projection time, not full requests.
 
 ## Qwen3.8 27B UD prefill experiments on Radeon 8060S
 
