@@ -352,7 +352,9 @@ prefill throughput. The default is unchanged.
 A later [dense pipeline replay](results/2026-11-22-gfx1151-hy4-dense-q8-pipeline-screen.json)
 measured 23.12% higher staged throughput for checked full-row addressing and
 10.78% lower throughput for eight-row tiling. Both matched all 48 outputs
-bit for bit. The replay measured projection time, not full requests.
+bit for bit. In [public generation](results/2026-11-22-gfx1151-hy4-dense-q8-checked-ab.json),
+the checked kernel improved prefill by 3.41% and reduced request latency by
+3.15% at 321 and 577 input tokens, with exact outputs in all 16 requests.
 
 ## Qwen3.8 27B UD prefill experiments on Radeon 8060S
 

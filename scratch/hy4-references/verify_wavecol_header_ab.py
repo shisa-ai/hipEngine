@@ -11,7 +11,7 @@ PHASES = ('prefill_s', 'decode_s', 'wall_s')
 
 def verify(run, reference, *, engine='hy4-expert-header-ab',
            reference_engine='hy4-expert-pair-map-ab', control_arm='repeat', arms=ARMS,
-           depths=(65, 545), repeats=2, outputs=33):
+           depths=(65, 545), repeats=2, outputs=33, verify_dispatch=None):
     assert run['engine'] == engine
     assert reference['engine'] == reference_engine
     baseline, candidate = arms
@@ -35,17 +35,22 @@ def verify(run, reference, *, engine='hy4-expert-header-ab',
             assert all(r[field] == controls[0][field] for r in rows + controls), (name, field)
         for field in ('prefill_logits_sha256', 'logits_sha256'):
             assert len(bytes.fromhex(rows[0][field])) == 32
-        chains = 41 * (depth // 32)
-        counts = {'gate_up': 2 * chains, 'down': chains}
+        if verify_dispatch is None:
+            chains = 41 * (depth // 32)
+            counts = {'gate_up': 2 * chains, 'down': chains}
+            for row in rows:
+                assert row['paired_kernel'] == row['arm'] and row['paired_launches'] == counts
+            dispatch = dict(paired_launches=counts)
+        else:
+            dispatch = verify_dispatch(rows, depth, outputs)
         for row in rows:
-            assert row['prefill_rows'] == 32 and row['paired_kernel'] == row['arm']
-            assert row['paired_launches'] == counts
+            assert row['prefill_rows'] == 32
             assert all(isfinite(row[f]) and row[f] > 0 for f in PHASES)
             assert isclose(row['wall_s'], row['prefill_s'] + row['decode_s'], rel_tol=1e-9)
             assert isclose(row['prefill_tok_s'], depth / row['prefill_s'], rel_tol=1e-9)
             assert isclose(row['decode_tok_s'], (outputs - 1) / row['decode_s'], rel_tol=1e-9)
         pairs = [{r['arm']: r for r in rows if r['repeat'] == i} for i in range(repeats)]
-        result = dict(case=name, depth=depth, paired_launches=counts)
+        result = dict(case=name, depth=depth, **dispatch)
         for field in PHASES:
             times = {arm: median(pair[arm][field] for pair in pairs) for arm in arms}
             result[field] = dict(medians=times, speedup=times[baseline] / times[candidate],
