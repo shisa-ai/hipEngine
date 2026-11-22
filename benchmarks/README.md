@@ -63,6 +63,11 @@ across four 65- and 129-token cases, from 11.86–14.13 to 14.02–15.82 tok/s.
 All full-logit hashes and greedy IDs matched. Decode uses the same kernel
 in both arms; its timing differences do not measure a decode optimization.
 [Paired expert projection timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
+A [workgroup-size comparison](results/2026-11-22-gfx1151-hy4-expert-workgroup.json)
+matched all 36 projection outputs bit for bit. Compared with 128 threads,
+64 threads raised gate/up throughput by 0.35% but lowered down-projection
+throughput by 0.42%, including transfers. The 256-thread version slowed
+both projections. Production keeps 128 threads.
 A [single gate/up launch](results/2026-11-22-gfx1151-hy4-dual-pairrows.json)
 removed 82–697 launches per prompt and preserved logits, but the registered
 candidate reduced prefill throughput by 0.22% and increased request latency

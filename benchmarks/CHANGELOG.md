@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 64-thread paired expert workgroups changed gate/up and down throughput by +0.35% and −0.42%, respectively; 256 threads slowed both. All 36 outputs matched; the default stays at 128 threads. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-workgroup.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the registered single-launch gate/up candidate removed 82–697 launches per prompt and matched all 16 requests bit for bit, but prefill throughput fell 0.22%. Production keeps separate launches. [Paired comparison](results/2026-11-22-gfx1151-hy4-dual-pairrows.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: implicit single-token head indexing removed 84 uploads per decode step and improved decode throughput by 1.33% in the 65-token follow-up. All 40 requests across both runs matched the prior logits and greedy tokens. [Paired timings and trace](results/2026-11-22-gfx1151-hy4-singleton-heads.json).
