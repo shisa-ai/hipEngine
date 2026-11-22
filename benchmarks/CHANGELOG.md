@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: native CPU activation ran 5.66× as fast inside generation and matched all 16 requests, but prefill throughput fell 0.42% and request latency rose 0.52%. [Paired comparison](results/2026-11-22-gfx1151-hy4-native-activation-ab.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: native CPU pointwise fusion with NumPy exponential ran expert activation at 5.84× the existing operator throughput, with bitwise parity on 18 operand sets. [Operator comparison](results/2026-11-22-gfx1151-hy4-native-activation-screen.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusing the prefill residual buffer matched all 16 requests but cut prefill throughput by 2.38% and raised request latency by 1.61%. [Paired comparison](results/2026-11-22-gfx1151-hy4-prefill-residual.json).

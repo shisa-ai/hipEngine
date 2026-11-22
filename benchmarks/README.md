@@ -112,7 +112,10 @@ fastest tile ran at 0.996× the current activation throughput. A [native CPU
 screen](results/2026-11-22-gfx1151-hy4-native-activation-screen.json) kept
 NumPy's exponential and fused the surrounding operations. The activation ran
 **5.84× faster** on 18 captured operand sets with bit-identical results. This
-is operator throughput, not an end-to-end speedup.
+is operator throughput, not an end-to-end speedup. In [public generation](results/2026-11-22-gfx1151-hy4-native-activation-ab.json),
+activation ran 5.66× as fast and all 16 requests matched baseline logits and
+greedy tokens. Prefill throughput fell 0.42% and request latency rose 0.52%.
+Production keeps the NumPy path.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
