@@ -9,9 +9,11 @@ ARMS = ('bytes', 'words')
 PHASES = ('prefill_s', 'decode_s', 'wall_s')
 
 
-def verify(run, reference):
-    assert run['engine'] == 'hy4-expert-header-ab'
-    assert reference['engine'] == 'hy4-expert-pair-map-ab'
+def verify(run, reference, *, engine='hy4-expert-header-ab',
+           reference_engine='hy4-expert-pair-map-ab', control_arm='repeat', arms=ARMS):
+    assert run['engine'] == engine
+    assert reference['engine'] == reference_engine
+    baseline, candidate = arms
     assert run['status'] == reference['status'] == 'complete'
     for key in ('host', 'backend', 'kernel', 'hipcc', 'quant', 'kv', 'context', 'concurrency',
                 'model_shards', 'environment', 'prompt_fixture_sha256', 'cases', 'outputs', 'warmup'):
@@ -23,10 +25,10 @@ def verify(run, reference):
         name, depth = case['id'], len(case['tokens'])
         assert depth in (65, 545)
         rows = [r for r in run['rows'] if r['case'] == name]
-        controls = [r for r in reference['rows'] if r['case'] == name and r['arm'] == 'repeat']
+        controls = [r for r in reference['rows'] if r['case'] == name and r['arm'] == control_arm]
         assert len(controls) == 2 and len(controls[0]['output_ids']) == 33
         assert [(r['arm'], r['repeat']) for r in rows] == [
-            ('bytes', 0), ('words', 0), ('words', 1), ('bytes', 1)]
+            (baseline, 0), (candidate, 0), (candidate, 1), (baseline, 1)]
         for field in ('output_ids', 'prefill_logits_sha256', 'logits_sha256', 'prefill_rows',
                       'dense_tiles', 'selected_tiles', 'selected_codecs'):
             assert all(r[field] == controls[0][field] for r in rows + controls), (name, field)
@@ -44,9 +46,9 @@ def verify(run, reference):
         pairs = [{r['arm']: r for r in rows if r['repeat'] == i} for i in range(2)]
         result = dict(case=name, depth=depth, paired_launches=counts)
         for field in PHASES:
-            times = {arm: median(pair[arm][field] for pair in pairs) for arm in ARMS}
-            result[field] = dict(medians=times, speedup=times['bytes'] / times['words'],
-                                 paired_speedup=[p['bytes'][field] / p['words'][field] for p in pairs])
+            times = {arm: median(pair[arm][field] for pair in pairs) for arm in arms}
+            result[field] = dict(medians=times, speedup=times[baseline] / times[candidate],
+                                 paired_speedup=[p[baseline][field] / p[candidate][field] for p in pairs])
         cases.append(result)
 
     def reduce(group):

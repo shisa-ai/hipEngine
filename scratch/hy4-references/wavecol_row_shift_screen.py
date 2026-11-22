@@ -38,12 +38,8 @@ def shift_source(parent):
     return result.replace(name, name + '_shift')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for key in ('model', 'reference', 'output'):
-        parser.add_argument(key, type=Path)
-    args = parser.parse_args()
-    path = args.output.resolve().with_name('q4_k_row_shift.hip')
+def build_shift(directory):
+    path = directory / 'q4_k_row_shift.hip'
     source = shift_source(header.SOURCE.read_text())
     if path.exists():
         assert path.read_text() == source
@@ -52,7 +48,15 @@ def main():
             f.write(source)
     lib = build_hip(sources=[path], family='hy4_q4_k_row_shift_diagnostic', profile='decode',
                     target_arch='gfx1151', output_name='hy4_q4_k_row_shift.so')
-    fn = header.bind(lib, '_shift')
+    return header.bind(lib, '_shift')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ('model', 'reference', 'output'):
+        parser.add_argument(key, type=Path)
+    args = parser.parse_args()
+    fn = build_shift(args.output.resolve().parent)
     # Reuse identical staging, timing, and parity checks from the header screen.
     # Its sample keys `bytes` and `words` denote divide and shift here; both read aligned words.
     with patch.multiple(replay, measure=partial(header.measure, launch_words=fn),

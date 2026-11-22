@@ -16,17 +16,17 @@ from wavecol_header_screen import ARMS, bind, build_words
 ENGINE = 'hy4-expert-header-ab'
 
 
-def main():
+def main(*, engine=ENGINE, arms=ARMS, build_candidate=build_words):
     native = bench.native
     stage = Hy4Weights._stage_expert_routes
 
     @contextmanager
     def native_ab(args):
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        words = build_words(args.output.resolve().parent)
+        candidate = build_candidate(args.output.resolve().parent)
         with native(SimpleNamespace(**{**vars(args), 'engine': 'hipengine'})) as generate:
             def call(tokens, outputs, arm):
-                assert arm in ARMS
+                assert arm in arms
                 launches = Counter()
                 digest = sha256()
                 first = None
@@ -38,7 +38,7 @@ def main():
                     if launch is not w._pair_rows:
                         return launch, opts
                     assert codec == Q.Q4_K and ids.ndim == 2 and len(ids) > 1 and ids.shape[1] > 1
-                    fn = words if arm == 'words' else bind(w._libraries[codec])
+                    fn = candidate if arm == arms[1] else bind(w._libraries[codec])
 
                     def issue(x, routes, weight, out, x_rows, rows, experts, k, n, *,
                               pair_count, runtime, library):
@@ -76,7 +76,7 @@ def main():
 
             yield call
 
-    with patch.dict(bench.AB_ARMS, {ENGINE: ARMS}), patch.object(bench, 'native', native_ab):
+    with patch.dict(bench.AB_ARMS, {engine: arms}), patch.object(bench, 'native', native_ab):
         bench.main()
 
 
