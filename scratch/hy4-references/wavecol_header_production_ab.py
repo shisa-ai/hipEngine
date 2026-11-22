@@ -1,4 +1,4 @@
-"""Compare the registered Hy4 paired kernel against the previous byte-load binary."""
+"""Compare the registered Hy4 paired kernel against a previous binary."""
 from contextlib import contextmanager
 from hashlib import sha256
 from types import SimpleNamespace
@@ -19,14 +19,14 @@ ENGINE = 'hy4-expert-header-ab'
 PARENT = '5a0657f49b33cadc3e0ab94b755f573f03c9a997'
 
 
-def main():
+def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT):
     native, stage = bench.native, Hy4Weights._stage_expert_routes
 
     @contextmanager
     def native_ab(args):
         path = args.output.resolve().parent / 'q4_k_parent.hip'
         source = SOURCE.relative_to(bench.ROOT).as_posix()
-        data = subprocess.check_output(['git', 'show', f'{PARENT}:{source}'], cwd=bench.ROOT)
+        data = subprocess.check_output(['git', 'show', f'{parent_revision}:{source}'], cwd=bench.ROOT)
         if path.exists():
             assert path.read_bytes() == data
         else:
@@ -35,7 +35,7 @@ def main():
                            target_arch='gfx1151', output_name='hy4_q4_k_parent.so')
         with native(SimpleNamespace(**{**vars(args), 'engine': 'hipengine'})) as generate:
             def call(tokens, outputs, arm):
-                assert arm in ARMS
+                assert arm in arms
                 gate_up = down = projections = 0
                 digest, first = sha256(), None
                 logits = Hy4Session._logits
@@ -57,7 +57,7 @@ def main():
                             assert x_rows == len(ids)
                             gate_up += 1
                         launch(x, routes, weight, out, x_rows, rows, experts, k, n, pair_count=pair_count,
-                               runtime=runtime, library=parent if arm == 'bytes' else library)
+                               runtime=runtime, library=parent if arm == arms[0] else library)
 
                     return issue, opts
 
@@ -82,7 +82,7 @@ def main():
 
             yield call
 
-    with patch.dict(bench.AB_ARMS, {ENGINE: ARMS}), patch.object(bench, 'native', native_ab):
+    with patch.dict(bench.AB_ARMS, {engine: arms}), patch.object(bench, 'native', native_ab):
         bench.main()
 
 

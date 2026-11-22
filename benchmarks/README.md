@@ -20,7 +20,10 @@ full-logit and task-quality equivalence were not tested.
 
 [Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-aligned-same-file-p512.json).
 The [paired aligned-load benchmark](results/2026-11-22-gfx1151-hy4-expert-header-production.json)
-isolates that kernel change from the other changes between sessions.
+isolates that kernel change from the other changes between sessions. A later
+[paired row-indexing benchmark](results/2026-11-22-gfx1151-hy4-expert-row-shift-production.json)
+measured 0.92% higher prefill throughput at 65 and 545 input tokens, with
+identical logits and greedy tokens in all 16 requests.
 
 At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).

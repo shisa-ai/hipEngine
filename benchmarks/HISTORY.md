@@ -96,7 +96,10 @@ All 16 requests matched logits and greedy tokens, but results at 545 tokens
 varied with run order. On [held-out requests](results/2026-11-22-gfx1151-hy4-expert-row-shift-heldout.json),
 shift-based indexing raised prefill throughput by 0.33% across four cases and
 won all eight 577-token pairs in both run orders. All 32 requests matched
-saved logits and greedy tokens. These comparisons did not change production.
+saved logits and greedy tokens. The [production comparison](results/2026-11-22-gfx1151-hy4-expert-row-shift-production.json)
+raised prefill throughput by 0.92% and lowered request latency by 0.53% at 65
+and 545 input tokens. All 16 requests matched exactly, and the default trace
+confirmed the shift for aligned, power-of-two fanout. Other shapes use division.
 A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
 matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
 the scan built maps at 1.46× the original rate, but prefill throughput fell

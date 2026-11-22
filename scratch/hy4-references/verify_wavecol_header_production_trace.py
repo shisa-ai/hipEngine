@@ -9,7 +9,7 @@ from statistics import median
 KERNEL = 'gguf_q4_k_selected_wavecol_pairrows_f32_kernel'
 
 
-def verify(run, reference, trace):
+def verify(run, reference, trace, *, shift=False):
     assert run['engine'] == 'hipengine' and run['status'] == 'complete'
     assert run['power_at_start'] == run['power_at_end'] == reference['power_at_start']
     for key in ('host', 'backend', 'kernel', 'hipcc', 'quant', 'kv', 'context', 'concurrency',
@@ -32,7 +32,9 @@ def verify(run, reference, trace):
         name = event['Kernel_Name']
         if KERNEL not in name:
             continue
-        assert re.search(rf'{KERNEL}<\s*(?:true|1)\s*>\s*\(', name), name
+        true = r'(?:true|1)'
+        tags = rf'{true}\s*,\s*{true}' if shift else true
+        assert re.search(rf'{KERNEL}<\s*{tags}\s*>\s*\(', name), name
         assert [int(event[f'Workgroup_Size_{axis}']) for axis in 'XYZ'] == [128, 1, 1]
         ns = int(event['End_Timestamp']) - int(event['Start_Timestamp'])
         assert ns > 0
@@ -52,7 +54,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('run', 'reference', 'trace'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--shift', action='store_true', help='require the aligned shift specialization')
     args = parser.parse_args()
     with args.trace.open(newline='') as f:
-        result = verify(json.loads(args.run.read_bytes()), json.loads(args.reference.read_bytes()), csv.DictReader(f))
+        result = verify(json.loads(args.run.read_bytes()), json.loads(args.reference.read_bytes()),
+                        csv.DictReader(f), shift=args.shift)
     print(json.dumps(result, indent=2, allow_nan=False))

@@ -17,8 +17,8 @@ from tests._gguf_synthetic_weights import make_q4_k_weight, make_q8_0_weight
 
 
 @pytest.mark.parametrize('weight_offset', (0, 1))
-@pytest.mark.parametrize('x_rows', (1, 4, 8))
-def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows, weight_offset):
+@pytest.mark.parametrize('fanout', (1, 2, 3, 8))
+def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, weight_offset):
     try:
         ctypes.CDLL('libamdhip64.so')
     except OSError as exc:
@@ -33,8 +33,13 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows, w
     rt = get_hip_runtime()
     n, k = 13, 768
     raw = make_q4_k_weight(4 * n, k).reshape(4, n, -1)
-    ids = np.array([3, 1, 3, 0, 3, 1, 2, 2], dtype=np.int64)
-    pairs = np.array([[3, 0, 2], [0, 3, -1], [3, 4, -1], [1, 1, 5], [2, 6, 7]], dtype=np.int32)
+    ids = np.tile(np.array([3, 1, 3, 0, 3, 1, 2, 2], dtype=np.int64), 3)
+    entries = np.array([[3, 0, 2], [0, 3, -1], [3, 4, -1], [1, 1, 5], [2, 6, 7]], dtype=np.int32)
+    pairs = np.tile(entries, (3, 1))
+    for block, offset in zip(np.split(pairs, 3), (0, 8, 16), strict=True):
+        routes = block[:, 1:]
+        routes[routes >= 0] += offset
+    x_rows = len(ids) // fanout
     x = np.random.default_rng(589).standard_normal((x_rows, k), dtype=np.float32)
     out = np.empty((len(ids), n), dtype=np.float32)
     ref = np.empty_like(out)
