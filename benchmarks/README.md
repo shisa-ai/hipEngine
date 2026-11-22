@@ -34,6 +34,16 @@ control)** in a separate 32-output bracket. Median request time fell from
 speculation matched plain greedy IDs on all 18 prompts in a separate
 1,290-token check. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-f16-staging.json).
 
+## Qwen3.8-27B UD-Q4_K_M speculative decode — Radeon 8060S desktop
+
+With one uncached request at a time and BF16 KV, the four-wave Q5 verifier
+load changes raised short budget-three throughput from **17.96 to 18.19
+output tok/s (+1.27% versus the faster control)**. The short suite used 18
+prompts of 39–71 tokens with up to 64 greedy outputs. All outputs matched
+plain decode and both controls. Speculation also matched plain decode on
+all 18 prompts at each padded length, but was slower end to end at 1,290
+and 4,096 prompt tokens with a 32-output cap. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-verifier-loads.json).
+
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
 A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),

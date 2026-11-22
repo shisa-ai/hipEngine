@@ -920,6 +920,22 @@ _GGUF_Q5_T16_ROWTILE_COL8_SHAPES = frozenset(
         (5_120, 17_408),
     }
 )
+# (rows, K, N) -> whether to combine the quant-byte loads. Only the
+# single-request native target uses these exact four-wave specializations.
+_GGUF_Q5_T16_VERIFIER_WAVE_METADATA = {
+    (2, 5_120, 1_024): False,
+    (2, 5_120, 6_144): False,
+    (2, 5_120, 10_240): True,
+    (2, 5_120, 12_288): True,
+    (2, 6_144, 5_120): True,
+    (4, 5_120, 1_024): True,
+    (4, 5_120, 6_144): True,
+    (4, 5_120, 10_240): True,
+    (4, 5_120, 12_288): True,
+    (4, 5_120, 17_408): True,
+    (4, 6_144, 5_120): True,
+    (4, 17_408, 5_120): False,
+}
 
 
 # Qwen3.8-27B P5 exact serial-c1 output subdivisions. Full-attention K/V

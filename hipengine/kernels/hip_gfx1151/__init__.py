@@ -14,6 +14,7 @@ import sys
 from functools import partial
 from importlib import import_module
 
+from hipengine.core.specdec2_scope import single_native_verifier_enabled
 from hipengine.kernels.backends import (
     backend_package_capability_from_module,
     hip_target_arch_for_backend,
@@ -101,6 +102,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     gguf_q4_k_t16_dense_dual_local32_silu_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out,
+    gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out,
 )
 from hipengine.kernels.registry import (
     KernelKey,
@@ -928,11 +930,18 @@ def _gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out(
     out_features: int,
     **kwargs,
 ) -> None:
+    shape = (int(in_features), int(out_features))
+    col8 = shape in _capability("_GGUF_Q5_T16_ROWTILE_COL8_SHAPES")
+    if single_native_verifier_enabled():
+        packed = _capability("_GGUF_Q5_T16_VERIFIER_WAVE_METADATA").get((rows, *shape))
+        if packed is not None:
+            return gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
+                x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,
+                columns=8 if col8 else 4, packed=packed, **kwargs,
+            )
     fn = (
         gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out
-        if (int(in_features), int(out_features))
-        in _capability("_GGUF_Q5_T16_ROWTILE_COL8_SHAPES")
-        else gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out
+        if col8 else gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out
     )
     fn(
         x_ptr,

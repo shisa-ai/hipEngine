@@ -1682,6 +1682,35 @@ def test_gfx1151_backend_overrides_q5_rowtile_with_scoped_col8_wrapper(
     assert calls == ["col8", "col4"] + ["col8"] * 8 + ["col4", "col4"]
 
 
+def test_q5_rowtile_uses_measured_loads_only_in_single_verifier(monkeypatch):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+
+    calls = []
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out",
+                        lambda *a, **kw: calls.append("parent8"))
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out",
+                        lambda *a, **kw: calls.append("parent4"))
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out",
+                        lambda *a, **kw: calls.append((kw["columns"], kw["packed"], kw["stream"])))
+    launch = gfx1151_backend._gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out
+    launch(1, 2, 3, 4, 5_120, 17_408)
+    with single_native_verifier_session(True):
+        launch(1, 2, 3, 4, 5_120, 17_408, stream=42)
+        launch(1, 2, 3, 4, 17_408, 5_120, stream=7)
+        launch(1, 2, 3, 2, 5_120, 1_024, stream=3)
+        launch(1, 2, 3, 2, 5_120, 17_408)
+        launch(1, 2, 3, 2, 17_408, 5_120)
+        launch(1, 2, 3, 3, 5_120, 6_144)
+        launch(1, 2, 3, 4, 2_048, 1_024)
+        with single_native_verifier_session(False):
+            launch(1, 2, 3, 4, 5_120, 17_408)
+    launch(1, 2, 3, 4, 5_120, 17_408)
+    assert calls == [
+        "parent8", (8, True, 42), (8, False, 7), (4, False, 3),
+        "parent8", "parent8", "parent4", "parent4", "parent8", "parent8",
+    ]
+
+
 def test_gfx1151_backend_declares_generation2_physical_widths() -> None:
     assert _capability("GGUF_SHARED_SLOT_AR_PHYSICAL_WIDTHS") == (1, 2, 3, 4, 5, 6, 7, 8)
     assert backend_package_capability(

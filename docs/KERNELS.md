@@ -304,9 +304,12 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 `linear/gguf_q5_k_t16_v1/t16_gemv_rowtile_bf16_bf16_out` keeps the four-wave
 WG128 implementation separately registered from
 `t16_gemv_rowtile_single_wave_bf16_bf16_out`. Grouped/direct parity comparisons
-use the four-wave reference; gfx1151's rowtile wrapper also uses it outside its
-col8 shape set within the backend's admitted row bands. The single-wave
-production capability does not replace or rebind that reference.
+use the four-wave reference. On gfx1151, the rowtile wrapper keeps its
+shape-based col4/col8 selection and can use wave-uniform metadata or packed
+quant loads for two- and four-row native single-request verification. Other
+calls use the incumbent loads. All four-wave variants preserve accumulation
+and reduction order; the separate single-wave capability does not rebind
+this reference.
 
 ### Laguna
 

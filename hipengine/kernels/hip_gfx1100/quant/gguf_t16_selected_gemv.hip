@@ -3469,7 +3469,10 @@ void q4_k_t16_dense_rowtile_residual_gemv_kernel(
 // per-thread K sequence, wave32 tree, and ordered wave-0..3 reduction match the
 // one-expert direct producer. Four- or eight-column groups reuse decoded
 // weights across rows 2-8 without changing any row's accumulation order.
-template <typename scalar_t, int ROW_TILE, int TILE_COLS>
+enum class Q5RowtileLoads { Parent, WaveMetadata, Packed };
+
+template <typename scalar_t, int ROW_TILE, int TILE_COLS,
+          Q5RowtileLoads LOADS = Q5RowtileLoads::Parent>
 __global__ __launch_bounds__(128, 2)
 void q5_k_t16_dense_rowtile_gemv_kernel(
     const scalar_t* __restrict__ x,
@@ -3503,13 +3506,28 @@ void q5_k_t16_dense_rowtile_gemv_kernel(
         tiles + (out_tile * blocks_per_row + blk) *
                     Q5_T16_BLOCK_BYTES;
     const int64_t k_base = blk * QK_K;
-    for (int k_in_block = tid;
-         k_in_block < QK_K;
-         k_in_block += blockDim.x) {
-      const int sb = k_in_block >> 5;
-      const int lane32 = k_in_block & 31;
+    // Both optimized modes visit the parent's two K positions in order.
+    const int wave_index = LOADS == Q5RowtileLoads::Parent
+        ? wave : __builtin_amdgcn_readfirstlane(wave);
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int k_in_block = tid + 128 * pass;
+      const int sb = wave_index + 4 * pass;
       float weight[kTileCols];
-      const int quant_row = sb * Q4_SUBBLOCK + lane32;
+      const int quant_row = k_in_block;
+      uint32_t low_word = 0;
+      uint8_t high_byte = 0;
+      if constexpr (LOADS == Q5RowtileLoads::Packed) {
+        const uint8_t* ql = tile + Q5_T16_QL_OFFSET +
+            quant_row * (T16_COLS / 2) + (col_base >> 1);
+        if constexpr (TILE_COLS == 8) {
+          low_word = *reinterpret_cast<const uint32_t*>(ql);
+        } else {
+          low_word = *reinterpret_cast<const uint16_t*>(ql);
+        }
+        high_byte = tile[Q5_T16_QH_OFFSET +
+            quant_row * (T16_COLS / 8) + (col_base >> 3)];
+      }
 #pragma unroll
       for (int local_pair = 0;
            local_pair < kTileCols / 2;
@@ -3532,14 +3550,12 @@ void q5_k_t16_dense_rowtile_gemv_kernel(
             *reinterpret_cast<const uint16_t*>(
                 tile + Q5_T16_MIN_OFFSET +
                 sb * T16_COLS + col0);
-        const uint8_t low_packed =
-            tile[Q5_T16_QL_OFFSET +
-                 quant_row * (T16_COLS / 2) +
-                 (col0 >> 1)];
-        const uint8_t high_packed =
-            tile[Q5_T16_QH_OFFSET +
-                 quant_row * (T16_COLS / 8) +
-                 (col0 >> 3)];
+        const uint8_t low_packed = LOADS == Q5RowtileLoads::Packed
+            ? static_cast<uint8_t>(low_word >> (8 * local_pair))
+            : tile[Q5_T16_QL_OFFSET + quant_row * (T16_COLS / 2) + (col0 >> 1)];
+        const uint8_t high_packed = LOADS == Q5RowtileLoads::Packed
+            ? high_byte
+            : tile[Q5_T16_QH_OFFSET + quant_row * (T16_COLS / 8) + (col0 >> 3)];
         const uint8_t q0 =
             (low_packed & 0x0Fu) |
             (((high_packed >> (col0 & 7)) & 0x01u) << 4);
@@ -7504,7 +7520,8 @@ int launch_q5_dense_tile8(
   return hipGetLastError();
 }
 
-template <typename scalar_t, int TILE_COLS>
+template <typename scalar_t, int TILE_COLS,
+          Q5RowtileLoads LOADS = Q5RowtileLoads::Parent>
 int launch_q5_dense_rowtile(
     const void* x,
     const void* tiles,
@@ -7525,7 +7542,7 @@ int launch_q5_dense_rowtile(
 #define Q5_T16_DENSE_ROWTILE_CASE(N)                                        \
   case N:                                                                    \
     hipLaunchKernelGGL(                                                       \
-        (q5_k_t16_dense_rowtile_gemv_kernel<scalar_t, N, TILE_COLS>),        \
+        (q5_k_t16_dense_rowtile_gemv_kernel<scalar_t, N, TILE_COLS, LOADS>),   \
         grid, block, 0, stream,                                               \
         reinterpret_cast<const scalar_t*>(x),                                \
         reinterpret_cast<const uint8_t*>(tiles),                             \
@@ -7533,14 +7550,21 @@ int launch_q5_dense_rowtile(
     break
   switch (rows) {
     Q5_T16_DENSE_ROWTILE_CASE(2);
-    Q5_T16_DENSE_ROWTILE_CASE(3);
     Q5_T16_DENSE_ROWTILE_CASE(4);
-    Q5_T16_DENSE_ROWTILE_CASE(5);
-    Q5_T16_DENSE_ROWTILE_CASE(6);
-    Q5_T16_DENSE_ROWTILE_CASE(7);
-    Q5_T16_DENSE_ROWTILE_CASE(8);
     default:
-      return hipErrorInvalidValue;
+      if constexpr (LOADS != Q5RowtileLoads::Parent) {
+        return hipErrorInvalidValue;
+      } else {
+        switch (rows) {
+          Q5_T16_DENSE_ROWTILE_CASE(3);
+          Q5_T16_DENSE_ROWTILE_CASE(5);
+          Q5_T16_DENSE_ROWTILE_CASE(6);
+          Q5_T16_DENSE_ROWTILE_CASE(7);
+          Q5_T16_DENSE_ROWTILE_CASE(8);
+          default:
+            return hipErrorInvalidValue;
+        }
+      }
   }
 #undef Q5_T16_DENSE_ROWTILE_CASE
   return hipGetLastError();
@@ -9079,6 +9103,30 @@ hipengine_gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out(
     hipStream_t stream) {
   return launch_q5_dense_rowtile<uint16_t, 8>(
       x, tiles, out, rows, in_features, out_features, stream);
+}
+
+extern "C" int
+hipengine_gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
+    const void* x, const void* tiles, void* out,
+    int64_t rows, int64_t in_features, int64_t out_features,
+    int columns, int packed, hipStream_t stream) {
+  if (columns == 4) {
+    if (packed) {
+      return launch_q5_dense_rowtile<uint16_t, 4, Q5RowtileLoads::Packed>(
+          x, tiles, out, rows, in_features, out_features, stream);
+    }
+    return launch_q5_dense_rowtile<uint16_t, 4, Q5RowtileLoads::WaveMetadata>(
+        x, tiles, out, rows, in_features, out_features, stream);
+  }
+  if (columns == 8) {
+    if (packed) {
+      return launch_q5_dense_rowtile<uint16_t, 8, Q5RowtileLoads::Packed>(
+          x, tiles, out, rows, in_features, out_features, stream);
+    }
+    return launch_q5_dense_rowtile<uint16_t, 8, Q5RowtileLoads::WaveMetadata>(
+        x, tiles, out, rows, in_features, out_features, stream);
+  }
+  return hipErrorInvalidValue;
 }
 
 extern "C" int

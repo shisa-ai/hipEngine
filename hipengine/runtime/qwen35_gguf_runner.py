@@ -31,6 +31,7 @@ from hipengine.core.specdec2_scope import (
     moe_physical_c2_f32_residual_disabled,
     moe_physical_c2_pairreuse_enabled,
     physical_exact_rowtiles_enabled,
+    single_native_verifier_session,
 )
 from hipengine.core.hip import (
     HIP_HOST_REGISTER_MAPPED,
@@ -21117,6 +21118,7 @@ class Qwen35GGUFResidentSession:
                 wmma_prefill_session(block_wmma_prefill),
                 gemv_decode_session(self.use_gemv_decode),
                 native_batch_decode_session(bulk_attention_mode == "native"),
+                single_native_verifier_session(bulk_attention_mode == "native"),
                 self._iq_dense_mmq_verify_context(rows=rows),
             ):
                 layer_stack = run_verify_single_layer_stack(
