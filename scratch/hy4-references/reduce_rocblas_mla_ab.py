@@ -10,9 +10,10 @@ from rocblas_mla_ab import ARMS, ENGINE, MIN_PREFIX
 PHASES = ('prefill', 'decode', 'wall')
 
 
-def summarize(run, reference):
+def summarize(run, reference, *, engine=ENGINE, reference_engine='hy4-expert-activation-ab',
+              reference_arm='scratch'):
     assert run['status'] == reference['status'] == 'complete'
-    assert run['engine'] == ENGINE and reference['engine'] == 'hy4-expert-activation-ab'
+    assert run['engine'] == engine and reference['engine'] == reference_engine
     for key in ('host', 'kernel', 'hipcc', 'backend', 'quant', 'kv', 'concurrency', 'context',
                 'environment', 'model_shards', 'prompt_fixture_sha256', 'cases', 'outputs', 'warmup'):
         assert run[key] == reference[key], key
@@ -26,7 +27,7 @@ def summarize(run, reference):
         rows = [r for r in run['rows'] if r['case'] == name]
         assert [(r['arm'], r['repeat']) for r in rows] == [
             ('host', 0), ('rocblas', 0), ('rocblas', 1), ('host', 1)]
-        controls = [r for r in reference['rows'] if r['case'] == name and r['arm'] == 'scratch']
+        controls = [r for r in reference['rows'] if r['case'] == name and r['arm'] == reference_arm]
         assert len(controls) == 2
         control = controls[0]
         geometry = ('prefill_rows', 'dense_tiles', 'selected_tiles', 'selected_codecs')

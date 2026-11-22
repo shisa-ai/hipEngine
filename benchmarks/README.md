@@ -165,7 +165,11 @@ Host attention remains the default. A [value-only rocBLAS screen](results/2026-1
 kept score calculation and softmax on the host. With transfers included, it
 ran at 1.13× and 1.20× host operator throughput at offsets 224 and 480,
 but at 0.83× at offset zero. The maximum absolute output difference was
-3.58e-6; this screen did not measure request throughput.
+3.58e-6. In the [public-generation comparison](results/2026-11-22-gfx1151-hy4-rocblas-value-ab.json),
+value-only offload improved prefill throughput by 1.33% at 545 input tokens
+and reduced whole-request latency by 1.21%. Greedy tokens matched in all
+16 requests. Logits differed at 545 tokens; the 65-token controls stayed
+on the host path and matched exactly. The default is unchanged.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
