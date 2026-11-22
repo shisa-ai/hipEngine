@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the registered two-block Q4_K unroll improved prefill throughput by 1.68% and reduced request latency by 1.60% at 321 and 577 input tokens. All 32 requests matched logits and greedy tokens. [Production comparison and default trace](results/2026-11-22-gfx1151-hy4-expert-unroll-production.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: two-block expert unrolling raised prefill throughput by 1.60% and lowered request latency by 1.49% at 321 and 577 input tokens. All 32 requests matched logits and greedy tokens. [Public request comparison](results/2026-11-22-gfx1151-hy4-expert-unroll-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: unrolling two Q4_K blocks at a time improved staged paired-expert throughput by 2.31% for gate/up and 1.99% for down. Full unrolling slowed both projections. All 36 operand sets matched bit for bit. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-expert-unroll-screen.json).

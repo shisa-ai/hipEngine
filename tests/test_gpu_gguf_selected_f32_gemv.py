@@ -16,9 +16,10 @@ from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from tests._gguf_synthetic_weights import make_q4_k_weight, make_q8_0_weight
 
 
+@pytest.mark.parametrize('k', (768, 1536))
 @pytest.mark.parametrize('weight_offset', (0, 1))
 @pytest.mark.parametrize('fanout', (1, 2, 3, 8))
-def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, weight_offset):
+def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, weight_offset, k):
     try:
         ctypes.CDLL('libamdhip64.so')
     except OSError as exc:
@@ -31,7 +32,7 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, w
     base = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
                    variant='selected_wavecol_gemv_f32_f32_out')
     rt = get_hip_runtime()
-    n, k = 13, 768
+    n = 13
     raw = make_q4_k_weight(4 * n, k).reshape(4, n, -1)
     ids = np.tile(np.array([3, 1, 3, 0, 3, 1, 2, 2], dtype=np.int64), 3)
     entries = np.array([[3, 0, 2], [0, 3, -1], [3, 4, -1], [1, 1, 5], [2, 6, 7]], dtype=np.int32)

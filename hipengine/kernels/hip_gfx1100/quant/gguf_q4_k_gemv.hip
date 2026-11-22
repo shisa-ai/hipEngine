@@ -1273,7 +1273,7 @@ __device__ inline void q4_k_pairrows_scale_min(
   }
 }
 
-template <bool AlignedHeader, bool ShiftRows>
+template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0>
 __launch_bounds__(128, 2)
 __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
     const float* __restrict__ x, const int32_t* __restrict__ map,
@@ -1291,9 +1291,10 @@ __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
       (ShiftRows ? second >> row_index_arg : second / row_index_arg);
   const float* x1 = x + static_cast<int64_t>(row1) * k;
   const float* x2 = x + static_cast<int64_t>(row2) * k;
-  const int blocks = k / QK_K;
+  const int blocks = FixedBlocks ? FixedBlocks : k / QK_K;
   const uint8_t* weight = qweight + (static_cast<int64_t>(expert) * n + col) * blocks * Q4_K_BLOCK_BYTES;
   float a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+#pragma unroll (FixedBlocks ? 2 : 1)
   for (int b = 0; b < blocks; ++b) {
     const uint8_t* block = weight + static_cast<int64_t>(b) * Q4_K_BLOCK_BYTES;
     uint32_t header[4];
@@ -3079,7 +3080,9 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_f32(
   const bool aligned = reinterpret_cast<uintptr_t>(qweight) % 16 == 0;
   // Preserve the byte-load fallback; specialize the common aligned route.
   const bool shift_rows = aligned && (fanout & (fanout - 1u)) == 0;
-  const auto kernel = shift_rows ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true>
+  const auto kernel = shift_rows
+      ? (k == 6 * QK_K ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6>
+                        : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true>)
       : aligned ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, false>
                 : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<false, false>;
   const int row_index_arg = shift_rows ? __builtin_ctz(fanout) : static_cast<int>(fanout);
