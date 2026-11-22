@@ -53,20 +53,14 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
     original_heads = Hy4Weights.project_heads
     original_stage = Hy4Weights._stage_expert_routes
     staged_route_widths = []
-    in_group = in_heads = False
+    in_group = False
     dispatched = set()
     routed_input_groups = []
     router_shapes = []
     head_shapes = []
-    decode_heads = []
 
     def check_heads(self, name, x):
-        nonlocal in_heads
-        in_heads = True
-        try:
-            out = original_heads(self, name, x)
-        finally:
-            in_heads = False
+        out = original_heads(self, name, x)
         head_shapes.append((name, x.shape[0]))
         return out
 
@@ -88,10 +82,7 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
 
     def check_linear(self, name, x, indices=None):
         assert not in_group, 'the grouped projection unexpectedly fell back'
-        if name.endswith(('.attn_k_b.weight', '.attn_v_b.weight')):
-            assert not in_heads, 'the paired head projection unexpectedly fell back'
-            assert x.ndim == 2
-            decode_heads.append(name)
+        assert not name.endswith(('.attn_k_b.weight', '.attn_v_b.weight')), 'explicit head indexing was used'
         return linear(self, name, x, indices)
 
     def check_stage(self, codec, n, ids):
@@ -124,8 +115,7 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         expected = [(5, cfg.hidden)] * (cfg.layers - cfg.dense_layers)
         assert router_shapes == (expected if generator.weights._threaded_router else [])
         expected_heads = [f'blk.{layer}.attn_{role}_b.weight' for layer in range(cfg.layers) for role in ('k', 'v')]
-        assert head_shapes == [(name, 5) for name in expected_heads]
-        assert decode_heads == expected_heads
+        assert head_shapes == [(name, width) for width in (5, 1) for name in expected_heads]
     finally:
         llm.close()
 

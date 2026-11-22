@@ -135,7 +135,7 @@ class Hy4Session:
                                       p + "attn_gate.weight"), x)
         qr = rms(qr, c.eps, w.host(p + "attn_q_a_norm.weight"))
         q = w.linear(p + "attn_q_b.weight", qr).reshape(n_heads, c.qk)
-        q_nope = w.linear(p + "attn_k_b.weight", q[:, :-c.rope], np.arange(n_heads))
+        q_nope = w.project_heads(p + "attn_k_b.weight", q[None, :, :-c.rope])[0]
         query = np.concatenate((q_nope, rope(q[:, -c.rope:], pos, base)), axis=1)
         latent = rms(kv[:c.kv_rank], c.eps, w.host(p + "attn_kv_a_norm.weight"))
         keys = self.keys[i]
@@ -148,7 +148,7 @@ class Hy4Session:
             active = keys[:pos + 1]
         v = mla_attend(query, active, active[:, :c.kv_rank], w.host(p + "attn_sinks.weight"),
                        np.float32(1 / np.sqrt(c.qk)))
-        v = w.linear(p + "attn_v_b.weight", v, np.arange(n_heads)).reshape(-1)
+        v = w.project_heads(p + "attn_v_b.weight", v[None]).reshape(-1)
         out = w.linear(p + "attn_output.weight", v * sigmoid(gate))
         return rms(out, c.eps, w.host(p + "post_attention_norm.weight"))
 

@@ -125,6 +125,14 @@ across four 129- and 513-token cases (geometric means). Decode used the same
 kernel and measured 0.58% slower. All 16 requests matched full-logit hashes
 and greedy IDs. [Projection and request timings](results/2026-11-21-gfx1151-hy4-head-pairrows-diagnostic.json).
 
+The same Q8_0 kernel now derives head indices for single-token prompt tails
+and decode, avoiding **84 index uploads per decode step**. In the first
+65- and 545-token comparison, decode won seven of eight pairs but aggregate
+throughput fell 0.29%. A separate six-repeat comparison at 65 tokens won all
+12 decode pairs, raising throughput by **1.33%** and reducing whole-request
+latency by 0.77%. All 40 timed requests matched the prior prefill and decode
+logits and greedy tokens. [Both comparisons and the default-route trace](results/2026-11-22-gfx1151-hy4-singleton-heads.json).
+
 In a [rotary coefficient reuse comparison](results/2026-11-22-gfx1151-hy4-rope-ab.json),
 request-local tables preserved all logits and greedy tokens across 16 requests.
 Throughput was essentially unchanged (+0.03% prefill, +0.07% decode), and

@@ -142,7 +142,7 @@ def test_hy4_router_threads_only_multi_token_projections(shape):
             pool.submit(lambda: None)
 
 
-@pytest.mark.parametrize('tokens,registered', [(1, True), (5, False), (5, True)])
+@pytest.mark.parametrize('tokens,registered', [(1, True), (1, False), (5, False), (5, True)])
 def test_hy4_head_projection_dispatches_without_index_transfer(tokens, registered):
     import ctypes
 
@@ -175,7 +175,7 @@ def test_hy4_head_projection_dispatches_without_index_transfer(tokens, registere
     w.linear = linear
     w._head_pairs = (lambda *args, **kw: launches.append(args)) if registered else None
     np.testing.assert_array_equal(w.project_heads(name, x), output)
-    if tokens > 1 and registered:
+    if registered:
         assert not fallback
         assert launches == [(1, 11, w._output, tokens, 3, 32, 8)]
         assert copies == [(MemcpyKind.HOST_TO_DEVICE, x.nbytes), (MemcpyKind.DEVICE_TO_HOST, output.nbytes)]

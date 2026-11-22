@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: implicit single-token head indexing removed 84 uploads per decode step and improved decode throughput by 1.33% in the 65-token follow-up. All 40 requests across both runs matched the prior logits and greedy tokens. [Paired timings and trace](results/2026-11-22-gfx1151-hy4-singleton-heads.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: both divergent task pairs finished within 1,536 tokens and reproduced their original prefixes. Both code answers had an incorrect test expectation; both Japanese explanations misstated attention cost. [Extended task comparison](results/2026-11-22-gfx1151-hy4-rocblas-value-extended-tasks.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: value-only rocBLAS matched all five completed greedy chat responses; 13 other pairs hit the 384-token cap in both arms, including two differing prefixes. Host attention remains the default. [Task comparison](results/2026-11-22-gfx1151-hy4-rocblas-value-tasks.json).

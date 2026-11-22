@@ -63,7 +63,8 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(x_rows):
                                atol=2e-4, rtol=2e-5)
 
 
-@pytest.mark.parametrize('tokens,heads,n,k', [(2, 3, 16, 192), (5, 2, 8, 512), (4, 3, 8, 32)])
+@pytest.mark.parametrize('tokens,heads,n,k', [(1, 32, 512, 192), (1, 64, 256, 512),
+                                              (2, 3, 16, 192), (5, 2, 8, 512), (4, 3, 8, 32)])
 def test_q8_0_head_pairs_match_selected_pack8(tokens, heads, n, k):
     try:
         ctypes.CDLL('libamdhip64.so')

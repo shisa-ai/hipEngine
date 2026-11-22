@@ -305,7 +305,7 @@ class Hy4Weights:
             ptr, shape, qtype, _ = device
             if len(shape) == 3:
                 n = shape[1]
-                if (qtype == Q.Q8_0 and shape == (heads, n, k) and 1 < tokens <= HY4_PREFILL_ROWS
+                if (qtype == Q.Q8_0 and shape == (heads, n, k) and 1 <= tokens <= HY4_PREFILL_ROWS
                         and 0 < heads <= 65535 and k > 0 and k % 32 == 0 and 0 < n and n % 8 == 0
                         and x.size <= self._max_input and tokens * heads * n <= self._max_output):
                     x = np.ascontiguousarray(x, dtype=np.float32)

@@ -5685,7 +5685,7 @@ extern "C" int hipengine_gguf_q8_0_selected_pack8_gemv_f32_f32_out(
 extern "C" int hipengine_gguf_q8_0_head_pairrows_f32(
     const float* x, const uint8_t* qweight, float* out, int64_t tokens,
     int64_t heads, int64_t in_features, int64_t out_features, hipStream_t stream) {
-  if (!x || !qweight || !out || tokens < 2 || tokens > 131070 || heads < 1 || heads > 65535 ||
+  if (!x || !qweight || !out || tokens < 1 || tokens > 131070 || heads < 1 || heads > 65535 ||
       in_features < 32 || in_features > INT32_MAX / 2 || in_features % 32 ||
       out_features < 8 || out_features > INT32_MAX || out_features % 8) {
     return static_cast<int>(hipErrorInvalidValue);
