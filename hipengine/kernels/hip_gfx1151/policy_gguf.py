@@ -761,6 +761,17 @@ GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"] = {
     "min_rows": 8,
     "max_rows": 131072,
     "variant": _IQ_DENSE_W4A16_COOP64_VARIANT,
+    # The cast-inclusive route lost on some short tails. Keep inline casting
+    # outside the bulk crossover and geometries tested on this backend.
+    "f16_staging": {
+        "min_rows": 129,
+        "max_rows": 513,
+        "variant": "dense_wmma_w4a16_prefill_coop64_fp16_in_bf16_out",
+        "shapes": frozenset({
+            (5120, 6144), (5120, 10240), (5120, 12288), (5120, 17408),
+            (6144, 5120), (17408, 5120),
+        }),
+    },
 }
 # Share weight expansion at the measured bulk geometries; keep one-wave
 # W4A16 for other shapes and small tails, and honor the strict slot pin.

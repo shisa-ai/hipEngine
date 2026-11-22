@@ -633,7 +633,7 @@ __global__ void gguf_iq_prefill_wmma_coop_kernel(
   }
 }
 
-template <int Q, int OUT_TILES, int WAVES>
+template <int Q, int OUT_TILES, int WAVES, typename scalar_t = uint16_t>
 int launch_iq_wmma_prefill_coop(const void* x, const void* w, void* out,
                                  int rows, int in_features, int out_features,
                                  hipStream_t stream) {
@@ -644,10 +644,10 @@ int launch_iq_wmma_prefill_coop(const void* x, const void* w, void* out,
   dim3 grid((out_features + OUT_TILES * 16 - 1) / (OUT_TILES * 16),
             (rows + WAVES * 32 - 1) / (WAVES * 32));
   hipLaunchKernelGGL(
-      (gguf_iq_prefill_wmma_coop_kernel<Q, uint16_t, uint16_t, OUT_TILES, 2,
+      (gguf_iq_prefill_wmma_coop_kernel<Q, scalar_t, uint16_t, OUT_TILES, 2,
                                         WAVES>),
       grid, dim3(WAVES * 32), 0, stream,
-      static_cast<const uint16_t*>(x), static_cast<const uint8_t*>(w),
+      static_cast<const scalar_t*>(x), static_cast<const uint8_t*>(w),
       static_cast<uint16_t*>(out), rows, in_features, out_features);
   return int(hipGetLastError());
 }
@@ -702,6 +702,16 @@ extern "C" int hipengine_gguf_iq_wmma_prefill_coop64_bf16_bf16_out(
     case 4: return launch_iq_wmma_prefill_coop<4, 4, 8>(x, w, out, r, k, n, (hipStream_t)stream);
     default: return int(hipErrorInvalidValue);
   }
+}
+
+// Same IQ4_XS reduction and output, with caller-staged FP16 activations.
+extern "C" int hipengine_gguf_iq_wmma_prefill_coop64_fp16_in_bf16_out(
+    const void* x, const void* w, void* out,
+    int64_t rows, int64_t in_features, int64_t out_features,
+    int quant, void* stream) {
+  if (quant != 0) return int(hipErrorInvalidValue);
+  return launch_iq_wmma_prefill_coop<0, 4, 8, half_t>(
+      x, w, out, int(rows), int(in_features), int(out_features), (hipStream_t)stream);
 }
 
 // Operation-complete dense IQ4_XS gate/up prefill dual: the raw-IQ port of

@@ -125,6 +125,50 @@ def test_iq4_nl_block_alignment_is_32_not_256():
 # ------------------------------------------------------------------- numerics
 
 
+@pytest.mark.parametrize("rows", (129, 256, 273))
+def test_iq4_xs_fp16_staging_matches_inline_cast(library, rows):
+    from contextlib import ExitStack
+    import json
+
+    from hipengine.core.memory import (copy_device_to_host, copy_host_to_device,
+                                       free, host_array_ptr, malloc)
+    from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_fp16
+    from hipengine.kernels.registry import resolve
+
+    entries = json.loads((FIXTURE / "real_rows.json").read_text())["entries"]
+    entry = next(e for e in entries if e["type"] == "IQ4_XS")
+    with np.load(FIXTURE / "real_rows.npz") as data:
+        source = data[entry["key"] + "_raw"]
+        k = data[entry["key"] + "_f32"].shape[1]
+    n = 128
+    raw = np.ascontiguousarray(source[np.arange(n) % len(source)])
+    x = bf16(np.random.default_rng(17).normal(0, 0.1, (rows, k)))
+    want = np.empty((rows, n), dtype=np.uint16)
+    got = np.empty_like(want)
+    load_backend_kernel_package("hip_gfx1151")
+    staged = resolve(backend="hip_gfx1151", layer="linear", quant="gguf_iq4_xs",
+                     variant=w4a16._COOP64_FP16_VARIANT)
+
+    with ExitStack() as stack:
+        def alloc(nbytes, host=None):
+            buffer = malloc(nbytes)
+            stack.callback(free, buffer)
+            if host is not None:
+                copy_host_to_device(buffer, host_array_ptr(host), nbytes)
+            return buffer
+
+        x_b, w_b = alloc(x.nbytes, x), alloc(raw.nbytes, raw)
+        stage, out = alloc(x.nbytes), alloc(got.nbytes)
+        w4a16.launch_coop64(x_b.ptr, w_b.ptr, out.ptr, rows, k, n,
+                           quant="gguf_iq4_xs", library=library)
+        copy_device_to_host(host_array_ptr(want), out, want.nbytes)
+        bf16_to_fp16(x_b.ptr, stage.ptr, rows * k)
+        staged(stage.ptr, w_b.ptr, out.ptr, rows, k, n, library=library)
+        copy_device_to_host(host_array_ptr(got), out, got.nbytes)
+    assert np.isfinite(bf16_f32(got)).all()
+    np.testing.assert_array_equal(got, want)
+
+
 @pytest.mark.parametrize("quant", ("IQ4_XS", "IQ4_NL", "IQ3_S", "Q3_K",
                                  "IQ2_S", "IQ2_XS"))
 @pytest.mark.parametrize("rows", (16, 64))

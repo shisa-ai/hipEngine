@@ -244,6 +244,34 @@ def test_gfx1151_prefill_selects_the_cooperative_shape_only(quant, n, k, variant
         assert gl._iq_dense_prefill_dispatch(base, rows=256, slot_path="layers.0.ffn_up", **shape) == base
 
 
+def test_iq4_xs_staged_owner_requires_qualified_shape_and_bounded_scratch():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    quant = "gguf_iq4_xs"
+    parent = _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_POLICY")[quant]["variant"]
+    sibling = "dense_wmma_w4a16_prefill_coop64_fp16_in_bf16_out"
+    args = (TARGET, "linear", quant, parent)
+    pick = gl._iq_prefill_f16_staged_variant
+    nbytes = 256 * 5120 * 2
+    assert is_registered(KernelKey(TARGET, "linear", quant, sibling))
+    with iq_dense_mmq_session(True):
+        assert pick(*args, 256, 5120, 17408) is None
+        with gl.prefill_f16_staging_session(True, workspace_ptr=101, workspace_nbytes=nbytes - 1):
+            assert pick(*args, 256, 5120, 17408) is None
+        with gl.prefill_f16_staging_session(False, workspace_ptr=101, workspace_nbytes=nbytes):
+            assert pick(*args, 256, 5120, 17408) is None
+        with gl.prefill_f16_staging_session(True, workspace_ptr=101, workspace_nbytes=nbytes):
+            assert pick(*args, 256, 5120, 17408) == sibling
+            assert pick(*args, 127, 5120, 17408) is None
+            assert pick(*args, 129, 5120, 17408) == sibling
+            assert pick(*args, 256, 5120, 8192) is None
+            assert pick(SOURCE, *args[1:], 256, 5120, 17408) is None
+            assert pick(TARGET, "linear", quant, "prefill_bf16_bf16_out", 256, 5120, 17408) is None
+    assert pick(*args, 256, 5120, 17408) is None
+
+
 def test_gfx1151_prefill_keeps_the_strict_owner_for_the_pinned_slot():
     """``layers.0.ffn_up`` is the slot the gfx1100 gate pinned. Same kernels,
     same arithmetic, so gfx1151 must pin it too."""

@@ -384,6 +384,7 @@ class PrefillF16StagingWorkspace:
     ptr: int
     nbytes: int
     workspace_owner: object | None = None
+    cast_library: ctypes.CDLL | None = None
 
     def __post_init__(self) -> None:
         if int(self.ptr) <= 0 or int(self.nbytes) <= 0:
@@ -402,8 +403,10 @@ def prefill_f16_staging_session(
     workspace_ptr: int = 0,
     workspace_nbytes: int = 0,
     workspace_owner: object | None = None,
+    cast_library: ctypes.CDLL | None = None,
+    enable_t16: bool = True,
 ) -> Iterator[None]:
-    """Enable F16 staging with one caller-owned bounded device workspace."""
+    """Bind bounded prefill scratch; T16 staging is independently scoped."""
 
     workspace = None
     if enabled and (int(workspace_ptr) or int(workspace_nbytes)):
@@ -411,8 +414,9 @@ def prefill_f16_staging_session(
             ptr=int(workspace_ptr),
             nbytes=int(workspace_nbytes),
             workspace_owner=workspace_owner,
+            cast_library=cast_library,
         )
-    enabled_token = _prefill_f16_staging_session_enabled.set(bool(enabled))
+    enabled_token = _prefill_f16_staging_session_enabled.set(bool(enabled and enable_t16))
     workspace_token = _prefill_f16_staging_workspace.set(workspace)
     try:
         yield
@@ -457,6 +461,30 @@ def _prefill_f16_stage_ptr(count: int) -> int:
     if workspace is None or int(workspace.nbytes) < required_nbytes:
         return 0
     return int(workspace.ptr)
+
+
+def _iq_prefill_f16_staged_variant(
+    backend: str, layer: str, quant: str, variant: str,
+    rows: int, in_features: int, out_features: int,
+) -> str | None:
+    """Replace an admitted inline IQ owner only with bounded prefill scratch."""
+
+    if iq_dense_mmq_workspace() is None or not _prefill_f16_stage_ptr(rows * in_features):
+        return None
+    policy = backend_package_capability(backend, "GGUF_IQ_DENSE_PREFILL_POLICY", {})
+    entry = policy.get(quant) if isinstance(policy, Mapping) else None
+    if not isinstance(entry, Mapping) or variant != entry.get("variant"):
+        return None
+    staging = entry.get("f16_staging")
+    if not isinstance(staging, Mapping):
+        return None
+    if not (
+        int(staging["min_rows"]) <= rows <= int(staging["max_rows"])
+        and (in_features, out_features) in staging["shapes"]
+    ):
+        return None
+    sibling = str(staging["variant"])
+    return sibling if is_registered(KernelKey(backend, layer, quant, sibling)) else None
 
 
 def _launch_prefill_f16_staged(
@@ -5953,11 +5981,21 @@ def _launch_gguf_linear_impl(
         )
         _DISPATCH_RESOLVE_CACHE[cache_key] = cached
     abi, fn, dispatch_backend, layer, quant, variant = cached
+    iq_staged_variant = None
+    if (
+        abi == "raw"
+        and activation_dtype == GGUF_ACTIVATION_BF16
+        and output_dtype == GGUF_OUTPUT_BF16
+        and prefill_f16_staging_workspace() is not None
+    ):
+        iq_staged_variant = _iq_prefill_f16_staged_variant(
+            dispatch_backend, layer, quant, variant, rows, in_features, out_features,
+        )
     _record_gguf_linear_dispatch(
         backend=dispatch_backend,
         layer=layer,
         quant=quant,
-        variant=variant,
+        variant=iq_staged_variant or variant,
         abi=abi,
         rows=rows,
         in_features=in_features,
@@ -6067,6 +6105,24 @@ def _launch_gguf_linear_impl(
             runtime=runtime,
         ):
             return
+    if iq_staged_variant is not None:
+        from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_fp16
+
+        workspace = prefill_f16_staging_workspace()
+        key = KernelKey(dispatch_backend, layer, quant, iq_staged_variant)
+        sibling = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+        stage_ptr = int(workspace.ptr)
+        _invalidate_wide_f16_pair()
+        bf16_to_fp16(
+            x_ptr, stage_ptr, rows * in_features, stream=stream, runtime=runtime,
+            library=workspace.cast_library,
+        )
+        _LAUNCH_ABI[abi](
+            sibling, weight, stage_ptr, out_ptr, rows, in_features, out_features,
+            {"stream": stream, "runtime": runtime,
+             "library": _variant_scoped_library(libraries, key, fallback_keys=())},
+        )
+        return
     if abi == "raw" and _launch_dense_wide_f16_staged(
         fn,
         weight,

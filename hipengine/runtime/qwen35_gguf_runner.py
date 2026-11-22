@@ -18638,12 +18638,31 @@ class Qwen35GGUFResidentSession:
         return buffer
 
     def _prefill_f16_staging_context(self):
-        """Bind the B2 F16 cast workspace to this resident session."""
+        """Bind the resident cast buffer for T16 and backend-selected raw IQ."""
 
-        if not bool(self.use_prefill_f16_staging):
+        t16_enabled = bool(self.use_prefill_f16_staging)
+        iq_enabled = False
+        owner = self.runner
+        backend = getattr(owner, "backend", None)
+        weights = getattr(owner, "weights", None)
+        if backend and weights is not None and bool(getattr(self, "use_iq_dense_mmq", True)):
+            policy = backend_package_capability(
+                backend, "GGUF_IQ_DENSE_PREFILL_POLICY", {}
+            )
+            staged_quants = {
+                quant for quant, entry in policy.items()
+                if isinstance(entry, Mapping) and entry.get("f16_staging")
+            } if isinstance(policy, Mapping) else set()
+            if staged_quants:
+                iq_enabled = any(
+                    weight.spec.quant_key in staged_quants
+                    for layer in weights.layers
+                    for weight in layer.weights.values()
+                )
+        if not (t16_enabled or iq_enabled):
             return prefill_f16_staging_session(False)
         buffer = self._ensure_prefill_f16_staging_buffer()
-        if self._prefill_fullgemm_workspace is None:
+        if t16_enabled and self._prefill_fullgemm_workspace is None:
             from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_f16_rocblas_prefill import (
                 Q6FullGemmWorkspace,
             )
@@ -18653,6 +18672,8 @@ class Qwen35GGUFResidentSession:
             workspace_ptr=int(buffer.ptr),
             workspace_nbytes=int(buffer.nbytes),
             workspace_owner=self._prefill_fullgemm_workspace,
+            cast_library=self.runner._cast_library() if iq_enabled else None,
+            enable_t16=t16_enabled,
         )
 
     def _wide_f16_activation_context(self):

@@ -27,6 +27,13 @@ candidate preserved the parent’s greedy IDs in plain and speculative modes.
 On one 32-output prompt, both revisions’ speculative outputs differed from
 plain decode. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-cooperative-iq-tail.json).
 
+Staging FP16 activations for the same cooperative IQ4_XS kernel raised
+4K prefill from **328.90–329.19 to 335.66 tok/s (+1.96% versus the faster
+control)** in a separate 32-output bracket. Median request time fell from
+15.10–15.11 to 14.86 s. All 54 fixed-shape outputs matched, and three-token
+speculation matched plain greedy IDs on all 18 prompts in a separate
+1,290-token check. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-f16-staging.json).
+
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
 A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),
