@@ -8,8 +8,35 @@ from hipengine.kernels.cpu_reference.hy4 import (
 )
 
 
-def _select_experts_chunk(logits, bias, k, scale):
+def _select_experts_chunk_scalar(logits, bias, k, scale):
     return tuple(map(np.stack, zip(*(select_experts(row, bias, k, scale) for row in logits))))
+
+
+def _select_experts_chunk(logits, bias, k, scale):
+    """Select top routes without sorting every expert in the usual FP32 case."""
+    bias_supported = (type(bias) is int and bias == 0) or (
+        isinstance(bias, np.ndarray) and bias.dtype == np.float32 and bias.shape == logits.shape[1:]
+    )
+    if logits.dtype != np.float32 or len(logits) <= 1 or not 0 < k < logits.shape[1] or not bias_supported:
+        return _select_experts_chunk_scalar(logits, bias, k, scale)
+
+    prob = sigmoid(logits)
+    scores = -(prob + bias)
+    # Include one extra route so ties across the cutoff can use the full sort.
+    indices = np.argpartition(scores, k, axis=1)[:, :k + 1].copy()
+    indices.sort(axis=1)
+    chosen = np.take_along_axis(scores, indices, axis=1)
+    order = np.argsort(chosen, axis=1, kind="stable")
+    ids = np.take_along_axis(indices, order[:, :k], axis=1)
+    boundary = np.take_along_axis(chosen, order[:, k - 1:k + 1], axis=1)
+    tied = ~(boundary[:, 0] < boundary[:, 1])
+    if tied.any():
+        ids[tied] = np.argsort(scores[tied], axis=1, kind="stable")[:, :k]
+    weights = np.take_along_axis(prob, ids, axis=1)
+    # Match the scalar Python-float divide before narrowing and multiplying.
+    sums = weights.sum(axis=1).astype(np.float64)
+    factors = (scale / np.maximum(sums, 6.103515625e-5)).astype(weights.dtype)
+    return ids, weights * factors[:, None]
 
 
 class Hy4Session:

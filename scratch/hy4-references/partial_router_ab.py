@@ -18,8 +18,17 @@ ARMS = ('scalar', 'partial')
 DEPTHS = (321, 577)
 
 
-def main():
-    native, scalar = bench.native, runner._select_experts_chunk
+def main(*, production=False):
+    native, default = bench.native, runner._select_experts_chunk
+    if production:
+        scalar, partial = runner._select_experts_chunk_scalar, default
+    else:
+        scalar = getattr(runner, '_select_experts_chunk_scalar', default)
+
+        def partial(raw, bias, k, scale):
+            return batched(raw, bias, k, scale, partial=True)
+
+    selectors = dict(scalar=scalar, partial=partial)
     self_check()
 
     @contextmanager
@@ -32,6 +41,7 @@ def main():
                 calls = selection_ns = 0
                 first = None
                 routes = sha256()
+                selector = selectors[arm]
 
                 def observed_logits(session, x):
                     nonlocal first
@@ -44,7 +54,7 @@ def main():
                     nonlocal calls, selection_ns
                     assert raw.shape == (32, 512) and k == 16
                     start = perf_counter_ns()
-                    result = scalar(raw, bias, k, scale) if arm == 'scalar' else batched(raw, bias, k, scale, partial=True)
+                    result = selector(raw, bias, k, scale)
                     selection_ns += perf_counter_ns() - start
                     calls += 1
                     for item in result:

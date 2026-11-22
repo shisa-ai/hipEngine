@@ -150,14 +150,17 @@ throughput by 0.18% across four cases. All 16 requests matched logits and
 greedy tokens. Prefill still stages the gate/up and down routes separately.
 [Batching expert selection](results/2026-11-21-gfx1151-hy4-expert-selection-diagnostic.json)
 improved 65-token prefill throughput by 1.76% but reduced it by 0.41% at
-545 tokens. All 16 requests matched logits and greedy IDs. The default still selects experts one token at a time. A
+545 tokens. All 16 requests matched logits and greedy IDs. A subsequent
 [partial-selection replay](results/2026-11-22-gfx1151-hy4-partial-router-screen.json)
 ran 6.30× as fast as scalar full sorting and 4.20× as fast as batched full
 sorting. Expert order and routing weights matched in all 18 batches. In
 [public generation](results/2026-11-22-gfx1151-hy4-partial-router-ab.json),
 partial selection raised prefill throughput by 1.04% and reduced request
 latency by 0.98% at 321 and 577 tokens, winning all eight pairs. Routes, logits,
-and greedy tokens matched in all 16 requests.
+and greedy tokens matched in all 16 requests. The [production selector](results/2026-11-22-gfx1151-hy4-partial-router-production.json)
+raised prefill throughput by 1.21% and reduced latency by 1.14%, with exact
+outputs in all 16 requests. It uses partial selection for multi-token FP32
+chunks and the scalar selector for singleton prompt tails and decode.
 
 [Reusing CPU activation buffers](results/2026-11-21-gfx1151-hy4-expert-activation-ab.json)
 improved prefill throughput by **10.19%** across four 65- and 545-token

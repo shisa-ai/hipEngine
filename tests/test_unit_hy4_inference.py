@@ -43,6 +43,46 @@ def test_hy4_engram_value_gate_and_router_selection_bias():
     np.testing.assert_allclose(weights, 4 * baseline / baseline.sum())
 
 
+@pytest.mark.parametrize('rows,k', [(2, 1), (7, 16), (31, 16), (32, 511), (32, 512)])
+@pytest.mark.parametrize('with_bias', [False, True])
+def test_hy4_partial_router_preserves_scalar_order_and_weights(rows, k, with_bias):
+    from hipengine.runtime.hy4_runner import _select_experts_chunk
+
+    rng = np.random.default_rng(980)
+    logits = rng.standard_normal((rows, 1024), dtype=np.float32)[:, ::2]
+    logits[0] = -120  # Ties span the cutoff; normalization uses the floor.
+    logits[1, :24] = 100
+    bias = np.zeros(1024, dtype=np.float32)[::2] if with_bias else 0
+    expected_ids, expected_weights = map(np.stack, zip(*(select_experts(row, bias, k, 2.5) for row in logits)))
+    ids, weights = _select_experts_chunk(logits, bias, k, 2.5)
+    np.testing.assert_array_equal(ids, expected_ids)
+    np.testing.assert_array_equal(weights.view('u4'), expected_weights.view('u4'))
+
+
+def test_hy4_router_partitions_only_supported_inputs(monkeypatch):
+    from hipengine.runtime.hy4_runner import _select_experts_chunk
+
+    real = np.argpartition
+    calls = []
+
+    def partition(*args, **kwargs):
+        calls.append(args[0].shape)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(np, 'argpartition', partition)
+    for logits, bias, k in ((np.ones((7, 32), 'f4'), 0, 16),
+                            (np.ones((7, 32), 'f8'), 0, 16),
+                            (np.ones((7, 32), 'f4'), np.zeros(32, 'f8'), 16),
+                            (np.ones((7, 32), 'f4'), 0, 32),
+                            (np.ones((1, 32), 'f4'), 0, 16)):
+        expected = tuple(map(np.stack, zip(*(select_experts(row, bias, k, 2.5) for row in logits))))
+        actual = _select_experts_chunk(logits, bias, k, 2.5)
+        for a, b in zip(actual, expected, strict=True):
+            assert a.dtype == b.dtype
+            np.testing.assert_array_equal(a.view('u1'), b.view('u1'))
+    assert calls == [(7, 32)]
+
+
 @pytest.mark.parametrize('rows', [2, 7, 32])
 def test_hy4_expert_activation_scratch_matches_reference(rows):
     from hipengine.kernels.cpu_reference.hy4 import sigmoid

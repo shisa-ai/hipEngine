@@ -25,7 +25,10 @@ measured 3.32% higher prefill throughput and 3.10% lower request latency at
 [aligned-header comparison](results/2026-11-22-gfx1151-hy4-decode-header-production.json)
 measured 0.78% higher decode throughput and 0.57% lower request latency at
 65 and 545 input tokens, with exact logits and greedy tokens in all 16
-requests.
+requests. The [default partial expert selector](results/2026-11-22-gfx1151-hy4-partial-router-production.json)
+raised prefill throughput by 1.21% and reduced request latency by 1.14% at
+321 and 577 input tokens, with exact routes, logits, and greedy tokens in all
+16 requests. The 512-token cross-engine table predates the selector change.
 
 At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).

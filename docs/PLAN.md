@@ -1355,6 +1355,9 @@ expert projections can share weight reads between two prompt routes to the
 same expert and still write outputs in the original route order. Multi-token
 FP32 router projections split independent expert outputs across a weight-owned
 CPU worker pool when four CPUs are available; singleton projections stay serial.
+Multi-token FP32 expert selection partitions the scores and stably sorts the
+leading candidates. Rows with ties across the cutoff use a stable full sort.
+Singleton routing keeps the scalar selector.
 For multi-token prefill, the session lazily allocates and reuses host scratch
 for routed expert activation. The routed tail consumes the activation before
 that scratch can be reused. Singleton prompts and decode do not allocate it.
