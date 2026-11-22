@@ -9,7 +9,7 @@ from statistics import median
 KERNEL = 'gguf_q4_k_selected_wavecol_pairrows_f32_kernel'
 
 
-def verify(run, reference, trace, *, shift=False, unroll=False):
+def verify(run, reference, trace, *, shift=False, unroll=False, uniform=False):
     assert run['engine'] == 'hipengine' and run['status'] == 'complete'
     assert run['power_at_start'] == run['power_at_end'] == reference['power_at_start']
     for key in ('host', 'backend', 'kernel', 'hipcc', 'quant', 'kv', 'context', 'concurrency',
@@ -33,9 +33,11 @@ def verify(run, reference, trace, *, shift=False, unroll=False):
         if KERNEL not in name:
             continue
         true = r'(?:true|1)'
-        tags = rf'{true}\s*,\s*{true}' if shift or unroll else true
-        if unroll:
+        tags = rf'{true}\s*,\s*{true}' if shift or unroll or uniform else true
+        if unroll or uniform:
             tags += r'\s*,\s*6'
+        if uniform:
+            tags += rf'\s*,\s*{true}'
         assert re.search(rf'{KERNEL}<\s*{tags}\s*>\s*\(', name), name
         assert [int(event[f'Workgroup_Size_{axis}']) for axis in 'XYZ'] == [128, 1, 1]
         ns = int(event['End_Timestamp']) - int(event['Start_Timestamp'])
@@ -59,8 +61,9 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--shift', action='store_true', help='require the aligned shift specialization')
     mode.add_argument('--unroll', action='store_true', help='require the fixed six-block kernel')
+    mode.add_argument('--uniform', action='store_true', help='require the six-block scalar header kernel')
     args = parser.parse_args()
     with args.trace.open(newline='') as f:
         result = verify(json.loads(args.run.read_bytes()), json.loads(args.reference.read_bytes()),
-                        csv.DictReader(f), shift=args.shift, unroll=args.unroll)
+                        csv.DictReader(f), shift=args.shift, unroll=args.unroll, uniform=args.uniform)
     print(json.dumps(result, indent=2, allow_nan=False))

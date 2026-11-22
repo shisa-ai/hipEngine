@@ -29,6 +29,9 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, w
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import gguf_q4_k_selected_wavecol_pairrows_f32
 
     load_backend_kernel_package('hip_gfx1151')
+    pair = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
+                   variant='selected_wavecol_pairrows_f32')
+    assert pair is not gguf_q4_k_selected_wavecol_pairrows_f32
     base = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
                    variant='selected_wavecol_gemv_f32_f32_out')
     assert is_registered(KernelKey('hip_gfx1151', 'linear', 'gguf_q4_k',
@@ -73,10 +76,11 @@ def test_q4_k_wavecol_reuses_expert_weights_without_reordering_outputs(fanout, w
         aligned(xp, ip, paired_weight, yp, x_rows, len(ids), len(raw), k, n, **opts)
         rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
         np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
-        gguf_q4_k_selected_wavecol_pairrows_f32(xp, pp, paired_weight, yp, x_rows, len(ids), len(raw), k, n,
-                                               pair_count=len(pairs), **opts)
-        rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
-    np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
+        for launch in (gguf_q4_k_selected_wavecol_pairrows_f32, pair):
+            launch(xp, pp, paired_weight, yp, x_rows, len(ids), len(raw), k, n,
+                   pair_count=len(pairs), **opts)
+            rt.memcpy(out.ctypes.data, yp, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+            np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
     dense = dequantize_gguf_data(raw[ids], GGMLQuantizationType.Q4_K)
     activations = np.repeat(x, len(ids) // x_rows, axis=0)
     np.testing.assert_allclose(out, np.einsum('rnk,rk->rn', dense, activations, dtype=np.float64),

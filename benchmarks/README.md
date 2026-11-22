@@ -19,22 +19,16 @@ full-logit and task-quality equivalence were not tested.
 | llama.cpp (ROCm) | 244.85–249.68 | 11.04–11.32 |
 
 [Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-decode-aligned-same-file-p512.json).
-The [paired checked dense Q8_0 comparison](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json)
-measured 3.32% higher prefill throughput and 3.10% lower request latency at
-321 and 577 input tokens, with exact logits in all 16 requests. A separate
-[aligned-header comparison](results/2026-11-22-gfx1151-hy4-decode-header-production.json)
-measured 0.78% higher decode throughput and 0.57% lower request latency at
-65 and 545 input tokens, with exact logits and greedy tokens in all 16
-requests. The [default partial expert selector](results/2026-11-22-gfx1151-hy4-partial-router-production.json)
-raised prefill throughput by 1.21% and reduced request latency by 1.14% at
-321 and 577 input tokens, with exact routes, logits, and greedy tokens in all
-16 requests. The 512-token cross-engine table predates the selector change.
+The 512-token table predates the [partial router](results/2026-11-22-gfx1151-hy4-partial-router-production.json)
+and [scalar-header expert kernel](results/2026-11-22-gfx1151-hy4-expert-uniform-header-production.json).
+The latter raised prefill throughput by 5.71% and lowered request latency by
+5.13% at 321 and 577 input tokens, with exact logits and tokens in all 16 requests.
 
 At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).
 The [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
 identified more host/device copies and more time in Q4_K projections in
-hipEngine at that width. The [current 512-token profile](results/2026-11-22-gfx1151-hy4-post-partial-router-profile.json)
+hipEngine at that width. The [512-token profile before scalar header loads](results/2026-11-22-gfx1151-hy4-post-partial-router-profile.json)
 recorded 3.39 s in dense Q8_0 kernels, 8.22 s in paired experts, and 0.67 s in
 transfer activity. Production uses serial host attention: the
 [four-worker comparison with BLAS caps unset](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json)

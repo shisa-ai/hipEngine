@@ -1409,21 +1409,32 @@ gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out = _make_selected_wrapper(
 )
 
 
-def gguf_q4_k_selected_wavecol_pairrows_f32(
-    x_ptr: int, pairs_ptr: int, qweight_ptr: int, out_ptr: int,
-    x_rows: int, rows: int, num_experts: int, in_features: int, out_features: int,
-    *, pair_count: int, stream: int = 0, library=None, runtime=None,
-) -> None:
-    """Screen FP32 expert weight reuse. The int32 map must cover each route once."""
-    library = library or build_gguf_q4_k_gemv()
-    runtime = runtime or get_hip_runtime()
-    fn = library.hipengine_gguf_q4_k_selected_wavecol_pairrows_f32
-    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 6 + [ctypes.c_void_p]
-    fn.restype = ctypes.c_int
-    status = fn(x_ptr, pairs_ptr, qweight_ptr, out_ptr, x_rows, rows, num_experts,
-                in_features, out_features, pair_count, stream)
-    if status:
-        runtime.check(status)
+def _make_pairrows_f32_wrapper(symbol):
+    def launch(
+        x_ptr: int, pairs_ptr: int, qweight_ptr: int, out_ptr: int,
+        x_rows: int, rows: int, num_experts: int, in_features: int, out_features: int,
+        *, pair_count: int, stream: int = 0, library=None, runtime=None,
+    ) -> None:
+        """Project paired FP32 routes. The int32 map must cover each route once."""
+        library = library or build_gguf_q4_k_gemv()
+        runtime = runtime or get_hip_runtime()
+        fn = getattr(library, symbol)
+        fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 6 + [ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        status = fn(x_ptr, pairs_ptr, qweight_ptr, out_ptr, x_rows, rows, num_experts,
+                    in_features, out_features, pair_count, stream)
+        if status:
+            runtime.check(status)
+
+    return launch
+
+
+gguf_q4_k_selected_wavecol_pairrows_f32 = _make_pairrows_f32_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_pairrows_f32"
+)
+gguf_q4_k_selected_wavecol_pairrows_uniform_f32 = _make_pairrows_f32_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_f32"
+)
 
 
 def gguf_q4_k_selected_grouped_prefill_compact_rowbatch8_bf16_bf16_out(

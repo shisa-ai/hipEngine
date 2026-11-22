@@ -19,20 +19,23 @@ ENGINE = 'hy4-expert-header-ab'
 PARENT = '5a0657f49b33cadc3e0ab94b755f573f03c9a997'
 
 
-def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT):
+def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT, registered_pair=None):
     native, stage = bench.native, Hy4Weights._stage_expert_routes
+    default_pair = registered_pair or gguf_q4_k_selected_wavecol_pairrows_f32
 
     @contextmanager
     def native_ab(args):
-        path = args.output.resolve().parent / 'q4_k_parent.hip'
-        source = SOURCE.relative_to(bench.ROOT).as_posix()
-        data = subprocess.check_output(['git', 'show', f'{parent_revision}:{source}'], cwd=bench.ROOT)
-        if path.exists():
-            assert path.read_bytes() == data
-        else:
-            path.write_bytes(data)
-        parent = build_hip(sources=[path], family='hy4_q4_k_parent_diagnostic', profile='decode',
-                           target_arch='gfx1151', output_name='hy4_q4_k_parent.so')
+        parent = None
+        if registered_pair is None:
+            path = args.output.resolve().parent / 'q4_k_parent.hip'
+            source = SOURCE.relative_to(bench.ROOT).as_posix()
+            data = subprocess.check_output(['git', 'show', f'{parent_revision}:{source}'], cwd=bench.ROOT)
+            if path.exists():
+                assert path.read_bytes() == data
+            else:
+                path.write_bytes(data)
+            parent = build_hip(sources=[path], family='hy4_q4_k_parent_diagnostic', profile='decode',
+                               target_arch='gfx1151', output_name='hy4_q4_k_parent.so')
         with native(SimpleNamespace(**{**vars(args), 'engine': 'hipengine'})) as generate:
             def call(tokens, outputs, arm):
                 assert arm in arms
@@ -44,7 +47,7 @@ def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT):
                     launch, opts = stage(w, codec, n, ids)
                     if launch is not w._pair_rows:
                         return launch, opts
-                    assert launch is gguf_q4_k_selected_wavecol_pairrows_f32
+                    assert launch is default_pair
                     assert codec == Q.Q4_K and ids.ndim == 2 and len(ids) == 32
 
                     def issue(x, routes, weight, out, x_rows, rows, experts, k, n, *,
@@ -56,8 +59,9 @@ def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT):
                         else:
                             assert x_rows == len(ids)
                             gate_up += 1
-                        launch(x, routes, weight, out, x_rows, rows, experts, k, n, pair_count=pair_count,
-                               runtime=runtime, library=parent if arm == arms[0] else library)
+                        fn = gguf_q4_k_selected_wavecol_pairrows_f32 if arm == arms[0] else launch
+                        fn(x, routes, weight, out, x_rows, rows, experts, k, n, pair_count=pair_count,
+                           runtime=runtime, library=(parent or library) if arm == arms[0] else library)
 
                     return issue, opts
 

@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default wave-uniform paired expert headers raised prefill throughput by 5.71% and reduced request latency by 5.13% at 321 and 577 input tokens. All 16 requests matched full logits and greedy tokens; the default trace confirmed scalar-header dispatch. [Production comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-production.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: wave-uniform paired expert headers raised prefill throughput by 5.64% and lowered request latency by 5.07% at 321 and 577 input tokens. All eight timing pairs improved, with exact logits and greedy tokens in all 16 requests. [Public comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: wave-uniform header addressing raised staged paired gate/up throughput by 8.68% and down throughput by 7.42% without tracing. All 36 outputs matched; the compiler emitted scalar header loads. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-screen.json).

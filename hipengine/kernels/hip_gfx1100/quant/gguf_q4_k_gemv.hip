@@ -1285,7 +1285,7 @@ __global__ void gguf_q4_k_selected_wavecol_f32_kernel(
 
 // Each map entry is (expert, original route, second route or -1).
 // Both accumulators follow the single-route wave-column reduction order.
-template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0>
+template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0, bool UniformHeader = false>
 __launch_bounds__(128, 2)
 __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
     const float* __restrict__ x, const int32_t* __restrict__ map,
@@ -1312,7 +1312,19 @@ __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
     uint32_t header[4];
     float d, dm;
     if constexpr (AlignedHeader) {
-      __builtin_memcpy(header, __builtin_assume_aligned(block, 16), sizeof(header));
+      const uint8_t* header_address = block;
+#if defined(__gfx1151__)
+      if constexpr (UniformHeader) {
+        // Each wave32 works on one column and shares its block header.
+        if (warpSize == 32) {
+          const auto address = reinterpret_cast<uintptr_t>(block);
+          const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+          const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address >> 32));
+          header_address = reinterpret_cast<const uint8_t*>((static_cast<uintptr_t>(hi) << 32) | lo);
+        }
+      }
+#endif
+      __builtin_memcpy(header, __builtin_assume_aligned(header_address, 16), sizeof(header));
       union { uint16_t u16; half_t f16; } d_bits, dm_bits;
       d_bits.u16 = static_cast<uint16_t>(header[0]);
       dm_bits.u16 = static_cast<uint16_t>(header[0] >> 16);
@@ -3095,7 +3107,8 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out(
                                           in_features, out_features, threads, stream, true);
 }
 
-extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_f32(
+template <bool UniformHeader>
+static int launch_gguf_q4_k_selected_wavecol_pairrows_f32(
     const float* x, const int32_t* map, const uint8_t* qweight, float* out,
     int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
     int64_t pairs, hipStream_t stream) {
@@ -3112,7 +3125,7 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_f32(
   // Preserve the byte-load fallback; specialize the common aligned route.
   const bool shift_rows = aligned && (fanout & (fanout - 1u)) == 0;
   const auto kernel = shift_rows
-      ? (k == 6 * QK_K ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6>
+      ? (k == 6 * QK_K ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6, UniformHeader>
                         : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true>)
       : aligned ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, false>
                 : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<false, false>;
@@ -3122,6 +3135,22 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_f32(
                     x, map, qweight, out, row_index_arg, static_cast<int>(rows),
                     static_cast<int>(experts), static_cast<int>(k), static_cast<int>(n));
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<false>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
 }
 
 extern "C" int hipengine_gguf_q4_k_selected_pack8_gemv_bf16_bf16_out(
