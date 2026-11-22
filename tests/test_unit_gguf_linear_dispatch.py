@@ -7406,6 +7406,32 @@ def test_q5_prefill_pair_declines_partial_tiles(rows):
     assert gguf_linear_module._q5_t16_dense_pair_silu_variant(rows) is None
 
 
+@pytest.mark.parametrize(
+    "backend,rows,k,n,expected",
+    (
+        ("hip_gfx1151", 32, 5120, 17408, "row32_"),
+        ("hip_gfx1151", 128, 5120, 17408, "row64_"),
+        ("hip_gfx1151", 129, 5120, 17408, ""),
+        ("hip_gfx1151", 193, 5120, 17408, ""),
+        ("hip_gfx1151", 256, 5120, 17408, ""),
+        ("hip_gfx1151", 257, 5120, 17408, ""),
+        ("hip_gfx1151", 193, 4096, 17408, "row128_"),
+        ("hip_gfx1151", 193, 5120, 13824, "row128_"),
+        ("hip_gfx1100", 193, 5120, 17408, "row128_"),
+    ),
+)
+def test_q5_prefill_pair_picks_backend_shape_tile(backend, rows, k, n, expected):
+    weight = _fake_weight(layout=LAYOUT_GGUF_Q5_K_T16, quant_key="gguf_q5_k_t16_v1")
+    plan = gguf_linear_module._resolve_gguf_linear_pair_silu_plan(
+        weight, weight, rows=rows, in_features=k, out_features=n, backend=backend,
+    )
+    assert plan.operation == "registered_pair"
+    assert plan.pair_key == KernelKey(
+        backend, "linear_pair_silu", "gguf_q5_k_t16_v1",
+        f"dense_dual_wmma_prefill_{expected}bf16_bf16_out",
+    )
+
+
 @pytest.mark.parametrize("rows", (32, 45, 96, 192, 300))
 def test_q5_prefill_pair_reaches_registered_owner(rows):
     weight = _fake_weight(layout=LAYOUT_GGUF_Q5_K_T16, quant_key="gguf_q5_k_t16_v1")

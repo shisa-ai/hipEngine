@@ -129,7 +129,7 @@ def _patch(
         "_iq_dense_prefill_dispatch": lambda dispatch, **kwargs: dispatch,
         "_iq_dense_decode_dispatch": lambda dispatch, **kwargs: dispatch,
         "_t16_c1_variant_dispatch": lambda dispatch, **kwargs: dispatch,
-        "_q5_t16_dense_pair_silu_variant": lambda rows: None,
+        "_q5_t16_dense_pair_silu_variant": lambda rows, **kwargs: None,
         "_iq4_xs_admitted_prefill_variant": lambda backend: "admitted",
         "_pack8_dual_wmma_silu_dispatch": lambda *args, **kwargs: None,
         "_q4_t16_dual_wmma_silu_dispatch": lambda *args, **kwargs: None,

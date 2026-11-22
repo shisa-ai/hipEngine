@@ -520,6 +520,9 @@ GGUF_Q6_PLANAR_LOWVGPR80_SHAPES = frozenset(
         (5_120, 17_408),
     }
 )
+# One 256-row tile stages the Q5 gate and up slabs once where the 128-row
+# owner would stage them twice. The generic row ladder handles other shapes.
+GGUF_Q5_T16_DENSE_DUAL_SILU_ROW256_BANDS = {(5_120, 17_408): (129, 256)}
 # Q5 uses separately measured per-band shape sets. The 96/112-VGPR owners
 # preserve the plain owner's per-tile order; row/shape misses retain plain.
 GGUF_Q5_T16_DENSE_LOWM_SHAPES = GGUF_Q4_T16_DENSE_LOWM_SHAPES
@@ -1380,6 +1383,7 @@ __all__ = [
     "GGUF_Q4_T16_PHYSICAL_SMALLM_SHAPES",
     "GGUF_Q4_T16_SELECTED_PAIRREUSE_MIN_ROWS",
     "GGUF_Q4_T16_SELECTED_PREFILL_AUTO_MODE",
+    "GGUF_Q5_T16_DENSE_DUAL_SILU_ROW256_BANDS",
     "GGUF_Q5_T16_DENSE_LOWM_SHAPES",
     "GGUF_Q5_T16_DENSE_LOWVGPR128_MAX_ROWS",
     "GGUF_Q5_T16_DENSE_LOWVGPR144_MAX_ROWS",

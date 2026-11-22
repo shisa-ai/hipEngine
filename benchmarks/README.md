@@ -40,6 +40,12 @@ The default paired-column Q5 loader raised 4K prefill from **333.57 to
 the greedy reference; a separate GPU trace confirmed default dispatch.
 [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-paired-prefill.json).
 
+Using the 256-row fused Q5 gate/up tile raised 4K prefill from **347.92 to
+358.81 input tok/s (+3.13% versus the faster control)** in the ordinary
+server. All 30 timed responses matched the reference token IDs and finish
+reasons, and a separate trace confirmed all 144 fused Q5 launches used the
+wider tile. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-dual-prefill.json).
+
 ## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
 
 For one uncached HTTP request with BF16 KV and 128 greedy outputs, the

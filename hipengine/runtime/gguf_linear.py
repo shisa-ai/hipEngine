@@ -6312,15 +6312,26 @@ _Q5_T16_DENSE_DUAL_SILU_ROW_VARIANTS = (
 _Q5_T16_DENSE_DUAL_SILU_MIN_TILE_ROWS = 32
 
 
-def _q5_t16_dense_pair_silu_variant(rows: int) -> str | None:
+def _q5_t16_dense_pair_silu_variant(
+    rows: int,
+    *,
+    backend: str | None = None,
+    in_features: int = 0,
+    out_features: int = 0,
+) -> str | None:
     """Row-qualified Q5T16 gate/up dual fused-SiLU owner, if any.
 
-    Returns ``None`` below one full row tile, so a verifier-row call keeps the
-    two-singles path (see ``_Q5_T16_DENSE_DUAL_SILU_MIN_TILE_ROWS``).
+    Below one full row tile, keep the two-singles verifier path.
     """
 
     if int(rows) < _Q5_T16_DENSE_DUAL_SILU_MIN_TILE_ROWS:
         return None
+    if backend is not None:
+        row_band = backend_package_capability(
+            backend, "GGUF_Q5_T16_DENSE_DUAL_SILU_ROW256_BANDS", {}
+        ).get((in_features, out_features))
+        if row_band is not None and row_band[0] <= rows <= row_band[1]:
+            return "dense_dual_wmma_prefill_bf16_bf16_out"
     for min_rows, variant in _Q5_T16_DENSE_DUAL_SILU_ROW_VARIANTS:
         if rows >= min_rows:
             return variant
@@ -8388,7 +8399,12 @@ def _resolve_gguf_linear_pair_silu_plan(
                     library_key="gguf_iq4_xs",
                 )
         q5_pair_variant = (
-            _q5_t16_dense_pair_silu_variant(int(rows))
+            _q5_t16_dense_pair_silu_variant(
+                int(rows),
+                backend=resolved_backend,
+                in_features=in_features,
+                out_features=out_features,
+            )
             if dense_pair_quant == "gguf_q5_k_t16_v1"
             else None
         )
