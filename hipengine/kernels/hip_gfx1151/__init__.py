@@ -32,6 +32,11 @@ from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import (
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_spans,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_threads_spans,
 )
+from hipengine.kernels.hip_gfx1100.fused.gguf_iq4_q4_pair import (
+    gguf_iq4_q4_pair_silu_bf16_bf16_out,
+    gguf_q4_iq4_pair_silu_bf16_bf16_out,
+    launch_mixed_pair_silu_shared_rows,
+)
 from hipengine.kernels.hip_gfx1100.linear_attn.gdn import (
     qwen35_gdn_recurrent_rmsnorm_gate_indexed_shared_statecache24_lowp_bf16,
     qwen35_gdn_recurrent_rmsnorm_gate_indexed_shared_statecache24_lowp_bf16_fp16state,
@@ -928,6 +933,20 @@ def gguf_q6_k_t16_qmicro_planar_wmma_prefill_gfx1151_bf16_bf16_out(
 
 
 
+def _gguf_mixed_pair_silu_gfx1151(
+    x_ptr, gate_ptr, up_ptr, out_ptr, rows, in_features, out_features, *, reverse, **kwargs
+):
+    args = (x_ptr, gate_ptr, up_ptr, out_ptr, rows, in_features, out_features)
+    if (
+        rows in (2, 4)
+        and (in_features, out_features) == (5120, 17408)
+        and single_native_verifier_enabled()
+    ):
+        return launch_mixed_pair_silu_shared_rows(*args, reverse=reverse, **kwargs)
+    parent = gguf_q4_iq4_pair_silu_bf16_bf16_out if reverse else gguf_iq4_q4_pair_silu_bf16_bf16_out
+    return parent(*args, **kwargs)
+
+
 def _gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out(
     x_ptr: int,
     tiles_ptr: int,
@@ -1695,6 +1714,12 @@ _GFX1151_ALIAS_EXCLUSIONS = frozenset(
     }
 )
 _GFX1151_OVERRIDES = {
+    (
+        "linear_pair_silu", "gguf_iq4_xs+gguf_q4_k_t16_v1", "iq4_q4_pair_silu_bf16_bf16_out",
+    ): partial(_gguf_mixed_pair_silu_gfx1151, reverse=False),
+    (
+        "linear_pair_silu", "gguf_q4_k_t16_v1+gguf_iq4_xs", "q4_iq4_pair_silu_bf16_bf16_out",
+    ): partial(_gguf_mixed_pair_silu_gfx1151, reverse=True),
     (
         "linear_pair_silu",
         "gguf_iq4_xs",

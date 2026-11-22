@@ -60,6 +60,13 @@ plain decode and both controls. Speculation also matched plain decode on
 all 18 prompts at each padded length, but was slower end to end at 1,290
 and 4,096 prompt tokens with a 32-output cap. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-verifier-loads.json).
 
+Sharing decoded IQ4_XS/Q4_K gate and up weights across verifier rows raised
+short budget-three throughput from **18.24 to 20.06 output tok/s (+10.0%
+versus the faster control)** on the same 18-prompt suite. All outputs matched
+plain greedy decoding, including the padded 1,290- and 4,096-token suites.
+Budget-three speculation was still slower than plain decoding on those padded
+suites. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-mixed-pair-verifier.json).
+
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
 A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),

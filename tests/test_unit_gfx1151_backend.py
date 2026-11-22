@@ -1718,6 +1718,31 @@ def test_q5_rowtile_uses_measured_loads_only_in_single_verifier(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mixed_pair_shares_weights_only_in_single_native_verifier(monkeypatch, reverse):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+
+    parent = "gguf_q4_iq4_pair_silu" if reverse else "gguf_iq4_q4_pair_silu"
+    quant = "gguf_q4_k_t16_v1+gguf_iq4_xs" if reverse else "gguf_iq4_xs+gguf_q4_k_t16_v1"
+    calls = []
+    monkeypatch.setattr(gfx1151_backend, parent + "_bf16_bf16_out",
+                        lambda *a, **kw: calls.append(("parent", a, kw)))
+    monkeypatch.setattr(gfx1151_backend, "launch_mixed_pair_silu_shared_rows",
+                        lambda *a, **kw: calls.append(("shared", a, kw)))
+    fn = resolve(backend="hip_gfx1151", layer="linear_pair_silu", quant=quant,
+                 variant=parent.removeprefix("gguf_") + "_bf16_bf16_out")
+    opts = dict(stream=42, library=object(), runtime=object())
+    fn(1, 2, 3, 4, 4, 5120, 17408, **opts)
+    with single_native_verifier_session(True):
+        for rows in (1, 2, 3, 4, 5):
+            fn(1, 2, 3, 4, rows, 5120, 17408, **opts)
+        fn(1, 2, 3, 4, 4, 5120, 17424, **opts)
+    assert [c[0] for c in calls] == ["parent", "parent", "shared", "parent", "shared", "parent", "parent"]
+    for _, args, kwargs in calls:
+        assert args[:4] == (1, 2, 3, 4) and all(kwargs[k] is v for k, v in opts.items())
+    assert all(kw["reverse"] is reverse for route, _, kw in calls if route == "shared")
+
+
 def test_gfx1151_backend_declares_generation2_physical_widths() -> None:
     assert _capability("GGUF_SHARED_SLOT_AR_PHYSICAL_WIDTHS") == (1, 2, 3, 4, 5, 6, 7, 8)
     assert backend_package_capability(

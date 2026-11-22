@@ -197,6 +197,34 @@ def gguf_q4_iq4_pair_silu_bf16_bf16_out(
         )
 
 
+def launch_mixed_pair_silu_shared_rows(
+    x_ptr: int,
+    gate_ptr: int,
+    up_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    reverse: bool,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Share weight decoding across two or four rows with the scalar reduction order."""
+    lib = library or _default_library()
+    fn = signed_kernel_fn(
+        lib,
+        "hipengine_gguf_iq4_q4_pair_shared_rows_silu",
+        [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 3 + [ctypes.c_int, ctypes.c_void_p],
+        ctypes.c_int,
+    )
+    iq4, q4 = (up_ptr, gate_ptr) if reverse else (gate_ptr, up_ptr)
+    (runtime or get_hip_runtime()).check(
+        fn(x_ptr, iq4, q4, out_ptr, in_features, out_features, rows, reverse, stream)
+    )
+
+
 def gguf_iq4_q5_pair_silu_bf16_bf16_out(
     x_ptr: int,
     wa_ptr: int,
