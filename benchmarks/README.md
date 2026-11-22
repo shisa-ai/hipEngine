@@ -7,19 +7,19 @@ Last updated: **2026-11-28 UTC**
 Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
 FP32 latent KV and no speculation in hipEngine.
 
-At 512 input tokens, ROCm llama.cpp was **14.07× faster in prefill** and
-**1.72× faster in decode** (geometric means across four prompts). Both engines
+At 512 input tokens, ROCm llama.cpp was **13.72× faster in prefill** and
+**1.70× faster in decode** (geometric means across four prompts). Both engines
 ran the same GGUF files and token IDs three times, with 32 decode transitions
 per request. All 24 requests matched the saved greedy continuations;
 full-logit and task-quality equivalence were not tested.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 17.46–17.78 | 6.42–6.43 |
-| llama.cpp (ROCm) | 244.25–250.07 | 10.99–11.15 |
+| hipEngine | 17.93–18.12 | 6.45–6.46 |
+| llama.cpp (ROCm) | 245.20–249.59 | 10.85–11.07 |
 
-[Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-unroll-same-file-p512.json).
-The later [checked dense Q8_0 comparison](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json)
+[Inputs, timings, and engine identities](results/2026-11-22-gfx1151-hy4-checked-same-file-p512.json).
+The [paired checked dense Q8_0 comparison](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json)
 measured 3.32% higher prefill throughput and 3.10% lower request latency at
 321 and 577 input tokens, with exact logits in all 16 requests.
 
@@ -27,7 +27,7 @@ At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
 [separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).
 The [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
 identified more host/device copies and more time in Q4_K projections in
-hipEngine at that width. In the [current 512-token trace](results/2026-11-22-gfx1151-hy4-post-unroll-profile.json),
+hipEngine at that width. In the [512-token trace before checked Q8_0 dispatch](results/2026-11-22-gfx1151-hy4-post-unroll-profile.json),
 most time inside HIP copy calls overlapped GPU kernels; transfer activity itself
 occupied 0.66 s. Production uses serial host attention: the
 [four-worker comparison with BLAS caps unset](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json)

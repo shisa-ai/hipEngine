@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512-token same-file comparison: hipEngine prefill rose from 17.46–17.78 to 17.93–18.12 tok/s (+2.34% across sessions). Pinned ROCm llama.cpp led by 13.72× in prefill and 1.70× in decode. All 24 requests matched greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-checked-same-file-p512.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: registered checked dense Q8_0 dispatch improved prefill by 3.32% and reduced request latency by 3.10% at 321 and 577 input tokens. All 16 requests matched logits and greedy tokens. [Production comparison and default trace](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked full-row Q8_0 improved prefill by 3.41% and reduced request latency by 3.15% at 321 and 577 input tokens. All 16 requests matched logits and greedy tokens. [Public request comparison](results/2026-11-22-gfx1151-hy4-dense-q8-checked-ab.json).
