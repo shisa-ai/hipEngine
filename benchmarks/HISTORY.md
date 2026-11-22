@@ -122,7 +122,11 @@ including staging and readback rose 2.93% for gate/up and 2.76% for down.
 Only the original kernel fed generation in the replay. The [public request comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-ab.json)
 raised prefill throughput by 2.11% and lowered total latency by 1.94% at 321
 and 577 input tokens. It won all eight pairs on both measures. All 16 runs
-matched the saved full logits and greedy tokens.
+matched the saved full logits and greedy tokens. The [registered specialization](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
+raised prefill throughput by 2.18% and lowered request latency by 2.01% over
+the scalar-header shuffle path. All eight pairs improved on both measures,
+and all 16 requests matched exactly. A default request trace confirmed
+lane shifts only in paired prefill, with unchanged singleton and decode paths.
 
 A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
 replaced division with a shift, improving staged throughput by 1.44% for

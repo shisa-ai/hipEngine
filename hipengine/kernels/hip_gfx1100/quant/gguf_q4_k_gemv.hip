@@ -1300,9 +1300,38 @@ __global__ void gguf_q4_k_selected_wavecol_f32_kernel(
   }
 }
 
+// H7C-style exchange and row shifts preserve the shuffle tree at lane zero.
+template <int Shift>
+__device__ inline float q4_pairrows_dpp_shift(float value) {
+  const int bits = __builtin_bit_cast(int, value);
+  return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(bits, 0x100 + Shift, 0xF, 0xF, true));
+}
+
+template <bool Dpp>
+__device__ inline float q4_pairrows_reduce(float value) {
+#if defined(__gfx1151__)
+  if constexpr (Dpp) {
+    if (warpSize == 32) {
+      const auto bits = __builtin_bit_cast(uint32_t, value);
+      value += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(
+          bits, bits, 0x76543210U, 0xFEDCBA98U, false, false));
+      value += q4_pairrows_dpp_shift<8>(value);
+      value += q4_pairrows_dpp_shift<4>(value);
+      value += q4_pairrows_dpp_shift<2>(value);
+      float result;
+      asm volatile(
+          "v_add_f32_dpp %0, %1, %1 row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+          : "=v"(result) : "v"(value));
+      return result;
+    }
+  }
+#endif
+  return warp_reduce_sum(value);
+}
+
 // Each map entry is (expert, original route, second route or -1).
 // Both accumulators follow the single-route wave-column reduction order.
-template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0, bool UniformHeader = false>
+template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0, bool UniformHeader = false, bool Dpp = false>
 __launch_bounds__(128, 2)
 __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
     const float* __restrict__ x, const int32_t* __restrict__ map,
@@ -1366,12 +1395,12 @@ __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
       }
     }
   }
-  a0 = warp_reduce_sum(a0); a1 = warp_reduce_sum(a1);
-  a2 = warp_reduce_sum(a2); a3 = warp_reduce_sum(a3);
+  a0 = q4_pairrows_reduce<Dpp>(a0); a1 = q4_pairrows_reduce<Dpp>(a1);
+  a2 = q4_pairrows_reduce<Dpp>(a2); a3 = q4_pairrows_reduce<Dpp>(a3);
   if (lane == 0) out[static_cast<int64_t>(first) * n + col] = (((0.0f + a0) + a1) + a2) + a3;
   if (second >= 0) {
-    b0 = warp_reduce_sum(b0); b1 = warp_reduce_sum(b1);
-    b2 = warp_reduce_sum(b2); b3 = warp_reduce_sum(b3);
+    b0 = q4_pairrows_reduce<Dpp>(b0); b1 = q4_pairrows_reduce<Dpp>(b1);
+    b2 = q4_pairrows_reduce<Dpp>(b2); b3 = q4_pairrows_reduce<Dpp>(b3);
     if (lane == 0) out[static_cast<int64_t>(second) * n + col] = (((0.0f + b0) + b1) + b2) + b3;
   }
 }
@@ -3122,7 +3151,7 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out(
                                                 in_features, out_features, threads, stream, true);
 }
 
-template <bool UniformHeader>
+template <bool UniformHeader, bool Dpp = false>
 static int launch_gguf_q4_k_selected_wavecol_pairrows_f32(
     const float* x, const int32_t* map, const uint8_t* qweight, float* out,
     int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
@@ -3140,7 +3169,7 @@ static int launch_gguf_q4_k_selected_wavecol_pairrows_f32(
   // Preserve the byte-load fallback; specialize the common aligned route.
   const bool shift_rows = aligned && (fanout & (fanout - 1u)) == 0;
   const auto kernel = shift_rows
-      ? (k == 6 * QK_K ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6, UniformHeader>
+      ? (k == 6 * QK_K ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6, UniformHeader, Dpp>
                         : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true>)
       : aligned ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, false>
                 : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<false, false>;
@@ -3165,6 +3194,14 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_f32(
     int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
     int64_t pairs, hipStream_t stream) {
   return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true, true>(
       x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
 }
 

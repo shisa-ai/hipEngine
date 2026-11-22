@@ -33,8 +33,8 @@ identified more host/device copies and more time in Q4_K projections in
 hipEngine at that width. In the [current 512-token profile](results/2026-11-22-gfx1151-hy4-post-scalar-decode-profile.json),
 paired Q4_K experts accounted for 7.57 s of GPU kernel time, followed by
 3.42 s in dense Q8_0. A separate host profile measured 5.13 s in attention.
-The [paired reduction comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-ab.json)
-raised prefill throughput by 2.11% at 321 and 577 input tokens.
+The [production lane-shift comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
+raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens.
 Production uses serial host attention: the
 [four-worker comparison with BLAS caps unset](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json)
 slowed prefill and total requests at both tested lengths.

@@ -19,7 +19,8 @@ ENGINE = 'hy4-expert-header-ab'
 PARENT = '5a0657f49b33cadc3e0ab94b755f573f03c9a997'
 
 
-def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT, registered_pair=None):
+def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT, registered_pair=None,
+         control_pair=gguf_q4_k_selected_wavecol_pairrows_f32):
     native, stage = bench.native, Hy4Weights._stage_expert_routes
     default_pair = registered_pair or gguf_q4_k_selected_wavecol_pairrows_f32
 
@@ -59,7 +60,7 @@ def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT, registered_pair=No
                         else:
                             assert x_rows == len(ids)
                             gate_up += 1
-                        fn = gguf_q4_k_selected_wavecol_pairrows_f32 if arm == arms[0] else launch
+                        fn = control_pair if arm == arms[0] else launch
                         fn(x, routes, weight, out, x_rows, rows, experts, k, n, pair_count=pair_count,
                            runtime=runtime, library=(parent or library) if arm == arms[0] else library)
 
