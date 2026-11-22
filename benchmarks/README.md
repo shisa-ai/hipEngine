@@ -71,7 +71,10 @@ measured 0.55% higher decode throughput at 65 and 545 input tokens, with
 identical logits and greedy tokens in all 16 requests. The [production
 route](results/2026-11-21-gfx1151-hy4-expert-route-reuse-production.json)
 reproduced the 0.55% decode gain and saved 1,312 uploads per 32 decode
-transitions. Prefill continues to stage the gate/up and down routes separately.
+transitions. A [prefill comparison](results/2026-11-22-gfx1151-hy4-prefill-route-reuse-ab.json)
+removed 82 uploads at 65 tokens and 697 at 545 tokens, but reduced prefill
+throughput by 0.18% across four cases. All 16 requests matched logits and
+greedy tokens. Prefill still stages the gate/up and down routes separately.
 [Batching expert selection](results/2026-11-21-gfx1151-hy4-expert-selection-diagnostic.json)
 improved 65-token prefill throughput by 1.76% but reduced it by 0.41% at
 545 tokens. All 16 requests matched logits and greedy IDs. The default
