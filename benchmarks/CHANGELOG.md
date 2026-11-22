@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: after activation scratch reuse, a 512-token trace attributed 8.95 s to paired Q4_K expert kernels. A separate host profile measured 5.67 s for attention and 2.75 s for expert activation. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-activation-profile.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: request-local rotary tables preserved exact logits and greedy tokens in 16 requests at 65 and 545 prompt tokens, but did not reduce whole-request latency (+0.09%). Default unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-rope-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: overlapping the host router with the GPU routed-input projection reduced prefill throughput by 0.73% across four 65- and 545-token cases. All 16 requests matched logits and greedy tokens; the default is unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-router-overlap-ab.json).

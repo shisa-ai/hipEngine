@@ -197,7 +197,11 @@ the throughput table uses the unprofiled runs. A [second trace before
 activation buffer reuse](results/2026-11-21-gfx1151-hy4-current-phase-profile.json) again
 recorded 13,665 prefill copies and 8.80 s in Q4_K expert projections. A
 separate instrumented run attributed 5.20 s to host attention and 4.20 s to
-sigmoid.
+sigmoid. After activation scratch reuse, a [fresh trace](results/2026-11-22-gfx1151-hy4-post-activation-profile.json)
+of the same prompt found 8.95 s in paired Q4_K expert kernels and the same
+13,665 prefill copies. In a separate host profile, attention took 5.67 s
+and expert activation took 2.75 s. Both replays matched the nine saved greedy
+IDs; these are profiled phase timings, not throughput measurements.
 
 A [dense Q8_0 operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json)
 found a 1.10× geometric-mean speedup for three-plane tiled attention Q-B

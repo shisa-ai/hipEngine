@@ -86,6 +86,7 @@ def main():
             patches.enter_context(wrap(Hy4Weights, 'selected_pair', lambda *_: 'gpu/expert_gate_up'))
             patches.enter_context(wrap(Hy4Weights, 'routed_tail', lambda *_: 'gpu/expert_tail'))
             patches.enter_context(wrap(Hy4Weights, 'decode_routed_experts', lambda *_: 'expert_decode_chain'))
+            patches.enter_context(wrap(runner.Hy4Session, '_prefill_expert_activation', lambda *_: 'expert_activation'))
             patches.enter_context(wrap(Hy4Weights, 'embedding'))
             patches.enter_context(wrap(EngramRowReader, 'read_rows'))
             for operator in ('mla_attend', 'select_experts', 'rms', 'rope', 'pool_key',
