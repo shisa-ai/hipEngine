@@ -43,7 +43,10 @@ The short code prompt regression did not repeat. All 32 requests across the
 two runs matched full logits and greedy tokens. The [registered default](results/2026-11-22-gfx1151-hy4-head-fourrows-production.json)
 raised prefill throughput by 0.54% and lowered request latency by 0.44%
 across both depths. It matched all 16 requests bit for bit and retained the
-paired kernel for singleton decode and incomplete tiles.
+paired kernel for singleton decode and incomplete tiles. In the [512-token
+same-file rerun](results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json),
+pinned ROCm llama.cpp still led by 12.23× in prefill and 1.67× in decode.
+All 24 greedy continuations matched; full logits were not compared across engines.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means

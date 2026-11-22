@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 20.21–20.30 prefill tok/s and 6.65–6.68 decode tok/s. Pinned ROCm llama.cpp had 12.23× the prefill throughput and 1.67× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default four-token Q8_0 head tiles raised prefill throughput by 0.54% and lowered request latency by 0.44% across 65- and 545-token inputs. All 16 requests matched full logits and greedy tokens. Singleton decode keeps the paired kernel. [Production comparison](results/2026-11-22-gfx1151-hy4-head-fourrows-production.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a fresh four-token head-tiling comparison raised prefill throughput by 0.69% and reduced request latency by 0.59% at 545 input tokens. The short code prompt regression did not repeat; all 16 requests matched full logits and greedy tokens. [Independent repeat](results/2026-11-22-gfx1151-hy4-head-fourrows-repeat.json).
