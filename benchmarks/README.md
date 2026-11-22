@@ -115,7 +115,10 @@ NumPy's exponential and fused the surrounding operations. The activation ran
 is operator throughput, not an end-to-end speedup. In [public generation](results/2026-11-22-gfx1151-hy4-native-activation-ab.json),
 activation ran 5.66× as fast and all 16 requests matched baseline logits and
 greedy tokens. Prefill throughput fell 0.42% and request latency rose 0.52%.
-Production keeps the NumPy path.
+Production keeps the NumPy path. In a [paired prefill profile](results/2026-11-22-gfx1151-hy4-native-activation-profile.json),
+native activation saved 2.41 s on each 545-token case, but prefill took
+0.71–0.79 s longer. Host attention added 0.88–0.89 s, the largest measured
+increase. The profile does not establish why those operations slowed.
 An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
 lost all 18 stage comparisons at both tested workgroup sizes. The faster
 integer variant achieved 0.786× the paired FP32 throughput with staging and
