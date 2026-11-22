@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: aligned Q4_K header reads raised staged paired-expert projection throughput by 7.06% for gate/up and 6.23% for down. All 36 operand sets matched bit for bit. [Operator comparison and dispatch trace](results/2026-11-22-gfx1151-hy4-expert-header-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: with BLAS thread caps unset, four-worker stable and wrapped attention reduced prefill throughput by 1.80% at 321 tokens and 5.40% at 577 tokens. All 16 requests matched logits and greedy tokens within the run. Production stays serial. [Paired comparison](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-worker stable and wrapped attention raised prefill throughput by 3.14% at 321 tokens and 4.04% at 577 tokens with single-threaded BLAS. All 16 requests matched saved logits and greedy tokens. [Paired comparison](results/2026-11-22-gfx1151-hy4-combined-mla-ab.json).
