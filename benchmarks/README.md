@@ -173,7 +173,10 @@ on the host path and matched exactly. A [fixed-token replay](results/2026-11-22-
 matched all 171 top tokens, with a maximum KL divergence of 0.000929 nats.
 On the 2,061-token trajectory, 30 of 540 sparse selections changed which
 keys were selected, while replay and Engram lookups remained deterministic.
-This is a numerical pilot, not production qualification; the default is unchanged.
+This is a numerical pilot, not production qualification. An [expanded replay](results/2026-11-22-gfx1151-hy4-rocblas-value-categories.json)
+matched all 557 top tokens across four categories and held-out prompts. The
+maximum KL divergence was 0.02656 nats: below the 0.05 ceiling but above the
+0.02 review threshold. The default is unchanged.
 
 A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
 improved decode by 3.83% but slowed prefill by 1.56% across four 65- and

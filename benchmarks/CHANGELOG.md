@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: value-only rocBLAS matched all 557 top tokens in a broader replay. One row reached 0.02656 nats KL divergence and requires review; the default is unchanged. [Category replay](results/2026-11-22-gfx1151-hy4-rocblas-value-categories.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: value-only rocBLAS matched all 171 top tokens on fixed continuations, with a maximum KL divergence of 0.000929 nats. Sparse key membership changed in 30 of 540 selections. [Numerical pilot](results/2026-11-22-gfx1151-hy4-rocblas-value-numerics.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: value-only rocBLAS raised 545-token prefill throughput by 1.33% and reduced request latency by 1.21%. Greedy tokens matched, but logits differed on the longer prompts. [Public A/B](results/2026-11-22-gfx1151-hy4-rocblas-value-ab.json).
