@@ -1,3 +1,5 @@
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: serial activation tiling cut reusable scratch from 9.75 to 3.28 MiB with exact outputs but ran at 0.996× current activation throughput. [Operator screen](results/2026-11-22-gfx1151-hy4-tiled-activation-screen.json).
+
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four CPU workers sped up expert activation by 2.28× but reduced prefill throughput by 1.07% across four 65- and 545-token cases. All 16 requests matched logits and greedy tokens; serial stays the default. [Public A/B](results/2026-11-22-gfx1151-hy4-threaded-activation-ab.json).
 
 - **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four CPU workers ran the 32-token expert activation at 1.70× serial throughput with bitwise parity on all 18 samples. [Operator screen](results/2026-11-21-gfx1151-hy4-threaded-activation-screen.json).
