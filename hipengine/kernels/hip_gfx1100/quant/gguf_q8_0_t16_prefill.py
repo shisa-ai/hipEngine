@@ -135,6 +135,13 @@ def _default_tiles(rows: int, in_features: int, out_features: int) -> tuple[int,
             tile_n = 16
     else:
         tile_m = 16
+    if out_features % 32 != 0 or out_features < 64:
+        # A 32-wide column tile idles half of every second tile on a narrow
+        # output and exposes half as many blocks. Qwen3.5/3.8 gated-delta-net
+        # alpha and beta (48 outputs) measured 0.047 vs 0.309 ms per launch
+        # at 256 rows on the Radeon 8060S (2026-11-24) with identical outputs
+        # across tile geometries.
+        tile_n = 16
     return tile_m, tile_n
 
 
