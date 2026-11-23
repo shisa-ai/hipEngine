@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default specialized paired Q4_K expert loops raised prefill throughput by 6.15% and reduced request latency by 3.85% at 65 and 545 input tokens versus the prior kernel. All 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-production.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: separate loops for single and paired expert routes raised prefill throughput by 6.09% and reduced request latency by 3.79% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-ab.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: specializing the paired Q4_K kernel for routes with and without a partner increased projection throughput by 26.15% for gate/up and 23.87% for down, including staging and readback. All 36 replay outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-paired-routebranch-screen.json).

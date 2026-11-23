@@ -9,7 +9,8 @@ from statistics import median
 KERNEL = 'gguf_q4_k_selected_wavecol_pairrows_f32_kernel'
 
 
-def verify(run, reference, trace, *, shift=False, unroll=False, uniform=False, dpp=False, hoist=False):
+def verify(run, reference, trace, *, shift=False, unroll=False, uniform=False, dpp=False, hoist=False,
+           routebranch=False):
     assert run['engine'] == 'hipengine' and run['status'] == 'complete'
     assert run['power_at_start'] == run['power_at_end'] == reference['power_at_start']
     for key in ('host', 'backend', 'kernel', 'hipcc', 'quant', 'kv', 'context', 'concurrency',
@@ -33,9 +34,9 @@ def verify(run, reference, trace, *, shift=False, unroll=False, uniform=False, d
         if KERNEL not in name:
             continue
         true = r'(?:true|1)'
-        flags = 5 if hoist else 4 if dpp else 3 if uniform else 2 if unroll or shift else 1
+        flags = 6 if routebranch else 5 if hoist else 4 if dpp else 3 if uniform else 2 if unroll or shift else 1
         params = [true] * flags
-        if unroll or uniform or dpp or hoist:
+        if unroll or uniform or dpp or hoist or routebranch:
             params.insert(2, '6')
         tags = r'\s*,\s*'.join(params)
         assert re.search(rf'{KERNEL}<\s*{tags}\s*>\s*\(', name), name
@@ -64,9 +65,10 @@ if __name__ == '__main__':
     mode.add_argument('--uniform', action='store_true', help='require the six-block scalar header kernel')
     mode.add_argument('--dpp', action='store_true', help='require the scalar header kernel with lane-shift reduction')
     mode.add_argument('--hoist', action='store_true', help='require the shared header base with lane-shift reduction')
+    mode.add_argument('--routebranch', action='store_true', help='require the specialized singleton and pair loops')
     args = parser.parse_args()
     with args.trace.open(newline='') as f:
         result = verify(json.loads(args.run.read_bytes()), json.loads(args.reference.read_bytes()),
                         csv.DictReader(f), shift=args.shift, unroll=args.unroll, uniform=args.uniform, dpp=args.dpp,
-                        hoist=args.hoist)
+                        hoist=args.hoist, routebranch=args.routebranch)
     print(json.dumps(result, indent=2, allow_nan=False))

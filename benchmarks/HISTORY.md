@@ -96,7 +96,12 @@ thread instead of 64, with no scratch allocation in either path. Only the
 shipping path fed generation in the replay. The [public comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-ab.json)
 showed 6.09% higher prefill throughput and 3.79% lower request latency.
 All eight pairs improved on both measures, and all 16 requests matched
-full logits and greedy tokens. Decode dispatch was unchanged.
+full logits and greedy tokens. The [registered default](results/2026-11-23-gfx1151-hy4-paired-routebranch-production.json)
+reproduced the gain against the pre-change binary: 6.15% higher prefill
+throughput and 3.85% lower request latency across 65 and 545 input tokens.
+All eight pairs improved on both measures and all 16 requests matched.
+The default-route trace confirmed 492 specialized launches with no scratch
+allocation. Decode dispatch was unchanged.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means

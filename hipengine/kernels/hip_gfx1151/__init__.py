@@ -1990,7 +1990,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     )
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
         gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out,
-        gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_hoist_f32,
+        gguf_q4_k_selected_wavecol_pairrows_routebranch_f32,
         gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out,
         gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out,
     )
@@ -2011,7 +2011,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
 
     pair_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32")
     if replace or not is_registered(pair_key):
-        register(pair_key, gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_hoist_f32, replace=replace)
+        register(pair_key, gguf_q4_k_selected_wavecol_pairrows_routebranch_f32, replace=replace)
 
     for variant, launch in (
         ("selected_wavecol_aligned_gemv_f32_f32_out", gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out),

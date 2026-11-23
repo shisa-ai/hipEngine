@@ -19,46 +19,15 @@ full-logit and task-quality equivalence were not tested.
 | llama.cpp (ROCm) | 245.05–249.88 | 10.94–11.17 |
 
 [Inputs, timings, and engine identities](results/2026-11-23-gfx1151-hy4-resident-output-same-file-p512.json).
-The [paired scalar-header comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-production.json)
-isolates that kernel change: 5.71% higher prefill throughput and 5.13% lower
-request latency at 321 and 577 input tokens, with exact logits and tokens.
-In a [separate paired decode comparison](results/2026-11-22-gfx1151-hy4-decode-uniform-production.json),
-scalar decode headers increased decode throughput by 2.03% and lowered
-request latency by 0.71% at 65 and 545 input tokens, with exact logits and tokens.
+The [specialized expert loops](results/2026-11-23-gfx1151-hy4-paired-routebranch-production.json)
+raised prefill throughput by 6.15% and lowered request latency by 3.85%
+versus the previous kernel across 65- and 545-token prompts. The
+[GPU-resident attention output](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json)
+separately raised prefill throughput by 2.96% and lowered request latency
+by 1.75% at the same lengths. Both comparisons matched full logits and
+greedy tokens; neither changed decode dispatch.
 
-At a matched 32-token chunk width, llama.cpp led prefill by 5.13× in a
-[separate sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).
-The [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
-identified more host/device copies and more time in Q4_K projections in
-hipEngine at that width. In an [earlier 512-token profile](results/2026-11-22-gfx1151-hy4-post-scalar-decode-profile.json),
-paired Q4_K experts accounted for 7.57 s of GPU kernel time, followed by
-3.42 s in dense Q8_0. A separate host profile measured 5.13 s in attention.
-A [512-token profile](results/2026-11-23-gfx1151-hy4-resident-output-profile.json)
-confirmed 672 fewer readbacks and 1,152 MiB less requested copy payload.
-Paired Q4_K experts remained the largest GPU kernel group (7.21 s); host
-attention took 4.91 s in a separate run. These times are not additive. The [new default](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json)
-keeps attention values on the GPU through the output projection. Compared
-with the host fallback, it raised prefill throughput by 2.96% and reduced
-request latency by 1.75% across 65- and 545-token prompts. All 16 requests
-matched full logits and greedy tokens; decode dispatch did not change.
-A separate [query-projection replay](results/2026-11-23-gfx1151-hy4-resident-query-screen.json)
-raised stage throughput by 16.37% across 24 exact operand sets. The
-[public comparison](results/2026-11-23-gfx1151-hy4-resident-query-ab.json)
-confirmed faster query projections. In a [fresh-process repeat](results/2026-11-23-gfx1151-hy4-resident-query-repeat.json),
-65-token request latency rose 0.43% while 545-token latency fell 0.17%.
-The host-staged query path remains the default. A [paired expert replay](results/2026-11-23-gfx1151-hy4-paired-routebranch-screen.json)
-increased projection throughput by 26.15% for gate/up and 23.87% for down
-by specializing the loop for routes with and without a partner. All 36
-outputs matched bit for bit. In [public generation](results/2026-11-23-gfx1151-hy4-paired-routebranch-ab.json),
-the candidate raised prefill throughput by 6.09% and lowered request latency
-by 3.79% across 65- and 545-token prompts, with exact logits and tokens.
-The [production lane-shift comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
-raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens.
-Production uses serial host attention: the
-[four-worker comparison with BLAS caps unset](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json)
-slowed prefill and total requests at both tested lengths.
-
-[Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history) · [Production header-base comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-production.json) · [Production decode unroll comparison](results/2026-11-22-gfx1151-hy4-decode-fixed-production.json) · [16- vs. 32-token prefill comparison](results/2026-11-22-gfx1151-hy4-prefill-width16.json) · [RMS normalization comparison](results/2026-11-22-gfx1151-hy4-rms-buffer-ab.json) · [Four-token head projection replay](results/2026-11-22-gfx1151-hy4-head-fourrows-screen.json) · [Four-token head tiles in public generation](results/2026-11-22-gfx1151-hy4-head-fourrows-ab.json) · [Independent repeat](results/2026-11-22-gfx1151-hy4-head-fourrows-repeat.json) · [Default four-token head tiling](results/2026-11-22-gfx1151-hy4-head-fourrows-production.json)
+[Hy4 optimization history and profiling results](HISTORY.md#hy4-flash-optimization-history)
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 

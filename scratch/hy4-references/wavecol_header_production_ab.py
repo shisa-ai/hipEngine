@@ -20,14 +20,14 @@ PARENT = '5a0657f49b33cadc3e0ab94b755f573f03c9a997'
 
 
 def main(*, engine=ENGINE, arms=ARMS, parent_revision=PARENT, registered_pair=None,
-         control_pair=gguf_q4_k_selected_wavecol_pairrows_f32):
+         control_pair=gguf_q4_k_selected_wavecol_pairrows_f32, build_parent=False):
     native, stage = bench.native, Hy4Weights._stage_expert_routes
     default_pair = registered_pair or gguf_q4_k_selected_wavecol_pairrows_f32
 
     @contextmanager
     def native_ab(args):
         parent = None
-        if registered_pair is None:
+        if registered_pair is None or build_parent:
             path = args.output.resolve().parent / 'q4_k_parent.hip'
             source = SOURCE.relative_to(bench.ROOT).as_posix()
             data = subprocess.check_output(['git', 'show', f'{parent_revision}:{source}'], cwd=bench.ROOT)

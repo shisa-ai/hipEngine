@@ -1330,24 +1330,17 @@ __device__ inline float q4_pairrows_reduce(float value) {
   return warp_reduce_sum(value);
 }
 
-// Each map entry is (expert, original route, second route or -1).
-// Both accumulators follow the single-route wave-column reduction order.
-template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0, bool UniformHeader = false,
-          bool Dpp = false, bool HoistHeader = false>
-__launch_bounds__(128, 2)
-__global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
-    const float* __restrict__ x, const int32_t* __restrict__ map,
-    const uint8_t* __restrict__ qweight, float* __restrict__ out,
-    int row_index_arg, int rows, int experts, int k, int n) {
-  const int lane = threadIdx.x & 31;
-  const int col = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (col >= n) return;
-  const int32_t* entry = map + 3 * blockIdx.y;
-  const int expert = entry[0], first = entry[1], second = entry[2];
-  if (expert < 0 || expert >= experts || first < 0 || first >= rows ||
-      second < -1 || second >= rows || second == first) return;
+// PartnerMode: -1 checks at runtime, 0 is a singleton, 1 has a partner.
+// Each accumulator follows the single-route wave-column reduction order.
+template <int PartnerMode, bool AlignedHeader, bool ShiftRows, int FixedBlocks,
+          bool UniformHeader, bool Dpp, bool HoistHeader>
+__device__ __forceinline__ void q4_pairrows_project_column(
+    const float* __restrict__ x, const uint8_t* __restrict__ qweight,
+    float* __restrict__ out, int row_index_arg, int k, int n,
+    int lane, int col, int expert, int first, int second) {
+  const bool has_second = PartnerMode < 0 ? second >= 0 : PartnerMode == 1;
   const int row1 = ShiftRows ? first >> row_index_arg : first / row_index_arg;
-  const int row2 = second < 0 ? row1 :
+  const int row2 = !has_second ? row1 :
       (ShiftRows ? second >> row_index_arg : second / row_index_arg);
   const float* x1 = x + static_cast<int64_t>(row1) * k;
   const float* x2 = x + static_cast<int64_t>(row2) * k;
@@ -1393,7 +1386,7 @@ __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
       a1 += x1[i + 32] * w1;
       a2 += x1[i + 64] * w2;
       a3 += x1[i + 96] * w3;
-      if (second >= 0) {
+      if (has_second) {
         b0 += x2[i] * w0;
         b1 += x2[i + 32] * w1;
         b2 += x2[i + 64] * w2;
@@ -1404,10 +1397,40 @@ __global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
   a0 = q4_pairrows_reduce<Dpp>(a0); a1 = q4_pairrows_reduce<Dpp>(a1);
   a2 = q4_pairrows_reduce<Dpp>(a2); a3 = q4_pairrows_reduce<Dpp>(a3);
   if (lane == 0) out[static_cast<int64_t>(first) * n + col] = (((0.0f + a0) + a1) + a2) + a3;
-  if (second >= 0) {
+  if (has_second) {
     b0 = q4_pairrows_reduce<Dpp>(b0); b1 = q4_pairrows_reduce<Dpp>(b1);
     b2 = q4_pairrows_reduce<Dpp>(b2); b3 = q4_pairrows_reduce<Dpp>(b3);
     if (lane == 0) out[static_cast<int64_t>(second) * n + col] = (((0.0f + b0) + b1) + b2) + b3;
+  }
+}
+
+// Each map entry is (expert, original route, second route or -1).
+template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0, bool UniformHeader = false,
+          bool Dpp = false, bool HoistHeader = false, bool RouteBranch = false>
+__launch_bounds__(128, 2)
+__global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
+    const float* __restrict__ x, const int32_t* __restrict__ map,
+    const uint8_t* __restrict__ qweight, float* __restrict__ out,
+    int row_index_arg, int rows, int experts, int k, int n) {
+  const int lane = threadIdx.x & 31;
+  const int col = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (col >= n) return;
+  const int32_t* entry = map + 3 * blockIdx.y;
+  const int expert = entry[0], first = entry[1], second = entry[2];
+  if (expert < 0 || expert >= experts || first < 0 || first >= rows ||
+      second < -1 || second >= rows || second == first) return;
+  if constexpr (RouteBranch) {
+    // Every wave in the workgroup reads the same route entry.
+    if (second >= 0) {
+      q4_pairrows_project_column<1, AlignedHeader, ShiftRows, FixedBlocks, UniformHeader, Dpp, HoistHeader>(
+          x, qweight, out, row_index_arg, k, n, lane, col, expert, first, second);
+    } else {
+      q4_pairrows_project_column<0, AlignedHeader, ShiftRows, FixedBlocks, UniformHeader, Dpp, HoistHeader>(
+          x, qweight, out, row_index_arg, k, n, lane, col, expert, first, second);
+    }
+  } else {
+    q4_pairrows_project_column<-1, AlignedHeader, ShiftRows, FixedBlocks, UniformHeader, Dpp, HoistHeader>(
+        x, qweight, out, row_index_arg, k, n, lane, col, expert, first, second);
   }
 }
 
@@ -3168,7 +3191,7 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_o
                                                       in_features, out_features, threads, stream, true);
 }
 
-template <bool UniformHeader, bool Dpp = false, bool HoistHeader = false>
+template <bool UniformHeader, bool Dpp = false, bool HoistHeader = false, bool RouteBranch = false>
 static int launch_gguf_q4_k_selected_wavecol_pairrows_f32(
     const float* x, const int32_t* map, const uint8_t* qweight, float* out,
     int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
@@ -3187,7 +3210,7 @@ static int launch_gguf_q4_k_selected_wavecol_pairrows_f32(
   const bool shift_rows = aligned && (fanout & (fanout - 1u)) == 0;
   const auto kernel = shift_rows
       ? (k == 6 * QK_K
-            ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6, UniformHeader, Dpp, HoistHeader>
+            ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6, UniformHeader, Dpp, HoistHeader, RouteBranch>
             : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true>)
       : aligned ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, false>
                 : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<false, false>;
@@ -3228,6 +3251,14 @@ extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_hoist_f
     int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
     int64_t pairs, hipStream_t stream) {
   return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true, true, true>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_routebranch_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true, true, true, true>(
       x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
 }
 
