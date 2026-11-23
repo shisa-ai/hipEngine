@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token trace, attention output and gate projections accounted for 65.4% of dense Q8_0 GPU kernel time (1.26 s and 1.08 s). The trace matched the saved greedy continuation and previous dispatch counts. [Projection breakdown](results/2026-11-23-gfx1151-hy4-dense-role-trace.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the Haswell OpenBLAS kernel reduced host attention replay throughput by 22.3% versus the automatically selected SkylakeX kernel, losing all 48 pairs. The runtime configuration is unchanged. [Operator replay](results/2026-11-23-gfx1151-hy4-openblas-core-screen.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a feature-major attention key cache reduced replay throughput by 23.0% across 24 prompt chunks, including incremental key writes. Production keeps row-major keys. [Operator replay](results/2026-11-23-gfx1151-hy4-feature-major-keys-screen.json).
