@@ -25,7 +25,8 @@ versus the previous kernel across 65- and 545-token prompts. The
 [GPU-resident attention output](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json)
 separately raised prefill throughput by 2.96% and lowered request latency
 by 1.75% at the same lengths. Both comparisons matched full logits and
-greedy tokens; neither changed decode dispatch.
+greedy tokens; neither changed decode dispatch. The [unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
+found no gain over the default two-block loop.
 
 [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history) · [512-token host and GPU profile](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json)
 

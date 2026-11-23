@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one- and six-block unrolling reduced specialized Q4_K expert projection throughput by 4.99–5.98% and 3.26–3.69%, respectively, versus two-block unrolling. All 36 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token profile, paired Q4_K kernel time fell from 7.21 s to 6.23 s across the same 1,968 launches. Copy calls and requested bytes were unchanged. Both profiling runs matched the saved greedy continuation. [Host and ROCm profiles](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 21.37–21.44 prefill tok/s and 6.65–6.66 decode tok/s. Pinned ROCm llama.cpp led by 11.57× in prefill and 1.66× in decode. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-same-file-p512.json).
