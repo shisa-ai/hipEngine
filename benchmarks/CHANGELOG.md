@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a compile-time activation stride sped up expert down projections by 1.75% and slowed gate/up by 1.21% versus the runtime stride. All 36 outputs matched bit for bit; production is unchanged. [Operator replay](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one- and six-block unrolling reduced specialized Q4_K expert projection throughput by 4.99–5.98% and 3.26–3.69%, respectively, versus two-block unrolling. All 36 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token profile, paired Q4_K kernel time fell from 7.21 s to 6.23 s across the same 1,968 launches. Copy calls and requested bytes were unchanged. Both profiling runs matched the saved greedy continuation. [Host and ROCm profiles](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json).

@@ -112,6 +112,9 @@ trace, with the same launch count, copy volume, and decode dispatch counts.
 Host attention took 4.53 s in a separate run. A [block-unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
 found that one- and six-block unrolling slowed both projection roles, even
 though all 36 outputs matched. The two-block loop remains the default.
+Using a [compile-time activation stride](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json)
+in that loop sped up down projections by 1.75% but slowed gate/up by 1.21%
+in the replay. All 36 outputs matched bit for bit.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
