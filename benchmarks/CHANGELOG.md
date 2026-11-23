@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: applying 16-column tiles only to the smaller attention gate left request latency flat across 65- and 545-token inputs. All 16 requests matched full logits and greedy tokens. The eight-column tile remains the default. [Public comparison](results/2026-11-23-gfx1151-hy4-dense-cols16-gate-ab.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 16-column tiles raised 3,072-to-8,192 attention gate throughput by 10.64% but reduced attention output throughput by 2.94% versus eight-column tiles. All 32 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-cols16-screen.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token trace, attention output and gate projections accounted for 65.4% of dense Q8_0 GPU kernel time (1.26 s and 1.08 s). The trace matched the saved greedy continuation and previous dispatch counts. [Projection breakdown](results/2026-11-23-gfx1151-hy4-dense-role-trace.json).
