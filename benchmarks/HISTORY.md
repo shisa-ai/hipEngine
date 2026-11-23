@@ -81,7 +81,12 @@ host-path outputs fed generation in that run. In the [public comparison](results
 all 16 requests matched full logits and greedy tokens. The query stage
 ran at 1.172× the host-staged rate, but request latency improved in only
 four of eight pairs. Both repetitions of the 65-token English explanation
-prompt were slower overall. Production query dispatch is unchanged.
+prompt were slower overall. In a [fresh-process repeat](results/2026-11-23-gfx1151-hy4-resident-query-repeat.json),
+the candidate was slower in three of four 65-token pairs and faster in
+three of four 545-token pairs. Across both sessions, the respective totals
+were six losses and six wins out of eight pairs at each depth. All 32
+requests matched full logits and greedy tokens. The short-prompt regression
+keeps the host-staged query path as the default.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
