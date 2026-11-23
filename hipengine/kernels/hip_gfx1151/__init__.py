@@ -1995,6 +1995,11 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out,
     )
     from hipengine.kernels.hip_gfx1151.hy4_routed_sum import hy4_routed_sum
+    from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import mtp_mul_f32
+
+    mul_key = KernelKey(_capability("BACKEND"), "elementwise", "fp32", "mul")
+    if replace or not is_registered(mul_key):
+        register(mul_key, mtp_mul_f32, replace=replace)
 
     for variant, launch in (
         ("head_pairrows_f32", gguf_q8_0_head_pairrows_f32),

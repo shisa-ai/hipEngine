@@ -194,6 +194,16 @@ class Hy4Weights:
         free, _ = self.runtime.mem_get_info()
         if required > free:
             raise MemoryError(f"Hy4 GPU weights and linear scratch need {required} bytes, HIP reports {free} free")
+        mul_key = KernelKey(backend, "elementwise", "fp32", "mul")
+        self._attn_mul = None
+        self._attn_factor_count = 0
+        factor_count = HY4_PREFILL_ROWS * max_heads * cfg.value
+        factor_bytes = _align(4 * factor_count)
+        if self._head_fourrows is not None and required + factor_bytes <= free and is_registered(mul_key):
+            self._attn_mul = resolve(backend=backend, layer=mul_key.layer, quant=mul_key.quant,
+                                     variant=mul_key.variant)
+            self._attn_factor_count = factor_count
+            scratch_bytes += factor_bytes
         self._max_input, self._max_output = input_count, output_count
         # Pin the selected backend's library once, before allocating weights.
         with hip_target_arch_environment(hip_target_arch_for_backend(backend)):
@@ -203,6 +213,10 @@ class Hy4Weights:
 
             builders = {Q.Q8_0: build_gguf_k_gemv, Q.Q4_K: build_gguf_q4_k_gemv, Q.BF16: build_dense_gemv}
             self._libraries = {qtype: builders[qtype]() for qtype in self._launch}
+            if self._attn_mul is not None:
+                from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import build_mtp_nextn
+
+                self._attn_mul_library = build_mtp_nextn()
             if self._routed_sum is not None:
                 from hipengine.kernels.hip_gfx1151.hy4_routed_sum import build_hy4_routed_sum
 
@@ -250,6 +264,8 @@ class Hy4Weights:
                 self._indices = self._io.allocate(selected_bytes).ptr
             if route_weight_bytes:
                 self._route_weights = self._io.allocate(route_weight_bytes).ptr
+            if self._attn_factor_count:
+                self._attn_factor = self._io.allocate(4 * self._attn_factor_count).ptr
             path, _ = self._embedding
             self._embedding_fd = os.open(path, os.O_RDONLY)
             self._owned.callback(os.close, self._embedding_fd)
@@ -343,6 +359,42 @@ class Hy4Weights:
                     return out
         ids = np.broadcast_to(np.arange(heads), (tokens, heads))
         return self.linear(name, x, ids)
+
+    def prefill_attention_output(self, value_name, output_name, x, gate):
+        """Keep projected Q8_0 values on device for complete four-token tiles."""
+        if self._closed:
+            raise RuntimeError("Hy4 weights are closed")
+        tokens, heads, rank = x.shape
+        if (self._attn_mul is not None and self._head_fourrows is not None
+                and 4 <= tokens <= HY4_PREFILL_ROWS and tokens % 4 == 0 and gate.dtype == np.float32):
+            value = self._device.get(value_name)
+            output = self._device.get(output_name)
+            if value is not None and output is not None and len(value[1]) == 3 and len(output[1]) == 2:
+                value_ptr, shape, codec, _ = value
+                out_ptr, (n, k), out_codec, _ = output
+                width = shape[1]
+                items = tokens * k
+                if (codec == out_codec == Q.Q8_0 and shape == (heads, width, rank) and gate.shape == (tokens, k)
+                        and k == heads * width and 0 < heads <= 65535 and rank >= 32 and rank % 32 == 0
+                        and width >= 8 and width % 8 == 0 and k % 32 == 0 and n >= 8 and n % 8 == 0
+                        and max(x.size, items) <= self._max_input
+                        and max(items, tokens * n) <= self._max_output and items <= self._attn_factor_count):
+                    rt = self.runtime
+                    opts = dict(runtime=rt, library=self._libraries[Q.Q8_0])
+                    x = np.ascontiguousarray(x, dtype=np.float32)
+                    # Keep the existing host sigmoid and FP32 multiplication order.
+                    factor = np.ascontiguousarray(sigmoid(gate))
+                    out = np.empty((tokens, n), dtype=np.float32)
+                    rt.memcpy(self._input, x.ctypes.data, x.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    rt.memcpy(self._attn_factor, factor.ctypes.data, factor.nbytes, MemcpyKind.HOST_TO_DEVICE)
+                    self._head_fourrows(self._input, value_ptr, self._output, tokens, heads, rank, width, **opts)
+                    self._attn_mul(self._output, self._attn_factor, self._input, items,
+                                   runtime=rt, library=self._attn_mul_library)
+                    self._dense_launch(Q.Q8_0, tokens, k, n)(self._input, out_ptr, self._output, tokens, k, n, **opts)
+                    rt.memcpy(out.ctypes.data, self._output, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
+                    return out
+        values = self.project_heads(value_name, x).reshape(tokens, -1)
+        return self.linear(output_name, values * sigmoid(gate))
 
     def _selected_geometry(self, name, shape, x, ids):
         n, k = shape[-2:]

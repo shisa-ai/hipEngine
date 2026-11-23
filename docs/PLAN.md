@@ -1351,8 +1351,12 @@ shared expert's gate and up projections share staging. Prefill, including a
 one-token prompt tail, keeps them separate. On gfx1151, Q8_0 attention head
 projections derive head indices from launch geometry and reuse weights across
 complete four-token tiles. Partial tiles and singleton decode use the paired
-kernel. Q4_K expert projections can share weight reads between two prompt routes to the
-same expert and still write outputs in the original route order. Multi-token
+kernel. For complete prefill tiles, the weight owner keeps Q8_0 attention
+values on the GPU through FP32 gating and the output projection. The host
+still computes the sigmoid. Partial tiles and backends without the required
+kernels use the separate projections and host multiply. Q4_K expert
+projections can share weight reads between two prompt routes to the same
+expert and still write outputs in the original route order. Multi-token
 FP32 router projections split independent expert outputs across a weight-owned
 CPU worker pool when four CPUs are available; singleton projections stay serial.
 Multi-token FP32 expert selection partitions the scores and stably sorts the

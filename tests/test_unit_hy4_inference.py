@@ -235,6 +235,76 @@ def test_hy4_head_projection_dispatches_without_index_transfer(tokens, registere
         assert fallback == [name] and not launches and not copies
 
 
+@pytest.mark.parametrize('tokens,enabled,limit,codec,expected', [
+    (32, True, 1024, 'Q8_0', True), (12, True, 1024, 'Q8_0', True),
+    (1, True, 1024, 'Q8_0', False), (5, True, 1024, 'Q8_0', False),
+    (32, False, 1024, 'Q8_0', False), (32, True, 1023, 'Q8_0', False),
+    (32, True, 1024, 'Q4_K', False),
+])
+def test_hy4_prefill_attention_output_residency(tokens, enabled, limit, codec, expected):
+    import ctypes
+
+    from hipengine.core.runtime import MemcpyKind
+    from hipengine.kernels.cpu_reference.hy4 import sigmoid
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    w = object.__new__(Hy4Weights)
+    w._closed = False
+    v_name, o_name = 'blk.0.attn_v_b.weight', 'blk.0.attn_output.weight'
+    w._device = {v_name: (1, (4, 8, 32), Q.Q8_0, 0), o_name: (2, (8, 32), Q[codec], 0)}
+    v = np.ones((tokens, 4, 32), dtype=np.float32)
+    gate = np.linspace(-2, 2, tokens * 32, dtype=np.float32).reshape(tokens, 32)
+    sample = np.tile(np.arange(32, dtype=np.float32), (tokens, 1))
+    host_out = (sample * sigmoid(gate)).reshape(tokens, 4, 8).sum(axis=1)
+    scratch_in, scratch_out, factor = np.empty_like(v), np.empty_like(gate), np.empty_like(gate)
+    w._input, w._output, w._attn_factor = (a.ctypes.data for a in (scratch_in, scratch_out, factor))
+    w._max_input, w._max_output, w._attn_factor_count = v.size, sample.size, limit
+    w._libraries, w._attn_mul_library = {Q.Q8_0: object()}, object()
+    events = []
+
+    def copy(dst, src, size, kind):
+        events.append((kind, size))
+        ctypes.memmove(dst, src, size)
+
+    def heads(src, weight, dst, rows, nh, k, n, **kw):
+        events.append('heads')
+        assert (src, weight, dst, rows, nh, k, n) == (w._input, 1, w._output, tokens, 4, 32, 8)
+        np.testing.assert_array_equal(scratch_in, v)
+        scratch_out[:] = sample
+
+    def mul(src, factors, dst, count, **kw):
+        events.append('mul')
+        assert (src, factors, dst, count) == (w._output, w._attn_factor, w._input, sample.size)
+        scratch_in.flat[:count] = (scratch_out * factor).flat
+
+    def output(src, weight, dst, rows, k, n, **kw):
+        events.append('output')
+        assert (src, weight, dst, rows, k, n) == (w._input, 2, w._output, tokens, 32, 8)
+        scratch_out.flat[:rows * n] = scratch_in.flat[:rows * k].reshape(rows, 4, 8).sum(axis=1).flat
+
+    def host_heads(name, operand):
+        assert name == v_name and operand is v
+        events.append('host_heads')
+        return sample.reshape(tokens, 4, 8)
+
+    def host_output(name, operand):
+        assert name == o_name
+        events.append('host_output')
+        return operand.reshape(tokens, 4, 8).sum(axis=1)
+
+    w.runtime = SimpleNamespace(memcpy=copy)
+    w._head_fourrows, w._attn_mul = heads, mul if enabled else None
+    w._dense_launch = lambda *args: output
+    w.project_heads, w.linear = host_heads, host_output
+    np.testing.assert_array_equal(w.prefill_attention_output(v_name, o_name, v, gate), host_out)
+    if expected:
+        assert events == [(MemcpyKind.HOST_TO_DEVICE, v.nbytes),
+                          (MemcpyKind.HOST_TO_DEVICE, gate.nbytes), 'heads', 'mul', 'output',
+                          (MemcpyKind.DEVICE_TO_HOST, host_out.nbytes)]
+    else:
+        assert events == ['host_heads', 'host_output']
+
+
 def test_hy4_dense_group_shares_transfers():
     import ctypes
 
@@ -512,9 +582,14 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
     def project_heads(name, x):
         return linear(name, x, np.broadcast_to(np.arange(x.shape[1]), x.shape[:2]))
 
+    def attention_output(value_name, output_name, v, gate):
+        from hipengine.kernels.cpu_reference.hy4 import sigmoid
+
+        return linear(output_name, project_heads(value_name, v).reshape(len(v), -1) * sigmoid(gate))
+
     weights = SimpleNamespace(embedding=lambda t: dense['token_embd.weight'][t],
                               host=dense.__getitem__, optional_host=dense.get, linear=linear,
-                              project_heads=project_heads,
+                              project_heads=project_heads, prefill_attention_output=attention_output,
                               dense_group=dense_group,
                               selected_pair=lambda a, b, x, ids: (linear(a, x, ids), linear(b, x, ids)),
                               routed_tail=routed_tail, decode_routed_experts=decode_routed_experts)

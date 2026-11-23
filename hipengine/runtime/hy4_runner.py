@@ -201,8 +201,7 @@ class Hy4Session:
         sinks = w.host(p + "attn_sinks.weight")
         scale = np.float32(1 / np.sqrt(c.qk))
         v = self._attend_chunk(i, positions, query, latent, kr, index, sinks, scale, base)
-        v = w.project_heads(p + "attn_v_b.weight", v).reshape(len(x), -1)
-        out = w.linear(p + "attn_output.weight", v * sigmoid(gate))
+        out = w.prefill_attention_output(p + "attn_v_b.weight", p + "attn_output.weight", v, gate)
         return rms(out, c.eps, w.host(p + "post_attention_norm.weight"))
 
     def _attend_chunk(self, i, positions, query, latent, kr, index, sinks, scale, base):
