@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-PAYLOADS = {'activation', 'indices', 'route_weights', 'result'}
+PAYLOADS = {'activation', 'indices', 'route_weights', 'result', 'attn_factor'}
 
 
 def verify(host, trace, overlap, reference):
@@ -34,6 +34,14 @@ def verify(host, trace, overlap, reference):
         head_launches = trace['phases'][phase]['dispatches']['kernel']
         assert head_launches.get('gguf_q8_0_head_fourrows_f32_kernel', 0) == (1344 if prefill else 0)
         assert head_launches.get('gguf_q8_0_head_pairrows_f32_kernel', 0) == (0 if prefill else 672)
+        chain = copies.get('gpu/attn_value_to_output', {})
+        factors = chain.get('attn_factor', {}).get('calls', 0)
+        assert counts['attn_factor'] == factors == head_launches.get('hipengine_mtp_mul_f32_kernel', 0)
+        if factors:
+            assert prefill and factors == 672
+            assert {payload: stat['calls'] for payload, stat in chain.items()} == {
+                'activation': factors, 'attn_factor': factors, 'result': factors,
+            }
         trace_calls = trace['phases'][phase]['dispatches']['hip_api']['hipMemcpy']
         assert counts.total() == trace_calls == overlap[phase]['copy_api_calls']
         assert 0 < overlap[phase]['copy_events'] <= trace_calls

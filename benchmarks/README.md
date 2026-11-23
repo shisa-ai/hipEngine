@@ -33,10 +33,10 @@ identified more host/device copies and more time in Q4_K projections in
 hipEngine at that width. In an [earlier 512-token profile](results/2026-11-22-gfx1151-hy4-post-scalar-decode-profile.json),
 paired Q4_K experts accounted for 7.57 s of GPU kernel time, followed by
 3.42 s in dense Q8_0. A separate host profile measured 5.13 s in attention.
-The [transfer profile before this change](results/2026-11-22-gfx1151-hy4-copy-roles.json)
-recorded 18.17 GiB of requested host/device copies for one 512-token prefill.
-Expert gate/up, attention value and key projections, and the routed expert
-tail accounted for 69.34% of those bytes. The [new default](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json)
+A [512-token profile](results/2026-11-23-gfx1151-hy4-resident-output-profile.json)
+confirmed 672 fewer readbacks and 1,152 MiB less requested copy payload.
+Paired Q4_K experts remained the largest GPU kernel group (7.21 s); host
+attention took 4.91 s in a separate run. These times are not additive. The [new default](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json)
 keeps attention values on the GPU through the output projection. Compared
 with the host fallback, it raised prefill throughput by 2.96% and reduced
 request latency by 1.75% across 65- and 545-token prompts. All 16 requests

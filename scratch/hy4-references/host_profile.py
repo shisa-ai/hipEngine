@@ -42,7 +42,8 @@ def main():
             direction = MemcpyKind(kind)
             if direction == MemcpyKind.HOST_TO_DEVICE:
                 payload = ('indices' if dst == weights._indices else
-                           'route_weights' if dst == weights._route_weights else 'activation')
+                           'route_weights' if dst == weights._route_weights else
+                           'attn_factor' if dst == getattr(weights, '_attn_factor', None) else 'activation')
                 assert payload != 'activation' or dst == weights._input
             elif direction == MemcpyKind.DEVICE_TO_HOST:
                 payload = 'result'
@@ -115,6 +116,8 @@ def main():
             patches.enter_context(wrap(Hy4Weights, 'dense_group', lambda _w, names, _x:
                                        'gpu/group/' + names[0].split('.', 2)[-1]))
             patches.enter_context(wrap(Hy4Weights, 'project_heads', linear_role))
+            if hasattr(Hy4Weights, 'prefill_attention_output'):
+                patches.enter_context(wrap(Hy4Weights, 'prefill_attention_output', lambda *_: 'gpu/attn_value_to_output'))
             patches.enter_context(wrap(Hy4Weights, 'selected_pair', lambda *_: 'gpu/expert_gate_up'))
             patches.enter_context(wrap(Hy4Weights, 'routed_tail', lambda *_: 'gpu/expert_tail'))
             patches.enter_context(wrap(Hy4Weights, 'decode_routed_experts', lambda *_: 'expert_decode_chain'))

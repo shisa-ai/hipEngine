@@ -69,7 +69,10 @@ rerun](results/2026-11-23-gfx1151-hy4-resident-output-same-file-p512.json),
 ROCm llama.cpp led by 12.38× in prefill and 1.66× in decode, with all 24
 greedy continuations matching. HipEngine's rates were 1.50% lower for prefill
 and 0.65% lower for decode than in the previous 512-token session. This is
-not a paired comparison of the runtime change.
+not a paired comparison of the runtime change. A [512-token copy profile](results/2026-11-23-gfx1151-hy4-resident-output-profile.json)
+confirmed 672 fewer prefill readbacks and 1,152 MiB less requested copy
+payload, with no change in decode copies. Paired Q4_K experts took 7.21 s
+of GPU kernel time; host attention took 4.91 s in a separate run.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
