@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 19.85–20.04 prefill tok/s and 6.61–6.63 decode tok/s. Pinned ROCm llama.cpp had 12.38× the prefill throughput and 1.66× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-23-gfx1151-hy4-resident-output-same-file-p512.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default GPU-resident attention output increased prefill throughput by 2.96% and lowered request latency by 1.75% versus the host fallback at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json).
 
 - **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping attention values on the GPU raised prefill throughput by 2.92% and lowered request latency by 1.79% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-attn-output-resident-ab.json).

@@ -64,7 +64,12 @@ measures and matched full logits and greedy tokens in all 16 requests. The
 reproduced the gain against the host fallback: 2.96% higher prefill
 throughput and 1.75% lower request latency, with all 16 requests exact.
 At 545 input tokens it removed 714 readbacks (1,224 MiB of requested copy
-bytes) per request. Decode dispatch did not change.
+bytes) per request. Decode dispatch did not change. In a [separate 512-token
+rerun](results/2026-11-23-gfx1151-hy4-resident-output-same-file-p512.json),
+ROCm llama.cpp led by 12.38× in prefill and 1.66× in decode, with all 24
+greedy continuations matching. HipEngine's rates were 1.50% lower for prefill
+and 0.65% lower for decode than in the previous 512-token session. This is
+not a paired comparison of the runtime change.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
