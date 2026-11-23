@@ -561,6 +561,10 @@ GGUF_Q5_T16_F16_SHARED8R3_SHAPES = frozenset(
 )
 # Full FP16 chunk: reuse the packed planes across adjacent output columns.
 # The existing shared loader still handles tails and other row counts.
+# At exactly 256 rows the F16 shared owner runs one M16 row tile per wave
+# (128-row blocks) instead of three: 0.88-0.93x the time of the three-tile
+# pair-column owner at 256 rows on the Radeon 8060S (2026-11-24, Qwen3.8-27B
+# UD-Q4_K_M), bit-identical outputs.
 GGUF_Q5_T16_F16_SHARED8R3_PAIR_ROWS = 256
 GGUF_Q5_T16_F16_SHARED8R3_PAIR_SHAPES = (
     GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES | GGUF_Q5_T16_F16_SHARED8R3_SHAPES

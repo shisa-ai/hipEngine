@@ -594,13 +594,13 @@ def test_gfx1151_q5_standard_prefill_shared8r3_is_scoped(
         (240, (17_408, 5_120), "shared8r3_"),
         (247, (5_120, 1_024), "shared8r3_"),
         (255, (5_120, 6_144), "shared8r3_"),
-        (256, (5_120, 1_024), "shared8r3_pair_"),
-        (256, (5_120, 6_144), "shared8r3_pair_"),
-        (256, (5_120, 10_240), "shared8r3_pair_"),
-        (256, (5_120, 12_288), "shared8r3_pair_"),
-        (256, (5_120, 17_408), "shared8r3_pair_"),
-        (256, (6_144, 5_120), "shared8r3_pair_"),
-        (256, (17_408, 5_120), "shared8r3_pair_"),
+        (256, (5_120, 1_024), "shared8r1_pair_"),
+        (256, (5_120, 6_144), "shared8r1_pair_"),
+        (256, (5_120, 10_240), "shared8r1_pair_"),
+        (256, (5_120, 12_288), "shared8r1_pair_"),
+        (256, (5_120, 17_408), "shared8r1_pair_"),
+        (256, (6_144, 5_120), "shared8r1_pair_"),
+        (256, (17_408, 5_120), "shared8r1_pair_"),
         (257, (5_120, 10_240), "shared8r3_"),
         (263, (5_120, 12_288), "shared8r3_"),
         (272, (5_120, 17_408), "shared8r3_"),
@@ -611,7 +611,7 @@ def test_gfx1151_q5_standard_prefill_shared8r3_is_scoped(
 )
 def test_gfx1151_q5_f16_prefill_shared_weight_band(monkeypatch, rows, shape, expected):
     calls = []
-    for suffix in ("", "shared8r3_", "shared8r3_pair_"):
+    for suffix in ("", "shared8r3_", "shared8r3_pair_", "shared8r1_pair_"):
         def launch(*args, stream, selected=suffix):
             calls.append((selected, args, stream))
 

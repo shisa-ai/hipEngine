@@ -3748,6 +3748,25 @@ extern "C" int hipengine_gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_
       tiles, out, rows, in_features, out_features, stream);
 }
 
+// One M16 row tile per wave: a block covers 128 rows, so each wave carries a
+// quarter of the accumulator registers of the 8r3 form and the 256-row serving
+// chunk runs two blocks per 32-column slab. Same decode, K order and WMMA
+// arithmetic per output as 8r3 (bit-identical on every screened shape); on the
+// Radeon 8060S (2026-11-24, Qwen3.8-27B UD-Q4_K_M, 256 rows) it took
+// 0.88-0.93x the time of the pair-column 8r3 owner.
+extern "C" int hipengine_gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q5_t16_dense_wmma_prefill_shared_bf16<8, 1, 2, half_t, true>(
+      reinterpret_cast<const half_t*>(x),
+      tiles, out, rows, in_features, out_features, stream);
+}
+
 // Q5T16 gate/up dual fused-SiLU prefill (2026-09-10, UD impact-list task 4):
 // the Q4 dual's structure with the Q5 tile decode. The default is the exact
 // 256-row parent; the row32/48/64/128 retiles cover the smaller-M slabs.
