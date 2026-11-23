@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: GPU-resident query projections raised stage throughput by 17.16% in public generation, but end-to-end latency fell only 0.15% overall and improved in four of eight pairs at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. Production dispatch is unchanged. [Public comparison](results/2026-11-23-gfx1151-hy4-resident-query-ab.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the intermediate query projection on the GPU raised stage throughput by 16.37% across 24 exact prefill operand sets. Each chain used two copies instead of four; this was not a request-throughput test. [Operator replay](results/2026-11-23-gfx1151-hy4-resident-query-screen.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a 512-token prefill on the default path requested 15,154 host/device copies (17.05 GiB), down from 15,826 (18.17 GiB). The 672 removed readbacks account for the entire difference; both profiles matched the saved greedy continuation. [Host and ROCm profiles](results/2026-11-23-gfx1151-hy4-resident-output-profile.json).

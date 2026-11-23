@@ -42,8 +42,10 @@ with the host fallback, it raised prefill throughput by 2.96% and reduced
 request latency by 1.75% across 65- and 545-token prompts. All 16 requests
 matched full logits and greedy tokens; decode dispatch did not change.
 A separate [query-projection replay](results/2026-11-23-gfx1151-hy4-resident-query-screen.json)
-raised stage throughput by 16.37% across 24 exact operand sets. It did not
-measure request throughput or change production dispatch.
+raised stage throughput by 16.37% across 24 exact operand sets. The
+[public comparison](results/2026-11-23-gfx1151-hy4-resident-query-ab.json)
+confirmed faster query projections, but request latency improved in only
+four of eight pairs. Production query dispatch is unchanged.
 The [production lane-shift comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
 raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens.
 Production uses serial host attention: the

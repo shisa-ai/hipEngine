@@ -77,7 +77,11 @@ A [query-projection replay](results/2026-11-23-gfx1151-hy4-resident-query-screen
 passed the intermediate projection directly to the next GPU kernel. The
 chain used two copies instead of four and raised stage throughput by 16.37%
 across 24 bitwise-identical operand sets from two 545-token prompts. Only
-host-path outputs fed generation in that run.
+host-path outputs fed generation in that run. In the [public comparison](results/2026-11-23-gfx1151-hy4-resident-query-ab.json),
+all 16 requests matched full logits and greedy tokens. The query stage
+ran at 1.172× the host-staged rate, but request latency improved in only
+four of eight pairs. Both repetitions of the 65-token English explanation
+prompt were slower overall. Production query dispatch is unchanged.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
