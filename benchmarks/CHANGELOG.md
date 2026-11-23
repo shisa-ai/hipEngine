@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: after the eight-row output change, hipEngine measured 21.81–21.91 prefill tok/s and 6.60–6.63 decode tok/s at 512 input tokens (+2.05% and −0.67% versus the prior session). Pinned ROCm llama.cpp led by 11.33× and 1.69×, respectively. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-23-gfx1151-hy4-rows8-same-file-p512.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default eight-row attention output tile raised prefill throughput by 2.62% and lowered request latency by 1.63% versus four rows at 65 and 545 input tokens in an isolated run. All 16 requests matched full logits and greedy tokens; decode dispatch was unchanged. [Production comparison](results/2026-11-23-gfx1151-hy4-dense-rows8-production.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: eight-row attention output tiles raised prefill throughput by 2.47% and lowered request latency by 1.52% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-23-gfx1151-hy4-dense-rows8-ab.json).
