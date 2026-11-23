@@ -805,6 +805,38 @@ The numerical evidence and task-review limits stated in this section still apply
 No kernel composition was changed by the resolver.
 
 
+### 2.14 Qwen3.8 UD-Q4_K_M gfx1151 staged long-context verifier decision
+
+Since 2026-11-24, gfx1151 selects the staged dense linear-attention verifier
+chain above the full-attention split threshold for the preset-bound UD-Q4_K_M
+artifact (`MOSTLY_Q4_K_M` with `gguf_ud_q4_k_m`), the default plain
+`mostly_q4_k_m` has had since 2026-09-19. The row-wise c1 route remains the
+strict fallback behind `HIPENGINE_GGUF_STAGED_LINEAR_ROWS_LONG=0`. Other
+presets, stamps, and gfx1100 keep the row-wise route.
+
+Evidence on the Radeon 8060S with the production profile and BF16 KV, against
+the row-wise owner on shared token histories whose scalar chain both routes
+advance: 1,800 teacher-forced full-vocabulary rows at 1,022, 1,290, and 4,096
+input tokens (36 histories per length, eight held-outs each; the 1,022 probes
+all eager). Staged-versus-scalar mean/p95/p99/max KL is
+`3.70e-6/3.49e-6/1.14e-4/5.28e-4` with top-1 `100%` in every scope; the
+row-wise route is bit-identical to scalar. Eager two- and four-row blocks and
+every graph block are bit-identical to scalar decode; only eager three-row
+blocks differ. Each route repeated bit-identically. All 52 commit and rollback
+cases pass, including 12 graph replays and 36 rejected-suffix variations.
+
+Through the ordinary server, all 72 budget-three responses at 1,290 and 4,096
+input tokens matched plain greedy decode token for token, with identical draft
+accounting across routes. Pooled output rate at 1,290 input tokens rose from
+4.456 (row-wise) and 5.125 (plain) to 5.790 tok/s; at 4,096 it rose from 2.069
+to 2.303 tok/s against 2.365 for plain, with post-prefill throughput up from
+9.65 to 20.09 transitions/s. The pinned upstream llama.cpp HIP budget-three
+suite measured 7.27 and 2.81 tok/s on the same file, so this default does not
+close that gap. Evidence:
+[straddle and eager-width numerics](../worklog/entries/20261123T181822.802024Z-lhl-qwen38-ud-staged-default-9d265e.md),
+[frozen-history numerics](../worklog/entries/20261122T223449.726572Z-lhl-qwen38-ud-staged-frozen-logits-d9d621.md),
+[transaction ownership](../worklog/entries/20261122T214209.778587Z-lhl-qwen38-ud-staged-ownership-8ac5f4.md).
+
 ## 3. Profile is orthogonal to model representation
 
 An execution profile selects implementation arithmetic and reproducibility. It

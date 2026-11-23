@@ -198,17 +198,31 @@ GGUF_FP16_RECURRENT_STATE_DEFAULT_FILE_TYPES = frozenset({"mostly_q4_k_s"})
 # Dense linear-attention verifier rows above the full-attention split threshold
 # stage the batched projection/head-norm/rotary/KV-write/output-projection chain
 # instead of the per-row scalar c1 owner. The staged chain reassociates BF16
-# projections, so the default binds the loader-qualified plain artifact identity
-# (a UD/unknown-manifest preset never inherits it) and the file types whose
-# eager-route teacher parity, straddle-band and task packets were measured:
-# Qwen3.8-27B Q4_K_M on 2026-09-19 is byte-exact against the serial-exact
-# teacher at the 1024/3530/8192 straddles with the staged owner confirmed by
-# route counters, and the committed long-context task packet binds task,
-# AR-id and eager-ownership equality at a 4,096-token context. The row-wise c1
-# route remains the registered strict fallback behind
+# projections, so the default binds the loader-qualified artifact identity: a
+# plain artifact by the file-type stamps below, a preset-bound (UD) artifact by
+# the (stamp, preset) pairs after them. An unlisted identity never inherits the
+# default. Stamps carry the eager-route teacher parity, straddle-band and task
+# packets measured for them: Qwen3.8-27B Q4_K_M on 2026-09-19 is byte-exact
+# against the serial-exact teacher at the 1024/3530/8192 straddles with the
+# staged owner confirmed by route counters, and the committed long-context task
+# packet binds task, AR-id and eager-ownership equality at a 4,096-token
+# context. The row-wise c1 route remains the registered strict fallback behind
 # ``HIPENGINE_GGUF_STAGED_LINEAR_ROWS_LONG=0``. Other file types keep the
 # row-wise route until their own packet is measured.
 GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES = frozenset({"mostly_q4_k_m"})
+# Preset-bound artifacts admitted to the same default, as (file type, preset)
+# pairs. UD-Q4_K_M measured on 2026-11-24 on the Radeon 8060S against the
+# row-wise owner on shared token histories: 1,800 teacher-forced
+# full-vocabulary rows at 1,022 (the split straddle), 1,290 and 4,096 inputs
+# with top-1 1,800/1,800 and mean/p95/p99/max KL
+# 3.70e-6/3.49e-6/1.14e-4/5.28e-4 (eager two- and four-row blocks and every
+# graph block bit-identical to scalar decode; only eager three-row blocks
+# differ), both routes bit-identical across repeats, all 52 commit/rollback
+# cases, and greedy output identical to plain decode on every HTTP response.
+# The row-wise c1 route stays behind ``HIPENGINE_GGUF_STAGED_LINEAR_ROWS_LONG=0``.
+GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_PRESETS = frozenset({
+    ("mostly_q4_k_m", "gguf_ud_q4_k_m"),
+})
 # Preserve scalar gate/up arithmetic at the listed dense verifier geometries.
 GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES = {
     "linear_attention": frozenset({
@@ -1482,6 +1496,7 @@ __all__ = [
     "GGUF_SPECDEC2_PHYSICAL_PROMPT_STREAMING_POLICIES",
     "GGUF_SPECDEC2_PROPOSAL_LM_HEAD_ROWTILE_POLICIES",
     "GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES",
+    "GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_PRESETS",
     "GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES",
     "GGUF_T16_C1_VARIANTS_BY_QUANT_SHAPE",
     "GGUF_T16_F16_ROCBLAS_MAX_ROWS_BY_QUANT_SHAPE",

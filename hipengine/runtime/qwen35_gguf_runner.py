@@ -8845,9 +8845,11 @@ _GGUF_AOTRITON_PREFILL_ENABLE_ENV = "HIPENGINE_GGUF_AOTRITON_PREFILL_ENABLE"
 _GGUF_GAPPED_GATHER_ENV = "HIPENGINE_GGUF_GAPPED_GATHER"
 _GGUF_FULL_ATTN_DECODE_SPLIT_MIN_CONTEXT_ENV = "HIPENGINE_GGUF_FULL_ATTN_DECODE_PAGED_MIN_CONTEXT"
 _GGUF_FULL_ATTN_DECODE_SPLIT_MIN_CONTEXT_DEFAULT = 1024
-# Default-off admission for the staged dense linear-attention verifier chain
-# above the split threshold. The row-wise c1 route stays the strict fallback
-# until the production numerical and task gates qualify the staged arithmetic.
+# Staged dense linear-attention verifier chain above the split threshold. The
+# backend package lists the artifact identities whose gates qualified the
+# staged arithmetic (``_gguf_staged_linear_rows_long_enabled``); every other
+# identity keeps the row-wise c1 strict route, which is also the explicit
+# rollback for the admitted ones.
 _GGUF_STAGED_LINEAR_ROWS_LONG_ENV = "HIPENGINE_GGUF_STAGED_LINEAR_ROWS_LONG"
 _GGUF_FULL_ATTN_PREFILL_SPLIT_BATCH_ROWS = 16
 _GGUF_COMPACT_MOE_C1_ENV = "HIPENGINE_GGUF_COMPACT_MOE_C1"
@@ -33469,35 +33471,43 @@ def _gguf_staged_linear_rows_long_enabled(
     """Whether dense linear-attention verifier rows stage above the split gate.
 
     An explicit environment value always wins and remains the rollback seam.
-    Otherwise the backend package admits only model file types with complete
-    correctness evidence, and only for artifacts the admission pipeline bound
-    as qualified plain controls: ``artifact_preset_key=None`` means the caller
-    holds a loader-resolved plain identity, so the stamp-membership default
-    applies. A preset-bound (UD) or unknown-manifest key never inherits the
-    artifact-qualified default from the stamp alone and keeps the row-wise c1
-    route, which is the strict fallback that keeps selected Conv/GDN state, K/V
-    rows and logits byte-exact against scalar AR. It never changes single-row
-    decode.
+    Otherwise the backend package admits only identities with complete
+    correctness evidence: a plain artifact by file-type stamp, a preset-bound
+    (UD) artifact by its (stamp, preset) pair. An unknown-manifest stamp and
+    any unlisted identity keep the row-wise c1 route, which is the strict
+    fallback that keeps selected Conv/GDN state, K/V rows and logits byte-exact
+    against scalar AR. It never changes single-row decode.
     """
 
     if _env_value(_GGUF_STAGED_LINEAR_ROWS_LONG_ENV) is not None:
         return _env_flag(_GGUF_STAGED_LINEAR_ROWS_LONG_ENV, False)
-    if artifact_preset_key is not None or file_type_name is None:
+    if file_type_name is None:
         return False
+    stamp = str(file_type_name).strip().lower()
+    capability = (
+        "GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES"
+        if artifact_preset_key is None
+        else "GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_PRESETS"
+    )
     try:
-        admitted = backend_package_capability(
-            backend,
-            "GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES",
-            (),
-        )
+        admitted = backend_package_capability(backend, capability, ())
     except ValueError:
         # An unresolved backend (``auto`` on a partially built runner) declares
         # no capability, and the row-wise route is the fail-closed choice.
         return False
-    normalized = {
-        str(value).strip().lower() for value in admitted if str(value).strip()
+    if artifact_preset_key is None:
+        return stamp in {
+            str(value).strip().lower() for value in admitted if str(value).strip()
+        }
+    preset = str(artifact_preset_key).strip().lower()
+    return (stamp, preset) in {
+        (
+            str(pair[0]).strip().lower(),
+            str(pair[1]).strip().lower(),
+        )
+        for pair in admitted
+        if len(pair) == 2
     }
-    return str(file_type_name).strip().lower() in normalized
 
 
 def _use_gguf_short_full_attention_split_decode(
