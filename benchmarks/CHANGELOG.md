@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token profile, paired Q4_K kernel time fell from 7.21 s to 6.23 s across the same 1,968 launches. Copy calls and requested bytes were unchanged. Both profiling runs matched the saved greedy continuation. [Host and ROCm profiles](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 21.37–21.44 prefill tok/s and 6.65–6.66 decode tok/s. Pinned ROCm llama.cpp led by 11.57× in prefill and 1.66× in decode. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-same-file-p512.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default specialized paired Q4_K expert loops raised prefill throughput by 6.15% and reduced request latency by 3.85% at 65 and 545 input tokens versus the prior kernel. All 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-production.json).
