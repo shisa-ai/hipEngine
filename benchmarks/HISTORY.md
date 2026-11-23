@@ -118,7 +118,9 @@ found that processing 16 instead of eight columns increased throughput by
 All 32 outputs matched. In a [gate-only public comparison](results/2026-11-23-gfx1151-hy4-dense-cols16-gate-ab.json),
 the wider tile left request latency flat at 65 and 545 input tokens and
 won four of eight pairs. All 16 requests matched full logits and greedy
-tokens. Production keeps eight-column tiles.
+tokens. Production keeps eight-column tiles. [Compile-time input widths](results/2026-11-23-gfx1151-hy4-dense-fixed-width-screen.json)
+reduced attention output replay throughput by 4.93% across widths 8,192 and
+16,384. All 16 outputs matched bit for bit; the runtime width remains the default.
 Host attention took 4.53 s in a separate run. A [matched host breakdown](results/2026-11-23-gfx1151-hy4-attention-stages.json)
 attributed 2.57 s to score multiplication and scaling and 1.47 s to value
 multiplication, together 88.8% of attributed host attention time. A
