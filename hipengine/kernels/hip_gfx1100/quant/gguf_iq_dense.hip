@@ -151,9 +151,239 @@ __global__ void gguf_q3_k_embedding_kernel(const int64_t* ids,
 // unchanged while the global-load count per element drops to the payload
 // byte(s) only. IQ4_NL (Q=1, 32-element blocks) keeps the plain per-element
 // decode path inside the same tile.
+// gfx1151: the 256-element quants take `strict_hoisted_body`, which replays
+// the FP sequence below unchanged. The parent body issues each column's
+// payload bytes right before decoding that column, so a k step waits on one
+// memory latency per column. Issuing every payload byte of the k step first
+// measured 30-34% less time at rows=1 and 12-20% less at rows=4 on the
+// Radeon 8060S (2026-11-24, UD-Q4_K_M tensors, outputs bit-identical). The
+// hoisted body needs more registers than the 16-blocks-per-CU bound allows at
+// R<=4, so that bound relaxes to 6/4/2. gfx1100 keeps the parent body and
+// bound until the same comparison is measured on that part.
+#if defined(__gfx1151__)
+#define GGUF_IQ_STRICT_MIN_BLOCKS(R) ((R) <= 2 ? 6 : ((R) <= 4 ? 4 : 2))
+#else
+#define GGUF_IQ_STRICT_MIN_BLOCKS(R) ((R) == 1 ? 16 : 2)
+#endif
+
+__device__ __forceinline__ int strict_mini(int a, int b) { return a < b ? a : b; }
+
+// Byte offsets, inside the 256-element block, of the payload bytes this
+// thread's contract element reads for one column; -1 when the quant has no
+// such byte.
+template<int Q>
+__device__ __forceinline__ void strict_payload_offsets(int k, int& o0, int& o1, int& o2) {
+    const int kk = k & 255, j = k & 31, g = kk >> 5;
+    o1 = -1; o2 = -1;
+    if constexpr (Q == 0) o0 = 8 + g*16 + (j & 15);
+    else if constexpr (Q == 4) o0 = 2 + g*8 + (j >> 2);
+    else if constexpr (Q == 6) { o0 = 2 + 2*(g*4 + (j >> 3)); o1 = o0 + 1; }
+    else if constexpr (Q == 5) { o0 = 2 + g*4 + (j >> 3); o1 = 34 + g*4 + (j >> 3); }
+    else if constexpr (Q == 2) { o0 = 2 + g*8 + (j >> 2); o1 = 74 + g*4 + (j >> 3); o2 = 66 + g; }
+    else { o0 = 32 + (kk >> 7)*32 + (kk & 31); o1 = kk & 31; }
+}
+
+// The phase-A header expression of one quant block, written to this column's
+// s_* slices (d, aux and qs are already offset by bi and t).
+template<int Q>
+__device__ __forceinline__ void strict_header_slot(const uint8_t* b, int g, float* d,
+                                                    uint32_t* aux, uint8_t* qs) {
+    if constexpr (Q == 0) {
+        int hi = int(b[2]) | (int(b[3]) << 8);
+        int scale = (((b[4+g/2] >> (4*(g&1))) & 15) | (((hi >> (2*g)) & 3) << 4)) - 32;
+        d[g] = half_load(b) * float(scale);
+    } else if constexpr (Q == 4) {
+        const uint8_t* p = b+66+4*g;
+        uint32_t a = uint32_t(p[0]) | (uint32_t(p[1])<<8)
+                   | (uint32_t(p[2])<<16) | (uint32_t(p[3])<<24);
+        aux[g] = a;
+        d[g] = (half_load(b) * (0.5f+float(a>>28))) * 0.5f;
+    } else if constexpr (Q == 6) {
+        int scale = b[66+g] & 15;
+        d[g] = (half_load(b) * (0.5f+float(scale))) * 0.25f;
+        scale = (b[66+g] >> 4) & 15;
+        d[8+g] = (half_load(b) * (0.5f+float(scale))) * 0.25f;
+    } else if constexpr (Q == 5) {
+        qs[g] = b[66+g];
+        int scale = b[74+g] & 15;
+        d[g] = (half_load(b) * (0.5f+float(scale))) * 0.25f;
+        scale = (b[74+g] >> 4) & 15;
+        d[8+g] = (half_load(b) * (0.5f+float(scale))) * 0.25f;
+    } else if constexpr (Q == 2) {
+        const int scale = 1+2*((b[106+g/2] >> (4*(g&1))) & 15);
+        d[g] = half_load(b) * float(scale);
+    } else if constexpr (Q == 3) {
+        const int scale = ((b[96+(g&7)] >> (4*(g>>3))) & 15)
+                        | (((b[104+(g&3)] >> (2*(g>>2))) & 3) << 4);
+        d[g] = half_load(b+108) * float(scale-32);
+    }
+}
+
+// gfx1151 strict body. Same T-column x R-row ownership, per-thread k
+// ownership (tid + 128*i), header products, wave32 shuffle tree and serial
+// wave-0..3 sum as the parent body below. Differences: each k step loads all
+// of its payload bytes (and activations) before decoding any column, and
+// column/row tails are clamped to a live neighbour instead of branched, so
+// the k step is one basic block and the loads overlap. Clamped columns and
+// rows compute values that are never stored.
+// FOLD reproduces the rows-1 FFN-down composite's store: the rounded BF16
+// projection plus the BF16 residual, rounded once more.
+template<int Q, bool BF16, int T, int R, int RB, bool FOLD = false>
+__device__ __forceinline__ void strict_hoisted_body(
+    const uint16_t* x, const uint8_t* w, const uint16_t* residual, void* out,
+    int64_t K, int64_t N, int64_t rows) {
+    constexpr int S = Q == 0 ? 136 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : 110)));
+    constexpr int GPB = Q == 3 ? 16 : 8;
+    constexpr int HDR = Q == 3 ? T*16 : T*8;
+    constexpr int HSTEPS = (RB * HDR + 127) / 128;
+    constexpr int GRID_BYTES = Q == 2 ? 2048 : (Q == 4 ? 1024 : (Q == 6 ? 1024 : 0));
+    constexpr int CB_FLOATS = Q == 0 ? 512 : 0;
+    int64_t n0 = int64_t(blockIdx.x)*T, row0 = int64_t(blockIdx.y)*R;
+    const int tid = threadIdx.x;
+    const int64_t col_bytes = (K/256)*S;
+    const int64_t nblk = K / 256;
+    const int live = strict_mini(int(N - n0), T);   // >= 1 for every launched block
+    const uint8_t* colw[T];
+    #pragma unroll
+    for (int t=0;t<T;++t) colw[t] = w + (n0 + strict_mini(t, live-1))*col_bytes;
+    float acc[R][T];
+    #pragma unroll
+    for (int r=0;r<R;++r)
+        #pragma unroll
+        for (int t=0;t<T;++t) acc[r][t] = 0.0f;
+    __shared__ float s_d[RB][T*16];
+    __shared__ uint32_t s_aux[RB][T*8];
+    __shared__ uint8_t s_qs[RB][T*8];
+    __shared__ uint8_t s_grid[GRID_BYTES ? GRID_BYTES : 1];
+    __shared__ float s_cb[CB_FLOATS ? CB_FLOATS : 1];
+    if constexpr (GRID_BYTES) {
+        const uint8_t* src;
+        if constexpr (Q == 2) src = iq3_grid;
+        else if constexpr (Q == 4) src = iq3_xxs_grid;
+        else src = reinterpret_cast<const uint8_t*>(IQ2_XS_GRID_PACKED);
+        for (int i = tid; i < GRID_BYTES; i += 128) s_grid[i] = src[i];
+    }
+    if constexpr (CB_FLOATS) {
+        for (int i = tid; i < CB_FLOATS; i += 128) {
+            const int byte = i & 255;
+            const int nib = i >= 256 ? (byte >> 4) : (byte & 15);
+            s_cb[i] = float(iq4_values[nib]);
+        }
+    }
+    const int64_t groups = (nblk + RB - 1) / RB;
+    __syncthreads();
+    #pragma unroll 1
+    for (int64_t round = 0; round < groups; ++round) {
+        const int64_t rbase = round*RB;
+        const int nb = strict_mini(int(nblk - rbase), RB);
+        // Phase A: this round's header products.
+        #pragma unroll
+        for (int hs=0; hs<HSTEPS; ++hs) {
+            const int slot = strict_mini(tid + 128*hs, nb*HDR - 1);
+            const int bi = slot / HDR, hslot = slot % HDR;
+            const int t = hslot / GPB, g = hslot % GPB;
+            strict_header_slot<Q>(colw[t] + (rbase + bi)*S, g, s_d[bi] + t*16, s_aux[bi] + t*8, s_qs[bi] + t*8);
+        }
+        __syncthreads();
+        // Phase B: this thread's two contract elements per quant block.
+        for (int bi=0; bi<nb; ++bi) {
+            #pragma unroll
+            for (int h=0;h<2;++h) {
+                const int64_t k = (rbase+bi)*256 + h*128 + tid;
+                float xv[R];
+                #pragma unroll
+                for (int r=0;r<R;++r) {
+                    const int64_t rr = strict_mini(row0 + r, rows - 1);
+                    xv[r] = row0 + r < rows ? bf16_load(x[rr*K + k]) : 0.0f;
+                }
+                uint8_t p0[T], p1[T], p2[T];
+                #pragma unroll
+                for (int t=0;t<T;++t) {
+                    int o0, o1, o2;
+                    strict_payload_offsets<Q>(int(k), o0, o1, o2);
+                    const uint8_t* b = colw[t] + (rbase + bi)*S;
+                    p0[t] = b[o0];
+                    p1[t] = o1 >= 0 ? b[o1] : uint8_t(0);
+                    p2[t] = o2 >= 0 ? b[o2] : uint8_t(0);
+                }
+                const int j = int(k) & 31;          // element within its 32-group
+                const int g = (int(k) & 255) >> 5;  // group within the quant block
+                #pragma unroll
+                for (int t=0;t<T;++t) {
+                    float wv;
+                    if constexpr (Q == 0) {
+                        wv = s_d[bi][t*16+g] * s_cb[p0[t] + ((j>>4) ? 256 : 0)];
+                    } else if constexpr (Q == 4) {
+                        const uint32_t aux = s_aux[bi][t*8+g];
+                        const int index = p0[t];
+                        const int signs = iq_sign_bits((aux >> (7*(j>>3))) & 127);
+                        const float mag = s_d[bi][t*16+g] * float(s_grid[index*4+(j&3)]);
+                        wv = mag * ((signs & (1<<(j&7))) ? -1.0f : 1.0f);
+                    } else if constexpr (Q == 6) {
+                        const int slot = j >> 3;
+                        const int word = int(p0[t]) | (int(p1[t]) << 8);
+                        const int code = (reinterpret_cast<const uint16_t*>(s_grid)[word & 511] >> (2*(j&7))) & 3;
+                        const float mag = s_d[bi][t*16+((j>>4)?8:0)+g] * iq2_xs_magnitude(code);
+                        wv = mag * ((iq_sign_bits(word >> 9) & (1<<(j&7))) ? -1.0f : 1.0f);
+                    } else if constexpr (Q == 5) {
+                        const int slot = j >> 3;
+                        const int index = p0[t] | (((s_qs[bi][t*8+g] >> (2*slot)) & 3) << 8);
+                        const float mag = s_d[bi][t*16+((j>>4)?8:0)+g] * float(iq2_s_grid[index*8+(j&7)]);
+                        wv = mag * ((p1[t] & (1<<(j&7))) ? -1.0f : 1.0f);
+                    } else if constexpr (Q == 2) {
+                        const int grid_slot = j >> 2;
+                        const int index = p0[t] | (((p2[t] >> grid_slot)&1) << 8);
+                        const float mag = s_d[bi][t*16+g] * float(s_grid[index*4+(j&3)]);
+                        wv = mag * ((p1[t] & (1<<(j&7))) ? -1.0f : 1.0f);
+                    } else { // Q == 3: payload indexing is block-local.
+                        const int kk = int(k) & 255;
+                        int q = (p0[t] >> (2*((kk&127)>>5))) & 3;
+                        q -= (p1[t] & (1 << (kk>>5))) ? 0 : 4;
+                        wv = s_d[bi][t*16+(kk>>4)] * float(q);
+                    }
+                    #pragma unroll
+                    for (int r=0;r<R;++r) acc[r][t] += xv[r] * wv;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r=0;r<R;++r)
+        #pragma unroll
+        for (int t=0;t<T;++t)
+            for (int delta=16; delta; delta>>=1) acc[r][t] += __shfl_down(acc[r][t], delta);
+    __shared__ float sums[4][R][T];
+    if ((threadIdx.x & 31)==0)
+        #pragma unroll
+        for (int r=0;r<R;++r)
+            #pragma unroll
+            for (int t=0;t<T;++t) sums[threadIdx.x>>5][r][t] = acc[r][t];
+    __syncthreads();
+    for (int slot = threadIdx.x; slot < R*T; slot += 128) {
+        const int r = slot / T, t = slot % T;
+        if (row0+r < rows && n0+t < N) {
+            float total=0;
+            for (int i=0;i<4;++i) total += sums[i][r][t];
+            const int64_t index = (row0+r)*N + n0 + t;
+            if constexpr (FOLD) {
+                const uint16_t down = bf16_store(total);
+                static_cast<uint16_t*>(out)[index] = bf16_store(bf16_load(down) + bf16_load(residual[index]));
+            } else if constexpr (BF16) static_cast<uint16_t*>(out)[index] = bf16_store(total);
+            else static_cast<float*>(out)[index] = total;
+        }
+    }
+}
+
 template<int Q, bool BF16, int T, int R>
-__launch_bounds__(128, R == 1 ? 16 : 2) __global__ void gguf_iq_dense_strict_kernel(
+__launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(R)) __global__ void gguf_iq_dense_strict_kernel(
     const uint16_t* x, const uint8_t* w, void* out, int64_t K, int64_t N, int64_t rows) {
+#if defined(__gfx1151__)
+    if constexpr (Q != 1) {
+        strict_hoisted_body<Q, BF16, T, R, 4>(x, w, nullptr, out, K, N, rows);
+        return;
+    }
+#endif
     constexpr int B = Q == 1 ? 32 : 256;
     constexpr int S = Q == 0 ? 136 : (Q == 1 ? 18 : (Q == 4 ? 98 : (Q == 5 ? 82 : (Q == 6 ? 74 : 110))));
     constexpr int GPB = Q == 3 ? 16 : 8;   // 32-element groups per 256-block
@@ -1376,9 +1606,15 @@ void gguf_iq4_nl_local32_residual_gemv_kernel(
 // decode shape the fold admits). Parent: gguf_iq_dense_strict_kernel,
 // verbatim through the serial wave-0..3 sum; only the store folds.
 template<int Q>
-__launch_bounds__(128, 16) __global__ void gguf_iq_dense_strict_residual_kernel(
+__launch_bounds__(128, GGUF_IQ_STRICT_MIN_BLOCKS(1)) __global__ void gguf_iq_dense_strict_residual_kernel(
     const uint16_t* x, const uint8_t* w, const uint16_t* residual,
     uint16_t* out, int64_t K, int64_t N, int64_t rows) {
+#if defined(__gfx1151__)
+    if constexpr (Q != 1) {
+        strict_hoisted_body<Q, true, 8, 1, 4, true>(x, w, residual, out, K, N, rows);
+        return;
+    }
+#endif
     constexpr int T = 8;
     constexpr int R = 1;
     constexpr int B = Q == 1 ? 32 : 256;
