@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: naturally aligned 16-bit Q8_0 scale loads reduced attention output replay throughput by 0.99%. All 16 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-aligned-scale-screen.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: compile-time input widths of 8,192 and 16,384 reduced attention output replay throughput by 4.93%. All 16 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-fixed-width-screen.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: applying 16-column tiles only to the smaller attention gate left request latency flat across 65- and 545-token inputs. All 16 requests matched full logits and greedy tokens. The eight-column tile remains the default. [Public comparison](results/2026-11-23-gfx1151-hy4-dense-cols16-gate-ab.json).
