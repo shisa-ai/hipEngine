@@ -93,7 +93,10 @@ moved the partner check outside the accumulation loop. Including staging
 and readback, throughput increased by 26.15% for gate/up and 23.87% for down.
 All 36 outputs matched bit for bit. The trace showed 96 vector registers per
 thread instead of 64, with no scratch allocation in either path. Only the
-shipping path fed generation.
+shipping path fed generation in the replay. The [public comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-ab.json)
+showed 6.09% higher prefill throughput and 3.79% lower request latency.
+All eight pairs improved on both measures, and all 16 requests matched
+full logits and greedy tokens. Decode dispatch was unchanged.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means

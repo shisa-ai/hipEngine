@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: separate loops for single and paired expert routes raised prefill throughput by 6.09% and reduced request latency by 3.79% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-ab.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: specializing the paired Q4_K kernel for routes with and without a partner increased projection throughput by 26.15% for gate/up and 23.87% for down, including staging and readback. All 36 replay outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-paired-routebranch-screen.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the GPU-resident query repeat raised stage throughput by 13.91%, but 65-token requests took 0.43% longer and 545-token requests took 0.17% less time. All 16 requests matched full logits and greedy tokens. The host-staged path stays the default. [Independent repeat](results/2026-11-23-gfx1151-hy4-resident-query-repeat.json).

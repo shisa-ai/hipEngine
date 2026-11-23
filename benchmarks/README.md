@@ -49,7 +49,9 @@ confirmed faster query projections. In a [fresh-process repeat](results/2026-11-
 The host-staged query path remains the default. A [paired expert replay](results/2026-11-23-gfx1151-hy4-paired-routebranch-screen.json)
 increased projection throughput by 26.15% for gate/up and 23.87% for down
 by specializing the loop for routes with and without a partner. All 36
-outputs matched bit for bit; request throughput was not measured.
+outputs matched bit for bit. In [public generation](results/2026-11-23-gfx1151-hy4-paired-routebranch-ab.json),
+the candidate raised prefill throughput by 6.09% and lowered request latency
+by 3.79% across 65- and 545-token prompts, with exact logits and tokens.
 The [production lane-shift comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
 raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens.
 Production uses serial host attention: the
