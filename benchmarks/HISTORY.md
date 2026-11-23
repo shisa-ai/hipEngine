@@ -114,8 +114,10 @@ attributed 2.57 s to score multiplication and scaling and 1.47 s to value
 multiplication, together 88.8% of attributed host attention time. A
 [feature-major key replay](results/2026-11-23-gfx1151-hy4-feature-major-keys-screen.json)
 reduced throughput by 23.0% versus row-major keys across 24 chunks, including
-the cost of writing new keys. The default cache layout is unchanged. A
-[block-unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
+the cost of writing new keys. The default cache layout is unchanged. On the
+same chunks, [forcing the Haswell OpenBLAS kernel](results/2026-11-23-gfx1151-hy4-openblas-core-screen.json)
+reduced throughput by 22.3% versus the automatically selected SkylakeX kernel.
+A [block-unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
 found that one- and six-block unrolling slowed both projection roles, even
 though all 36 outputs matched. The two-block loop remains the default.
 Using a [compile-time activation stride](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json)
