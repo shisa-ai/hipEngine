@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the intermediate query projection on the GPU raised stage throughput by 16.37% across 24 exact prefill operand sets. Each chain used two copies instead of four; this was not a request-throughput test. [Operator replay](results/2026-11-23-gfx1151-hy4-resident-query-screen.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a 512-token prefill on the default path requested 15,154 host/device copies (17.05 GiB), down from 15,826 (18.17 GiB). The 672 removed readbacks account for the entire difference; both profiles matched the saved greedy continuation. [Host and ROCm profiles](results/2026-11-23-gfx1151-hy4-resident-output-profile.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 19.85–20.04 prefill tok/s and 6.61–6.63 decode tok/s. Pinned ROCm llama.cpp had 12.38× the prefill throughput and 1.66× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-23-gfx1151-hy4-resident-output-same-file-p512.json).

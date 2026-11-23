@@ -73,6 +73,11 @@ not a paired comparison of the runtime change. A [512-token copy profile](result
 confirmed 672 fewer prefill readbacks and 1,152 MiB less requested copy
 payload, with no change in decode copies. Paired Q4_K experts took 7.21 s
 of GPU kernel time; host attention took 4.91 s in a separate run.
+A [query-projection replay](results/2026-11-23-gfx1151-hy4-resident-query-screen.json)
+passed the intermediate projection directly to the next GPU kernel. The
+chain used two copies instead of four and raised stage throughput by 16.37%
+across 24 bitwise-identical operand sets from two 545-token prompts. Only
+host-path outputs fed generation in that run.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
