@@ -425,6 +425,44 @@ def prefill_f16_staging_session(
         _prefill_f16_staging_session_enabled.reset(enabled_token)
 
 
+def _t16_f16_staging_excluded(
+    backend: str | None,
+    *,
+    quant: str,
+    rows: int,
+    in_features: int,
+    out_features: int,
+) -> bool:
+    """True when the backend keeps this launch on its BF16 T16 owner.
+
+    A backend lists a quant here when the staged sibling measured slower than
+    the direct owner for a row band and projection shapes; the exclusion never
+    reaches a row count or shape it does not name. An unresolved backend and a
+    backend without a table exclude nothing.
+    """
+
+    try:
+        table = backend_package_capability(
+            backend, "GGUF_T16_F16_STAGING_EXCLUSIONS", {}
+        )
+    except ValueError:
+        return False
+    rule = table.get(quant) if isinstance(table, Mapping) else None
+    if not isinstance(rule, Mapping):
+        return False
+    shapes = {
+        (int(pair[0]), int(pair[1]))
+        for pair in rule.get("shapes", ())
+        if len(pair) == 2
+    }
+    return (
+        _PREFILL_F16_STAGING_MIN_ROWS
+        <= int(rows)
+        <= int(rule.get("max_rows", _PREFILL_F16_STAGING_MIN_ROWS))
+        and (int(in_features), int(out_features)) in shapes
+    )
+
+
 def prefill_f16_staging_enabled(default: bool = False) -> bool:
     """Whether the prefill F16-staging route is active for this launch."""
 
@@ -6085,6 +6123,13 @@ def _launch_gguf_linear_impl(
         and abi == "t16"
         and quant in _PREFILL_F16_STAGING_QUANTS
         and variant == _PREFILL_F16_STAGING_SOURCE_VARIANT
+        and not _t16_f16_staging_excluded(
+            resolved_backend,
+            quant=quant,
+            rows=int(rows),
+            in_features=int(in_features),
+            out_features=int(out_features),
+        )
         and _PREFILL_F16_STAGING_MIN_ROWS <= int(rows)
         <= PREFILL_F16_STAGING_MAX_ROWS
         and activation_dtype == GGUF_ACTIVATION_BF16

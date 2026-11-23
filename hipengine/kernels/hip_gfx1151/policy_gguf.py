@@ -1039,6 +1039,33 @@ GGUF_Q6_PLANAR_PREFILL_SHARED4R3_SHAPES = frozenset(
 )
 GGUF_Q6_PLANAR_PREFILL_SHARED4_MIN_ROWS = 256
 GGUF_Q6_PLANAR_PREFILL_SHARED4_SHAPES = GGUF_Q4_T16_DENSE_LOWM_SHAPES
+# Planar-Q6 prefill at serving row counts, measured 2026-11-24 on the Radeon
+# 8060S with Qwen3.8-27B UD-Q4_K_M tensors. F16 staging for this quant
+# dequantizes the weights and calls hipBLASLt, which runs at 4.1-5.0 TFLOPS
+# here; the direct BF16 WMMA owners are bit-identical to the registered parent
+# and to each other, and take 1.1-6.3x less time at 17-256 rows on all four
+# shapes (K17408/N5120, K5120/N17408, K6144/N5120, K5120/N1024). Staging is
+# skipped inside that band. The 145-256-row bands below pick the measured
+# owner per shape: shared4r3 through 192 rows, shared4r4 above that for the
+# three large shapes and shared4r3 for K5120/N1024. Larger row counts keep
+# their previous staging and owners.
+GGUF_T16_F16_STAGING_EXCLUSIONS = {
+    "gguf_q6_k_t16_qmicro_planar_v1": {
+        "max_rows": 256,
+        "shapes": frozenset(
+            {(17_408, 5_120), (5_120, 17_408), (6_144, 5_120), (5_120, 1_024)}
+        ),
+    },
+}
+GGUF_Q6_PLANAR_SERVING_MIN_ROWS = 145
+GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS = 192
+GGUF_Q6_PLANAR_SERVING_MAX_ROWS = 256
+GGUF_Q6_PLANAR_SERVING_R3_SHAPES = frozenset(
+    {(17_408, 5_120), (5_120, 17_408), (6_144, 5_120), (5_120, 1_024)}
+)
+GGUF_Q6_PLANAR_SERVING_R4_SHAPES = frozenset(
+    {(17_408, 5_120), (5_120, 17_408), (6_144, 5_120)}
+)
 GGUF_DENSE_T16_F16_ROCBLAS_PREFILL_POLICIES = {
     QWEN35_DENSE_H5120_GEOMETRY: True,
 }
@@ -1450,6 +1477,12 @@ __all__ = [
     "GGUF_Q6_PLANAR_PREFILL_SHARED4_GFX1100_SHAPES",
     "GGUF_Q6_PLANAR_PREFILL_SHARED4_MIN_ROWS",
     "GGUF_Q6_PLANAR_PREFILL_SHARED4_SHAPES",
+    "GGUF_Q6_PLANAR_SERVING_MAX_ROWS",
+    "GGUF_Q6_PLANAR_SERVING_MIN_ROWS",
+    "GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS",
+    "GGUF_Q6_PLANAR_SERVING_R3_SHAPES",
+    "GGUF_Q6_PLANAR_SERVING_R4_SHAPES",
+    "GGUF_T16_F16_STAGING_EXCLUSIONS",
     "GGUF_Q6_PLANAR_SHARED4_128_SHAPES",
     "GGUF_Q6_PLANAR_SHARED4_144_SHAPES",
     "GGUF_Q6_PREFILL_SHARED3R1_MAX_ROWS",

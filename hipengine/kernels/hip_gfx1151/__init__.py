@@ -791,6 +791,27 @@ def gguf_q6_k_t16_qmicro_planar_wmma_prefill_gfx1151_bf16_bf16_out(
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
     if (
+        _capability("GGUF_Q6_PLANAR_SERVING_MIN_ROWS")
+        <= row_count
+        <= _capability("GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS")
+        and shape in _capability("GGUF_Q6_PLANAR_SERVING_R3_SHAPES")
+    ):
+        fn = gguf_q6_k_t16_qmicro_planar_wmma_prefill_shared4r3_bf16_bf16_out
+    elif (
+        _capability("GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS")
+        < row_count
+        <= _capability("GGUF_Q6_PLANAR_SERVING_MAX_ROWS")
+        and shape in _capability("GGUF_Q6_PLANAR_SERVING_R4_SHAPES")
+    ):
+        fn = gguf_q6_k_t16_qmicro_planar_wmma_prefill_shared4r4_bf16_bf16_out
+    elif (
+        _capability("GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS")
+        < row_count
+        <= _capability("GGUF_Q6_PLANAR_SERVING_MAX_ROWS")
+        and shape in _capability("GGUF_Q6_PLANAR_SERVING_R3_SHAPES")
+    ):
+        fn = gguf_q6_k_t16_qmicro_planar_wmma_prefill_shared4r3_bf16_bf16_out
+    elif (
         row_count == _capability("GGUF_Q6_PLANAR_PREFILL_SHARED4R9_ROWS")
         and shape == _capability("GGUF_Q6_PLANAR_PREFILL_SHARED4R9_SHAPE")
     ):

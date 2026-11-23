@@ -837,6 +837,19 @@ close that gap. Evidence:
 [frozen-history numerics](../worklog/entries/20261122T223449.726572Z-lhl-qwen38-ud-staged-frozen-logits-d9d621.md),
 [transaction ownership](../worklog/entries/20261122T214209.778587Z-lhl-qwen38-ud-staged-ownership-8ac5f4.md).
 
+### 2.15 gfx1151 planar-Q6 prefill owner at serving rows
+
+Since 2026-11-24, gfx1151 does not F16-stage planar Q6_K prefill at 17–256
+rows on the four dense Qwen3.8 Q6 shapes. F16 staging dequantizes the weights
+and calls hipBLASLt, which measured 4.1–5.0 TFLOPS on the Radeon 8060S. The
+direct BF16 WMMA owners measured 1.1–6.3x faster at every row count from 17 to
+256 and are bit-identical to the registered prefill parent and to each other
+(156 leaf cells, 0 differing BF16 values). After a 4,096-token prefill,
+production and strict decode agreed bit for bit on the two suite prompts where
+the staged owner's output differed from strict (62 rows, KL 0). Larger row
+counts keep F16 staging. Evidence:
+[planar-Q6 prefill owners](../worklog/entries/20261123T191642.594842Z-lhl-qwen38-ud-q6-planar-direct-prefill-ecc35c.md).
+
 ## 3. Profile is orthogonal to model representation
 
 An execution profile selects implementation arithmetic and reproducibility. It

@@ -845,6 +845,9 @@ def test_gfx1151_q6_planar_prefill_shared4_covers_physical_shapes_from_row256(
     fn(1, 2, 3, 256, 5_120, 1_024, stream=13)
     fn(1, 2, 3, 256, 5_120, 6_144, stream=9)
     fn(1, 2, 3, 255, 5_120, 6_144, stream=10)
+    fn(1, 2, 3, 200, 5_120, 17_408, stream=15)
+    fn(1, 2, 3, 192, 6_144, 5_120, stream=16)
+    fn(1, 2, 3, 257, 6_144, 5_120, stream=17)
     fn(1, 2, 3, 1_024, 5_120, 1_024, stream=11)
     fn(1, 2, 3, 512, 5_120, 248_320, stream=12)
     fn(1, 2, 3, 4_096, 17_408, 5_120, stream=14)
@@ -855,6 +858,10 @@ def test_gfx1151_q6_planar_prefill_shared4_covers_physical_shapes_from_row256(
         ("shared4r3", (1, 2, 3, 256, 5_120, 1_024), {"stream": 13}),
         ("shared4", (1, 2, 3, 256, 5_120, 6_144), {"stream": 9}),
         ("retained", (1, 2, 3, 255, 5_120, 6_144), {"stream": 10}),
+        # Serving-row bands: shared4r3 through 192 rows, shared4r4 to 256.
+        ("shared4r4", (1, 2, 3, 200, 5_120, 17_408), {"stream": 15}),
+        ("shared4r3", (1, 2, 3, 192, 6_144, 5_120), {"stream": 16}),
+        ("shared4", (1, 2, 3, 257, 6_144, 5_120), {"stream": 17}),
         ("retained", (1, 2, 3, 1_024, 5_120, 1_024), {"stream": 11}),
         ("retained", (1, 2, 3, 512, 5_120, 248_320), {"stream": 12}),
         ("shared4_gfx1100", (1, 2, 3, 4_096, 17_408, 5_120), {"stream": 14}),
@@ -951,9 +958,10 @@ def test_gfx1151_q6_planar_prefill_lowvgpr_bands_route_by_rows_and_shape(
     for _ in (65, 80):
         expected += ["lowvgpr"] * len(lowvgpr80_shapes)
         expected += ["lowvgpr48"] * len(set(shapes) - lowvgpr80_shapes)
-    # rows45 (5_120, 1_024) is the other retained shared3r1 shape and rows512
-    # (17_408, 5_120) is the retained shared4r4 band; both must stay stubbed.
-    expected += ["plain", "plain", "shared3r1", "shared4r4"]
+    # rows145 (6_144, 5_120) opens the serving band on shared4r3, rows45
+    # (5_120, 1_024) is the other retained shared3r1 shape and rows512
+    # (17_408, 5_120) is the retained shared4r4 band; all must stay stubbed.
+    expected += ["plain", "shared4r3", "shared3r1", "shared4r4"]
     assert calls == expected
 
 
@@ -1248,16 +1256,40 @@ def test_gfx1151_highrow_prefill_bands_route_by_family_and_shape(
             (17_408, 5_120): "q6_lv48",
         },
     )
-    assert_routes(q6, (145, 255), {shape: "q6_plain" for shape in shapes})
+    # Serving-row bands measured 2026-11-24 on the Radeon 8060S: the three
+    # dense Qwen3.8 Q6 shapes take shared4r3 through 192 rows and shared4r4
+    # from 193 through 256; every other shape keeps the plain owner there.
+    assert_routes(
+        q6,
+        (145, 192),
+        {
+            **{shape: "q6_plain" for shape in shapes},
+            (5_120, 17_408): "q6_shared4r3",
+            (6_144, 5_120): "q6_shared4r3",
+            (17_408, 5_120): "q6_shared4r3",
+        },
+    )
+    assert_routes(
+        q6,
+        (193, 255),
+        {
+            **{shape: "q6_plain" for shape in shapes},
+            (5_120, 17_408): "q6_shared4r4",
+            (6_144, 5_120): "q6_shared4r4",
+            (17_408, 5_120): "q6_shared4r4",
+        },
+    )
     # The retained Y2 high-row owners take (17_408, 5_120) at exact bands:
-    # shared4r4 at rows256, shared4r4 through row1024, shared4r9 at rows536,
-    # and the 48-column four-wave owner from row1025 (2026-09-13 wide-down
-    # row screen). Every other shape keeps shared4 from row256.
+    # shared4r4 through row1024, shared4r9 at rows536, and the 48-column
+    # four-wave owner from row1025 (2026-09-13 wide-down row screen). Every
+    # other shape keeps shared4 from row256.
     assert_routes(
         q6,
         (256,),
         {
             **{shape: "q6_shared4" for shape in shapes},
+            (5_120, 17_408): "q6_shared4r4",
+            (6_144, 5_120): "q6_shared4r4",
             (17_408, 5_120): "q6_shared4r4",
         },
     )
@@ -3834,3 +3866,52 @@ def test_gfx1151_scopes_qwen4_exp_moe_graph_replay() -> None:
     assert backend_package_capability(
         "hip_gfx1100", "QWEN4_EXP_MOE_GRAPH", False
     ) is False
+
+
+@pytest.mark.parametrize(
+    "backend,quant,rows,in_features,out_features,excluded",
+    [
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 17, 5_120, 17_408, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 256, 5_120, 17_408, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 256, 17_408, 5_120, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 200, 6_144, 5_120, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 129, 5_120, 1_024, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 16, 5_120, 17_408, False),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 257, 5_120, 17_408, False),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 256, 5_120, 10_240, False),
+        ("hip_gfx1151", "gguf_q5_k_t16_v1", 256, 5_120, 17_408, False),
+        ("hip_gfx1100", "gguf_q6_k_t16_qmicro_planar_v1", 256, 5_120, 17_408, False),
+        (None, "gguf_q6_k_t16_qmicro_planar_v1", 256, 5_120, 17_408, False),
+    ],
+)
+def test_gfx1151_planar_q6_prefill_skips_f16_staging_in_the_measured_band(
+    backend, quant, rows, in_features, out_features, excluded
+) -> None:
+    """Planar-Q6 prefill keeps its BF16 owner where staging measured slower.
+
+    The exclusion names one quant, one row band and four shapes. Every other
+    quant, row count, shape and backend still stages.
+    """
+
+    from hipengine.runtime import gguf_linear as gl
+
+    assert (
+        gl._t16_f16_staging_excluded(
+            backend,
+            quant=quant,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+        )
+        is excluded
+    )
+    table = _capability("GGUF_T16_F16_STAGING_EXCLUSIONS")
+    assert set(table) == {"gguf_q6_k_t16_qmicro_planar_v1"}
+    rule = table["gguf_q6_k_t16_qmicro_planar_v1"]
+    assert rule["max_rows"] == 256
+    assert rule["shapes"] == {
+        (17_408, 5_120),
+        (5_120, 17_408),
+        (6_144, 5_120),
+        (5_120, 1_024),
+    }
