@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: score multiplication and scaling took 2.57 s and value multiplication took 1.47 s in a 512-token prefill, together 88.8% of attributed host attention time. The split and control matched greedy tokens, call counts, and transfer totals. [Host attention breakdown](results/2026-11-23-gfx1151-hy4-attention-stages.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a fixed activation stride for down projections left request latency flat at 65 and 545 input tokens, with three wins across eight pairs. All 16 requests matched full logits and greedy tokens. Runtime strides remain the default. [Public comparison](results/2026-11-23-gfx1151-hy4-fixedstride-down-ab.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a compile-time activation stride sped up expert down projections by 1.75% and slowed gate/up by 1.21% versus the runtime stride. All 36 outputs matched bit for bit; production is unchanged. [Operator replay](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json).

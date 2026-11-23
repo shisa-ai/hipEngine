@@ -109,7 +109,10 @@ HipEngine's rates rose 7.29% and 0.55% from the previous session; that
 comparison does not isolate the kernel change. A [follow-up profile](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json)
 recorded 6.23 s of paired Q4_K kernel time versus 7.21 s in the previous
 trace, with the same launch count, copy volume, and decode dispatch counts.
-Host attention took 4.53 s in a separate run. A [block-unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
+Host attention took 4.53 s in a separate run. A [matched host breakdown](results/2026-11-23-gfx1151-hy4-attention-stages.json)
+attributed 2.57 s to score multiplication and scaling and 1.47 s to value
+multiplication, together 88.8% of attributed host attention time. A
+[block-unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
 found that one- and six-block unrolling slowed both projection roles, even
 though all 36 outputs matched. The two-block loop remains the default.
 Using a [compile-time activation stride](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json)

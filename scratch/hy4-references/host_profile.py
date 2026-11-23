@@ -8,6 +8,8 @@ from pathlib import Path
 from time import perf_counter_ns
 from unittest.mock import patch
 
+import numpy as np
+
 from hipengine import LLM, SamplingParams
 from hipengine.core.hip import HipRuntime
 from hipengine.core.runtime import MemcpyKind
@@ -16,12 +18,37 @@ from hipengine.runtime.hy4_weights import Hy4Weights
 from hipengine.loading.hy4_engram import EngramRowReader
 
 
+def mla_timed(query, keys, latent, sinks, scale, samples):
+    """Mirror the reference expression order while timing its host stages."""
+    start = perf_counter_ns()
+    scores = (query @ keys.T) * scale
+    score_end = perf_counter_ns()
+    maximum = np.maximum(scores.max(axis=1), sinks)
+    p = np.exp(scores - maximum[:, None])
+    probability_end = perf_counter_ns()
+    value = p @ latent
+    value_end = perf_counter_ns()
+    result = value / (p.sum(axis=1) + np.exp(sinks - maximum))[:, None]
+    end = perf_counter_ns()
+    for stage, elapsed in (
+        ('scores_and_scale', score_end - start),
+        ('probabilities', probability_end - score_end),
+        ('value_projection', value_end - probability_end),
+        ('normalization', end - value_end),
+    ):
+        count = samples[stage]
+        count[0] += 1
+        count[1] += elapsed
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('model', type=Path)
     parser.add_argument('fixture', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--copies', action='store_true', help='include blocking copy counts and bytes by caller')
+    parser.add_argument('--mla-stages', action='store_true', help='split host attention time by operation')
     args = parser.parse_args()
     fixture = json.loads(args.fixture.read_text())
     case, = (c for c in fixture['cases'] if c['id'] == 'general_en_plan-p512')
@@ -29,6 +56,14 @@ def main():
     expected, = {tuple(r['output_ids'][:9]) for run in fixture['runs']
                  for r in run['rows'] if r['case'] == case['id']}
     phases = defaultdict(lambda: defaultdict(lambda: [0, 0]))
+    mla_stages = defaultdict(lambda: defaultdict(lambda: [0, 0]))
+    original_attend = runner.mla_attend
+
+    def observe_attend(query, keys, latent, sinks, scale):
+        if phase is None:
+            return original_attend(query, keys, latent, sinks, scale)
+        return mla_timed(query, keys, latent, sinks, scale, mla_stages[phase])
+
     wall = {}
     phase, start = None, 0
     transfers = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
@@ -124,6 +159,8 @@ def main():
             patches.enter_context(wrap(runner.Hy4Session, '_prefill_expert_activation', lambda *_: 'expert_activation'))
             patches.enter_context(wrap(Hy4Weights, 'embedding'))
             patches.enter_context(wrap(EngramRowReader, 'read_rows'))
+            if args.mla_stages:
+                patches.enter_context(patch.object(runner, 'mla_attend', observe_attend))
             for operator in ('mla_attend', 'select_experts', 'rms', 'rope', 'pool_key',
                              'selected_positions', 'sigmoid', 'engram_delta'):
                 patches.enter_context(wrap(runner, operator))
@@ -143,6 +180,15 @@ def main():
         assert residual >= 0
         report[p] = dict(wall_ns=wall[p], unsampled_ns=residual,
                          ops={k: dict(calls=count, ns=ns) for k, (count, ns) in ops.items()})
+    if args.mla_stages:
+        assert mla_stages.keys() == phases.keys()
+        for p, stages in mla_stages.items():
+            count, total = phases[p]['mla_attend']
+            assert all(n == count and ns > 0 for n, ns in stages.values())
+            residual = total - sum(ns for _, ns in stages.values())
+            assert residual >= 0
+            report[p]['mla_stages'] = {stage: dict(calls=n, ns=ns) for stage, (n, ns) in stages.items()}
+            report[p]['mla_unattributed_ns'] = residual
     if args.copies:
         assert transfers.keys() == phases.keys()
         for phase_name, roles in transfers.items():
