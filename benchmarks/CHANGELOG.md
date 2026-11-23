@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a fixed activation stride for down projections left request latency flat at 65 and 545 input tokens, with three wins across eight pairs. All 16 requests matched full logits and greedy tokens. Runtime strides remain the default. [Public comparison](results/2026-11-23-gfx1151-hy4-fixedstride-down-ab.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a compile-time activation stride sped up expert down projections by 1.75% and slowed gate/up by 1.21% versus the runtime stride. All 36 outputs matched bit for bit; production is unchanged. [Operator replay](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one- and six-block unrolling reduced specialized Q4_K expert projection throughput by 4.99–5.98% and 3.26–3.69%, respectively, versus two-block unrolling. All 36 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json).

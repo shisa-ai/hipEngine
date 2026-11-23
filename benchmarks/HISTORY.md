@@ -114,7 +114,11 @@ found that one- and six-block unrolling slowed both projection roles, even
 though all 36 outputs matched. The two-block loop remains the default.
 Using a [compile-time activation stride](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json)
 in that loop sped up down projections by 1.75% but slowed gate/up by 1.21%
-in the replay. All 36 outputs matched bit for bit.
+in the replay. All 36 outputs matched bit for bit. Applied only to down
+projections in [public generation](results/2026-11-23-gfx1151-hy4-fixedstride-down-ab.json),
+the fixed stride left aggregate request latency flat and won only three of
+eight pairs. All 16 requests matched full logits and greedy tokens. The runtime
+stride remains the default.
 
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
