@@ -269,6 +269,55 @@ class Rocblas:
             "rocblas_sgemm_strided_batched",
         )
 
+
+    def sgemv_strided_batched(
+        self,
+        a_ptr: int,
+        x_ptr: int,
+        y_ptr: int,
+        *,
+        m: int,
+        n: int,
+        lda: int,
+        stride_a: int,
+        stride_x: int,
+        stride_y: int,
+        trans_a: bool,
+        batch: int,
+        stream: int = 0,
+    ) -> None:
+        """rocBLAS ``sgemv_strided_batched`` with column-major semantics.
+
+        ``y = op(A) @ x`` per batch entry; A, x, and y are float32 device
+        buffers. ``incx``/``incy`` are fixed at 1.
+        """
+        if m <= 0 or n <= 0 or batch <= 0:
+            raise ValueError("sgemv_strided_batched dimensions must be positive")
+        self.set_stream(stream)
+        alpha = ctypes.c_float(1.0)
+        beta = ctypes.c_float(0.0)
+        _check(
+            self.library.rocblas_sgemv_strided_batched(
+                ctypes.c_void_p(self.handle),
+                ctypes.c_int(ROCBLAS_OPERATION_TRANSPOSE if trans_a else ROCBLAS_OPERATION_NONE),
+                ctypes.c_int(m),
+                ctypes.c_int(n),
+                ctypes.byref(alpha),
+                ctypes.c_void_p(a_ptr),
+                ctypes.c_int(lda),
+                ctypes.c_longlong(stride_a),
+                ctypes.c_void_p(x_ptr),
+                ctypes.c_int(1),
+                ctypes.c_longlong(stride_x),
+                ctypes.byref(beta),
+                ctypes.c_void_p(y_ptr),
+                ctypes.c_int(1),
+                ctypes.c_longlong(stride_y),
+                ctypes.c_int(batch),
+            ),
+            "rocblas_sgemv_strided_batched",
+        )
+
     def sgemm_batched(
         self,
         a_array_ptr: int,
@@ -831,6 +880,25 @@ def _configure(library: ctypes.CDLL) -> None:
         ctypes.c_int,
     ]
     library.rocblas_sgemm_strided_batched.restype = ctypes.c_int
+    library.rocblas_sgemv_strided_batched.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_longlong,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_longlong,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_longlong,
+        ctypes.c_int,
+    ]
+    library.rocblas_sgemv_strided_batched.restype = ctypes.c_int
     library.rocblas_sgemm_batched.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,

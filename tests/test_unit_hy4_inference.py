@@ -538,7 +538,11 @@ def test_hy4_aligned_expert_headers_keep_other_routes():
     assert pick(Q.Q4_K, 1536, ids, parent) is parent
 
 
-def test_hy4_chunked_prefill_preserves_logits_and_continuation_state():
+def test_hy4_chunked_prefill_preserves_logits_and_continuation_state(monkeypatch):
+    # The bitwise chunk/serial equivalence asserted here holds for the NumPy
+    # reference path; the GPU attention path reorders fp32 reductions (covered
+    # with tolerances in tests/test_gpu_hy4_attention.py).
+    monkeypatch.setattr("hipengine.runtime.hy4_runner._GPU_ATTENTION", False)
     from hipengine.loading.hy4_gguf import Hy4Config
     from hipengine.runtime.hy4_runner import Hy4Session
 

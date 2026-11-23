@@ -7,18 +7,19 @@ Last updated: **2026-11-28 UTC**
 Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
 FP32 latent KV and no speculation in hipEngine.
 
-At 512 input tokens, ROCm llama.cpp had **11.33× the prefill throughput** and
-**1.69× the decode throughput** (geometric means across four prompts). Both engines
+At 512 input tokens, ROCm llama.cpp had **9.31× the prefill throughput** and
+**1.59× the decode throughput** (geometric means across four prompts). Both engines
 ran the same GGUF files and token IDs three times, with 32 decode transitions
-per request. All 24 requests matched the saved greedy continuations;
-full-logit and task-quality equivalence were not tested.
+per request. Nine of twelve hipEngine requests reproduce the llama.cpp greedy
+continuations exactly; the mixed-language prompt diverges at token index 17 on
+all three repeats. Full-logit and task-quality equivalence were not tested.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 21.81–21.91 | 6.60–6.63 |
-| llama.cpp (ROCm) | 244.79–250.05 | 10.99–11.28 |
+| hipEngine | 26.12–26.35 | 6.69–6.78 |
+| llama.cpp (ROCm) | 240.90–248.97 | 10.34–11.22 |
 
-[Inputs, timings, and engine identities](results/2026-11-23-gfx1151-hy4-rows8-same-file-p512.json).
+[Inputs, timings, and engine identities](results/2026-11-23-gfx1151-hy4-gpu-attention-p512.json).
 The [specialized expert loops](results/2026-11-23-gfx1151-hy4-paired-routebranch-production.json)
 raised prefill throughput by 6.15% and lowered request latency by 3.85%
 versus the previous kernel across 65- and 545-token prompts. The
