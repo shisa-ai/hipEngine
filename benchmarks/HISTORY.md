@@ -88,6 +88,13 @@ were six losses and six wins out of eight pairs at each depth. All 32
 requests matched full logits and greedy tokens. The short-prompt regression
 keeps the host-staged query path as the default.
 
+A [paired Q4_K expert replay](results/2026-11-23-gfx1151-hy4-paired-routebranch-screen.json)
+moved the partner check outside the accumulation loop. Including staging
+and readback, throughput increased by 26.15% for gate/up and 23.87% for down.
+All 36 outputs matched bit for bit. The trace showed 96 vector registers per
+thread instead of 64, with no scratch allocation in either path. Only the
+shipping path fed generation.
+
 Sharing transfers between the expert gate and up projections improved the four
 65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
 of paired throughput ratios). All full-logit hashes and greedy IDs matched.

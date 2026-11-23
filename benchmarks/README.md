@@ -46,7 +46,10 @@ raised stage throughput by 16.37% across 24 exact operand sets. The
 [public comparison](results/2026-11-23-gfx1151-hy4-resident-query-ab.json)
 confirmed faster query projections. In a [fresh-process repeat](results/2026-11-23-gfx1151-hy4-resident-query-repeat.json),
 65-token request latency rose 0.43% while 545-token latency fell 0.17%.
-The host-staged query path remains the default.
+The host-staged query path remains the default. A [paired expert replay](results/2026-11-23-gfx1151-hy4-paired-routebranch-screen.json)
+increased projection throughput by 26.15% for gate/up and 23.87% for down
+by specializing the loop for routes with and without a partner. All 36
+outputs matched bit for bit; request throughput was not measured.
 The [production lane-shift comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
 raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens.
 Production uses serial host attention: the
