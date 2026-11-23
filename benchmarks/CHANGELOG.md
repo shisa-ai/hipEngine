@@ -1,3 +1,5 @@
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: eight-row attention output tiles raised prefill throughput by 2.47% and lowered request latency by 1.52% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-23-gfx1151-hy4-dense-rows8-ab.json).
+
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: eight-row Q8_0 tiles raised attention output replay throughput by 32.98% versus four rows. All 16 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-rows8-screen.json).
 
 - **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: naturally aligned 16-bit Q8_0 scale loads reduced attention output replay throughput by 0.99%. All 16 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-aligned-scale-screen.json).

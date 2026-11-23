@@ -125,7 +125,10 @@ An [aligned scale-load replay](results/2026-11-23-gfx1151-hy4-dense-aligned-scal
 matched the same outputs but reduced throughput by 0.99% overall. An
 [eight-row tile](results/2026-11-23-gfx1151-hy4-dense-rows8-screen.json)
 increased attention output replay throughput by 32.98% versus four rows,
-with all 16 outputs bit-identical. This does not measure request latency.
+with all 16 outputs bit-identical. In a [public generation comparison](results/2026-11-23-gfx1151-hy4-dense-rows8-ab.json)
+at 65 and 545 input tokens, the eight-row tile raised prefill throughput by
+2.47% and lowered request latency by 1.52%. All 16 requests matched full
+logits and greedy tokens.
 Host attention took 4.53 s in a separate run. A [matched host breakdown](results/2026-11-23-gfx1151-hy4-attention-stages.json)
 attributed 2.57 s to score multiplication and scaling and 1.47 s to value
 multiplication, together 88.8% of attributed host attention time. A
