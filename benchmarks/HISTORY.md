@@ -122,7 +122,10 @@ tokens. Production keeps eight-column tiles. [Compile-time input widths](results
 reduced attention output replay throughput by 4.93% across widths 8,192 and
 16,384. All 16 outputs matched bit for bit; the runtime width remains the default.
 An [aligned scale-load replay](results/2026-11-23-gfx1151-hy4-dense-aligned-scale-screen.json)
-matched the same outputs but reduced throughput by 0.99% overall.
+matched the same outputs but reduced throughput by 0.99% overall. An
+[eight-row tile](results/2026-11-23-gfx1151-hy4-dense-rows8-screen.json)
+increased attention output replay throughput by 32.98% versus four rows,
+with all 16 outputs bit-identical. This does not measure request latency.
 Host attention took 4.53 s in a separate run. A [matched host breakdown](results/2026-11-23-gfx1151-hy4-attention-stages.json)
 attributed 2.57 s to score multiplication and scaling and 1.47 s to value
 multiplication, together 88.8% of attributed host attention time. A

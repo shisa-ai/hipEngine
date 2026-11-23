@@ -11,9 +11,21 @@ from statistics import geometric_mean, median
 from dense_q8_fixed_width_screen import KERNEL, harness
 
 
-def verify(screen, traced, reference, dispatches, *, aligned_scale=False):
-    arms = ('bytes', 'aligned') if aligned_scale else ('runtime', 'fixed')
-    candidate_kernel = 'hy4_q8_aligned_scale_kernel' if aligned_scale else KERNEL
+def verify(screen, traced, reference, dispatches, *, aligned_scale=False, rows8=False):
+    assert not (aligned_scale and rows8)
+    if rows8:
+        arms = ('rows4', 'rows8')
+        candidate_kernel = 'hy4_q8_rows8_kernel'
+        candidate_batch = 8
+    elif aligned_scale:
+        arms = ('bytes', 'aligned')
+        candidate_kernel = 'hy4_q8_aligned_scale_kernel'
+        candidate_batch = 4
+    else:
+        arms = ('runtime', 'fixed')
+        candidate_kernel = KERNEL
+        candidate_batch = 4
+    fixed_width = not (aligned_scale or rows8)
     saved = reference['screen']
     assert screen['controls'] == traced['controls'] == saved['controls'] and len(saved['controls']) == 2
 
@@ -44,19 +56,21 @@ def verify(screen, traced, reference, dispatches, *, aligned_scale=False):
                 for k, v in groups.items()}
 
     events = defaultdict(list)
-    tags = r'<float, float, 8, 8, 4, (?:true|1), (?:true|1), int, (?:true|1)'
+    tile_tags = r'<float, float, 8, 8, {batch}, (?:true|1), (?:true|1), int, (?:true|1)'
+    control_tags = tile_tags.format(batch=4)
+    candidate_tags = candidate_kernel + tile_tags.format(batch=candidate_batch)
     for row in dispatches:
         symbol = row['Kernel_Name']
         if candidate_kernel in symbol:
-            if aligned_scale:
-                assert re.search(candidate_kernel + tags + '>', symbol), symbol
-                label = arms[1]
-            else:
-                match = re.search(candidate_kernel + tags + r', (8192|16384)>', symbol)
+            if fixed_width:
+                match = re.search(candidate_tags + r', (8192|16384)>', symbol)
                 assert match, symbol
                 label = match[1]
-            assert tuple(int(row[f'Grid_Size_{axis}']) for axis in 'XYZ') == (49152, 8, 1)
-        elif re.search(harness.KERNEL + tags + '>', symbol):
+            else:
+                assert re.search(candidate_tags + '>', symbol), symbol
+                label = arms[1]
+            assert tuple(int(row[f'Grid_Size_{axis}']) for axis in 'XYZ') == (49152, 32 // candidate_batch, 1)
+        elif re.search(harness.KERNEL + control_tags + '>', symbol):
             label = arms[0]
         else:
             continue
@@ -64,10 +78,10 @@ def verify(screen, traced, reference, dispatches, *, aligned_scale=False):
         assert ns > 0 and tuple(int(row[f'Workgroup_Size_{axis}']) for axis in 'XYZ') == (128, 1, 1)
         events[label].append((int(row['VGPR_Count']), int(row['Scratch_Size']), int(row['LDS_Block_Size'])))
     assert len(events[arms[0]]) >= len(expected) * (harness.REPEATS + 1)
-    if aligned_scale:
-        assert len(events[arms[1]]) == len(expected) * harness.REPEATS
-    else:
+    if fixed_width:
         assert all(len(events[str(k)]) == count * harness.REPEATS for k, count in widths.items())
+    else:
+        assert len(events[arms[1]]) == len(expected) * harness.REPEATS
     trace = {k: dict(launches=len(v), vgprs=sorted({r[0] for r in v}),
                      scratch_bytes=sorted({r[1] for r in v}), lds_bytes=sorted({r[2] for r in v}))
              for k, v in events.items()}
@@ -78,9 +92,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('screen', 'traced', 'reference', 'trace'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--aligned-scale', action='store_true', help='verify the aligned scale-load variant')
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument('--aligned-scale', action='store_true', help='verify the aligned scale-load variant')
+    variant.add_argument('--rows8', action='store_true', help='verify the eight-row tile variant')
     args = parser.parse_args()
     with args.trace.open(newline='') as f:
         result = verify(*(json.loads(p.read_bytes()) for p in (args.screen, args.traced, args.reference)),
-                        csv.DictReader(f), aligned_scale=args.aligned_scale)
+                        csv.DictReader(f), aligned_scale=args.aligned_scale, rows8=args.rows8)
     print(json.dumps(result, indent=2, allow_nan=False))
