@@ -1945,6 +1945,30 @@ def gguf_q8_0_gemv_coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows
     )
 
 
+def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 128,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Project complete eight-row groups with checked signed 32-bit offsets."""
+    if not q8_0_coltile_checked_int32_admissible(rows, in_features, out_features, 8, 8):
+        raise ValueError("checked eight-row tile requires complete tiles and signed int32 ranges")
+    _launch(
+        "gguf_q8_0",
+        _symbol("gguf_q8_0", "gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
 gguf_q8_0_iu8_wmma_prefill_f32_f32_t = _make_wrapper(
     "gguf_q8_0",
     "hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32_t",

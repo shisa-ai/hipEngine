@@ -31,6 +31,7 @@ _DENSE_TILES = {
     (Q.Q8_0, True): "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out",
 }
 _DENSE_CHECKED_VARIANT = "coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
+_ATTN_OUTPUT_ROWS8_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
 _COPY_BYTES = 8 << 20
 _ARENA_BYTES = 64 << 20
 _ALIGNMENT = 4096
@@ -132,6 +133,11 @@ class Hy4Weights:
         self._dense_checked = (
             resolve(backend=backend, layer=checked_key.layer, quant=checked_key.quant, variant=checked_key.variant)
             if (Q.Q8_0, True) in self._dense_tiles and is_registered(checked_key) else None
+        )
+        rows8_key = KernelKey(backend, "linear", "gguf_q8_0", _ATTN_OUTPUT_ROWS8_VARIANT)
+        self._attn_output_rows8 = (
+            resolve(backend=backend, layer=rows8_key.layer, quant=rows8_key.quant, variant=rows8_key.variant)
+            if is_registered(rows8_key) else None
         )
         for qtype in self._selected:
             layer, quant, _ = _LINEAR_KEYS[qtype]
@@ -360,6 +366,11 @@ class Hy4Weights:
         ids = np.broadcast_to(np.arange(heads), (tokens, heads))
         return self.linear(name, x, ids)
 
+    def _attention_output_launch(self, rows, k, n):
+        if self._attn_output_rows8 is not None and (rows, k, n) in ((32, 8192, 3072), (32, 16384, 3072)):
+            return self._attn_output_rows8
+        return self._dense_launch(Q.Q8_0, rows, k, n)
+
     def prefill_attention_output(self, value_name, output_name, x, gate):
         """Keep projected Q8_0 values on device for complete four-token tiles."""
         if self._closed:
@@ -390,7 +401,7 @@ class Hy4Weights:
                     self._head_fourrows(self._input, value_ptr, self._output, tokens, heads, rank, width, **opts)
                     self._attn_mul(self._output, self._attn_factor, self._input, items,
                                    runtime=rt, library=self._attn_mul_library)
-                    self._dense_launch(Q.Q8_0, tokens, k, n)(self._input, out_ptr, self._output, tokens, k, n, **opts)
+                    self._attention_output_launch(tokens, k, n)(self._input, out_ptr, self._output, tokens, k, n, **opts)
                     rt.memcpy(out.ctypes.data, self._output, out.nbytes, MemcpyKind.DEVICE_TO_HOST)
                     return out
         values = self.project_heads(value_name, x).reshape(tokens, -1)

@@ -6013,6 +6013,14 @@ extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch4_wave_scale_pipelined_
       x, qweight, out, rows, in_features, out_features, threads, stream);
 }
 
+extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out(
+    const float* x, const uint8_t* qweight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_k_gemv_coltile_rowbatch_pipelined_out<
+      float, float, 8, 8, 8, true, true, int, true>(
+      x, qweight, out, rows, in_features, out_features, threads, stream);
+}
+
 extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch4_pipelined_f32_f32_out(
     const float* x, const uint8_t* qweight, float* out, int64_t rows,
     int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {

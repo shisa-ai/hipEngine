@@ -332,6 +332,8 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "elementwise", "fp32", "mul"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_pairrows_f32"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_fourrows_f32"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q8_0",
+                  "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"),
         KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32"),
         KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "selected_wavecol_aligned_gemv_f32_f32_out"),
         KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "selected_wavecol_uniform_gemv_f32_f32_out"),

@@ -211,6 +211,24 @@ def test_narrow_shapes_pass_the_cpu_reference_floor(rows, k, n) -> None:
             free(ptr, runtime=runtime)
 
 
+@pytest.mark.parametrize('rows,k,n', [(8, 96, 24), (32, 8192, 3072), (32, 16384, 3072)])
+def test_checked_eight_row_tile_matches_four_row_and_cpu(rows, k, n):
+    runtime = get_hip_runtime()
+    x, raw = _make_operands(rows, k, n, seed=124)
+    allocations = []
+    try:
+        got = _run(q8.gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
+                   x, raw, rows, k, n, runtime, allocations)
+        parent = _run(getattr(q8, SIBLING), x, raw, rows, k, n, runtime, allocations)
+        np.testing.assert_array_equal(got.view('u4'), parent.view('u4'))
+        expected = x @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
+        np.testing.assert_allclose(got, expected, rtol=1e-4, atol=2e-5)
+        np.testing.assert_array_equal(got.argmax(-1), expected.argmax(-1))
+    finally:
+        for ptr in reversed(allocations):
+            free(ptr, runtime=runtime)
+
+
 def test_sibling_is_bit_exact_to_the_wave_scale_grandparent() -> None:
     runtime = get_hip_runtime()
     rows, k, n = 512, 2560, 6144

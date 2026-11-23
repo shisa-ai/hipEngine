@@ -28,6 +28,11 @@ by 1.75% at the same lengths. Both comparisons matched full logits and
 greedy tokens; neither changed decode dispatch. The [unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
 found no gain over the default two-block loop.
 
+The [default eight-row attention output tile](results/2026-11-23-gfx1151-hy4-dense-rows8-production.json)
+raised prefill throughput by 2.62% and reduced request latency by 1.63%
+versus the four-row tile at 65 and 545 input tokens in an isolated run.
+All 16 requests matched full logits and greedy tokens. Decode dispatch was unchanged.
+
 [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history) · [512-token host and GPU profile](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json)
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop

@@ -235,6 +235,22 @@ def test_hy4_head_projection_dispatches_without_index_transfer(tokens, registere
         assert fallback == [name] and not launches and not copies
 
 
+@pytest.mark.parametrize('rows,k,n,available', [
+    (32, 8192, 3072, True), (32, 16384, 3072, True),
+    (1, 8192, 3072, True), (24, 8192, 3072, True), (32, 4096, 3072, True),
+    (32, 8192, 3080, True), (32, 8192, 3072, False),
+])
+def test_hy4_attention_output_tile_is_scoped(rows, k, n, available):
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    w = object.__new__(Hy4Weights)
+    w._attn_output_rows8 = 'eight' if available else None
+    w._dense_launch = lambda codec, *shape: ('existing', codec, *shape)
+    expected = ('eight' if available and (rows, k, n) in ((32, 8192, 3072), (32, 16384, 3072))
+                else ('existing', Q.Q8_0, rows, k, n))
+    assert w._attention_output_launch(rows, k, n) == expected
+
+
 @pytest.mark.parametrize('tokens,enabled,limit,codec,expected', [
     (32, True, 1024, 'Q8_0', True), (12, True, 1024, 'Q8_0', True),
     (1, True, 1024, 'Q8_0', False), (5, True, 1024, 'Q8_0', False),
@@ -294,6 +310,7 @@ def test_hy4_prefill_attention_output_residency(tokens, enabled, limit, codec, e
 
     w.runtime = SimpleNamespace(memcpy=copy)
     w._head_fourrows, w._attn_mul = heads, mul if enabled else None
+    w._attn_output_rows8 = None
     w._dense_launch = lambda *args: output
     w.project_heads, w.linear = host_heads, host_output
     np.testing.assert_array_equal(w.prefill_attention_output(v_name, o_name, v, gate), host_out)
