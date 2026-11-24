@@ -232,35 +232,31 @@ def _row_batch(rows):
     """
 
     if rows > ROW_BATCHES[-1]:
-        return _prefill_row_batch(rows)
+        return _PREFILL_ROW_BATCH
     for candidate in ROW_BATCHES:
         if rows <= candidate:
             return candidate
     return ROW_BATCHES[-1]
 
 
-# Prefill slabs beyond the decode batch are compute- and occupancy-bound, not
-# weight-traffic-bound, so the largest slab is no longer the best one. Measured
-# on gfx1151 with the shipped hoisted body on the real pinned tensor
-# (blk.0.ffn_up, Q3_K, K5120/N17408), bit-identical at every slab:
+# Above the decode batch the kernel is compute- and occupancy-bound, not
+# weight-traffic-bound, so the largest slab is never the best one. Measured on
+# gfx1151 with the shipped hoisted body on the real pinned tensor
+# (blk.0.ffn_up, Q3_K, K5120/N17408), bit-identical at every slab and width:
 #
-#   rows=136: R=8 18.29 ms, R=4 14.28 ms (-21.9%)
-#   rows=256: R=8 34.33 ms, R=4 26.92 ms (-21.6%)
+#   rows   9: R=8 1.53 ms, R=4 1.29 ms (-16.0%)
+#   rows  32: 3.09 ms vs 2.47 ms (-20.0%)
+#   rows  80: 10.79 ms vs 8.46 ms (-21.6%)
+#   rows 136: 18.29 ms vs 14.28 ms (-21.9%)
+#   rows 256: 34.33 ms vs 26.92 ms (-21.6%)
 #
-# R=4 halves the accumulator footprint, so twice as many blocks fit per SIMD;
-# the doubled weight read costs under a millisecond at these sizes. The band
-# starts at 128 rows because 136 and 256 are the measured widths; narrower
-# chunks keep the single-read slab above until they are measured too.
+# R=4 halves the accumulator footprint, so twice as many blocks fit per SIMD.
+# The doubled weight read is under a millisecond at these sizes and is already
+# repaid at 9 rows, where R=8 pads the second slab to 16 row-lanes for 9 rows of
+# work. Every width above the decode batch measured a win, so the whole band
+# uses four rows; the decode band keeps the single-read slab it was measured
+# with.
 _PREFILL_ROW_BATCH = 4
-_PREFILL_ROW_BATCH_MIN_ROWS = 128
-
-
-def _prefill_row_batch(rows):
-    """Row slab for a prefill-width launch (``rows`` above the decode batch)."""
-
-    if rows >= _PREFILL_ROW_BATCH_MIN_ROWS:
-        return _PREFILL_ROW_BATCH
-    return ROW_BATCHES[-1]
 
 
 def build_gguf_iq_dense(**kwargs):
