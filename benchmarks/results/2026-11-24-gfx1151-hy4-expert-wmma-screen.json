@@ -1,0 +1,113 @@
+{
+ "schema": 1,
+ "status": "complete",
+ "performance_claim": false,
+ "scope": "Kernel-fair screen of compact Q4_K WMMA dual-projection candidates for the Hy4 routed expert gate/up (and shape-identical down) path against the production pairrows path, on real captured inputs from two p512 prompts. Not wired into the engine; no end-to-end claim.",
+ "revision": "088a16c683fb6c2a35b632fee0105a3e138808af",
+ "environment": {
+  "OPENBLAS_NUM_THREADS": "1",
+  "OMP_NUM_THREADS": "1",
+  "HIPENGINE_HIP_ARCH": "gfx1151"
+ },
+ "model": {
+  "artifact": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+  "quant": "gguf_q4_k_m",
+  "layers_moe": 41,
+  "top_k": 16,
+  "experts": 512
+ },
+ "capture": {
+  "prompts": [
+   "general_en_plan-p512",
+   "mixed_ja_en_review-p512"
+  ],
+  "layers": [
+   1,
+   21,
+   41
+  ],
+  "chunk_offsets": [
+   0,
+   256
+  ],
+  "captures": 12,
+  "rows_per_capture": 4096,
+  "method": "Hy4DeviceSession patched at _dense (ffn_routed_down) and _stage_routes to snapshot z (f32) and route ids (int64) at the moment the production path stages them; bench replays both kernels on the same bytes."
+ },
+ "baseline": {
+  "description": "Production pairrows path per expert projection pair (gate+up): _expert_pair_map on host + two pairrows launches (256-row prefill chunk).",
+  "pairrows_gate_plus_up_ms_mean": 53.442,
+  "pair_map_ms_mean": 0.3029,
+  "pairrows_per_launch_ms_mean": 26.721,
+  "pair_count_mean": 2136.6,
+  "unique_experts_mean": 326.9,
+  "tile16_rows_mean": 7333.3,
+  "tile16_occupancy_mean": 0.562
+ },
+ "candidates": [
+  {
+   "name": "wmma_bf16 (compact tile_m=32,tile_n=16)",
+   "kernel_ms_mean": 32.5098,
+   "kernel_ms_min": 27.5318,
+   "kernel_ms_max": 35.7402,
+   "speedup_vs_pairrows_gate_up": 1.644,
+   "host_pack_ms_mean": 7.3888,
+   "host_pack_total_ms_mean": 39.8985,
+   "host_pack_total_speedup": 1.347,
+   "rel_l2_mean": 0.002193,
+   "max_abs_mean": 0.018915,
+   "max_abs_max": 0.032194
+  },
+  {
+   "name": "wmma_fp16 (compact tile_m=32,tile_n=16)",
+   "kernel_ms_mean": 31.9667,
+   "kernel_ms_min": 26.4949,
+   "kernel_ms_max": 35.6727,
+   "speedup_vs_pairrows_gate_up": 1.672,
+   "host_pack_ms_mean": 9.2789,
+   "host_pack_total_ms_mean": 41.2456,
+   "host_pack_total_speedup": 1.303,
+   "rel_l2_mean": 0.000326,
+   "max_abs_mean": 0.00231,
+   "max_abs_max": 0.004446
+  },
+  {
+   "name": "iu8 (three-plane int8 WMMA)",
+   "kernel_ms_mean": 21.2305,
+   "kernel_ms_min": 17.5413,
+   "kernel_ms_max": 23.2713,
+   "speedup_vs_pairrows_gate_up": 2.517,
+   "host_pack_ms_mean": 7.3888,
+   "host_pack_total_ms_mean": 28.6192,
+   "host_pack_total_speedup": 1.878,
+   "rel_l2_mean": 0.002185,
+   "max_abs_mean": 0.018915,
+   "max_abs_max": 0.032194
+  },
+  {
+   "name": "grouped_pair2_bf16",
+   "kernel_ms_mean": 35.4424,
+   "kernel_ms_min": 34.1047,
+   "kernel_ms_max": 36.5396,
+   "speedup_vs_pairrows_gate_up": 1.508,
+   "host_pack_ms_mean": null,
+   "host_pack_total_ms_mean": null,
+   "host_pack_total_speedup": null,
+   "rel_l2_mean": 0.002185,
+   "max_abs_mean": 0.018915,
+   "max_abs_max": 0.032194
+  }
+ ],
+ "bench_command": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 HIPENGINE_HIP_ARCH=gfx1151 .venv/bin/python scratch/hy4-references/compact_wmma_screen3.py /models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf scratch/hy4-references/artifacts/compact-wmma-screen3.json",
+ "pack_bf16_fast_ms_mean": 6.9791,
+ "notes": [
+  "Host pack gathers 4096 routes into per-expert tile order on the host and converts f32->bf16/fp16; it costs ~7-9 ms per projection pair and dominates the end-to-end delta when the device holds z. A device-side gather+cast kernel (z and ids are already on device) would remove it; estimated ~1 ms.",
+  "pack_bf16_ms uses a straightforward numpy path; pack_bf16_fast_ms inlines the rounding (7.0 vs 7.4 ms) \u2014 the gather, not the rounding, is the cost.",
+  "pack_fp16_ms is slower than pack_bf16_ms in numpy (astype+view); a device-side cast would cost the same for either format.",
+  "fp16 operands are the most accurate arm (rel_l2 ~3e-4 vs pairrows f32 output) at essentially bf16 speed; iu8 is the fastest arm (2.52x kernel-only) with bf16-class error (rel_l2 ~2.2e-3).",
+  "Tile-16 occupancy is only 0.51-0.68 (4096 routes over ~240-413 active experts; tile16_rows ~6.0k-8.0k). A 32-row tile or persistent tile scheduler could recover some of this.",
+  "grouped_pair2 is dominated by the WMMA duals and is not a contender.",
+  "End-to-end prefill impact if adopted for gate+up+down: ~82 MoE layer-chunks per 512-token prefill; each saves (53.4+26.7) - [(wmma+down share)] ms; see worklog for the arithmetic.",
+  "These are kernel-screen numbers on captured production inputs, not an end-to-end run; no greedy/KL gate was applied to these arms."
+ ]
+}

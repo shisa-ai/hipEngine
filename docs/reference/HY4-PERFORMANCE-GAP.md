@@ -168,7 +168,7 @@ work can overlap device execution, while synchronization calls include waiting.
 
 | Priority | Experiment | Evidence required to make a decision |
 | --- | --- | --- |
-| 1 | Build or port wide routed-expert FP16 matrix-core projections; bucket routes on GPU and handle sparse/tail buckets | Capture actual expert occupancy; compare against CPU/strict reference; teacher-logit and task gates; operator timing followed by public multi-prompt request timing |
+| 1 | Build or port wide routed-expert FP16 matrix-core projections; bucket routes on GPU and handle sparse/tail buckets | Capture actual expert occupancy; compare against CPU/strict reference; teacher-logit and task gates; operator timing followed by public multi-prompt request timing. Operator timing done 2026-11-24 on captured production inputs: the compact WMMA dual kernels beat the pairrows path 1.6x (bf16/fp16) to 2.5x (int8) on gate+up; a device-side gather+cast is the missing piece (host pack is 7-9 ms/pair). See `benchmarks/results/2026-11-24-gfx1151-hy4-expert-wmma-screen.json` |
 | 2 | Add matrix-core dense and grouped-head prefill projections | Cover real dimensions and irregular prompt tails; profile all three dominant projection families together; compare full requests, not just a favorable matrix shape |
 | 3 | Optimize decode dense Q8 and output-head projections, then fuse expert/gate stores | Same-shape A/B, real layer inputs, kernel trace and complete decode timing; preserve declared numerical contract |
 | 4 | Keep sparse attention and index selection device-resident beyond 2048 | Exercise both sides and unrelated context lengths; establish long-context correctness and compare at matched depth |
