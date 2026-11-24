@@ -26,6 +26,8 @@ _DUAL_SYMBOL = "hipengine_gguf_iq_wmma_prefill_dual_silu_bf16_bf16_out"
 _DUAL_VARIANT = "dense_iq_wmma_prefill_dual_silu_bf16_bf16_out"
 _COOP64_VARIANT = "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
 _COOP64_FP16_VARIANT = "dense_wmma_w4a16_prefill_coop64_fp16_in_bf16_out"
+_COOP64_R1_SYMBOL = "hipengine_gguf_iq_wmma_prefill_coop64_r1_bf16_bf16_out"
+_COOP64_R1_VARIANT = "dense_wmma_w4a16_prefill_coop64_r1_bf16_bf16_out"
 _TABLES = ("gguf_iq_dense_tables.h", "gguf_iq2_xs_dense_table.h", "gguf_iq3_s_grid.h")
 QUANTS = {"gguf_iq4_xs": 0, "gguf_iq4_nl": 1, "gguf_iq3_s": 2, "gguf_q3_k": 3,
           "gguf_iq3_xxs": 4, "gguf_iq2_s": 5, "gguf_iq2_xs": 6}
@@ -210,6 +212,28 @@ def launch_coop(x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int,
         (runtime or get_hip_runtime()).check(int(error))
 
 
+def _launch_coop_symbol(symbol: str, x_ptr: int, qweight_ptr: int,
+                        out_ptr: int, rows: int, in_features: int,
+                        out_features: int, *, quant: str, stream: int,
+                        library: ctypes.CDLL | None,
+                        runtime: HipRuntime | None) -> None:
+    library = library if isinstance(library, ctypes.CDLL) else _library_for_rows(rows)
+    handle_key = (id(library), symbol)
+    if handle_key not in _COOP64_HANDLES:
+        fn = getattr(library, symbol)
+        fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + \
+                      [ctypes.c_int, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        _COOP64_HANDLES[handle_key] = fn
+    fn = _COOP64_HANDLES[handle_key]
+    error = fn(ctypes.c_void_p(x_ptr), ctypes.c_void_p(qweight_ptr),
+               ctypes.c_void_p(out_ptr), ctypes.c_int64(rows),
+               ctypes.c_int64(in_features), ctypes.c_int64(out_features),
+               ctypes.c_int(QUANTS[quant]), ctypes.c_void_p(stream))
+    if int(error) != HIP_SUCCESS:
+        (runtime or get_hip_runtime()).check(int(error))
+
+
 def launch_coop64(x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int,
                   in_features: int, out_features: int, *, quant: str,
                   output: str = "bf16", stream: int = 0,
@@ -230,22 +254,36 @@ def launch_coop64(x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int,
             f"{block} and by 256")
     if not all((x_ptr, qweight_ptr, out_ptr)):
         raise ValueError("W4A16 prefill pointers must be nonzero")
-    library = library if isinstance(library, ctypes.CDLL) else _library_for_rows(rows)
     symbol = _COOP64_FP16_SYMBOL if fp16_input else _COOP64_SYMBOL
-    handle_key = (id(library), symbol)
-    if handle_key not in _COOP64_HANDLES:
-        fn = getattr(library, symbol)
-        fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + \
-                      [ctypes.c_int, ctypes.c_void_p]
-        fn.restype = ctypes.c_int
-        _COOP64_HANDLES[handle_key] = fn
-    fn = _COOP64_HANDLES[handle_key]
-    error = fn(ctypes.c_void_p(x_ptr), ctypes.c_void_p(qweight_ptr),
-               ctypes.c_void_p(out_ptr), ctypes.c_int64(rows),
-               ctypes.c_int64(in_features), ctypes.c_int64(out_features),
-               ctypes.c_int(QUANTS[quant]), ctypes.c_void_p(stream))
-    if int(error) != HIP_SUCCESS:
-        (runtime or get_hip_runtime()).check(int(error))
+    _launch_coop_symbol(symbol, x_ptr, qweight_ptr, out_ptr, rows,
+                        in_features, out_features, quant=quant,
+                        stream=stream, library=library, runtime=runtime)
+
+
+def launch_coop64_r1(x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int,
+                     in_features: int, out_features: int, *, quant: str,
+                     output: str = "bf16", stream: int = 0,
+                     library: ctypes.CDLL | None = None,
+                     runtime: HipRuntime | None = None, **_ignored) -> None:
+    """64-column cooperative W4A16 IQ4_XS prefill, one M16 row tile per wave.
+
+    Same decode, K order and accumulation as ``launch_coop64``; only the
+    row-tile split differs, so the output is bit-identical.
+    """
+
+    if output != "bf16":
+        raise ValueError("W4A16 prefill writes bf16 only")
+    if quant != "gguf_iq4_xs":
+        raise ValueError(f"unsupported dense IQ quant for the one-row-tile owner: {quant!r}")
+    if (rows <= 0 or in_features <= 0 or in_features % 256 or out_features <= 0):
+        raise ValueError(
+            "W4A16 coop prefill requires positive dimensions and K divisible "
+            "by 256")
+    if not all((x_ptr, qweight_ptr, out_ptr)):
+        raise ValueError("W4A16 prefill pointers must be nonzero")
+    _launch_coop_symbol(_COOP64_R1_SYMBOL, x_ptr, qweight_ptr, out_ptr, rows,
+                        in_features, out_features, quant=quant,
+                        stream=stream, library=library, runtime=runtime)
 
 
 def launch_dual_silu(x_ptr: int, qweight_a_ptr: int, qweight_b_ptr: int,
@@ -292,6 +330,8 @@ def register_gguf_iq_wmma_prefill_kernels(*, replace: bool = True) -> None:
     register(KernelKey("hip_gfx1100", "linear", "gguf_iq4_xs", _COOP64_FP16_VARIANT),
              partial(launch_coop64, quant="gguf_iq4_xs", fp16_input=True),
              replace=replace)
+    register(KernelKey("hip_gfx1100", "linear", "gguf_iq4_xs", _COOP64_R1_VARIANT),
+             partial(launch_coop64_r1, quant="gguf_iq4_xs"), replace=replace)
     register(KernelKey("hip_gfx1100", "linear_pair_silu", "gguf_iq4_xs",
                        _DUAL_VARIANT),
             launch_dual_silu, replace=replace)

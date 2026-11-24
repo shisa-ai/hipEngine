@@ -322,3 +322,56 @@ def test_pins_name_real_ud_q4_k_m_slots():
                        "GGUF_IQ_DENSE_DECODE_STRICT_SLOTS"):
         for slot in _cap(TARGET, table_name)[PINNED_ARTIFACT]:
             assert slot in present, f"{table_name} pins absent slot {slot}"
+
+
+@pytest.mark.parametrize("n,k", [
+    (17408, 5120), (5120, 17408), (10240, 5120),
+    (6144, 5120), (12288, 5120), (5120, 6144),
+])
+def test_gfx1151_iq4_xs_low_rows_take_the_one_row_tile_owner(n, k):
+    """Below 65 rows the 4x2 cooperative owner leaves most of its row tiles idle.
+
+    The one-row-tile owner is bit-identical and 0.67-0.93x its time from 8 to
+    64 rows on the six measured shapes; from 65 rows and on other shapes the
+    two-row-tile owner keeps the launch.
+    """
+
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    quant = "gguf_iq4_xs"
+    parent = "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
+    low = "dense_wmma_w4a16_prefill_coop64_r1_bf16_bf16_out"
+    base = gl.GGUFLinearDispatch(KernelKey(TARGET, "linear", quant, "prefill_bf16_bf16_out"), "raw")
+    assert is_registered(KernelKey(TARGET, "linear", quant, low))
+    shape = dict(in_features=k, out_features=n)
+    assert gl._iq_dense_prefill_dispatch(base, rows=40, **shape) == base
+    with iq_dense_mmq_session(True):
+        for rows in (8, 24, 40, 64):
+            assert gl._iq_dense_prefill_dispatch(base, rows=rows, **shape).key.variant == low
+        for rows in (65, 72, 128, 256):
+            assert gl._iq_dense_prefill_dispatch(base, rows=rows, **shape).key.variant == parent
+        other = gl._iq_dense_prefill_dispatch(base, rows=40, in_features=k, out_features=8192)
+        assert other.key.variant == parent
+        assert gl._iq_dense_prefill_dispatch(base, rows=7, **shape) == base
+    with iq_dense_mmq_session(True, strict_slots=("layers.0.ffn_up",)):
+        pinned = gl._iq_dense_prefill_dispatch(base, rows=40, slot_path="layers.0.ffn_up", **shape)
+        assert pinned == base
+
+
+def test_gfx1151_other_dense_iq_quants_have_no_low_row_owner():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    policy = _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_POLICY")
+    for quant, entry in policy.items():
+        if quant == "gguf_iq4_xs":
+            assert entry["low_rows"]["max_rows"] == 64
+            continue
+        assert "low_rows" not in entry, quant
+        base = gl.GGUFLinearDispatch(KernelKey(TARGET, "linear", quant, "prefill_bf16_bf16_out"), "raw")
+        with iq_dense_mmq_session(True):
+            pick = gl._iq_dense_prefill_dispatch(base, rows=40, in_features=5120, out_features=17408)
+            assert pick.key.variant == entry["variant"], quant

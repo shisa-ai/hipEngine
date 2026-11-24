@@ -169,6 +169,47 @@ def test_iq4_xs_fp16_staging_matches_inline_cast(library, rows):
     np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.parametrize("backend", ("hip_gfx1100", "hip_gfx1151"))
+def test_one_row_tile_iq4_xs_owner_is_registered_on_both_hip_backends(backend):
+    load_backend_kernel_package(backend)
+    assert is_registered(KernelKey(backend, "linear", "gguf_iq4_xs", w4a16._COOP64_R1_VARIANT))
+
+
+@pytest.mark.parametrize("rows", (8, 40, 64, 96))
+def test_iq4_xs_one_row_tile_matches_the_two_row_tile_owner(library, rows):
+    """The one-row-tile owner changes only how row tiles are split per wave."""
+    import json
+
+    from hipengine.core.memory import (copy_device_to_host, copy_host_to_device,
+                                       free, host_array_ptr, malloc)
+
+    entries = json.loads((FIXTURE / "real_rows.json").read_text())["entries"]
+    entry = next(e for e in entries if e["type"] == "IQ4_XS")
+    with np.load(FIXTURE / "real_rows.npz") as data:
+        source = data[entry["key"] + "_raw"]
+        k = data[entry["key"] + "_f32"].shape[1]
+    n = 128
+    raw = np.ascontiguousarray(source[np.arange(n) % len(source)])
+    x = bf16(np.random.default_rng(23).normal(0, 0.1, (rows, k)))
+    want = np.empty((rows, n), dtype=np.uint16)
+    got = np.empty_like(want)
+    bufs = []
+    try:
+        def dev(a):
+            b = malloc(a.nbytes); bufs.append(b)
+            copy_host_to_device(b, host_array_ptr(a), a.nbytes); return b
+        x_b, w_b = dev(x), dev(raw)
+        o_b = malloc(want.nbytes); bufs.append(o_b)
+        for launch, into in ((w4a16.launch_coop64, want), (w4a16.launch_coop64_r1, got)):
+            launch(x_b.ptr, w_b.ptr, o_b.ptr, rows, k, n, quant="gguf_iq4_xs", library=library)
+            copy_device_to_host(host_array_ptr(into), o_b, into.nbytes)
+    finally:
+        for b in reversed(bufs):
+            free(b)
+    assert np.isfinite(bf16_f32(want)).all()
+    np.testing.assert_array_equal(got, want)
+
+
 @pytest.mark.parametrize("quant", ("IQ4_XS", "IQ4_NL", "IQ3_S", "Q3_K",
                                  "IQ2_S", "IQ2_XS"))
 @pytest.mark.parametrize("rows", (16, 64))

@@ -820,6 +820,9 @@ GGUF_T16_TARGET_VERIFIER_TRUE_ROWTILE_VARIANTS = {
 _IQ_DENSE_W4A16_VARIANT = "dense_wmma_w4a16_prefill_bf16_bf16_out"
 _IQ_DENSE_W4A16_COOP_VARIANT = "dense_wmma_w4a16_prefill_coop_bf16_bf16_out"
 _IQ_DENSE_W4A16_COOP64_VARIANT = "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
+_IQ_DENSE_W4A16_COOP64_R1_VARIANT = (
+    "dense_wmma_w4a16_prefill_coop64_r1_bf16_bf16_out"
+)
 _IQ_DENSE_INTEGER_MMQ_VARIANT = (
     "dense_mmq_i128_j128_k256_q8_1_ds4_prefill_bf16_bf16_out"
 )
@@ -847,6 +850,19 @@ GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"] = {
         "min_rows": 129,
         "max_rows": 513,
         "variant": "dense_wmma_w4a16_prefill_coop64_fp16_in_bf16_out",
+        "shapes": frozenset({
+            (5120, 6144), (5120, 10240), (5120, 12288), (5120, 17408),
+            (6144, 5120), (17408, 5120),
+        }),
+    },
+    # One M16 row tile per wave instead of two. On short prompts the
+    # two-row-tile owner leaves most of its row tiles idle; the one-row-tile
+    # owner is bit-identical and ran 0.67-0.93x its time from 8 to 64 rows on
+    # every measured shape (Radeon 8060S, 2026-11-24, Qwen3.8-27B UD-Q4_K_M).
+    "low_rows": {
+        "min_rows": 8,
+        "max_rows": 64,
+        "variant": _IQ_DENSE_W4A16_COOP64_R1_VARIANT,
         "shapes": frozenset({
             (5120, 6144), (5120, 10240), (5120, 12288), (5120, 17408),
             (6144, 5120), (17408, 5120),
