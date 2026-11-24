@@ -141,6 +141,7 @@ def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
     weights._dense_tiles = {(Q.Q8_0, False): ('pack8', 'decode'),
                             (Q.Q8_0, True): ('coltile', 'prefill')}
     weights._dense_checked = 'checked'
+    weights._dense_iu8 = None
     assert weights._dense_launch(Q.Q8_0, 1, 3072, 8192) == 'decode'
     # The row cap and the admissible geometry are separate gates: below the cap an
     # incomplete four-row group keeps the unchecked tile, above it everything is scalar.
@@ -156,6 +157,24 @@ def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
     assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8192) == 'prefill'
     weights._dense_tiles.clear()
     assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8192) == 'scalar-q8'
+
+
+def test_hy4_dense_q8_iu8_prefill_dispatch_prefers_matrix_cores_except_narrow_outputs():
+    from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, Hy4Weights, Q
+
+    weights = object.__new__(Hy4Weights)
+    weights._launch = {Q.Q8_0: 'scalar-q8', Q.Q4_K: 'scalar-q4'}
+    weights._dense_tiles = {(Q.Q8_0, False): ('pack8', 'decode'),
+                            (Q.Q8_0, True): ('coltile', 'prefill')}
+    weights._dense_checked = 'checked'
+    weights._dense_iu8 = 'iu8'
+    # Wide outputs take the matrix-core path; the narrow indexer projection
+    # (n == 128) stays on the checked scalar path where WMMA measured slower.
+    assert weights._dense_launch(Q.Q8_0, 2, 3072, 256) == 'iu8'
+    assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8192) == 'iu8'
+    assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 128) == 'checked'
+    weights._dense_iu8 = None
+    assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8192) == 'checked'
 
 
 @pytest.mark.parametrize('shape', [(65,), (1, 65), (2, 65), (7, 65), (32, 65)])
