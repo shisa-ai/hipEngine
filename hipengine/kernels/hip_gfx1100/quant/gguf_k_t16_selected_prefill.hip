@@ -3385,6 +3385,28 @@ extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out(
       stream);
 }
 
+// 32-column-block twin of the F16-staged shared-b owner. The gfx1151 router
+// selects it from its measured shape-and-row table (Radeon 8060S, 2026-11-24):
+// bit-identical to the ladder's owner and 0.52-0.98x its time on five
+// Qwen3.8-27B UD-Q4_K_M shapes between 69 and 256 rows.
+extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q4_t16_dense_wmma_prefill_shared_b_impl<2, 8, 2, half_t>(
+      reinterpret_cast<const half_t*>(x),
+      tiles,
+      out,
+      rows,
+      in_features,
+      out_features,
+      stream);
+}
+
 extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2r1_bf16_bf16_out(
     const uint16_t* x,
     const uint8_t* tiles,

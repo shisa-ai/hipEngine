@@ -74,6 +74,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q4_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w4_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b3w8r3_fp16_in_bf16_out,
@@ -450,6 +451,26 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(
     )
 
 
+_Q4_F16_OWNERS = {
+    "shared_b": gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out,
+    "shared_b2r1": gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out,
+    "shared_b2t2": gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out,
+    "shared_b2w2": gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out,
+    "lowvgpr48": gguf_q4_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
+}
+
+
+def _q4_f16_measured_owner(shape, row_count):
+    """F16-staged owner measured fastest for this shape and row band, or None."""
+
+    for in_features, out_features, min_rows, max_rows, owner in _capability(
+        "GGUF_Q4_T16_F16_MEASURED_OWNERS"
+    ):
+        if shape == (in_features, out_features) and min_rows <= row_count <= max_rows:
+            return _Q4_F16_OWNERS[owner]
+    return None
+
+
 def gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
     x_ptr: int,
     tiles_ptr: int,
@@ -463,11 +484,16 @@ def gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
 
     Same band ladder as the BF16 router; every band body is the registered
     input-F16 sibling. The BF16 router remains the selected strict fallback.
+    Where a measured owner is faster for one shape and row band, it runs
+    instead of the ladder's owner.
     """
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
-    if (
+    measured = _q4_f16_measured_owner(shape, row_count)
+    if measured is not None:
+        fn = measured
+    elif (
         row_count <= _capability("GGUF_Q4_T16_PHYSICAL_SMALLM_MAX_ROWS")
         and shape in _capability("GGUF_Q4_T16_PHYSICAL_SMALLM_SHAPES")
     ):

@@ -511,6 +511,36 @@ GGUF_Q4_T16_DENSE_LOWM_SHAPES = frozenset(
         (17_408, 5_120),
     }
 )
+# F16-staged owners measured faster than the band ladder on the Radeon 8060S
+# (2026-11-24, Qwen3.8-27B UD-Q4_K_M, real tensors, an 8-row grid from 8 to
+# 256 rows). Rows are (in_features, out_features, min_rows, max_rows, owner);
+# every owner is bit-identical to the ladder's owner on every screened row
+# count and faster on every grid point inside its band, which starts at the
+# 17-row floor of F16 staging at the lowest. The narrow 1,024-output shape is
+# the outlier: two column tiles and one row tile per wave run in a quarter of
+# the ladder owner's time up to 100 rows.
+GGUF_Q4_T16_F16_MEASURED_OWNERS = frozenset(
+    {
+        (5_120, 1_024, 17, 100, "shared_b2r1"),
+        (5_120, 1_024, 101, 256, "shared_b2t2"),
+        (6_144, 5_120, 37, 52, "lowvgpr48"),
+        (6_144, 5_120, 129, 256, "shared_b2t2"),
+        (5_120, 10_240, 93, 132, "shared_b2w2"),
+        (5_120, 10_240, 133, 256, "shared_b2t2"),
+        (5_120, 17_408, 69, 132, "shared_b2w2"),
+        (5_120, 17_408, 133, 236, "shared_b2t2"),
+        (5_120, 12_288, 53, 68, "shared_b2r1"),
+        (5_120, 12_288, 85, 132, "shared_b2w2"),
+        (5_120, 12_288, 133, 148, "shared_b"),
+        (5_120, 6_144, 37, 52, "lowvgpr48"),
+        (5_120, 6_144, 85, 100, "shared_b2r1"),
+        (5_120, 6_144, 101, 132, "shared_b2w2"),
+        (5_120, 6_144, 133, 148, "shared_b"),
+        (17_408, 5_120, 37, 52, "lowvgpr48"),
+        (17_408, 5_120, 69, 100, "lowvgpr48"),
+        (17_408, 5_120, 101, 256, "shared_b2t2"),
+    }
+)
 GGUF_Q4_T16_DENSE_LOWVGPR_MAX_ROWS = 32
 GGUF_Q4_T16_DENSE_LOWVGPR48_MAX_ROWS = 48
 GGUF_Q4_T16_DENSE_LOWVGPR64_MAX_ROWS = 64
@@ -1424,6 +1454,7 @@ __all__ = [
     "GGUF_Q4_T16_DENSE_SHARED2_384_MAX_ROWS",
     "GGUF_Q4_T16_DENSE_SHARED3W8R3_384_MIN_ROWS",
     "GGUF_Q4_T16_DENSE_SHARED3W8R3_384_SHAPES",
+    "GGUF_Q4_T16_F16_MEASURED_OWNERS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_MAX_ROWS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_ROWS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_SHAPES",

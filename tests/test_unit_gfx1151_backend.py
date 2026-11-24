@@ -3915,3 +3915,81 @@ def test_gfx1151_planar_q6_prefill_skips_f16_staging_in_the_measured_band(
         (6_144, 5_120),
         (5_120, 1_024),
     }
+
+
+@pytest.mark.parametrize(
+    ("rows", "shape", "expected"),
+    [
+        # Narrow 1,024-output shape: two column tiles, one row tile per wave.
+        (17, (5_120, 1_024), "shared_b2r1_"),
+        (56, (5_120, 1_024), "shared_b2r1_"),
+        (100, (5_120, 1_024), "shared_b2r1_"),
+        (101, (5_120, 1_024), "shared_b2t2_"),
+        (256, (5_120, 1_024), "shared_b2t2_"),
+        # 32-column-block twin.
+        (129, (17_408, 5_120), "shared_b2t2_"),
+        (256, (17_408, 5_120), "shared_b2t2_"),
+        (129, (6_144, 5_120), "shared_b2t2_"),
+        (256, (6_144, 5_120), "shared_b2t2_"),
+        (256, (5_120, 10_240), "shared_b2t2_"),
+        (200, (5_120, 17_408), "shared_b2t2_"),
+        # Reduced-accumulator twin.
+        (128, (5_120, 10_240), "shared_b2w2_"),
+        (128, (5_120, 17_408), "shared_b2w2_"),
+        (112, (5_120, 12_288), "shared_b2w2_"),
+        (120, (5_120, 6_144), "shared_b2w2_"),
+        # Plain shared-b and the 48-VGPR owner.
+        (136, (5_120, 12_288), "shared_b_"),
+        (144, (5_120, 6_144), "shared_b_"),
+        (40, (5_120, 6_144), "lowvgpr48_"),
+        (48, (6_144, 5_120), "lowvgpr48_"),
+        (96, (5_120, 6_144), "shared_b2r1_"),
+        (60, (5_120, 12_288), "shared_b2r1_"),
+        (24, (17_408, 5_120), "lowvgpr_"),
+        (80, (17_408, 5_120), "lowvgpr48_"),
+        (56, (17_408, 5_120), "lowvgpr_"),
+        (128, (6_144, 5_120), "lowvgpr48_"),
+        # Outside the measured bands the ladder keeps its owner.
+        (36, (17_408, 5_120), "lowvgpr_"),
+        (257, (17_408, 5_120), "shared_b2w2_"),
+        (56, (5_120, 6_144), "lowvgpr_"),
+        (72, (5_120, 6_144), "lowvgpr48_"),
+        (149, (5_120, 6_144), "shared_b_"),
+        (16, (17_408, 5_120), "shared_b2w2_"),
+        (16, (5_120, 1_024), "shared_b_"),
+        (257, (5_120, 1_024), "shared_b_"),
+        (257, (6_144, 5_120), "shared_b2w2_"),
+        (237, (5_120, 17_408), "shared_b_"),
+        (256, (5_120, 17_408), "shared_b_"),
+        (149, (5_120, 12_288), "shared_b_"),
+    ],
+)
+def test_gfx1151_q4_f16_prefill_serving_band_selects_measured_owners(monkeypatch, rows, shape, expected):
+    """Shapes with a measured faster owner take it inside the measured band.
+
+    Every owner in the measured table is bit-identical to the band ladder's
+    owner and faster on every screened row count inside its band; other
+    shapes and row counts keep the ladder's owner.
+    """
+
+    calls = []
+
+    def recorder(selected):
+        return lambda *args, **kwargs: calls.append((selected, args, kwargs))
+
+    owners = {}
+    for name in dir(gfx1151_backend):
+        if (
+            name.startswith("gguf_q4_k_t16_wmma_prefill_")
+            and name.endswith("fp16_in_bf16_out")
+            and name != "gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out"
+        ):
+            monkeypatch.setattr(gfx1151_backend, name, recorder(name))
+            owners[name[len("gguf_q4_k_t16_wmma_prefill_"): -len("_fp16_in_bf16_out")]] = name
+    for owner, name in owners.items():
+        if owner in gfx1151_backend._Q4_F16_OWNERS:
+            monkeypatch.setitem(gfx1151_backend._Q4_F16_OWNERS, owner, recorder(name))
+    suffix = f"gguf_q4_k_t16_wmma_prefill_{expected}fp16_in_bf16_out"
+    args = (1, 2, 3, rows, *shape)
+    gfx1151_backend.gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(*args)
+    assert calls == [(suffix, args, {})]
