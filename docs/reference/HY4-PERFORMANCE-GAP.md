@@ -1,0 +1,207 @@
+---
+status: current
+owns: Source-pinned Hy4 performance-gap analysis, comparable measurements, profiling limits, and priorities as of 2026-11-24.
+---
+# Why Hy4 prefill is still behind
+
+**Prioritize wide matrix-core projections, not more host arithmetic removal.**
+On `zbook` (Radeon 8060S, gfx1151), hipEngine's 256-row device route is
+5.65× slower at prefill than the pinned llama.cpp build, but 1.24× faster at
+single-request autoregressive decode. For the measured 512-input/33-output
+requests, llama.cpp finishes 2.81× sooner. GPU projections account for 91.8%
+of hipEngine's traced prefill kernel time; Python gaps cannot explain this gap.
+
+[Measurements, commands, output IDs, and kernel breakdown](../../benchmarks/results/2026-11-24-gfx1151-hy4-gap-analysis.json).
+Runtime revision: `0274eb7dacf17d6887990231b7a9d54d1c77732f`.
+No runtime changes were made for this analysis.
+
+## 1. What the comparison establishes
+
+Both engines ran sequentially on the same physical host, using the same local
+Nace Hy4 Flash Q4_K_M shards and pre-tokenized prompts. The workload was one
+request at a time, context capacity 1024, four categories, three repeats each,
+512 input tokens, and 33 output tokens (32 timed decode transitions).
+hipEngine used `LLM.generate_detailed`; llama.cpp used its server through
+`scripts/hy4_ar_bench.py`. These are harness phase/request timings, not a
+controlled comparison of HTTP service overhead or cold model loading.
+The llama.cpp source revision is `b7c3f5da30fe1c44f7d015dc051ef0f373c708ec`.
+Model paths and sizes agree in both artifacts; shard hashes were not recomputed.
+
+| Per-case median range | hipEngine | llama.cpp |
+| --- | ---: | ---: |
+| Prefill (tok/s) | 43.65–43.97 | 243.98–249.86 |
+| Decode (tok/s) | 13.65–13.69 | 10.79–11.17 |
+| Request wall (s) | 13.98–14.07 | 4.95–5.03 |
+
+Ratios above are geometric means of per-case median ratios. Every hipEngine
+row reports `prefill_rows: 256` and `Hy4DeviceSession`. All twelve generated
+sequences match llama.cpp, including the mixed-language prompt. Neither engine
+failed during this comparison. This is greedy agreement on these prompts,
+not full-logit equivalence, task-quality evaluation, or a reliability soak.
+
+The practical result is workload-dependent: decode leads do not compensate for
+slow prompt processing on these short completions. Cached-prefix reuse, long
+outputs, concurrency, and speculative decoding require separate measurements.
+
+## 2. Other engines show the direction, not a controlled ranking
+
+These are publisher-reported results from pinned source snapshots, not runs
+performed here. All describe Strix Halo machines, but not our physical host.
+Do not divide their rates by ours and call that a measured engine speedup.
+
+| Source | Published workload and weights | Published prefill / ordinary decode | Interpretation |
+| --- | --- | --- | --- |
+| [Gufo benchmarks](https://github.com/franzmoca/hy4-gufo-extension/blob/dbd4aad137d0da4af793937f563ef487320f5fea/docs/BENCHMARKS.md) | Xylolabs Q4_K_M, approximately 2048 new prompt tokens / 128 outputs, HTTP, no cached prefix | 872.20 / 18.83 tok/s | Different artifact, length, host and llama.cpp revision; ordinary decode excludes DFly2 |
+| [Kyojin README](https://github.com/yamz-labs/kyojin/blob/15726d59891077c7b1f49912befb864eb9b3ccf5/README.md) | AngelSlim Q3_K, served 4K, release 1.9.1 | 928 / 15.7 tok/s | Different quantization and workload; speculative 23.3 is a separate column |
+| [Strix Halo Engine Lab README](https://github.com/hyukudan/strix-halo-engine-lab/blob/22530e086e10eac2a6478e7c5d7e1cb044f20d38/README.md) | Single node, real-text 2K, FAST default, BASE reference; measured revision `d3a89ae16` | 773.2 / 16.75 tok/s | Not the earlier experimental-only result; its declared reference is not ours |
+
+Gufo's table identifies extension `22d0e06` and llama.cpp `cf70454a6` as the
+measured revisions; the link pins the document snapshot, not the measured
+binary. Kyojin also reports different settings/machines for some longer-context
+rows. No independent same-file reproduction of these three engines is claimed.
+
+Their implementation evidence is more useful than a raw rate ranking:
+
+- [Gufo E17](https://github.com/franzmoca/hy4-gufo-extension/blob/dbd4aad137d0da4af793937f563ef487320f5fea/docs/EXPERIMENTS.md#e17-fp16-matrix-core-projections-and-routed-experts-instead-of-mmq-2026-11-20)
+  replaces integer-quantized matrix multiplication with FP16 matrix-core dense
+  and routed projections. Quantized weights decode into FP16 tiles; products
+  accumulate in FP32. Routed work groups gather an expert's activation slots,
+  compute gate/up together, and fuse activation into their output.
+- [Kyojin's changelog](https://github.com/yamz-labs/kyojin/blob/15726d59891077c7b1f49912befb864eb9b3ccf5/CHANGELOG.md)
+  describes fused dequantization GEMMs, matrix-core expert kernels, GPU sparse
+  attention, and graph-based decode. Its numerical choices and Q3_K coverage
+  are not automatically interchangeable with our Q4_K_M path.
+- [Gufo E53–E59](https://github.com/franzmoca/hy4-gufo-extension/blob/dbd4aad137d0da4af793937f563ef487320f5fea/docs/EXPERIMENTS.md#e53-fp32-activation-decode-gemvs-instead-of-quantized-inputs-2026-11-21)
+  distinguish decode improvements from prefill: FP32-activation vector kernels,
+  fused expert gate/up/activation, fewer normalization/gating launches, and
+  improved grouped weight loads. Its ordinary decode lead does not require
+  attributing speculative throughput to autoregressive decoding.
+
+## 3. Prefill: three projection families dominate
+
+A fresh `rocprofv3` trace covers two 256-row prompt chunks followed by warm
+decode steps on the same model. Kernel duration totals 11.871 s inside a
+12.022 s GPU interval. The sum equals the union of kernel intervals: kernels
+in this trace do not overlap. Time outside kernels is 0.151 s, or 1.26%.
+
+| Prefill family | Kernel time (s) | Share |
+| --- | ---: | ---: |
+| Routed Q4 expert pair-row projections | 5.889 | 49.60% |
+| Dense Q8 four-row projection tiles | 3.678 | 30.98% |
+| Per-head Q8 four-row projections | 1.335 | 11.25% |
+| Other kernels | remainder | 8.17% |
+
+The trace is diagnostic: `one_step.py` asks for logits at both chunk boundaries,
+whereas production asks only at the final prompt boundary. Profiling also
+changes timing. Use the public-route measurement for throughput, and the trace
+for attribution—not as interchangeable wall-time measurements.
+
+### Why a larger prompt chunk is not enough
+
+[`Hy4DeviceSession._feedforward`](../../hipengine/runtime/hy4_device.py)
+reads the route IDs back and builds paired routes for each mixture layer.
+The selected
+[`gguf_q4_k_selected_wavecol_pairrows_f32_kernel`](../../hipengine/kernels/hip_gfx1100/quant/gguf_q4_k_gemv.hip)
+consumes `(expert, first, second)`: a weight pass serves at most two selected
+rows. The traced dense Q8 template processes four rows per tile. Neither turns
+into a wide matrix-core projection when the chunk contains 256 tokens.
+
+Gufo's expert-bucket tiles expose many slots to matrix instructions and reuse
+staged weights across them. That is a structural difference, supported by
+source and by our projection-heavy profile. Exact speedup on our inputs remains
+unmeasured. We did not collect DRAM traffic counters, so claims about actual
+bytes reread, achieved bandwidth, or memory versus instruction limits remain
+hypotheses—not profiler results.
+
+Removing every observed prefill gap would yield only 1.013× in this trace.
+Even eliminating expert projections entirely would give about 1.96×; dense
+and grouped projections must improve too to close a 5.65× gap. GPU route
+planning is useful as part of a wide expert pipeline, not a sufficient fix alone.
+
+## 4. Decode: optimize projections, then dispatch
+
+The last warm decode step has 1,337 kernel dispatches, 67.344 ms of kernel
+execution, and a 74.866 ms interval from its first kernel to its last.
+
+| Decode family | Kernel time (ms) | Share |
+| --- | ---: | ---: |
+| Dense Q8 projections | 33.782 | 50.16% |
+| Selected Q4 experts | 14.908 | 22.14% |
+| Per-head Q8 projections | 4.467 | 6.63% |
+| BF16 output projection | 3.918 | 5.82% |
+| Attention | 3.748 | 5.57% |
+
+This supports inspecting dense projections and the output head before treating
+router arithmetic as the main target. The default device route already runs
+expert activation, router projection, and selection on the GPU.
+
+Graph capture and fusion may reduce host dispatch, gaps, and kernel work.
+But removing all 7.523 ms of gaps, while leaving kernel durations unchanged,
+only yields 1.112× for this traced interval. That is a scoped upper bound,
+not a measured graph speedup or a bound on fusion that changes computation.
+Python profiling time cannot simply be added to GPU time: asynchronous enqueue
+work can overlap device execution, while synchronization calls include waiting.
+
+## 5. Context, correctness, and reliability constrain extrapolation
+
+- **Long context selects a different implementation.** The generator uses
+  `Hy4Session` beyond `sparse_limit` (2048 positions on this model), not the
+  device session profiled here. We have not refreshed a same-host long-context
+  performance comparison. Competitors' GPU sparse paths matter independently
+  of their short-context rates.
+- **Greedy equality is a narrow result.** Earlier 512-token host/device
+  diagnostics showed larger logit differences than the shorter parity test,
+  despite equal greedy IDs. Reduction order was asserted as the cause without
+  localization. Compare teacher-forced logits and intermediate layers before
+  assigning a cause. FP16 matrix-core candidates need the applicable production
+  numerical and task-quality gates, not merely this prompt's argmax.
+- **The intermittent GPU fault is unresolved.** Prior tests reproduced an
+  abort at the base commit without the device session, establishing that it
+  predates that change. They did not establish singleton KV eviction as its
+  cause. The successful benchmark here does not repair or disprove it.
+- **External numerical contracts differ.** Gufo E17 reports logit KL,
+  perplexity, and top-token agreement against its references, not universal
+  token identity. Its profile is evidence about its implementation, not a
+  substitute for our numerical validation.
+
+## 6. Ranked next experiments
+
+| Priority | Experiment | Evidence required to make a decision |
+| --- | --- | --- |
+| 1 | Build or port wide routed-expert FP16 matrix-core projections; bucket routes on GPU and handle sparse/tail buckets | Capture actual expert occupancy; compare against CPU/strict reference; teacher-logit and task gates; operator timing followed by public multi-prompt request timing |
+| 2 | Add matrix-core dense and grouped-head prefill projections | Cover real dimensions and irregular prompt tails; profile all three dominant projection families together; compare full requests, not just a favorable matrix shape |
+| 3 | Optimize decode dense Q8 and output-head projections, then fuse expert/gate stores | Same-shape A/B, real layer inputs, kernel trace and complete decode timing; preserve declared numerical contract |
+| 4 | Keep sparse attention and index selection device-resident beyond 2048 | Exercise both sides and unrelated context lengths; establish long-context correctness and compare at matched depth |
+| 5 | Evaluate graph capture, fused dispatch, and speculative decoding separately | Measure gaps before/after graphs; evaluate speculation against plain decoding with accepted-token counts and task mix; do not mix it into AR rates |
+
+Localizing the fault and longer-prompt numerical discrepancy can proceed in
+parallel with kernel development. Neither an untested engine port nor a faster
+microbenchmark should be called a delivered end-to-end improvement.
+
+## 7. Corrections to earlier analysis
+
+This report supersedes causal interpretations in the November 23 reference
+review and November 24 chunk-width/host-overhead entries; those immutable
+entries remain historical records.
+
+- The published fast engines are not all primarily integer-matrix prefill
+  engines. Gufo explicitly replaced that path with FP16 matrix-core kernels.
+- The earlier failed Strix experimental mode is not its only documented path.
+- The 256-row sweep supports a tested local choice, not a global optimum.
+  It used one prompt, grouped repeats, and only one 512-row sample. Changing
+  its cap also changed dispatch; it did not isolate chunk width alone.
+- The older 64-row regression cannot be assigned to that cap without checking
+  its exact configuration. Likewise, the difference between separate public
+  and session runs does not prove chunk-boundary overhead caused the difference.
+- Router A/B timings did not prove lost overlap, DRAM limits, or that expert
+  activation was hidden. Those causal statements exceeded the measurements.
+- The earlier Engram profile divided cumulative/self times incorrectly:
+  4.72 ms self across ten steps is 0.472 ms per step, not 4.7 ms per step;
+  Python self time in `read_rows` is not a measurement of SSD latency.
+- The older approximately 1080 launch count omitted selected projections;
+  this trace records 1337 kernel dispatches for the warm decode step.
+
+**Decision:** pursue a matrix-core prefill execution path across experts,
+dense projections, and grouped heads. Treat host cleanup as secondary, and
+keep long-context support, numerical qualification, and fault diagnosis visible
+as separate work—not explanations invented after a timing result.
