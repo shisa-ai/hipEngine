@@ -586,6 +586,19 @@ improved prefill throughput by 3.32% and reduced request latency by 3.10%
 on the same workloads. All 16 requests matched logits and greedy tokens,
 and the default trace confirmed checked dispatch for complete row tiles.
 
+A [device-resident forward](results/2026-11-24-gfx1151-hy4-device-resident-p512.json)
+kept every activation on the GPU between projections, so a decode step queues
+the whole forward and reads back only its logits. At 512 input tokens, prefill
+rose from 26.12–26.35 to 39.50–40.38 tok/s and decode from 6.69–6.78 to
+13.12–13.68 tok/s. All twelve greedy continuations matched llama.cpp,
+including the three mixed-language requests that had diverged at token 17.
+In a serialized kernel trace of one decode step, weight-reading projections
+took about 63 of 72 ms, an average of roughly 170 GB/s against the 240 GB/s
+this host streams. Wider prefill chunks did not help on their own: above 32
+rows the dense projections fall back to a per-row kernel, and one 512-token
+prompt took 37.9 s with 64-row chunks in the parity harness against 12.8 s
+for the benchmarked 32-row route.
+
 ## Qwen3.8 27B UD prefill experiments on Radeon 8060S
 
 On host `gfx1151`, with one HTTP request, BF16 KV, no prefix reuse, and 128

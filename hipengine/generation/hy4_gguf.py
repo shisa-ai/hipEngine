@@ -15,6 +15,7 @@ from hipengine.generation.registry import FinishDetails, GenerationOutput, Token
 from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token, thinking_budget_state_from_params
 from hipengine.loading.hy4_engram import ENGRAM_TABLE, EngramRowReader
 from hipengine.loading.hy4_gguf import build_hy4_map, hy4_shards
+from hipengine.runtime.hy4_device import Hy4DeviceSession, missing_capability, sparse_limit
 from hipengine.runtime.hy4_runner import Hy4Session
 from hipengine.runtime.hy4_weights import Hy4Weights
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer
@@ -82,6 +83,19 @@ class Hy4GGUFGenerator:
             self.max_sequence_length = capacity
             return capacity
 
+    def _make_session(self, needed, prompt_length):
+        """The device-resident forward when it covers the request, else the host session.
+
+        The device session keeps every activation on the GPU and covers the dense
+        attention range; requests that reach the sparse indexer use ``Hy4Session``.
+        The choice depends only on the request shape and the registered kernels.
+        """
+        cfg = self.model.config
+        if (isinstance(self.weights, Hy4Weights) and needed <= sparse_limit(cfg)
+                and missing_capability(self.weights, cfg) is None):
+            return Hy4DeviceSession(cfg, self.weights, self.engram, needed, prompt_length=prompt_length)
+        return Hy4Session(cfg, self.weights, self.engram, needed, prompt_length=prompt_length)
+
     @staticmethod
     def _validate_kv(storage):
         if storage not in ("auto", "fp32"):
@@ -117,64 +131,69 @@ class Hy4GGUFGenerator:
             return GenerationOutput("", finish_details=FinishDetails("length", length_limit=0),
                                     generated_token_ids=(), prompt_tokens=len(ids))
         self.prepare()
-        session = Hy4Session(self.model.config, self.weights, self.engram, needed, prompt_length=len(ids))
-        chunk_rows = getattr(self.weights, "prefill_rows", 1)
-        if chunk_rows == 1:
-            for i, token in enumerate(ids):
-                raise_if_generation_deadline_expired(request)
-                logits = session.step(token, logits=i == len(ids) - 1)
-        else:
-            def check():
-                raise_if_generation_deadline_expired(request)
+        session = self._make_session(needed, len(ids))
+        try:
+            chunk_rows = getattr(self.weights, "prefill_rows", 1)
+            if chunk_rows == 1:
+                for i, token in enumerate(ids):
+                    raise_if_generation_deadline_expired(request)
+                    logits = session.step(token, logits=i == len(ids) - 1)
+            else:
+                def check():
+                    raise_if_generation_deadline_expired(request)
 
-            for start in range(0, len(ids), chunk_rows):
-                chunk = ids[start:start + chunk_rows]
-                logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
-        state = RowSamplingState(
-            prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row,
-            stop_token_sequences=request.stop_token_sequences,
-            forced_tokens_pending=request.forced_tokens_pending, forced_token_reason=request.forced_token_reason,
-            post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
-            post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
-            force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
-            force_sequence_completion_reason=request.force_sequence_completion_reason,
-            json_object_close_forcing=request.json_object_close_forcing,
-            thinking_budget=thinking_budget_state_from_params(request),
-        )
-        details = FinishDetails("length", length_limit=request.max_tokens)
-        logprobs = []
-        suppressed = 0
-        decode = self.detokenize
-        incremental = self.tokenizer.incremental_decoder()
-        for i in range(request.max_tokens):
-            raise_if_generation_deadline_expired(request)
-            sample = select_token(logits, request, state, token_text_for_id=lambda token: decode((token,)))
-            token = sample.token_id
-            state.observe_selected_token_text(incremental.feed((token,)), remaining_tokens=request.max_tokens - i - 1,
-                                              encode_text=self.tokenize)
-            generated = state.generated_tokens
-            if request.logprobs:
-                logprobs.append(TokenLogprob(
-                    token, decode((token,)), sample.logprob,
-                    tuple((t, decode((t,)), p) for t, p in sample.top_logprobs),
-                    tuple(self.tokenizer.decode_token_bytes(token)),
-                    tuple(tuple(self.tokenizer.decode_token_bytes(t)) for t, _ in sample.top_logprobs),
-                ))
-            if len(generated) >= request.min_tokens:
-                if not request.ignore_eos and token == request.eos_token_id:
-                    details, suppressed = FinishDetails("eos", eos_token_id=token), 1
-                    break
-                if token in request.stop_token_ids:
-                    details, suppressed = FinishDetails("stop", stop_sequence=(token,)), 1
-                    break
-                for stop in request.stop_token_sequences:
-                    if len(stop) <= len(generated) and tuple(generated[-len(stop):]) == stop:
-                        details, suppressed = FinishDetails("stop", stop_sequence=stop), len(stop)
+                for start in range(0, len(ids), chunk_rows):
+                    chunk = ids[start:start + chunk_rows]
+                    logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
+            state = RowSamplingState(
+                prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row,
+                stop_token_sequences=request.stop_token_sequences,
+                forced_tokens_pending=request.forced_tokens_pending, forced_token_reason=request.forced_token_reason,
+                post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
+                post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
+                force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
+                force_sequence_completion_reason=request.force_sequence_completion_reason,
+                json_object_close_forcing=request.json_object_close_forcing,
+                thinking_budget=thinking_budget_state_from_params(request),
+            )
+            details = FinishDetails("length", length_limit=request.max_tokens)
+            logprobs = []
+            suppressed = 0
+            decode = self.detokenize
+            incremental = self.tokenizer.incremental_decoder()
+            for i in range(request.max_tokens):
+                raise_if_generation_deadline_expired(request)
+                sample = select_token(logits, request, state, token_text_for_id=lambda token: decode((token,)))
+                token = sample.token_id
+                state.observe_selected_token_text(incremental.feed((token,)), remaining_tokens=request.max_tokens - i - 1,
+                                                  encode_text=self.tokenize)
+                generated = state.generated_tokens
+                if request.logprobs:
+                    logprobs.append(TokenLogprob(
+                        token, decode((token,)), sample.logprob,
+                        tuple((t, decode((t,)), p) for t, p in sample.top_logprobs),
+                        tuple(self.tokenizer.decode_token_bytes(token)),
+                        tuple(tuple(self.tokenizer.decode_token_bytes(t)) for t, _ in sample.top_logprobs),
+                    ))
+                if len(generated) >= request.min_tokens:
+                    if not request.ignore_eos and token == request.eos_token_id:
+                        details, suppressed = FinishDetails("eos", eos_token_id=token), 1
                         break
-                if suppressed:
-                    break
-            if i + 1 < request.max_tokens:
-                logits = session.step(token)
+                    if token in request.stop_token_ids:
+                        details, suppressed = FinishDetails("stop", stop_sequence=(token,)), 1
+                        break
+                    for stop in request.stop_token_sequences:
+                        if len(stop) <= len(generated) and tuple(generated[-len(stop):]) == stop:
+                            details, suppressed = FinishDetails("stop", stop_sequence=stop), len(stop)
+                            break
+                    if suppressed:
+                        break
+                if i + 1 < request.max_tokens:
+                    logits = session.step(token)
+        finally:
+            close = getattr(session, "close", None)
+            if close is not None:
+                close()
         details = finish_details_with_sampling_state(replace(details, sampler_mode=sample.mode.value), state)
         visible = len(state.generated_tokens) - suppressed
         return GenerationOutput(

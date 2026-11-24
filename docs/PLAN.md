@@ -1374,6 +1374,26 @@ route indices for the down projection within the same expert chain. The weight
 owner reuses linear scratch for intermediate results and falls back to the host
 reduction if the device chain cannot run.
 
+### Hy4 device-resident forward
+
+`hipengine/runtime/hy4_device.py` runs the same layer schedule as the host
+runner with every activation in device memory. `Hy4DeviceSession` takes the
+runner's arguments and contract; the generator selects it when the weight set
+is resident and the request stays inside the dense attention range, and
+selects `Hy4Session` otherwise. A decode step queues the whole forward and
+synchronizes once, for the logits. Prompt chunks read the expert route map
+back once per mixture layer to pair routes on the host.
+`hipengine/runtime/hy4_attention.py` owns the attention core: rocBLAS
+strided-batched score and value products around the masked sink softmax for
+multi-token chunks, with leading dimensions that address each head in place.
+`hipengine/kernels/hip_gfx1151/hy4_glue.{hip,py}` supplies the FP32 ops
+between projections: the hyper-connection gate with its residual add, expert
+routing, Engram and indexer updates, the router GEMV, and single-token
+attention. Small FP32 tensors and the token embedding table are uploaded once
+per weight set. Staging for token IDs and Engram rows uses process-wide pinned
+slots; each session owns one device arena for activations, key caches and
+indexer pools, released with the session.
+
 ### PARO packed-prefill execution boundary
 
 `hipengine/runtime/qwen35_paro_packed_prefill.py` owns the four-operation

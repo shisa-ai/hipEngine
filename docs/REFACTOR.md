@@ -49,6 +49,31 @@ Validate with
 
 ## Outstanding work
 
+### R0526 — Stage Hy4 prefill expert routes on the device
+
+Owner: `hipengine/runtime/hy4_device.py`.
+
+Scope: `hipengine/runtime/hy4_device.py` (`_feedforward`, `_stage_routes`),
+`hipengine/kernels/hip_gfx1151/hy4_glue.hip`.
+
+Done when: a device kernel builds the sorted route pairs for a prompt chunk and
+the pair-row consumer takes its pair count without a host read, so a prompt
+chunk no longer synchronizes once per mixture layer. The greedy token IDs of a
+512-token prompt match the host session at the tolerance recorded in
+`tests/test_gpu_hy4_device.py`.
+
+### R0527 — Run Hy4 sparse-index attention on the device
+
+Owner: `hipengine/runtime/hy4_device.py`.
+
+Scope: `hipengine/runtime/hy4_device.py` (`sparse_limit`, `_attention`),
+`hipengine/runtime/hy4_attention.py`.
+
+Done when: positions at and beyond `index_top_k` on indexed layers attend
+through gathered key rows on the device, `sparse_limit` is gone, and a test
+covers a request that crosses the threshold on both sides. `Hy4Session` stays
+as the no-ROCm path.
+
 ### R0060 — Bind historical dense serving evidence when its artifact is available
 
 Owner: `hipengine/models/qwen35.py`.

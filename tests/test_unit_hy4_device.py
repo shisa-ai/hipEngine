@@ -1,0 +1,114 @@
+"""Hy4 generation picks the device-resident session by request shape and kernel capability."""
+from __future__ import annotations
+
+from threading import RLock
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from hipengine.generation import hy4_gguf
+from hipengine.generation.registry import GenerationRequest
+
+
+class FakeSession:
+    """Records construction and release; yields a fixed token."""
+
+    built = []
+    closed = 0
+    fail_after = None
+
+    def __init__(self, cfg, weights, engram, needed, *, prompt_length=None):
+        self.kind = type(self).__name__
+        self.needed, self.prompt_length = needed, prompt_length
+        self.steps = 0
+        FakeSession.built.append(self)
+
+    def prefill_chunk(self, tokens, *, logits=True, check=None):
+        return np.array([0., 1., 2., 3.]) if logits else None
+
+    def step(self, token, *, logits=True):
+        self.steps += 1
+        if FakeSession.fail_after is not None and self.steps > FakeSession.fail_after:
+            raise TimeoutError('deadline')
+        return np.array([0., 1., 2., 3.]) if logits else None
+
+    def close(self):
+        FakeSession.closed += 1
+
+
+class FakeDevice(FakeSession):
+    pass
+
+
+class FakeWeights:
+    prefill_rows = 32  # the production chunk width: prompts go through prefill_chunk
+
+
+def generator(monkeypatch, *, limit=8):
+    FakeSession.built, FakeSession.closed, FakeSession.fail_after = [], 0, None
+    monkeypatch.setattr(hy4_gguf, 'Hy4Session', FakeSession)
+    monkeypatch.setattr(hy4_gguf, 'Hy4DeviceSession', FakeDevice)
+    monkeypatch.setattr(hy4_gguf, 'Hy4Weights', FakeWeights)
+    monkeypatch.setattr(hy4_gguf, 'sparse_limit', lambda cfg: limit)
+    monkeypatch.setattr(hy4_gguf, 'missing_capability', lambda weights, cfg: None)
+    g = object.__new__(hy4_gguf.Hy4GGUFGenerator)
+    g.model = SimpleNamespace(config=SimpleNamespace(vocab=4))
+    g.weights = FakeWeights()
+    g.engram = None
+    g._lock = RLock()
+    g.max_sequence_length = 64
+    g.prepare = lambda: None
+    g.tokenizer = SimpleNamespace(eos_token_id=3, decode=lambda ids, **_: str(tuple(ids)),
+                                  incremental_decoder=lambda: SimpleNamespace(feed=lambda _: ''))
+    return g
+
+
+def request(tokens=2, max_tokens=1):
+    # Greedy always picks token 3; ignore_eos keeps the decode loop running.
+    return GenerationRequest(((1,) * tokens,), max_tokens, 0., 1., True)
+
+
+def test_device_session_covers_the_dense_range(monkeypatch):
+    g = generator(monkeypatch)
+    out, = g.generate_detailed(request(tokens=2, max_tokens=3))
+    # 2 prompt tokens + 2 further evaluated tokens = 4 positions, below the 8-position limit.
+    assert [type(s).__name__ for s in FakeSession.built] == ['FakeDevice']
+    assert FakeSession.built[0].needed == 4 and FakeSession.built[0].prompt_length == 2
+    assert FakeSession.closed == 1
+    assert out.generated_token_ids == (3, 3, 3)
+    assert FakeSession.built[0].steps == 2  # the last sampled token is not evaluated
+
+
+def test_sparse_range_uses_the_host_session(monkeypatch):
+    g = generator(monkeypatch)
+    g.generate_detailed(request(tokens=2, max_tokens=3))
+    g.generate_detailed(request(tokens=7, max_tokens=2))  # 8 positions: still dense
+    g.generate_detailed(request(tokens=7, max_tokens=3))  # 9 positions: the sparse indexer takes over
+    assert [type(s).__name__ for s in FakeSession.built] == ['FakeDevice', 'FakeDevice', 'FakeSession']
+    assert [s.needed for s in FakeSession.built] == [4, 8, 9]
+    assert FakeSession.closed == 3
+
+
+def test_missing_kernel_uses_the_host_session(monkeypatch):
+    g = generator(monkeypatch)
+    monkeypatch.setattr(hy4_gguf, 'missing_capability', lambda weights, cfg: 'hy4_routed_sum')
+    g.generate_detailed(request())
+    assert [type(s).__name__ for s in FakeSession.built] == ['FakeSession']
+
+
+def test_plain_weights_use_the_host_session(monkeypatch):
+    g = generator(monkeypatch)
+    g.weights = SimpleNamespace(prefill_rows=1)  # the NumPy test double is not a resident weight set
+    g.generate_detailed(request())
+    assert [type(s).__name__ for s in FakeSession.built] == ['FakeSession']
+
+
+def test_session_is_released_when_generation_fails(monkeypatch):
+    g = generator(monkeypatch)
+    FakeSession.fail_after = 0
+    with pytest.raises(TimeoutError, match='deadline'):
+        g.generate_detailed(request(tokens=2, max_tokens=3))
+    assert FakeSession.closed == 1
+
+

@@ -19,6 +19,7 @@ import numpy as np
 from hipengine.core.hip import MemcpyKind, get_hip_runtime
 from hipengine.core.rocblas import get_rocblas
 from hipengine.kernels.hip_gfx1151.attention.hy4_sink_softmax import hy4_sink_softmax
+from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_sink_softmax_rows
 
 
 # Pinned staging buffers are shared process-wide and never unregistered:
@@ -40,6 +41,50 @@ def _pinned_stage(runtime, name: str, nbytes: int):
                 _PINNED_GRAVEYARD.append(old)
             _PINNED[name] = buf
         return buf[:nbytes], buf.__array_interface__["data"][0], nbytes
+
+
+def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, head_dim, kv_rank,
+                      seq, pos0, window, ring_rows, scale, *, runtime=None, library=None):
+    """Score, normalize and aggregate one chunk with every operand on the device.
+
+    query is token-major [tokens, heads, head_dim]; the rocBLAS leading
+    dimensions address each head's slice in place, so nothing is transposed.
+    keys is [rows, head_dim] in cache order and the first `seq` rows take part
+    (all ring rows once `ring_rows` has wrapped). values comes back token-major
+    [tokens, heads, kv_rank]. scores needs heads * tokens * seq floats.
+    """
+    if tokens == 1:
+        blas.sgemv_strided_batched(
+            keys, query, scores,
+            m=head_dim, n=seq, lda=head_dim, stride_a=0, stride_x=head_dim, stride_y=seq,
+            trans_a=True, batch=heads,
+        )
+    else:
+        # C[h] = K^T Q[h]^T: column-major [seq, tokens] == row-major [tokens, seq].
+        blas.sgemm_strided_batched(
+            keys, query, scores,
+            m=seq, n=tokens, k=head_dim,
+            lda=head_dim, ldb=heads * head_dim, ldc=seq,
+            stride_a=0, stride_b=head_dim, stride_c=tokens * seq,
+            batch=heads, trans_a=True, trans_b=False,
+        )
+    hy4_sink_softmax_rows(scores, sinks, tokens, heads, seq, pos0, window, ring_rows, scale,
+                          runtime=runtime, library=library)
+    if tokens == 1:
+        blas.sgemv_strided_batched(
+            keys, scores, values,
+            m=kv_rank, n=seq, lda=head_dim, stride_a=0, stride_x=seq, stride_y=kv_rank,
+            trans_a=False, batch=heads,
+        )
+    else:
+        # C[h] = K[:, :kv_rank]^T P[h]: ldc strides tokens, so values lands token-major.
+        blas.sgemm_strided_batched(
+            keys, scores, values,
+            m=kv_rank, n=tokens, k=seq,
+            lda=head_dim, ldb=seq, ldc=heads * kv_rank,
+            stride_a=0, stride_b=tokens * seq, stride_c=kv_rank,
+            batch=heads, trans_a=False, trans_b=False,
+        )
 
 
 class Hy4Attention:

@@ -24,7 +24,13 @@ sys.path.insert(0, str(ROOT))
 from hipengine import LLM, SamplingParams  # noqa: E402
 from hipengine.loading.gguf import scan_gguf  # noqa: E402
 from hipengine.loading.hy4_gguf import hy4_shards  # noqa: E402
+from hipengine.generation import hy4_gguf  # noqa: E402
 from hipengine.runtime.hy4_runner import Hy4Session  # noqa: E402
+
+try:
+    from hipengine.runtime.hy4_device import Hy4DeviceSession  # noqa: E402
+except ImportError:  # pragma: no cover - the device session needs the gfx1151 glue package
+    Hy4DeviceSession = None
 from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS  # noqa: E402
 from hipengine.tokenization.gguf import Hy4GGUFTokenizer  # noqa: E402
 from hipengine.util.amdgpu_vram import VramSampler, select_card  # noqa: E402
@@ -79,27 +85,54 @@ def make_cases(tokenizer, fixture, depths, names):
     return cases
 
 
+def _instrument_session(cls, on_step, on_logits):
+    """Time `step` and hash every logits vector of one session class; returns the restore pair."""
+    producer = '_logits' if hasattr(cls, '_logits') else '_output'
+    original_step, original_producer = cls.step, getattr(cls, producer)
+
+    def step(self, token, *, logits=True):
+        on_step(self)
+        return original_step(self, token, logits=logits)
+
+    def produce(self, *args, **kwargs):
+        # Observe each actual output projection once, including singleton tails.
+        result = original_producer(self, *args, **kwargs)
+        on_logits(result)
+        return result
+
+    setattr(cls, 'step', step)
+    setattr(cls, producer, produce)
+    return step, producer, original_step, original_producer
+
+
 @contextmanager
 def native(args):
     llm = LLM(args.model, backend='hip_gfx1151', max_sequence_length=args.context, max_active_requests=1)
     position = first_decode = None
     digest = None
-    original_step, original_logits = Hy4Session.step, Hy4Session._logits
+    sessions = set()
 
-    def step(self, token, *, logits=True):
+    def step(self):
         nonlocal first_decode
+        sessions.add(type(self).__name__)
         if self.position == position:
             first_decode = time.perf_counter()
-        return original_step(self, token, logits=logits)
 
-    def logits(self, x):
-        # Observe each actual output projection once, including singleton tails.
-        result = original_logits(self, x)
+    def logits(result):
         if digest is not None:
             digest.update(memoryview(result).cast('B'))
-        return result
 
-    Hy4Session.step, Hy4Session._logits = step, logits
+    # The default engine runs whichever session the generator selects; every
+    # session class the generator can pick is instrumented the same way.
+    patched = [(cls, *_instrument_session(cls, step, logits))
+               for cls in (Hy4Session, Hy4DeviceSession) if cls is not None and hasattr(cls, 'step')]
+    # The older A/B arms compare kernel schedules on the host session's expert
+    # and router controls; keep them there so each arm keeps its original meaning.
+    original_make = hy4_gguf.Hy4GGUFGenerator._make_session
+    if args.engine in AB_ARMS:
+        def host_session(self, needed, prompt_length):
+            return Hy4Session(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length)
+        hy4_gguf.Hy4GGUFGenerator._make_session = host_session
     try:
         llm.prepare()
         weights = llm._get_text_generator().weights
@@ -182,6 +215,7 @@ def native(args):
                 weights._head_fourrows = None  # Keep legacy comparisons on their original schedules.
             position = len(prompt)
             first_decode = None
+            sessions.clear()
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.
             digest = hashlib.sha256() if args.engine in AB_ARMS else None
             start = time.perf_counter()
@@ -193,8 +227,10 @@ def native(args):
                     or len(result.generated_token_ids) != outputs
                     or result.finish_details.sampler_mode != 'greedy_fast'):
                 raise RuntimeError('Hy4 did not perform the requested greedy prefill/decode')
+            if not sessions:
+                raise RuntimeError('Hy4 generated without an instrumented session')
             return dict(output_ids=list(result.generated_token_ids), prefill_s=first_decode - start,
-                        decode_s=end - first_decode, wall_s=end - start,
+                        decode_s=end - first_decode, wall_s=end - start, sessions=sorted(sessions),
                         logits_sha256=digest.hexdigest() if digest is not None else None,
                         prefill_rows=weights.prefill_rows,
                         dense_tiles=sorted(name for name, _ in getattr(weights, '_dense_tiles', {}).values()),
@@ -203,7 +239,10 @@ def native(args):
 
         yield call
     finally:
-        Hy4Session.step, Hy4Session._logits = original_step, original_logits
+        hy4_gguf.Hy4GGUFGenerator._make_session = original_make
+        for cls, step, producer, original_step, original_producer in patched:
+            cls.step = original_step
+            setattr(cls, producer, original_producer)
         llm.close()
 
 

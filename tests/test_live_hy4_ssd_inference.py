@@ -1,4 +1,8 @@
-"""Public Hy4 path on the pinned Nace artifact; opt in with HIPENGINE_HY4_MODEL."""
+"""Public Hy4 path on the pinned Nace artifact; opt in with HIPENGINE_HY4_MODEL.
+
+The generator selects the device-resident session inside the dense attention range and the
+host session beyond it, so both routes are checked through ``LLM``.
+"""
 from __future__ import annotations
 
 from collections import Counter
@@ -10,6 +14,7 @@ import numpy as np
 import pytest
 
 from hipengine import LLM, SamplingParams
+from hipengine.generation import hy4_gguf
 from hipengine.kernels import launch_census
 from hipengine.kernels.backends import selected_device_arches
 from hipengine.loading.gguf import scan_gguf
@@ -48,8 +53,75 @@ def hy4_model(monkeypatch):
     return path, offsets
 
 
-def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
+def _host_session(self, needed, prompt_length):
+    return Hy4Session(self.model.config, self.weights, self.engram, needed, prompt_length=prompt_length)
+
+
+def _head_projection_names(cfg):
+    return [f'blk.{layer}.attn_{role}_b.weight' for layer in range(cfg.layers) for role in ('k', 'v')]
+
+
+def _capital_of_france(llm):
+    """Raw prompt and two greedy steps from llama.cpp PR #32517 at b7c3f5da."""
+    prompt = "The capital of France is"
+    assert llm.tokenize(prompt) == (802, 8778, 299, 12749, 341)
+    (out,) = llm.generate_detailed(prompt, SamplingParams(max_tokens=2, temperature=0))
+    return prompt, out
+
+
+def _four_token_prefix(llm, prompt):
+    # Use the same prompt prefix at a complete four-token width. The
+    # launch census observes the default leaf, not a substituted dispatcher.
+    (short,) = llm.generate_detailed([list(llm.tokenize(prompt)[:4])], SamplingParams(max_tokens=2, temperature=0))
+    return short
+
+
+def test_hy4_device_session_public_route(hy4_model, monkeypatch):
+    """The default route keeps activations on the device and still reads Engram row by row."""
     path, offsets = hy4_model
+    built = []
+    real = hy4_gguf.Hy4DeviceSession
+
+    def counting(*args, **kwargs):
+        session = real(*args, **kwargs)
+        built.append(session)
+        return session
+
+    head_launches = Counter()
+    record_launch = launch_census.record_launch
+
+    def check_launch(quant, symbol, rows, in_features, out_features, num_experts=1):
+        if symbol in ('hipengine_gguf_q8_0_head_pairrows_f32', 'hipengine_gguf_q8_0_head_fourrows_f32'):
+            head_launches[(symbol, rows // num_experts)] += 1
+        return record_launch(quant, symbol, rows, in_features, out_features, num_experts)
+
+    monkeypatch.setattr(hy4_gguf, 'Hy4DeviceSession', counting)
+    monkeypatch.setattr(launch_census, 'record_launch', check_launch)
+    llm = LLM(path, backend="hip_gfx1151", max_sequence_length=256)
+    try:
+        prompt, out = _capital_of_france(llm)
+        assert out.generated_token_ids == (5586, 23990)
+        assert out.finish_details.sampler_mode == "greedy_fast"
+        assert 0 < len(offsets) <= 6 * 4 * 16
+        assert len(built) == 1 and built[0]._closed
+        expected_heads = _head_projection_names(llm._get_text_generator().model.config)
+        # The five-token prompt and single-token decode are not four-token tiles.
+        assert head_launches == {('hipengine_gguf_q8_0_head_pairrows_f32', 5): len(expected_heads),
+                                 ('hipengine_gguf_q8_0_head_pairrows_f32', 1): len(expected_heads)}
+        head_launches.clear()
+        short = _four_token_prefix(llm, prompt)
+        assert short.finish_details.sampler_mode == "greedy_fast"
+        assert head_launches == {('hipengine_gguf_q8_0_head_fourrows_f32', 4): len(expected_heads),
+                                 ('hipengine_gguf_q8_0_head_pairrows_f32', 1): len(expected_heads)}
+        assert len(built) == 2 and built[1]._closed
+    finally:
+        llm.close()
+
+
+def test_hy4_host_session_dispatch_contract(hy4_model, monkeypatch):
+    """The host session's projection schedule, reached for requests beyond the dense range."""
+    path, offsets = hy4_model
+    monkeypatch.setattr(hy4_gguf.Hy4GGUFGenerator, "_make_session", _host_session)
     group, linear = Hy4Weights.dense_group, Hy4Weights.linear
     project = Hy4Weights._project_router_tiles
     original_heads = Hy4Weights.project_heads
@@ -106,10 +178,7 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
     monkeypatch.setattr(Hy4Weights, '_project_router_tiles', check_router)
     llm = LLM(path, backend="hip_gfx1151", max_sequence_length=256)
     try:
-        # Raw prompt and two greedy steps from llama.cpp PR #32517 at b7c3f5da.
-        prompt = "The capital of France is"
-        assert llm.tokenize(prompt) == (802, 8778, 299, 12749, 341)
-        (out,) = llm.generate_detailed(prompt, SamplingParams(max_tokens=2, temperature=0))
+        prompt, out = _capital_of_france(llm)
         assert out.generated_token_ids == (5586, 23990)
         assert out.finish_details.sampler_mode == "greedy_fast"
         assert 0 < len(offsets) <= 6 * 4 * 16
@@ -124,15 +193,13 @@ def test_hy4_nace_greedy_and_bounded_engram_reads(hy4_model, monkeypatch):
         assert staged_route_widths == [2] * (2 * len(routed_names)) + [1] * len(routed_names)
         expected = [(5, cfg.hidden)] * (cfg.layers - cfg.dense_layers)
         assert router_shapes == (expected if generator.weights._threaded_router else [])
-        expected_heads = [f'blk.{layer}.attn_{role}_b.weight' for layer in range(cfg.layers) for role in ('k', 'v')]
+        expected_heads = _head_projection_names(cfg)
         assert head_shapes == [(name, width) for width in (5, 1) for name in expected_heads]
         assert head_launches == {('hipengine_gguf_q8_0_head_pairrows_f32', width): len(expected_heads)
                                  for width in (5, 1)}
 
-        # Use the same prompt prefix at a complete four-token width. The
-        # launch census observes the default leaf, not a substituted dispatcher.
         head_launches.clear()
-        (short,) = llm.generate_detailed([list(llm.tokenize(prompt)[:4])], SamplingParams(max_tokens=2, temperature=0))
+        short = _four_token_prefix(llm, prompt)
         assert short.finish_details.sampler_mode == 'greedy_fast'
         assert head_launches == {('hipengine_gguf_q8_0_head_fourrows_f32', 4): len(expected_heads),
                                  ('hipengine_gguf_q8_0_head_pairrows_f32', 1): len(expected_heads)}
