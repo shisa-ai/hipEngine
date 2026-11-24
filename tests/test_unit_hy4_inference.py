@@ -134,7 +134,7 @@ def test_hy4_weight_placement_prices_tail_padding_and_large_owners():
 
 
 def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
-    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+    from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, Hy4Weights, Q
 
     weights = object.__new__(Hy4Weights)
     weights._launch = {Q.Q8_0: 'scalar-q8', Q.Q4_K: 'scalar-q4'}
@@ -142,18 +142,20 @@ def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
                             (Q.Q8_0, True): ('coltile', 'prefill')}
     weights._dense_checked = 'checked'
     assert weights._dense_launch(Q.Q8_0, 1, 3072, 8192) == 'decode'
-    for rows in (2, 7, 31):
+    # The row cap and the admissible geometry are separate gates: below the cap an
+    # incomplete four-row group keeps the unchecked tile, above it everything is scalar.
+    for rows in (2, 7, HY4_PREFILL_ROWS - 1):
         assert weights._dense_launch(Q.Q8_0, rows, 3072, 8192) == 'prefill'
-    for rows in (4, 12, 32):
+    for rows in (4, 12, HY4_PREFILL_ROWS):
         assert weights._dense_launch(Q.Q8_0, rows, 3072, 8192) == 'checked'
-    assert weights._dense_launch(Q.Q8_0, 32, 3072, 1 << 28) == 'prefill'
-    assert weights._dense_launch(Q.Q8_0, 32, 3072, 8194) == 'scalar-q8'
-    assert weights._dense_launch(Q.Q4_K, 32, 3072, 8192) == 'scalar-q4'
-    assert weights._dense_launch(Q.Q8_0, 33, 3072, 8192) == 'scalar-q8'
+    assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 1 << 28) == 'prefill'
+    assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8194) == 'scalar-q8'
+    assert weights._dense_launch(Q.Q4_K, HY4_PREFILL_ROWS, 3072, 8192) == 'scalar-q4'
+    assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS + 1, 3072, 8192) == 'scalar-q8'
     weights._dense_checked = None
-    assert weights._dense_launch(Q.Q8_0, 32, 3072, 8192) == 'prefill'
+    assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8192) == 'prefill'
     weights._dense_tiles.clear()
-    assert weights._dense_launch(Q.Q8_0, 32, 3072, 8192) == 'scalar-q8'
+    assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8192) == 'scalar-q8'
 
 
 @pytest.mark.parametrize('shape', [(65,), (1, 65), (2, 65), (7, 65), (32, 65)])
