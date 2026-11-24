@@ -590,10 +590,10 @@ def test_gfx1151_q5_standard_prefill_shared8r3_is_scoped(
 @pytest.mark.parametrize(
     ("rows", "shape", "expected"),
     [
-        (239, (17_408, 5_120), ""),
-        (240, (17_408, 5_120), "shared8r3_"),
-        (247, (5_120, 1_024), "shared8r3_"),
-        (255, (5_120, 6_144), "shared8r3_"),
+        (239, (17_408, 5_120), "shared8r1_pair_"),
+        (240, (17_408, 5_120), "shared8r1_pair_"),
+        (247, (5_120, 1_024), "shared8r1_pair_"),
+        (255, (5_120, 6_144), "shared8r1_pair_"),
         (256, (5_120, 1_024), "shared8r1_pair_"),
         (256, (5_120, 6_144), "shared8r1_pair_"),
         (256, (5_120, 10_240), "shared8r1_pair_"),
@@ -611,18 +611,82 @@ def test_gfx1151_q5_standard_prefill_shared8r3_is_scoped(
 )
 def test_gfx1151_q5_f16_prefill_shared_weight_band(monkeypatch, rows, shape, expected):
     calls = []
-    for suffix in ("", "shared8r3_", "shared8r3_pair_", "shared8r1_pair_"):
+    for suffix in ("", "shared8r3_", "shared8r3_pair_", "shared8r1_pair_", "lowvgpr48_"):
         def launch(*args, stream, selected=suffix):
             calls.append((selected, args, stream))
 
-        monkeypatch.setattr(
-            gfx1151_backend,
-            f"gguf_q5_k_t16_wmma_prefill_{suffix}fp16_in_bf16_out",
-            launch,
-        )
+        name = f"gguf_q5_k_t16_wmma_prefill_{suffix}fp16_in_bf16_out"
+        monkeypatch.setattr(gfx1151_backend, name, launch)
+        if suffix.strip("_") in gfx1151_backend._Q5_F16_OWNERS:
+            monkeypatch.setitem(gfx1151_backend._Q5_F16_OWNERS, suffix.strip("_"), launch)
     args = (1, 2, 3, rows, *shape)
     gfx1151_backend.gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(*args, stream=7)
     assert calls == [(expected, args, 7)]
+
+
+@pytest.mark.parametrize(
+    ("rows", "shape", "expected"),
+    [
+        # One-row-tile pair from the 17-row floor on the 1,024-output shape.
+        (17, (5_120, 1_024), "shared8r1_pair_"),
+        (128, (5_120, 1_024), "shared8r1_pair_"),
+        (255, (5_120, 1_024), "shared8r1_pair_"),
+        # One-row-tile pair from 45 or 53 rows on the six large shapes.
+        (45, (5_120, 17_408), "shared8r1_pair_"),
+        (188, (5_120, 17_408), "shared8r1_pair_"),
+        (53, (5_120, 6_144), "shared8r1_pair_"),
+        (136, (5_120, 6_144), "shared8r1_pair_"),
+        (53, (5_120, 10_240), "shared8r1_pair_"),
+        (53, (5_120, 12_288), "shared8r1_pair_"),
+        (53, (17_408, 5_120), "shared8r1_pair_"),
+        (188, (17_408, 5_120), "shared8r1_pair_"),
+        (53, (6_144, 5_120), "shared8r1_pair_"),
+        (188, (6_144, 5_120), "shared8r1_pair_"),
+        # 48-VGPR owner below the pair band on the two feed-forward shapes.
+        (37, (5_120, 17_408), "lowvgpr48_"),
+        (44, (5_120, 17_408), "lowvgpr48_"),
+        (37, (17_408, 5_120), "lowvgpr48_"),
+        (52, (17_408, 5_120), "lowvgpr48_"),
+        # Outside the measured bands the ladder keeps its owner.
+        (16, (5_120, 1_024), ""),
+        (36, (5_120, 17_408), ""),
+        (45, (5_120, 6_144), "lowvgpr48_"),
+        (52, (6_144, 5_120), "lowvgpr_"),
+        (256, (5_120, 17_408), "shared8r1_pair_"),
+        (257, (5_120, 10_240), "shared8r3_"),
+        (256, (5_120, 4_096), ""),
+    ],
+)
+def test_gfx1151_q5_f16_prefill_measured_owner_bands(monkeypatch, rows, shape, expected):
+    """Shapes with a measured faster owner take it inside the measured band.
+
+    Below 240 rows the Q5 ladder reaches only the plain owner; the
+    one-row-tile pair is bit-identical to it and 10-55% faster from 45 or 53
+    rows, and 0.18-0.61x on the 1,024-output shape. At 256 rows and outside
+    the bands the ladder's owner is unchanged.
+    """
+
+    calls = []
+
+    def recorder(selected):
+        return lambda *args, **kwargs: calls.append((selected, args, kwargs))
+
+    owners = {}
+    for name in dir(gfx1151_backend):
+        if (
+            name.startswith("gguf_q5_k_t16_wmma_prefill_")
+            and name.endswith("fp16_in_bf16_out")
+            and name != "gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out"
+        ):
+            monkeypatch.setattr(gfx1151_backend, name, recorder(name))
+            owners[name[len("gguf_q5_k_t16_wmma_prefill_"): -len("_fp16_in_bf16_out")]] = name
+    for owner, name in owners.items():
+        if owner in gfx1151_backend._Q5_F16_OWNERS:
+            monkeypatch.setitem(gfx1151_backend._Q5_F16_OWNERS, owner, recorder(name))
+    suffix = f"gguf_q5_k_t16_wmma_prefill_{expected}fp16_in_bf16_out"
+    args = (1, 2, 3, rows, *shape)
+    gfx1151_backend.gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(*args)
+    assert calls == [(suffix, args, {})]
 
 
 def test_gfx1151_q6_shared3r1_is_scoped_to_rows33_48(

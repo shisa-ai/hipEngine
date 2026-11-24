@@ -599,6 +599,28 @@ GGUF_Q5_T16_F16_SHARED8R3_PAIR_ROWS = 256
 GGUF_Q5_T16_F16_SHARED8R3_PAIR_SHAPES = (
     GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES | GGUF_Q5_T16_F16_SHARED8R3_SHAPES
 )
+# F16-staged Q5 owners measured faster than the band ladder on the Radeon
+# 8060S (2026-11-24, Qwen3.8-27B UD-Q4_K_M), from the same screen as the Q4
+# table: every Q5_K shape of the model, an 8-row grid from 8 to 256 rows,
+# the ladder's owner next to every registered F16-input geometry on real
+# tensors. Rows are (in_features, out_features, min_rows, max_rows, owner);
+# every owner is bit-identical to the ladder's owner on every screened row
+# count and faster on every grid point inside its band. Below 240 rows the
+# ladder reaches only the plain owner, which the one-row-tile pair beats by
+# 10-55%; on the 1,024-output shape it takes a fifth of the time.
+GGUF_Q5_T16_F16_MEASURED_OWNERS = frozenset(
+    {
+        (5_120, 1_024, 17, 255, "shared8r1_pair"),
+        (5_120, 6_144, 53, 255, "shared8r1_pair"),
+        (5_120, 10_240, 53, 255, "shared8r1_pair"),
+        (5_120, 12_288, 53, 255, "shared8r1_pair"),
+        (5_120, 17_408, 37, 44, "lowvgpr48"),
+        (5_120, 17_408, 45, 255, "shared8r1_pair"),
+        (17_408, 5_120, 37, 52, "lowvgpr48"),
+        (17_408, 5_120, 53, 255, "shared8r1_pair"),
+        (6_144, 5_120, 53, 255, "shared8r1_pair"),
+    }
+)
 GGUF_Q5_T16_DENSE_LOWVGPR_MAX_ROWS = 32
 GGUF_Q5_T16_DENSE_LOWVGPR48_MAX_ROWS = 48
 GGUF_Q5_T16_DENSE_LOWVGPR64_MAX_ROWS = 64
@@ -1455,6 +1477,7 @@ __all__ = [
     "GGUF_Q4_T16_DENSE_SHARED3W8R3_384_MIN_ROWS",
     "GGUF_Q4_T16_DENSE_SHARED3W8R3_384_SHAPES",
     "GGUF_Q4_T16_F16_MEASURED_OWNERS",
+    "GGUF_Q5_T16_F16_MEASURED_OWNERS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_MAX_ROWS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_ROWS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_SHAPES",

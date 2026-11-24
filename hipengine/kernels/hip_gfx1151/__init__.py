@@ -460,14 +460,18 @@ _Q4_F16_OWNERS = {
 }
 
 
-def _q4_f16_measured_owner(shape, row_count):
-    """F16-staged owner measured fastest for this shape and row band, or None."""
+_Q5_F16_OWNERS = {
+    "shared8r1_pair": gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out,
+    "lowvgpr48": gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
+}
 
-    for in_features, out_features, min_rows, max_rows, owner in _capability(
-        "GGUF_Q4_T16_F16_MEASURED_OWNERS"
-    ):
+
+def _measured_owner(table, owners, shape, row_count):
+    """Owner measured fastest for this shape and row band, or None."""
+
+    for in_features, out_features, min_rows, max_rows, owner in table:
         if shape == (in_features, out_features) and min_rows <= row_count <= max_rows:
-            return _Q4_F16_OWNERS[owner]
+            return owners[owner]
     return None
 
 
@@ -490,7 +494,12 @@ def gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
-    measured = _q4_f16_measured_owner(shape, row_count)
+    measured = _measured_owner(
+        _capability("GGUF_Q4_T16_F16_MEASURED_OWNERS"),
+        _Q4_F16_OWNERS,
+        shape,
+        row_count,
+    )
     if measured is not None:
         fn = measured
     elif (
@@ -648,12 +657,24 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
     out_features: int,
     **kwargs,
 ):
-    """Select the measured shared or low-VGPR owner for F16-staged Q5."""
+    """Select the measured shared or low-VGPR owner for F16-staged Q5.
+
+    Where the measured table names an owner for this shape and row band, it
+    runs instead of the ladder's owner.
+    """
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
+    measured = _measured_owner(
+        _capability("GGUF_Q5_T16_F16_MEASURED_OWNERS"),
+        _Q5_F16_OWNERS,
+        shape,
+        row_count,
+    )
     shared_min, shared_max = _capability("GGUF_Q5_T16_F16_SHARED8R3_ROW_BAND")
-    if (
+    if measured is not None:
+        fn = measured
+    elif (
         row_count == _capability("GGUF_Q5_T16_F16_SHARED8R3_PAIR_ROWS")
         and shape in _capability("GGUF_Q5_T16_F16_SHARED8R3_PAIR_SHAPES")
     ):
