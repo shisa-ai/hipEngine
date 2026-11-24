@@ -3268,6 +3268,12 @@ __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_
         recurrent_state, state_col + static_cast<int64_t>(idx) * head_v_dim);
   }
 
+  // Four tokens per iteration: the value/decay/beta loads and the output
+  // reduction of token t are off the recurrence's critical path, which runs
+  // state(t) -> kv_shard(t+1) -> delta(t+1) -> state(t+1), so interleaving
+  // iterations lets the compiler hide them. Per-token arithmetic, order and
+  // stores are unchanged, so the output is bit-identical.
+#pragma unroll 4
   for (int64_t token = start; token < end; ++token) {
     const int64_t head_offset = token * num_v_heads + v_head;
     const int64_t qk_base = (token * num_k_heads + k_head) * kHeadKDim;
