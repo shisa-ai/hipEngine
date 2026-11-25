@@ -46,6 +46,13 @@ server. All 30 timed responses matched the reference token IDs and finish
 reasons, and a separate trace confirmed all 144 fused Q5 launches used the
 wider tile. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-dual-prefill.json).
 
+The strict Q3_K prefill pin and the automatic gated delta-net (GDN) route
+stay in place. Compensated Q3_K accumulation improved the projection against
+FP64 but still missed KL limits against the reconstructed historical reference.
+GDN cluster8 passed the 18-prompt, 4,096-token numerical check, but its override
+sent ragged two-request prefill through the slower exact fallback.
+[Qualification results](results/2026-11-25-gfx1151-qwen38-ud-q3-gdn-qualification.json).
+
 ## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
 
 For one uncached HTTP request with BF16 KV and 128 greedy outputs, the
