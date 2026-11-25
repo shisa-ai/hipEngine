@@ -1,0 +1,393 @@
+{
+  "schema": 1,
+  "status": "rejected_no_reproducible_served_gain",
+  "performance_claim": false,
+  "source": "46d814b4f575e4f43394412c8252b92a0863fe42",
+  "host": "gfx1151 / Ryzen AI MAX+ 395 / Radeon 8060S",
+  "model": {
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null,
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97",
+      "size_bytes": 16464440224,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "exists": true,
+      "path_type": "file"
+    }
+  },
+  "power": {
+    "ac": "1",
+    "profile": "performance",
+    "dpm": "auto"
+  },
+  "candidate": "Fragment-major decoded FP16 weight staging in LDS, full 256-row chunks only; same packed weights, input stage, tile geometry, and K16 sequence.",
+  "leaf": {
+    "cells": [
+      {
+        "tensor": "blk.13.ssm_out.weight",
+        "shape_nk": [
+          5120,
+          6144
+        ],
+        "rows": 256,
+        "tensor_count": 6,
+        "medians_ms": {
+          "parent": 0.4407181739807129,
+          "candidate": 0.4346061944961548
+        },
+        "differing_output_bits": 0,
+        "cpu_oracle": {
+          "relative_l2": 0.0015828845247784179,
+          "max_kl": 6.886422660970948e-08,
+          "top1": 1.0,
+          "rows": 16,
+          "columns": 32
+        }
+      },
+      {
+        "tensor": "blk.0.ffn_down.weight",
+        "shape_nk": [
+          5120,
+          17408
+        ],
+        "rows": 256,
+        "tensor_count": 24,
+        "medians_ms": {
+          "parent": 1.3124595880508423,
+          "candidate": 1.3015499711036682
+        },
+        "differing_output_bits": 0,
+        "cpu_oracle": {
+          "relative_l2": 0.0016539914506338766,
+          "max_kl": 8.547999369739359e-08,
+          "top1": 1.0,
+          "rows": 16,
+          "columns": 32
+        }
+      },
+      {
+        "tensor": "blk.8.attn_gate.weight",
+        "shape_nk": [
+          6144,
+          5120
+        ],
+        "rows": 256,
+        "tensor_count": 12,
+        "medians_ms": {
+          "parent": 0.49420587718486786,
+          "candidate": 0.48684456944465637
+        },
+        "differing_output_bits": 0,
+        "cpu_oracle": {
+          "relative_l2": 0.0015743453379808766,
+          "max_kl": 7.646570050806785e-08,
+          "top1": 1.0,
+          "rows": 16,
+          "columns": 32
+        }
+      },
+      {
+        "tensor": "blk.36.attn_qkv.weight",
+        "shape_nk": [
+          10240,
+          5120
+        ],
+        "rows": 256,
+        "tensor_count": 6,
+        "medians_ms": {
+          "parent": 0.7702431082725525,
+          "candidate": 0.7650109231472015
+        },
+        "differing_output_bits": 0,
+        "cpu_oracle": {
+          "relative_l2": 0.0016593475084891284,
+          "max_kl": 5.7366490920683166e-08,
+          "top1": 1.0,
+          "rows": 16,
+          "columns": 32
+        }
+      },
+      {
+        "tensor": "blk.11.attn_q.weight",
+        "shape_nk": [
+          12288,
+          5120
+        ],
+        "rows": 256,
+        "tensor_count": 8,
+        "medians_ms": {
+          "parent": 0.9151550829410553,
+          "candidate": 0.907302737236023
+        },
+        "differing_output_bits": 0,
+        "cpu_oracle": {
+          "relative_l2": 0.0016271202744772258,
+          "max_kl": 5.4201114548625635e-08,
+          "top1": 1.0,
+          "rows": 16,
+          "columns": 32
+        }
+      },
+      {
+        "tensor": "blk.0.ffn_gate.weight",
+        "shape_nk": [
+          17408,
+          5120
+        ],
+        "rows": 256,
+        "tensor_count": 61,
+        "medians_ms": {
+          "parent": 1.3183180093765259,
+          "candidate": 1.3179749846458435
+        },
+        "differing_output_bits": 0,
+        "cpu_oracle": {
+          "relative_l2": 0.0016473241145117433,
+          "max_kl": 3.4944112028669744e-08,
+          "top1": 1.0,
+          "rows": 16,
+          "columns": 32
+        }
+      }
+    ],
+    "weighted_dispatch_ms": {
+      "parent": 132.43390756845474,
+      "candidate": 131.9319328069687
+    },
+    "full_width_output_values_compared": 14417920,
+    "extra_partial_output_columns": 70
+  },
+  "trace": {
+    "case": "code_merge_intervals",
+    "prompt_tokens": 4096,
+    "output_cap": 4,
+    "arms": {
+      "a1": {
+        "arm": "parent",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+          "--disable-signal-handlers",
+          "true",
+          "--kernel-trace",
+          "--output-format",
+          "csv",
+          "-d",
+          "/tmp/qwen38-ud-cross.QRilQRCt/profiles/nextset14-a1",
+          "-o",
+          "trace",
+          "--",
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "-m",
+          "hipengine.server",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18757",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "profile_sha256": "c3beaca056d44ee44ef29d303f9993149af2e83f26e42986fafdc3a888963c7a",
+        "trace_sha256": {
+          "trace_kernel_trace.csv": "abfc0d8d3c417e1b99ca8766c4771afc2af846abb32fbb60533552f9de1c457d"
+        },
+        "profiler_exit": 1,
+        "kernel": "void (anonymous namespace)::gguf_iq_prefill_wmma_coop_kernel<0, _Float16, unsigned short, 4, 2, 8>(_Float16 const*, unsigned char const*, unsigned short*, int, int, int)",
+        "target_launches": 1872,
+        "target_dispatch_ms": 2123.504567,
+        "resources": {
+          "lds_bytes": 38912,
+          "vgpr_count": 224,
+          "scratch_bytes": 0
+        },
+        "other_coop_launches": 272,
+        "prefill_ms": 9297.825,
+        "http_wall_s": 9.585338518954813,
+        "prompt_sha256": "d776d68a3e0064a495da7e00a71890a676d1ffcbcc2075fad6c29a2034ac8e8b",
+        "generated_ids": [
+          71093,
+          12305,
+          198,
+          727
+        ]
+      },
+      "b": {
+        "arm": "candidate",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+          "--disable-signal-handlers",
+          "true",
+          "--kernel-trace",
+          "--output-format",
+          "csv",
+          "-d",
+          "/tmp/qwen38-ud-cross.QRilQRCt/profiles/nextset14-b",
+          "-o",
+          "trace",
+          "--",
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "/tmp/qwen38-ud-cross.QRilQRCt/nextset14_server.py",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18757",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "profile_sha256": "4820cdfc1c47ab77bc1461a794bd26e5a9153d165d45b3cf1074dfab6ce74646",
+        "trace_sha256": {
+          "trace_kernel_trace.csv": "534cb0326bacc89a29b077e19c1aa76497532f684189da74fa5f4846837858a3"
+        },
+        "profiler_exit": 1,
+        "kernel": "void (anonymous namespace)::nextset14_iq4_xs_fragment_kernel<0, _Float16, unsigned short, 4, 2, 8>(_Float16 const*, unsigned char const*, unsigned short*, int, int, int)",
+        "target_launches": 1872,
+        "target_dispatch_ms": 2103.608412,
+        "resources": {
+          "lds_bytes": 34816,
+          "vgpr_count": 224,
+          "scratch_bytes": 0
+        },
+        "other_coop_launches": 272,
+        "prefill_ms": 9260.859999999999,
+        "http_wall_s": 9.544357002014294,
+        "prompt_sha256": "d776d68a3e0064a495da7e00a71890a676d1ffcbcc2075fad6c29a2034ac8e8b",
+        "generated_ids": [
+          71093,
+          12305,
+          198,
+          727
+        ]
+      },
+      "a2": {
+        "arm": "parent",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+          "--disable-signal-handlers",
+          "true",
+          "--kernel-trace",
+          "--output-format",
+          "csv",
+          "-d",
+          "/tmp/qwen38-ud-cross.QRilQRCt/profiles/nextset14-a2",
+          "-o",
+          "trace",
+          "--",
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "-m",
+          "hipengine.server",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18757",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "profile_sha256": "82a5c884df256a671d09a6cb1ec06c1869dfa32e8d0085802e4c3a2aa8a9ba1a",
+        "trace_sha256": {
+          "trace_kernel_trace.csv": "3fd6bb7f267e761054043aad81cd9548715f0e76215dd7bf47b49559ed54bb2d"
+        },
+        "profiler_exit": 1,
+        "kernel": "void (anonymous namespace)::gguf_iq_prefill_wmma_coop_kernel<0, _Float16, unsigned short, 4, 2, 8>(_Float16 const*, unsigned char const*, unsigned short*, int, int, int)",
+        "target_launches": 1872,
+        "target_dispatch_ms": 2101.861541,
+        "resources": {
+          "lds_bytes": 38912,
+          "vgpr_count": 224,
+          "scratch_bytes": 0
+        },
+        "other_coop_launches": 272,
+        "prefill_ms": 9260.277,
+        "http_wall_s": 9.545743410941213,
+        "prompt_sha256": "d776d68a3e0064a495da7e00a71890a676d1ffcbcc2075fad6c29a2034ac8e8b",
+        "generated_ids": [
+          71093,
+          12305,
+          198,
+          727
+        ]
+      }
+    },
+    "shutdown": "Uvicorn signal-handler restoration error after both successful responses; CSV windows audited."
+  },
+  "long_suite_brackets": {
+    "status": "not_run",
+    "reason": "Candidate did not beat the faster trace control on either targeted dispatch time or server prefill time."
+  },
+  "local_capture_root": "/tmp/qwen38-ud-cross.QRilQRCt",
+  "local_input_sha256": {
+    "nextset14_leaf.py": "978f7f515888184ac7501ea42352dccef556360afe6d5a61eea13e92ccfa2e35",
+    "nextset14_fragments.hip": "46d0837e59b5e7fdb8b9a6f04c2d974d55f3d0e6705529656db8d249ea48cabf",
+    "nextset14_server.py": "1e5b061ec1d908ccdded1ed61a6d106a3509c368b2536b59cbb4cc7317973d1f",
+    "nextset14_trace.py": "7c1c6d081653bc052e98a122d9e48e70f5eae811c4ed5ece80aa962e2e597528",
+    "nextset14_trace.sh": "b6bd6cff99dc29795d7c98fd3e18ad37f84b079b4cdca2fd8fd490f63751f1fb",
+    "nextset14-leaf.json": "fc1fa63ad1322682e03822fdf1c591199d2e47aea07f0ec19d3eb87d899bd59d"
+  }
+}
