@@ -34,6 +34,12 @@ _DENSE_IU8_VARIANT = "iu8_wmma_prefill_f32_f32_out"
 # The 128-wide indexer projection (n == 128) measures slower under WMMA
 # (0.81x kernel time), so WMMA dispatch requires a wider output.
 _DENSE_IU8_MIN_N = 256
+# The kernel has a flat launch cost of 0.1-0.65 ms that does not depend on the
+# row count: at eight rows or fewer it is 0.61-0.98x the scalar tile summed over
+# four per-layer shapes, from nine rows it is faster (1.2-1.9x, and 1.6x and
+# above from 17 rows). Evidence:
+# benchmarks/results/2026-11-25-gfx1151-hy4-iu8-row-sweep.json.
+_DENSE_IU8_MIN_ROWS = 9
 _DENSE_CHECKED_VARIANT = "coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
 _ATTN_OUTPUT_ROWS8_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
 _COPY_BYTES = 8 << 20
@@ -318,13 +324,14 @@ class Hy4Weights:
         if 1 <= rows <= HY4_PREFILL_ROWS and k % 32 == 0 and n % 8 == 0:
             tile = self._dense_tiles.get((qtype, rows > 1))
             if tile is not None:
+                if (qtype == Q.Q8_0 and rows >= _DENSE_IU8_MIN_ROWS
+                        and self._dense_iu8 is not None and n >= _DENSE_IU8_MIN_N):
+                    # Three-plane int8 WMMA prefill (weights exact, fp32
+                    # activation split with a bounded residual plane);
+                    # measured 2.0-2.6x over the checked scalar path at
+                    # 256-row chunks on gfx1151.
+                    return self._dense_iu8
                 if qtype == Q.Q8_0 and rows > 1:
-                    if self._dense_iu8 is not None and n >= _DENSE_IU8_MIN_N:
-                        # Three-plane int8 WMMA prefill (weights exact, fp32
-                        # activation split with a bounded residual plane);
-                        # measured 2.0-2.6x over the checked scalar path at
-                        # 256-row chunks on gfx1151.
-                        return self._dense_iu8
                     if (self._dense_checked is not None
                             and q8_0_coltile_checked_int32_admissible(rows, k, n)):
                         return self._dense_checked

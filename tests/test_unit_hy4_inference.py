@@ -159,7 +159,7 @@ def test_hy4_dense_q8_dispatch_uses_geometry_and_keeps_scalar_fallback():
     assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8192) == 'scalar-q8'
 
 
-def test_hy4_dense_q8_iu8_prefill_dispatch_prefers_matrix_cores_except_narrow_outputs():
+def test_hy4_dense_q8_iu8_prefill_dispatch_prefers_matrix_cores_from_nine_rows():
     from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, Hy4Weights, Q
 
     weights = object.__new__(Hy4Weights)
@@ -168,9 +168,13 @@ def test_hy4_dense_q8_iu8_prefill_dispatch_prefers_matrix_cores_except_narrow_ou
                             (Q.Q8_0, True): ('coltile', 'prefill')}
     weights._dense_checked = 'checked'
     weights._dense_iu8 = 'iu8'
-    # Wide outputs take the matrix-core path; the narrow indexer projection
-    # (n == 128) stays on the checked scalar path where WMMA measured slower.
-    assert weights._dense_launch(Q.Q8_0, 2, 3072, 256) == 'iu8'
+    # The int8 kernel has a flat launch cost, so below nine rows the scalar
+    # tiles are faster and keep the previous dispatch.
+    assert weights._dense_launch(Q.Q8_0, 2, 3072, 8192) == 'prefill'
+    assert weights._dense_launch(Q.Q8_0, 8, 3072, 8192) == 'checked'
+    # From nine rows wide outputs take the matrix-core path; the narrow
+    # indexer projection (n == 128) stays on the checked scalar path.
+    assert weights._dense_launch(Q.Q8_0, 9, 3072, 256) == 'iu8'
     assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 8192) == 'iu8'
     assert weights._dense_launch(Q.Q8_0, HY4_PREFILL_ROWS, 3072, 128) == 'checked'
     weights._dense_iu8 = None
