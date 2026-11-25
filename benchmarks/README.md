@@ -2,56 +2,25 @@
 
 Last updated: **2026-11-25 UTC**
 
-## Qwen3.8-27B UD-Q4_K_M prefill — Radeon 8060S desktop
+## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
-On host `gfx1151`, with one HTTP request, BF16 KV, no prefix reuse, and 128
-outputs after a 4,096-token prompt, the cooperative IQ4_XS prefill kernel
-raised prompt processing from **238.44–238.46 to 299.78 tok/s (+25.7%)**.
-Whole-request time fell from 28.02–28.04 to 24.50 s, while post-prefill decode
-stayed at about 11.74 transitions/s. All fixed-shape generated IDs matched in
-the control/candidate/control comparison. These are same-host diagnostic
-measurements on a pinned patch, not a release-wide performance or MTP parity
-claim. [Protocol and results](results/2026-11-21-gfx1151-qwen38-ud-cooperative-prefill-diagnostic.json).
+Same-build HTTP measurements at `7dffc1f3e`: one uncached request, BF16 KV,
+18 category and held-out prompts, two visits per workload. Rates pool tokens
+and time within each visit, then average the two visits.
 
-Sharing decoded Q5 weights then raised 4K prefill from **300.00–300.07 to
-317.04 tok/s (+5.66% vs the faster control)** in a separate bracket. The
-128-output request fell from 24.49–24.50 to 23.77 s. Decode stayed near 11.73
-transitions/s, and all compared greedy output IDs matched. [Protocol and
-results](results/2026-11-21-gfx1151-qwen38-ud-shared-q5-prefill.json).
+| Prompt tokens | Output cap | Decode mode | HTTP output tok/s | Prefill input tok/s | Post-prefill transitions/s |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 39–71 | 64 | Plain | 11.772 | 182.85 | 12.24 |
+| 39–71 | 64 | MTP, budget 3 | 20.771 | 169.92 | 22.85 |
+| 1,290 | 32 | Plain | 5.591 | 418.38 | 11.78 |
+| 1,290 | 32 | MTP, budget 3 | 6.405 | 365.00 | 21.40 |
+| 4,096 | 32 | Plain | 2.682 | 439.55 | 11.94 |
 
-In a separate 4,096-input, 32-output bracket, cooperative IQ4_NL, IQ3_S,
-and Q3_K prefill raised prompt processing from **317.55–317.69 to 335.35
-tok/s (+5.56% versus the faster control)**. Whole-request time fell from
-15.56 to 14.88 s; post-prefill decode stayed near 11.71 transitions/s. The
-candidate preserved the parent’s greedy IDs in plain and speculative modes.
-On one 32-output prompt, both revisions’ speculative outputs differed from
-plain decode. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-cooperative-iq-tail.json).
-
-Staging FP16 activations for the same cooperative IQ4_XS kernel raised
-4K prefill from **328.90–329.19 to 335.66 tok/s (+1.96% versus the faster
-control)** in a separate 32-output bracket. Median request time fell from
-15.10–15.11 to 14.86 s. All 54 fixed-shape outputs matched, and three-token
-speculation matched plain greedy IDs on all 18 prompts in a separate
-1,290-token check. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-f16-staging.json).
-
-The default paired-column Q5 loader raised 4K prefill from **333.57 to
-347.61 tok/s (+4.21%)** and cut the 32-output HTTP request from 14.92 to
-14.42 s (−3.35%) versus the faster control. All 90 timed responses matched
-the greedy reference; a separate GPU trace confirmed default dispatch.
-[Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-paired-prefill.json).
-
-Using the 256-row fused Q5 gate/up tile raised 4K prefill from **347.92 to
-358.81 input tok/s (+3.13% versus the faster control)** in the ordinary
-server. All 30 timed responses matched the reference token IDs and finish
-reasons, and a separate trace confirmed all 144 fused Q5 launches used the
-wider tile. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-dual-prefill.json).
-
-The strict Q3_K prefill pin and the automatic gated delta-net (GDN) route
-stay in place. Compensated Q3_K accumulation improved the projection against
-FP64 but still missed KL limits against the reconstructed historical reference.
-GDN cluster8 passed the 18-prompt, 4,096-token numerical check, but its override
-sent ragged two-request prefill through the slower exact fallback.
-[Qualification results](results/2026-11-25-gfx1151-qwen38-ud-q3-gdn-qualification.json).
+Outputs and draft accounting repeated within each mode. Budget three and
+plain decode matched on 17/18 short prompts and 18/18 at 1,290 tokens. The
+short difference was the [verified final-token near tie](results/2026-11-25-gfx1151-qwen38-ud-live-verifier-tail.json).
+[Per-visit rates and matched cohorts](results/2026-11-25-gfx1151-qwen38-ud-same-build-scoreboard.json)
+· [Earlier prefill experiments](HISTORY.md#qwen38-27b-ud-prefill-experiments-on-radeon-8060s).
 
 ## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
 
@@ -69,9 +38,9 @@ With one uncached request at a time and BF16 KV, the four-wave Q5 verifier
 load changes raised short budget-three throughput from **17.96 to 18.19
 output tok/s (+1.27% versus the faster control)**. The short suite used 18
 prompts of 39–71 tokens with up to 64 greedy outputs. All outputs matched
-plain decode and both controls. Speculation also matched plain decode on
-all 18 prompts at each padded length, but was slower end to end at 1,290
-and 4,096 prompt tokens with a 32-output cap. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-verifier-loads.json).
+plain decode and both controls. In that earlier bracket, speculation also
+matched plain greedy IDs on all 18 prompts at each padded length, but was
+slower end to end at 1,290 and 4,096 prompt tokens with a 32-output cap. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-verifier-loads.json).
 
 Sharing decoded IQ4_XS/Q4_K gate and up weights across verifier rows raised
 short budget-three throughput from **18.24 to 20.06 output tok/s (+10.0%
