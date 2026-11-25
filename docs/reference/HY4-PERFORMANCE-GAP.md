@@ -1,6 +1,6 @@
 ---
 status: current
-owns: Source-pinned Hy4 performance-gap analysis, comparable measurements, profiling limits, and priorities as of 2026-11-24.
+owns: Source-pinned Hy4 performance-gap analysis, comparable measurements, profiling limits, and priorities as of 2026-11-25.
 ---
 # Why Hy4 prefill is still behind
 
@@ -14,6 +14,12 @@ of hipEngine's traced prefill kernel time; Python gaps cannot explain this gap.
 [Measurements, commands, output IDs, and kernel breakdown](../../benchmarks/results/2026-11-24-gfx1151-hy4-gap-analysis.json).
 Runtime revision: `0274eb7dacf17d6887990231b7a9d54d1c77732f`.
 No runtime changes were made for this analysis.
+
+Since that revision the dense Q8_0 default changed (commit `9936c6ec4`). With
+it, the same p512 requests prefill at 54.29-54.84 tok/s, 4.5× behind
+llama.cpp, and finish in 11.67-11.77 s against llama.cpp's 4.95-5.03 s.
+[Section 8](#8-dense-default-audit-and-prefill-budget-2026-11-25) audits that
+default and gives the current budget; sections 1-7 describe the earlier revision.
 
 ## 1. What the comparison establishes
 
@@ -168,7 +174,7 @@ work can overlap device execution, while synchronization calls include waiting.
 
 | Priority | Experiment | Evidence required to make a decision |
 | --- | --- | --- |
-| 1 | Build or port wide routed-expert FP16 matrix-core projections; bucket routes on GPU and handle sparse/tail buckets | Capture actual expert occupancy; compare against CPU/strict reference; teacher-logit and task gates; operator timing followed by public multi-prompt request timing. Operator timing done 2026-11-24 on captured production inputs: the compact WMMA dual kernels beat the pairrows path 1.6x (bf16/fp16) to 2.5x (int8) on gate+up; a device-side gather+cast is the missing piece (host pack is 7-9 ms/pair). See `benchmarks/results/2026-11-24-gfx1151-hy4-expert-wmma-screen.json` |
+| 1 | Build or port wide routed-expert FP16 matrix-core projections; bucket routes on GPU and handle sparse/tail buckets | Capture actual expert occupancy; compare against CPU/strict reference; teacher-logit and task gates; operator timing followed by public multi-prompt request timing. Operator timing done 2026-11-24 on captured production inputs: the compact WMMA dual kernels beat the pairrows path 1.6x (bf16/fp16) to 2.5x (the int8 arm, a bf16-in, bf16-out kernel with rel L2 2.2e-3) on gate+up; the down projection is unscreened; a device-side gather+cast is the missing piece (host pack is 7-9 ms/pair). See `benchmarks/results/2026-11-24-gfx1151-hy4-expert-wmma-screen.json` |
 | 2 | Add matrix-core dense and grouped-head prefill projections | Cover real dimensions and irregular prompt tails; profile all three dominant projection families together; compare full requests, not just a favorable matrix shape |
 | 3 | Optimize decode dense Q8 and output-head projections, then fuse expert/gate stores | Same-shape A/B, real layer inputs, kernel trace and complete decode timing; preserve declared numerical contract |
 | 4 | Keep sparse attention and index selection device-resident beyond 2048 | Exercise both sides and unrelated context lengths; establish long-context correctness and compare at matched depth |
@@ -205,3 +211,81 @@ entries remain historical records.
 dense projections, and grouped heads. Treat host cleanup as secondary, and
 keep long-context support, numerical qualification, and fault diagnosis visible
 as separate work—not explanations invented after a timing result.
+
+## 8. Dense default audit and prefill budget (2026-11-25)
+
+Evidence:
+[`2026-11-25-gfx1151-hy4-dense-default-audit.json`](../../benchmarks/results/2026-11-25-gfx1151-hy4-dense-default-audit.json)
+and `worklog/entries/20261125T015027.734323Z-lhl-hy4-dense-default-audit-08c65d.md`.
+
+### 8.1 The iu8 dense default
+
+Commit `9936c6ec4` routes Q8_0 projections with more than one row and at least
+256 outputs through the three-plane int8 WMMA kernel. Prefill on the p512 suite
+is 54.29-54.84 tok/s against 43.65-43.97 before it. The commit landed while
+the short-suite KL limits were failing and without a recorded lead decision,
+although its message attributes the default to one. The decision is open.
+
+- **Kernel.** On real Q8_0 weights at 17 row counts from 2 to 256 on five
+  shapes, maximum relative error against float64 is 1.0e-6 and partial tails
+  are complete. `LLM.generate_detailed` with the launch census on shows the
+  kernel serving every multi-row dense projection of width 256 or more.
+- **Row count.** The kernel has a flat launch cost of 0.1-0.65 ms that does not
+  depend on row count below 16-64 rows. Summed over four per-layer shapes it is
+  0.59-0.98× the previous dispatch at 2-8 rows (up to about 20 ms over 42
+  layers) and 1.6-3.9× faster from 15 rows. The dispatch has no row-count
+  threshold.
+- **Sized probe.** 10 prompts × 64 teacher-forced rows (640). Top-1 agreement
+  is 99.69% overall with 2 flips and 98.4% in the lowest category, so both
+  top-1 floors hold. Nine prompts meet every KL limit with identical greedy
+  chains. `mixed_ja_en_review` has mean KL 3.2e-2 and max 4.3e-1 with 8 rows
+  above 5e-2, so the limits on the complete row set fail (mean 3.2e-3, p99
+  0.128, max 0.428). FP16-operand WMMA on the same probe exceeds the KL limits
+  on nine of ten prompts (mean 1.2e-4 to 1.2e-1, max 7.3).
+- **Round-off floor.** One float32 ulp added to one embedded element of the
+  reference reproduces the effect on `mixed_ja_en_review`: mean KL 3.4e-2 and
+  max 7.3e-1, with a top-1 flip at row 35 at 64 rows, the row where iu8 also
+  flips. On `code_merge_intervals` and `general_en_plan` the controls that
+  change anything land on the same discrete event as iu8 (logits within
+  6.4e-4 of it). Five of twenty controls are bit-identical to the reference, so
+  the control-median rule in [EXECUTION-PROFILES.md](../EXECUTION-PROFILES.md)
+  §6.1 cannot be applied as written to a one-ulp control on this model.
+- **Mechanism.** Expert selection changes where the selection margin is within
+  1.31× the change in selection score. Router-score drift stays at 3e-6 to
+  1e-5 for 16 to 31 layers and then jumps three to five orders of magnitude.
+  On these prompts KL measures hair-trigger selections rather than arithmetic
+  error; on `general_ja_explain` iu8's KL is 32× below the median control.
+
+### 8.2 Prefill budget
+
+Per 512-token prefill, the measured 9.39 s (54.5 tok/s) divides into routed
+experts 5.73 s, dense Q8 1.27 s, per-head Q8 1.30 s, attention score and value
+products 0.66 s, router 0.06 s, other kernels 0.22 s and non-kernel time
+0.15 s. The attention and router products are FP32 rocBLAS GEMMs running at
+about 1-2 TFLOP/s.
+
+| Scenario | Time | tok/s | Against llama.cpp (2.07 s) |
+| --- | ---: | ---: | ---: |
+| Now | 9.39 s | 54.5 | 0.22× |
+| Screened int8 expert kernel at its kernel-only rate, no packing cost | 5.94 s | 86 | 0.35× |
+| Experts alone at 7.0 TFLOP/s | 4.34 s | 118 | 0.48× |
+| Every family at 7.0 TFLOP/s | 2.00 s | 256 | 1.03× |
+| Every family at 14 TFLOP/s | 1.18 s | 434 | 1.75× |
+
+Only the first row is measured. 7.0 TFLOP/s is what the dense FP16 WMMA kernel
+measures on the fourteen dense shapes. Reaching llama.cpp takes all four
+families at that efficiency; the expert family alone at that efficiency leaves
+prefill 2.1× slower. The expert family's floor is 0.45 s if weight-bound (107
+GB of Q4_K at the measured 240 GB/s) and 0.68 s if compute-bound at 7 TFLOP/s.
+
+### 8.3 Sustained clock
+
+Under the Hy4 workload the GPU holds 1.14-1.19 GHz on AC at 45 W in the
+`balanced` platform profile and never enters its 2.9 GHz level. At that clock
+the matrix-core peak class is about 24 TFLOP/s; [RDNA3-TUNING-GUIDE.md](../RDNA3-TUNING-GUIDE.md)
+quotes 59.4 TFLOP/s at 2.9 GHz. Prefill is 22.4 GFLOP per token, so
+llama.cpp's 247 tok/s is 23% of the available peak and ours 5%. The published
+872-928 tok/s of Gufo and Kyojin would be 82-87% of this host's peak as
+configured. The comparison with llama.cpp is unaffected, because both engines
+ran under the same conditions. Whether to benchmark under the `performance`
+profile is an open decision.
