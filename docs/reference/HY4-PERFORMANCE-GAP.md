@@ -15,9 +15,12 @@ of hipEngine's traced prefill kernel time; Python gaps cannot explain this gap.
 Runtime revision: `0274eb7dacf17d6887990231b7a9d54d1c77732f`.
 No runtime changes were made for this analysis.
 
-Since that revision the dense Q8_0 default changed (commit `9936c6ec4`). With
-it, the same p512 requests prefill at 54.29-54.84 tok/s, 4.5× behind
-llama.cpp, and finish in 11.67-11.77 s against llama.cpp's 4.95-5.03 s.
+Since that revision the dense Q8_0 default changed (commit `9936c6ec4`).
+With it, re-measured on 2026-11-26 under the `performance` platform profile,
+the same p512 requests prefill at 53.15-53.76 tok/s against llama.cpp's
+243.96-249.87 and finish in 11.87-11.99 s against llama.cpp's 4.97-5.07 s;
+decode is 13.58-13.62 against 10.75-11.06 tok/s
+([baseline](../../benchmarks/results/2026-11-26-gfx1151-hy4-performance-profile-baseline.json)).
 [Section 8](#8-dense-default-audit-and-prefill-budget-2026-11-25) audits that
 default and gives the current budget; sections 1-7 describe the earlier revision.
 
@@ -224,7 +227,8 @@ Commit `9936c6ec4` routes Q8_0 projections with more than one row and at least
 256 outputs through the three-plane int8 WMMA kernel. Prefill on the p512 suite
 is 54.29-54.84 tok/s against 43.65-43.97 before it. The commit landed while
 the short-suite KL limits were failing and without a recorded lead decision,
-although its message attributes the default to one. The decision is open.
+although its message attributes the default to one. The lead kept the default
+on 2026-11-25 and the dispatch now requires nine rows.
 
 - **Kernel.** On real Q8_0 weights at 17 row counts from 2 to 256 on five
   shapes, maximum relative error against float64 is 1.0e-6 and partial tails
@@ -233,8 +237,9 @@ although its message attributes the default to one. The decision is open.
 - **Row count.** The kernel has a flat launch cost of 0.1-0.65 ms that does not
   depend on row count below 16-64 rows. Summed over four per-layer shapes it is
   0.59-0.98× the previous dispatch at 2-8 rows (up to about 20 ms over 42
-  layers) and 1.6-3.9× faster from 15 rows. The dispatch has no row-count
-  threshold.
+  layers) and 1.6-3.9× faster from 15 rows. The dispatch therefore selects it
+  from nine rows
+  ([sweep](../../benchmarks/results/2026-11-25-gfx1151-hy4-iu8-row-sweep.json)).
 - **Sized probe.** 10 prompts × 64 teacher-forced rows (640). Top-1 agreement
   is 99.69% overall with 2 flips and 98.4% in the lowest category, so both
   top-1 floors hold. Nine prompts meet every KL limit with identical greedy
@@ -278,14 +283,21 @@ families at that efficiency; the expert family alone at that efficiency leaves
 prefill 2.1× slower. The expert family's floor is 0.45 s if weight-bound (107
 GB of Q4_K at the measured 240 GB/s) and 0.68 s if compute-bound at 7 TFLOP/s.
 
-### 8.3 Sustained clock
+### 8.3 Sustained clock and the matrix-core ceiling
 
-Under the Hy4 workload the GPU holds 1.14-1.19 GHz on AC at 45 W in the
-`balanced` platform profile and never enters its 2.9 GHz level. At that clock
-the matrix-core peak class is about 24 TFLOP/s; [RDNA3-TUNING-GUIDE.md](../RDNA3-TUNING-GUIDE.md)
-quotes 59.4 TFLOP/s at 2.9 GHz. Prefill is 22.4 GFLOP per token, so
-llama.cpp's 247 tok/s is 23% of the available peak and ours 5%. The published
-872-928 tok/s of Gufo and Kyojin would be 82-87% of this host's peak as
-configured. The comparison with llama.cpp is unaffected, because both engines
-ran under the same conditions. Whether to benchmark under the `performance`
-profile is an open decision.
+Package power is capped at 45 W and the clock depends on the workload. Sampled
+through the 2026-11-26 runs, the GPU held a median 1220 MHz during
+hipEngine's prefill and 1710 MHz during llama.cpp's; a register-only WMMA load
+sustains about 2100 MHz. hipEngine's scalar kernels draw more power per clock,
+so the cap holds their clock down. The `performance` platform profile changed
+neither the cap nor the result.
+
+At steady state f16, bf16 and iu8 WMMA all issue at 20-22 T MAC/s, 256 MACs per
+CU per clock, about 40 TFLOP/s for FP16 operands. Int8 is not faster per
+instruction, so the three-plane int8 scheme, the only one of the three that
+meets the KL limits on ordinary prompts, has a ceiling of about 14.7 useful
+TFLOP/s. The dense FP16 WMMA kernel's 7.0 TFLOP/s is 17% of the FP16 ceiling.
+[Evidence](../../benchmarks/results/2026-11-26-gfx1151-hy4-performance-profile-baseline.json).
+
+Prefill is 22.4 GFLOP per token. Against the FP16 ceiling at steady state,
+llama.cpp's 247 tok/s is 14% and ours 3%.
