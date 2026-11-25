@@ -22,6 +22,15 @@ short difference was the [verified final-token near tie](results/2026-11-25-gfx1
 [Per-visit rates and matched cohorts](results/2026-11-25-gfx1151-qwen38-ud-same-build-scoreboard.json)
 · [Earlier prefill experiments](HISTORY.md#qwen38-27b-ud-prefill-experiments-on-radeon-8060s).
 
+Removing the strict pin on the layer-0 Q3_K projection raised 4,096-token
+prefill from **443.06 to 463.61 input tok/s (+4.64% versus the faster
+control)** and 1,290-token budget-three prefill from **365.60 to 378.90 tok/s
+(+3.64%)**. Whole-request rates rose 3.63% and 2.35%. All 18 outputs at
+4,096 tokens matched; budget-three outputs changed at one near-tie at 1,290
+tokens and three at short length. The route passes the 512-token
+teacher-forced gate (mean KL 1.88e-4, 1169/1170 top-1).
+[Gate and bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin.json).
+
 ## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
 
 For one uncached HTTP request with BF16 KV and 128 greedy outputs, the

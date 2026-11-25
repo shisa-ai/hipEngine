@@ -939,17 +939,19 @@ GGUF_IQ_DENSE_VERIFY_POLICY = {
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
                   "gguf_iq2_s", "gguf_iq2_xs")
 }
-# Per-artifact strict pins, keyed by (file_type, artifact preset). UD-Q4_K_M's
-# layers.0.ffn_up is its only Q3_K ffn_up, and it is the slot whose W4A16 hi+lo
-# split reached a 5.3e-2 max-row KL against the incumbent on natural tokenized
-# prompts (one position of the 18-prompt category suite) - above the 5e-2
-# pooled ceiling - so it keeps the strict per-row GEMV in prefill. The decode
-# pins keep the same artifact's IQ3_S population (0.82 ms/token, 4 launches) on
+# Per-artifact decode strict pins, keyed by (file_type, artifact preset). The
+# decode pins keep UD-Q4_K_M's IQ3_S population (0.82 ms/token, 4 launches) on
 # the strict owner: unpinned the family's accumulation-order tail measured
 # 5.19e-2 max, and with three of the four slots pinned, 1.785e-1.
-GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS = {
-    ("MOSTLY_Q4_K_M", "gguf_ud_q4_k_m"): ("layers.0.ffn_up",),
-}
+GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS = {}
+# gfx1151 carries no prefill pin. gfx1100 pinned UD-Q4_K_M's layers.0.ffn_up
+# out of the Q3_K W4A16 route after a 9.4e-2 max row; on this backend's
+# kernels the 18-prompt, 512-token teacher-forced gate measures the unpinned
+# route at pooled mean/p95/p99/max 1.88e-4 / 6.15e-4 / 2.37e-3 / 2.36e-2 with
+# 1169/1170 top-1, inside every calibrated bound. It matches the distance the
+# rest of the shipped IQ routing already keeps from strict (1.99e-4 mean) and
+# sits at the one-BF16-ulp round-off floor (1.48-1.94e-4 mean over three
+# controls). A session may still pin the slot through iq_dense_mmq_session.
 GGUF_IQ_DENSE_DECODE_STRICT_SLOTS = {
     ("MOSTLY_Q4_K_M", "gguf_ud_q4_k_m"): (
         "layers.11.ffn_gate", "layers.14.ffn_down", "layers.15.ffn_down",

@@ -81,13 +81,12 @@ def test_gfx1151_declares_the_same_dense_iq_row_regime_policy(policy_name):
 
 @pytest.mark.parametrize(
     "table_name",
-    ["GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS", "GGUF_IQ_DENSE_DECODE_STRICT_SLOTS"],
+    ["GGUF_IQ_DENSE_DECODE_STRICT_SLOTS"],
 )
 def test_gfx1151_declares_the_same_dense_iq_strict_slot_pins(table_name):
-    """The per-artifact strict pins are a property of the shared arithmetic.
+    """The per-artifact decode strict pins are a property of the shared arithmetic.
 
-    gfx1100 pins UD-Q4_K_M's ``layers.0.ffn_up`` out of the Q3_K W4A16
-    prefill route and its IQ3_S decode slots out of the local32 route because
+    gfx1100 pins UD-Q4_K_M's IQ3_S decode slots out of the local32 route because
     the unpinned routes compounded past the calibrated max-row ceiling. A
     backend that resolves the same kernels and omits the pin runs the
     configuration the pin exists to prevent.
@@ -98,6 +97,20 @@ def test_gfx1151_declares_the_same_dense_iq_strict_slot_pins(table_name):
     assert source, f"{SOURCE} declares no {table_name}"
     assert target == source, f"{TARGET}.{table_name} must match {SOURCE}'s"
     assert PINNED_ARTIFACT in target
+
+
+def test_gfx1151_prefill_declares_no_strict_slot_pins():
+    """UD-Q4_K_M's ``layers.0.ffn_up`` takes the Q3_K W4A16 prefill route here.
+
+    gfx1100 pinned that slot after its tokenized category gate breached the
+    max-row ceiling. On gfx1151 the 18-prompt, 512-token teacher-forced gate
+    measures the unpinned route inside every calibrated bound (pooled
+    mean/p95/p99/max KL 1.88e-4 / 6.15e-4 / 2.37e-3 / 2.36e-2, 1169/1170
+    top-1), at the same distance from strict as the rest of the shipped IQ
+    routing and at the one-ULP round-off floor's mean.
+    """
+
+    assert _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS") == {}
 
 
 def test_gfx1151_prefill_keeps_the_incumbent_variants_outside_cooperative_scope():
@@ -272,27 +285,29 @@ def test_iq4_xs_staged_owner_requires_qualified_shape_and_bounded_scratch():
     assert pick(*args, 256, 5120, 17408) is None
 
 
-def test_gfx1151_prefill_keeps_the_strict_owner_for_the_pinned_slot():
-    """``layers.0.ffn_up`` is the slot the gfx1100 gate pinned. Same kernels,
-    same arithmetic, so gfx1151 must pin it too."""
+def test_gfx1151_prefill_routes_the_formerly_pinned_slot_to_w4a16():
+    """``layers.0.ffn_up`` takes the cooperative W4A16 owner like its siblings.
+
+    The pin mechanism itself stays available: an owning session that names
+    the slot still holds the strict per-row GEMV.
+    """
 
     from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
         iq_dense_mmq_session,
     )
 
-    pinned = tuple(_cap(TARGET, "GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS")[PINNED_ARTIFACT])
-    assert pinned
-    with iq_dense_mmq_session(True, strict_slots=pinned):
-        held = gl._iq_dense_prefill_dispatch(
-            _strict_prefill(), rows=512, in_features=5120, out_features=17408,
-            slot_path=pinned[0],
-        )
+    with iq_dense_mmq_session(True, strict_slots=()):
         routed = gl._iq_dense_prefill_dispatch(
             _strict_prefill(), rows=512, in_features=5120, out_features=17408,
-            slot_path="layers.14.ffn_up",
+            slot_path="layers.0.ffn_up",
         )
-    assert held.key.variant == "prefill_bf16_bf16_out"
+    with iq_dense_mmq_session(True, strict_slots=("layers.0.ffn_up",)):
+        held = gl._iq_dense_prefill_dispatch(
+            _strict_prefill(), rows=512, in_features=5120, out_features=17408,
+            slot_path="layers.0.ffn_up",
+        )
     assert routed.key.variant == "dense_wmma_w4a16_prefill_coop_bf16_bf16_out"
+    assert held.key.variant == "prefill_bf16_bf16_out"
 
 
 # --------------------------------------------------------------------------
@@ -320,7 +335,7 @@ def test_pins_name_real_ud_q4_k_m_slots():
 
     for table_name in ("GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS",
                        "GGUF_IQ_DENSE_DECODE_STRICT_SLOTS"):
-        for slot in _cap(TARGET, table_name)[PINNED_ARTIFACT]:
+        for slot in _cap(TARGET, table_name).get(PINNED_ARTIFACT, ()):
             assert slot in present, f"{table_name} pins absent slot {slot}"
 
 
