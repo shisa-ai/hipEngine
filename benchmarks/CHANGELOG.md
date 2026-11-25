@@ -1,3 +1,5 @@
+- **2026-11-25** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: the exact four-row Q5_K epilogue cuts traced K6144/N5120 projection time from **99.62 to 98.29 ms (−1.33%)** over 748 dispatches versus the faster control trace. All 18 suite outputs and draft counts match; no end-to-end speedup claimed. [Protocol and results](results/2026-11-25-gfx1151-qwen38-ud-q5-verifier-epilogue.json).
+
 - **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: the default 256-row fused Q5 gate/up tile raises 4K HTTP prefill from **347.92 to 358.81 input tok/s (+3.13% versus the faster control)**. All 30 timed responses match the reference, and the ordinary-server trace confirms dispatch. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-dual-prefill.json).
 
 - **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: two-column IQ4_XS tiles for two four-row verifier shapes raise short budget-three HTTP throughput from **20.072 to 20.131 output tok/s (+0.29% versus the faster control)**, with unchanged greedy IDs and draft accounting. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-col2-verifier.json).

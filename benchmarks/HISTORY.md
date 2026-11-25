@@ -9,6 +9,56 @@ the promotion rules in [`docs/BENCHMARK.md`](../docs/BENCHMARK.md).
 The operational scoreboard, platform freshness index, reproduction commands,
 and root README export blocks are in [`benchmarks/README.md`](README.md).
 
+## Qwen3.8 Q5 verifier tiles — Radeon 8060S
+
+Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
+profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
+outputs. Public-library category/heldout comparison with fresh sessions and
+parent/candidate/candidate/parent ordering after a warmup each:
+
+| Q5 wide-shape selection | Mean whole-request suite wall |
+| --- | ---: |
+| Previous selection | 63.453 s |
+| Eight-column tiles at both added wide shapes | 62.700 s |
+
+Wall is **1.19% lower**, every category improves, and output IDs and speculative
+controls match across arms/repeats. The baseline already includes the IQ4 change
+below. [Commands, shape screen and validation](results/2026-11-12-gfx1151-q5-col8/NOTES.md).
+
+## Qwen3.8 IQ4 verifier tile — Radeon 8060S
+
+Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
+profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
+outputs. Public-library ten-category-prompt plus eight-heldout comparison,
+fresh parent/candidate/candidate/parent sessions after a warmup each:
+
+| IQ4 output columns per block | Mean whole-request suite wall |
+| --- | ---: |
+| Eight | 64.804 s |
+| Four | 63.483 s |
+
+Wall is **2.04% lower**, with every category improving and identical output IDs,
+acceptance counts and fallback reasons across arms/repeats. Scalar decode is
+unchanged. [Commands, numerical checks and hardware counters](results/2026-11-12-gfx1151-iq4-col4/NOTES.md).
+
+## Qwen3.8 rollback snapshot batching — Radeon 8060S
+
+Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
+profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
+outputs. Same-resident-session public-library diagnostic over ten category
+prompts plus eight held-outs, loop/batch/batch/loop order after warmup:
+
+| Snapshot execution | Mean suite wall |
+| --- | ---: |
+| Per-state copy loop | 63.790 s |
+| Pointer-table copy | 62.838 s |
+
+Whole-request wall is **1.49% lower**, with matching output IDs and checked
+speculative controls across arms/repeats. Fresh-session comparisons exposed
+acceptance-count variation in both paths and failed control repeatability;
+this result does not establish a fresh-session speedup or resolve that issue.
+[Protocol, failed comparisons, byte checks and commands](results/2026-11-12-gfx1151-snapshot-copy/NOTES.md).
+
 ## PARO October 23 numerical diagnostic — W7900
 
 The October 23 production B1 fast/raw-D24 snapshot reported

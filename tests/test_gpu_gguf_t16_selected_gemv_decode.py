@@ -83,6 +83,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_grouped_rows6_bf16_bf16_out,
+    gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out,
     gguf_q5_k_qmicro_t16_selected_qwen_tile8_gemv_bf16_bf16_out,
     gguf_q5_k_t16_selected_gemv_bf16_bf16_out,
@@ -1781,6 +1782,29 @@ def test_q5_t16_wave_metadata_rowtile_matches_parent_bits(
     expected = _run_dense_single(parent, x, tiles, n, np.uint16, t16_selected_library)
     actual = _run_dense_single(launch, x, tiles, n, np.uint16, t16_selected_library)
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("k,n", [(768, 64), (6144, 5120)])
+def test_q5_t16_parallel_epilogue_matches_packed_parent_bits(k, n, t16_selected_library):
+    rng = np.random.default_rng(3271 + k)
+    x = _f32_to_bf16_u16(rng.normal(0.0, 0.4, (4, k)).astype(np.float32))
+    raw = make_q5_k_weight(n, k)
+    tiles = repack_gguf_q5_k_tile16(raw[None, ...]).tiles
+
+    def parent(*args, **kwargs):
+        gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
+            *args, columns=8, packed=True, **kwargs,
+        )
+
+    expected = _run_dense_single(parent, x, tiles, n, np.uint16, t16_selected_library)
+    actual = _run_dense_single(
+        gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out,
+        x, tiles, n, np.uint16, t16_selected_library,
+    )
+    np.testing.assert_array_equal(actual, expected)
+    if k == 768:
+        reference = gguf_quant_gemv(_bf16_u16_to_f32(x), raw, GGMLQuantizationType.Q5_K)
+        np.testing.assert_allclose(_bf16_u16_to_f32(actual), reference, **_TOL)
 
 
 def test_q5_t16_dense_tile8_matches_production_bits(

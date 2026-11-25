@@ -114,6 +114,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     gguf_q4_k_t16_dense_dual_local32_silu_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out,
+    gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out,
 )
 from hipengine.kernels.registry import (
@@ -1045,7 +1046,12 @@ def _gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out(
     shape = (int(in_features), int(out_features))
     col8 = shape in _capability("_GGUF_Q5_T16_ROWTILE_COL8_SHAPES")
     if single_native_verifier_enabled():
-        packed = _capability("_GGUF_Q5_T16_VERIFIER_WAVE_METADATA").get((rows, *shape))
+        geometry = (rows, *shape)
+        if geometry in _capability("_GGUF_Q5_T16_VERIFIER_PARALLEL_EPILOGUE"):
+            return gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out(
+                x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features, **kwargs,
+            )
+        packed = _capability("_GGUF_Q5_T16_VERIFIER_WAVE_METADATA").get(geometry)
         if packed is not None:
             return gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
                 x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,

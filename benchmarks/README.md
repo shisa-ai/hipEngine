@@ -1,6 +1,6 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-11-22 UTC**
+Last updated: **2026-11-25 UTC**
 
 ## Qwen3.8-27B UD-Q4_K_M prefill — Radeon 8060S desktop
 
@@ -78,6 +78,13 @@ throughput to **20.131 output tok/s (+0.29% versus the faster control at
 20.072)** in a separate short bracket. Generated IDs and draft accounting
 were unchanged. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-col2-verifier.json).
 
+The exact four-row Q5_K epilogue at K6144/N5120 reduced the profiled
+projection time from **99.62 to 98.29 ms (−1.33%)** over 748 dispatches
+in one short budget-three HTTP request, compared with the faster control
+trace. Generated IDs and draft accounting matched across the 18-prompt
+suite. The suite did not establish an end-to-end throughput gain.
+[Protocol and results](results/2026-11-25-gfx1151-qwen38-ud-q5-verifier-epilogue.json).
+
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
 A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),
@@ -139,79 +146,17 @@ controls match across arms/repeats. This is a same-owner diagnostic, not a
 fresh-session or MTP-versus-AR claim.
 [Protocol, commands and validation](results/2026-11-12-gfx1151-nextn-long-graphs/NOTES.md).
 
-## Qwen3.8 Q5 verifier tiles — Radeon 8060S
-
-Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
-profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
-outputs. Public-library category/heldout comparison with fresh sessions and
-parent/candidate/candidate/parent ordering after a warmup each:
-
-| Q5 wide-shape selection | Mean whole-request suite wall |
-| --- | ---: |
-| Previous selection | 63.453 s |
-| Eight-column tiles at both added wide shapes | 62.700 s |
-
-Wall is **1.19% lower**, every category improves, and output IDs and speculative
-controls match across arms/repeats. The baseline already includes the IQ4 change
-below. [Commands, shape screen and validation](results/2026-11-12-gfx1151-q5-col8/NOTES.md).
-
-## Qwen3.8 IQ4 verifier tile — Radeon 8060S
-
-Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
-profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
-outputs. Public-library ten-category-prompt plus eight-heldout comparison,
-fresh parent/candidate/candidate/parent sessions after a warmup each:
-
-| IQ4 output columns per block | Mean whole-request suite wall |
-| --- | ---: |
-| Eight | 64.804 s |
-| Four | 63.483 s |
-
-Wall is **2.04% lower**, with every category improving and identical output IDs,
-acceptance counts and fallback reasons across arms/repeats. Scalar decode is
-unchanged. [Commands, numerical checks and hardware counters](results/2026-11-12-gfx1151-iq4-col4/NOTES.md).
-
-## Qwen3.8 rollback snapshot batching — Radeon 8060S
-
-Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
-profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
-outputs. Same-resident-session public-library diagnostic over ten category
-prompts plus eight held-outs, loop/batch/batch/loop order after warmup:
-
-| Snapshot execution | Mean suite wall |
-| --- | ---: |
-| Per-state copy loop | 63.790 s |
-| Pointer-table copy | 62.838 s |
-
-Whole-request wall is **1.49% lower**, with matching output IDs and checked
-speculative controls across arms/repeats. Fresh-session comparisons exposed
-acceptance-count variation in both paths and failed control repeatability;
-this result does not establish a fresh-session speedup or resolve that issue.
-[Protocol, failed comparisons, byte checks and commands](results/2026-11-12-gfx1151-snapshot-copy/NOTES.md).
+Earlier Q5 and IQ4 verifier tile and snapshot-copy diagnostics are in the
+[benchmark archive](HISTORY.md).
 
 ## Qwen3.8 dense MTP mixed-pair batching — Radeon 8060S
 
-Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**
-(Ryzen AI MAX+ 395), default production profile, BF16 KV, prefix cache off,
-MTP budget 3, one request and 64 greedy outputs. Public-library diagnostic:
-ten category prompts plus eight held-outs, one discarded warmup per fresh
-session, loop/batch/batch/loop order.
-
-| Mixed-pair execution | Mean suite wall | Whole-call throughput |
-| --- | ---: | ---: |
-| Previous per-row loop | 63.339 s | 18.188 tok/s |
-| Single batched launch | 62.701 s | 18.373 tok/s |
-
-Batching reduces whole-request wall by **1.01%**; every category improves.
-All batch/loop outputs, acceptance counts and fallback reasons match, including
-repeats. These rates include prompt processing, not just decode. The baseline
-already differs from true AR on `general_en_explain`; this is an optimization
-comparison against the previous MTP path, not an AR-exactness or quality claim.
-[Commands, samples, numerical checks and public trace](results/2026-11-12-gfx1151-qwen38-mixed-pair-batch/NOTES.md).
-The clean-source ten-prompt server confirmation measures MTP complete-request
-wall **35.478 → 35.156 s (−0.91%)**, with unchanged per-arm IDs and acceptance.
-Both runs still fail the same AR-exact comparison on `general_en_explain`.
-[Server confirmation and remaining dense costs](results/2026-11-12-gfx1151-qwen38-dense-followup/NOTES.md).
+On the Radeon 8060S, batching mixed-pair launches reduced short budget-three
+suite wall time by **1.01%** in the public-library comparison and **0.91%**
+in the ten-prompt HTTP confirmation. Outputs and draft accounting matched
+between arms; the existing plain-decode mismatch remained.
+[Library protocol](results/2026-11-12-gfx1151-qwen38-mixed-pair-batch/NOTES.md) ·
+[HTTP confirmation](results/2026-11-12-gfx1151-qwen38-dense-followup/NOTES.md).
 
 
 ## Muse Glimmer 30B DFlash — Radeon 8060S (gfx1151)

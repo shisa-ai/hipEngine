@@ -1814,6 +1814,25 @@ def test_q5_rowtile_uses_measured_loads_only_in_single_verifier(monkeypatch):
     ]
 
 
+def test_q5_parallel_epilogue_is_scoped_to_four_row_native_ssm_out(monkeypatch):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+
+    calls = []
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out",
+                        lambda *a, **kw: calls.append(("parallel", a[3:], kw["stream"])), raising=False)
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out",
+                        lambda *a, **kw: calls.append("metadata"))
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out",
+                        lambda *a, **kw: calls.append("parent"))
+    launch = gfx1151_backend._gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out
+    launch(1, 2, 3, 4, 6144, 5120)
+    with single_native_verifier_session(True):
+        launch(1, 2, 3, 4, 6144, 5120, stream=42)
+        launch(1, 2, 3, 2, 6144, 5120)
+        launch(1, 2, 3, 4, 17408, 5120)
+    assert calls == ["parent", ("parallel", (4, 6144, 5120), 42), "metadata", "metadata"]
+
+
 def test_iq4_xs_two_columns_only_for_four_row_native_ffn(monkeypatch):
     from hipengine.core.specdec2_scope import single_native_verifier_session
 

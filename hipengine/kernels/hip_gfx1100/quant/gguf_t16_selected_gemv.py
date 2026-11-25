@@ -2322,6 +2322,29 @@ def gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
         raise RuntimeError(f"Q5T16 wave-metadata rowtile failed with HIP status {status}: {rt.error_string(status)}")
 
 
+def gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out(
+    x_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the packed four-row Q5T16 rowtile with one output per epilogue lane."""
+    if rows != 4:
+        raise ValueError("Q5T16 parallel-epilogue rowtile requires rows == 4")
+    _check_dense_q5_t16_shape(rows, in_features, out_features, rowtile=True)
+    _launch_dense_q5_t16(
+        "hipengine_gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out",
+        x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
 def gguf_q5_k_t16_gemv_rowtile_single_wave_bf16_bf16_out(
     x_ptr: int,
     tiles_ptr: int,

@@ -3472,7 +3472,7 @@ void q4_k_t16_dense_rowtile_residual_gemv_kernel(
 enum class Q5RowtileLoads { Parent, WaveMetadata, Packed };
 
 template <typename scalar_t, int ROW_TILE, int TILE_COLS,
-          Q5RowtileLoads LOADS = Q5RowtileLoads::Parent>
+          Q5RowtileLoads LOADS = Q5RowtileLoads::Parent, bool PARALLEL_EPILOGUE = false>
 __global__ __launch_bounds__(128, 2)
 void q5_k_t16_dense_rowtile_gemv_kernel(
     const scalar_t* __restrict__ x,
@@ -3614,7 +3614,21 @@ void q5_k_t16_dense_rowtile_gemv_kernel(
   }
   __syncthreads();
 
-  if (tid == 0) {
+  if constexpr (PARALLEL_EPILOGUE) {
+    static_assert(ROW_TILE == 4 && TILE_COLS == 8, "one output per first-wave lane");
+    // Keep the ordered sum of the four wave partials for each output.
+    if (wave == 0) {
+      const int row = lane / kTileCols;
+      const int local_col = lane % kTileCols;
+      float total = 0.0f;
+#pragma unroll
+      for (int group = 0; group < 4; ++group) {
+        total += xchg[row][group][local_col];
+      }
+      out[static_cast<int64_t>(row) * out_features + out_group * kTileCols + local_col] =
+          float_to_scalar<scalar_t>(total);
+    }
+  } else if (tid == 0) {
     const int64_t out_base = out_group * kTileCols;
 #pragma unroll
     for (int row = 0; row < ROW_TILE; ++row) {
@@ -9127,6 +9141,23 @@ hipengine_gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
         x, tiles, out, rows, in_features, out_features, stream);
   }
   return hipErrorInvalidValue;
+}
+
+extern "C" int
+hipengine_gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out(
+    const void* x, const void* tiles, void* out,
+    int64_t rows, int64_t in_features, int64_t out_features,
+    hipStream_t stream) {
+  if (!x || !tiles || !out || rows != 4 || in_features <= 0 ||
+      in_features % QK_K != 0 || out_features <= 0 || out_features % T16_COLS != 0) {
+    return hipErrorInvalidValue;
+  }
+  hipLaunchKernelGGL(
+      (q5_k_t16_dense_rowtile_gemv_kernel<uint16_t, 4, 8, Q5RowtileLoads::Packed, true>),
+      dim3(static_cast<unsigned int>(out_features / 8)), dim3(128), 0, stream,
+      static_cast<const uint16_t*>(x), static_cast<const uint8_t*>(tiles),
+      static_cast<uint16_t*>(out), in_features, out_features);
+  return hipGetLastError();
 }
 
 extern "C" int

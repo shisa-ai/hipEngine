@@ -1,0 +1,568 @@
+{
+  "schema": 1,
+  "status": "retained_scoped_kernel_win",
+  "performance_claim_scope": "summed GPU dispatch time for the mapped four-row K6144/N5120 Q5_K projection on one short HTTP request; not total verifier time or whole-request throughput",
+  "whole_request_speedup_claim": false,
+  "profile_promotion_claim": false,
+  "source": "47033551d3425bf82ce8f0e588adeb6355d943ad",
+  "tracked_code_and_test_diff_sha256": "c1c112d5d02fc668daa464c81552a9a63a28b2a4e9a37f809c815a782c3c0b41",
+  "host": "gfx1151 / Ryzen AI MAX+ 395 / Radeon 8060S",
+  "model": {
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null,
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97",
+      "size_bytes": 16464440224,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "exists": true,
+      "path_type": "file"
+    }
+  },
+  "power": {
+    "ac": "1",
+    "profile": "performance",
+    "dpm": "auto"
+  },
+  "geometry": {
+    "rows": 4,
+    "k": 6144,
+    "n": 5120,
+    "columns_per_block": 8,
+    "workgroup_threads": 128
+  },
+  "protocol": {
+    "suite": "18 unchanged category and held-out prompts, one uncached request at a time, production BF16 KV, greedy seed 42 with up to 64 output tokens, budget three",
+    "suite_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+    "heldouts_sha256": "8d86154fdb52adf5085dbf278c4097dce78d9510d1a6d04ade29a327560e5280",
+    "commands": {
+      "a1": [
+        "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+        "-m",
+        "hipengine.server",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--quant",
+        "gguf_q4_k_m",
+        "--execution-profile",
+        "production",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18757",
+        "--served-model-name",
+        "qwen38-ud",
+        "--eager-load",
+        "--max-context-tokens",
+        "4352",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "bf16",
+        "--prefix-cache",
+        "off",
+        "--speculative-mtp-serving",
+        "opt_in",
+        "--speculative-candidate-budget",
+        "3"
+      ],
+      "b": [
+        "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+        "/tmp/qwen38-ud-cross.QRilQRCt/nextset13_candidate_server.py",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--quant",
+        "gguf_q4_k_m",
+        "--execution-profile",
+        "production",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18757",
+        "--served-model-name",
+        "qwen38-ud",
+        "--eager-load",
+        "--max-context-tokens",
+        "4352",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "bf16",
+        "--prefix-cache",
+        "off",
+        "--speculative-mtp-serving",
+        "opt_in",
+        "--speculative-candidate-budget",
+        "3"
+      ],
+      "a2": [
+        "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+        "-m",
+        "hipengine.server",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--quant",
+        "gguf_q4_k_m",
+        "--execution-profile",
+        "production",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18757",
+        "--served-model-name",
+        "qwen38-ud",
+        "--eager-load",
+        "--max-context-tokens",
+        "4352",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "bf16",
+        "--prefix-cache",
+        "off",
+        "--speculative-mtp-serving",
+        "opt_in",
+        "--speculative-candidate-budget",
+        "3"
+      ],
+      "integrated": [
+        "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+        "-m",
+        "hipengine.server",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--quant",
+        "gguf_q4_k_m",
+        "--execution-profile",
+        "production",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18753",
+        "--served-model-name",
+        "qwen38-ud",
+        "--eager-load",
+        "--max-context-tokens",
+        "4352",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "bf16",
+        "--prefix-cache",
+        "off",
+        "--speculative-mtp-serving",
+        "opt_in",
+        "--speculative-candidate-budget",
+        "3"
+      ]
+    },
+    "run_scripts": [
+      "nextset13_run.sh",
+      "nextset13_bracket.sh",
+      "nextset13_integrated.sh"
+    ]
+  },
+  "validation": {
+    "backend_unit_tests_passed": 157,
+    "focused_gpu_tests_passed": 26,
+    "matching_http_cases_per_arm": 18,
+    "fixed_replay_matches_parent": true
+  },
+  "launcher_census": [
+    {
+      "rows": 4,
+      "k": 6144,
+      "n": 5120,
+      "columns": 8,
+      "packed": true,
+      "on_stream": true,
+      "submissions": 132
+    }
+  ],
+  "leaf_screen": [
+    {
+      "tensor": "blk.0.ssm_out.weight",
+      "seed": 331,
+      "median_us": {
+        "parent": 83.18693687518439,
+        "parallel": 82.55368719498315
+      },
+      "different_bf16_bits": 0
+    },
+    {
+      "tensor": "blk.0.ssm_out.weight",
+      "seed": 332,
+      "median_us": {
+        "parent": 83.47954352696736,
+        "parallel": 82.79491464296977
+      },
+      "different_bf16_bits": 0
+    },
+    {
+      "tensor": "blk.40.ssm_out.weight",
+      "seed": 333,
+      "median_us": {
+        "parent": 83.34279308716457,
+        "parallel": 82.997997601827
+      },
+      "different_bf16_bits": 0
+    },
+    {
+      "tensor": "blk.40.ssm_out.weight",
+      "seed": 334,
+      "median_us": {
+        "parent": 83.5999995470047,
+        "parallel": 82.62231200933456
+      },
+      "different_bf16_bits": 0
+    },
+    {
+      "tensor": "blk.63.attn_output.weight",
+      "seed": 335,
+      "median_us": {
+        "parent": 83.42510461807251,
+        "parallel": 82.92708297570546
+      },
+      "different_bf16_bits": 0
+    },
+    {
+      "tensor": "blk.63.attn_output.weight",
+      "seed": 336,
+      "median_us": {
+        "parent": 83.45308403174081,
+        "parallel": 83.30529183149338
+      },
+      "different_bf16_bits": 0
+    }
+  ],
+  "substitution_suite": {
+    "a1": {
+      "wall_tok_s": 20.766434415476017,
+      "post_prefill_transitions_s": 22.842350522325592,
+      "cycles": 391,
+      "accepted": 683,
+      "drafted": 1156,
+      "acceptance": 0.5908304498269896,
+      "source": "47033551d3425bf82ce8f0e588adeb6355d943ad",
+      "manifest_sha256": "b831a2650bda243b526c0a035328d90d489a386fb7093c9c86656fed7b9ad81f"
+    },
+    "b": {
+      "wall_tok_s": 20.83788707583116,
+      "post_prefill_transitions_s": 22.892306992498664,
+      "cycles": 391,
+      "accepted": 683,
+      "drafted": 1156,
+      "acceptance": 0.5908304498269896,
+      "source": "47033551d3425bf82ce8f0e588adeb6355d943ad",
+      "manifest_sha256": "16db6037b4b6a0dad28d2e8a3051f0b9d4d2f0250d3fe6f105c9cad2b6d0279b"
+    },
+    "a2": {
+      "wall_tok_s": 20.804224503379405,
+      "post_prefill_transitions_s": 22.886494779121783,
+      "cycles": 391,
+      "accepted": 683,
+      "drafted": 1156,
+      "acceptance": 0.5908304498269896,
+      "source": "47033551d3425bf82ce8f0e588adeb6355d943ad",
+      "manifest_sha256": "f92da4baba331b07296389ccb21b1b4332d568ef4554022caa9064236fed6965"
+    }
+  },
+  "substitution_trace": {
+    "a1": {
+      "cycles": 18,
+      "graph_cycles": 17,
+      "target_median_b3_ms": 115.865184,
+      "grid_81920_by_symbol": {
+        "packed_parent_grid": {
+          "count": 748,
+          "median_us": 135.074,
+          "total_ms": 100.01725
+        }
+      },
+      "kernel_names": [
+        "void (anonymous namespace)::q5_k_t16_dense_rowtile_gemv_kernel<unsigned short, 4, 8, ((anonymous namespace)::Q5RowtileLoads)2>(unsigned short const*, unsigned char const*, unsigned short*, long, long)"
+      ],
+      "source": "47033551d3425bf82ce8f0e588adeb6355d943ad",
+      "trace_exit": 1,
+      "trace_sha256": {
+        "trace_kernel_trace.csv": "cb44819f0d16def6f42873697e892064fd4d494c2bb167e0ae7cd301421fddc4"
+      }
+    },
+    "b": {
+      "cycles": 18,
+      "graph_cycles": 17,
+      "target_median_b3_ms": 115.644365,
+      "grid_81920_by_symbol": {
+        "candidate": {
+          "count": 748,
+          "median_us": 132.4885,
+          "total_ms": 98.083371
+        }
+      },
+      "kernel_names": [
+        "void (anonymous namespace)::nextset_q5_epilogue_kernel<unsigned short, 4, 8, ((anonymous namespace)::Q5RowtileLoads)2>(unsigned short const*, unsigned char const*, unsigned short*, long, long)"
+      ],
+      "source": "47033551d3425bf82ce8f0e588adeb6355d943ad",
+      "trace_exit": 1,
+      "trace_sha256": {
+        "trace_kernel_trace.csv": "0bdf0eb95e0f3ee9e2074bc6f6ad797c18cb3dcd17fa1db5a53005641020a67a"
+      }
+    },
+    "a2": {
+      "cycles": 18,
+      "graph_cycles": 17,
+      "target_median_b3_ms": 115.708668,
+      "grid_81920_by_symbol": {
+        "packed_parent_grid": {
+          "count": 748,
+          "median_us": 134.993,
+          "total_ms": 99.61957799999999
+        }
+      },
+      "kernel_names": [
+        "void (anonymous namespace)::q5_k_t16_dense_rowtile_gemv_kernel<unsigned short, 4, 8, ((anonymous namespace)::Q5RowtileLoads)2>(unsigned short const*, unsigned char const*, unsigned short*, long, long)"
+      ],
+      "source": "47033551d3425bf82ce8f0e588adeb6355d943ad",
+      "trace_exit": 1,
+      "trace_sha256": {
+        "trace_kernel_trace.csv": "2904ab6de0414e48aa30018153e6dd32c13b483db148d07d7387ab705c18829e"
+      }
+    }
+  },
+  "fixed_proposal_replay": {
+    "a1": {
+      "input_ids": [
+        71093,
+        12305,
+        198,
+        727
+      ],
+      "prompt_sha256": "6b96d3ed13ffce93534436a8dfb42d4f8bb609338b0074c5a243a06b73946e7e",
+      "manifest_sha256": "9e1b11fb29ae8cb267850c7a754cfdc3cb6200f466b411ff02cafae363a7574c",
+      "modes": [
+        {
+          "graph": false,
+          "samples_ms": [
+            126.68786,
+            126.086742,
+            125.771971,
+            125.773344,
+            125.807398,
+            126.210424,
+            125.36035,
+            125.496254,
+            125.430511,
+            125.769497,
+            125.652938
+          ],
+          "median_ms": 125.771971,
+          "launcher_calls": 495
+        },
+        {
+          "graph": true,
+          "samples_ms": [
+            101.915913,
+            101.937844,
+            101.819162,
+            101.70101,
+            101.794596,
+            101.680522,
+            102.10623,
+            101.755863,
+            101.603677,
+            101.857123,
+            101.717281
+          ],
+          "median_ms": 101.794596,
+          "launcher_calls": 44
+        }
+      ]
+    },
+    "b": {
+      "input_ids": [
+        71093,
+        12305,
+        198,
+        727
+      ],
+      "prompt_sha256": "6b96d3ed13ffce93534436a8dfb42d4f8bb609338b0074c5a243a06b73946e7e",
+      "manifest_sha256": "0271173ef34f884ccbdaa3b38b588326614677e8d73254cff1a6e37bc4f79d2e",
+      "modes": [
+        {
+          "graph": false,
+          "samples_ms": [
+            126.145085,
+            125.991926,
+            125.807281,
+            125.295179,
+            125.216442,
+            125.856433,
+            125.514391,
+            125.622734,
+            125.3537,
+            125.401499,
+            126.367983
+          ],
+          "median_ms": 125.622734,
+          "launcher_calls": 495
+        },
+        {
+          "graph": true,
+          "samples_ms": [
+            101.663762,
+            101.73735,
+            101.685673,
+            101.738602,
+            101.748291,
+            101.545921,
+            101.605974,
+            101.732451,
+            102.23777,
+            105.379293,
+            101.729345
+          ],
+          "median_ms": 101.732451,
+          "launcher_calls": 44
+        }
+      ]
+    },
+    "a2": {
+      "input_ids": [
+        71093,
+        12305,
+        198,
+        727
+      ],
+      "prompt_sha256": "6b96d3ed13ffce93534436a8dfb42d4f8bb609338b0074c5a243a06b73946e7e",
+      "manifest_sha256": "dbfdf40fbb3f73af975dbfc6feee65730b4a7111ad5c916bc501487f476740a7",
+      "modes": [
+        {
+          "graph": false,
+          "samples_ms": [
+            125.787005,
+            125.63018,
+            125.428382,
+            125.455002,
+            125.382907,
+            125.568725,
+            125.659396,
+            125.7732,
+            126.339742,
+            126.407178,
+            125.643496
+          ],
+          "median_ms": 125.643496,
+          "launcher_calls": 495
+        },
+        {
+          "graph": true,
+          "samples_ms": [
+            101.871794,
+            101.872345,
+            101.825718,
+            101.806442,
+            101.994495,
+            101.722765,
+            102.305919,
+            101.660538,
+            101.851717,
+            101.74135,
+            101.926357
+          ],
+          "median_ms": 101.851717,
+          "launcher_calls": 44
+        }
+      ]
+    }
+  },
+  "integrated_suite": {
+    "cases": 18,
+    "matches_against_parent": 18,
+    "accepted": 683,
+    "drafted": 1156,
+    "cycles": 391,
+    "wall_tok_s": 20.75319599167595,
+    "visit_sha256": "2f19618caa9682fa778dc9347e5d82e62a22aaa3664ca1e28ddbc3e80aec13a9"
+  },
+  "integrated_trace": {
+    "command": [
+      "/home/lhl/miniforge3/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+      "--disable-signal-handlers",
+      "true",
+      "--kernel-trace",
+      "--output-format",
+      "csv",
+      "-d",
+      "/tmp/qwen38-ud-cross.QRilQRCt/profiles/nextset13-integrated-code_merge_intervals-nextset13",
+      "-o",
+      "trace",
+      "--",
+      "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+      "-m",
+      "hipengine.server",
+      "--model",
+      "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "--backend",
+      "hip_gfx1151",
+      "--quant",
+      "gguf_q4_k_m",
+      "--execution-profile",
+      "production",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18757",
+      "--served-model-name",
+      "qwen38-ud",
+      "--eager-load",
+      "--max-context-tokens",
+      "4352",
+      "--max-active-requests",
+      "1",
+      "--kv-storage",
+      "bf16",
+      "--prefix-cache",
+      "off",
+      "--speculative-mtp-serving",
+      "opt_in",
+      "--speculative-candidate-budget",
+      "3"
+    ],
+    "case": "code_merge_intervals",
+    "exit": 1,
+    "kernel_name": "void (anonymous namespace)::q5_k_t16_dense_rowtile_gemv_kernel<unsigned short, 4, 8, ((anonymous namespace)::Q5RowtileLoads)2, true>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+    "count": 748,
+    "median_us": 133.05,
+    "total_ms": 98.29310799999999,
+    "trace_sha256": {
+      "trace_kernel_trace.csv": "3ff25b6dad848c2ccf595d6e9e102bc1c991fc6e353601f121a0b7698f80367d"
+    },
+    "profile_sha256": "ec047721c4ca78672eaaafb2fc4dcf62c9d7f9a786ac303244bc4d6223763a16"
+  },
+  "integrated_trace_percent_change_vs_faster_control": -1.331535453804067,
+  "trace_shutdown_note": "The profiler exited 1 on Uvicorn signal-handler restoration after both HTTP requests completed; only dispatches within the completed request window were used.",
+  "local_capture_root": "/tmp/qwen38-ud-cross.QRilQRCt",
+  "local_input_sha256": {
+    "nextset13_run.sh": "a155efc629c0b88d181c3804bfe100a1f74023e22bb274c8b5865d5b04189ae3",
+    "nextset13_bracket.sh": "723afa061f2ceb92bc58482989e2d19f26f48169989fab3328978cf5a0e33217",
+    "nextset13_integrated.sh": "54c07e0ff74ac78bc587cd93d2d7f8c4b122a08763468fe33661af49c1bbb393",
+    "nextset13-audit.json": "914e06667bd7a21b44aa8ce69a06312a49d70d9a9bb59b3eff88c124d055af3c",
+    "nextset13-integrated-audit.json": "7bdcbecebfb0ad53271e7650e16b86d30b3215c715eaf30e406cdbb05ca1baaa",
+    "nextset13-q5-leaf.json": "64d1c5d4a5d40d1b2a84d709896bf62e41def52d84d105dc18d57f1da05d0096",
+    "nextset13-q5-census-retry/run.json": "aa7fdc26a10283745cce5cc9164539cab82155d5bc65fc48e28605c97f2df44e",
+    "nextset_q5_epilogue.hip": "023cb3ddcc666f2ccdf776b0f9d4798ba24c0195b32d18c638d60e6695ff22cb"
+  }
+}

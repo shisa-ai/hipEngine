@@ -1018,6 +1018,7 @@ _GGUF_Q5_T16_ROWTILE_COL8_SHAPES = frozenset(
 )
 # (rows, K, N) -> whether to combine the quant-byte loads. Only the
 # single-request native target uses these exact four-wave specializations.
+_GGUF_Q5_T16_VERIFIER_PARALLEL_EPILOGUE = frozenset({(4, 6_144, 5_120)})
 _GGUF_Q5_T16_VERIFIER_WAVE_METADATA = {
     (2, 5_120, 1_024): False,
     (2, 5_120, 6_144): False,

@@ -308,10 +308,11 @@ WG128 implementation separately registered from
 `t16_gemv_rowtile_single_wave_bf16_bf16_out`. Grouped/direct parity comparisons
 use the four-wave reference. On gfx1151, the rowtile wrapper keeps its
 shape-based col4/col8 selection and can use wave-uniform metadata or packed
-quant loads for two- and four-row native single-request verification. Other
-calls use the incumbent loads. All four-wave variants preserve accumulation
-and reduction order; the separate single-wave capability does not rebind
-this reference.
+quant loads for two- and four-row native single-request verification. For
+four rows at K6144/N5120, the packed variant assigns one output per lane in
+the first wave for the final sum and store. Other calls use their respective
+incumbent. All four-wave variants preserve accumulation and reduction order;
+the separate single-wave capability does not rebind this reference.
 
 ### Laguna
 
