@@ -205,6 +205,10 @@ class Hy4Weights:
         self._pair_rows = (resolve(backend=backend, layer=pair_key.layer, quant=pair_key.quant,
                                    variant=pair_key.variant)
                            if Q.Q4_K in self._selected and is_registered(pair_key) else None)
+        grouped_key = KernelKey(backend, "linear", "gguf_q4_k", "grouped_i8_wmma_prefill_f32_f32")
+        self._expert_grouped_i8 = (resolve(backend=backend, layer=grouped_key.layer, quant=grouped_key.quant,
+                                           variant=grouped_key.variant)
+                                   if self._pair_rows is not None and is_registered(grouped_key) else None)
         self._max_selected = max(max_heads, cfg.top_k) * HY4_PREFILL_ROWS
         selected_bytes = 8 * self._max_selected if self._selected else 0
         if self._pair_rows is not None:
@@ -246,6 +250,10 @@ class Hy4Weights:
                 from hipengine.kernels.hip_gfx1151.hy4_routed_sum import build_hy4_routed_sum
 
                 self._routed_sum_library = build_hy4_routed_sum()
+            if self._expert_grouped_i8 is not None:
+                from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import build_hy4_expert_i8
+
+                self._expert_i8_library = build_hy4_expert_i8()
         try:
             with ExitStack() as files:
                 fd_by_path = {}

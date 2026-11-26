@@ -40,12 +40,19 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
 from hipengine.quant.gguf import GGMLQuantizationType as Q
 from hipengine.runtime.hy4_attention import _pinned_stage, strided_attention
 from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _expert_pair_map
+from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
+from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
 
 _ALIGN = 256
 _COPY_BYTES = 8 << 20
 # Staging slots that may be in flight before the stream sync at the end of a step.
 _ROW_SLOTS, _ROW_SLOT_BYTES = 8, 256 << 10
 _SMALL_SLOTS, _SMALL_SLOT_BYTES = 64, 1024
+# Prefill chunks below this many rows keep the pair-rows expert path. Measured on
+# whole prompts of 24 and 32 tokens the grouped path takes 0.96x and 1.03x the
+# pair-rows time, and it pulls ahead from there (1.23x at 64, 1.68x at 256 and
+# 512). Evidence: benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json.
+_GROUPED_MIN_ROWS = 32
 
 _LAYER_CONSTANTS = (
     "attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight",
@@ -209,6 +216,25 @@ class Hy4DeviceSession:
         other_bytes = {
             "ids": routes * 8, "pairs": routes * 12, "eng_token": rows * 4, "tokens": rows * 4,
         }
+        self._expert_rows_max = 0
+        if self.w._expert_grouped_i8 is not None:
+            # Scratch for the grouped expert path: tiles of 16 compact rows, at
+            # most routes // 16 + experts of them per chunk. A chunk that needs
+            # more keeps the pair-rows path.
+            self._expert_tiles_max = routes // EXPERT_TILE + c.experts + 2
+            self._expert_rows_max = (self._expert_tiles_max + 1 & ~1) * EXPERT_TILE
+            width = max(c.latent, c.expert_ff)
+            rmax, blocks = self._expert_rows_max, c.latent // 32
+            float_bytes.update({
+                "eg_c": rmax * c.expert_ff, "eu_c": rmax * c.expert_ff, "act_c": rmax * c.expert_ff,
+                "exp_da": rmax * blocks * EXPERT_I8_PLANES, "exp_xs": rmax * blocks,
+            })
+            other_bytes.update({
+                "exp_planes": EXPERT_I8_PLANES * rmax * width,
+                "exp_te": self._expert_tiles_max * 4, "exp_tr": self._expert_tiles_max * 4,
+                "exp_tc": self._expert_tiles_max * 4,
+                "exp_rr": rmax * 4, "exp_rs": rmax * 4, "exp_rm": rmax * 4,
+            })
         plan, total = [], 0
         for group, item_size in ((float_bytes, 4), (other_bytes, 1)):
             for name, size in group.items():
@@ -481,6 +507,39 @@ class Hy4DeviceSession:
         # The router already wrote these int64 routes into the index buffer.
         return w._selected_launch(qtype, n), {}
 
+    def _experts_grouped(self, layer, ids, gate_ptr, up_ptr, down_ptr, n, k):
+        """Run one mixture layer's routed experts through the grouped int8 path.
+
+        Returns ``False`` (and does nothing) when the chunk needs more tiles than
+        the session holds, so the caller keeps the pair-rows path. Output lands
+        in ``down`` in route order, ready for the ordered weighted sum.
+        """
+        c, w, buf, runtime = self.cfg, self.w, self._buf, self.runtime
+        plan = expert_tile_plan(ids, max_tiles=self._expert_tiles_max)
+        if plan is None:
+            return False
+        library = w._expert_i8_library
+        gemm, stage = w._expert_grouped_i8, hy4_expert_stage_i8
+        for name, key in (("exp_te", "tile_expert"), ("exp_tr", "tile_row0"), ("exp_tc", "tile_cnt"),
+                          ("exp_rr", "row_route"), ("exp_rs", "row_src"), ("exp_rm", "rowmask")):
+            self._stage(plan[key], buf[name], wide=True)
+        rows, tiles = plan["rows"], plan["tiles"]
+        planes, da, xs = buf["exp_planes"], buf["exp_da"], buf["exp_xs"]
+        te, tr, tc = buf["exp_te"], buf["exp_tr"], buf["exp_tc"]
+        stage(buf["z"], buf["exp_rs"], buf["exp_rm"], planes, da, xs, rows, k, EXPERT_I8_PLANES,
+              runtime=runtime, library=library)
+        gemm(planes, da, xs, gate_ptr, te, tr, tc, None, buf["eg_c"], rows, n, k, tiles, EXPERT_I8_PLANES,
+             runtime=runtime, library=library)
+        gemm(planes, da, xs, up_ptr, te, tr, tc, None, buf["eu_c"], rows, n, k, tiles, EXPERT_I8_PLANES,
+             runtime=runtime, library=library)
+        hy4_swiglu(buf["eg_c"], buf["eu_c"], buf["act_c"], rows * n, c.clamps[layer], runtime=runtime)
+        stage(buf["act_c"], None, buf["exp_rm"], planes, da, xs, rows, n, EXPERT_I8_PLANES,
+              runtime=runtime, library=library)
+        # down: scatter compact rows back to route order
+        gemm(planes, da, xs, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, EXPERT_I8_PLANES,
+             runtime=runtime, library=library)
+        return True
+
     def _feedforward(self, i, count, decode):
         c, w, buf, runtime = self.cfg, self.w, self._buf, self.runtime
         hidden, p = c.hidden, f"blk.{i}."
@@ -506,6 +565,7 @@ class Hy4DeviceSession:
             experts, n, k = gate_shape
             routes = count * c.top_k
             if decode:
+                grouped = False
                 # Routes are already staged as int64 [top_k]; nothing crosses to the host.
                 launch = self._decode_launch(gate_q, n)
                 gate_opts = down_opts = {}
@@ -515,22 +575,28 @@ class Hy4DeviceSession:
                 runtime.stream_synchronize(0)
                 ids = np.empty(routes, dtype=np.int64)
                 runtime.memcpy(ids.ctypes.data, buf["ids"], ids.nbytes, MemcpyKind.DEVICE_TO_HOST)
-                launch, gate_opts = self._stage_routes(gate_q, n, ids.reshape(count, c.top_k))
-                gate_indices = buf["pairs"] if gate_opts else buf["ids"]
-                if gate_opts:
-                    down_launch, down_opts = launch, gate_opts
-                    down_indices = buf["pairs"]
-                else:
-                    down_launch, down_opts = launch, {}
-                    down_indices = buf["ids"]
-            for out, ptr in ((buf["eg"], gate_ptr), (buf["eu"], up_ptr)):
-                launch(buf["z"], gate_indices, ptr, out, count, routes, experts, k, n, runtime=runtime,
-                       library=self._library(gate_q), **gate_opts)
-            hy4_swiglu(buf["eg"], buf["eu"], buf["act"], routes * n, c.clamps[i], runtime=runtime)
-            if decode:
-                down_launch, down_opts, down_indices = self._decode_launch(down_q, n), {}, buf["ids"]
-            down_launch(buf["act"], down_indices, down_ptr, buf["down"], routes, routes, experts, n, n,
-                        runtime=runtime, library=self._library(down_q), **down_opts)
+                grouped = (
+                    w._expert_grouped_i8 is not None and count >= _GROUPED_MIN_ROWS
+                    and self._experts_grouped(i, ids.reshape(count, c.top_k), gate_ptr, up_ptr, down_ptr, n, k)
+                )
+                if not grouped:
+                    launch, gate_opts = self._stage_routes(gate_q, n, ids.reshape(count, c.top_k))
+                    gate_indices = buf["pairs"] if gate_opts else buf["ids"]
+                    if gate_opts:
+                        down_launch, down_opts = launch, gate_opts
+                        down_indices = buf["pairs"]
+                    else:
+                        down_launch, down_opts = launch, {}
+                        down_indices = buf["ids"]
+            if not grouped:
+                for out, ptr in ((buf["eg"], gate_ptr), (buf["eu"], up_ptr)):
+                    launch(buf["z"], gate_indices, ptr, out, count, routes, experts, k, n, runtime=runtime,
+                           library=self._library(gate_q), **gate_opts)
+                hy4_swiglu(buf["eg"], buf["eu"], buf["act"], routes * n, c.clamps[i], runtime=runtime)
+                if decode:
+                    down_launch, down_opts, down_indices = self._decode_launch(down_q, n), {}, buf["ids"]
+                down_launch(buf["act"], down_indices, down_ptr, buf["down"], routes, routes, experts, n, n,
+                            runtime=runtime, library=self._library(down_q), **down_opts)
             w._routed_sum(buf["down"], buf["route_w"], buf["sum"], count, c.top_k, n, runtime=runtime,
                           library=w._routed_sum_library)
             self._dense(p + "ffn_routed_up.weight", buf["sum"], buf["routed"], count)

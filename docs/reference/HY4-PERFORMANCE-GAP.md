@@ -15,14 +15,16 @@ of hipEngine's traced prefill kernel time; Python gaps cannot explain this gap.
 Runtime revision: `0274eb7dacf17d6887990231b7a9d54d1c77732f`.
 No runtime changes were made for this analysis.
 
-Since that revision the dense Q8_0 default changed (commit `9936c6ec4`).
-With it, re-measured on 2026-11-26 under the `performance` platform profile,
-the same p512 requests prefill at 53.15-53.76 tok/s against llama.cpp's
-243.96-249.87 and finish in 11.87-11.99 s against llama.cpp's 4.97-5.07 s;
-decode is 13.58-13.62 against 10.75-11.06 tok/s
-([baseline](../../benchmarks/results/2026-11-26-gfx1151-hy4-performance-profile-baseline.json)).
-[Section 8](#8-dense-default-audit-and-prefill-budget-2026-11-25) audits that
-default and gives the current budget; sections 1-7 describe the earlier revision.
+Since that revision two defaults changed: the dense Q8_0 projections
+(commit `9936c6ec4`) and, on 2026-11-26, the routed experts of prefill chunks
+of 32 or more rows. Re-measured that day under the `performance` platform
+profile, the same p512 requests prefill at 88.35-91.34 tok/s against
+llama.cpp's 243.96-249.87 and finish in 7.95-8.13 s against llama.cpp's
+4.97-5.07 s; decode is 13.60-13.69 against 10.75-11.06 tok/s
+([experts](../../benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json),
+[baseline](../../benchmarks/results/2026-11-26-gfx1151-hy4-performance-profile-baseline.json)).
+[Section 8](#8-dense-default-audit-and-prefill-budget-2026-11-25) audits the
+dense default and gives the budget; sections 1-7 describe the earlier revision.
 
 ## 1. What the comparison establishes
 
@@ -301,3 +303,26 @@ TFLOP/s. The dense FP16 WMMA kernel's 7.0 TFLOP/s is 17% of the FP16 ceiling.
 
 Prefill is 22.4 GFLOP per token. Against the FP16 ceiling at steady state,
 llama.cpp's 247 tok/s is 14% and ours 3%.
+
+### 8.4 Grouped expert prefill (2026-11-26)
+
+Prefill chunks of 32 or more rows now run the routed experts through a grouped
+int8 WMMA kernel, `hipengine/kernels/hip_gfx1151/hy4_expert_i8.{hip,py}`:
+tiles of 16 rows of one expert, Q4_K nibbles as the exact int8 weights,
+activations split into three int8 planes. Per layer-chunk it takes 30-32 ms
+against 71.8 ms on the pair-rows path. On whole prompts the new path takes
+1.03x the old time at 32 tokens, 1.23x at 64, 1.47x at 128 and 1.68x at 256
+and 512. On the public route, 3 repeats x 4 prompts, prefill is
+88.35-91.34 tok/s and the request wall 7.95-8.13 s, with output ids identical
+to the pair-rows build: 2.73x behind llama.cpp in prefill and 1.60x slower on
+the request wall.
+
+On the 640-row teacher-forced probe the path gives top-1 99.84% with one flip;
+nine of ten prompts meet every limit, and `mixed_ja_en_review` fails mean and
+max as it does for every non-bit-identical arithmetic
+([evidence](../../benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json)).
+
+After the change a 512-token prefill takes about 5.6 s, of which the expert
+family is about 2.5 s (82 layer-chunks at 30-32 ms). The other families are as
+in section 8.2, and every family at 7.0 TFLOP/s remains the condition for
+parity with llama.cpp.
