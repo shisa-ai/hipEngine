@@ -2032,11 +2032,16 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     # Grouped expert projection on raw Q4_K with exact int8 weights: tiles of 16
     # rows of one expert on the int8 WMMA unit. Hy4DeviceSession composes it
     # with ``hy4_expert_stage_i8`` from the same module.
-    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_expert_gemm_q4k_i8
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_expert_gemm_q4k_i8, hy4_expert_gemm_q8_i8
 
     grouped_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "grouped_i8_wmma_prefill_f32_f32")
     if replace or not is_registered(grouped_key):
         register(grouped_key, hy4_expert_gemm_q4k_i8, replace=replace)
+
+    # Per-head Q8_0 projections on the same tiling (expert = head).
+    grouped_q8_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
+    if replace or not is_registered(grouped_q8_key):
+        register(grouped_q8_key, hy4_expert_gemm_q8_i8, replace=replace)
 
     # LDS-staged f32 dense Q8_0 tile. A production-gate candidate, not a default:
     # it is measured 1.23x to 2.22x faster than the exact coltile leaf across all

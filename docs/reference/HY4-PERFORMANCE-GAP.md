@@ -15,13 +15,14 @@ of hipEngine's traced prefill kernel time; Python gaps cannot explain this gap.
 Runtime revision: `0274eb7dacf17d6887990231b7a9d54d1c77732f`.
 No runtime changes were made for this analysis.
 
-Since that revision two defaults changed: the dense Q8_0 projections
-(commit `9936c6ec4`) and, on 2026-11-26, the routed experts of prefill chunks
-of 32 or more rows. Re-measured that day under the `performance` platform
-profile, the same p512 requests prefill at 88.35-91.34 tok/s against
-llama.cpp's 243.96-249.87 and finish in 7.95-8.13 s against llama.cpp's
-4.97-5.07 s; decode is 13.60-13.69 against 10.75-11.06 tok/s
+Since that revision three defaults changed: the dense Q8_0 projections
+(commit `9936c6ec4`) and, on 2026-11-26, the routed experts and the per-head
+projections of prefill chunks of 32 or more rows. Re-measured that day under the
+`performance` platform profile, the same p512 requests prefill at
+105.38-110.10 tok/s against llama.cpp's 243.96-249.87 and finish in 6.99-7.20 s
+against llama.cpp's 4.97-5.07 s; decode is 13.65-13.68 against 10.75-11.06 tok/s
 ([experts](../../benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json),
+[heads](../../benchmarks/results/2026-11-26-gfx1151-hy4-grouped-head-prefill.json),
 [baseline](../../benchmarks/results/2026-11-26-gfx1151-hy4-performance-profile-baseline.json)).
 [Section 8](#8-dense-default-audit-and-prefill-budget-2026-11-25) audits the
 dense default and gives the budget; sections 1-7 describe the earlier revision.
@@ -326,3 +327,24 @@ After the change a 512-token prefill takes about 5.6 s, of which the expert
 family is about 2.5 s (82 layer-chunks at 30-32 ms). The other families are as
 in section 8.2, and every family at 7.0 TFLOP/s remains the condition for
 parity with llama.cpp.
+
+### 8.5 Grouped per-head projections (2026-11-26)
+
+The per-head key and value projections of prefill chunks of 32 or more rows
+run through the same grouped kernel with expert = head and raw Q8_0 weights.
+On whole prompts the path takes 1.11x the scalar time at 32 tokens and
+1.12-1.20x from 48 to 512, with the final top-1 identical at every length
+measured. On the public route, 3 repeats x 4 prompts, prefill is
+105.38-110.10 tok/s and the request wall 6.99-7.20 s, with output ids
+identical to the morning build: 2.28x behind llama.cpp in prefill and 1.41x
+slower on the request wall, 1.25x ahead in decode.
+
+On the 640-row teacher-forced probe the path gives top-1 99.69% with two
+flips, both on `mixed_ja_en_review`; nine of ten prompts keep the greedy chain
+and meet every limit
+([evidence](../../benchmarks/results/2026-11-26-gfx1151-hy4-grouped-head-prefill.json)).
+
+A 512-token prefill now takes about 4.7 s. The two grouped families are
+bound by per-block scalar work and load latency rather than the WMMA unit;
+the dense Q8_0 projections (about 1.3 s) and the FP32 rocBLAS attention
+products (about 0.66 s) are the remaining families of section 8.2.

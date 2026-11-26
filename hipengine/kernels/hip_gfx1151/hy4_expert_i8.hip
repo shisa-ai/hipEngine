@@ -75,9 +75,9 @@ __device__ __inline__ void scale_min_k4(int j, i32x4 hdr, int& d, int& m) {
 // da [row][block][plane], xsum [row][block].
 // ---------------------------------------------------------------------------
 __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const int* __restrict__ row_map,
-                                            const int* __restrict__ rowmask, int8_t* __restrict__ planes,
-                                            float* __restrict__ da, float* __restrict__ xsum, int k, int nb,
-                                            int planes_n) {
+                                            const int* __restrict__ rowmask, const int* __restrict__ col_map,
+                                            int8_t* __restrict__ planes, float* __restrict__ da,
+                                            float* __restrict__ xsum, int k, int pitch, int nb, int planes_n) {
   const int row = blockIdx.x;
   const int b = blockIdx.y * blockDim.x + threadIdx.x;
   if (b >= nb) return;
@@ -85,8 +85,9 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
   const int64_t plane_stride = rows * nb * 32;
   float work[32];
   if (rowmask[row]) {
+    // source row `row_map[row]` at pitch `pitch` elements, column offset `col_map[row]`
     const int64_t src_row = row_map ? row_map[row] : row;
-    const float* src = x + src_row * (int64_t)k + (int64_t)b * 32;
+    const float* src = x + src_row * (int64_t)pitch + (col_map ? col_map[row] : 0) + (int64_t)b * 32;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const f32x4 v = *reinterpret_cast<const f32x4*>(src + 4 * i);
@@ -130,13 +131,15 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
 }
 
 // ---------------------------------------------------------------------------
-// Grouped expert GEMM. Tiles are 16 compact rows of one expert, served in
+// Grouped GEMM. Tiles are 16 compact rows of one expert (or head), served in
 // pairs: lanes 0-15 are the rows of tile 2*y and lanes 16-31 of tile 2*y+1.
-// With out_row, the output row of compact row r is out_row[r] (negative rows
-// are skipped); without it, compact rows map to themselves.
+// Weights are Q4_K (Q8 = false) or raw Q8_0 (Q8 = true: d * q per 32-element
+// block, no minimum term). With out_row, the output row of compact row r is
+// out_row[r] (negative rows are skipped); without it, compact rows map to
+// themselves.
 // ---------------------------------------------------------------------------
-template <int P>
-__global__ __launch_bounds__(32) void hy4_expert_gemm_q4k_i8_kernel(
+template <int P, bool Q8>
+__global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int8_t* __restrict__ planes, const float* __restrict__ da, const float* __restrict__ xsum,
     const uint8_t* __restrict__ qweight, const int32_t* __restrict__ tile_expert,
     const int32_t* __restrict__ tile_row0, const int32_t* __restrict__ tile_cnt,
@@ -149,7 +152,7 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_q4k_i8_kernel(
   const int srow = tile_row0[tile] + r;
   const bool row_ok = r < tile_cnt[tile];
   const int64_t plane_stride = (int64_t)nb * rows * 32;
-  const int64_t row_bytes = static_cast<int64_t>(nb >> 3) * 144;
+  const int64_t row_bytes = Q8 ? static_cast<int64_t>(nb) * 34 : static_cast<int64_t>(nb >> 3) * 144;
   const int64_t expert_bytes = row_bytes * n;
   const int cbase = blockIdx.x * 16;
 
@@ -170,7 +173,7 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_q4k_i8_kernel(
 #pragma unroll
   for (int p = 0; p < P; ++p) brow[p] = planes + p * plane_stride + (int64_t)srow * 32;
   const float* darow = da + srow * (int64_t)nb * P;
-  const float* xsrow = xsum + srow * (int64_t)nb;
+  const float* xsrow = Q8 ? nullptr : xsum + srow * (int64_t)nb;  // Q8_0 has no minimum term
   const uint8_t* wbase[2];
 #pragma unroll
   for (int c = 0; c < 2; ++c) {
@@ -181,7 +184,7 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_q4k_i8_kernel(
 
   for (int b0 = 0; b0 < nb; b0 += 2) {
     i32x4 bfrag[2][P][2];
-    float dpar[2][P], xs[2];
+    float dpar[2][P], xs[2] = {0.f, 0.f};
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
 #pragma unroll
@@ -192,25 +195,47 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_q4k_i8_kernel(
         const float dp = darow[(b0 + j) * P + p];
         dpar[j][p] = row_ok ? dp : 0.f;
       }
-      xs[j] = xsrow[b0 + j];
+      if constexpr (!Q8) xs[j] = xsrow[b0 + j];
     }
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
-      // Both sub-blocks of the step lie in one Q4_K super-block: one header,
-      // and one shared 32-byte nibble group (even sub-block: low nibble plane,
-      // odd: high plane; values 0-15 in the first 16 bytes, 16-31 in the next).
-      const int64_t sb = static_cast<int64_t>(b0 >> 3) * 144;
-      const i32x4 hdr = load_i8x16(wbase[c] + sb);
-      const float d = f16lo(hdr);
-      const float dmin = f16hi(hdr);
-      int sc0, mn0, sc1, mn1;
-      scale_min_k4(b0 & 7, hdr, sc0, mn0);
-      scale_min_k4((b0 + 1) & 7, hdr, sc1, mn1);
-      const float scol0 = d * static_cast<float>(sc0), ccol0 = dmin * static_cast<float>(mn0);
-      const float scol1 = d * static_cast<float>(sc1), ccol1 = dmin * static_cast<float>(mn1);
-      const uint8_t* nbp = wbase[c] + sb + 16 + ((b0 >> 1) & 3) * 32;
-      const i32x4 r0 = load_i8x16(nbp), r1 = load_i8x16(nbp + 16);
-      const i32x4 wj[2][2] = {{r0 & mask, r1 & mask}, {(r0 >> 4) & mask, (r1 >> 4) & mask}};
+      float scol0, ccol0, scol1, ccol1;
+      i32x4 wj[2][2];
+      if constexpr (Q8) {
+        // Q8_0: [d fp16][32 int8] per block; the two sub-blocks are 34 bytes apart
+        const uint8_t* wb0 = wbase[c] + static_cast<int64_t>(b0) * 34;
+        const uint8_t* wb1 = wb0 + 34;
+        const i32x4 h0 = load_i8x16(wb0), h1 = load_i8x16(wb1);
+        scol0 = f16lo(h0);
+        scol1 = f16lo(h1);
+        ccol0 = 0.f;
+        ccol1 = 0.f;
+        wj[0][0] = load_i8x16(wb0 + 2);
+        wj[0][1] = load_i8x16(wb0 + 18);
+        wj[1][0] = load_i8x16(wb1 + 2);
+        wj[1][1] = load_i8x16(wb1 + 18);
+      } else {
+        // Both sub-blocks of the step lie in one Q4_K super-block: one header,
+        // and one shared 32-byte nibble group (even sub-block: low nibble plane,
+        // odd: high plane; values 0-15 in the first 16 bytes, 16-31 in the next).
+        const int64_t sb = static_cast<int64_t>(b0 >> 3) * 144;
+        const i32x4 hdr = load_i8x16(wbase[c] + sb);
+        const float d = f16lo(hdr);
+        const float dmin = f16hi(hdr);
+        int sc0, mn0, sc1, mn1;
+        scale_min_k4(b0 & 7, hdr, sc0, mn0);
+        scale_min_k4((b0 + 1) & 7, hdr, sc1, mn1);
+        scol0 = d * static_cast<float>(sc0);
+        ccol0 = dmin * static_cast<float>(mn0);
+        scol1 = d * static_cast<float>(sc1);
+        ccol1 = dmin * static_cast<float>(mn1);
+        const uint8_t* nbp = wbase[c] + sb + 16 + ((b0 >> 1) & 3) * 32;
+        const i32x4 r0 = load_i8x16(nbp), r1 = load_i8x16(nbp + 16);
+        wj[0][0] = r0 & mask;
+        wj[0][1] = r1 & mask;
+        wj[1][0] = (r0 >> 4) & mask;
+        wj[1][1] = (r1 >> 4) & mask;
+      }
       // the 8 output columns' scales, broadcast from the A-side lanes
       float sv[2][8], cv[2][8];
 #pragma unroll
@@ -253,29 +278,45 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_q4k_i8_kernel(
 }
 
 namespace {
-template <int P>
+template <int P, bool Q8>
 int launch_gemm(const int8_t* planes, const float* da, const float* xsum, const uint8_t* qweight,
                 const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt,
                 const int32_t* out_row, float* out, int rows, int n, int k, int tiles, hipStream_t stream) {
   const dim3 block(32);
   const dim3 grid(static_cast<unsigned>((n + 15) / 16), static_cast<unsigned>(tiles / 2));
-  hipLaunchKernelGGL(hy4_expert_gemm_q4k_i8_kernel<P>, grid, block, 0, stream, planes, da, xsum, qweight, tile_expert,
+  hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8>), grid, block, 0, stream, planes, da, xsum, qweight, tile_expert,
                      tile_row0, tile_cnt, out_row, out, rows, n, k);
   return static_cast<int>(hipGetLastError());
 }
+
+template <bool Q8>
+int gemm_entry(const int8_t* planes, const float* da, const float* xsum, const uint8_t* qweight,
+               const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt, const int32_t* out_row,
+               float* out, int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
+  if (!planes || !da || !qweight || !tile_expert || !tile_row0 || !tile_cnt || !out || rows <= 0 || n <= 0 ||
+      k <= 0 || (k & 63) || tiles <= 0 || (tiles & 1) || (planes_n != 2 && planes_n != 3) ||
+      (!Q8 && !xsum)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (planes_n == 3) {
+    return launch_gemm<3, Q8>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
+  }
+  return launch_gemm<2, Q8>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
+}
 }  // namespace
 
-extern "C" int hipengine_hy4_expert_stage_i8(const float* x, const int* row_map, const int* rowmask, int8_t* planes,
-                                             float* da, float* xsum, int rows, int k, int planes_n,
-                                             hipStream_t stream) {
-  if (!x || !rowmask || !planes || !da || !xsum || rows <= 0 || k <= 0 || (k & 31) || planes_n < 1 || planes_n > 3) {
+extern "C" int hipengine_hy4_expert_stage_i8(const float* x, const int* row_map, const int* rowmask,
+                                             const int* col_map, int8_t* planes, float* da, float* xsum, int rows,
+                                             int k, int pitch, int planes_n, hipStream_t stream) {
+  if (!x || !rowmask || !planes || !da || !xsum || rows <= 0 || k <= 0 || (k & 31) || pitch < k || planes_n < 1 ||
+      planes_n > 3) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   const int nb = k >> 5;
   const dim3 block(64);
   const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>((nb + 63) / 64));
-  hipLaunchKernelGGL(hy4_expert_stage_i8_kernel, grid, block, 0, stream, x, row_map, rowmask, planes, da, xsum, k, nb,
-                     planes_n);
+  hipLaunchKernelGGL(hy4_expert_stage_i8_kernel, grid, block, 0, stream, x, row_map, rowmask, col_map, planes, da, xsum, k,
+                     pitch, nb, planes_n);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -284,10 +325,15 @@ extern "C" int hipengine_hy4_expert_gemm_q4k_i8(const int8_t* planes, const floa
                                                 const int32_t* tile_row0, const int32_t* tile_cnt,
                                                 const int32_t* out_row, float* out, int rows, int n, int k, int tiles,
                                                 int planes_n, hipStream_t stream) {
-  if (!planes || !da || !xsum || !qweight || !tile_expert || !tile_row0 || !tile_cnt || !out || rows <= 0 || n <= 0 ||
-      k <= 0 || (k & 63) || tiles <= 0 || (tiles & 1) || (planes_n != 2 && planes_n != 3)) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
-  if (planes_n == 3) return launch_gemm<3>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
-  return launch_gemm<2>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
+  return gemm_entry<false>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles,
+                           planes_n, stream);
+}
+
+// Q8_0 weights have no minimum term, so there is no block-sum operand.
+extern "C" int hipengine_hy4_expert_gemm_q8_i8(const int8_t* planes, const float* da, const uint8_t* qweight,
+                                               const int32_t* tile_expert, const int32_t* tile_row0,
+                                               const int32_t* tile_cnt, const int32_t* out_row, float* out, int rows,
+                                               int n, int k, int tiles, int planes_n, hipStream_t stream) {
+  return gemm_entry<true>(planes, da, nullptr, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles,
+                          planes_n, stream);
 }

@@ -235,6 +235,26 @@ class Hy4DeviceSession:
                 "exp_tc": self._expert_tiles_max * 4,
                 "exp_rr": rmax * 4, "exp_rs": rmax * 4, "exp_rm": rmax * 4,
             })
+        self._head_plans = {}
+        self._head_plan_uploaded = None
+        self._head_cm_uploaded = None
+        if self.w._head_grouped_i8 is not None:
+            # Scratch for per-head projections on the same tiling: expert = head.
+            self._head_tiles_max = max(c.heads) * ((rows + EXPERT_TILE - 1) // EXPERT_TILE) + 2
+            hmax = (self._head_tiles_max + 1 & ~1) * EXPERT_TILE
+            wide = max(c.kv_rank, c.qk - c.rope)  # per-head input widths: value and key projections
+            float_bytes.update({
+                "head_da": hmax * (wide // 32) * EXPERT_I8_PLANES, "head_xs": hmax * (wide // 32),
+            })
+            other_bytes.update({
+                "head_planes": EXPERT_I8_PLANES * hmax * wide,
+                "head_te": self._head_tiles_max * 4, "head_tr": self._head_tiles_max * 4,
+                "head_tc": self._head_tiles_max * 4,
+                "head_rr": hmax * 4, "head_rs": hmax * 4, "head_rm": hmax * 4,
+                # the staging column offset is head * k, so each projection
+                # width needs its own buffer (key and value projections alternate)
+                "head_cm_k": hmax * 4, "head_cm_v": hmax * 4,
+            })
         plan, total = [], 0
         for group, item_size in ((float_bytes, 4), (other_bytes, 1)):
             for name, size in group.items():
@@ -311,11 +331,55 @@ class Hy4DeviceSession:
     def _heads(self, name, src, dst, tokens, heads, k, n):
         """Per-head projection of token-major [tokens, heads, k] input."""
         ptr, shape, qtype, _ = self.w._device[name]
+        if self._heads_grouped(ptr, src, dst, tokens, heads, k, n):
+            return
         if self.w._head_fourrows is not None and tokens % 4 == 0:
             launch = self.w._head_fourrows
         else:
             launch = self.w._head_pairs
         launch(src, ptr, dst, tokens, heads, k, n, runtime=self.runtime, library=self._library(qtype))
+
+    def _heads_grouped(self, ptr, src, dst, tokens, heads, k, n):
+        """Per-head projection through the grouped int8 path (expert = head).
+
+        Returns ``False`` (and does nothing) when the shape is not served, so
+        the caller keeps the scalar per-head kernels. The tile plan depends only
+        on (tokens, heads); it is uploaded when that plan changes.
+        """
+        w, buf, runtime = self.w, self._buf, self.runtime
+        gemm = w._head_grouped_i8
+        if gemm is None or tokens < _GROUPED_MIN_ROWS or k % 64 or n % 16:
+            return False
+        cm_name = "head_cm_v" if k == self.cfg.kv_rank else "head_cm_k"
+        # The tile arrays and the column offsets are small, and the device holds
+        # one plan at a time: upload them when the (tokens, heads) plan on the
+        # device changes, and the offsets when the projection width changes.
+        plan_key, cm_key = (tokens, heads), (tokens, heads, k)
+        base = self._head_plans.get(plan_key)
+        if base is None:
+            ids = np.broadcast_to(np.arange(heads, dtype=np.int64), (tokens, heads))
+            base = expert_tile_plan(ids, max_tiles=self._head_tiles_max)
+            if base is None:
+                return False
+            self._head_plans[plan_key] = base
+        if self._head_plan_uploaded != plan_key:
+            for name, field in (("head_te", "tile_expert"), ("head_tr", "tile_row0"), ("head_tc", "tile_cnt"),
+                               ("head_rr", "row_route"), ("head_rs", "row_src"), ("head_rm", "rowmask")):
+                self._stage(base[field], buf[name], wide=True)
+            self._head_plan_uploaded, self._head_cm_uploaded = plan_key, None
+        if self._head_cm_uploaded != cm_key:
+            tiles = base["tiles"]
+            # the head of each tile selects its input columns: col_map = head * k
+            self._stage(np.repeat(base["tile_expert"][:tiles], EXPERT_TILE) * k, buf[cm_name], wide=True)
+            self._head_cm_uploaded = cm_key
+        plan = base
+        library = w._expert_i8_library
+        hy4_expert_stage_i8(src, buf["head_rs"], buf["head_rm"], buf["head_planes"], buf["head_da"], buf["head_xs"],
+                            plan["rows"], k, EXPERT_I8_PLANES, col_map=buf[cm_name], pitch=heads * k,
+                            runtime=runtime, library=library)
+        gemm(buf["head_planes"], buf["head_da"], ptr, buf["head_te"], buf["head_tr"], buf["head_tc"], buf["head_rr"],
+             dst, plan["rows"], n, k, plan["tiles"], EXPERT_I8_PLANES, runtime=runtime, library=library)
+        return True
 
     def _decode_launch(self, qtype, n):
         """The one-row-per-token expert launch the host decode path selects."""
