@@ -231,7 +231,12 @@ Commit `9936c6ec4` routes Q8_0 projections with more than one row and at least
 is 54.29-54.84 tok/s against 43.65-43.97 before it. The commit landed while
 the short-suite KL limits were failing and without a recorded lead decision,
 although its message attributes the default to one. The lead kept the default
-on 2026-11-25 and the dispatch now requires nine rows.
+on 2026-11-25 and the dispatch now requires nine rows. On 2026-11-26 the lead
+decided that hair-trigger prompts are documented and adjudicated by the other
+floors (top-1 overall and per category, and the KL limits on the remaining
+prompts) rather than required to pass the KL limits
+([`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md) §6.1;
+[controls and candidates](../testing/2026-11-26-hy4-hair-trigger-prompts.md)).
 
 - **Kernel.** On real Q8_0 weights at 17 row counts from 2 to 256 on five
   shapes, maximum relative error against float64 is 1.0e-6 and partial tails

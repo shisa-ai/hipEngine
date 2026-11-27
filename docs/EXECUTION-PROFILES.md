@@ -1182,6 +1182,24 @@ prompts, so this gate admits drift of round-off size and nothing larger.
 Evidence:
 [`long-context gate`](../benchmarks/results/2026-10-14-qwen4exp-long-context-gate/README.md).
 
+**Hair-trigger prompts are adjudicated by the other floors, not by the KL
+limits** (owner decision 2026-11-26). Some prompts sit on discrete selections
+whose margins are below any arithmetic change: a round-off-class perturbation
+of the reference alone (one ulp of the residual stream's format, in one
+element of one prompt embedding row) fails the fixed KL limits on that prompt.
+Such a prompt is a hair-trigger. The fixed KL limits do not bind on it, and a
+candidate is not rejected for failing them there. What binds on a hair-trigger
+prompt is the rest of this envelope: top-1 agreement of at least `99%` overall
+and `97%` in every declared category, and the KL limits on every prompt that is
+not a hair-trigger. A prompt is established as a hair-trigger by the round-off
+control above, run on it with at least five seeds and at the probe's row count:
+it qualifies when at least one control fails the mean or the max limit; the
+controls that change nothing are reported alongside, because a one-ulp change
+is often absorbed. Record the candidate's mean and max KL on the prompt next to
+the controls' as an advisory, never as the admission decision. Known
+hair-trigger prompts and their controls are listed in
+[`docs/testing/2026-11-26-hy4-hair-trigger-prompts.md`](testing/2026-11-26-hy4-hair-trigger-prompts.md).
+
 Rows with KL above `2e-2`
 require explicit top-k overlap, strict logit-margin, finite-state, and
 applicable task diagnosis even when the absolute `5e-2` ceiling passes; they
