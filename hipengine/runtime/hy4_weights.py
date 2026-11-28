@@ -46,11 +46,8 @@ _COPY_BYTES = 8 << 20
 _ARENA_BYTES = 64 << 20
 _ALIGNMENT = 4096
 # Bound intermediate activations and selected rows on both the host and device.
-# 256 is the measured prefill sweet spot: at 512 prompt tokens it is 5.1% faster
-# than 32 rows (11.73 s against 12.37 s, three runs each, identical greedy ids)
-# because the dense tiled leaf amortizes each weight read over four rows. Wider
-# chunks stop helping (512 rows: 11.84 s). The scratch it adds is 142 MiB.
-HY4_PREFILL_ROWS = 256
+# Grouping more prompt rows reduces padding in the routed-expert matrix tiles.
+HY4_PREFILL_ROWS = 512
 
 
 def _align(size: int) -> int:
