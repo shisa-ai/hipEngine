@@ -2620,9 +2620,7 @@ def _lease_packed_workspace_growth(
     key = f"{_GGUF_PACKED_WORKSPACE_LEASE_KEY}.growth.{next(_PACKED_WORKSPACE_GROWTH_LEASES)}"
     try:
         pages = (
-            lease(key, int(needed_pages), within_one_chunk=True)
-            if isinstance(kv_pool, GlobalDeviceKVPool)
-            else lease(key, int(needed_pages))
+            lease(key, int(needed_pages))
         )
     except (MemoryError, MemoryAdmissionRefused):
         return None
@@ -8828,6 +8826,13 @@ class Qwen35GGUFFullStackRunner:
             max_batch_size=max_batch_size,
         )
 
+    def _quiesce_failed_prefill_sessions(self) -> None:
+        # A session may already have been removed from a failed row's lease.
+        # Keep a strong owner here until successful session teardown, so outer
+        # cleanup cannot discard the launched work's shared dependencies.
+        for session in tuple(self.__dict__.get("_unquiesced_prefill_sessions", {}).values()):
+            session._drain_deferred_prefill_cleanup()
+
     def close(self) -> None:
         """Release the mapped host table and resident weights independently.
 
@@ -8838,6 +8843,9 @@ class Qwen35GGUFFullStackRunner:
         retried into a double release.
         """
 
+        self._quiesce_failed_prefill_sessions()
+        for session in tuple(self.__dict__.get("_unquiesced_prefill_sessions", {}).values()):
+            session.close()
         errors: list[BaseException] = []
         try:
             self._unmap_host_token_embedding()
@@ -9185,9 +9193,11 @@ def _gguf_bulk_prefill_initial_hidden_capacity(
 
     A session whose KV allocation is deferred (the serving owner), that is not
     an external-DMS session, has no expert sidecar, and whose plan requires
-    more than one chunk's worth of hidden rows, starts chunk-sized. Everything
-    else keeps the full-prompt capacity it always had, so CLI/standalone
-    sessions, DMS ``dense_pool``/``layer_outer`` prefill, and expert-sidecar
+    more than one chunk's worth of hidden rows, starts chunk-sized. Layer-outer
+    DMS also starts chunk-sized: it reserves prompt plus output context, but its
+    planes only hold the prompt, and its prefill entry grows to that prompt.
+    Everything else keeps the full-prompt capacity it always had, so
+    CLI/standalone sessions, DMS ``dense_pool`` prefill, and expert-sidecar
     prefill are untouched.
 
     The returned capacity is a floor, not a cap: every full-prompt consumer
@@ -9214,6 +9224,15 @@ def _gguf_bulk_prefill_initial_hidden_capacity(
         use_expert_sidecar=use_expert_sidecar,
         dms_prefill_mode=dms_prefill_mode,
     )
+    # Layer-outer DMS reserves the full logical context (prompt plus output)
+    # but its bulk planes only ever hold the prompt. Start chunk-sized and let
+    # the prefill entry grow to the actual prompt; at a 256K configured context
+    # the full-context planes alone exhausted device memory before pass one.
+    dms_layer_outer = (
+        dms_prefill_mode == "layer_outer"
+        and not bool(use_expert_sidecar)
+        and full_prompt_capacity > chunk_rows
+    )
     deferred = (
         bool(defer_kv_allocation)
         and not bool(dms_serving)
@@ -9221,7 +9240,7 @@ def _gguf_bulk_prefill_initial_hidden_capacity(
         and dms_prefill_mode != "layer_outer"
         and full_prompt_capacity > chunk_rows
     )
-    return chunk_rows if deferred else full_prompt_capacity
+    return chunk_rows if (deferred or dms_layer_outer) else full_prompt_capacity
 
 
 # B2: opt-in fused selected-expert MoE FFN megakernel for rows==1 raw-Q4_K decode.
@@ -13255,6 +13274,9 @@ class Qwen35GGUFResidentSession:
     prefill_flight_recorder_path: str | Path | None = None
     prefill_flight_recorder_granularity: str = "chunk"
     prefill_queue_drain: str = "none"
+    # Request-owned host callback. The serving adapter installs it only while
+    # executing this session; no device calls are made by the frontend.
+    prefill_control: Callable[[], None] | None = None
     kv_policy: FixedPagedKVPolicy | None = None
     kv_scale_dtype: str | DType = DType.FP16
     kv_scale_granularity: str = "per_token_head"
@@ -13624,7 +13646,6 @@ class Qwen35GGUFResidentSession:
     # release, so a bind failure cannot strand the pages.
     _dms_pending_allocation: object | None = field(default=None, init=False, repr=False)
     _dms_prefill_oracle_lease: object | None = field(default=None, init=False, repr=False)
-    _dms_prefill_oracle_pair: tuple[DeviceBuffer, DeviceBuffer] | None = field(default=None, init=False, repr=False)
     _dms_layer_outer_pack: tuple[object, _ExternalDMSDevicePrefillCollector, int] | None = field(default=None, init=False, repr=False)
     _dms_decode_projector: object | None = field(default=None, init=False, repr=False)
     _dms_decode_decisions: DeviceBuffer | None = field(default=None, init=False, repr=False)
@@ -14807,8 +14828,9 @@ class Qwen35GGUFResidentSession:
             raise RuntimeError("GGUF resident session is closed")
         if self.dms_prefill_mode != "layer_outer":
             raise RuntimeError("the DMS prefill oracle requires layer_outer mode")
-        if self._dms_prefill_oracle_pair is not None:
-            return self._dms_prefill_oracle_pair
+        lease = self._dms_prefill_oracle_lease
+        if lease is not None:
+            return lease.buffers
         cfg = self.runner.weights.config
         nbytes = (
             int(self.scratch.max_positions)
@@ -14819,22 +14841,17 @@ class Qwen35GGUFResidentSession:
         runtime = self.runtime or get_hip_runtime()
         from hipengine.runtime.dms_prefill_oracle import DMSPrefillOracleLease
 
-        self._dms_prefill_oracle_lease = DMSPrefillOracleLease.acquire(
+        lease = DMSPrefillOracleLease.acquire(
             nbytes, runtime=runtime, allocate=malloc, release=free,
         )
-        self._dms_prefill_oracle_pair = self._dms_prefill_oracle_lease.buffers
-        return self._dms_prefill_oracle_pair
+        self._dms_prefill_oracle_lease = lease
+        return lease.buffers
 
     def _release_dms_prefill_oracle(self) -> None:
-        if self._dms_prefill_oracle_pair is None:
+        lease = self._dms_prefill_oracle_lease
+        if lease is None:
             return
         runtime = self.runtime or get_hip_runtime()
-        from hipengine.runtime.dms_prefill_oracle import DMSPrefillOracleLease
-
-        lease = getattr(self, "_dms_prefill_oracle_lease", None)
-        if lease is None:
-            lease = DMSPrefillOracleLease(self._dms_prefill_oracle_pair)
-        self._dms_prefill_oracle_pair = None
         self._dms_prefill_oracle_lease = None
         lease.close(runtime=runtime, release=free)
 
@@ -14942,6 +14959,7 @@ class Qwen35GGUFResidentSession:
         one_pass = (self.dms_decision_mode == "sidecar"
                     and source.config.prefill_selection_mode == "exact_budget")
         try:
+            self._check_prefill_control()
             if one_pass:
                 eligible = max(0, tokens - int(source.config.window_size) - 1)
                 ratio = int(source.config.target_compression_ratio)
@@ -14954,10 +14972,12 @@ class Qwen35GGUFResidentSession:
                     dms_capture=dms_capture,
                     record_gpu_stage_timings=record_gpu_stage_timings,
                 )
+                self._check_prefill_control()
                 decisions = dms_capture.finalize(stream=0)
                 positions = np.arange(tokens, dtype=np.int32)
                 max_live = 1
                 for layer in range(source.config.num_layers):
+                    self._check_prefill_control()
                     for head in range(source.config.num_kv_heads):
                         keep = build_dms_live_mask(
                             decisions[:, layer, head][None, :],
@@ -15009,6 +15029,7 @@ class Qwen35GGUFResidentSession:
                     )
                 finally:
                     self._dms_layer_outer_pack = None
+                self._check_prefill_control()
                 if one_pass:
                     decisions = dms_capture.finalize(stream=0)
                 if getattr(self, "_dms_cache_capture_tokens", None) is not None:
@@ -15038,8 +15059,10 @@ class Qwen35GGUFResidentSession:
                 )
             except BaseException:
                 # The backend stays locally owned until all cleanup succeeds.
+                # If device quiescence failed, cleanup is deferred to teardown
+                # rather than freeing storage that queued work still reads.
                 try:
-                    backend.close()
+                    self._cleanup_prefill_resource(backend.close)
                 except Exception:  # noqa: BLE001 - cleanup best effort
                     pass
                 raise
@@ -15048,8 +15071,8 @@ class Qwen35GGUFResidentSession:
             self.runner.__dict__["_dms_decode_owner"] = self
             return result
         finally:
-            dms_capture.close()
-            self._release_dms_prefill_oracle()
+            self._cleanup_prefill_resource(dms_capture.close)
+            self._cleanup_prefill_resource(self._release_dms_prefill_oracle)
 
     def _run_external_dms_full_attention(
         self,
@@ -15872,7 +15895,7 @@ class Qwen35GGUFResidentSession:
                 continue
             row_nbytes = sum(
                 int(nbytes)
-                for _source, _destination, nbytes in self._packed_kv_copy_planes(
+                for _role, _source, _destination, nbytes in self._packed_kv_copy_planes(
                     source.scratch,
                     self.scratch,
                     layer_id,
@@ -16230,9 +16253,9 @@ class Qwen35GGUFResidentSession:
         configured_budget_mib = getattr(self, "kv_pool_memory_budget_mib", None)
         # A stable-address VMM arena grows into one root binding, so its initial
         # commit is a floor and the INT8 scale tensors are rebuilt as it grows.
-        # A plain hipMalloc provider still needs scale planes sized for the
-        # declared context at allocation time, because growth appends a separate
-        # chunk that a scale tensor cannot cover.
+        # Without VMM the pool is one fixed hipMalloc allocation: every KV
+        # consumer addresses ``plane_base + page * stride``, and a second
+        # allocation would have a different base.
         use_vmm = virtual_memory_supported(runtime)
         admission_granularity: int | None = None
         admission_plane_page_nbytes: dict[str, int] = {}
@@ -16245,7 +16268,7 @@ class Qwen35GGUFResidentSession:
                 if exc.code != HIP_ERROR_NOT_SUPPORTED:
                     raise
                 # Symbols exist but the driver refuses VMM; price and allocate
-                # as a plain chunk provider instead.
+                # one fixed hipMalloc backing instead.
                 use_vmm = False
             else:
                 admission_plane_page_nbytes = {
@@ -16386,10 +16409,13 @@ class Qwen35GGUFResidentSession:
                     raise
                 # The runtime exports every VMM symbol but the driver refuses
                 # the operation. The allocator already released whatever it had
-                # reserved, so fall back to chunk-local storage instead of
-                # failing the session.
+                # reserved, so fall back to one fixed backing instead of failing
+                # the session.
                 use_vmm = False
         if not use_vmm:
+            # No stable-address growth: the initial backing is the whole page
+            # pool (``HIPENGINE_KV_POOL_INITIAL_PAGES`` sizes it). ``max_pages``
+            # stays the KV byte budget, which private packed workspaces share.
             backing = _allocate_qwen35_gguf_kv_chunk(
                 _kv_allocation_config(self.runner),
                 runtime=runtime,
@@ -16399,7 +16425,6 @@ class Qwen35GGUFResidentSession:
             )
             plane_owners = {}
             plane_page_nbytes = {}
-        backings = [backing]
         plane_page_pointers: dict[str, tuple[int, ...]] = {}
 
         def add_plane(role: str, buffer: DeviceBuffer | None) -> None:
@@ -16577,76 +16602,6 @@ class Qwen35GGUFResidentSession:
                 raise
             return retained
 
-        def grow_storage_chunk(
-            pages: int,
-            start_block_id: int,
-        ) -> tuple[dict[str, tuple[int, ...]], dict[str, int], object]:
-            """Append a fresh hipMalloc chunk and rebuild indirection tables."""
-
-            # `pointer_tables` is rebound below, which without this declaration
-            # makes it a local and turns the `old_tables = pointer_tables` read
-            # into an UnboundLocalError the first time the pool actually grows.
-            nonlocal descriptor_generation, pointer_tables
-            count = int(pages)
-            start = int(start_block_id)
-            if count <= 0 or start < 0:
-                raise ValueError("global KV growth requires positive pages and a valid start")
-            chunk = _allocate_qwen35_gguf_kv_chunk(
-                _kv_allocation_config(self.runner),
-                runtime=runtime,
-                start_block_id=start,
-                pages=count,
-                layout=layout,
-            )
-            appended: dict[str, tuple[int, ...]] = {}
-
-            def add_appended(role: str, buffer: DeviceBuffer | None) -> None:
-                if buffer is None:
-                    return
-                page_nbytes = int(buffer.nbytes) // count
-                appended[role] = tuple(
-                    int(buffer.ptr) + page_id * page_nbytes
-                    for page_id in range(count)
-                )
-
-            for layer_id in range(len(layout.layer_storage_dtypes)):
-                add_appended(f"layer{layer_id}.key_payload", chunk.full_key_caches[layer_id])
-                add_appended(f"layer{layer_id}.value_payload", chunk.full_value_caches[layer_id])
-                add_appended(f"layer{layer_id}.bf16_mirror_key", chunk.full_bf16_mirror_key_caches[layer_id])
-                add_appended(f"layer{layer_id}.bf16_mirror_value", chunk.full_bf16_mirror_value_caches[layer_id])
-                add_appended(f"layer{layer_id}.key_scale", chunk.full_k_scale_caches[layer_id])
-                add_appended(f"layer{layer_id}.value_scale", chunk.full_v_scale_caches[layer_id])
-
-            try:
-                new_tables = _upload_pointer_tables(appended)
-            except BaseException:
-                _free_qwen35_gguf_kv_chunk(chunk, runtime=runtime)
-                raise
-            next_generation = descriptor_generation + 1
-            try:
-                _upload_descriptor(next_generation, start + count)
-            except BaseException:
-                for table in reversed(tuple(new_tables.values())):
-                    free(table, runtime=runtime)
-                _free_qwen35_gguf_kv_chunk(chunk, runtime=runtime)
-                raise
-            old_tables = pointer_tables
-            for role, extra in appended.items():
-                plane_page_pointers[role] += extra
-            pointer_tables = new_tables
-            descriptor_generation = next_generation
-            for table in reversed(tuple(old_tables.values())):
-                free(table, runtime=runtime)
-            backings.append(chunk)
-            # The appended chunk carries its own device buffers, and every KV
-            # kernel addresses a chunk from its own base, so the pool needs the
-            # backing to keep each allocation inside one chunk.
-            return (
-                appended,
-                {role: int(table.ptr) for role, table in new_tables.items()},
-                chunk,
-            )
-
         def grow_storage_vmm(
             pages: int,
             start_block_id: int,
@@ -16735,7 +16690,7 @@ class Qwen35GGUFResidentSession:
                 new_backing,
             )
 
-        grow_storage = grow_storage_vmm if use_vmm else grow_storage_chunk
+        grow_storage = grow_storage_vmm if use_vmm else None
 
         def _synchronize_before_release() -> None:
             """Drain the device before storage a captured graph may address is freed.
@@ -16773,83 +16728,16 @@ class Qwen35GGUFResidentSession:
                 f"{len(failures)} device free(s) failed"
             ) from failures[0]
 
-        # Both shrink providers are two-phase, because only the pool knows when
+        # The shrink provider is two-phase, because only the pool knows when
         # the ledger has adopted the retained publication:
         #
         #   shrink_storage(target) -> (pointer_tables, root_backing, handle)
         #       validate the target, publish the retained tables and descriptor,
         #       free nothing. Fallible, and a failure leaves everything as it was.
         #   release_storage(handle)
-        #       free the tables and chunks the pool no longer owns. Called after
-        #       the ledger and the pool's chunk bookkeeping were retracted, so a
-        #       failure can only leak device memory, never leave the ledger
-        #       pointing at freed storage.
-
-        def shrink_storage_chunk(
-            target_pages: int,
-        ) -> tuple[dict[str, int], object | None, object]:
-            """Publish retained tables for a chunk-confined pool; free nothing.
-
-            The handle is ``(target, new_tables, released_chunks,
-            next_descriptor_generation)``.
-            """
-
-            nonlocal descriptor_generation, pointer_tables
-            target = int(target_pages)
-            current = len(next(iter(plane_page_pointers.values())))
-            if target <= 0 or target >= current:
-                raise ValueError(
-                    "global KV shrink requires a positive target below the current capacity"
-                )
-            # The pool retracts whole growth units, so the released chunks are a
-            # suffix that begins exactly at the retained capacity.
-            released_chunks = [
-                chunk for chunk in backings if int(chunk.start_block_id) >= target
-            ]
-            if not released_chunks:
-                raise ValueError("global KV shrink target releases no storage chunk")
-            if int(released_chunks[0].start_block_id) != target:
-                raise ValueError(
-                    "global KV shrink target is not an allocated chunk boundary"
-                )
-            _synchronize_before_release()
-            new_tables = _upload_retained_tables(target)
-            next_generation = descriptor_generation + 1
-            try:
-                _upload_descriptor(next_generation, target)
-            except BaseException:
-                for table in reversed(tuple(new_tables.values())):
-                    free(table, runtime=runtime)
-                raise
-            return (
-                {role: int(table.ptr) for role, table in new_tables.items()},
-                None,
-                (target, new_tables, tuple(released_chunks), next_generation),
-            )
-
-        def release_storage_chunk(handle: object) -> None:
-            """Free the released chunks and the superseded pointer tables."""
-
-            nonlocal descriptor_generation, pointer_tables
-            target, new_tables, released_chunks, next_generation = handle
-            old_tables = pointer_tables
-            for role in sorted(plane_page_pointers):
-                plane_page_pointers[role] = plane_page_pointers[role][:target]
-            pointer_tables = new_tables
-            descriptor_generation = next_generation
-            # Stop tracking the released chunks before freeing them: a failed free
-            # leaks device memory, whereas a stale entry would double-free on
-            # close.
-            del backings[len(backings) - len(released_chunks) :]
-            failures: list[BaseException] = []
-            for table in reversed(tuple(old_tables.values())):
-                _free_quietly(table, failures)
-            for chunk in reversed(released_chunks):
-                try:
-                    _free_qwen35_gguf_kv_chunk(chunk, runtime=runtime)
-                except BaseException as exc:  # noqa: BLE001 - reported below
-                    failures.append(exc)
-            _raise_release_failures("its storage chunks", failures)
+        #       free the tables the pool no longer owns. Called after the ledger
+        #       was retracted, so a failure can only leak device memory, never
+        #       leave the ledger pointing at freed storage.
 
         def shrink_storage_vmm(
             target_pages: int,
@@ -16957,13 +16845,13 @@ class Qwen35GGUFResidentSession:
                 _free_quietly(table, failures)
             _raise_release_failures("its arena commit", failures)
 
-        shrink_storage = shrink_storage_vmm if use_vmm else shrink_storage_chunk
-        release_storage = release_storage_vmm if use_vmm else release_storage_chunk
+        shrink_storage = shrink_storage_vmm if use_vmm else None
+        release_storage = release_storage_vmm if use_vmm else None
 
         def abort_shrink(handle: object) -> None:
             """Free the pointer tables a prepare published, and nothing else.
 
-            Both prepares publish the retained tables and free nothing, so when
+            The prepare publishes the retained tables and frees nothing, so when
             the pool cannot adopt them the tables are the only unowned storage.
             The prepare is never undone: the VMM provider has already unmapped
             the arena, and the pool reports a storage fault instead of trying to
@@ -16987,12 +16875,10 @@ class Qwen35GGUFResidentSession:
             _free_quietly(descriptor, failures)
             for table in reversed(tuple(pointer_tables.values())):
                 _free_quietly(table, failures)
-            chunks = (backing,) if use_vmm else tuple(reversed(backings))
-            for chunk in chunks:
-                try:
-                    _free_qwen35_gguf_kv_chunk(chunk, runtime=runtime)
-                except BaseException as error:
-                    failures.append(error)
+            try:
+                _free_qwen35_gguf_kv_chunk(backing, runtime=runtime)
+            except BaseException as error:
+                failures.append(error)
             if failures:
                 raise BaseExceptionGroup("global KV pool storage close failed", failures)
 
@@ -17044,10 +16930,6 @@ class Qwen35GGUFResidentSession:
             max_pages=max_pages,
             growth_chunk_pages=growth_chunk_pages,
             on_pressure=self._on_device_kv_pool_pressure,
-            # Only a stable-address VMM arena may merge its growth into one root
-            # binding. A hipMalloc provider keeps chunk-local confinement so an
-            # allocation never straddles two incompatible bases.
-            contiguous_growth=use_vmm,
             physical_bytes_for_pages=physical_bytes_for_pages,
         )
 
@@ -18691,7 +18573,7 @@ class Qwen35GGUFResidentSession:
             raise RuntimeError("resident staging workspace is undersized")
         return buffer
 
-    def _prefill_f16_staging_context(self):
+    def _prefill_f16_staging_context(self, *, multiple_sequences: bool = False):
         """Bind the resident cast buffer for T16 and backend-selected raw IQ."""
 
         t16_enabled = bool(self.use_prefill_f16_staging)
@@ -18728,6 +18610,7 @@ class Qwen35GGUFResidentSession:
             workspace_owner=self._prefill_fullgemm_workspace,
             cast_library=self.runner._cast_library() if iq_enabled else None,
             enable_t16=t16_enabled,
+            multiple_sequences=multiple_sequences,
         )
 
     def _wide_f16_activation_context(self):
@@ -19031,7 +18914,7 @@ class Qwen35GGUFResidentSession:
         )
 
     @contextmanager
-    def _prefill_route_sessions(self):
+    def _prefill_route_sessions(self, *, multiple_sequences: bool = False):
         """Bind the route scopes shared by ordinary and packed prefill.
 
         Entry-specific Q8/pack8 and library-backed scopes stay with their
@@ -19044,7 +18927,7 @@ class Qwen35GGUFResidentSession:
             q4_t16_unequal_pair_prefill_session(
                 _gguf_q4_t16_unequal_pair_prefill_applies(self.runner)
             ),
-            self._prefill_f16_staging_context(),
+            self._prefill_f16_staging_context(multiple_sequences=multiple_sequences),
             self._wide_f16_activation_context(),
             self._q6_integer_mmq_context(),
             self._iq_dense_mmq_context(),
@@ -19122,6 +19005,62 @@ class Qwen35GGUFResidentSession:
                 self._q5_planar_dp4a_library if planar_dp4a else None
             ),
         )
+
+    def _synchronize_prefill_work(self, *, stream: int = 0) -> None:
+        runtime = self.runtime or get_hip_runtime()
+        try:
+            runtime.stream_synchronize(stream)
+        except BaseException:
+            self.__dict__.setdefault("_prefill_failed_streams", set()).add(stream)
+            owner = getattr(self, "runner", None)
+            if owner is not None:
+                owner.__dict__.setdefault("_unquiesced_prefill_sessions", {})[id(self)] = self
+            raise
+
+    def _cleanup_prefill_resource(self, cleanup: Callable[[], None], *, stream: int = 0) -> None:
+        """Retain owners if device quiescence failed; never free on that unwind."""
+        deferred = self.__dict__.setdefault("_deferred_prefill_cleanup", [])
+        if getattr(self, "_prefill_failed_streams", None):
+            if cleanup not in deferred:
+                deferred.append(cleanup)
+            return
+        if getattr(self, "prefill_control", None) is not None:
+            try:
+                self._synchronize_prefill_work(stream=stream)
+            except BaseException:
+                deferred.append(cleanup)
+                raise
+        cleanup()
+
+    def _drain_deferred_prefill_cleanup(self) -> None:
+        """Called before session teardown; a failed retry leaves owners intact."""
+        for stream in tuple(getattr(self, "_prefill_failed_streams", ())):
+            self._synchronize_prefill_work(stream=stream)
+        self.__dict__.pop("_prefill_failed_streams", None)
+        deferred = self.__dict__.get("_deferred_prefill_cleanup", [])
+        while deferred:
+            deferred[0]()
+            deferred.pop(0)
+
+    @contextmanager
+    def _closing_prefill_resource(self, resource):
+        try:
+            yield resource
+        finally:
+            self._cleanup_prefill_resource(resource.close)
+
+    def _check_prefill_control(self, *, stream: int = 0) -> None:
+        """Bound queued work at an existing boundary before checking stop intent.
+
+        Preserve chunk geometry and arithmetic order. A controlled request must
+        not enqueue an entire multi-minute prompt before noticing a disconnect.
+        Synchronizing first also makes exception cleanup safe for oracle and
+        compact-store buffers referenced by preceding launches.
+        """
+        control = getattr(self, "prefill_control", None)
+        if control is not None:
+            self._synchronize_prefill_work(stream=stream)
+            control()
 
     def _drain_prefill_queue(
         self,
@@ -19258,8 +19197,22 @@ class Qwen35GGUFResidentSession:
                 raise ValueError(
                     f"GGUF bulk prefill requires at least {min_bulk_tokens} tokens; got {len(token_ids)}"
                 )
+            if internal_dms_capture and self.dms_prefill_mode == "layer_outer":
+                try:
+                    # Grow to the prompt before the prefill contexts below bind
+                    # the workspace; both DMS passes then find it covered.
+                    self._ensure_bulk_prefill_workspace()
+                    self._ensure_bulk_prefill_hidden_capacity(
+                        len(token_ids),
+                        runtime=self.runtime or get_hip_runtime(),
+                        consumer="layer-outer DMS prefill",
+                        target_hidden_chunk_sink=target_hidden_chunk_sink,
+                    )
+                except BaseException:
+                    dms_capture.close()
+                    raise
             with (
-                closing(dms_capture) if internal_dms_capture else nullcontext(),
+                self._closing_prefill_resource(dms_capture) if internal_dms_capture else nullcontext(),
                 q8_t16_two_wave_prefill_session(
                     _gguf_q8_t16_two_wave_prefill_applies(
                         getattr(self.runner, "backend", "hip_gfx1100"),
@@ -19636,6 +19589,7 @@ class Qwen35GGUFResidentSession:
                     )
                     gpu_stage_recorder.mark("prefill_chunk_metadata")
                     for layer_id, layer_type in enumerate(self.runner.weights.config.layer_types):
+                        self._check_prefill_control(stream=stream)
                         layer_sequence = 0
                         if recorder is not None:
                             layer_sequence = recorder.submit(
@@ -19799,6 +19753,7 @@ class Qwen35GGUFResidentSession:
                 active_chunk_key: tuple[int, int, int] | None = None
                 active_bulk_scratch = None
                 for layer_id, layer_type in enumerate(self.runner.weights.config.layer_types):
+                    self._check_prefill_control(stream=stream)
                     expert_sidecar = None
                     if (
                         self.use_expert_sidecar
@@ -19826,6 +19781,7 @@ class Qwen35GGUFResidentSession:
                         else:
                             raise ValueError(f"unsupported GGUF layer type {layer_type!r}")
                         for start, end in layer_ranges:
+                            self._check_prefill_control(stream=stream)
                             chunk_rows = end - start
                             layer_sequence = 0
                             if recorder is not None:
@@ -19914,7 +19870,9 @@ class Qwen35GGUFResidentSession:
                         )
                     finally:
                         if expert_sidecar is not None:
-                            expert_sidecar.free(runtime=runtime)
+                            self._cleanup_prefill_resource(
+                                partial(expert_sidecar.free, runtime=runtime), stream=stream,
+                            )
                     if layer_type == FULL_ATTENTION and dms_pack_sink is not None:
                         # Layer-outer DMS pack: this layer's K/V is complete in
                         # the shared oracle pair; pack it into the compact store
@@ -20056,6 +20014,7 @@ class Qwen35GGUFResidentSession:
                     stream=stream,
                     capture_hidden_seed_fp32=False,
                 )
+            self._check_prefill_control(stream=stream)
             gpu_stage_recorder.mark("prefill_output_norm")
             self._last_target_hidden_ptr = int(last_src_ptr)
             self._position = rows
@@ -20090,8 +20049,8 @@ class Qwen35GGUFResidentSession:
                 recorder.complete(sample_sequence, stream=stream)
             return result
         finally:
-            gpu_stage_recorder.close()
-            self._release_int8_prefill_oracle_buffers()
+            self._cleanup_prefill_resource(gpu_stage_recorder.close, stream=stream)
+            self._cleanup_prefill_resource(self._release_int8_prefill_oracle_buffers, stream=stream)
 
     def _verify_token_embedding_reader_cached(self) -> GGUFReader:
         reader = self._verify_token_embedding_reader
@@ -22002,7 +21961,11 @@ class Qwen35GGUFResidentSession:
         return execution_paths, captures
 
     def native_rows_bound_kv_backing(self, sessions):
-        """Return the BF16 chunk addressable by all compact native rows."""
+        """Return the pool backing when every compact row is a BF16 lease on this owner.
+
+        ``None`` names a capability miss: the native row kernels address one
+        BF16 KV backing through the batch owner's compact slots.
+        """
         backing = None
         for index, session in enumerate(sessions):
             if index == 0:
@@ -22072,7 +22035,7 @@ class Qwen35GGUFResidentSession:
                 raise NotImplementedError("native rows require a bound KV lease per row")
             bound_kv_backing = self.native_rows_bound_kv_backing(bound_kv_sessions)
             if bound_kv_backing is None:
-                raise NotImplementedError("native rows require one shared BF16 KV chunk")
+                raise NotImplementedError("native rows require BF16 KV leases on the batch owner's compact slots")
         current_positions = list(self.row_positions)
         if bound_kv_backing is not None:
             current_positions[:rows] = [int(session.position) for session in bound_kv_sessions]
@@ -22684,7 +22647,7 @@ class Qwen35GGUFResidentSession:
             # Keep the common prefill route owner inside graph/flush guards.
             # Verification never enters this prompt-only scope; ordinary-only
             # Q8/pack8 controls remain at the ordinary prefill entry.
-            with self._prefill_route_sessions():
+            with self._prefill_route_sessions(multiple_sequences=len(session_tuple) > 1):
                 return self._prefill_batch_native_impl(
                     prompt_token_ids,
                     sessions=sessions,
@@ -26667,7 +26630,7 @@ class Qwen35GGUFResidentSession:
         source: object,
         destination: object,
         layer_id: int,
-    ) -> tuple[tuple[object, object, int], ...]:
+    ) -> tuple[tuple[str, object, object, int], ...]:
         if self.runner is None or self.runner.weights is None:
             raise RuntimeError("GGUF resident session is closed")
         layout = getattr(source, "kv_layout", None) or getattr(destination, "kv_layout", None)
@@ -26699,16 +26662,16 @@ class Qwen35GGUFResidentSession:
             if storage == DType.INT8_PER_TOKEN_HEAD and layout.int8_kv_value_bf16
             else (DType.INT8.itemsize if storage == DType.INT8_PER_TOKEN_HEAD else DType.BF16.itemsize)
         )
-        plane_specs: list[tuple[str, int]] = [
-            ("full_key_caches", key_row_nbytes),
-            ("full_value_caches", value_row_nbytes),
+        plane_specs: list[tuple[str, str, int]] = [
+            ("key_payload", "full_key_caches", key_row_nbytes),
+            ("value_payload", "full_value_caches", value_row_nbytes),
         ]
         if int(layer_id) in frozenset(layout.bf16_mirror_layer_indices):
             mirror_row_nbytes = payload_elements * DType.BF16.itemsize
             plane_specs.extend(
                 (
-                    ("full_bf16_mirror_key_caches", mirror_row_nbytes),
-                    ("full_bf16_mirror_value_caches", mirror_row_nbytes),
+                    ("bf16_mirror_key", "full_bf16_mirror_key_caches", mirror_row_nbytes),
+                    ("bf16_mirror_value", "full_bf16_mirror_value_caches", mirror_row_nbytes),
                 )
             )
         if storage == DType.INT8_PER_TOKEN_HEAD:
@@ -26720,12 +26683,12 @@ class Qwen35GGUFResidentSession:
             scale_row_nbytes = int(cfg.head_count_kv) * group_factor * layout.scale_dtype.itemsize
             plane_specs.extend(
                 (
-                    ("full_k_scale_caches", scale_row_nbytes),
-                    ("full_v_scale_caches", scale_row_nbytes),
+                    ("key_scale", "full_k_scale_caches", scale_row_nbytes),
+                    ("value_scale", "full_v_scale_caches", scale_row_nbytes),
                 )
             )
-        planes: list[tuple[object, object, int]] = []
-        for field_name, row_nbytes in plane_specs:
+        planes: list[tuple[str, object, object, int]] = []
+        for role, field_name, row_nbytes in plane_specs:
             if field_name in {"full_key_caches", "full_value_caches"} and not hasattr(source, field_name):
                 source_buffer = source.full_cache(int(layer_id))[
                     0 if field_name == "full_key_caches" else 1
@@ -26742,7 +26705,7 @@ class Qwen35GGUFResidentSession:
                 raise RuntimeError(
                     f"GGUF packed KV copy plane {field_name} is missing at layer {layer_id}"
                 )
-            planes.append((source_buffer, destination_buffer, int(row_nbytes)))
+            planes.append((f"layer{layer_id}.{role}", source_buffer, destination_buffer, int(row_nbytes)))
         return tuple(planes)
 
     def _copy_packed_kv_rows(
@@ -26756,17 +26719,28 @@ class Qwen35GGUFResidentSession:
         rows: int,
         runtime: HipRuntime,
         stream: int,
+        session_page: tuple[GlobalDeviceKVPool, int, int] | None = None,
+        packed_to_session: bool = False,
     ) -> None:
         if int(rows) <= 0:
             return
-        for source_buffer, destination_buffer, row_nbytes in self._packed_kv_copy_planes(
+        for role, source_buffer, destination_buffer, row_nbytes in self._packed_kv_copy_planes(
             source,
             destination,
             layer_id,
         ):
+            src = int(source_buffer.ptr) + int(source_start) * row_nbytes
+            dst = int(destination_buffer.ptr) + int(destination_start) * row_nbytes
+            if session_page is not None:
+                pool, page_id, page_row = session_page
+                address = pool.global_pool.page_pointer(role, page_id) + page_row * row_nbytes
+                if packed_to_session:
+                    dst = address
+                else:
+                    src = address
             runtime.memcpy_async(
-                int(destination_buffer.ptr) + int(destination_start) * row_nbytes,
-                int(source_buffer.ptr) + int(source_start) * row_nbytes,
+                dst,
+                src,
                 int(rows) * row_nbytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
                 int(stream),
@@ -26793,11 +26767,24 @@ class Qwen35GGUFResidentSession:
         either backing is a set of arbitrary arena pages.
         """
 
-        for logical_start, session_physical, segment_rows in _gguf_device_kv_copy_segments(
-            session,
-            start_position=start_position,
-            rows=rows,
-        ):
+        allocation = getattr(session, "_device_kv_allocation", None)
+        pool = getattr(session, "_device_kv_pool", None)
+        if allocation is not None and isinstance(pool, GlobalDeviceKVPool):
+            # Validate and split the whole logical range before issuing a copy.
+            start, stop = int(start_position), int(start_position) + int(rows)
+            if start < 0 or stop < start or stop > 256 * len(allocation.block_ids):
+                raise ValueError("GGUF device KV allocation does not cover the copy range")
+            segments = []
+            while start < stop:
+                take = min(stop - start, 256 - start % 256)
+                segments.append((start, 0, take))
+                start += take
+        else:
+            pool = None
+            segments = _gguf_device_kv_copy_segments(
+                session, start_position=start_position, rows=rows,
+            )
+        for logical_start, session_physical, segment_rows in segments:
             for packed_logical, packed_physical, take in packed_state.copy_segments(
                 slot_index,
                 start_position=logical_start,
@@ -26806,6 +26793,10 @@ class Qwen35GGUFResidentSession:
                 session_start = int(session_physical) + (
                     int(packed_logical) - int(logical_start)
                 )
+                session_page = None
+                if pool is not None:
+                    page_index, page_row = divmod(int(packed_logical), 256)
+                    session_page = (pool, int(allocation.block_ids[page_index]), page_row)
                 if packed_to_session:
                     self._copy_packed_kv_rows(
                         packed_state,
@@ -26816,6 +26807,8 @@ class Qwen35GGUFResidentSession:
                         rows=int(take),
                         runtime=runtime,
                         stream=stream,
+                        session_page=session_page,
+                        packed_to_session=True,
                     )
                 else:
                     self._copy_packed_kv_rows(
@@ -26827,6 +26820,7 @@ class Qwen35GGUFResidentSession:
                         rows=int(take),
                         runtime=runtime,
                         stream=stream,
+                        session_page=session_page,
                     )
 
     def _packed_verify_initial_linear_state(
@@ -30358,6 +30352,7 @@ class Qwen35GGUFResidentSession:
         return tuple(errors)
 
     def close(self) -> None:
+        self._drain_deferred_prefill_cleanup()
         runtime = self.runtime or get_hip_runtime()
         # Refuse an invalid close order before mutating any live resource. The
         # journal must release its borrowed producer buffers before its target.
@@ -30452,6 +30447,8 @@ class Qwen35GGUFResidentSession:
         memory = StateMemory(runtime, malloc, free)
         state.rollback.close(memory)
         state.canonical.close_scratch(memory)
+        if self.runner is not None:
+            self.runner.__dict__.get("_unquiesced_prefill_sessions", {}).pop(id(self), None)
         if self.runner is not None and self._owns_runner:
             self.runner.close()
         self.runner = None
@@ -30934,14 +30931,13 @@ def _gguf_int8_prefill_direct_enabled() -> bool:
     the route plans chunk-sized hidden storage instead of full-capacity
     layer_outer planes. GGUF adapts its BF16 gate to the direct leaves'
     FP16 gate ABI, and the Hadamard leaf's FP16 output back to the BF16
-    projection consumer. The pre-adapter direct-prefill quality failure
-    remains a reason not to change the arithmetic default in this repair;
-    a new calibrated comparison must separate remaining INT8-read drift
-    from the historical dtype defect. Env "1" selects direct prefill;
-    "0" keeps the oracle route.
+    projection consumer. On by default: the calibrated same-prefix gate and
+    the task gate accepted the direct route for per-token-head and
+    tail-four Hadamard INT8 (R0404). Env "0" restores the BF16-oracle route
+    as a rollback lever; docs/REFACTOR.md R0526 owns its removal.
     """
 
-    return _env_flag(_GGUF_INT8_PREFILL_DIRECT_ENV, False)
+    return _env_flag(_GGUF_INT8_PREFILL_DIRECT_ENV, True)
 
 
 _GGUF_INT8_PREFILL_SLOT_LOCAL_AOTRITON_ENV = (

@@ -385,6 +385,7 @@ class PrefillF16StagingWorkspace:
     nbytes: int
     workspace_owner: object | None = None
     cast_library: ctypes.CDLL | None = None
+    multiple_sequences: bool = False
 
     def __post_init__(self) -> None:
         if int(self.ptr) <= 0 or int(self.nbytes) <= 0:
@@ -405,6 +406,7 @@ def prefill_f16_staging_session(
     workspace_owner: object | None = None,
     cast_library: ctypes.CDLL | None = None,
     enable_t16: bool = True,
+    multiple_sequences: bool = False,
 ) -> Iterator[None]:
     """Bind bounded prefill scratch; T16 staging is independently scoped."""
 
@@ -415,6 +417,7 @@ def prefill_f16_staging_session(
             nbytes=int(workspace_nbytes),
             workspace_owner=workspace_owner,
             cast_library=cast_library,
+            multiple_sequences=multiple_sequences,
         )
     enabled_token = _prefill_f16_staging_session_enabled.set(bool(enabled and enable_t16))
     workspace_token = _prefill_f16_staging_workspace.set(workspace)
@@ -557,6 +560,13 @@ def _launch_prefill_f16_staged(
         quant=key.quant,
         variant=key.variant,
     )
+    workspace = prefill_f16_staging_workspace()
+    if (
+        workspace is not None
+        and workspace.multiple_sequences
+        and getattr(sibling, "requires_single_prefill_sequence", False)
+    ):
+        return False
     count = int(rows) * int(in_features)
     stage_ptr = _prefill_f16_stage_ptr(count)
     if stage_ptr <= 0:
@@ -570,7 +580,6 @@ def _launch_prefill_f16_staged(
     )
     stage_kwargs = dict(kwargs)
     stage_kwargs.pop("library", None)
-    workspace = prefill_f16_staging_workspace()
     owner_type = getattr(sibling, "workspace_owner_type", None)
     if (
         workspace is not None

@@ -156,10 +156,16 @@ Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
 
 Scope: `_small_b_rowtile_chunks`.
 
-Done when: Dependency: defaults-only gfx1100 and gfx1151 direct/server refreshes. **Clearing action:**
-exercise `LLM.generate()` and `hipengine serve` on both backends, trace Q6 root row chunks at eight
-requests and a non-divisible packed width, and compare logits/output and cleanup with the registered
-R4 composition.
+The gfx1100 defaults-only direct and HTTP checks are complete. Both exercised the
+planar Q6 root at eight requests and a non-divisible packed width; outputs matched
+the registered four-row composition and allocations returned to baseline. The
+same width-eight Japanese translation case disagreed with autoregressive decode
+under both chunk policies; investigate that separately under R0509. See the
+[gfx1100 validation record](../worklog/entries/20261120T192048.812558Z-lhl-gfx1100-planar-q6-chunks-d4b9e8.md).
+
+Done when: exercise `LLM.generate()` and `hipengine serve` on gfx1151 with default
+policy. Trace Q6 root chunks at eight requests and a non-divisible packed width,
+and compare logits/output and cleanup with the registered four-row composition.
 
 ### R0213 — Mirrored INT8 fallback migration and validation
 
@@ -167,15 +173,20 @@ Owner: `hipengine/kvcache/dense.py`.
 
 Scope: `tests/test_unit_qwen38_int8_kv_capability.py`; `tests/test_unit_qwen35_gguf_int8_kv_policy.py`; `tests/test_unit_gguf_packed_verify_layout.py`.
 
-Done when: Dependency: finish the remaining replacement validation and migrate actual mirror consumers, not
-implement row-batched attention again. **Clearing action:** exercise public direct and mirrored
-requests on both HIP backends with short, long, shifted and ragged allocations, cancellation,
-refill, resource rejection and cleanup; record selected storage/attention sources and actual
-persistent/transient ownership. Use the current planner to price these cases rather than reusing old
-capacity ceilings. Migrate or explicitly retire remaining mirrored callers before removing its
-allocation/copy/dispatch code. Run `tests/test_unit_qwen38_int8_kv_capability.py`,
-`tests/test_unit_qwen35_gguf_int8_kv_policy.py`, `tests/test_unit_gguf_packed_verify_layout.py` and
-`tests/test_unit_gguf_int8_mtp.py` alongside that public validation.
+The gfx1100 public lifecycle check passed on Qwen3.8-27B-Q4_K_M with compact
+INT8 and a diagnostic mirror control. `LLM.generate_detailed()` reported
+`int8_direct` without persistent mirrors and `bf16_mirror` with real mirror
+allocations. Short ragged prompts, a 1153-token prompt and a shifted continuation
+with 512 reused tokens produced matching greedy IDs. Both arms passed
+cancellation, refill, named capacity refusal, recovery and allocation teardown.
+The capability, policy, packed layout and INT8 MTP host bundle and four live
+page/split transition cases passed.
+
+Done when: validate the corresponding public lifecycle on gfx1151, then migrate
+or explicitly retire the remaining shared mirror consumers before removing their
+allocation, copy and attention dispatch code. The scratch planner, resumed
+prefill, packed verifier state transfer and full-attention cache binding still
+consume mirror state; the gfx1100 comparison does not retire any of them.
 
 ### R0214/R0215 / R0378 — Cumulative-semantic rollback-control migration
 
@@ -270,6 +281,27 @@ folded into a general drafter-quantization setting.
 **Clearing action:** run `scripts/qwen38_eagle4_baseline.py --n-draft 2 --reps 3
 --max-new-tokens 25` with the control unset, confirm AR-exact output and
 acceptance, then remove the env read and the BF16 fallback branch.
+
+### R0526 — GGUF direct INT8 prefill rollback control
+
+Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
+
+Scope: `HIPENGINE_GGUF_INT8_PREFILL_DIRECT` (default on); the BF16-oracle
+prefill attention branch it selects when set to `0` on mirror-free INT8 KV.
+
+Direct prefill reads the retained INT8 store instead of a temporary BF16 K/V
+oracle. The calibrated same-prefix evaluator and the six-category task gate
+accepted it for per-token-head and tail-four Hadamard INT8 on Qwen3.8-27B
+(gfx1100), and it is the default. The control exists only as an arithmetic
+rollback lever.
+
+Done when: the direct route has served the admitted mirror-free INT8
+configurations as the default without a rollback, including a gfx1151 run.
+**Clearing action:** run
+`python scripts/execution_profile_gguf_int8_direct_prefill_task_gate.py --model "$GGUF_MODEL" --backend <target>`
+(both `--kv-layout` values)
+on each target with the control unset and confirm the candidate arm passes,
+then remove the env read and the oracle branch selected by `0`.
 
 ### R0217 — PM4 diagnostic controls and transport rollback
 
@@ -693,50 +725,6 @@ rather than trusting that field. Run the graph-policy nodes in
 then exercise public `LLM.generate()` with the repaired route confirmed and allocations drained.
 Evaluate capture-inclusive wall separately before an automatic performance choice.
 
-### R0281-GGUF-REPACK — Decode layout control and comparison callers
-
-Owner: `hipengine/loading/qwen35_gguf_policy.py`.
-
-Scope: `resolve_gguf_decode_repack()`, `use_wmma_prefill`, `use_gemv_decode`;
-`HIPENGINE_GGUF_DECODE_REPACK`.
-
-Done when: complete public layout/lifecycle validation on gfx1100. Retain explicit
-API/environment layout selection as load-time resource policy and diagnostics:
-`resolve_gguf_decode_repack()` already gives admission and materialization one
-meaning with explicit-value precedence. Semantic and true-AR comparison harnesses
-still exercise both values. No reader retirement is needed for these maintained
-comparisons. Preserve per-tensor capability, byte planning, cleanup and observed
-raw-fastpath containment; never use artifact/measurement admission allowlists or
-change activation math as a repacking side effect.
-
-**Clearing action:** exercise actual public default/raw requests with compatible
-quants on gfx1100 and confirm layouts, selectors, no duplicate raw/T16 residency,
-bounded allocation and cleanup. The decode-repack semantics/dispatch/fastpath,
-GDN semantic-gate and benchmark-metadata unit bundle passes. Local gfx1151 public
-Q4_K_S default/raw requests produce distinct planned/resident layouts, no raw/T16
-allocation pair on one weight, matching short greedy output and clean tracked
-allocation teardown. This is local lifecycle evidence, not a full model-quality
-or cross-backend parity claim.
-
-### R0281-CONV — Convolution schedule selector and isolation profiles
-
-Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
-
-Scope: `HIPENGINE_GGUF_LINEAR_ATTN_CONV_PREFILL_MODE`.
-
-Done when: finish gfx1100 primitive/public generation validation with route engagement
-and cleanup. Keep the schedule selector as a supported diagnostic: the full-stack
-runner caches its resolved registered callable, and the maintained sweep's baseline
-isolation profile sets it before use. Host policy/registry/profile tests and gfx1151
-primitive output/final-state checks pass. The public ordinary-prefill test
-`tests/test_live_gguf_conv_prefill_owner.py` confirms both baseline/tiled callable
-selection, repeated output and allocation teardown on gfx1151. Packed NextN prompts
-use a different convolution entry and are not this selector's engagement gate.
-Preserve backend auto choices, exact baseline/segmented/state-capture fallbacks and
-the tiled gfx1151 implementation. No environment-reader retirement is required while
-this comparison remains supported. Do not turn cleanup into gfx1100 promotion or
-remove kernels based on old schedule names.
-
 ### R0281-SELECTED-PAIR — Selected-MoE pair-reuse control retirement
 
 Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
@@ -751,16 +739,18 @@ request-local package floor. The batch-route gate now uses that scope without mo
 these environment values and reports scoped policy separately from ambient metadata.
 Preserve per-lane fallback kernels, backend defaults and the separate request-local
 small-row scope.
-The three packed width scopes now use context-local token/reset storage rather than
-process globals; overlapping-thread and nested-failure tests cover isolation. Local
-public C8 MoE generation confirms all three package-floor scopes engage and restore
-with clean tracked allocation teardown. This does not complete reader migration or
-the full callable/neighbor-width matrix below. **Clearing
-action:** run `tests/test_unit_qwen35_gguf_compact_moe_gemv_routing.py` and
-`tests/test_unit_execution_profile_gguf_batch_route_gate.py`; migrate the gate and `docs/ENVS.md`
-with any reader removal. A runtime migration also needs the primitive pair-reuse parity tests and
-public C8 MoE generation on both intended backends, with selected callables, neighboring/non-C8
-widths and cleanup recorded. A release-window deadline alone cannot replace these contracts.
+The packed-width scopes are context-local. On the W7900, public production generation
+on Qwen3.6-35B-A3B-UD-Q4_K_M at request widths 3, 7, 8 and 9 matched greedy tokens
+with package defaults, forced on and forced off, and returned tracked allocations to
+baseline. Direct callable tracing confirmed Q4 gate/up at physical width eight and
+Q6 down with the explicit opt-in. This model has no Q5_K down experts; the Q5_K leaf
+passed primitive parity, but a public Q5_K trace needs a compatible checkpoint.
+
+**Clearing action:** run `tests/test_unit_qwen35_gguf_compact_moe_gemv_routing.py`
+and `tests/test_unit_execution_profile_gguf_batch_route_gate.py` with reader removal;
+migrate the gate metadata and `docs/ENVS.md` together. Preserve the remaining
+model-backed Q5_K check and the gfx1151 callable, neighbor-width, parity and cleanup
+matrix before removing any shared reader.
 
 ### R0313 / R0314 / R0315 / R0316 / R0318 / R0320 — Laguna legacy MMQ selector migration
 
@@ -1218,39 +1208,6 @@ role-policy and dense-metadata contracts; then GPU global/SWA parity across part
 and verifier cases plus public `LLM.generate()` at short, boundary-neighbor and unrelated lengths.
 Confirm selected variants, append ordering, state/output equality and cleanup.
 
-### R0387 — Dense gfx1100 packed-step profiling follow-up
-
-Owner: `hipengine/runtime/gguf_linear.py`.
-
-Scope: `tests/test_unit_server_f1_concurrency_bench.py`; `tests/test_unit_gguf_ar_decode_control.py`.
-
-**Remaining work:** profile the dense packed decode step on gfx1100 before choosing a kernel,
-state-transfer or submission change. The old comparison did not show aggregate scaling, but it is
-not a measurement of today's route. Keep default packed execution and its scalar comparison; do not
-infer a current speed result or disable the route from the old timing.
-
-**Status (2026-11-10):** concurrency evidence collected on the W7900 (c1/c2/c4 plus
-neighboring c3/c5 and unrelated c8/c13; dense Qwen3.8-27B-Q4_K_M, BF16 KV, greedy,
-strict): every width is route-clean and deterministic except c4, which shows an
-intermittent packed-decode nondeterminism (1 divergence in 18 runs) — filed as
-the local c4 correctness investigation (R0523). rocprofv3 graph-mode cache-only census collected for c1+c2 and c1+c4
-(capture excluded, one steady replay); both c2 and c4 close (the c2 dense-down
-census filter was corrected to count the col8_residual variant). Prerequisite test
-bundles green. See
-[`worklog/entries/20261110T221602.442597Z-lhl-r0387-packed-step-c4-nondeterminism-15b932.md`](../worklog/entries/20261110T221602.442597Z-lhl-r0387-packed-step-c4-nondeterminism-15b932.md)
-and `benchmarks/results/2026-11-10-w7900-qwen38-27b-q4km-r0387-*`. The c4 correctness issue is closed; see [the repair record](../worklog/entries/20261119T222435.493300Z-lhl-r0523-compact-q4-c4-0854fc.md).
-
-Done when: inspect `scripts/server_f1_concurrency_bench.py --help`, then collect matched
-current c1/c2/c4 and neighboring/unrelated logical-width requests on one gfx1100 host with model,
-quant, KV policy, context, sampler, queue count and execution profile recorded. Confirm actual
-public packed submission and slot/state ownership. Profile warmed cache-only execution with
-`rocprofv3 --kernel-trace`; separate projection/attention work, state/KV copies, host submission and
-synchronization, and separate capture from replay. Check teacher-forced numerics/tasks for changed
-arithmetic and exact ownership, ragged/shrinking groups, cancellation, repeats and cleanup. Preserve
-complete request-wall and per-request latency alongside aggregate throughput. Run
-`tests/test_unit_server_f1_concurrency_bench.py`, `tests/test_unit_gguf_ar_decode_control.py` and
-execution-profile contract tests before changing the comparison interface.
-
 ### R0459 — Row-split GDN recurrence removal decision
 
 Owner: `hipengine/generation/qwen4_exp_profiles.py`.
@@ -1269,55 +1226,6 @@ remaining check needs a Qwen4Exp Q4_K_M checkpoint: load it through
 `hipengine.LLM(..., execution_profile="production")`, verify the resolved strict
 fallback and actual GDN leaf, then generate and close. Do not substitute a
 similarly named model or count the CPU binder test as that public execution.
-
-### R0471 — Optional selected DP4A adapter intent
-
-Owner: `hipengine/loading/gguf_selected_contract.py`.
-
-Scope: `bind_selected_call`, `SelectedCallIntent`, `SELECTED_OPTIONAL_ADAPTERS`.
-
-The shared selected-call intent now represents the optional DP4A routes
-(`HIPENGINE_GGUF_RAW_SELECTED_DP4A`, `HIPENGINE_GGUF_T16_SELECTED_DP4A`,
-`HIPENGINE_GGUF_Q4K_SELECTED_DUAL_DP4A`) instead of refusing them: the intent
-declares the route and the caller-owned Q8_1 workspace, and a bound call records
-the conversion symbol, the dp4a kernel, the Q8_1 operand and the plan-owned
-workspace (`moe_q8_1`, scratch-plan lifetime, per-token rows and the resident's
-K). Engagement still comes from the live selectors, so one plan binds both
-arithmetic contracts and a certificate never covers the other. Row limits,
-ordered dual partners, the strict two-single fallback and F32 capabilities are
-unchanged.
-
-The host bundle and public gfx1151 optional-adapter on/off checks pass, including
-C2 AR after the BF16-QKV/FP32-Conv scratch repair. They execute `ar_decode_rows`
-and `ar_prefill`, not `ar_decode_native_rows`. The public scheduler integration is
-now implemented on gfx1100: `Qwen35GGUFResidentModelRunner._step_native_rows_compact`
-(`hipengine/generation/qwen35_gguf.py`) routes a compact, all-greedy physical group
-through the batch owner's `step_rows_native` when the generator requests
-`native_batch_decode`, flushing packed state, aligning the owner cursor to
-slot-view 0 and recording tokens through `_record_native_token`; it returns False
-to fall back to packed/serial, so the default path is untouched. Host ownership
-tests (`tests/test_unit_gguf_native_rows_scheduler.py`) pass RED->GREEN. See
-[`worklog/entries/20261111T211401.188154Z-lhl-r0471-impl-fe7f1d.md`](../worklog/entries/20261111T211401.188154Z-lhl-r0471-impl-fe7f1d.md).
-
-The public gfx1100 check is complete on Qwen3.6-35B-A3B-UD-Q3_K_M.
-Compact native rows use the scheduler's live BF16 KV leases when all rows fit
-one backing chunk; unsupported layouts continue through packed or serial
-decode. With decode repacking disabled, public generation exercised both the
-unconverted Q6_K kernel and the optional Q8_1 conversion plus DP4A kernel.
-The enabled resident certificate binds `moe_q8_1` to the conversion; the disabled
-certificate records the unconverted call. See the [validation record](../worklog/entries/20261120T163814.266757Z-lhl-r0471-public-native-rows-9d78ae.md).
-
-Done when: integrate compact native-row execution with resident scheduler session,
-position, active-slot, state/KV and reclaim ownership, preserving packed/serial
-routes; then run public native-row generation with an optional adapter engaged
-and report its actual launch plus the bound kernel, converter and workspace
-owner from the resident certificate. An unengaged run of the same artifact must
-report the unconverted record. The clearing host checks are
-`tests/test_integration_gguf_invocation_contract.py`,
-`tests/test_integration_gguf_selected_call_intents.py` and
-`tests/test_integration_gguf_execution_authorization.py`, all passing today for
-the host contract. Any changed arithmetic default additionally follows the
-execution-profile gate. The optional adapter remains opt-in.
 
 ### R0484 — Surya decode fallback and sparse-chunk work
 
@@ -1435,14 +1343,17 @@ Public dense and DMS pressure checks exercise real 512-token reuse, speculative 
 and zero tracked allocations after close. Fresh/resumed INT8 token differences disappear
 when both paths select direct-INT8 prefill; default fresh prefill uses a transient BF16
 oracle instead. This diagnostic does not change the arithmetic default or establish its
-numerical quality. The separate Japanese AR/speculative mismatch reproduces with caching
-off, strict mode, and BF16 KV; it remains an unresolved server parity-gate failure.
+numerical quality. On gfx1100, the separate eight-request Japanese translation
+mismatch traced to the grouped planar-Q6 hipBLASLt prefill projection, not to
+checkpoint restore. The [scoped repair](../worklog/entries/20261121T032539.131734Z-lhl-r0509-packed-q6-prefill-2ccb11.md)
+restores parity across the canonical seven- and eight-request HTTP suite. The
+post-fix compact-INT8 radix gate also passed all four categories with 512-token
+prefix hits, speculative cycles and matching prefix-reusing AR outputs.
 
-Done when: Keep the rollback until shared accounting and coordinated eviction are tested. Run
-`scripts/int8_mtp_prefix_gate.py` against a radix-enabled server: require real prefix hits, compact
-INT8, speculative cycles and parity with the same prefix-reusing AR route. A cache miss or AR-only
-response is not a pass. Include budget pressure, overwrite, target eviction and shutdown release
-tests.
+Done when: decide whether to retain the explicit entry-cap and zero-disable
+controls across supported backends. Before removing either control, run the
+same-route server parity gate on each affected backend and preserve shared
+budget pressure, overwrite, target eviction and shutdown-release coverage.
 
 ### R0515 — Decide retirement of the Gemma 4 gate/up MMQ rollback
 
@@ -1471,26 +1382,6 @@ the lever and migrate its A/B callers (`scripts/gemma4_mmq_arm_attribution.py`,
 `scripts/gemma4_mmq_prefill_length_probe.py`, `scripts/gemma4_mmq_default_route_check.py`,
 the row-invariance GPU tests) to the exact `HIPENGINE_GEMMA4_MOE_PREFILL=grouped` pin.
 This is switch retirement, not reconsideration of the default-on decision.
-
-### R0519 — Decide the compensated Gemma WMMA candidate independently of selectors
-
-Owner: `hipengine/kernels/hip_gfx1100/gemma4/gemma4_experts.py`.
-
-Scope: `wmma_plain`; `HIPENGINE_GEMMA4_MOE_PREFILL`.
-
-**gfx1151 measurement (2026-11-08):** the lead chose promotion, but its 2.7x premise is stale.
-Same-process public `LLM.generate` prefill on the UD-Q4_K_XL artifact: the production default
-(fused T16 WMMA `gate_up_fused_t16`/`down_t16`) runs 1640/2106/1989 tok/s at 256/1024/2048
-tokens; `HIPENGINE_GEMMA4_MOE_PREFILL=wmma` runs 480/504/486 tok/s and never reaches a
-compensated WMMA owner on the T16-converted layout (route counts show `selected_gemv`).
-Promotion was not applied; the lead re-decides between retiring and repairing the candidate.
-
-Done when: Deferred candidate decision: evaluate the compensated route under the current applicable
-execution-profile contract, then promote, repair or retire its Gemma wiring. The old absolute-tail
-discussion is historical evidence, not permission to weaken the current gate or to change unrelated
-defaults. Preserve exact comparison modes, independently useful kernels and current automatic
-dispatch. If retiring candidate modes, inventory their harness callers and remove only
-candidate-specific wiring/tests after preserving the required comparisons.
 
 ### R0521 — Revisit backend-specific decode graph engagement separately from telemetry
 
@@ -1813,26 +1704,6 @@ re-certifying or replacing non-exact defaults under their arithmetic gates. Afte
 verifies strict fallback and batch-invariant behavior, retire omitted-profile legacy selection and
 duplicate environment adapters, retaining registered strict fallbacks. Verify public resolution and
 fallback attribution across registered, failed and missing-plan cases before removing compatibility.
-
-### R0207 — Migrate remaining chunk-local KV consumers before allocator retirement
-
-Owner: `hipengine/kvcache/`.
-
-Scope: `dense_pool`, `layer_outer`.
-
-**Deferred storage migration:** replace base-pointer execution with page-table views across chunks
-and replace DMS transient ownership before removing unused legacy factories, chunk allocation or
-identity branches. Keep same-arena checks until snapshot restore proves equivalent ownership;
-missing benchmark coverage is not a refusal reason.
-
-Done when: `uv run pytest tests/test_unit_kvcache_global_device_pool.py
-tests/test_unit_gguf_vmm_kv_pool.py tests/test_unit_gguf_global_pool_growth.py
-tests/test_unit_gguf_device_kv_binding.py tests/test_unit_gguf_prefix_cache_runner.py -q`. Then
-exercise real ordinary/DMS growth, prefix reuse, cancellation and teardown. Preserve the original
-BF16 long-context and no-mirror INT8 global-adapter gates on both gfx1100 and gfx1151:
-graph-pointer, lifecycle, cancellation, pressure, SLO and production load. Only after remaining
-registered packages migrate may compatibility fixtures retire. Registered strict/unfused/serial
-numerical fallbacks remain independent of allocator cleanup.
 
 ### R0523-C4 — Closed: intermittent gfx1100 c4 packed-decode nondeterminism
 
