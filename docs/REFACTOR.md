@@ -49,7 +49,7 @@ Validate with
 
 ## Outstanding work
 
-### R0526 — Stage Hy4 prefill expert routes on the device
+### R0529 — Stage Hy4 prefill expert routes on the device
 
 Owner: `hipengine/runtime/hy4_device.py`.
 

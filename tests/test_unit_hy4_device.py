@@ -110,5 +110,3 @@ def test_session_is_released_when_generation_fails(monkeypatch):
     with pytest.raises(TimeoutError, match='deadline'):
         g.generate_detailed(request(tokens=2, max_tokens=3))
     assert FakeSession.closed == 1
-
-
