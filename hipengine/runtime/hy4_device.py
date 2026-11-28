@@ -235,6 +235,7 @@ class Hy4DeviceSession:
                 "exp_tc": self._expert_tiles_max * 4,
                 "exp_rr": rmax * 4, "exp_rs": rmax * 4, "exp_rm": rmax * 4,
             })
+        self._dense_plan_ready = False
         self._head_plans = {}
         self._head_plan_uploaded = None
         self._head_cm_uploaded = None
@@ -247,6 +248,9 @@ class Hy4DeviceSession:
                 "head_da": hmax * (wide // 32) * EXPERT_I8_PLANES, "head_xs": hmax * (wide // 32),
             })
             other_bytes.update({
+                # Dense projections borrow the arithmetic scratch above, never the head plan.
+                "dense_te": (rows // EXPERT_TILE) * 4, "dense_tr": (rows // EXPERT_TILE) * 4,
+                "dense_tc": (rows // EXPERT_TILE) * 4, "dense_mask": rows * 4,
                 "head_planes": EXPERT_I8_PLANES * hmax * wide,
                 "head_te": self._head_tiles_max * 4, "head_tr": self._head_tiles_max * 4,
                 "head_tc": self._head_tiles_max * 4,
@@ -321,8 +325,37 @@ class Hy4DeviceSession:
         """Project `rows` device rows: dst = x @ name.T."""
         ptr, shape, qtype, _ = self.w._device[name]
         n, k = shape
-        self.w._dense_launch(qtype, rows, k, n)(src, ptr, dst, rows, k, n, runtime=self.runtime,
-                                                library=self._library(qtype))
+        launch = self.w._dense_launch(qtype, rows, k, n)
+        if launch is self.w._dense_iu8 and self._dense_staged(src, ptr, dst, rows, k, n):
+            return
+        launch(src, ptr, dst, rows, k, n, runtime=self.runtime, library=self._library(qtype))
+
+    def _dense_staged(self, src, ptr, dst, rows, k, n):
+        """Stage activation planes once for all output columns of a wide projection."""
+        gemm = self.w._head_grouped_i8
+        if gemm is None or rows < 128 or rows > self.rows or rows % 32 or k % 64 or n < 1024 or n % 16:
+            return False
+        size = rows * k
+        buf = self._buf
+        if (self._bytes['head_planes'] < size * EXPERT_I8_PLANES
+                or self._bytes['head_da'] < (size // 32) * EXPERT_I8_PLANES * 4
+                or self._bytes['head_xs'] < (size // 32) * 4):
+            return False
+        if not self._dense_plan_ready:
+            # One immutable identity plan for every complete prefix; allocate no GPU buffers here.
+            tiles = self.rows // EXPERT_TILE
+            for key, array in (("dense_te", np.zeros(tiles, np.int32)),
+                               ("dense_tr", np.arange(tiles, dtype=np.int32) * EXPERT_TILE),
+                               ("dense_tc", np.full(tiles, EXPERT_TILE, np.int32)),
+                               ("dense_mask", np.ones(self.rows, np.int32))):
+                self.runtime.memcpy(buf[key], array.ctypes.data, array.nbytes, MemcpyKind.HOST_TO_DEVICE)
+            self._dense_plan_ready = True
+        opts = dict(runtime=self.runtime, library=self.w._expert_i8_library)
+        hy4_expert_stage_i8(src, None, buf['dense_mask'], buf['head_planes'], buf['head_da'], buf['head_xs'],
+                            rows, k, EXPERT_I8_PLANES, **opts)
+        gemm(buf['head_planes'], buf['head_da'], ptr, buf['dense_te'], buf['dense_tr'], buf['dense_tc'], None,
+             dst, rows, n, k, rows // EXPERT_TILE, EXPERT_I8_PLANES, **opts)
+        return True
 
     def _dense_group(self, names, src, dsts, rows):
         for name, dst in zip(names, dsts, strict=True):
@@ -538,8 +571,10 @@ class Hy4DeviceSession:
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
         ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]
-        w._attention_output_launch(count, k, n)(buf["vout"], ptr, buf["attn_out"], count, k, n,
-                                                runtime=self.runtime, library=self._library(qtype))
+        launch = w._attention_output_launch(count, k, n)
+        if launch is w._dense_iu8 and self._dense_staged(buf['vout'], ptr, buf['attn_out'], count, k, n):
+            return
+        launch(buf["vout"], ptr, buf["attn_out"], count, k, n, runtime=self.runtime, library=self._library(qtype))
         # The residual kernel applies post_attention_norm once, as the reference does inside the add.
 
     def _indexer(self, i, count, pos0, cos, sin):

@@ -1,0 +1,30 @@
+"""Dense projection may borrow head arithmetic scratch, but not its live tile plan."""
+from types import SimpleNamespace
+
+import pytest
+
+from hipengine.runtime import hy4_device as mod
+
+
+@pytest.mark.parametrize('rows,k,n,want', [(127, 3072, 1024, False), (128, 3072, 1024, True),
+                                           (224, 3072, 1536, True), (225, 3072, 1536, False),
+                                           (512, 3072, 576, False), (512, 16384, 3072, True)])
+def test_dense_staged_uses_only_complete_tile_pairs_and_private_plan(monkeypatch, rows, k, n, want):
+    calls = []
+    s = object.__new__(mod.Hy4DeviceSession)
+    s._buf = {key: i + 20 for i, key in enumerate(('head_planes', 'head_da', 'head_xs', 'dense_te', 'dense_tr', 'dense_tc', 'dense_mask'))}
+    s._bytes = {key: 1 << 30 for key in s._buf}
+    s.rows, s._dense_plan_ready = 512, False
+    s.runtime = SimpleNamespace(memcpy=lambda dst, *args: calls.append(dst))
+    s.w = SimpleNamespace(_head_grouped_i8=lambda *a, **kw: calls.append('gemm'), _expert_i8_library=object())
+    monkeypatch.setattr(mod, 'hy4_expert_stage_i8', lambda *a, **kw: calls.append('stage'))
+    assert s._dense_staged(1, 2, 3, rows, k, n) is want
+    if want:
+        assert calls == [s._buf[key] for key in ('dense_te', 'dense_tr', 'dense_tc', 'dense_mask')] + ['stage', 'gemm']
+        calls.clear()
+        assert s._dense_staged(1, 2, 3, rows, k, n)
+        assert calls == ['stage', 'gemm']
+        s._bytes['head_planes'] = 1
+        assert not s._dense_staged(1, 2, 3, rows, k, n)
+    else:
+        assert calls == []

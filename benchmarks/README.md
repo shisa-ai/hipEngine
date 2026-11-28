@@ -7,7 +7,7 @@ Last updated: **2026-11-28 UTC**
 Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
 FP32 latent KV and no speculation in hipEngine.
 
-At 512 input tokens, ROCm llama.cpp had **2.18× the prefill throughput** and
+At 512 input tokens, ROCm llama.cpp had **2.03× the prefill throughput** and
 hipEngine had **1.23× the decode throughput** (geometric means across four
 prompts). Both engines used the same shards and token IDs. Each request timed
 32 decode transitions. All 24 greedy continuations in two three-repeat runs
@@ -15,10 +15,10 @@ matched llama.cpp. That comparison did not measure task quality.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 111.88–114.11 | 13.59–13.67 |
-| llama.cpp (ROCm) | 243.36–249.36 | 10.88–11.20 |
+| hipEngine | 120.16–122.58 | 13.64–13.66 |
+| llama.cpp (ROCm) | 243.78–248.51 | 10.99–11.17 |
 
-[512-row chunks: both runs, 256-row comparison, and teacher-forced accuracy](results/2026-11-28-gfx1151-hy4-chunk512-p512.json).
+[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json).
 The [device-resident forward](results/2026-11-24-gfx1151-hy4-device-resident-p512.json)
 raised prefill throughput by 52.2% and decode throughput by 101.2% versus the
 previous session at the same shape. It keeps every activation on the GPU
