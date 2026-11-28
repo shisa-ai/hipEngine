@@ -4,22 +4,25 @@ Last updated: **2026-11-28 UTC**
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
-Same-build HTTP measurements at `7dffc1f3e`: one uncached request, BF16 KV,
+Same-build HTTP measurements at `5efbe96f9`: one uncached request, BF16 KV,
 18 category and held-out prompts, two visits per workload. Rates pool tokens
 and time within each visit, then average the two visits.
 
 | Prompt tokens | Output cap | Decode mode | HTTP output tok/s | Prefill input tok/s | Post-prefill transitions/s |
 | ---: | ---: | --- | ---: | ---: | ---: |
-| 39–71 | 64 | Plain | 11.772 | 182.85 | 12.24 |
-| 39–71 | 64 | MTP, budget 3 | 20.771 | 169.92 | 22.85 |
-| 1,290 | 32 | Plain | 5.591 | 418.38 | 11.78 |
-| 1,290 | 32 | MTP, budget 3 | 6.405 | 365.00 | 21.40 |
-| 4,096 | 32 | Plain | 2.682 | 439.55 | 11.94 |
+| 39–71 | 64 | Plain | 11.743 | 184.50 | 12.20 |
+| 39–71 | 64 | MTP, budget 3 | 20.726 | 171.30 | 22.74 |
+| 1,290 | 32 | Plain | 5.795 | 447.51 | 11.78 |
+| 1,290 | 32 | MTP, budget 3 | 6.654 | 386.36 | 21.28 |
+| 4,096 | 32 | Plain | 2.841 | 473.42 | 11.94 |
 
 Outputs and draft accounting repeated within each mode. Budget three and
-plain decode matched on 17/18 short prompts and 18/18 at 1,290 tokens. The
-short difference was the [verified final-token near tie](results/2026-11-25-gfx1151-qwen38-ud-live-verifier-tail.json).
-[Per-visit rates and matched cohorts](results/2026-11-25-gfx1151-qwen38-ud-same-build-scoreboard.json)
+plain decode matched on 16/18 short prompts and 18/18 at 1,290 tokens. The
+short differences are single positions that earlier rounding-class changes
+also flipped (`general_ja_explain` output 41, `heldout_mixed_summary`
+output 12); see the [Q3_K bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin.json).
+[Per-visit rates and matched cohorts](results/2026-11-28-gfx1151-qwen38-ud-same-build-scoreboard.json)
+· [Scoreboard at `7dffc1f3e`](results/2026-11-25-gfx1151-qwen38-ud-same-build-scoreboard.json)
 · [Earlier prefill experiments](HISTORY.md#qwen38-27b-ud-prefill-experiments-on-radeon-8060s).
 
 Removing the strict pin on the layer-0 Q3_K projection raised 4,096-token
