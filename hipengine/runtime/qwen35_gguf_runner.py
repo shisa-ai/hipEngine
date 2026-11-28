@@ -4104,6 +4104,7 @@ class Qwen35GGUFFullStackRunner:
         recurrent_state,
         stream: int,
         runtime: HipRuntime,
+        packed_mode_override: str | None = None,
     ) -> None:
         """Dispatch the selected qwen35 GGUF GDN prefill implementation.
 
@@ -4154,6 +4155,30 @@ class Qwen35GGUFFullStackRunner:
                 mode = _gguf_gdn_prefill_backend_exact_mode(self.backend)
             else:
                 mode = requested_mode
+        if packed_mode_override is not None:
+            # A packed multi-segment slab in a cluster8 session: the cluster8
+            # recurrence is admitted for single sequences, so packed slabs keep
+            # the compact peer segmented route the automatic policy selects for
+            # them rather than the exact per-slot fallback.
+            mode = packed_mode_override
+        if (
+            mode == "chain_peer_cluster8"
+            and requested_mode == "frozen"
+            and _gguf_gdn_prefill_mode() == "auto"
+            and int(rows) < _gguf_gdn_prefill_segment_threshold()
+        ):
+            # Automatic policy only: slabs below the segment threshold (short
+            # prompts and prompt tails) keep the compact peer route. The
+            # short-prompt gate measured cluster8 farther from the exact route
+            # than compact there, and the gain is confined to full chunks. An
+            # explicit cluster8 selection is honored at every row count.
+            mode = "chain_compact_peer_wave32"
+        if self.fp16_recurrent_state and mode == "chain_peer_cluster8":
+            # FP16 recurrent state has only the compact-peer recurrence. The
+            # decision is the runner's own (profile or environment), so it is
+            # applied here; a cluster8 session owns a superset of the compact
+            # scratch (the same live fields, at least its Q/K head capacity).
+            mode = "chain_compact_peer_wave32"
         if requested_mode == "auto" and not _gguf_gdn_prefill_plan_has_mode(
             plan, mode
         ):
@@ -8295,11 +8320,13 @@ class Qwen35GGUFFullStackRunner:
             gpu_stage_recorder.mark(
                 f"{stage_prefix}_prefill_conv_segments" if active_segments > 1 else f"{stage_prefix}_prefill_conv"
             )
-        compact_segmented = (
+        route = _gguf_gdn_packed_slab_route(
             getattr(scratch, "gdn_effective_mode", None)
-            == "chain_compact_peer_wave32"
+            if not getattr(scratch, "gdn_mode_diagnostic", False)
+            else _gguf_gdn_prefill_mode(),
+            active_segments,
         )
-        if active_segments > 1 and not compact_segmented:
+        if route == "exact_segments":
             _gdn_decode_order_segments_inplace_kernel(
                 self.fp16_recurrent_state
             )(
@@ -8333,6 +8360,10 @@ class Qwen35GGUFFullStackRunner:
                 recurrent_state=recurrent_state,
                 stream=stream,
                 runtime=runtime,
+                packed_mode_override=(
+                    "chain_compact_peer_wave32"
+                    if route == "compact_override" else None
+                ),
             )
         t_stage = _mark_sync_stage(
             runtime,
@@ -11231,6 +11262,26 @@ def _gdn_decode_order_segments_state_rows_kernel(
     if physical_exact_rowtiles_enabled():
         return qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_state_rows_no_copy_wave_reduce
     return qwen35_gdn_prefill_recurrent_rmsnorm_gate_bf16_decode_order_segments_state_rows_no_copy
+
+
+def _gguf_gdn_packed_slab_route(gdn_mode: str | None, active_segments: int = 1) -> str:
+    """How a slab runs its GDN prefill recurrence.
+
+    ``session``: the frozen route handles the slab itself (single segments
+    always do; compact peer handles packed ones too).
+    ``compact_override``: a packed multi-segment slab in a cluster8 session
+    runs the compact peer segmented route, which is what the automatic policy
+    selects for packed slabs.
+    ``exact_segments``: every other packed slab keeps the exact per-slot writer.
+    """
+
+    if int(active_segments) <= 1:
+        return "session"
+    if gdn_mode == "chain_compact_peer_wave32":
+        return "session"
+    if gdn_mode == "chain_peer_cluster8":
+        return "compact_override"
+    return "exact_segments"
 
 
 def _gdn_decode_order_segments_inplace_kernel(

@@ -2995,7 +2995,7 @@ def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
     assert _capability("GGUF_GDN_PREFILL_AUTO_MODE") == "chain_lds32_direct_nonvolatile"
     assert _capability("GGUF_GDN_PREFILL_AUTO_MODES_BY_QUANT_SHAPE") == {
         ("MOSTLY_Q4_K_M", 16, 16, 128, 128): "chain_peer_cluster8",
-        ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_compact_peer_wave32",
+        ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_peer_cluster8",
         ("MOSTLY_Q4_K_S", 16, 48, 128, 128): "chain_compact_peer_wave32",
         # D08-X2-K2: fresh five-block gate admitted Q8_0 after P2's 0.0108%
         # rejection was superseded by exact-core graph-decode evidence.

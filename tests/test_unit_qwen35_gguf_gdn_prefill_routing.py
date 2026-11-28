@@ -349,7 +349,8 @@ def test_resolve_gguf_gdn_prefill_plan_uses_gfx1151_package_default() -> None:
     assert plan.auto_mode == "chain_lds32_direct_nonvolatile"
     assert plan.auto_modes_by_quant_shape == {
         ("mostly_q4_k_m", 16, 16, 128, 128): "chain_peer_cluster8",
-        ("mostly_q4_k_m", 16, 48, 128, 128): "chain_compact_peer_wave32",
+        # Qwen3.8-27B K_M: clustered recurrence for the single-request route.
+        ("mostly_q4_k_m", 16, 48, 128, 128): "chain_peer_cluster8",
         ("mostly_q4_k_s", 16, 48, 128, 128): "chain_compact_peer_wave32",
         # D08-X2-K2: fresh five-block gate admitted Q8_0 on this geometry.
         ("mostly_q8_0", 16, 16, 128, 128): "chain_peer_cluster8",
@@ -360,9 +361,17 @@ def test_resolve_gguf_gdn_prefill_plan_uses_gfx1151_package_default() -> None:
     assert plan.has_exact_chain_lds32_direct_nonvolatile
 
 
-@pytest.mark.parametrize("file_type_name", ("MOSTLY_Q4_K_M", "MOSTLY_Q4_K_S"))
-def test_gfx1151_qwen38_auto_uses_compact_qk_capacity_and_peer_liveness(
+@pytest.mark.parametrize(
+    ("file_type_name", "expected_mode", "expected_qk_heads"),
+    (
+        ("MOSTLY_Q4_K_M", "chain_peer_cluster8", 48),
+        ("MOSTLY_Q4_K_S", "chain_compact_peer_wave32", 16),
+    ),
+)
+def test_gfx1151_qwen38_auto_selects_the_qualified_gdn_route(
     file_type_name: str,
+    expected_mode: str,
+    expected_qk_heads: int,
 ) -> None:
     runner = object.__new__(qgr.Qwen35GGUFFullStackRunner)
     runner.backend = "hip_gfx1151"
@@ -385,9 +394,178 @@ def test_gfx1151_qwen38_auto_uses_compact_qk_capacity_and_peer_liveness(
             weights=runner.weights,
             cfg=runner.weights.config,
         )
-        == "chain_compact_peer_wave32"
+        == expected_mode
     )
-    assert qgr._gguf_prefill_normalized_qk_heads(runner) == 16
+    assert qgr._gguf_prefill_normalized_qk_heads(runner) == expected_qk_heads
+
+
+def test_run_gdn_prefill_cluster8_session_downgrades_to_fp16_compact_peer() -> None:
+    """FP16 recurrent state has only the compact-peer recurrence."""
+
+    runner = _new_runner()
+    runner.fp16_recurrent_state = True
+    calls: list[tuple[str, object]] = []
+    runner._gguf_gdn_prefill_plan_cache = qgr._GGUFGDNPrefillPlan(
+        prepare=_recorder(calls, "prepare"),
+        recurrent=_recorder(calls, "recurrent_k2"),
+        recurrent_segments=_recorder(calls, "recurrent_segments_k2"),
+        rmsnorm_gate=_recorder(calls, "rmsnorm_gate"),
+        fused_decode_order=_recorder(calls, "fused_decode_order"),
+        prepare_compact_peer_normalized=_recorder(calls, "compact_peer_prepare"),
+        recurrent_compact_peer_wave32_fp16state=_recorder(calls, "compact_peer_fp16"),
+        recurrent_compact_segments_peer_wave32_fp16state=_recorder(
+            calls, "compact_peer_segments_fp16"
+        ),
+        prepare_peer_normalized=_recorder(calls, "peer_prepare"),
+        recurrent_peer_cluster8=_recorder(calls, "cluster8"),
+        recurrent_segments_peer_cluster8=_recorder(calls, "cluster8_segments"),
+    )
+    scratch = _make_scratch()
+    scratch.gdn_effective_mode = "chain_peer_cluster8"
+    scratch.gdn_active_segments = 2
+
+    runner._run_gdn_prefill(
+        layer=_make_layer(),
+        scratch=scratch,
+        cfg=_make_cfg(),
+        rows=7,
+        recurrent_state=SimpleNamespace(ptr=0xDEAD0001),
+        stream=7,
+        runtime="runtime-sentinel",
+    )
+
+    assert [name for name, _ in calls] == [
+        "compact_peer_prepare",
+        "compact_peer_segments_fp16",
+        "rmsnorm_gate",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("gdn_mode", "active_segments", "expected"),
+    (
+        ("chain_peer_cluster8", 1, "session"),
+        ("chain_compact_peer_wave32", 1, "session"),
+        ("chain_peer_cluster8", 2, "compact_override"),
+        ("chain_compact_peer_wave32", 2, "session"),
+        ("chain_lds32_direct_nonvolatile", 2, "exact_segments"),
+        (None, 2, "exact_segments"),
+    ),
+)
+def test_gdn_packed_slab_route_sends_cluster8_sessions_to_compact_peer(
+    gdn_mode: str | None, active_segments: int, expected: str
+) -> None:
+    """Single sequences keep cluster8; packed cluster8 slabs take compact peer."""
+
+    assert qgr._gguf_gdn_packed_slab_route(gdn_mode, active_segments) == expected
+
+
+def test_run_gdn_prefill_packed_override_runs_compact_peer_in_cluster8_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit cluster8 selection is honored at every row count."""
+
+    monkeypatch.setenv("HIPENGINE_GGUF_GDN_PREFILL_MODE", "chain_peer_cluster8")
+    runner = _new_runner()
+    calls: list[tuple[str, object]] = []
+    runner._gguf_gdn_prefill_plan_cache = qgr._GGUFGDNPrefillPlan(
+        prepare=_recorder(calls, "prepare"),
+        recurrent=_recorder(calls, "recurrent_k2"),
+        recurrent_segments=_recorder(calls, "recurrent_segments_k2"),
+        rmsnorm_gate=_recorder(calls, "rmsnorm_gate"),
+        fused_decode_order=_recorder(calls, "fused_decode_order"),
+        prepare_compact_peer_normalized=_recorder(calls, "compact_peer_prepare"),
+        recurrent_compact_peer_wave32=_recorder(calls, "compact_peer_wave32"),
+        recurrent_compact_segments_peer_wave32=_recorder(
+            calls, "compact_peer_segments"
+        ),
+        prepare_peer_normalized=_recorder(calls, "peer_prepare"),
+        recurrent_peer_cluster8=_recorder(calls, "cluster8"),
+        recurrent_segments_peer_cluster8=_recorder(calls, "cluster8_segments"),
+    )
+    scratch = _make_scratch()
+    scratch.gdn_effective_mode = "chain_peer_cluster8"
+    scratch.gdn_active_segments = 2
+
+    def run(**extra: object) -> None:
+        calls.clear()
+        runner._run_gdn_prefill(
+            layer=_make_layer(),
+            scratch=scratch,
+            cfg=_make_cfg(),
+            rows=7,
+            recurrent_state=SimpleNamespace(ptr=0xDEAD0001),
+            stream=7,
+            runtime="runtime-sentinel",
+            **extra,
+        )
+
+    run(packed_mode_override="chain_compact_peer_wave32")
+    assert [name for name, _ in calls] == [
+        "compact_peer_prepare",
+        "compact_peer_segments",
+        "rmsnorm_gate",
+    ]
+    run()
+    assert [name for name, _ in calls] == [
+        "peer_prepare",
+        "cluster8_segments",
+        "rmsnorm_gate",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    (
+        (7, ["compact_peer_prepare", "compact_peer_segments", "rmsnorm_gate"]),
+        (255, ["compact_peer_prepare", "compact_peer_segments", "rmsnorm_gate"]),
+        (256, ["peer_prepare", "cluster8_segments", "rmsnorm_gate"]),
+        (1024, ["peer_prepare", "cluster8_segments", "rmsnorm_gate"]),
+    ),
+)
+def test_run_gdn_prefill_automatic_cluster8_keeps_compact_peer_below_the_segment_threshold(
+    monkeypatch: pytest.MonkeyPatch, rows: int, expected: list[str]
+) -> None:
+    """Automatic cluster8 applies to full chunks only.
+
+    The short-prompt gate measured cluster8 farther from the exact route than
+    compact there, so slabs under the 256-row segment threshold keep compact
+    peer; the gain is confined to full chunks.
+    """
+
+    monkeypatch.setenv("HIPENGINE_GGUF_GDN_PREFILL_MODE", "auto")
+    runner = _new_runner()
+    calls: list[tuple[str, object]] = []
+    runner._gguf_gdn_prefill_plan_cache = qgr._GGUFGDNPrefillPlan(
+        prepare=_recorder(calls, "prepare"),
+        recurrent=_recorder(calls, "recurrent_k2"),
+        recurrent_segments=_recorder(calls, "recurrent_segments_k2"),
+        rmsnorm_gate=_recorder(calls, "rmsnorm_gate"),
+        fused_decode_order=_recorder(calls, "fused_decode_order"),
+        prepare_compact_peer_normalized=_recorder(calls, "compact_peer_prepare"),
+        recurrent_compact_peer_wave32=_recorder(calls, "compact_peer_wave32"),
+        recurrent_compact_segments_peer_wave32=_recorder(
+            calls, "compact_peer_segments"
+        ),
+        prepare_peer_normalized=_recorder(calls, "peer_prepare"),
+        recurrent_peer_cluster8=_recorder(calls, "cluster8"),
+        recurrent_segments_peer_cluster8=_recorder(calls, "cluster8_segments"),
+    )
+    scratch = _make_scratch()
+    scratch.gdn_effective_mode = "chain_peer_cluster8"
+    scratch.gdn_active_segments = 2
+
+    runner._run_gdn_prefill(
+        layer=_make_layer(),
+        scratch=scratch,
+        cfg=_make_cfg(),
+        rows=rows,
+        recurrent_state=SimpleNamespace(ptr=0xDEAD0001),
+        stream=7,
+        runtime="runtime-sentinel",
+    )
+
+    assert [name for name, _ in calls] == expected
 
 
 def test_run_gdn_prefill_auto_uses_quant_shape_scoped_cluster8_override() -> None:

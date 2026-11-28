@@ -140,10 +140,17 @@ GGUF_GDN_PREFILL_AUTO_MODE = "chain_lds32_direct_nonvolatile"
 # after a 0.0108% guard miss; X2-K2's fresh five-block gate superseded it.
 GGUF_GDN_PREFILL_AUTO_MODES_BY_QUANT_SHAPE = {
     ("MOSTLY_Q4_K_M", 16, 16, 128, 128): "chain_peer_cluster8",
-    # Qwen3.8-27B P3: compact per-K-head Q/K plus wave32/XOR is bit exact to
-    # the peer-wave oracle and 1.42-1.52x faster than direct LDS32 at
-    # 512/1K/4K when recurrence chunks are capped at 1K rows.
-    ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_compact_peer_wave32",
+    # Qwen3.8-27B K_M: the clustered eight-wave recurrence for the 16-K-head,
+    # 48-V-head geometry, on slabs of at least 256 rows. Teacher-forced on 18
+    # prompts it stays inside the production envelope against the exact route
+    # at 1,290 and 4,096 tokens, and prefill is 2.2-2.5% faster in the ordinary
+    # server. Slabs under 256 rows (short prompts and prompt tails) keep
+    # compact peer: at 39-71 tokens cluster8 measured farther from the exact
+    # route than compact (mean 2.5e-4 vs 1.4e-4, one row at 5.5e-2). Packed
+    # multi-segment slabs keep the compact peer segmented route
+    # (_gguf_gdn_packed_slab_route). K_S keeps compact peer: FP16 recurrent
+    # state has only that recurrence.
+    ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_peer_cluster8",
     # Qwen3.8-27B Q4_K_S has the same GDN geometry and unchanged recurrent
     # state math; only projection tensor quant assignments differ.
     ("MOSTLY_Q4_K_S", 16, 48, 128, 128): "chain_compact_peer_wave32",

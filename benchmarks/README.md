@@ -1,6 +1,6 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-11-25 UTC**
+Last updated: **2026-11-28 UTC**
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
@@ -30,6 +30,14 @@ control)** and 1,290-token budget-three prefill from **365.60 to 378.90 tok/s
 tokens and three at short length. The route passes the 512-token
 teacher-forced gate (mean KL 1.88e-4, 1169/1170 top-1).
 [Gate and bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin.json).
+
+Running the clustered gated delta-net recurrence on prefill chunks of at
+least 256 tokens raised 4,096-token prefill from **461.93 to 473.77 input
+tok/s (+2.51% versus the faster control)** and 1,290-token budget-three
+prefill from **377.54 to 385.76 tok/s (+2.16%)**. Whole-request rates rose
+1.94% and 1.51%. Short prompts keep the previous route and identical
+output; one 4,096-token output changed at a near tie.
+[Gate and bracket](results/2026-11-28-gfx1151-qwen38-ud-gdn-cluster8.json).
 
 ## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
 
