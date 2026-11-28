@@ -271,6 +271,37 @@ folded into a general drafter-quantization setting.
 --max-new-tokens 25` with the control unset, confirm AR-exact output and
 acceptance, then remove the env read and the BF16 fallback branch.
 
+### R0526 — Staged dense linear-attention verifier rollback control
+
+Owner: `hipengine/kernels/hip_gfx1151/policy_gguf.py`.
+
+Scope: `HIPENGINE_GGUF_STAGED_LINEAR_ROWS_LONG` (default on for the listed
+identities); `GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES` and
+`GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_PRESETS` there, and
+`_gguf_staged_linear_rows_long_enabled` in
+`hipengine/runtime/qwen35_gguf_runner.py`.
+
+Dense linear-attention verifier rows above the full-attention split threshold
+stage the batched projection chain by default for plain `mostly_q4_k_m` and for
+the `gguf_ud_q4_k_m` preset on that stamp (2026-11-23). On Qwen3.8-27B
+`UD-Q4_K_M`, 1,800 teacher-forced rows gave top-1 1,800/1,800 and
+mean/p95/p99/max KL 3.70e-6/3.49e-6/1.14e-4/5.28e-4, the 52 commit and rollback
+cases pass, and 1,290-token budget-three output rose 4.46->5.79 tok/s; see the
+[default entry](../worklog/entries/20261123T181822.802024Z-lhl-qwen38-ud-staged-default-9d265e.md).
+`0` selects the row-wise c1 owner, which stays the registered strict fallback.
+The control exists only as a route rollback lever; unlisted identities keep the
+row-wise route until their own packet is measured.
+
+Done when: the staged owner's straddle, eager-width, commit/rollback and HTTP
+packet is repeated on a second admitted identity and no listed identity needs a
+route bisection, or a listed identity fails its packet and the default is
+reverted.
+**Clearing action:** run the frozen-history diagnostic and the 52
+commit/rollback cases named in the default entry on the second identity with
+the control unset, confirm staged top-1 and KL inside section 6.1 of
+[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md), then remove the env read and
+the two identity tables, leaving the staged owner the only route.
+
 ### R0217 — PM4 diagnostic controls and transport rollback
 
 Owner: `scripts/pm4_graph_bench.py`.
