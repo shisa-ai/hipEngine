@@ -141,6 +141,7 @@
    }
   ]
  },
+ "timed_logit_comparison": "Not measured. The default throughput harness records output token IDs but leaves logits_sha256 null. See quality for the separate full-vocabulary comparison with the parent.",
  "candidate_runs": [
   {
    "directory": "matched.m2OG0lzS",
@@ -221,7 +222,7 @@
      "llama": 5.04564050026238
     }
    },
-   "hip_logits_identical_to_prior": 12,
+   "hip_logits_identical_to_prior": null,
    "peak_gtt_gib": {
     "hip": 87.13442993164062,
     "llama": 85.55925369262695
@@ -306,7 +307,7 @@
      "llama": 5.0369748920202255
     }
    },
-   "hip_logits_identical_to_prior": 12,
+   "hip_logits_identical_to_prior": null,
    "peak_gtt_gib": {
     "hip": 87.13442993164062,
     "llama": 85.55925369262695
