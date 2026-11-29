@@ -48,6 +48,7 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     model = identity.get('model') or {}
     if not isinstance(model, dict) or not model.get('fingerprint') or model['fingerprint'] != run['scenario'].get('model'):
         binding_gaps.append('model fingerprint differs or is unavailable')
+    producer_identity_matches = receipt.get('status') == 'observed' and len(binding_gaps) == 1
     if receipt.get('coverage', {}).get('controls') != 'observed':
         binding_gaps.append('producer controls are not recorded as observed')
     check("evaluation_to_measurement_binding", "unknown", {'reasons': binding_gaps,
@@ -64,7 +65,7 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
                 return None
             return [tuple(row[key] for key in keys) for row in rows]
         scored = signature(refs[0].get('control_schedule', [])) if len(refs) == 1 else None
-        schedule_match = (bound and (replay or {}).get('status') == 'observed'
+        schedule_match = (bound and producer_identity_matches and (replay or {}).get('status') == 'observed'
                           and scored is not None and bool(schedules)
                           and all(signature(rows) == scored for rows in schedules))
         check('profile_public_schedule_match', 'observed' if schedule_match else 'unknown', {

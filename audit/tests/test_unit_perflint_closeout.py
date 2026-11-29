@@ -157,13 +157,27 @@ def test_profile_schedule_association_requires_exact_bound_public_rows():
     row = {'request_id': 'r', 'input_token_id': 4, 'position': 3, 'context_length': 4}
     quality = {'census_binding': {'status': 'observed'},
                'observed_schedules': [[dict(row, phase='decode')]]}
-    replay = {'status': 'observed', 'capture_inputs': {
+    run = run_record()
+    run['builds'] = [{'sha256': 'binary'}]
+    receipt = {'status': 'observed', 'identity': {
+        'source': copy.deepcopy(run['source']), 'builds': copy.deepcopy(run['builds']),
+        'model': {'fingerprint': run['scenario']['model']},
+        'entry_point': run['scenario']['entry_point']}}
+    replay = {'status': 'observed', 'producer_provenance': receipt, 'capture_inputs': {
         'candidate_capture': [{'control_schedule': [dict(row)]}]}}
     def association():
-        report = closeout_report(run_record(), quality=quality, replay=replay)
+        report = closeout_report(run, quality=quality, replay=replay)
         assert not report['eligible_for_measured_best']
         return next(c for c in report['checks'] if c['name'] == 'profile_public_schedule_match')
     assert association()['status'] == 'observed'
+    for key in ('source', 'builds', 'model', 'entry_point'):
+        original = receipt['identity'][key]
+        receipt['identity'][key] = None
+        assert association()['status'] == 'unknown'
+        receipt['identity'][key] = original
+    receipt['status'] = 'invalid'
+    assert association()['status'] == 'unknown'
+    receipt['status'] = 'observed'
     replay['capture_inputs']['candidate_capture'][0]['control_schedule'][0]['input_token_id'] = 99
     assert association()['status'] == 'unknown'
     replay['capture_inputs']['candidate_capture'][0]['control_schedule'][0]['input_token_id'] = 4
