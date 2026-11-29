@@ -108,6 +108,13 @@ def test_containment_preserves_unknown_and_detects_foreign_request():
     assert _containment(samples)['status'] == 'failed'
 
 
+def test_empty_observations_cannot_pass_contract_consumers():
+    from audit.hipaudit.perflint.quality_report import _publications, _scheduler_events, _containment
+    assert _publications([], {'samples': []})['status'] == 'unknown'
+    assert _scheduler_events([], {'samples': []})['status'] == 'unknown'
+    assert _containment([({'rows': []}, None)])['status'] == 'unknown'
+
+
 def test_repeat_comparison_requires_the_same_schedule():
     from audit.hipaudit.perflint.quality_report import _repeat_exact
     row = {'phase': 'decode', 'input_token_id': 2, 'position': 1, 'context_length': 2}

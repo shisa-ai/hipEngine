@@ -104,7 +104,7 @@ def _ownership(samples, capture):
 
 
 def _publications(samples, capture):
-    failures, unknown = [], []
+    failures, unknown = [], [] if samples else ['no samples observed']
     for index, ((quality, _), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
         publications = quality.get('publications')
         if not publications:
@@ -124,7 +124,7 @@ def _publications(samples, capture):
 
 
 def _scheduler_events(samples, capture):
-    failures, unknown = [], []
+    failures, unknown = [], [] if samples else ['no samples observed']
     for index, ((quality, _), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
         events = quality.get('scheduler_events')
         publications = quality.get('publications')
@@ -145,6 +145,8 @@ def _scheduler_events(samples, capture):
 def _containment(samples):
     failures, unknown = [], []
     for index, (quality, _) in enumerate(samples):
+        if not quality['rows']:
+            unknown.append(f'sample {index}: no containment rows observed')
         for step, row in enumerate(quality['rows']):
             fields = row.get('execution_state', {}).get('fields', {})
             label = f'sample {index} row {step}'
