@@ -138,7 +138,7 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
 // out_row[r] (negative rows are skipped); without it, compact rows map to
 // themselves.
 // ---------------------------------------------------------------------------
-template <int P, bool Q8, bool Panel>
+template <int P, bool Q8, bool Panel, bool PerHead>
 __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int8_t* __restrict__ planes, const float* __restrict__ da, const float* __restrict__ xsum,
     const uint8_t* __restrict__ qweight, const int32_t* __restrict__ tile_expert,
@@ -179,7 +179,8 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
   for (int c = 0; c < 2; ++c) {
     const int col = cbase + c * 8 + a_s;
     if constexpr (Panel) {
-      wbase[c] = qweight + (int64_t)blockIdx.x * nb * 544;  // dense matrix, not per-expert
+      // Each head owns whole panels; the two half-waves can address different heads.
+      wbase[c] = qweight + (PerHead ? a_expert * expert_bytes : 0) + (int64_t)blockIdx.x * nb * 544;
     } else {
       wbase[c] = qweight + a_expert * expert_bytes + static_cast<int64_t>(col < n ? col : 0) * row_bytes;
     }
@@ -292,30 +293,30 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
 }
 
 namespace {
-template <int P, bool Q8, bool Panel = false>
+template <int P, bool Q8, bool Panel, bool PerHead>
 int launch_gemm(const int8_t* planes, const float* da, const float* xsum, const uint8_t* qweight,
                 const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt,
                 const int32_t* out_row, float* out, int rows, int n, int k, int tiles, hipStream_t stream) {
   const dim3 block(32);
   const dim3 grid(static_cast<unsigned>((n + 15) / 16), static_cast<unsigned>(tiles / 2));
-  hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8, Panel>), grid, block, 0, stream, planes, da, xsum, qweight, tile_expert,
+  hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8, Panel, PerHead>), grid, block, 0, stream, planes, da, xsum, qweight, tile_expert,
                      tile_row0, tile_cnt, out_row, out, rows, n, k);
   return static_cast<int>(hipGetLastError());
 }
 
-template <bool Q8, bool Panel = false>
+template <bool Q8, bool Panel = false, bool PerHead = false>
 int gemm_entry(const int8_t* planes, const float* da, const float* xsum, const uint8_t* qweight,
                const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt, const int32_t* out_row,
                float* out, int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
   if (!planes || !da || !qweight || !tile_expert || !tile_row0 || !tile_cnt || !out || rows <= 0 || n <= 0 ||
       k <= 0 || (k & 63) || tiles <= 0 || (tiles & 1) || (planes_n != 2 && planes_n != 3) ||
-      (!Q8 && !xsum)) {
+      (!Q8 && !xsum) || (Panel && (n & 15))) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (planes_n == 3) {
-    return launch_gemm<3, Q8, Panel>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
+    return launch_gemm<3, Q8, Panel, PerHead>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
   }
-  return launch_gemm<2, Q8, Panel>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
+  return launch_gemm<2, Q8, Panel, PerHead>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
 }
 }  // namespace
 
@@ -356,6 +357,12 @@ extern "C" int hipengine_hy4_dense_panel_q8_i8(const int8_t* planes, const float
     const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
     int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
   return gemm_entry<true, true>(planes, da, nullptr, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
+}
+
+extern "C" int hipengine_hy4_head_panel_q8_i8(const int8_t* planes, const float* da, const uint8_t* weights,
+    const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
+    int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
+  return gemm_entry<true, true, true>(planes, da, nullptr, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
 }
 
 // Each wave copies 16 adjacent output columns, one K block per column.

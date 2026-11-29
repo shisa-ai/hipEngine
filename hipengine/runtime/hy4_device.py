@@ -422,6 +422,9 @@ class Hy4DeviceSession:
         hy4_expert_stage_i8(src, buf["head_rs"], buf["head_rm"], buf["head_planes"], buf["head_da"], buf["head_xs"],
                             plan["rows"], k, EXPERT_I8_PLANES, col_map=buf[cm_name], pitch=heads * k,
                             runtime=runtime, library=library)
+        packed = w._head_panels.get(ptr)
+        if packed is not None:
+            gemm, ptr = w._head_panel_gemm, packed
         gemm(buf["head_planes"], buf["head_da"], ptr, buf["head_te"], buf["head_tr"], buf["head_tc"], buf["head_rr"],
              dst, plan["rows"], n, k, plan["tiles"], EXPERT_I8_PLANES, runtime=runtime, library=library)
         return True

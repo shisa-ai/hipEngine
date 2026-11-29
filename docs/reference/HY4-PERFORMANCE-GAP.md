@@ -4,7 +4,7 @@ owns: Same-host Hy4 prefill measurements, limits of the kernel comparisons, and 
 ---
 # Why Hy4 prefill is still behind
 
-**On `hy4-flash`, 512-token prefill reached 61.22% and 61.09% of pinned llama.cpp throughput.** On `zbook` (Radeon 8060S, gfx1151), caching packed dense Q8 weights cut hipEngine prefill to 3.41–3.42 s, versus 2.09 s for llama.cpp. That leaves **1.32–1.33 s per prompt** to close. Decode was 1.24–1.25× as fast as llama.cpp. The packed copies use another 5.52 GiB; when memory is tight, the engine uses the original weights.
+**On `hy4-flash`, 512-token prefill reached 61.63% and 61.47% of pinned llama.cpp throughput.** On `zbook` (Radeon 8060S, gfx1151), hipEngine still needs to save about **1.30–1.31 s per prompt** to match llama.cpp. Packing per-head key and value weights in addition to the dense projections raised hipEngine throughput by 0.15% when the unchanged build ran first and 0.35% when the packed build ran first. Decode held steady. The head copies cost 535.5 MiB on top of the 5.52 GiB dense cache; each cache falls back to the original weights when memory is tight.
 
 | Public p512 comparison on the same Nace Q4_K_M shards | hipEngine prefill | llama.cpp prefill | hipEngine / llama.cpp |
 | --- | ---: | ---: | ---: |
@@ -12,6 +12,7 @@ owns: Same-host Hy4 prefill measurements, limits of the kernel comparisons, and 
 | [Nov 29: routed Q4_K superblocks](../../benchmarks/results/2026-11-29-gfx1151-hy4-expert-superblock.json) | 136.49–138.90 tok/s | 243.66–249.23 tok/s | 0.5583, 0.5588 |
 | [Nov 29: skip future scores; keep the full value product](../../benchmarks/results/2026-11-29-gfx1151-hy4-causal-scores.json) | 144.07–146.85 tok/s | 243.31–248.95 tok/s | 0.5898, 0.5922 |
 | [Nov 29: cache packed dense Q8 weights](../../benchmarks/results/2026-11-29-gfx1151-hy4-dense-q8-panels.json) | 147.28–151.05 tok/s | 241.78–248.30 tok/s | 0.6122, 0.6109 |
+| [Nov 29: also pack per-head key and value weights](../../benchmarks/results/2026-11-29-gfx1151-hy4-head-q8-panels.json) | 148.67–152.28 tok/s | 241.47–247.85 tok/s | 0.6163, 0.6147 |
 
 Each row covers two runs in the `performance` profile: one request at a time, four pretokenized prompts, three repeats, 512 input tokens, 33 greedy outputs and context 1024. Ranges span per-prompt medians; each ratio is a run's geometric mean of paired medians. All 24 continuations matched within each comparison. The artifacts include the commands, comparator identity and numerical checks; matching token IDs alone is not the production accuracy test.
 

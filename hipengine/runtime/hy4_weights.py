@@ -220,6 +220,11 @@ class Hy4Weights:
                                           variant=panel_key.variant)
                                   if self._head_grouped_i8 and is_registered(panel_key) else None)
         self._dense_panels = {}
+        head_panel_key = KernelKey(backend, head_key.layer, head_key.quant, 'head_panel_i8_wmma_prefill_f32_f32')
+        self._head_panel_gemm = (resolve(backend=backend, layer=head_key.layer, quant=head_key.quant,
+                                         variant=head_panel_key.variant)
+                                 if self._head_grouped_i8 and is_registered(head_panel_key) else None)
+        self._head_panels = {}
         self._max_selected = max(max_heads, cfg.top_k) * HY4_PREFILL_ROWS
         selected_bytes = 8 * self._max_selected if self._selected else 0
         if self._pair_rows is not None:
@@ -318,18 +323,32 @@ class Hy4Weights:
             self._embedding_fd = os.open(path, os.O_RDONLY)
             self._owned.callback(os.close, self._embedding_fd)
             if self._dense_panel_gemm is not None:
-                self._prepare_dense_panels()
+                self._prepare_weight_panels(per_head=False)
+            if self._head_panel_gemm is not None:
+                self._prepare_weight_panels(per_head=True)
         except BaseException:
             self.close()
             raise
 
-    def _prepare_dense_panels(self):
+    def _prepare_weight_panels(self, *, per_head):
         """Create optional prefill copies; raw pointers remain valid for every fallback."""
         from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
 
-        refs = [(ptr, shape, size) for ptr, shape, qt, size in self._device.values()
-                if qt == Q.Q8_0 and len(shape) == 2 and shape[0] >= 1024 and shape[0] % 16 == 0
-                and shape[1] % 64 == 0 and shape[1] // 32 <= 65535]
+        refs = []
+        cache = self._head_panels if per_head else self._dense_panels
+        for name, (ptr, shape, qt, size) in self._device.items():
+            if qt != Q.Q8_0 or len(shape) != (3 if per_head else 2):
+                continue
+            n, k = shape[-2:]
+            if n % 16 or k % 64 or k // 32 > 65535:
+                continue
+            if per_head:
+                if not name.endswith(('.attn_k_b.weight', '.attn_v_b.weight')):
+                    continue
+                n *= shape[0]  # Flatten complete panels; each head starts on a panel boundary.
+            elif n < 1024:
+                continue
+            refs.append((ptr, (n, k), size))
         capacities, placement = _placement([size for _, _, size in refs])
         # Do not spend the last free bytes on a redundant weight layout. KV,
         # embeddings and the request arena are allocated after weight preparation.
@@ -354,7 +373,7 @@ class Hy4Weights:
             self.runtime.stream_synchronize(0)
             self._owned.callback(owners.pop_all().close)
             self.resident_bytes += sum(capacities)
-            self._dense_panels = panels
+            cache.update(panels)
 
     def _arena(self, size: int) -> DeviceMemoryArena:
         arena = DeviceMemoryArena.create(size, runtime=self.runtime)

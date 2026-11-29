@@ -71,6 +71,13 @@ def hy4_dense_panel_q8_i8(planes, da, qweight, te, tr, tc, out_row, out, rows, n
     (runtime or get_hip_runtime()).check(fn(planes, da, qweight, te, tr, tc, out_row or 0, out, rows, n, k, tiles, planes_n, stream))
 
 
+def hy4_head_panel_q8_i8(planes, da, qweight, te, tr, tc, out_row, out, rows, n, k, tiles, planes_n,
+                         *, stream=0, library=None, runtime=None):
+    """Project rows through panel-packed Q8 matrices indexed by the tile's head."""
+    fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_head_panel_q8_i8', _GEMM_Q8_ARGS, ctypes.c_int)
+    (runtime or get_hip_runtime()).check(fn(planes, da, qweight, te, tr, tc, out_row or 0, out, rows, n, k, tiles, planes_n, stream))
+
+
 def hy4_expert_gemm_q8_i8(planes, da, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles,
                           planes_n, *, stream=0, library=None, runtime=None):
     """Project staged rows through per-tile raw Q8_0 matrices (``[expert][n][k]``).

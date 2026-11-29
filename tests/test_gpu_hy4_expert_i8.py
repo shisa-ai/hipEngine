@@ -218,6 +218,7 @@ def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_refere
     from hipengine.core.hip import get_hip_runtime
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
         build_hy4_expert_i8, hy4_expert_gemm_q8_i8, hy4_expert_stage_i8,
+        hy4_head_panel_q8_i8, hy4_pack_dense_panel,
     )
     from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
     from hipengine.runtime.hy4_expert_plan import TILE, expert_tile_plan
@@ -253,7 +254,15 @@ def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_refere
         hy4_expert_gemm_q8_i8(planes_p, da, wp, maps["tile_expert"], maps["tile_row0"], maps["tile_cnt"],
                               maps["row_route"], out, rows, n, k, tiles, 3, runtime=runtime, library=library)
         runtime.stream_synchronize(0)
-        got = _download(out, (tokens * heads, n), np.float32, runtime).astype(np.float64)
+        got = _download(out, (tokens * heads, n), np.float32, runtime)
+        packed = _alloc(raw.shape, np.uint8, runtime, allocations)
+        packed_out = _upload(np.full((tokens * heads, n), np.nan, np.float32), runtime, allocations)
+        hy4_pack_dense_panel(wp, packed, heads * n, k, runtime=runtime, library=library)
+        hy4_head_panel_q8_i8(planes_p, da, packed, maps['tile_expert'], maps['tile_row0'], maps['tile_cnt'],
+                             maps['row_route'], packed_out, rows, n, k, tiles, 3, runtime=runtime, library=library)
+        runtime.stream_synchronize(0)
+        got_packed = _download(packed_out, got.shape, np.float32, runtime)
+        np.testing.assert_array_equal(got_packed.view(np.uint32), got.view(np.uint32))
         scale = np.abs(expected).max()
         assert np.isfinite(got).all()
         rel = np.abs(got - expected.reshape(tokens * heads, n)).max() / scale
