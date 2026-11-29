@@ -29,6 +29,8 @@ def emit(payload, args):
             print(f"  {obs['metric']}: {value} {obs['unit']} [{obs['coverage']}]")
         for delta in payload.get("deltas", []):
             print(f"  {delta['metric']}: {delta['base']} -> {delta['candidate']} delta={delta['delta']} {delta['reason'] or ''}")
+        if payload.get('target_activity'):
+            print(f"  Target activity: {payload['target_activity']}")
         if payload.get("kernel_timing_scope"):
             print(f"  {payload['kernel_timing_scope']}")
         for kernel in payload.get("kernels", []):
@@ -157,6 +159,7 @@ def main(argv=None):
     kernels.add_argument("--run", type=Path, help="matching phase report for observed symbol counts")
     trace = sub.add_parser("trace", help="analyze existing rocprofv3 CSVs; never launch GPU work")
     trace.add_argument("--input", type=Path, required=True)
+    trace.add_argument("--target-kernel", help="exact symbol for correlated activity share; not a speedup bound")
     trace.add_argument("--marker", required=True, help="exact measured ROCTx range label")
     report = sub.add_parser("report", help="join a public owner capture with its existing trace")
     report.add_argument("--capture", type=Path, required=True)
@@ -256,6 +259,10 @@ def main(argv=None):
         elif args.action == "trace":
             if not args.input.is_dir(): raise ValueError("--input must be a trace directory")
             payload = collect_trace(args.input, args.marker)
+            if args.target_kernel:
+                from .priority import target_activity
+                payload['target_activity'] = target_activity(payload, args.target_kernel)
+                payload['findings'] = payload['target_activity']['findings']
         elif args.action == "report":
             payload = assemble(json.loads(args.capture.read_text()), args.trace_dir, args.phase)
             from .dispositions import apply_dispositions
