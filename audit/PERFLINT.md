@@ -380,8 +380,11 @@ python3 audit/audit.py perflint replay --input audit/fixtures/perflint/replay.js
   --output /tmp/perflint-replay.json
 ```
 
-The report records the corpus hash, per-case mismatches, true positives, false
-positives and misses. Source is parsed, not executed. A malformed corpus exits
+The report records the corpus hash, per-case mismatches, aggregate and `by_rule`
+true positives, false positives and misses. `unresolved_cases` lists analyses
+without an observed or partial result; absence of a finding there is not a
+successful negative control. Rules absent from `by_rule` have no positive or
+error observations in that corpus, not demonstrated effectiveness. Source is parsed, not executed. A malformed corpus exits
 `2`; a completed replay exits `0` even when its report status is `failed`.
 Parser errors cannot count as matching negative controls. These fixtures test
 detector behavior; they do not measure agent productivity or unseen-task results.
@@ -570,8 +573,19 @@ Declared logical bytes are not hardware-measured DRAM traffic.
 
 Rules live in `hipaudit/perflint/rules.py`; each has a version, required
 observations, next action and legitimate exceptions. Add bad, repaired and
-legitimate-control tests before adding a rule. Demote or remove noisy rules;
-findings never become a runtime capability gate. Synthetic fixtures establish
+legitimate-control tests before adding a rule. To demote or remove a noisy rule:
+
+1. Retain the triggering case and its expected behavior in the replay corpus.
+   Inspect `by_rule` errors alongside per-case adapter limitations; known fixtures
+   do not estimate field prevalence or engineer time saved.
+2. Narrow the detector, reduce its confidence, or remove its emission at the
+   owning adapter. Preserve existing numerical and ownership checks. Do not
+   replace a retired warning with a global execution allowlist.
+3. Run the affected detector tests and replay corpus, and record the decision,
+   corpus hash and before/after results in an immutable worklog entry. Preserve
+   historical rule IDs in old evidence; do not reuse them for a different rule.
+
+Findings never become a runtime capability gate. Synthetic fixtures establish
 parser/detector behavior, not GPU coverage. See the
 [implementation plan](../docs/campaigns/PROCESS-EFFICIENCY/PLAN.md) for remaining
 first-pass milestones and acceptance criteria.
