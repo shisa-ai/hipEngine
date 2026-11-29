@@ -160,8 +160,8 @@ execution tiers. Dependency chains
 are included in JSON. Nothing is imported or executed for discovery; GPU probes
 require a separate explicit invocation with local assets.
 
-Python owners select direct test dependencies. Native source traversal allows
-three edges to reach tests through a wrapper and caller. Missing owners, parse
+Python and native source traversal allow three dependency edges to reach tests
+through a wrapper and caller. Missing owners, parse
 failures and deeper callers are reported as unresolved, with broader-tier fallback
 commands. A matching import establishes relevance, not complete test adequacy.
 Dynamic registry dependencies still need review. Docs-only changes select the
