@@ -56,6 +56,20 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         binding = quality.get("census_binding", {})
         check("public_diagnostic_binding", binding.get("status", "unknown"), binding)
         bound = binding.get("status") == "observed"
+        schedules = quality.get('observed_schedules', [])
+        refs = (replay or {}).get('capture_inputs', {}).get('candidate_capture', [])
+        keys = ('request_id', 'input_token_id', 'position', 'context_length')
+        def signature(rows):
+            if not rows or any(any(row.get(key) is None for key in keys) for row in rows):
+                return None
+            return [tuple(row[key] for key in keys) for row in rows]
+        scored = signature(refs[0].get('control_schedule', [])) if len(refs) == 1 else None
+        schedule_match = (bound and (replay or {}).get('status') == 'observed'
+                          and scored is not None and bool(schedules)
+                          and all(signature(rows) == scored for rows in schedules))
+        check('profile_public_schedule_match', 'observed' if schedule_match else 'unknown', {
+            'scope': 'Exact recorded request/input/position/context association only; not device controls or full-profile coverage.',
+            'candidate_capture': refs[0].get('path') if len(refs) == 1 else None})
         numerical = quality.get("numerical")
         check("public_numerical_smoke", ("passed" if numerical["hard_gates_passed"] else "failed")
               if bound and numerical else "unknown", numerical)

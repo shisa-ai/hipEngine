@@ -153,6 +153,24 @@ def test_unbound_profile_failure_is_not_a_census_finding():
     assert report['measurement_validity'] == 'unknown'
 
 
+def test_profile_schedule_association_requires_exact_bound_public_rows():
+    row = {'request_id': 'r', 'input_token_id': 4, 'position': 3, 'context_length': 4}
+    quality = {'census_binding': {'status': 'observed'},
+               'observed_schedules': [[dict(row, phase='decode')]]}
+    replay = {'status': 'observed', 'capture_inputs': {
+        'candidate_capture': [{'control_schedule': [dict(row)]}]}}
+    def association():
+        report = closeout_report(run_record(), quality=quality, replay=replay)
+        assert not report['eligible_for_measured_best']
+        return next(c for c in report['checks'] if c['name'] == 'profile_public_schedule_match')
+    assert association()['status'] == 'observed'
+    replay['capture_inputs']['candidate_capture'][0]['control_schedule'][0]['input_token_id'] = 99
+    assert association()['status'] == 'unknown'
+    replay['capture_inputs']['candidate_capture'][0]['control_schedule'][0]['input_token_id'] = 4
+    quality['census_binding']['status'] = 'unknown'
+    assert association()['status'] == 'unknown'
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"
