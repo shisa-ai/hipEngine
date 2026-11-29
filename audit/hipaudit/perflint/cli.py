@@ -128,7 +128,9 @@ def main(argv=None):
     from scripts.check_test_tiers import TIERS
     checks.add_argument("--tier", action="append", choices=TIERS, help="execute this tier; repeatable; default unit")
     checks.add_argument("--results-dir", type=Path, required=True, help="new raw-results directory outside the source repository")
-    checks.add_argument("--timeout", type=float, default=300, help="seconds per pytest batch")
+    checks.add_argument("--timeout", type=float, default=300, help="seconds per pytest batch or explicit phase probe")
+    checks.add_argument("--phase-model", type=Path, help="explicit local model for impact-selected public phase capture")
+    checks.add_argument("--phase-backend", help="backend for explicit public phase capture; requires --phase-model")
     checks.add_argument("--fail-on-test-failure", action="store_true", help="CI mode: exit 1 for raw test failures, not advisory findings or coverage gaps")
     quality = sub.add_parser("quality", help="compare raw public-route diagnostic captures with the existing numerical scorer; not a full profile gate")
     quality.add_argument("--strict", type=Path, required=True)
@@ -213,12 +215,19 @@ def main(argv=None):
         elif args.action == "check":
             from .checks import execute_checks
             from .source import diff_report
+            if bool(args.phase_model) != bool(args.phase_backend):
+                raise ValueError('--phase-model and --phase-backend must be supplied together')
             source = None if args.path else diff_report(args.root, args.base, merge_base=args.merge_base)
             # Partial source linting (for example unresolved native macros) is
             # not a reason to skip owning tests. Git discovery errors raise.
             paths = args.path if args.path else sorted({c["path"] for c in [*source["changes"], *source["unavailable"]]})
             payload = execute_checks(args.root, paths, results_dir=args.results_dir,
                                      tiers=args.tier or ("unit",), timeout=args.timeout)
+            if args.phase_model:
+                from .phase_check import execute_phase
+                payload['phase_execution'] = execute_phase(args.root, payload['impact'], args.results_dir,
+                    model=args.phase_model, backend=args.phase_backend, timeout=args.timeout)
+                (args.results_dir / 'phase-execution.json').write_text(json.dumps(payload['phase_execution'], indent=2) + '\n')
         elif args.action == "quality":
             from .quality_report import compare_quality
             payload = compare_quality(args.strict, args.candidate, root=args.root, base=args.scorer_base)
