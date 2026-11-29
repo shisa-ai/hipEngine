@@ -26,6 +26,17 @@ def owner_fixture():
     return Owner(), row
 
 
+def test_sampling_capture_does_not_infer_draws_from_steps():
+    from audit.hipaudit.perflint.quality import capture_sampling_state
+    row = NS()
+    assert all(v is None for v in capture_sampling_state(row).values())
+    row.sampling_state = NS(request_id=7, row_index=0, seed=42, step_index=3, rng_draw_count=0)
+    result = capture_sampling_state(row)
+    assert result['step_index'] == 3 and result['rng_draw_count'] == 0
+    row.sampling_state.rng_draw_count = None
+    assert capture_sampling_state(row)['rng_draw_count'] is None
+
+
 def test_missing_physical_slot_is_not_invented_as_zero():
     owner, row = owner_fixture()
     del row.slot.session._resident_slot_index

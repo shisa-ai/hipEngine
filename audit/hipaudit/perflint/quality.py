@@ -54,6 +54,13 @@ def capture_execution_state(owner):
             "fields": fields, "complete_transaction_contract": False}
 
 
+def capture_sampling_state(row):
+    """Snapshot the existing sampler owner; never reconstruct draws from steps."""
+    state = getattr(row, "sampling_state", None)
+    return {name: getattr(state, name, None) for name in
+            ("request_id", "row_index", "seed", "step_index", "rng_draw_count")}
+
+
 def read_logits(owner, row, phase):
     import numpy as np
     from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
@@ -202,6 +209,7 @@ class PublicQualityCapture(AbstractContextManager):
             "lease_matches_slot": lease_session is slot.session if lease_session is not None else None,
             "ownership_consistent": consistent, "input_token_id": input_token,
             "execution_state": capture_execution_state(owner),
+            "sampling_state": capture_sampling_state(row),
             "position": int(slot.session.position) - 1, "context_length": int(slot.session.position),
             "slot_position": int(slot.seq_position), "physical_slot": int(physical_slot) if physical_slot is not None else None,
             "generated_ids": list(slot.generated_ids), "selected_token_id": int(slot.prev_token),

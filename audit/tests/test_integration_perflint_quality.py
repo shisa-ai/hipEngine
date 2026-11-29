@@ -161,6 +161,12 @@ def test_wrong_owner_and_missing_state_remain_distinct(tmp_path):
     assert report['state_finiteness'] == 'unknown'
 
 
+def test_observed_foreign_sampler_owner_fails(tmp_path):
+    strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
+    change_sample(candidate, lambda p: p['rows'][0].update(sampling_state={'request_id': 99}))
+    assert compare_quality(strict, candidate, root=ROOT)['host_ownership']['status'] == 'failed'
+
+
 def test_missing_physical_slot_keeps_ownership_unknown(tmp_path):
     strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
     change_sample(candidate, lambda p: [r.update(physical_slot=None) for r in p['rows']])

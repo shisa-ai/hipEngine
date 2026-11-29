@@ -92,6 +92,9 @@ def _ownership(samples, capture):
                 unknown.append(f"sample {index} row {step}: missing owner")
             elif len(set(owners)) != 1 or row["lease_matches_slot"] is not True:
                 failures.append(f"sample {index} row {step}: request/slot/KV owner mismatch")
+            sampler = row.get('sampling_state', {})
+            if sampler.get('request_id') is not None and sampler['request_id'] != row['request_id']:
+                failures.append(f"sample {index} row {step}: sampler request owner mismatch")
             position = len(capture["prompt_token_ids"]) - 1 + step
             expected_input = capture["prompt_token_ids"][-1] if step == 0 else ids[step-1]
             if (row["position"] != position or row["context_length"] != position+1
