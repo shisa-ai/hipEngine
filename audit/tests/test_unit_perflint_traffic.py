@@ -68,6 +68,11 @@ def test_padding_and_materialization_not_hidden_in_useful_rows():
     assert "PERF009" in {f["rule_id"] for f in r["findings"]}
     spec["intermediate_consumers"] = 2
     assert "PERF009" not in {f["rule_id"] for f in traffic_report(spec)["findings"]}
+    # Repair removes the temporary buffer, rather than relabeling its consumers.
+    spec.update(intermediate_bytes=0, intermediate_consumers=1)
+    repaired = traffic_report(spec)
+    assert repaired["implementation_estimate"]["materialization_bytes"] == 0
+    assert "PERF009" not in {f["rule_id"] for f in repaired["findings"]}
 
 
 def test_kv_copy_growth_does_not_misclassify_attention_reads():
