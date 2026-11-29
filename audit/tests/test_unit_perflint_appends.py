@@ -21,6 +21,14 @@ def test_missing_observations_are_unknown():
     assert _scheduler_appends([({}, None)])['status'] == 'unknown'
 
 
+def test_matching_missing_fields_do_not_pass():
+    for field in ('request_id', 'token_id', 'finished', 'request_completed'):
+        samples = fixture()
+        del samples[0][0]['scheduler_appends'][0][field]
+        del samples[0][0]['scheduler_events'][0][field]
+        assert _scheduler_appends(samples)['status'] == 'unknown', field
+
+
 def test_observed_failure_survives_missing_events():
     samples = fixture()
     samples[0][0]['scheduler_appends'][0]['status'] = 'raised'

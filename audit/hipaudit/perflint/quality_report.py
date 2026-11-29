@@ -194,6 +194,8 @@ def _scheduler_appends(samples):
             unknown.append(f'sample {index}: event observations unavailable')
             continue
         fields = ('request_id', 'token_id', 'finished', 'request_completed')
+        if any(record.get(k) is None for record in (*appends, *events) for k in fields):
+            unknown.append(f'sample {index}: append/event identity or completion fields unavailable')
         if ([tuple(a.get(k) for k in fields) for a in appends]
                 != [tuple(e.get(k) for k in fields) for e in events]):
             failures.append(f'sample {index}: scheduler appends differ from returned events')
