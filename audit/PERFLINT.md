@@ -1,14 +1,17 @@
 # Performance analysis
 
 `python3 audit/audit.py perflint --help` is the advisory interface. It does
-not refresh debt inventories, change product dispatch, or reserve a GPU unless
-you explicitly invoke `capture`. Exit status is `0` for completed analysis
+not refresh debt inventories or change product dispatch. Only explicit `capture`
+and `check` invocations execute workloads; `check` defaults to the unit tier.
+Exit status is `0` for completed analysis
 (including findings or unavailable collectors), `2` for malformed analysis input.
 A failed workload retains its ordinary exception/nonzero exit; it is not a pass.
 
 ```bash
 python3 audit/audit.py perflint preflight --base HEAD
 python3 audit/audit.py perflint preflight --path hipengine/runtime/gguf_linear.py
+.venv/bin/python audit/audit.py perflint check --path audit/hipaudit/perflint/impact.py \
+  --tier unit --results-dir /tmp/perflint-checks
 python3 audit/audit.py perflint diff --base HEAD
 python3 audit/audit.py perflint diff --base main --merge-base --staged --format json
 python3 audit/audit.py perflint trace --input /tmp/profile --marker perflint.decode
@@ -72,6 +75,32 @@ omitted tests as PERF027. Changed tests/evaluator inputs receive a PERF028 revie
 lead, not an accusation of weakened scoring. Compare with the independent base
 scorer before accepting a performance claim; preflight does not certify a win.
 
+## Execute selected tests
+
+`check` recomputes impact from the worktree and runs selected modules through
+pytest. It never executes command strings from a report. Unit tests run by
+default; repeat `--tier` to explicitly select integration, GPU, or other tiers.
+Use the Python environment that supplies those tests' dependencies. Each batch
+has a `--timeout` (default 300 seconds) and reuses the profiler's process-group
+cleanup. Results must go in a new directory outside the source repository.
+
+`checks.json` records source fingerprints, commands, raw JUnit/log hashes and
+collection outcomes. A passive pytest plugin records deselection and unfinished
+collection. Skips, missing outcomes, omitted tiers and unresolved impact keep the
+coverage verdict unknown. Test failures remain failures. The adapter clears
+`PYTEST_ADDOPTS` and configured `addopts` to prevent hidden selection filters;
+conftest and ordinary plugins still run. This is not a sandbox, signed proof, or
+an independent review of candidate test adequacy.
+
+Pass `closeout --test-results /tmp/perflint-checks/checks.json` to reopen raw
+results, rederive impact, and check source identity against both the current
+worktree and measured phase. Stored summaries are not accepted as verdicts.
+Source edits require a new execution receipt; do not overwrite the old one.
+Completed test analysis exits `0`, including failed/unknown coverage; collection
+errors and timeouts exit `2`. Neither exit code alone certifies correctness.
+Docs-only checks remain in `preflight`; `check` does not substitute pytest for
+the documentation gate.
+
 ## Replay correctness evidence and generate closeout
 
 `evaluate` runs the existing `scripts/execution_profile_gate.py` from a committed
@@ -97,7 +126,8 @@ verdicts and expected controls still require independent provenance review.
 A matching variant manifest does not bind separate quality captures to a census's
 model data, source/build, shape or actual route. That binding is not implemented
 in this adapter yet. Closeout reports it as unknown and keeps measured-best
-eligibility false; selected tests are likewise not proof they ran. These are
+eligibility false. Selected tests alone are not proof they ran; attach the raw
+execution receipt separately. These are
 limits on claims, not restrictions on running a candidate. A frozen scorer also
 assumes a trusted base revision and Python environment; it is not a sandbox for
 untrusted code.

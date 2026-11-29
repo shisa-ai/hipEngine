@@ -5,7 +5,7 @@ from .records import compare_runs, measurement_validity, validate_run
 from .rules import finding
 
 
-def closeout_report(run, *, replay=None, baseline=None, impact=None):
+def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execution=None):
     validate_run(run)
     checks, findings = [], list(run.get("findings", []))
     def check(name, status, evidence):
@@ -37,8 +37,11 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None):
     # data, shape, source/build or row ownership binding to this timing capture.
     check("evaluation_to_measurement_binding", "unknown",
           "Separate profile captures are not yet bound to this public census's model/source/build/shape. Numerical results remain separate.")
-    if impact is None:
-        check("owning_tests", "unknown", "Supply the generated preflight report; recommendations are not test execution.")
+    if test_execution is not None:
+        check("owning_tests", test_execution["verdict"], test_execution)
+        findings.extend(test_execution["impact"].get("findings", []))
+    elif impact is None:
+        check("owning_tests", "unknown", "Supply recorded test results; recommendations are not test execution.")
     else:
         check("owning_tests", "unknown", {"selected": impact.get("tests", []),
               "unresolved": impact.get("unresolved", []), "missing_selected_tests": impact.get("missing_selected_tests", []),
@@ -54,4 +57,5 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None):
             "eligible_for_performance_claim": False, "eligible_for_measured_best": False,
             "checks": checks, "findings": findings, "comparison": comparison,
             "next_actions": ["Bind actual numerical/ownership capture identity and provenance to the measured route.",
-                             "Run the selected owning tests and retain their execution result; resolve impact gaps."]}
+                             *(["Run the selected owning tests and retain their execution result; resolve impact gaps."]
+                               if not test_execution or test_execution["verdict"] != "passed" else [])]}

@@ -38,6 +38,9 @@ def emit(payload, args):
             if level in payload:
                 summary = {k: v for k, v in payload[level].items() if k != "evidence"} if isinstance(payload[level], dict) else payload[level]
                 print(f"  {level}: {json.dumps(summary, sort_keys=True)}")
+        if payload.get("kind") in {"perflint_test_execution", "perflint_test_replay"}:
+            print(f"  Tests: {payload['verdict']} {payload['summary']}")
+            print(f"  Raw execution receipt: {payload['receipt']}")
         if "tests" in payload:
             counts = {}
             for test in payload["tests"]: counts[test["tier"]] = counts.get(test["tier"], 0) + 1
@@ -90,6 +93,15 @@ def main(argv=None):
     preflight.add_argument("--merge-base", action="store_true")
     preflight.add_argument("--path", action="append", help="explicit changed path instead of Git discovery; repeatable")
     preflight.add_argument("--selected-test", action="append", help="module already selected by a loop; report omissions")
+    checks = sub.add_parser("check", help="execute impact-selected pytest modules; unit tier by default, other tiers require explicit selection")
+    checks.add_argument("--root", type=Path, default=Path.cwd())
+    checks.add_argument("--base", default="HEAD")
+    checks.add_argument("--merge-base", action="store_true")
+    checks.add_argument("--path", action="append", help="explicit changed path instead of Git discovery; repeatable")
+    from scripts.check_test_tiers import TIERS
+    checks.add_argument("--tier", action="append", choices=TIERS, help="execute this tier; repeatable; default unit")
+    checks.add_argument("--results-dir", type=Path, required=True, help="new raw-results directory outside the source repository")
+    checks.add_argument("--timeout", type=float, default=300, help="seconds per pytest batch")
     quality = sub.add_parser("quality", help="compare raw public-route diagnostic captures with the existing numerical scorer; not a full profile gate")
     quality.add_argument("--strict", type=Path, required=True)
     quality.add_argument("--candidate", type=Path, required=True)
@@ -103,6 +115,7 @@ def main(argv=None):
     closeout.add_argument("--run", type=Path, required=True)
     closeout.add_argument("--base", type=Path, help="optional matching parent phase report")
     closeout.add_argument("--impact", type=Path, help="optional preflight report")
+    closeout.add_argument("--test-results", type=Path, help="raw test execution receipt from perflint check")
     closeout.add_argument("--packet", type=Path, help="raw evaluator input packet; never a stored PASS")
     closeout.add_argument("--root", type=Path, default=Path.cwd())
     closeout.add_argument("--scorer-base", default="HEAD")
@@ -133,7 +146,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (diff, preflight, quality, evidence, closeout, traffic, kernels, trace, compare, report, scale, explain):
+    for child in (diff, preflight, checks, quality, evidence, closeout, traffic, kernels, trace, compare, report, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -154,6 +167,15 @@ def main(argv=None):
                 if args.staged:
                     payload["status"] = "partial"
                     payload["unresolved"].append({"path": "<index>", "reason": "changed paths come from the index; dependency mapping reads the current worktree, not staged bytes"})
+        elif args.action == "check":
+            from .checks import execute_checks
+            from .source import diff_report
+            source = None if args.path else diff_report(args.root, args.base, merge_base=args.merge_base)
+            if source and source["status"] != "observed":
+                raise ValueError("source diff unavailable; use explicit --path or repair Git discovery")
+            paths = args.path if args.path else [c["path"] for c in source["changes"]]
+            payload = execute_checks(args.root, paths, results_dir=args.results_dir,
+                                     tiers=args.tier or ("unit",), timeout=args.timeout)
         elif args.action == "quality":
             from .quality_report import compare_quality
             payload = compare_quality(args.strict, args.candidate, root=args.root, base=args.scorer_base)
@@ -164,9 +186,13 @@ def main(argv=None):
                 payload = replay
             else:
                 from .closeout import closeout_report
-                payload = closeout_report(json.loads(args.run.read_text()), replay=replay,
+                from .checks import replay_checks
+                run = json.loads(args.run.read_text())
+                impact = json.loads(args.impact.read_text()) if args.impact else None
+                tests = replay_checks(args.test_results, root=args.root, source=run["source"], impact=impact) if args.test_results else None
+                payload = closeout_report(run, replay=replay,
                     baseline=json.loads(args.base.read_text()) if args.base else None,
-                    impact=json.loads(args.impact.read_text()) if args.impact else None)
+                    impact=impact, test_execution=tests)
         elif args.action == "traffic":
             from .traffic import traffic_report
             payload = traffic_report(json.loads(args.input.read_text()), json.loads(args.run.read_text()) if args.run else None)
@@ -192,6 +218,8 @@ def main(argv=None):
         else:
             payload = compare_runs(json.loads(args.base.read_text()), json.loads(args.candidate.read_text()))
         emit(payload, args)
+        if args.action == "check" and payload["status"] == "error":
+            return 2
         if args.action in {"evaluate", "closeout"} and replay and replay["status"] == "error":
             return 2
     except (ValueError, OSError, KeyError, TypeError) as exc:
