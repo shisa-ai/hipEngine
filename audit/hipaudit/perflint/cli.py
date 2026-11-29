@@ -29,8 +29,10 @@ def emit(payload, args):
         for delta in payload.get("deltas", []):
             print(f"  {delta['metric']}: {delta['base']} -> {delta['candidate']} delta={delta['delta']} {delta['reason'] or ''}")
         for finding in payload.get("findings", []):
+            if finding.get("location"): print(f"  Location: {finding['location']}")
             print(f"  {finding['rule_id']} {finding['confidence']}: {finding['message']}")
             print(f"    Next: {finding['next_action']}")
+        for item in payload.get("unavailable", []): print(f"  Unknown: {item}")
         if args.output: print(f"Evidence: {args.output}")
         print("Advisory analysis; does not restrict product execution.")
 
@@ -48,6 +50,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("capture", help="explicit GPU run using the existing GGUF public-owner workload; capture --help for options")
+    diff = sub.add_parser("diff", help="read-only source clues for a base versus worktree or index; no GPU")
+    diff.add_argument("--base", default="HEAD")
+    diff.add_argument("--root", type=Path, default=Path.cwd())
+    diff.add_argument("--staged", action="store_true")
+    diff.add_argument("--merge-base", action="store_true")
     trace = sub.add_parser("trace", help="analyze existing rocprofv3 CSVs; never launch GPU work")
     trace.add_argument("--input", type=Path, required=True)
     trace.add_argument("--marker", required=True, help="exact measured ROCTx range label")
@@ -64,12 +71,15 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (trace, compare, report, scale, explain):
+    for child in (diff, trace, compare, report, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.action == "trace":
+        if args.action == "diff":
+            from .source import diff_report
+            payload = diff_report(args.root, args.base, staged=args.staged, merge_base=args.merge_base)
+        elif args.action == "trace":
             if not args.input.is_dir(): raise ValueError("--input must be a trace directory")
             payload = collect_trace(args.input, args.marker)
         elif args.action == "report":

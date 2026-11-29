@@ -7,6 +7,8 @@ you explicitly invoke `capture`. Exit status is `0` for completed analysis
 A failed workload retains its ordinary exception/nonzero exit; it is not a pass.
 
 ```bash
+python3 audit/audit.py perflint diff --base HEAD
+python3 audit/audit.py perflint diff --base main --merge-base --staged --format json
 python3 audit/audit.py perflint trace --input /tmp/profile --marker perflint.decode
 python3 audit/audit.py perflint report --capture /tmp/capture.json \
   --trace-dir /tmp/profile --phase decode --output /tmp/decode.json
@@ -15,6 +17,13 @@ python3 audit/audit.py perflint scaling --input /tmp/c1.json /tmp/c2.json /tmp/c
   --metric hip.kernel_launch_api_calls
 python3 audit/audit.py perflint explain PERF004 --format json
 ```
+
+`diff` compares the selected revision with the worktree (including untracked
+source) or, with `--staged`, the index. It reports new findings, with pre-existing
+and resolved findings in separate JSON sections. Python compute-owner AST checks
+resolve imported launch, copy, allocation and setup calls. Parse errors are
+unknown coverage, not clean results. Native-source and indirect-call analysis
+remain unsupported; source clues are heuristic, never measured defects.
 
 Analysis commands support `--format text|json` and `--output`. Counts belong to
 the batch and measured owner window. Scaling normalizes by logical steps and
