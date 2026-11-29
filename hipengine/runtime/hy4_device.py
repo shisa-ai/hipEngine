@@ -11,6 +11,7 @@ which implements the sparse selection.
 """
 from __future__ import annotations
 
+import ctypes
 import os
 
 import numpy as np
@@ -38,16 +39,16 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
     rope_tables,
 )
 from hipengine.quant.gguf import GGMLQuantizationType as Q
-from hipengine.runtime.hy4_attention import _pinned_stage, strided_attention
+from hipengine.runtime.hy4_attention import strided_attention
 from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _expert_pair_map
 from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
+from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_stage_super
 
 _ALIGN = 256
 _COPY_BYTES = 8 << 20
-# Staging slots that may be in flight before the stream sync at the end of a step.
-_ROW_SLOTS, _ROW_SLOT_BYTES = 8, 256 << 10
-_SMALL_SLOTS, _SMALL_SLOT_BYTES = 64, 1024
+# One request-local pinned buffer. Large Engram uploads can span multiple fills.
+_UPLOAD_BYTES = 4 << 20
 # Prefill chunks below this many rows keep the pair-rows expert path. Measured on
 # whole prompts of 24 and 32 tokens the grouped path takes 0.96x and 1.03x the
 # pair-rows time, and it pulls ahead from there (1.23x at 64, 1.68x at 256 and
@@ -176,6 +177,7 @@ class Hy4DeviceSession:
         self._blas = get_rocblas()
         self._const = device_constants(weights, cfg)
         self._arena = 0
+        self._upload_ptr = self._upload_used = 0
         try:
             self._allocate()
         except BaseException:
@@ -229,8 +231,11 @@ class Hy4DeviceSession:
                 "eg_c": rmax * c.expert_ff, "eu_c": rmax * c.expert_ff, "act_c": rmax * c.expert_ff,
                 "exp_da": rmax * blocks * EXPERT_I8_PLANES, "exp_xs": rmax * blocks,
             })
+            # Both variants share the same scratch. Superblocks require two halves per
+            # element; their scales and sub-block sums fit in the int8 da/xsum buffers.
+            part_bytes = 4 if self.w._expert_super is not None else EXPERT_I8_PLANES
             other_bytes.update({
-                "exp_planes": EXPERT_I8_PLANES * rmax * width,
+                "exp_planes": part_bytes * rmax * width,
                 "exp_te": self._expert_tiles_max * 4, "exp_tr": self._expert_tiles_max * 4,
                 "exp_tc": self._expert_tiles_max * 4,
                 "exp_rr": rmax * 4, "exp_rs": rmax * 4, "exp_rm": rmax * 4,
@@ -274,7 +279,6 @@ class Hy4DeviceSession:
         self._keys = [self._arena + offset for offset in self._keys]
         self._upload_tables("cos_dense", "sin_dense", c.rope_base)
         self._upload_tables("cos_sliding", "sin_sliding", c.swa_rope_base)
-        self._row_slot = self._small_slot = 0
         self._indexed = [i for i, is_indexed in enumerate(c.indexed) if is_indexed]
 
     def _upload_tables(self, cos_name, sin_name, base):
@@ -284,33 +288,38 @@ class Hy4DeviceSession:
                                 MemcpyKind.HOST_TO_DEVICE)
 
     def close(self):
-        if not self._closed:
-            self._closed = True
-            arena, self._arena = self._arena, 0
-            if arena:
-                self.runtime.free(arena)
+        self._closed = True
+        if self._upload_used:
+            self._synchronize()
+        if self._upload_ptr:
+            self.runtime.host_free(self._upload_ptr)
+            self._upload_ptr = 0
+        if self._arena:
+            self.runtime.free(self._arena)
+            self._arena = 0
 
     # ------------------------------------------------------------- staging
 
-    def _stage(self, array, dst, *, wide=False):
-        """Queue an upload of a host array to device pointer `dst` through pinned staging."""
+    def _synchronize(self):
+        self.runtime.stream_synchronize(0)
+        self._upload_used = 0  # Every earlier upload on this stream has now retired.
+
+    def _stage(self, array, dst):
+        """Queue a host upload; never rewrite its source bytes before stream completion."""
         array = np.ascontiguousarray(array)
-        slot_bytes = _ROW_SLOT_BYTES if wide else _SMALL_SLOT_BYTES
-        slots = _ROW_SLOTS if wide else _SMALL_SLOTS
-        if array.nbytes > slot_bytes:
-            # Bulk uploads (wide-chunk Engram rows) go straight through; there are a few per chunk.
-            self.runtime.memcpy(dst, array.ctypes.data, array.nbytes, MemcpyKind.HOST_TO_DEVICE)
+        if not array.nbytes:
             return
-        index = self._row_slot if wide else self._small_slot
-        if wide:
-            self._row_slot = (index + 1) % _ROW_SLOTS
-        else:
-            self._small_slot = (index + 1) % _SMALL_SLOTS
-        stage, base, _ = _pinned_stage(self.runtime, "hy4_device_wide" if wide else "hy4_device_small",
-                                       slots * slot_bytes)
-        offset = index * slot_bytes
-        stage[offset:offset + array.nbytes] = array.view(np.uint8).ravel()
-        self.runtime.memcpy_async(dst, base + offset, array.nbytes, MemcpyKind.HOST_TO_DEVICE, 0)
+        if not self._upload_ptr:
+            self._upload_ptr = self.runtime.host_malloc(_UPLOAD_BYTES)
+        src = array.ctypes.data
+        for start in range(0, array.nbytes, _UPLOAD_BYTES):
+            size = min(array.nbytes - start, _UPLOAD_BYTES)
+            if self._upload_used + size > _UPLOAD_BYTES:
+                self._synchronize()
+            host = self._upload_ptr + self._upload_used
+            ctypes.memmove(host, src + start, size)
+            self._upload_used += _align(size)
+            self.runtime.memcpy_async(dst + start, host, size, MemcpyKind.HOST_TO_DEVICE, 0)
 
     # -------------------------------------------------------------- helpers
 
@@ -398,12 +407,12 @@ class Hy4DeviceSession:
         if self._head_plan_uploaded != plan_key:
             for name, field in (("head_te", "tile_expert"), ("head_tr", "tile_row0"), ("head_tc", "tile_cnt"),
                                ("head_rr", "row_route"), ("head_rs", "row_src"), ("head_rm", "rowmask")):
-                self._stage(base[field], buf[name], wide=True)
+                self._stage(base[field], buf[name])
             self._head_plan_uploaded, self._head_cm_uploaded = plan_key, None
         if self._head_cm_uploaded != cm_key:
             tiles = base["tiles"]
             # the head of each tile selects its input columns: col_map = head * k
-            self._stage(np.repeat(base["tile_expert"][:tiles], EXPERT_TILE) * k, buf[cm_name], wide=True)
+            self._stage(np.repeat(base["tile_expert"][:tiles], EXPERT_TILE) * k, buf[cm_name])
             self._head_cm_uploaded = cm_key
         plan = base
         library = w._expert_i8_library
@@ -511,7 +520,7 @@ class Hy4DeviceSession:
                     self._c(None, "output_norm.weight"), buf["y"], buf["post"], 1, c.hidden, c.hc, 1, c.eps,
                     c.hc_eps, 0., runtime=runtime)
         self._dense("output.weight", buf["y"], buf["logits"], 1)
-        runtime.stream_synchronize(0)
+        self._synchronize()
         logits = np.empty(c.vocab, dtype=np.float32)
         runtime.memcpy(logits.ctypes.data, buf["logits"], logits.nbytes, MemcpyKind.DEVICE_TO_HOST)
         return logits
@@ -523,7 +532,7 @@ class Hy4DeviceSession:
         if not found:
             return
         rows = self.engram.read_rows(ids, valid)[valid]
-        self._stage(rows, buf["eng_rows"], wide=True)
+        self._stage(rows, buf["eng_rows"])
         self._stage(np.flatnonzero(valid).astype(np.int32), buf["eng_token"])
         width, columns = c.engram.width, c.engram.columns
         hy4_rms_rows(buf["eng_rows"], width, self._c(i, "engram_lookup_norm.weight"), buf["eng_rows"], width,
@@ -601,13 +610,13 @@ class Hy4DeviceSession:
                 and ids.size <= np.iinfo(np.int32).max and ids.max() <= np.iinfo(np.int32).max):
             pairs = _expert_pair_map(ids)
             if len(pairs) < ids.size and pairs.nbytes <= self._bytes["pairs"] and len(pairs) <= 65535:
-                self._stage(pairs, self._buf["pairs"], wide=True)
+                self._stage(pairs, self._buf["pairs"])
                 return pair_rows, {"pair_count": len(pairs)}
         # The router already wrote these int64 routes into the index buffer.
         return w._selected_launch(qtype, n), {}
 
     def _experts_grouped(self, layer, ids, gate_ptr, up_ptr, down_ptr, n, k):
-        """Run one mixture layer's routed experts through the grouped int8 path.
+        """Run one mixture layer's routed experts through the grouped projection.
 
         Returns ``False`` (and does nothing) when the chunk needs more tiles than
         the session holds, so the caller keeps the pair-rows path. Output lands
@@ -617,26 +626,25 @@ class Hy4DeviceSession:
         plan = expert_tile_plan(ids, max_tiles=self._expert_tiles_max)
         if plan is None:
             return False
-        library = w._expert_i8_library
-        gemm, stage = w._expert_grouped_i8, hy4_expert_stage_i8
+        if w._expert_super is not None:
+            gemm, stage = w._expert_super, hy4_expert_stage_super
+            opts = dict(runtime=runtime, library=w._expert_super_library)
+        else:
+            gemm, stage = w._expert_grouped_i8, hy4_expert_stage_i8
+            opts = dict(runtime=runtime, library=w._expert_i8_library, planes_n=EXPERT_I8_PLANES)
         for name, key in (("exp_te", "tile_expert"), ("exp_tr", "tile_row0"), ("exp_tc", "tile_cnt"),
                           ("exp_rr", "row_route"), ("exp_rs", "row_src"), ("exp_rm", "rowmask")):
-            self._stage(plan[key], buf[name], wide=True)
+            self._stage(plan[key], buf[name])
         rows, tiles = plan["rows"], plan["tiles"]
         planes, da, xs = buf["exp_planes"], buf["exp_da"], buf["exp_xs"]
         te, tr, tc = buf["exp_te"], buf["exp_tr"], buf["exp_tc"]
-        stage(buf["z"], buf["exp_rs"], buf["exp_rm"], planes, da, xs, rows, k, EXPERT_I8_PLANES,
-              runtime=runtime, library=library)
-        gemm(planes, da, xs, gate_ptr, te, tr, tc, None, buf["eg_c"], rows, n, k, tiles, EXPERT_I8_PLANES,
-             runtime=runtime, library=library)
-        gemm(planes, da, xs, up_ptr, te, tr, tc, None, buf["eu_c"], rows, n, k, tiles, EXPERT_I8_PLANES,
-             runtime=runtime, library=library)
+        stage(buf["z"], buf["exp_rs"], buf["exp_rm"], planes, da, xs, rows, k, **opts)
+        gemm(planes, da, xs, gate_ptr, te, tr, tc, None, buf["eg_c"], rows, n, k, tiles, **opts)
+        gemm(planes, da, xs, up_ptr, te, tr, tc, None, buf["eu_c"], rows, n, k, tiles, **opts)
         hy4_swiglu(buf["eg_c"], buf["eu_c"], buf["act_c"], rows * n, c.clamps[layer], runtime=runtime)
-        stage(buf["act_c"], None, buf["exp_rm"], planes, da, xs, rows, n, EXPERT_I8_PLANES,
-              runtime=runtime, library=library)
+        stage(buf["act_c"], None, buf["exp_rm"], planes, da, xs, rows, n, **opts)
         # down: scatter compact rows back to route order
-        gemm(planes, da, xs, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, EXPERT_I8_PLANES,
-             runtime=runtime, library=library)
+        gemm(planes, da, xs, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, **opts)
         return True
 
     def _feedforward(self, i, count, decode):
@@ -671,7 +679,7 @@ class Hy4DeviceSession:
                 gate_indices = down_indices = buf["ids"]
             else:
                 # Pairing needs the route map on the host: the one host read of a prefill chunk.
-                runtime.stream_synchronize(0)
+                self._synchronize()
                 ids = np.empty(routes, dtype=np.int64)
                 runtime.memcpy(ids.ctypes.data, buf["ids"], ids.nbytes, MemcpyKind.DEVICE_TO_HOST)
                 grouped = (

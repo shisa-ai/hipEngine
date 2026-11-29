@@ -1,0 +1,76 @@
+"""Q4_K expert superblock projection: gather, identity, scatter, and padded writes."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from hipengine.runtime.hy4_expert_plan import expert_tile_plan
+from tests._rocm_guard import hip_runtime_available
+from tests.test_gpu_hy4_expert_i8 import _alloc, _download, _q4_k_pack, _upload
+
+pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
+
+
+@pytest.mark.parametrize("gather,scatter", [(True, False), (False, True)])
+def test_q4_superblock_projection_matches_fp64_and_preserves_padding(gather, scatter):
+    from hipengine.core.hip import HipError, get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.backends import load_backend_kernel_package
+    from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super, hy4_expert_stage_super
+    from hipengine.kernels.registry import resolve
+
+    rng = np.random.default_rng(3741)
+    experts, tokens, top_k, n, k = 7, 43, 3, 39, 768
+    raw, weights = _q4_k_pack(rng, experts, n, k)
+    ids = rng.integers(experts, size=(tokens, top_k))
+    ids[:13, :] = 2  # one expert spans multiple tiles; the last tile is not full
+    plan = expert_tile_plan(ids)
+    valid = plan['rowmask'].astype(bool)
+    routes = plan['row_route'][valid]
+    source = plan['row_src'].copy()
+    source[~valid] = -1
+    rows, tiles, ns = plan['rows'], plan['tiles'], k // 256
+    x = rng.standard_normal((tokens, k), dtype=np.float32)
+    x[::9] = 0
+    x[1::4, ::17] *= 1024
+    ref = np.stack([x[i // top_k].astype('d') @ weights[e].T for i, e in enumerate(ids.flat)])
+    if not gather:
+        compact = np.full((rows, k), np.nan, np.float32)
+        compact[valid] = x[source[valid]]
+        x = compact
+
+    load_backend_kernel_package('hip_gfx1151')
+    gemm = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k', variant='grouped_superblock_wmma_prefill_f32_f32')
+    rt, lib, allocated = get_hip_runtime(), build_hy4_expert_super(), []
+    opts = dict(runtime=rt, library=lib)
+    def upload(a):
+        return _upload(a, rt, allocated)
+    def alloc(shape, dtype):
+        return _alloc(shape, dtype, rt, allocated)
+    try:
+        xp, wp, src, mask = (upload(a) for a in (x, raw, source, plan['rowmask']))
+        te, tr, tc, ro = (upload(plan[name]) for name in ('tile_expert', 'tile_row0', 'tile_cnt', 'row_route'))
+        parts, scale, sums = alloc((rows, k, 2), np.float16), alloc((ns, rows), np.float32), alloc((ns, rows, 16), np.float16)
+        output_rows = ids.size if scatter else rows
+        sentinel = np.float32(-97013.5)
+        dest = upload(np.full((output_rows + 2, n), sentinel, np.float32))
+        with pytest.raises(HipError):
+            hy4_expert_stage_super(xp, src, mask, parts, scale, sums, rows, k + 32, **opts)
+        with pytest.raises(HipError):
+            gemm(parts, scale, sums, wp, te, tr, tc, None, dest, rows - 1, n, k, tiles, **opts)
+        hy4_expert_stage_super(xp, src if gather else None, mask, parts, scale, sums, rows, k, **opts)
+        gemm(parts, scale, sums, wp, te, tr, tc, ro if scatter else None, dest + n * 4, rows, n, k, tiles, **opts)
+        rt.stream_synchronize(0)
+        got = _download(dest, (output_rows + 2, n), np.float32, rt)
+        assert (got[[0, -1]] == sentinel).all()
+        y = got[1:-1]
+        if not scatter:
+            assert (y[~valid] == sentinel).all()
+            y, ref = y[valid], ref[routes]
+        assert np.isfinite(y).all()
+        scale_by_row = np.abs(ref).max(axis=1)
+        error_by_row = np.abs(y.astype('d') - ref).max(axis=1)
+        assert (error_by_row <= scale_by_row * 1.e-5).all()
+    finally:
+        for allocation in reversed(allocated):
+            free(allocation, runtime=rt)

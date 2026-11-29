@@ -206,6 +206,11 @@ class Hy4Weights:
         self._expert_grouped_i8 = (resolve(backend=backend, layer=grouped_key.layer, quant=grouped_key.quant,
                                            variant=grouped_key.variant)
                                    if self._pair_rows is not None and is_registered(grouped_key) else None)
+        super_key = KernelKey(backend, grouped_key.layer, grouped_key.quant, "grouped_superblock_wmma_prefill_f32_f32")
+        self._expert_super = (resolve(backend=backend, layer=super_key.layer, quant=super_key.quant,
+                                      variant=super_key.variant)
+                              if self._expert_grouped_i8 is not None and is_registered(super_key)
+                              and cfg.latent == cfg.expert_ff and cfg.latent % 256 == 0 else None)
         grouped_q8_key = KernelKey(backend, "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
         self._head_grouped_i8 = (resolve(backend=backend, layer=grouped_q8_key.layer, quant=grouped_q8_key.quant,
                                          variant=grouped_q8_key.variant)
@@ -255,6 +260,10 @@ class Hy4Weights:
                 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import build_hy4_expert_i8
 
                 self._expert_i8_library = build_hy4_expert_i8()
+            if self._expert_super is not None:
+                from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super
+
+                self._expert_super_library = build_hy4_expert_super()
         try:
             with ExitStack() as files:
                 fd_by_path = {}

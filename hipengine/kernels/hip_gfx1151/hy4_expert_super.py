@@ -1,0 +1,41 @@
+"""Q4_K expert projections over 256-value superblocks on gfx1151."""
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+
+from hipengine.core.build import build_hip
+from hipengine.core.ctypes_cache import signed_kernel_fn
+from hipengine.core.hip import get_hip_runtime
+
+_STAGE_ARGS = (ctypes.c_void_p,) * 6 + (ctypes.c_int,) * 2 + (ctypes.c_void_p,)
+_GEMM_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,)
+
+
+def build_hy4_expert_super():
+    return build_hip(sources=[Path(__file__).with_suffix('.hip')], family='hy4_expert_super', target_arch='gfx1151')
+
+
+def hy4_expert_stage_super(x, row_map, rowmask, parts, scale, sums, rows, k, *, stream=0, library=None, runtime=None):
+    """Split gathered FP32 inputs into two FP16 parts with one power-of-two scale per 256 values.
+
+    For ``rows`` padded rows and ``k`` input columns (a multiple of 256),
+    ``parts``, ``scale``, ``sums`` take 4, 4/256 and 32/256 bytes per element.
+    A null row map means identity; masked rows never read their source.
+    """
+    fn = signed_kernel_fn(library or build_hy4_expert_super(), 'hipengine_hy4_expert_stage_super',
+                          _STAGE_ARGS, ctypes.c_int)
+    status = fn(x, row_map or 0, rowmask, parts, scale, sums, rows, k, stream)
+    if status:
+        (runtime or get_hip_runtime()).check(status)
+
+
+def hy4_expert_gemm_super(parts, scale, sums, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k,
+                          tiles, *, stream=0, library=None, runtime=None):
+    """Project compact 16-row tiles through raw Q4_K weights. Scatter only valid rows."""
+    fn = signed_kernel_fn(library or build_hy4_expert_super(), 'hipengine_hy4_expert_gemm_super',
+                          _GEMM_ARGS, ctypes.c_int)
+    status = fn(parts, scale, sums, qweight, tile_expert, tile_row0, tile_cnt, out_row or 0, out, rows, n, k,
+                tiles, stream)
+    if status:
+        (runtime or get_hip_runtime()).check(status)

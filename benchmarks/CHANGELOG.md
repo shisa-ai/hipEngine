@@ -1,3 +1,5 @@
+- **2026-11-29** — Accumulating Hy4 routed Q4_K projections over whole superblocks raised ZBook p512 prefill from 120–123 to 136–139 tok/s. The matched ratio against llama.cpp rose by 12.9–13.0% across two runs, with all 24 continuations matching. [Performance, accuracy and task checks](results/2026-11-29-gfx1151-hy4-expert-superblock.json).
+
 - **2026-11-28** — Staging each wide dense projection's inputs once raised Hy4 prefill from 112–114 to 120–123 tok/s on the ZBook p512 suite. The matched speed ratio rose 7.3%; all 680 teacher-forced rows were bit-identical to the previous build. [Both runs and GPU timings](results/2026-11-28-gfx1151-hy4-staged-dense.json).
 
 - **2026-11-28** — With grouped experts, 512-row Hy4 prefill chunks raised throughput from 105–110 to 112–114 tok/s on the ZBook p512 suite. The speed ratio against llama.cpp rose from 0.437 to 0.460 on both runs; peak GTT use rose by 0.64 GiB. [Timings and accuracy](results/2026-11-28-gfx1151-hy4-chunk512-p512.json).

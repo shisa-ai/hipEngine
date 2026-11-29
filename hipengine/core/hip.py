@@ -120,6 +120,18 @@ class HipRuntime:
     def free(self, ptr: int) -> None:
         self.check(self.library.hipFree(ctypes.c_void_p(ptr)))
 
+    def host_malloc(self, nbytes: int) -> int:
+        """Allocate page-locked host storage for asynchronous transfers."""
+        if nbytes <= 0:
+            raise ValueError("nbytes must be positive")
+        ptr = ctypes.c_void_p()
+        self.check(self.library.hipHostMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(0)))
+        return int(ptr.value)
+
+    def host_free(self, ptr: int) -> None:
+        """Release storage allocated by host_malloc, after its last transfer."""
+        self.check(self.library.hipHostFree(ctypes.c_void_p(ptr)))
+
     def host_register(self, ptr: int, nbytes: int, *, flags: int = 0) -> None:
         """Page-lock a host range and optionally map it into the device address space."""
 
@@ -493,6 +505,10 @@ class HipRuntime:
         self.library.hipMalloc.restype = ctypes.c_int
         self.library.hipFree.argtypes = [ctypes.c_void_p]
         self.library.hipFree.restype = ctypes.c_int
+        self.library.hipHostMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
+        self.library.hipHostMalloc.restype = ctypes.c_int
+        self.library.hipHostFree.argtypes = [ctypes.c_void_p]
+        self.library.hipHostFree.restype = ctypes.c_int
         self.library.hipHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
         self.library.hipHostRegister.restype = ctypes.c_int
         self.library.hipHostUnregister.argtypes = [ctypes.c_void_p]
