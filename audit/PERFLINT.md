@@ -129,6 +129,27 @@ that CI mode. Neither exit code alone certifies correctness.
 Docs-only checks remain in `preflight`; `check` does not substitute pytest for
 the documentation gate.
 
+## Execute affected public phases
+
+To run the impact-selected public workload after selected tests, supply both
+`check --phase-model /path/to/model.gguf --phase-backend hip_gfx1151` in a
+working ROCm environment. Without these options, `check` launches no GPU probe.
+The probe reuses `capture` with c1, a 16-token prompt, four output tokens and two
+measured repetitions. It is a small prefill/decode smoke, not coverage of every
+impacted shape or a kernel-profiler run.
+
+The results directory contains `phase-execution.json`, `phase-capture.json` and
+phase stdout/stderr. Existing raw phase files cannot be overwritten. The receipt
+records failures and hashes; command success does not establish numerical
+qualification. Inspect `phase_execution` separately from the test verdict.
+
+Build a phase report from that capture with `report`, then pass
+`closeout --phase-results /tmp/perflint-checks/phase-execution.json` alongside
+`--run`. Replay checks raw hashes, capture identity, source stability and work in
+the requested phase. A different capture or missing phase remains unknown.
+Missing kernel traces remain unknown in the phase report even when owner work
+was observed. This receipt does not replace `--test-results` or profile evidence.
+
 ## Pull-request checks
 
 `.github/workflows/perflint.yml` runs preflight and impacted unit tests for
