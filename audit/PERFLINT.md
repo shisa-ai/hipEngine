@@ -51,6 +51,12 @@ reference/preparation names and trivial wrappers. Names can include control
 helpers, so a match is a source-reuse lead, not proof of duplicated GPU work or
 semantic equivalence. Cross-module implementations and registry resolution are
 outside this check.
+PERF023 flags literal architecture comparisons in the Python dispatch, model,
+generation and runtime owners. Backend kernel files, tests and standalone help
+strings are excluded. Capability errors and guards for recorded failures can
+legitimately match: this is an ownership-review lead, not proof that a guard
+should be removed. Indirect comparisons and compile-plan correctness are outside
+this lexical check.
 
 Analysis commands support `--format text|json` and `--output`. Counts belong to
 the batch and measured owner window. Scaling normalizes by logical steps and
