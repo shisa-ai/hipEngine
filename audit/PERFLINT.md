@@ -282,6 +282,26 @@ idle gaps. Raw traces stay outside Git. Reanalyze them without GPU work.
 `hipengine.benchmark.rocprof_cache` provides cache-only checks and bounded
 process-group cleanup for automated campaigns.
 
+## Inspect target engagement
+
+Use an exact kernel symbol from trace JSON to inspect its correlated activity:
+
+```bash
+python3 audit/audit.py perflint trace --input /tmp/profile \
+  --marker perflint.decode --target-kernel '<exact kernel symbol>'
+```
+
+Each kernel row includes `summed_duration_ns`. Overlapping dispatch durations
+count repeatedly: this is device activity, not elapsed time or critical-path
+cost. `target_activity.activity_share` uses the sum of correlated kernel activity
+as its denominator, not host time or the request duration. It excludes
+uncorrelated activity and cannot predict end-to-end speedup.
+
+An absent target in a nonempty correlated trace raises PERF012 as a route-review
+lead. Empty traces and missing timing remain unknown. Check symbol spelling,
+phase and trace coverage before concluding that a requested implementation did
+not run. Host-side optimization targets require separate host profiling.
+
 ## Observe resource lifetimes
 
 Use `capture --census-lifecycle-cycles 3` to repeat the same public workload's
