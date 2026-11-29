@@ -49,6 +49,16 @@ def replay_phase(receipt, run):
         reasons.append('no observed phase work')
     if run.get('work', {}).get('logical_steps') != steps:
         reasons.append('logical steps differ from measured report')
+    totals = {}
+    for key in ('active_rows', 'input_positions'):
+        values = [sample.get('work', {}).get(phase, {}).get(key)
+                  for sample in capture.get('samples', [])]
+        totals[key] = (sum(values) if values and all(type(v) is int and v >= 0 for v in values)
+                       else None)
+    totals['useful_tokens'] = totals['active_rows' if phase == 'decode' else 'input_positions']
+    for key, total in totals.items():
+        if total is None or run.get('work', {}).get(key) != total:
+            reasons.append(f'{key} differs or is unavailable in raw phase work')
     failed = packet.get('returncode') != 0 or bool(packet.get('error')) or capture.get('work_valid') is not True
     return {'status': 'unknown' if reasons else 'failed' if failed else 'observed',
             'reasons': reasons, 'phase': phase, 'logical_steps': steps,

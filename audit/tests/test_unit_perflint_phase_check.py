@@ -41,7 +41,7 @@ def test_replay_requires_raw_phase_work_and_matching_capture(tmp_path):
     receipt = tmp_path / 'receipt.json'
     capture = {'kind': 'perflint_owner_capture', 'run_id': 'actual', 'source': {'commit': 'a'},
                'source_changed_during_capture': False, 'work_valid': True,
-               'samples': [{'work': {'decode': {'logical_steps': 3}}}]}
+               'samples': [{'work': {'decode': {'logical_steps': 3, 'active_rows': 3, 'input_positions': 0}}}]}
     capture.update(builds=[{'sha256': 'binary'}], environment={'arch': 'test'},
                    variant_manifest={'variant': 'test'}, model={'fingerprint': 'model'},
                    shape={'batch_width': 1}, profile='strict', quant='bf16', entry_point='public',
@@ -52,7 +52,7 @@ def test_replay_requires_raw_phase_work_and_matching_capture(tmp_path):
               'inputs': {'capture': {'path': str(raw), 'sha256': phase_check.file_digest(raw)}}}
     receipt.write_text(json.dumps(packet))
     run = {'scenario': {'phase': 'decode'}, 'capture_run_id': 'actual', 'source': capture['source'],
-           'work': {'logical_steps': 3}}
+           'work': {'logical_steps': 3, 'active_rows': 3, 'input_positions': 0, 'useful_tokens': 3}}
     from audit.hipaudit.perflint.report import workload_identity
     run.update({key: capture[key] for key in ('builds', 'environment', 'variant_manifest')})
     run['workload_identity'] = workload_identity(capture)
@@ -64,6 +64,11 @@ def test_replay_requires_raw_phase_work_and_matching_capture(tmp_path):
     assert result['status'] == 'unknown'
     assert 'logical steps differ from measured report' in result['reasons']
     run['work']['logical_steps'] = 3
+    for key in ('active_rows', 'input_positions', 'useful_tokens'):
+        original = run['work'][key]
+        run['work'][key] = 99
+        assert phase_check.replay_phase(receipt, run)['status'] == 'unknown'
+        run['work'][key] = original
     for key in ('model', 'shape', 'profile', 'quant', 'entry_point'):
         original = run['scenario'][key]
         run['scenario'][key] = 'different'
