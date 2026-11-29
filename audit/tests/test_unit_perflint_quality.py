@@ -26,6 +26,28 @@ def owner_fixture():
     return Owner(), row
 
 
+@pytest.mark.parametrize('fail', [False, True])
+def test_commit_boundary_records_actual_calls_and_restores(fail):
+    owner, row = owner_fixture()
+    def commit(request_id):
+        if fail:
+            raise RuntimeError('commit failed')
+        return request_id
+    owner.note_execution_commit = commit
+    capture = PublicQualityCapture(owner)
+    with capture:
+        if fail:
+            with pytest.raises(RuntimeError, match='commit failed'):
+                owner.note_execution_commit(row.request_id)
+        else:
+            assert owner.note_execution_commit(row.request_id) == row.request_id
+    assert owner.note_execution_commit is commit
+    assert capture.commit_events == [{'request_id': row.request_id, 'ordinal': 0,
+        'status': 'raised' if fail else 'returned',
+        'observation_point': 'note_execution_commit',
+        **({'exception_type': 'RuntimeError'} if fail else {})}]
+
+
 def test_decode_arguments_observe_layer_call_and_restore():
     from audit.hipaudit.perflint.quality import capture_prefill_arguments
     class Runner:

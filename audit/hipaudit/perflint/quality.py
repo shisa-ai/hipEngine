@@ -143,9 +143,27 @@ class PublicQualityCapture(AbstractContextManager):
         self.originals, self.rows, self.logits, self.unavailable = [], [], [], []
         self.prefilled = set()
         self.publications = []
+        self.commit_events = None
 
     def __enter__(self):
         try:
+            name = 'note_execution_commit'
+            commit = getattr(self.runner, name, None)
+            if commit is not None:
+                self.commit_events = []
+                self.originals.append((name, name in vars(self.runner), vars(self.runner).get(name)))
+                def committed(owner, request_id, *args, _commit=commit, **kwargs):
+                    event = {'request_id': request_id, 'ordinal': len(self.commit_events),
+                             'status': 'entered', 'observation_point': 'note_execution_commit'}
+                    self.commit_events.append(event)
+                    try:
+                        result = _commit(request_id, *args, **kwargs)
+                    except BaseException as error:
+                        event.update(status='raised', exception_type=type(error).__name__)
+                        raise
+                    event['status'] = 'returned'
+                    return result
+                setattr(self.runner, name, MethodType(committed, self.runner))
             if self.scheduler is not None:
                 name = "record_generated_events"
                 original = getattr(self.scheduler, name)
@@ -276,6 +294,7 @@ class PublicQualityCapture(AbstractContextManager):
         payload = {"schema_version": 1, "kind": "perflint_public_quality", "rows": self.rows,
                    "unavailable": self.unavailable, "logits": None,
                    "publications": self.publications,
+                   "commit_events": self.commit_events,
                    "scheduler_events": self.scheduler_events if self.scheduler is not None else None,
                    "scheduler_appends": self.scheduler_appends if self.scheduler is not None else None,
                    "limitations": ["Host request/slot/KV ownership and live state readbacks, not complete device control telemetry.",
