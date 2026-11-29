@@ -184,6 +184,14 @@ def test_profile_schedule_association_requires_exact_bound_public_rows():
     receipt['status'] = 'invalid'
     assert association()['status'] == 'unknown'
     receipt['status'] = 'observed'
+    quality['observed_schedules'].append([dict(row, request_id='r2', phase='decode')])
+    assert association()['status'] == 'unknown'
+    replay['capture_inputs']['repeat_capture'] = [{'control_schedule': [dict(row, request_id='r2')]}]
+    assert association()['status'] == 'observed'
+    replay['capture_inputs']['repeat_capture'][0]['control_schedule'][0]['request_id'] = 'r'
+    assert association()['status'] == 'unknown'
+    quality['observed_schedules'].pop()
+    replay['capture_inputs'].pop('repeat_capture')
     replay['capture_inputs']['candidate_capture'][0]['control_schedule'][0]['input_token_id'] = 99
     assert association()['status'] == 'unknown'
     replay['capture_inputs']['candidate_capture'][0]['control_schedule'][0]['input_token_id'] = 4

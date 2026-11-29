@@ -101,6 +101,8 @@ def test_real_evaluator_schedule_reaches_closeout_without_profile_promotion(tmp_
     quality = {'census_binding': {'status': 'observed'}, 'observed_schedules': [[
         {'phase': 'prefill', 'request_id': 'request', 'input_token_id': 2, 'position': 1, 'context_length': 2},
         {'phase': 'decode', 'request_id': 'request', 'input_token_id': 0, 'position': 2, 'context_length': 3}]]}
+    import copy
+    quality['observed_schedules'].append(copy.deepcopy(quality['observed_schedules'][0]))
     report = closeout_report(run, replay=replay, quality=quality)
     checks = {c['name']: c for c in report['checks']}
     assert checks['profile_public_schedule_match']['status'] == 'observed'

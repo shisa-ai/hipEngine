@@ -65,10 +65,18 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
             if not rows or any(any(row.get(key) is None for key in keys) for row in rows):
                 return None
             return [tuple(row[key] for key in keys) for row in rows]
-        scored = signature(refs[0].get('control_schedule', [])) if len(refs) == 1 else None
+        repeats = (replay or {}).get('capture_inputs', {}).get('repeat_capture', [])
+        scored = [signature(ref.get('control_schedule', [])) for ref in [*refs, *repeats]]
+        observed = [signature(rows) for rows in schedules]
+        remaining = list(scored)
+        for rows in observed:
+            if rows is not None and rows in remaining:
+                remaining.remove(rows)
+            else:
+                break
         schedule_match = (bound and producer_identity_matches and (replay or {}).get('status') == 'observed'
-                          and scored is not None and bool(schedules)
-                          and all(signature(rows) == scored for rows in schedules))
+                          and len(refs) == 1 and bool(observed) and len(observed) == len(scored)
+                          and all(rows is not None for rows in observed + scored) and not remaining)
         if schedule_match:
             binding_gaps.remove('Producer receipt has no measured workload/row schedule association.')
         check('profile_public_schedule_match', 'observed' if schedule_match else 'unknown', {
