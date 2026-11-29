@@ -11,6 +11,18 @@ class Runtime:
     def event_destroy(self, event): pass
 
 
+def test_no_hooks_lifecycle_does_not_install_handle_collector(monkeypatch):
+    from types import SimpleNamespace
+    from audit.hipaudit.perflint import capture, native_lifecycle
+    monkeypatch.setattr(capture, 'run_owner_census', lambda args: {'work_valid': True})
+    def forbidden(*args):
+        raise AssertionError('uninstrumented control installed hooks')
+    monkeypatch.setattr(native_lifecycle, 'observe_handles', forbidden)
+    result = capture.run_owner_lifecycle(SimpleNamespace(census_lifecycle_cycles=2,
+        profile=False, census_quality_dir=None, census_no_hooks=True))
+    assert result['cycles'] == [{'work_valid': True}, {'work_valid': True}]
+
+
 def test_success_failure_and_restoration():
     original = Runtime.stream_create
     runtime = Runtime()

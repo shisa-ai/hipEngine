@@ -103,6 +103,9 @@ def run_owner_lifecycle(args):
         raise ValueError("lifecycle capture requires at least two cycles")
     if args.profile or args.census_quality_dir:
         raise ValueError("lifecycle capture is separate from trace/quality collection")
+    if getattr(args, 'census_no_hooks', False):
+        return {"schema_version": 1, "kind": "perflint_owner_lifecycle",
+                "cycles": [run_owner_census(args) for _ in range(args.census_lifecycle_cycles)]}
     from hipengine.core.hip import HipRuntime
     from .native_lifecycle import observe_handles
     cycles = []
