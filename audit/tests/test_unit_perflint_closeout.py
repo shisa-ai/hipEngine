@@ -257,6 +257,53 @@ def test_control_match_requires_evaluator_schedule_and_logits_binding():
     assert check['evidence']['status'] == 'matched'
 
 
+def test_complete_control_match_is_reachable_but_not_full_profile_acceptance():
+    from dataclasses import asdict
+    from hipengine.benchmark.control_capture import RowControlPrimitives, derive_control_record
+    from hipengine.execution_profiles import manifest_sha256
+    control = asdict(derive_control_record(RowControlPrimitives(
+        scenario_id='s', scenario_step=0, request_id='r', input_token_id=2,
+        position=3, context_length=4, route_top_k=1, graph_bucket='eager', rng_seed=0)))
+    run = run_record()
+    run['builds'] = [{'sha256': 'binary'}]
+    from hipengine.execution_profiles import build_variant_manifest, VariantSelection
+    run['variant_manifest'] = build_variant_manifest(
+        profile='strict', backend='hip_gfx1151', model='fixture', quant='q4',
+        kv_policy='paged_bf16', graph_policy='eager',
+        selections=(VariantSelection(layer='linear', scope='c1', selected_variant='exact',
+                                     strict_fallback_variant='exact'),))
+    quality = {'census_binding': {'status': 'observed'},
+               'observed_controls': [[dict(control)]],
+               'observed_schedules': [[dict(control)]], 'observed_logits_sha256': ['logits']}
+    replay = {'status': 'observed', 'evaluation': {
+        'decision': {'status': 'passed'}, 'execution_profile': run['scenario']['profile'],
+        'variant_manifest_sha256': manifest_sha256(run['variant_manifest'])},
+        'producer_provenance': {'status': 'observed', 'identity': {
+            'source': copy.deepcopy(run['source']), 'builds': copy.deepcopy(run['builds']),
+            'entry_point': run['scenario']['entry_point'],
+            'model': {'fingerprint': run['scenario']['model']}}},
+        'capture_inputs': {'candidate_capture': [{'controls': [dict(control)],
+            'control_schedule': [dict(control)], 'logits': {'sha256': 'logits'}}]}}
+    def status():
+        report = closeout_report(run, quality=quality, replay=replay)
+        assert not report['eligible_for_measured_best']
+        return next(c['status'] for c in report['checks'] if c['name'] == 'profile_public_controls_match')
+    assert status() == 'matched'
+    quality['observed_controls'][0][0]['kv_base_offset'] = 8
+    assert status() == 'mismatch'
+    quality['observed_controls'][0][0]['kv_base_offset'] = control['kv_base_offset']
+    for target, key, value in [
+        (quality, 'observed_logits_sha256', ['other']),
+        (replay['producer_provenance']['identity'], 'source', {}),
+        (replay['evaluation'], 'variant_manifest_sha256', 'other'),
+        (quality, 'observed_schedules', [[dict(control, position=99)]]),
+    ]:
+        original = target[key]
+        target[key] = value
+        assert status() == 'unknown'
+        target[key] = original
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"
