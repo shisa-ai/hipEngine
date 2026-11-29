@@ -5,11 +5,12 @@ from .records import compare_runs, measurement_validity, validate_run
 from .rules import finding
 
 
-def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execution=None, quality=None):
+def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execution=None, quality=None, phase_execution=None):
     validate_run(run)
     checks, findings = [], list(run.get("findings", []))
     def check(name, status, evidence):
         checks.append({"name": name, "status": status, "evidence": evidence})
+    check('affected_phase_execution', (phase_execution or {}).get('status', 'unknown'), phase_execution)
     route = run["scenario"].get("route_observed") is True
     check("actual_route", "observed" if route else "unknown", {
         "entry_point": run["scenario"]["entry_point"], "route": run["scenario"]["route"],
@@ -85,7 +86,8 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     if not comparison or not comparison["comparable"]:
         findings.append(finding("PERF015", "No compatible baseline supplied; comparative improvement is not established.",
                                 comparison, kind="measurement_issue", confidence="proven"))
-    known_invalid = measurement_validity(run) == "invalid" or stable is True
+    known_invalid = (measurement_validity(run) == "invalid" or stable is True
+                     or (phase_execution or {}).get('status') == 'failed')
     if test_execution and test_execution.get("verdict") == "failed":
         test_source = test_execution.get("source", {})
         source_matches = all(run["source"].get(key) and

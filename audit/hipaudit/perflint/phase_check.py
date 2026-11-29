@@ -8,6 +8,39 @@ from hipengine.benchmark.rocprof_cache import _run_monitored, RocprofCacheError
 from .evidence import file_digest
 
 
+def replay_phase(receipt, run):
+    """Bind raw phase work to its measured report, never trust stored status."""
+    packet = json.loads(Path(receipt).read_text())
+    reasons = []
+    for ref in packet.get('inputs', {}).values():
+        path = Path(ref['path'])
+        if not path.is_file() or file_digest(path) != ref['sha256']:
+            return {'status': 'unknown', 'reasons': ['missing or changed raw phase evidence']}
+    ref = packet.get('inputs', {}).get('capture')
+    if not ref:
+        return {'status': 'unknown', 'reasons': ['raw phase capture unavailable']}
+    capture = json.loads(Path(ref['path']).read_text())
+    if not isinstance(capture, dict):
+        return {'status': 'unknown', 'reasons': ['invalid phase capture']}
+    phase = run['scenario']['phase']
+    if capture.get('kind') != 'perflint_owner_capture':
+        reasons.append('unsupported capture kind')
+    if not capture.get('run_id') or capture['run_id'] != run.get('capture_run_id'):
+        reasons.append('capture identity differs from measured run')
+    if capture.get('source') != run.get('source') or capture.get('source_changed_during_capture') is not False:
+        reasons.append('source differs or changed during capture')
+    if phase not in packet.get('phases', []):
+        reasons.append('measured phase was not requested')
+    steps = sum(sample.get('work', {}).get(phase, {}).get('logical_steps', 0)
+                for sample in capture.get('samples', []))
+    if steps <= 0:
+        reasons.append('no observed phase work')
+    failed = packet.get('returncode') != 0 or bool(packet.get('error')) or capture.get('work_valid') is not True
+    return {'status': 'unknown' if reasons else 'failed' if failed else 'observed',
+            'reasons': reasons, 'phase': phase, 'logical_steps': steps,
+            'scope': 'Bound public phase execution only, not numerical qualification'}
+
+
 def execute_phase(root, impact, directory, *, model, backend, timeout):
     phases = sorted({phase for probe in impact.get('probes', [])
                      if probe.get('kind') == 'public_route_census'

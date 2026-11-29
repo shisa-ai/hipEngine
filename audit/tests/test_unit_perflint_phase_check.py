@@ -24,6 +24,27 @@ def test_phase_runs_owned_command_and_keeps_raw_identity(tmp_path, monkeypatch):
         phase_check.execute_phase(tmp_path, impact, tmp_path, model='model', backend='backend', timeout=1)
 
 
+def test_replay_requires_raw_phase_work_and_matching_capture(tmp_path):
+    raw = tmp_path / 'capture.json'
+    receipt = tmp_path / 'receipt.json'
+    capture = {'kind': 'perflint_owner_capture', 'run_id': 'actual', 'source': {'commit': 'a'},
+               'source_changed_during_capture': False, 'work_valid': True,
+               'samples': [{'work': {'decode': {'logical_steps': 3}}}]}
+    raw.write_text(json.dumps(capture))
+    packet = {'status': 'failed', 'returncode': 0, 'phases': ['decode'],
+              'inputs': {'capture': {'path': str(raw), 'sha256': phase_check.file_digest(raw)}}}
+    receipt.write_text(json.dumps(packet))
+    run = {'scenario': {'phase': 'decode'}, 'capture_run_id': 'actual', 'source': capture['source']}
+    assert phase_check.replay_phase(receipt, run)['status'] == 'observed'
+    run['capture_run_id'] = 'other'
+    assert phase_check.replay_phase(receipt, run)['status'] == 'unknown'
+    run['capture_run_id'] = 'actual'
+    run['scenario']['phase'] = 'prefill'
+    assert phase_check.replay_phase(receipt, run)['status'] == 'unknown'
+    raw.write_text('{}')
+    assert phase_check.replay_phase(receipt, run)['status'] == 'unknown'
+
+
 @pytest.mark.parametrize('outcome', ['timeout', 'nonzero', 'malformed'])
 def test_failures_preserve_raw_logs(tmp_path, monkeypatch, outcome):
     def run(command, **kwargs):

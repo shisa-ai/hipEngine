@@ -147,6 +147,7 @@ def main(argv=None):
     closeout.add_argument("--base", type=Path, help="optional matching parent phase report")
     closeout.add_argument("--impact", type=Path, help="optional preflight report")
     closeout.add_argument("--test-results", type=Path, help="raw test execution receipt from perflint check")
+    closeout.add_argument("--phase-results", type=Path, help="phase execution receipt from explicit perflint check capture")
     closeout.add_argument("--packet", type=Path, help="raw evaluator input packet; never a stored PASS")
     closeout.add_argument("--root", type=Path, default=Path.cwd())
     closeout.add_argument("--scorer-base", default="HEAD")
@@ -254,7 +255,9 @@ def main(argv=None):
                     quality["census_binding"] = bind_scored_capture(run, args.quality_candidate, quality)
                 impact = json.loads(args.impact.read_text()) if args.impact else None
                 tests = replay_checks(args.test_results, root=args.root, source=run["source"], impact=impact) if args.test_results else None
-                payload = closeout_report(run, replay=replay,
+                from .phase_check import replay_phase
+                phase_execution = replay_phase(args.phase_results, run) if args.phase_results else None
+                payload = closeout_report(run, replay=replay, phase_execution=phase_execution,
                     baseline=json.loads(args.base.read_text()) if args.base else None,
                     impact=impact, test_execution=tests, quality=quality)
         elif args.action == "traffic":
