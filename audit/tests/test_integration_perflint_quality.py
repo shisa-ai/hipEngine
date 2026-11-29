@@ -32,6 +32,18 @@ def test_sampling_observations_check_owner_and_monotonic_counters():
     assert result['unknown']  # Missing counter must not hide a known owner failure.
 
 
+def test_known_owner_mismatch_is_not_hidden_by_missing_kv_owner(tmp_path):
+    from audit.hipaudit.perflint.quality_report import _ownership, _samples
+    capture = json.loads(fixture(tmp_path, 'production').read_text())
+    samples = _samples(capture, [])
+    row = samples[0][0]['rows'][0]
+    row['kv_request_id'] = None
+    row['slot_request_id'] = 'foreign'
+    result = _ownership(samples, capture)
+    assert result['status'] == 'failed'
+    assert result['unknown']
+
+
 def test_repeat_state_requires_observed_matching_schedule_and_fingerprints():
     from audit.hipaudit.perflint.quality_report import _repeat_state
     import copy

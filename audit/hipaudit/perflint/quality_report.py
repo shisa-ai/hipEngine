@@ -90,7 +90,7 @@ def _ownership(samples, capture):
             owners = [row.get(k) for k in ("request_id", "slot_request_id", "kv_request_id")]
             if None in owners or row.get("lease_matches_slot") is None:
                 unknown.append(f"sample {index} row {step}: missing owner")
-            elif len(set(owners)) != 1 or row["lease_matches_slot"] is not True:
+            if len({owner for owner in owners if owner is not None}) > 1 or row.get("lease_matches_slot") is False:
                 failures.append(f"sample {index} row {step}: request/slot/KV owner mismatch")
             sampler = row.get('sampling_state', {})
             if sampler.get('request_id') is not None and sampler['request_id'] != row['request_id']:
