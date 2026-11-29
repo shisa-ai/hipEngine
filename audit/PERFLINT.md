@@ -343,7 +343,7 @@ backends and newer bundle formats need adapters; none are product restrictions.
 ## Estimate operation traffic
 
 `traffic` accepts a JSON descriptor for `dense_matmul`, `selected_experts`,
-`kv_append`, or `scratch_clear`. It separates semantic work, ideal logical bytes, implementation
+`kv_append`, `scratch_clear`, or `residency`. It separates semantic work, ideal logical bytes, implementation
 estimates and optional phase observations (`--run`). GGUF weight sizes reuse
 `hipengine.quant.gguf`; block scales and quantization metadata are included.
 Example descriptor for a synthetic Q4_K matrix:
@@ -370,6 +370,18 @@ and extent declarations, not automatic memset observations. For example:
 ```json
 {"family":"scratch_clear","phase":"decode","required_clear_bytes":64,
  "cleared_bytes":4096,"updates":3,"role":"discardable_scratch"}
+```
+
+For `residency`, supply a nonempty `owner` generation identity, positive
+`required_bytes`, optional `resident_bytes`, and `role`: `shared_immutable`,
+`staging`, `sharding`, `request_state`, or `unknown`. Excess declared capacity
+raises PERF017 only for `shared_immutable`. The `residency_capacity` result is
+storage capacity, not traffic; logical traffic estimates remain null. This does
+not automatically attribute allocations or establish overlapping lifetimes.
+
+```json
+{"family":"residency","phase":"decode","owner":"weights-generation-1",
+ "required_bytes":1024,"resident_bytes":2048,"role":"shared_immutable"}
 ```
 
 These descriptors do not prove launch tiling or DRAM traffic. Phase-wide

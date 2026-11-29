@@ -40,7 +40,7 @@ def emit(payload, args):
                 duration = kernel.get('summed_duration_ns')
                 suffix = f"; summed device activity {duration} ns" if duration is not None else ""
                 print(f"  {kernel['name']}: {kernel['dispatches']} dispatches{suffix}")
-        for level in ("semantic_work", "ideal_logical", "implementation_estimate", "observed"):
+        for level in ("semantic_work", "residency_capacity", "ideal_logical", "implementation_estimate", "observed"):
             if level in payload:
                 summary = {k: v for k, v in payload[level].items() if k != "evidence"} if isinstance(payload[level], dict) else payload[level]
                 print(f"  {level}: {json.dumps(summary, sort_keys=True)}")

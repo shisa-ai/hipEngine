@@ -49,6 +49,15 @@ def test_malformed_analysis_is_tool_error(tmp_path):
     assert "missing fields" in result.stderr
 
 
+def test_text_residency_shows_capacity_separately(capsys):
+    from argparse import Namespace
+    from audit.hipaudit.perflint.cli import emit
+    emit({'residency_capacity': {'required_bytes': 1024, 'resident_bytes': 2048}},
+         Namespace(output=None, format='text', action='traffic'))
+    text = capsys.readouterr().out
+    assert 'residency_capacity' in text and '2048' in text and '1024' in text
+
+
 def test_text_trace_keeps_dispatch_rows_usable(tmp_path, capsys):
     from argparse import Namespace
     from audit.hipaudit.perflint.cli import emit
