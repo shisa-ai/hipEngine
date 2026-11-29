@@ -104,7 +104,8 @@ def evaluate(run):
             findings.append(finding("PERF004", f"Tagged intermediate round trip: {value} bytes.", [obs], confidence=confidence))
         elif name == "owner.serial_row_submissions" and run["scenario"]["shape"].get("batch_width", 1) > 1:
             findings.append(finding("PERF003", "Owner records separate one-row executions within each logical batch step.", [obs]))
-        elif name in {"hip.allocations", "build.compilations", "build.library_loads", "build.symbol_bindings"}:
+        elif name in {"hip.allocations", "build.compilations", "build.library_loads", "build.symbol_bindings",
+                       "build.compiler_process_attempts", "build.library_load_attempts"}:
             findings.append(finding("PERF006", f"Measured-region {name}: {value}; verify invariant setup versus necessary growth.", [obs]))
         elif (name == "packing.executions" and value > 1
               and obs.get("role") == "invariant" and obs.get("correlation")):

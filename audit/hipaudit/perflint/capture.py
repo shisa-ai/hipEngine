@@ -26,8 +26,9 @@ class PhaseWindows(AbstractContextManager):
     Calls on each owner thread have independent ROCTx stacks. Counts describe
     submissions, not device retirement; the trace joins asynchronous work by ID.
     """
-    def __init__(self, runner, marker=None):
+    def __init__(self, runner, marker=None, build_activity=None):
         self.runner, self.marker = runner, marker
+        self.build_activity = build_activity
         self.originals = []
         self.work = defaultdict(lambda: {"logical_steps": 0, "active_rows": 0, "input_positions": 0})
         self.manifests = []
@@ -41,7 +42,8 @@ class PhaseWindows(AbstractContextManager):
                 def wrapped(owner, *args, _original=original, _phase=phase, **kwargs):
                     if self.marker: self.marker.push(f"perflint.{_phase}")
                     try:
-                        result = _original(*args, **kwargs)
+                        with self.build_activity.window(_phase) if self.build_activity else nullcontext():
+                            result = _original(*args, **kwargs)
                     finally:
                         if self.marker: self.marker.pop()
                     work = self.work[_phase]
@@ -147,7 +149,10 @@ def run_owner_census(args):
         marker = _Roctx() if args.profile else None
         for index in range(args.census_repetitions):
             before = memory_stats()
-            windows = PhaseWindows(runner, marker)
+            from hipengine.core import build
+            from .build_activity import BuildActivity
+            build_activity = BuildActivity(build)
+            windows = PhaseWindows(runner, marker, build_activity)
             if quality_dir:
                 from .quality import PublicQualityCapture
                 quality = PublicQualityCapture(runner, scheduler=getattr(getattr(adapter, "_loop", None), "scheduler", None))
@@ -155,13 +160,15 @@ def run_owner_census(args):
                 quality = nullcontext()
             started = time.perf_counter_ns()
             with DiagnosticMutation(runner, mutation, marker), quality:
-                with nullcontext() if no_hooks else windows:
-                    outputs = llm.generate_detailed(prompts, params)
+                with nullcontext() if no_hooks else build_activity:
+                    with nullcontext() if no_hooks else windows:
+                        outputs = llm.generate_detailed(prompts, params)
             elapsed = time.perf_counter_ns() - started
             ids = [list(o.generated_token_ids or ()) for o in outputs]
             samples.append({"index": index, "public_wall_ns": elapsed,
                             "generated_token_ids": ids, "repeat_equal": ids == expected,
                             "work": dict(windows.work), "manifests": windows.manifests,
+                            "build_activity": {phase: dict(counts) for phase, counts in build_activity.counts.items()},
                             "memory_before": before, "memory_after": memory_stats()})
             if quality_dir:
                 samples[-1]["quality"] = quality.save(quality_dir, index)

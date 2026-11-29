@@ -21,6 +21,19 @@ class ReportTest(unittest.TestCase):
     def trace(self):
         return {"windows": [{"Process_Id": "12"}], "kernels": [{"name": "k"}], "observations": []}
 
+    def test_build_attempts_preserve_missing_and_report_positive(self):
+        c = capture()
+        metric = 'build.library_load_attempts'
+        with patch('audit.hipaudit.perflint.report.collect_trace', return_value=self.trace()):
+            missing = assemble(c, '/tmp/fixture', 'decode')
+            self.assertIsNone(next(o['value'] for o in missing['observations'] if o['metric'] == metric))
+            c['samples'][0]['build_activity'] = {'decode': {metric: 2}}
+            observed = assemble(c, '/tmp/fixture', 'decode')
+            item = next(o for o in observed['observations'] if o['metric'] == metric)
+            self.assertEqual(item['value'], 2)
+            self.assertEqual(item['coverage'], 'partial')
+            self.assertIn('PERF006', [f['rule_id'] for f in observed['findings']])
+
     def test_actual_route_requires_same_process_trace(self):
         trace = self.trace()
         with patch("audit.hipaudit.perflint.report.collect_trace", return_value=trace):

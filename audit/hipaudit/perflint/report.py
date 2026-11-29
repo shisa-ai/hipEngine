@@ -87,6 +87,14 @@ def assemble(capture, trace_dir, phase):
                         method="public_owner_boundary", region=marker)
     owner["collector"] = "gguf_continuous_owner_profile_child"
     observations.append(owner)
+    for metric in ('build.compiler_process_attempts', 'build.library_load_attempts'):
+        counts = [s.get('build_activity', {}).get(phase, {}).get(metric) for s in samples]
+        known = bool(counts) and all(type(value) is int and value >= 0 for value in counts)
+        item = observation(metric, sum(counts) if known else None, 'count',
+                           coverage='partial' if known else 'unavailable',
+                           method='build_owner_side_effect_attempts', region=marker)
+        item['collector'] = 'perflint_build_activity'
+        observations.append(item)
     if phase == "decode":
         serial_rows = sum(len(m["children"]) if m.get("mode") == "diagnostic_serial_rows"
                           else m.get("model_step", {}).get("host_model_row_iterations", 0)
