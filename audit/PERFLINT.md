@@ -88,6 +88,52 @@ ratios. Attention-read and generic copy metrics do not trigger it. The public
 collector does not currently attribute KV relocation bytes: supply an actual
 operation-specific observation, or leave this coverage unknown.
 
+## Inspect route, dependency, and experiment records
+
+These CPU-only adapters analyze supplied records; they do not collect additional
+runtime evidence or change execution eligibility.
+
+```bash
+python3 audit/audit.py perflint route --input /tmp/sampler-arm.json --label native --format json
+python3 audit/audit.py perflint dataflow --input /tmp/operations.json --format json
+python3 audit/audit.py perflint experiments --input /tmp/attempts.json --format json
+```
+
+`route` accepts one raw sampler-arm object from the service proof in
+`scripts/gguf_p6e_cancel_refill_proof.py`, not its stored gate verdict. Use
+`--label host` or `--label native` to name the requested sampler. The arm needs
+`enabled: true`, a matching `route_counter` (`host_sampler_requests` or
+`native_sampler_requests`), and a finite nonnegative `route_delta`. The adapter
+reruns the existing sampling gate, including its status and output checks.
+PERF025 reports a counter below one; output inequality alone does not trigger it.
+Missing, disabled, or mismatched counter evidence remains unknown. This is a
+sampler-route diagnostic, not general changed-kernel reachability or a binding
+to a timing census.
+
+`dataflow` accepts `schema_version: 1`, lists of `external_values` and
+`required_values`, and a `nodes` list. Every node declares `id`, `operation`,
+`parameters` (an object), `inputs`, `outputs`, `after` (dependency IDs), and
+`side_effects`. Value IDs must identify immutable generations, with one producer
+per value; use distinct IDs after mutation. PERF029 identifies repeated
+operations with equal parameters and ordered inputs when an earlier pure
+operation's outputs are unused and it precedes required output work. Both
+operations must explicitly declare `side_effects: false`. Required consumers,
+changed input generations, and unknown side effects prevent that finding.
+Missing producers or cyclic dependencies leave analysis unknown. These supplied
+contracts need source or trace validation: ordering alone establishes neither
+the longest wall-time path nor that removing synchronization is safe.
+
+`experiments` accepts a JSON list of objects containing `hypothesis` (nonempty
+text) and `run` (the existing perflint run envelope). PERF030 groups distinct run
+IDs by exact hypothesis, source, loaded builds, environment, collector, scenario,
+work, workload identity, and variant manifest. It advises when at least two
+runs in a group record invalid work or failed correctness. Duplicate receipts
+do not count twice; changed identities form separate groups. Missing stable
+source identity, build output hashes, workload identity, or variant manifest
+leaves coverage unknown. This does not replay recorded failures or classify
+valid-but-slower attempts. Intentional replication remains allowed; the advisory
+never prevents a rerun.
+
 ## Review repeated census findings
 
 `report` includes a `scope` hash on each finding. To omit a reviewed advisory
