@@ -97,9 +97,21 @@ results, rederive impact, and check source identity against both the current
 worktree and measured phase. Stored summaries are not accepted as verdicts.
 Source edits require a new execution receipt; do not overwrite the old one.
 Completed test analysis exits `0`, including failed/unknown coverage; collection
-errors and timeouts exit `2`. Neither exit code alone certifies correctness.
+errors and timeouts exit `2`. `--fail-on-test-failure` additionally exits `1`
+for raw test failures; advisory findings, skips and coverage gaps do not fail
+that CI mode. Neither exit code alone certifies correctness.
 Docs-only checks remain in `preflight`; `check` does not substitute pytest for
 the documentation gate.
+
+## Pull-request checks
+
+`.github/workflows/perflint.yml` runs preflight and impacted unit tests for
+source/test/tooling changes. It compares against the pull request merge base,
+uses a CPU-only runner and preserves raw results as workflow artifacts. GPU,
+integration and broader unresolved coverage remain explicit follow-up work.
+Performance findings stay advisory; only test failures or tool errors fail the
+job. Release validation in `publish.yml` is unchanged. This does not configure
+branch-protection requirements or prove the workflow ran on GitHub.
 
 ## Replay correctness evidence and generate closeout
 

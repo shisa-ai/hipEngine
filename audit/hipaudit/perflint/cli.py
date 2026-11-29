@@ -105,6 +105,7 @@ def main(argv=None):
     checks.add_argument("--tier", action="append", choices=TIERS, help="execute this tier; repeatable; default unit")
     checks.add_argument("--results-dir", type=Path, required=True, help="new raw-results directory outside the source repository")
     checks.add_argument("--timeout", type=float, default=300, help="seconds per pytest batch")
+    checks.add_argument("--fail-on-test-failure", action="store_true", help="CI mode: exit 1 for raw test failures, not advisory findings or coverage gaps")
     quality = sub.add_parser("quality", help="compare raw public-route diagnostic captures with the existing numerical scorer; not a full profile gate")
     quality.add_argument("--strict", type=Path, required=True)
     quality.add_argument("--candidate", type=Path, required=True)
@@ -176,9 +177,9 @@ def main(argv=None):
             from .checks import execute_checks
             from .source import diff_report
             source = None if args.path else diff_report(args.root, args.base, merge_base=args.merge_base)
-            if source and source["status"] != "observed":
-                raise ValueError("source diff unavailable; use explicit --path or repair Git discovery")
-            paths = args.path if args.path else [c["path"] for c in source["changes"]]
+            # Partial source linting (for example unresolved native macros) is
+            # not a reason to skip owning tests. Git discovery errors raise.
+            paths = args.path if args.path else sorted({c["path"] for c in [*source["changes"], *source["unavailable"]]})
             payload = execute_checks(args.root, paths, results_dir=args.results_dir,
                                      tiers=args.tier or ("unit",), timeout=args.timeout)
         elif args.action == "quality":
@@ -226,8 +227,11 @@ def main(argv=None):
         else:
             payload = compare_runs(json.loads(args.base.read_text()), json.loads(args.candidate.read_text()))
         emit(payload, args)
-        if args.action == "check" and payload["status"] == "error":
-            return 2
+        if args.action == "check":
+            if payload["status"] == "error":
+                return 2
+            if args.fail_on_test_failure and (payload["summary"]["failed"] or payload["summary"]["errors"]):
+                return 1
         if args.action in {"evaluate", "closeout"} and replay and replay["status"] == "error":
             return 2
     except (ValueError, OSError, KeyError, TypeError) as exc:

@@ -143,6 +143,47 @@ def test_replay_reports_impact_mismatch(tmp_path):
     assert any("changed paths" in reason for reason in replay["reasons"])
 
 
+def test_new_native_family_diff_automatically_runs_owning_unit_test(tmp_path):
+    root = repository(tmp_path)
+    native = root / "hipengine/kernels/example/op.hip"
+    native.parent.mkdir(parents=True)
+    for directory in (native.parent, native.parent.parent, native.parent.parent.parent):
+        (directory / "__init__.py").write_text("")
+    native.write_text("__global__ void op() {}\n")
+    native.with_suffix(".py").write_text("from pathlib import Path\nSOURCE = Path(__file__).with_suffix('.hip')\n")
+    (root / "tests/test_unit_new_family.py").write_text(
+        "from hipengine.kernels.example.op import SOURCE\n"
+        "def test_source(): assert SOURCE.read_text() == '__global__ void op() {}\\n'\n")
+    (root / "pytest.ini").write_text("[pytest]\npythonpath = .\n")
+    command = [sys.executable, str(ROOT / "audit/audit.py"), "perflint", "check",
+               "--root", str(root), "--base", "HEAD", "--results-dir", str(tmp_path / "results"),
+               "--format", "json"]
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["summary"]["passed"] == 1
+    assert payload["runs"][0]["modules"] == ["tests/test_unit_new_family.py"]
+    assert any(p["kind"] == "public_route_census" for p in payload["impact"]["probes"])
+
+
+def test_ci_mode_fails_only_executed_tests_not_coverage_gaps(tmp_path):
+    root = repository(tmp_path, "def test_bad(): assert False\n")
+    command = [sys.executable, str(ROOT / "audit/audit.py"), "perflint", "check",
+               "--root", str(root), "--path", "tests/test_unit_owner.py", "--format", "json"]
+    ordinary = subprocess.run([*command, "--results-dir", str(tmp_path / "ordinary")],
+                              capture_output=True, text=True)
+    assert ordinary.returncode == 0
+    ci = subprocess.run([*command, "--results-dir", str(tmp_path / "ci"), "--fail-on-test-failure"],
+                         capture_output=True, text=True)
+    assert ci.returncode == 1, ci.stderr
+    assert json.loads(ci.stdout)["summary"]["failed"] == 1
+    (root / "tests/test_unit_owner.py").write_text("import pytest\ndef test_skip(): pytest.skip('absent optional dependency')\n")
+    skipped = subprocess.run([*command, "--results-dir", str(tmp_path / "skip"), "--fail-on-test-failure"],
+                              capture_output=True, text=True)
+    assert skipped.returncode == 0, skipped.stderr
+    assert json.loads(skipped.stdout)["verdict"] == "unknown"
+
+
 def test_real_cli_executes_generated_selection_and_replays_in_closeout(tmp_path):
     root = repository(tmp_path)
     command = [sys.executable, str(ROOT / "audit/audit.py"), "perflint", "check",
