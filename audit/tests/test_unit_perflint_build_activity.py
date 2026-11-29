@@ -25,6 +25,24 @@ def test_build_activity_counts_only_active_owner_windows():
     assert owner.subprocess is process and owner.ctypes is ctypes
 
 
+def test_actual_build_owner_loader_attempts_and_global_identity(tmp_path):
+    import ctypes
+    import subprocess
+    from hipengine.core import build
+
+    global_load, global_run = ctypes.CDLL, subprocess.run
+    with BuildActivity(build) as activity:
+        with activity.window('decode'):
+            handle = build.ctypes.CDLL(None)
+            assert handle is not None
+            with pytest.raises(OSError):
+                build.ctypes.CDLL(str(tmp_path / 'absent-library.so'))
+        assert activity.counts['decode']['build.library_load_attempts'] == 2
+        assert activity.counts['decode']['build.compiler_process_attempts'] == 0
+        assert ctypes.CDLL is global_load and subprocess.run is global_run
+    assert build.ctypes is ctypes and build.subprocess is subprocess
+
+
 def test_unrelated_thread_is_not_attributed_to_active_window():
     from concurrent.futures import ThreadPoolExecutor
     owner = SimpleNamespace(subprocess=SimpleNamespace(run=lambda: None),
