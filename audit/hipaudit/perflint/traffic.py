@@ -66,9 +66,10 @@ def _dense(spec):
 def traffic_report(spec, run=None):
     if not isinstance(spec, dict): raise ValueError("traffic descriptor must be an object")
     family = spec.get("family")
-    if family not in {"dense_matmul", "selected_experts", "kv_append"}:
+    if family not in {"dense_matmul", "selected_experts", "kv_append", "scratch_clear"}:
         raise ValueError("unsupported traffic family")
-    allowed = COMMON | (KV if family == "kv_append" else DENSE)
+    allowed = COMMON | ({"required_clear_bytes", "cleared_bytes", "updates", "role"}
+                        if family == "scratch_clear" else KV if family == "kv_append" else DENSE)
     unknown = spec.keys() - allowed
     if unknown: raise ValueError(f"unknown fields: {sorted(unknown)}")
     if spec.get("phase") not in {"decode", "prefill", "verify"}: raise ValueError("explicit phase required")
@@ -76,7 +77,22 @@ def traffic_report(spec, run=None):
     if tradeoff is not None and (not isinstance(tradeoff, dict) or not all(isinstance(tradeoff.get(k), str) and tradeoff[k].strip() for k in ("reason", "evidence"))):
         raise ValueError("tradeoff requires scoped reason and evidence reference")
     findings, excluded = [], None
-    if family == "kv_append":
+    if family == "scratch_clear":
+        required = _integer(spec, "required_clear_bytes")
+        updates = _integer(spec, "updates", minimum=1)
+        role = spec.get("role")
+        if role not in {"discardable_scratch", "required_initialization", "security_clear", "unknown"}:
+            raise ValueError("explicit scratch lifetime role required")
+        semantic = {"required_clear_bytes": required, "updates": updates, "role": role}
+        ideal = {"total_bytes": required * updates}
+        estimate, amplification = None, None
+        if spec.get("cleared_bytes") is not None:
+            cleared = _integer(spec, "cleared_bytes", minimum=required)
+            estimate = {"total_bytes": cleared * updates}
+            if cleared > required and role == "discardable_scratch" and not tradeoff:
+                findings.append(finding("PERF019", "Declared scratch clears exceed the required extent; verify lifetime before narrowing writes.",
+                                        [semantic, estimate], confidence="heuristic"))
+    elif family == "kv_append":
         new = _integer(spec, "appended_positions", minimum=1)
         old = _integer(spec, "existing_positions")
         width = _integer(spec, "bytes_per_position", minimum=1)

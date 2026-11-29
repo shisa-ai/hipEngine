@@ -4,6 +4,22 @@ import pytest
 from audit.hipaudit.perflint.traffic import traffic_report
 
 
+def test_scratch_clear_descriptor_bad_repaired_and_required_control():
+    spec = dict(family='scratch_clear', phase='decode', required_clear_bytes=64,
+                cleared_bytes=4096, updates=3, role='discardable_scratch')
+    bad = traffic_report(spec)
+    assert bad['implementation_estimate']['total_bytes'] == 12288
+    assert bad['ideal_logical']['total_bytes'] == 192
+    assert [f['rule_id'] for f in bad['findings']] == ['PERF019']
+    assert bad['observed']['dram_bytes'] is None
+    spec['cleared_bytes'] = 64
+    assert not traffic_report(spec)['findings']
+    spec.update(cleared_bytes=4096, role='required_initialization')
+    assert not traffic_report(spec)['findings']
+    spec['cleared_bytes'] = None
+    assert traffic_report(spec)['implementation_estimate'] is None
+
+
 def dense(**kw):
     return dict(family="dense_matmul", phase="decode", rows=4, input_features=256,
                 output_features=64, ggml_type=12, activation_bytes=2, output_bytes=2,
