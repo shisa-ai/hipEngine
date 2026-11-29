@@ -70,6 +70,9 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         findings.extend(impact.get("findings", []))
     comparison = compare_runs(baseline, run) if baseline is not None else None
     check("compatible_parent", "observed" if comparison and comparison["comparable"] else "unknown", comparison)
+    if not comparison or not comparison["comparable"]:
+        findings.append(finding("PERF015", "No compatible baseline supplied; comparative improvement is not established.",
+                                comparison, kind="measurement_issue", confidence="proven"))
     known_invalid = measurement_validity(run) == "invalid" or stable is True
     if test_execution and test_execution.get("verdict") == "failed":
         test_source = test_execution.get("source", {})

@@ -87,6 +87,20 @@ def test_owning_test_failure_invalidates_only_matching_source():
     assert closeout_report(run, test_execution=execution)['measurement_validity'] == 'unknown'
 
 
+def test_baseline_advisory_missing_compatible_and_incompatible_controls():
+    run = run_record()
+    missing = closeout_report(run)
+    assert 'PERF015' in {f['rule_id'] for f in missing['findings']}
+    matched = closeout_report(run, baseline=copy.deepcopy(run))
+    assert 'PERF015' not in {f['rule_id'] for f in matched['findings']}
+    different = copy.deepcopy(run)
+    different['scenario']['shape']['batch_width'] = 99
+    report = closeout_report(run, baseline=different)
+    assert 'PERF015' in {f['rule_id'] for f in report['findings']}
+    assert report['measurement_validity'] == 'unknown'
+    assert not report['eligible_for_measured_best']
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"
