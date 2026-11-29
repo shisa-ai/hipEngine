@@ -62,7 +62,14 @@ def emit(payload, args):
             print(f"  Numerical smoke: {'passed' if payload['numerical']['hard_gates_passed'] else 'failed'}; full profile contract remains {payload['full_profile_contract']}")
             print(f"  Host ownership: {payload['host_ownership']['status']}; state finiteness: {payload['state_finiteness']}")
         if payload.get("evaluation"):
-            print(f"  Independent profile verdict: {payload['evaluation']['decision']['status']}")
+            print(f"  Independent profile verdict on supplied inputs: {payload['evaluation']['decision']['status']}")
+            provenance = payload.get("producer_provenance", {})
+            coverage = provenance.get("coverage", {})
+            print(f"  Producer capture association: {provenance.get('status', 'unknown')}")
+            print("  Producer coverage: " + ", ".join(
+                f"{key}={coverage.get(key, 'unknown')}"
+                for key in ("controls", "task_quality", "full_profile_contract")))
+            print(f"  Performance claim eligible: {payload.get('eligible_for_performance_claim', False)}")
         for action in payload.get("next_actions", []): print(f"  Next: {action}")
         for finding in payload.get("findings", []):
             if finding.get("disposition") == "reviewed_tradeoff":

@@ -67,6 +67,21 @@ def test_reviewed_findings_remain_in_json_not_text(capsys):
     assert json.loads(capsys.readouterr().out)['findings'][0]['disposition_reason'] == 'output readiness'
 
 
+def test_evaluator_text_shows_receipt_scope_and_unbound_eligibility(capsys):
+    from argparse import Namespace
+    from audit.hipaudit.perflint.cli import emit
+    payload = {'evaluation': {'decision': {'status': 'passed'}},
+               'producer_provenance': {'status': 'observed', 'coverage': {
+                   'controls': 'schedule_derived', 'task_quality': 'smoke_only',
+                   'full_profile_contract': 'unknown'}},
+               'eligible_for_performance_claim': False}
+    emit(payload, Namespace(output=None, format='text', action='evaluate'))
+    text = capsys.readouterr().out
+    assert 'schedule_derived' in text and 'smoke_only' in text
+    assert 'full_profile_contract=unknown' in text
+    assert 'Performance claim eligible: False' in text
+
+
 def test_product_import_does_not_import_audit():
     result = subprocess.run([sys.executable, "-c", "import hipengine, sys; assert not any(k == 'audit' or k.startswith('audit.') or k.startswith('hipaudit') for k in sys.modules)"],
                             cwd=ROOT, text=True, capture_output=True)
