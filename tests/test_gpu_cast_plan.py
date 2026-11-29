@@ -5,6 +5,7 @@ import ctypes
 import numpy as np
 import pytest
 
+from hipengine.core.hip import get_hip_runtime
 from hipengine.core.memory import (
     copy_device_to_host,
     copy_host_to_device,
@@ -20,6 +21,7 @@ from hipengine.kernels.hip_gfx1100.convert import (
     f32_to_fp16,
     f32_scale_rows,
     fp16_to_bf16,
+    bf16_copy_strided_rows,
     fp16_to_bf16_strided_rows,
     fp16_to_f32,
     f32_scale_rows_to_bf16,
@@ -47,6 +49,7 @@ def test_cast_registers_bf16_and_fp16_variants() -> None:
         quant="fp16",
     ) is bf16_to_fp16
     assert resolve(backend="hip_gfx1100", layer="cast_fp16_to_bf16_strided_rows", quant="bf16") is fp16_to_bf16_strided_rows
+    assert resolve(backend="hip_gfx1100", layer="bf16_copy_strided_rows", quant="bf16") is bf16_copy_strided_rows
     assert resolve(
         backend="hip_gfx1100",
         layer="cast_bf16_to_fp16",
@@ -90,6 +93,8 @@ def test_cast_wrappers_validate_before_gpu_load() -> None:
         fp16_to_bf16_strided_rows(0, 0, 0, 4, 8, 0)
     with pytest.raises(ValueError, match="dst_col_offset"):
         fp16_to_bf16_strided_rows(0, 0, 2, 4, 8, 6)
+    with pytest.raises(ValueError, match="dst_col_offset"):
+        bf16_copy_strided_rows(0, 0, 2, 4, 8, 6)
     with pytest.raises(ValueError, match="rows"):
         bf16_to_fp16_scaled_rows(0, 0, 0, 0, 4)
     with pytest.raises(ValueError, match="cols"):
@@ -202,3 +207,27 @@ def test_direct_bf16_to_fp16_matches_scaled_rows_when_scale_is_one() -> None:
     finally:
         for buffer in reversed(buffers):
             free(buffer)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_bf16_strided_copy_interleaves_two_row_blocks() -> None:
+    rows, cols = 5, 300
+    left = np.arange(rows * cols, dtype=np.uint16).reshape(rows, cols)
+    right = left + 10_000
+    buffers = []
+    try:
+        source = malloc(left.nbytes)
+        fused = malloc(2 * left.nbytes)
+        buffers.extend((source, fused))
+        for column, block in enumerate((left, right)):
+            copy_host_to_device(source, host_array_ptr(block), block.nbytes)
+            bf16_copy_strided_rows(
+                source.ptr, fused.ptr, rows, cols, 2 * cols, column * cols
+            )
+            get_hip_runtime().device_synchronize()
+        result = np.empty((rows, 2 * cols), dtype=np.uint16)
+        copy_device_to_host(host_array_ptr(result), fused, result.nbytes)
+    finally:
+        for buffer in reversed(buffers):
+            free(buffer)
+    np.testing.assert_array_equal(result, np.concatenate((left, right), axis=1))

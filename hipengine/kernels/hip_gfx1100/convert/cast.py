@@ -21,6 +21,7 @@ _SYMBOL_BF16_TO_FP16_SCALED_ROWS = "hipengine_bf16_to_fp16_scaled_rows"
 _SYMBOL_F32_SCALE_ROWS_TO_BF16 = "hipengine_f32_scale_rows_to_bf16"
 _SYMBOL_F32_SCALE_ROWS = "hipengine_f32_scale_rows"
 _SYMBOL_FP16_TO_BF16_STRIDED_ROWS = "hipengine_fp16_to_bf16_strided_rows"
+_SYMBOL_BF16_COPY_STRIDED_ROWS = "hipengine_bf16_copy_strided_rows"
 
 
 def plan_cast_build(
@@ -250,6 +251,34 @@ def fp16_to_bf16_strided_rows(
     )
 
 
+def bf16_copy_strided_rows(
+    x_ptr: int,
+    out_ptr: int,
+    rows: int,
+    cols: int,
+    dst_row_stride: int,
+    dst_col_offset: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Copy contiguous BF16 rows into a strided BF16 row-major destination."""
+
+    _launch_cast_strided_rows(
+        _SYMBOL_BF16_COPY_STRIDED_ROWS,
+        x_ptr,
+        out_ptr,
+        rows,
+        cols,
+        dst_row_stride,
+        dst_col_offset,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
 def register_cast_kernels(*, replace: bool = True) -> None:
     register(KernelKey("hip_gfx1100", "cast_f32_to_bf16", "bf16"), f32_to_bf16, replace=replace)
     register(KernelKey("hip_gfx1100", "cast_bf16_to_f32", "fp32"), bf16_to_f32, replace=replace)
@@ -273,6 +302,7 @@ def register_cast_kernels(*, replace: bool = True) -> None:
         replace=replace,
     )
     register(KernelKey("hip_gfx1100", "cast_fp16_to_bf16_strided_rows", "bf16"), fp16_to_bf16_strided_rows, replace=replace)
+    register(KernelKey("hip_gfx1100", "bf16_copy_strided_rows", "bf16"), bf16_copy_strided_rows, replace=replace)
 
 
 def _launch_cast(

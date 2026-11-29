@@ -1870,3 +1870,78 @@ def test_nextn_exact_chain_ladder_covers_budget_7_and_derives_capacity() -> None
             stream=0x7000,
             final_hidden=Tensor.from_handle(0x8000, (1, 8), DType.BF16, Device("hip", 0)),
         )
+
+
+_PRIME_MODEL = Path("/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf")
+
+
+def test_batched_prompt_rows_match_single_row_kv_cells() -> None:
+    """A batched run writes the same prompt K/V as the one-row block path."""
+
+    if not _hip_available():
+        pytest.skip("HIP runtime is unavailable")
+    if not _PRIME_MODEL.exists():
+        pytest.skip("Qwen3.8-27B UD-Q4_K_M GGUF is unavailable")
+    runtime = get_hip_runtime()
+    executor = Qwen35GGUFNextNExecutor(_PRIME_MODEL, max_positions=1024)
+    rows = 259  # One full 256-row run plus a tail.
+    nbytes = rows * executor.hidden_size * DType.BF16.itemsize
+    hidden = malloc(nbytes, runtime=runtime)
+    try:
+        rng = np.random.default_rng(7)
+        values = rng.standard_normal((rows, executor.hidden_size), dtype=np.float32)
+        bits = np.ascontiguousarray(values.view(np.uint32) >> 16, dtype=np.uint16)
+        runtime.memcpy(
+            hidden.ptr, host_array_ptr(bits), nbytes, HipMemcpyKind.HOST_TO_DEVICE
+        )
+        tokens = tuple(int(v) for v in rng.integers(0, executor.vocab_size, rows))
+        row_nbytes = executor.hidden_size * DType.BF16.itemsize
+
+        def cells() -> np.ndarray:
+            runtime.device_synchronize()
+            planes = []
+            for buffer in executor._singleton_slot_scratch(0).full_cache(0):
+                size = rows * executor.runner.kv_width * DType.BF16.itemsize
+                host = np.empty((size // 2,), dtype=np.uint16)
+                copy_device_to_host(
+                    host_array_ptr(host),
+                    DeviceBuffer(buffer.ptr, size),
+                    size,
+                    runtime=runtime,
+                )
+                planes.append(
+                    (host.astype(np.uint32) << 16).view(np.float32).reshape(rows, -1)
+                )
+            return np.stack(planes)
+
+        executor.reset_request(1)
+        executor.enqueue_prompt_rows(
+            1,
+            tokens,
+            position_start=0,
+            target_hidden_base_ptr=hidden.ptr,
+            hidden_stride_bytes=row_nbytes,
+        )
+        batched = cells()
+        executor.finish_prompt_priming(1, synchronize=True)
+        executor.reset_request(1)
+        for row, token in enumerate(tokens):
+            executor.advance_state_only(
+                1,
+                token,
+                row,
+                Tensor.from_handle(
+                    hidden.ptr + row * row_nbytes,
+                    (1, executor.hidden_size),
+                    DType.BF16,
+                    Device("hip", 0),
+                ),
+            )
+        single = cells()
+    finally:
+        free(hidden, runtime=runtime)
+        executor.close()
+    assert np.all(np.isfinite(batched)) and np.any(batched)
+    error = np.linalg.norm(batched - single, axis=-1) / np.linalg.norm(single, axis=-1)
+    assert float(error.max()) < 0.05
+    assert float(np.median(error)) < 0.02

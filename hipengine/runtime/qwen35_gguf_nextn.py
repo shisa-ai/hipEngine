@@ -23,6 +23,7 @@ from hipengine.core.memory import (
 )
 from hipengine.core.tensor import Tensor
 from hipengine.kernels.backends import backend_package_capability, resolve_backend
+from hipengine.kernels.hip_gfx1100.convert import bf16_copy_strided_rows
 from hipengine.kernels.hip_gfx1100.fused.gguf_ops import (
     gguf_rmsnorm_bf16_f32_weight,
 )
@@ -42,6 +43,7 @@ from hipengine.kernels.hip_gfx1100.runtime import (
     set_decode_position_i64,
 )
 from hipengine.kernels.registry import KernelKey, MissingKernelError, is_registered, resolve
+from hipengine.kvcache import KVLiveSpans
 from hipengine.loading.qwen35_gguf_materialize import Qwen35GGUFDeviceWeight
 from hipengine.loading.qwen35_gguf_nextn_materialize import (
     Qwen35GGUFNextNResidentWeights,
@@ -388,6 +390,7 @@ _PROPOSAL_GRAPH_CACHE_MAX_ENTRIES = len(_NEXTN_EXACT_CHAIN_GRAPH_BUDGETS)
 # workspace, so the natural 4,096-row chunk would pin two multi-GiB scratches
 # for a one-layer draft (OOM on a 24 GB dense-27B server).
 _NEXTN_BATCH_PREFILL_SCRATCH_ROWS = 128
+_NEXTN_PROMPT_PRIME_ROWS = 256
 _NEXTN_TOP1_RESULT_DTYPE = np.dtype([("token", np.int32), ("value", np.float32)])
 _NEXTN_TOP1_RESULT_NBYTES = int(_NEXTN_TOP1_RESULT_DTYPE.itemsize)
 _NEXTN_TOP1_RESULT_CAPACITY = max(_NEXTN_EXACT_CHAIN_GRAPH_BUDGETS)
@@ -530,6 +533,155 @@ def _prefix_kv_host_bytes(source: object) -> np.ndarray:
             "GGUF NextN prefix checkpoint KV must be a contiguous host byte array"
         )
     return source
+
+
+@dataclass(frozen=True)
+class _NextNPromptPrimeScratch:
+    """Bounded row workspace for batched prompt K/V appends.
+
+    Field names follow the bulk full-attention views that consume it. A K/V
+    append reads no query, attention or output buffer, so those are absent.
+    """
+
+    tokens: DeviceBuffer
+    positions: DeviceBuffer
+    embedding: DeviceBuffer
+    norm: DeviceBuffer
+    fusion: DeviceBuffer
+    fused: DeviceBuffer
+    full_k: DeviceBuffer
+    full_v: DeviceBuffer
+    full_key_raw: DeviceBuffer
+    full_query: DeviceBuffer
+    full_key: DeviceBuffer
+    block_table: DeviceBuffer
+    cos_table: DeviceBuffer
+    sin_table: DeviceBuffer
+    blocks: int
+    block_size: int
+    max_positions: int
+    rows: int
+    start: int = 0
+    positions_tensor: Tensor | None = None
+    append_spans: KVLiveSpans | None = None
+    prefill_spans: KVLiveSpans | None = None
+    key_cache: DeviceBuffer | None = None
+    value_cache: DeviceBuffer | None = None
+    full_q: None = None
+    full_query_raw: None = None
+    full_gate: None = None
+    full_gated: None = None
+    attn_out: None = None
+    full_attn_split_batch_rows: int = 0
+
+    @classmethod
+    def allocate(
+        cls,
+        runner: Qwen35GGUFFullStackRunner,
+        block_table: Tensor,
+        *,
+        max_positions: int,
+        block_size: int,
+        cos_table: DeviceBuffer,
+        sin_table: DeviceBuffer,
+        runtime: HipRuntime,
+    ) -> "_NextNPromptPrimeScratch":
+        rows = _NEXTN_PROMPT_PRIME_ROWS
+        blocks = int(np.prod(block_table.shape))
+        row_pages = np.empty((blocks,), dtype=np.int32)
+        copy_device_to_host(
+            host_array_ptr(row_pages),
+            DeviceBuffer(block_table.ptr, row_pages.nbytes),
+            row_pages.nbytes,
+            runtime=runtime,
+        )
+        pages = np.ascontiguousarray(np.tile(row_pages, (rows, 1)))
+        hidden = int(runner.hidden_size) * DType.BF16.itemsize
+        kv = int(runner.kv_width)
+        sizes = {
+            "tokens": rows * DType.INT64.itemsize,
+            "positions": rows * DType.INT64.itemsize,
+            "embedding": rows * hidden,
+            "norm": rows * hidden,
+            "fusion": 2 * rows * hidden,
+            "fused": rows * hidden,
+            "full_k": rows * kv * DType.BF16.itemsize,
+            "full_v": rows * kv * DType.BF16.itemsize,
+            "full_key_raw": rows * kv * DType.FP32.itemsize,
+            "full_query": rows * kv * DType.FP32.itemsize,
+            "full_key": rows * kv * DType.FP32.itemsize,
+            "block_table": pages.nbytes,
+        }
+        owned: dict[str, DeviceBuffer] = {}
+        try:
+            for name, nbytes in sizes.items():
+                owned[name] = malloc(nbytes, runtime=runtime)
+            copy_host_array_to_device(
+                owned["block_table"], pages, pages.nbytes, runtime=runtime
+            )
+        except BaseException:
+            for buffer in reversed(tuple(owned.values())):
+                free(buffer, runtime=runtime)
+            raise
+        return cls(
+            **owned,
+            cos_table=cos_table,
+            sin_table=sin_table,
+            blocks=blocks,
+            block_size=int(block_size),
+            max_positions=int(max_positions),
+            rows=rows,
+        )
+
+    @property
+    def buffers(self) -> tuple[DeviceBuffer, ...]:
+        return (
+            self.tokens,
+            self.positions,
+            self.embedding,
+            self.norm,
+            self.fusion,
+            self.fused,
+            self.full_k,
+            self.full_v,
+            self.full_key_raw,
+            self.full_query,
+            self.full_key,
+            self.block_table,
+        )
+
+    def for_rows(
+        self,
+        start: int,
+        rows: int,
+        *,
+        key_cache: DeviceBuffer,
+        value_cache: DeviceBuffer,
+    ) -> "_NextNPromptPrimeScratch":
+        device = Device("hip", 0)
+        positions = Tensor.from_handle(
+            self.positions.ptr, (rows,), DType.INT64, device
+        )
+        spans = KVLiveSpans.paged_uniform(
+            block_table=Tensor.from_handle(
+                self.block_table.ptr, (rows, self.blocks), DType.INT32, device
+            ),
+            live_counts=positions,
+            max_live_count=int(start) + int(rows) - 1,
+            storage_dtype=DType.BF16,
+            row_positions=positions,
+            span_role="prefill",
+        )
+        return replace(
+            self,
+            rows=int(rows),
+            start=int(start),
+            positions_tensor=positions,
+            append_spans=spans,
+            prefill_spans=spans,
+            key_cache=key_cache,
+            value_cache=value_cache,
+        )
 
 
 class Qwen35GGUFNextNExecutor:
@@ -690,6 +842,7 @@ class Qwen35GGUFNextNExecutor:
         )
         self._prompt_prime_rows: dict[int, dict[int, int]] = {}
         self._prompt_prime_capacity = int(max_positions)
+        self._prompt_prime_workspace: _NextNPromptPrimeScratch | None = None
         self._token_host = np.zeros((self.max_requests,), dtype=np.int64)
         self._logits_host = np.empty((self.max_requests, self.vocab_size), dtype=np.float32)
         hidden_bytes = self.max_requests * self.hidden_size * DType.BF16.itemsize
@@ -2775,6 +2928,116 @@ class Qwen35GGUFNextNExecutor:
             (int(request_id),), (positions[-1],)
         )
 
+    def _prompt_prime_scratch(self) -> "_NextNPromptPrimeScratch":
+        """Allocate the bounded row workspace on the first batched prompt."""
+
+        scratch = self._prompt_prime_workspace
+        if scratch is None:
+            slot_zero = self._singleton_slot_scratch(0)
+            scratch = _NextNPromptPrimeScratch.allocate(
+                self.runner,
+                slot_zero.block_table_tensor,
+                max_positions=int(self.scratch.max_positions),
+                block_size=int(self.scratch.block_size),
+                cos_table=self.scratch.cos_table,
+                sin_table=self.scratch.sin_table,
+                runtime=self.runtime,
+            )
+            self._prompt_prime_workspace = scratch
+            self._buffers = (*self._buffers, *scratch.buffers)
+        return scratch
+
+    def _append_prompt_kv_rows(
+        self,
+        request_id: int,
+        tokens: np.ndarray,
+        *,
+        start: int,
+        target_hidden_ptr: int,
+        stream: int,
+    ) -> None:
+        """Append one bounded run of prompt K/V rows with batched projections.
+
+        A discarded prompt prediction needs no attention, FFN or head, so the
+        rows of a run are independent of each other.
+        """
+
+        if self.weights is None:
+            raise RuntimeError("GGUF NextN executor is closed")
+        rows = int(tokens.size)
+        workspace = self._prompt_prime_scratch()
+        cast_library = self.runner._cast_library()
+        token_host = np.array(tokens, dtype=np.int64)
+        position_host = np.arange(start, start + rows, dtype=np.int64)
+        staging = self._prompt_priming_staging.setdefault(request_id, [])
+        for destination, host in (
+            (workspace.tokens, token_host),
+            (workspace.positions, position_host),
+        ):
+            staging.append(host)
+            self.runtime.memcpy_async(
+                destination.ptr,
+                host_array_ptr(host),
+                host.nbytes,
+                HipMemcpyKind.HOST_TO_DEVICE,
+                stream,
+            )
+        launch_gguf_embedding(
+            self.weights.fallback("token_embedding"),
+            workspace.tokens.ptr,
+            workspace.embedding.ptr,
+            rows=rows,
+            hidden_size=self.hidden_size,
+            vocab_size=self.vocab_size,
+            stream=stream,
+            runtime=self.runtime,
+        )
+        for column, (source, norm_name) in enumerate(
+            ((workspace.embedding.ptr, "enorm"), (target_hidden_ptr, "hnorm"))
+        ):
+            gguf_rmsnorm_bf16_f32_weight(
+                source,
+                self.weights.nextn(norm_name).allocation().tensor.ptr,
+                workspace.norm.ptr,
+                rows=rows,
+                hidden_size=self.hidden_size,
+                eps=self.weights.config.rms_norm_eps,
+                stream=stream,
+                runtime=self.runtime,
+            )
+            bf16_copy_strided_rows(
+                workspace.norm.ptr,
+                workspace.fusion.ptr,
+                rows,
+                self.hidden_size,
+                2 * self.hidden_size,
+                column * self.hidden_size,
+                stream=stream,
+                library=cast_library,
+                runtime=self.runtime,
+            )
+        launch_gguf_linear(
+            self.weights.nextn("eh_proj"),
+            workspace.fusion.ptr,
+            workspace.fused.ptr,
+            rows=rows,
+            in_features=2 * self.hidden_size,
+            out_features=self.hidden_size,
+            stream=stream,
+            runtime=self.runtime,
+        )
+        key_cache, value_cache = self._singleton_slot_scratch(
+            self._slot(request_id)
+        ).full_cache(0)
+        self.runner.append_full_attention_kv_rows(
+            0,
+            workspace.fused.ptr,
+            workspace.for_rows(
+                start, rows, key_cache=key_cache, value_cache=value_cache
+            ),
+            stream=stream,
+        )
+
     def enqueue_prompt_rows(
         self,
         request_id: int,
@@ -2840,6 +3103,28 @@ class Qwen35GGUFNextNExecutor:
         runtime_library = self._proposal_graph_runtime_library
         slot = self._slot(request_id)
         slot_scratch = self.scratch.for_slot(slot, span_role="decode")
+        if int(tokens.size) > 1 and stride == hidden_nbytes:
+            for offset in range(0, int(tokens.size), _NEXTN_PROMPT_PRIME_ROWS):
+                self._append_prompt_kv_rows(
+                    request_id,
+                    tokens[offset : offset + _NEXTN_PROMPT_PRIME_ROWS],
+                    start=start + offset,
+                    target_hidden_ptr=base_ptr + offset * hidden_nbytes,
+                    stream=stream,
+                )
+            last = start + int(tokens.size) - 1
+            slot_scratch.position_host[0] = last
+            slot_scratch.context_host[0] = last + 1
+            set_decode_position_i64(
+                slot_scratch.position_buf.ptr,
+                slot_scratch.context_buf.ptr,
+                last,
+                stream=stream,
+                library=runtime_library,
+                runtime=self.runtime,
+            )
+            self._set_batch_session_position(slot, last + 1)
+            return
         token_ptr = self._token_buf.ptr + slot * DType.INT64.itemsize
         self._prompt_priming_staging.setdefault(request_id, []).append(tokens)
         token_host_ptr = host_array_ptr(tokens)

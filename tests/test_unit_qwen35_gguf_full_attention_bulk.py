@@ -309,7 +309,7 @@ class _Harness:
     def _capture(self):
         self.log.append(("capture", (), {}))
 
-    def call(self):
+    def call(self, **overrides):
         stage = NS(mark=self.stage_marks.append)
         return bulk.run_full_attention_prefill_attn_rows(
             0,
@@ -340,6 +340,7 @@ class _Harness:
             capture_qk=self._capture if self.dms is not None else None,
             stage_prefix="p",
             gpu_stage_recorder=stage,
+            **overrides,
         )
 
     def labels(self) -> list[str]:
@@ -711,3 +712,22 @@ def test_missing_cache_and_paged_context_errors_are_unchanged(monkeypatch) -> No
         match="paged_max_context_len must be positive and within the prefill scratch capacity",
     ):
         harness.call()
+
+
+def test_kv_write_only_stops_after_the_append_without_a_query(monkeypatch) -> None:
+    harness = _Harness(monkeypatch, rows=3, threshold=4, allow_aotriton=False)
+
+    assert harness.call(kv_write_only=True) is False
+
+    labels = harness.labels()
+    assert labels[-1] == "qwen35_write_paged_kv_mixed_value_bf16_prompt_spans"
+    assert "qwen35_split_qgate_bf16" not in labels
+    assert "native" not in labels
+    args, _kwargs = harness.one(
+        "gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight"
+    )
+    # The key block feeds both inputs with the key norm and KV head count.
+    assert args[0] == args[1] == harness.views.full_key_raw.ptr
+    assert args[2] == args[3] == 106
+    assert args[11] == args[12] == 2
+    assert harness.stage_marks == ["p_attn_norm", "p_qkv_head_norm_rope", "p_kv_write"]

@@ -5064,6 +5064,46 @@ class Qwen35GGUFFullStackRunner:
         )
         return used_aotriton
 
+    def append_full_attention_kv_rows(
+        self,
+        layer_id: int,
+        hidden_ptr: int,
+        scratch,
+        *,
+        stream: int = 0,
+    ) -> None:
+        """Append one full-attention layer's K/V rows without attending."""
+
+        assert self.weights is not None
+        runtime = self.runtime or get_hip_runtime()
+        rows = int(scratch.rows)
+        _bulk_attn.run_full_attention_prefill_attn_rows(
+            layer_id,
+            self.weights.layer(layer_id),
+            hidden_ptr,
+            _bulk_full_attention_views(scratch),
+            cfg=self.weights.config,
+            geometry=_layer_attn.AttentionGeometry(
+                hidden_size=self.hidden_size,
+                q_width=self.q_width,
+                kv_width=self.kv_width,
+            ),
+            backend=self.backend,
+            runtime=runtime,
+            rows=rows,
+            start=int(scratch.start),
+            selectors=_bulk_full_attention_selectors(
+                self, scratch, runtime, rows=rows
+            ),
+            policy=_bulk_full_attention_policy(),
+            cos_table_ptr=scratch.cos_table.ptr,
+            sin_table_ptr=scratch.sin_table.ptr,
+            max_positions=int(scratch.max_positions),
+            stream=stream,
+            stage_prefix="append_full_attn_kv",
+            kv_write_only=True,
+        )
+
     def _capture_dms_full_attention_prefill_chunk(
         self,
         *,

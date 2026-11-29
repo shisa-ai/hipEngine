@@ -174,8 +174,13 @@ def run_full_attention_prefill_attn_rows(
     capture_qk: Callable[[], None] | None = None,
     stage_prefix: str = "prefill_full_attn",
     gpu_stage_recorder: StageRecorder | None = None,
+    kv_write_only: bool = False,
 ) -> bool:
-    """Run the attention half of one bulk prefill layer."""
+    """Run the attention half of one bulk prefill layer.
+
+    ``kv_write_only`` appends the post-RoPE K/V rows and returns: no query
+    projection, attention or output. ``full_query`` is then a KV-width scratch.
+    """
 
     cast_library = selectors.cast_library()
     kv_write_library = selectors.paged_kv_write_library()
@@ -191,7 +196,7 @@ def run_full_attention_prefill_attn_rows(
     )
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_attn_norm")
-    if not launch_gguf_linear_triple(
+    if kv_write_only or not launch_gguf_linear_triple(
         layer.weight("attn_q"),
         layer.weight("attn_k"),
         layer.weight("attn_v"),
@@ -208,17 +213,18 @@ def run_full_attention_prefill_attn_rows(
         runtime=runtime,
         rowtile_all=selectors.q8_t16_rowtile_all,
     ):
-        launch_gguf_linear(
-            layer.weight("attn_q"),
-            views.norm.ptr,
-            views.full_q.ptr,
-            rows=rows,
-            in_features=geometry.hidden_size,
-            out_features=2 * geometry.q_width,
-            stream=stream,
-            runtime=runtime,
-            q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
-        )
+        if not kv_write_only:
+            launch_gguf_linear(
+                layer.weight("attn_q"),
+                views.norm.ptr,
+                views.full_q.ptr,
+                rows=rows,
+                in_features=geometry.hidden_size,
+                out_features=2 * geometry.q_width,
+                stream=stream,
+                runtime=runtime,
+                q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
+            )
         if not launch_gguf_linear_pair(
             layer.weight("attn_k"),
             layer.weight("attn_v"),
@@ -254,16 +260,17 @@ def run_full_attention_prefill_attn_rows(
                 runtime=runtime,
                 q8_t16_rowtile_all=selectors.q8_t16_rowtile_all,
             )
-    qwen35_split_qgate_bf16(
-        views.full_q.ptr,
-        views.full_query_raw.ptr,
-        views.full_gate.ptr,
-        rows,
-        cfg.head_count,
-        cfg.key_length,
-        stream=stream,
-        runtime=runtime,
-    )
+    if not kv_write_only:
+        qwen35_split_qgate_bf16(
+            views.full_q.ptr,
+            views.full_query_raw.ptr,
+            views.full_gate.ptr,
+            rows,
+            cfg.head_count,
+            cfg.key_length,
+            stream=stream,
+            runtime=runtime,
+        )
     bf16_to_f32(
         views.full_k.ptr,
         views.full_key_raw.ptr,
@@ -273,9 +280,13 @@ def run_full_attention_prefill_attn_rows(
         runtime=runtime,
     )
     gguf_qwen35_head_rmsnorm_partial_rotary_positions_f32_weight(
-        views.full_query_raw.ptr,
+        # The primitive normalizes a query and a key block. A K/V-only append
+        # has no query, so it runs the key block through both inputs.
+        (views.full_key_raw if kv_write_only else views.full_query_raw).ptr,
         views.full_key_raw.ptr,
-        layer.weight("attn_q_norm").allocation().tensor.ptr,
+        layer.weight(
+            "attn_k_norm" if kv_write_only else "attn_q_norm"
+        ).allocation().tensor.ptr,
         layer.weight("attn_k_norm").allocation().tensor.ptr,
         cos_table_ptr,
         sin_table_ptr,
@@ -284,7 +295,7 @@ def run_full_attention_prefill_attn_rows(
         views.full_key.ptr,
         cfg.rms_norm_eps,
         rows,
-        cfg.head_count,
+        cfg.head_count_kv if kv_write_only else cfg.head_count,
         cfg.head_count_kv,
         cfg.key_length,
         cfg.rope_dimension_count,
@@ -417,6 +428,8 @@ def run_full_attention_prefill_attn_rows(
                 )
     if gpu_stage_recorder is not None:
         gpu_stage_recorder.mark(f"{stage_prefix}_kv_write")
+    if kv_write_only:
+        return False
     threshold = int(
         PrefillConfig().attn_aotriton_min_tokens
         if aotriton_min_tokens is None
