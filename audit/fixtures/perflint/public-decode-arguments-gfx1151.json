@@ -1,0 +1,1795 @@
+{
+  "kind": "perflint_decode_arguments_capture",
+  "limitations": [
+    "Observed layer-call arguments only; no complete device ownership or timing claim."
+  ],
+  "profiles": {
+    "production": {
+      "command": [
+        "audit/audit.py",
+        "perflint",
+        "capture",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--concurrency",
+        "1",
+        "--prompt-length",
+        "16",
+        "--decode-tokens",
+        "4",
+        "--compiler-version-file",
+        "/tmp/hipengine-perflint/hipcc-version.txt",
+        "--cache-root",
+        "/home/lhl/.cache/hipengine/build",
+        "--census-repetitions",
+        "2",
+        "--execution-profile",
+        "production",
+        "--census-quality-dir",
+        "/tmp/hipengine-perflint/public-quality-decode-args-e5781af5b/production",
+        "--out",
+        "/tmp/hipengine-perflint/public-quality-decode-args-e5781af5b/production.json"
+      ],
+      "entry_point": "LLM.generate_detailed",
+      "environment": {
+        "arch": "gfx1151",
+        "compiler": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\n",
+        "device": "AMD Radeon 8060S Graphics",
+        "host": "gfx1151",
+        "policy": {
+          "GPU_MAX_HW_QUEUES": "2",
+          "HIPENGINE_REQUIRE_CACHED_BUILD": null,
+          "HSA_SCRATCH_SINGLE_LIMIT": null
+        }
+      },
+      "model": {
+        "fingerprint": {
+          "algorithm": "sha256-sampled-v1",
+          "exists": true,
+          "path_type": "file",
+          "sample_offsets": [
+            0,
+            8231695824,
+            16463391648
+          ],
+          "sampled_bytes": 3145728,
+          "size_bytes": 16464440224,
+          "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+        },
+        "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "revision": null
+      },
+      "samples": [
+        {
+          "raw_path": "/tmp/hipengine-perflint/public-quality-decode-args-e5781af5b/production/sample-0.json",
+          "rows": [
+            {
+              "context_length": 16,
+              "phase": "prefill",
+              "position": 15
+            },
+            {
+              "context_length": 17,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 16
+            },
+            {
+              "context_length": 18,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 17
+            },
+            {
+              "context_length": 19,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 18
+            }
+          ],
+          "sha256": "853a84f6f1588e194bec5eaaa75202824c0ee605603f59b6bc9976463d6900dc"
+        },
+        {
+          "raw_path": "/tmp/hipengine-perflint/public-quality-decode-args-e5781af5b/production/sample-1.json",
+          "rows": [
+            {
+              "context_length": 16,
+              "phase": "prefill",
+              "position": 15
+            },
+            {
+              "context_length": 17,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 16
+            },
+            {
+              "context_length": 18,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 17
+            },
+            {
+              "context_length": 19,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 18
+            }
+          ],
+          "sha256": "8410ad942d162b1c5938bb55ab090043c36818452a6a7cca4146a66e616890a2"
+        }
+      ],
+      "shape": {
+        "batch_width": 1,
+        "context_length": 16
+      },
+      "source": {
+        "commit": "e5781af5b8a16923a73ed04f30e77a8bc3fc944f",
+        "dirty_fingerprint": "f0c3931471863d1024adbd11c97a6d195968b2c778644648e60020a9ceafba88",
+        "repo_state": {
+          "dirty": true,
+          "dirty_path_count": 0,
+          "dirty_paths": [],
+          "execution_affecting_dirty": false,
+          "execution_affecting_paths": [],
+          "git_branch": "main",
+          "hipengine_commit": "e5781af5b8a16923a73ed04f30e77a8bc3fc944f",
+          "repo_root": "/home/lhl/hipEngine",
+          "staged_dirty": false,
+          "unstaged_dirty": false,
+          "untracked_count": 1,
+          "untracked_dirty": true,
+          "untracked_paths": [
+            "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+          ]
+        }
+      },
+      "source_changed_during_capture": false,
+      "work_valid": true
+    },
+    "strict": {
+      "command": [
+        "audit/audit.py",
+        "perflint",
+        "capture",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--concurrency",
+        "1",
+        "--prompt-length",
+        "16",
+        "--decode-tokens",
+        "4",
+        "--compiler-version-file",
+        "/tmp/hipengine-perflint/hipcc-version.txt",
+        "--cache-root",
+        "/home/lhl/.cache/hipengine/build",
+        "--census-repetitions",
+        "2",
+        "--execution-profile",
+        "strict",
+        "--census-quality-dir",
+        "/tmp/hipengine-perflint/public-quality-decode-args-e5781af5b/strict",
+        "--out",
+        "/tmp/hipengine-perflint/public-quality-decode-args-e5781af5b/strict.json"
+      ],
+      "entry_point": "LLM.generate_detailed",
+      "environment": {
+        "arch": "gfx1151",
+        "compiler": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\n",
+        "device": "AMD Radeon 8060S Graphics",
+        "host": "gfx1151",
+        "policy": {
+          "GPU_MAX_HW_QUEUES": "2",
+          "HIPENGINE_REQUIRE_CACHED_BUILD": null,
+          "HSA_SCRATCH_SINGLE_LIMIT": null
+        }
+      },
+      "model": {
+        "fingerprint": {
+          "algorithm": "sha256-sampled-v1",
+          "exists": true,
+          "path_type": "file",
+          "sample_offsets": [
+            0,
+            8231695824,
+            16463391648
+          ],
+          "sampled_bytes": 3145728,
+          "size_bytes": 16464440224,
+          "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+        },
+        "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "revision": null
+      },
+      "samples": [
+        {
+          "raw_path": "/tmp/hipengine-perflint/public-quality-decode-args-e5781af5b/strict/sample-0.json",
+          "rows": [
+            {
+              "context_length": 16,
+              "phase": "prefill",
+              "position": 15
+            },
+            {
+              "context_length": 17,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 16
+            },
+            {
+              "context_length": 18,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 17
+            },
+            {
+              "context_length": 19,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 18
+            }
+          ],
+          "sha256": "9c8ae9962011ad0547081510f53b582e64426a6063b542001ffae9d555abea0c"
+        },
+        {
+          "raw_path": "/tmp/hipengine-perflint/public-quality-decode-args-e5781af5b/strict/sample-1.json",
+          "rows": [
+            {
+              "context_length": 16,
+              "phase": "prefill",
+              "position": 15
+            },
+            {
+              "context_length": 17,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 16,
+                  "rows": null,
+                  "spans_ref": 0,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 16
+            },
+            {
+              "context_length": 18,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 17,
+                  "rows": null,
+                  "spans_ref": 1,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 17
+            },
+            {
+              "context_length": 19,
+              "decode_layer_arguments": [
+                {
+                  "layer_id": 3,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 7,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 11,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 15,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 19,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 23,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 27,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 31,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 35,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 39,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 43,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 47,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 51,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 55,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 59,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                },
+                {
+                  "layer_id": 63,
+                  "position": 18,
+                  "rows": null,
+                  "spans_ref": 2,
+                  "start": null
+                }
+              ],
+              "phase": "decode",
+              "position": 18
+            }
+          ],
+          "sha256": "cee149feed2d26efd8d8b4aa532dbd6632180175ed076dc3d1dac9f8dcd66efd"
+        }
+      ],
+      "shape": {
+        "batch_width": 1,
+        "context_length": 16
+      },
+      "source": {
+        "commit": "e5781af5b8a16923a73ed04f30e77a8bc3fc944f",
+        "dirty_fingerprint": "f0c3931471863d1024adbd11c97a6d195968b2c778644648e60020a9ceafba88",
+        "repo_state": {
+          "dirty": true,
+          "dirty_path_count": 0,
+          "dirty_paths": [],
+          "execution_affecting_dirty": false,
+          "execution_affecting_paths": [],
+          "git_branch": "main",
+          "hipengine_commit": "e5781af5b8a16923a73ed04f30e77a8bc3fc944f",
+          "repo_root": "/home/lhl/hipEngine",
+          "staged_dirty": false,
+          "unstaged_dirty": false,
+          "untracked_count": 1,
+          "untracked_dirty": true,
+          "untracked_paths": [
+            "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+          ]
+        }
+      },
+      "source_changed_during_capture": false,
+      "work_valid": true
+    }
+  },
+  "schema_version": 1,
+  "span_snapshots": [
+    {
+      "complete_ownership_contract": false,
+      "limitations": [
+        "Layer-call scratch snapshot, not proof of every kernel argument.",
+        "Transaction, routing and neighbor-isolation contracts are separate."
+      ],
+      "max_live_count": 256,
+      "observation_point": "before_full_attention_decode_layer",
+      "span_role": "decode",
+      "spans_mode": "uniform",
+      "status": "partial",
+      "tensors": {
+        "base_offsets": {
+          "status": "observed",
+          "values": [
+            4
+          ]
+        },
+        "evict_mask": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "live_counts": {
+          "status": "observed",
+          "values": [
+            17
+          ]
+        },
+        "request_ids": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "row_positions": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "token_positions": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        }
+      }
+    },
+    {
+      "complete_ownership_contract": false,
+      "limitations": [
+        "Layer-call scratch snapshot, not proof of every kernel argument.",
+        "Transaction, routing and neighbor-isolation contracts are separate."
+      ],
+      "max_live_count": 256,
+      "observation_point": "before_full_attention_decode_layer",
+      "span_role": "decode",
+      "spans_mode": "uniform",
+      "status": "partial",
+      "tensors": {
+        "base_offsets": {
+          "status": "observed",
+          "values": [
+            4
+          ]
+        },
+        "evict_mask": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "live_counts": {
+          "status": "observed",
+          "values": [
+            18
+          ]
+        },
+        "request_ids": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "row_positions": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "token_positions": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        }
+      }
+    },
+    {
+      "complete_ownership_contract": false,
+      "limitations": [
+        "Layer-call scratch snapshot, not proof of every kernel argument.",
+        "Transaction, routing and neighbor-isolation contracts are separate."
+      ],
+      "max_live_count": 256,
+      "observation_point": "before_full_attention_decode_layer",
+      "span_role": "decode",
+      "spans_mode": "uniform",
+      "status": "partial",
+      "tensors": {
+        "base_offsets": {
+          "status": "observed",
+          "values": [
+            4
+          ]
+        },
+        "evict_mask": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "live_counts": {
+          "status": "observed",
+          "values": [
+            19
+          ]
+        },
+        "request_ids": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "row_positions": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        },
+        "token_positions": {
+          "reason": "tensor absent in this layout; no default inferred",
+          "status": "unavailable",
+          "values": null
+        }
+      }
+    }
+  ]
+}
