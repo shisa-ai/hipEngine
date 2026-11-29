@@ -14,6 +14,23 @@ def test_perflint_help_from_another_directory(tmp_path):
     assert "scaling" in result.stdout
 
 
+def test_replay_cli_distinguishes_bad_input_and_missed_detection(tmp_path):
+    path = tmp_path / 'replay.json'
+    command = [sys.executable, str(ROOT / 'audit/audit.py'), 'perflint', 'replay',
+               '--input', str(path), '--format', 'json']
+    for payload in ([], {'schema_version': 1, 'cases': [None]}):
+        path.write_text(json.dumps(payload))
+        result = subprocess.run(command, cwd=tmp_path, text=True, capture_output=True)
+        assert result.returncode == 2
+        assert 'Traceback' not in result.stderr
+    path.write_text(json.dumps({'schema_version': 1, 'cases': [
+        {'id': 'miss', 'expected': ['PERF003'], 'source': 'def decode(): pass'}]}))
+    result = subprocess.run(command, cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0  # advisory result, not a tool failure
+    assert json.loads(result.stdout)['status'] == 'failed'
+    assert json.loads(result.stdout)['summary']['false_negatives'] == 1
+
+
 def test_trace_unavailable_is_success_not_zero(tmp_path):
     result = subprocess.run([sys.executable, str(ROOT / "audit/audit.py"), "perflint", "trace",
                              "--input", str(tmp_path), "--marker", "perflint.decode", "--format", "json"],

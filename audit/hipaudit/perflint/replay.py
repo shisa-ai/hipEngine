@@ -11,11 +11,13 @@ from .source import analyze_source
 def replay_corpus(path):
     raw = Path(path).read_bytes()
     corpus = json.loads(raw)
-    if corpus.get('schema_version') != 1 or not isinstance(corpus.get('cases'), list) or not corpus['cases']:
+    if not isinstance(corpus, dict) or corpus.get('schema_version') != 1 or not isinstance(corpus.get('cases'), list) or not corpus['cases']:
         raise ValueError('replay requires schema 1 and nonempty cases')
     seen, results = set(), []
     counts = dict(true_positives=0, false_positives=0, false_negatives=0)
     for case in corpus['cases']:
+        if not isinstance(case, dict):
+            raise ValueError('replay cases must be objects')
         name = case.get('id')
         expected = case.get('expected')
         if not isinstance(name, str) or not name or name in seen:
