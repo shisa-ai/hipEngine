@@ -121,14 +121,28 @@ def probe_row(owner, row, phase, input_token):
 
 
 class PublicQualityCapture(AbstractContextManager):
-    def __init__(self, runner, *, probe=probe_row):
+    def __init__(self, runner, *, probe=probe_row, scheduler=None):
         self.runner, self.probe = runner, probe
+        self.scheduler = scheduler
+        self.scheduler_events = []
+        self.scheduler_original = None
         self.originals, self.rows, self.logits, self.unavailable = [], [], [], []
         self.prefilled = set()
         self.publications = []
 
     def __enter__(self):
         try:
+            if self.scheduler is not None:
+                name = "record_generated_events"
+                original = getattr(self.scheduler, name)
+                self.scheduler_original = (name, name in vars(self.scheduler), vars(self.scheduler).get(name))
+                def recorded(owner, tokens, *args, _original=original, **kwargs):
+                    events = _original(tokens, *args, **kwargs)
+                    self.scheduler_events.extend({"request_id": event.request_id,
+                        "token_id": event.token_id, "finished": event.finished,
+                        "request_completed": event.completed is not None} for event in events)
+                    return events
+                setattr(self.scheduler, name, MethodType(recorded, self.scheduler))
             name = "decode_batch"
             original = getattr(self.runner, name, None)
             if original is not None:
@@ -195,6 +209,11 @@ class PublicQualityCapture(AbstractContextManager):
         self.logits.append(logits)
 
     def __exit__(self, *exc):
+        if self.scheduler_original is not None:
+            name, had, prior = self.scheduler_original
+            if had: setattr(self.scheduler, name, prior)
+            else: delattr(self.scheduler, name)
+            self.scheduler_original = None
         for name, had, prior in reversed(self.originals):
             if had: setattr(self.runner, name, prior)
             else: delattr(self.runner, name)
@@ -208,6 +227,7 @@ class PublicQualityCapture(AbstractContextManager):
         payload = {"schema_version": 1, "kind": "perflint_public_quality", "rows": self.rows,
                    "unavailable": self.unavailable, "logits": None,
                    "publications": self.publications,
+                   "scheduler_events": self.scheduler_events if self.scheduler is not None else None,
                    "limitations": ["Host request/slot/KV ownership and live state readbacks, not complete device control telemetry.",
                                    "Free-running outputs: compare logits only when input-token schedules match.",
                                    "Explicit synchronization/readbacks make this unsuitable for timing."]}

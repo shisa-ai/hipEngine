@@ -123,6 +123,25 @@ def _publications(samples, capture):
             'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
 
 
+def _scheduler_events(samples, capture):
+    failures, unknown = [], []
+    for index, ((quality, _), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
+        events = quality.get('scheduler_events')
+        publications = quality.get('publications')
+        if events is None or publications is None:
+            unknown.append(f'sample {index}: scheduler or publication observations unavailable')
+            continue
+        actual = [(e['request_id'], e['token_id']) for e in events]
+        published = [(t['request_id'], t['token_id']) for p in publications for t in p['tokens']]
+        if not actual or actual != published or [[t for _, t in actual]] != sample['generated_token_ids']:
+            failures.append(f'sample {index}: scheduler events differ from published/final outputs')
+        if events and (any(e.get('request_completed') is not False for e in events[:-1])
+                       or events[-1].get('request_completed') is not True):
+            failures.append(f'sample {index}: c1 completion does not match final token')
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
+
+
 def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
     """Use existing committed numerical thresholds on exactly aligned inputs.
 
@@ -150,6 +169,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
         "aligned_schedule": aligned, "reasons": reasons, "numerical": None, "scorer": None,
         "host_ownership": _ownership(samples, candidate), "strict_host_ownership": _ownership(reference, strict),
         "publication_consistency": _publications(samples, candidate),
+        "scheduler_event_consistency": _scheduler_events(samples, candidate),
         "repeat_logits_exact": _repeat_exact(samples),
         "strict_repeat_logits_exact": _repeat_exact(reference),
         "full_profile_contract": "unknown", "eligible_for_performance_claim": False,

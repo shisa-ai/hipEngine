@@ -52,7 +52,7 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
               if bound and repeat is not None else "unknown", repeat)
         check("state_finiteness", quality.get("state_finiteness", "unknown")
               if bound else "unknown", quality.get("state_finiteness"))
-        for field in ("host_ownership", "device_span_consistency", "prefill_argument_consistency", "publication_consistency"):
+        for field in ("host_ownership", "device_span_consistency", "prefill_argument_consistency", "publication_consistency", "scheduler_event_consistency"):
             result = quality.get(field, {})
             check(field, result.get("status", "unknown") if bound else "unknown", result)
         phase_spans = quality.get("device_span_consistency_by_phase", {}).get(run["scenario"]["phase"], {})
@@ -82,7 +82,7 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     if quality and quality.get("census_binding", {}).get("status") == "observed":
         smoke_failed = (quality.get("numerical") or {}).get("hard_gates_passed") is False
         ownership_failed = any(quality.get(k, {}).get("status") == "failed"
-                               for k in ("host_ownership", "device_span_consistency", "prefill_argument_consistency", "publication_consistency"))
+                               for k in ("host_ownership", "device_span_consistency", "prefill_argument_consistency", "publication_consistency", "scheduler_event_consistency"))
         state_failed = quality.get("state_finiteness") == "failed"
         repeat_failed = quality.get("repeat_logits_exact") is False
         known_invalid = known_invalid or smoke_failed or ownership_failed or state_failed or repeat_failed

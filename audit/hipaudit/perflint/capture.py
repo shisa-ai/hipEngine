@@ -150,7 +150,7 @@ def run_owner_census(args):
             windows = PhaseWindows(runner, marker)
             if quality_dir:
                 from .quality import PublicQualityCapture
-                quality = PublicQualityCapture(runner)
+                quality = PublicQualityCapture(runner, scheduler=getattr(getattr(adapter, "_loop", None), "scheduler", None))
             else:
                 quality = nullcontext()
             started = time.perf_counter_ns()

@@ -79,6 +79,20 @@ def test_publication_consistency_checks_actual_route_and_output():
     assert _publications(samples, capture)['status'] == 'failed'
 
 
+def test_scheduler_events_check_publication_and_completion():
+    from audit.hipaudit.perflint.quality_report import _scheduler_events
+    capture = {'samples': [{'generated_token_ids': [[3]]}]}
+    quality = {'publications': [{'tokens': [{'request_id': 7, 'token_id': 3}]}]}
+    samples = [(quality, None)]
+    assert _scheduler_events(samples, capture)['status'] == 'unknown'
+    quality['scheduler_events'] = [{'request_id': 7, 'token_id': 3, 'request_completed': True}]
+    assert _scheduler_events(samples, capture)['status'] == 'passed'
+    quality['scheduler_events'][0]['token_id'] = 4
+    assert _scheduler_events(samples, capture)['status'] == 'failed'
+    quality['scheduler_events'][0].update(token_id=3, request_completed=False)
+    assert _scheduler_events(samples, capture)['status'] == 'failed'
+
+
 def test_repeat_comparison_requires_the_same_schedule():
     from audit.hipaudit.perflint.quality_report import _repeat_exact
     row = {'phase': 'decode', 'input_token_id': 2, 'position': 1, 'context_length': 2}

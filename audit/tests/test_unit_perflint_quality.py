@@ -43,6 +43,19 @@ def test_execution_state_preserves_absent_empty_and_actual_owners():
     assert state['fields']['stepped_request_ids'] == [7, 9]
 
 
+def test_scheduler_events_are_recorded_after_append_and_hook_restored():
+    owner, _ = owner_fixture()
+    events = (NS(request_id=7, token_id=3, finished=True, completed=object()),)
+    class Scheduler:
+        def record_generated_events(self, tokens):
+            return events
+    scheduler = Scheduler()
+    with PublicQualityCapture(owner, scheduler=scheduler) as capture:
+        assert scheduler.record_generated_events(()) is events
+    assert 'record_generated_events' not in vars(scheduler)
+    assert capture.scheduler_events == [dict(request_id=7, token_id=3, finished=True, request_completed=True)]
+
+
 def test_publication_probe_preserves_return_and_restores():
     owner, row = owner_fixture()
     tokens = (NS(request_id=7, token_id=3, finished=False),)
