@@ -26,6 +26,10 @@ def test_sampling_observations_check_owner_and_monotonic_counters():
     del bad[1]['sampling_state']['step_index']
     assert _sampling([({'rows': bad}, None)])['status'] == 'unknown'
     assert _sampling([])['status'] == 'unknown'
+    bad[1]['sampling_state']['request_id'] = 8
+    result = _sampling([({'rows': bad}, None)])
+    assert result['status'] == 'failed'
+    assert result['unknown']  # Missing counter must not hide a known owner failure.
 
 
 def fixture(root, profile):

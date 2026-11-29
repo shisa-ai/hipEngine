@@ -251,11 +251,12 @@ def _sampling(samples):
             state = row.get('sampling_state') or {}
             label = f'sample {index} row {step}'
             fields = ('request_id', 'seed', 'row_index', 'step_index', 'rng_draw_count')
+            if (row.get('request_id') is not None and state.get('request_id') is not None
+                    and state['request_id'] != row['request_id']):
+                failures.append(label + ': foreign sampling owner')
             if row.get('request_id') is None or any(state.get(k) is None for k in fields):
                 unknown.append(label + ': sampling fields unavailable')
                 continue
-            if state['request_id'] != row['request_id']:
-                failures.append(label + ': foreign sampling owner')
             counters = ('row_index', 'step_index', 'rng_draw_count')
             if any(type(state[k]) is not int or state[k] < 0 for k in counters):
                 failures.append(label + ': invalid sampling counter')
