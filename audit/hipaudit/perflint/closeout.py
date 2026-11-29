@@ -28,6 +28,7 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
           if replay and replay.get("status") == "observed" else "unknown", receipt)
     matches = False
     schedule_match = False
+    logits_match = False
     if evaluation:
         from hipengine.execution_profiles import manifest_sha256
         manifest = run.get("variant_manifest")
@@ -79,6 +80,19 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         schedule_match = (bound and producer_identity_matches and (replay or {}).get('status') == 'observed'
                           and len(refs) == 1 and bool(observed) and len(observed) == len(scored)
                           and all(rows is not None for rows in observed + scored) and not remaining)
+        scored_pairs = [(signature(ref.get('control_schedule', [])), ref.get('logits', {}).get('sha256'))
+                        for ref in [*refs, *repeats]]
+        observed_hashes = quality.get('observed_logits_sha256', [])
+        remaining_pairs = list(scored_pairs)
+        if len(observed_hashes) == len(observed):
+            for rows, digest in zip(observed, observed_hashes):
+                if digest and (rows, digest) in remaining_pairs:
+                    remaining_pairs.remove((rows, digest))
+                else:
+                    break
+            logits_match = schedule_match and not remaining_pairs
+        check('profile_public_logits_match', 'observed' if logits_match else 'unknown', {
+            'scope': 'Exact logits file bytes paired with each recorded schedule.'})
         if schedule_match:
             binding_gaps.remove('Producer receipt has no measured workload/row schedule association.')
         check('profile_public_schedule_match', 'observed' if schedule_match else 'unknown', {
@@ -118,7 +132,7 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     if not comparison or not comparison["comparable"]:
         findings.append(finding("PERF015", "No compatible baseline supplied; comparative improvement is not established.",
                                 comparison, kind="measurement_issue", confidence="proven"))
-    bound_profile_failure = matches and schedule_match and verdict == 'failed'
+    bound_profile_failure = matches and schedule_match and logits_match and verdict == 'failed'
     if bound_profile_failure:
         findings.append(finding('PERF026', 'The independent evaluator rejected captures associated with this measured workload; inspect the failed contract.',
                                 evaluation['decision'], kind='measurement_issue', confidence='proven'))

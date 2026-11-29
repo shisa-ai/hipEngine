@@ -288,6 +288,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
     report = {"schema_version": 1, "kind": "perflint_public_quality_comparison", "status": "partial",
         "strict_run_id": strict["run_id"], "candidate_run_id": candidate["run_id"],
         "aligned_schedule": aligned, "reasons": reasons, "numerical": None, "scorer": None,
+        "observed_logits_sha256": [sample[0]['logits']['sha256'] for sample in samples],
         "observed_schedules": [[{key: row.get(key) for key in
             ('phase', 'request_id', 'input_token_id', 'position', 'context_length')}
             for row in sample[0]['rows']] for sample in samples],

@@ -105,6 +105,8 @@ def test_real_evaluator_schedule_reaches_closeout_without_profile_promotion(tmp_
         {'phase': 'decode', 'request_id': 'request', 'input_token_id': 0, 'position': 2, 'context_length': 3}]]}
     import copy
     quality['observed_schedules'].append(copy.deepcopy(quality['observed_schedules'][0]))
+    from audit.hipaudit.perflint.evidence import file_digest
+    quality['observed_logits_sha256'] = [file_digest(tmp_path / 'logits.npy')] * 2
     report = closeout_report(run, replay=replay, quality=quality)
     checks = {c['name']: c for c in report['checks']}
     assert checks['profile_public_schedule_match']['status'] == 'observed'
@@ -132,6 +134,10 @@ def test_real_evaluator_schedule_reaches_closeout_without_profile_promotion(tmp_
     failed_report = closeout_report(run, replay=failed_replay, quality=quality)
     assert failed_report['measurement_validity'] == 'invalid'
     assert 'PERF026' in {f['rule_id'] for f in failed_report['findings']}
+    original = quality['observed_logits_sha256'][0]
+    quality['observed_logits_sha256'][0] = 'different'
+    assert closeout_report(run, replay=failed_replay, quality=quality)['measurement_validity'] == 'unknown'
+    quality['observed_logits_sha256'][0] = original
     quality['observed_schedules'][0][1]['input_token_id'] = 3
     unbound = closeout_report(run, replay=failed_replay, quality=quality)
     assert unbound['measurement_validity'] == 'unknown'
