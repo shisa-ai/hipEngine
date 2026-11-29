@@ -103,6 +103,26 @@ def _ownership(samples, capture):
     return {"status": "failed" if failures else "unknown" if unknown else "passed", "failures": failures, "unknown": unknown}
 
 
+def _publications(samples, capture):
+    failures, unknown = [], []
+    for index, ((quality, _), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
+        publications = quality.get('publications')
+        if not publications:
+            unknown.append(f'sample {index}: publication records unavailable')
+            continue
+        expected = [(r['request_id'], r['selected_token_id']) for r in quality['rows']]
+        actual = []
+        for publication in publications:
+            tokens = publication['tokens']
+            if [t['request_id'] for t in tokens] != publication['requested_ids']:
+                failures.append(f'sample {index}: publication request mapping differs')
+            actual.extend((t['request_id'], t['token_id']) for t in tokens)
+        if actual != expected or [[token for _, token in actual]] != sample['generated_token_ids']:
+            failures.append(f'sample {index}: publications differ from captured/final outputs')
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
+
+
 def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
     """Use existing committed numerical thresholds on exactly aligned inputs.
 
@@ -129,6 +149,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
         "strict_run_id": strict["run_id"], "candidate_run_id": candidate["run_id"],
         "aligned_schedule": aligned, "reasons": reasons, "numerical": None, "scorer": None,
         "host_ownership": _ownership(samples, candidate), "strict_host_ownership": _ownership(reference, strict),
+        "publication_consistency": _publications(samples, candidate),
         "repeat_logits_exact": _repeat_exact(samples),
         "strict_repeat_logits_exact": _repeat_exact(reference),
         "full_profile_contract": "unknown", "eligible_for_performance_claim": False,

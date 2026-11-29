@@ -65,6 +65,20 @@ def test_existing_numerical_gate_replays_raw_arrays_without_full_pass(tmp_path):
     assert report['scorer']['revision']
 
 
+def test_publication_consistency_checks_actual_route_and_output():
+    from audit.hipaudit.perflint.quality_report import _publications
+    capture = {'samples': [{'generated_token_ids': [[3]]}]}
+    quality = {'rows': [{'request_id': 7, 'selected_token_id': 3}]}
+    samples = [(quality, None)]
+    assert _publications(samples, capture)['status'] == 'unknown'
+    quality['publications'] = [{'requested_ids': [7], 'tokens': [{'request_id': 7, 'token_id': 3}]}]
+    assert _publications(samples, capture)['status'] == 'passed'
+    quality['publications'][0]['tokens'][0]['request_id'] = 8
+    assert _publications(samples, capture)['status'] == 'failed'
+    quality['publications'][0]['tokens'][0].update(request_id=7, token_id=4)
+    assert _publications(samples, capture)['status'] == 'failed'
+
+
 def test_repeat_comparison_requires_the_same_schedule():
     from audit.hipaudit.perflint.quality_report import _repeat_exact
     row = {'phase': 'decode', 'input_token_id': 2, 'position': 1, 'context_length': 2}
