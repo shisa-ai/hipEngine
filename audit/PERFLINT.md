@@ -340,9 +340,15 @@ uses the GPU; report replay is CPU-only.
 The report compares live tracked bytes and allocation counts after close, not
 cumulative allocation traffic or peak capacity. Repeated growth raises PERF021;
 a one-time cache plateau does not. Missing snapshots or incompatible cycles
-remain unknown. Coverage is the existing `hipengine.core.memory` allocation and
-committed VMM accounting; stream/event counts, driver caches, library-internal
-allocations and child-process inventories are not inferred from it.
+remain unknown. Memory coverage is the existing `hipengine.core.memory`
+allocation and committed VMM accounting. Explicit lifecycle capture also counts
+successful `HipRuntime` stream/event create and destroy calls across threads.
+These scoped hooks are restored on exit; ordinary inference does not install
+them. Repeated growth in observed live handles raises PERF021; a cache plateau
+does not. Missing snapshots or unmatched destruction leave handle balance unknown.
+Zero calls means none passed through these methods, not that the driver owns no
+resources. Driver caches, library-internal resources and child-process inventories
+are not inferred from these counters.
 
 ## Inspect compiled kernels
 

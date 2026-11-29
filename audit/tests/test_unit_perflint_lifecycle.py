@@ -37,6 +37,21 @@ def test_leaking_repaired_and_intentionally_longer_cache_controls():
     assert "streams" in cache["unavailable"]  # never infer native resource balance
 
 
+@pytest.mark.parametrize('values,leak,returned', [((1, 2, 3), True, False), ((0, 0, 0), False, True), ((1, 1, 1), False, False)])
+def test_native_handles_bad_repaired_and_cache(values, leak, returned):
+    p = packet()
+    for index, cycle in enumerate(p['cycles']):
+        for stage, value in [('before_create', values[index - 1] if index else 0), ('after_close', values[index])]:
+            cycle['native_handles_' + stage] = {
+                kind: {'live': value, 'created': value, 'destroyed': 0, 'unmatched_destroy': 0}
+                for kind in ('stream', 'event')}
+    result = lifecycle_report(p)
+    assert bool(result['findings']) == leak
+    assert result['native_handles']['stream']['returned'] is returned
+    p['cycles'][1]['native_handles_after_close']['stream']['unmatched_destroy'] = 1
+    assert lifecycle_report(p)['native_handles']['stream']['status'] == 'unknown'
+
+
 def test_allocation_count_growth_is_independent_of_live_bytes():
     p = packet((32, 32, 32))
     for index, cycle in enumerate(p['cycles']):

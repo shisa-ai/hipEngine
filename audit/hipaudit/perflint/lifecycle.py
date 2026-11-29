@@ -41,10 +41,29 @@ def lifecycle_report(packet):
         if len(growth) >= 2 and (all(value > 0 for value in growth)
                                  or all(value > 0 for value in allocation_growth)):
             findings.append(finding("PERF021", "Tracked live bytes or allocation count grow after every repeated public-owner close; inspect ownership and intended cache lifetime.", points))
+    native = {}
+    for kind in ('stream', 'event'):
+        snapshots = [cycle.get(stage, {}).get(kind) for cycle in cycles
+                     for stage in ('native_handles_before_create', 'native_handles_after_close')]
+        valid = not reasons and all(isinstance(s, dict) and all(
+            type(s.get(k)) is int and s[k] >= 0
+            for k in ('live', 'created', 'destroyed', 'unmatched_destroy')) for s in snapshots)
+        valid = valid and all(s['unmatched_destroy'] == 0 for s in snapshots)
+        valid = valid and all(a == b for a, b in zip(snapshots[1:-1:2], snapshots[2::2]))
+        after = [s['live'] for s in snapshots[1::2]] if valid else []
+        deltas = [b - a for a, b in zip(after, after[1:])] if valid else None
+        native[kind] = {'status': 'observed' if valid else 'unknown',
+                        'post_close_growth': deltas,
+                        'returned': all(value == snapshots[0]['live'] for value in after) if valid else None}
+        if valid and len(deltas) >= 2 and all(value > 0 for value in deltas):
+            findings.append(finding('PERF021', f'Observed HIP {kind} handles grow after every public-owner close; inspect intended lifetime.', snapshots))
     return {"schema_version": 1, "kind": "perflint_lifecycle_report", "status": "partial" if reasons else "observed",
             "reasons": sorted(set(reasons)), "cycles": points, "post_close_growth_bytes": growth,
             "post_close_growth_allocations": allocation_growth,
             "tracked_memory_returned": returned, "findings": findings,
             "coverage": "hipengine.core.memory malloc and committed VMM accounting only; cumulative peaks are not leaks",
-            "unavailable": ["streams", "events", "HIP/library-internal allocations", "driver cache", "child processes"],
+            "native_handles": native,
+            "native_scope": "Successful HipRuntime create/destroy calls during explicit capture; not driver-wide ownership",
+            "unavailable": [*[kind + 's' for kind, row in native.items() if row['status'] == 'unknown'],
+                            "HIP/library-internal allocations", "driver cache", "child processes"],
             "eligible_for_performance_claim": False}

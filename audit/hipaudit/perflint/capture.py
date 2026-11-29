@@ -98,12 +98,21 @@ def loaded_builds():
 
 
 def run_owner_lifecycle(args):
-    """Repeat the existing public workload in one process; no new runtime hooks."""
+    """Repeat public create/use/close with scoped runtime handle accounting."""
     if args.census_lifecycle_cycles < 2:
         raise ValueError("lifecycle capture requires at least two cycles")
     if args.profile or args.census_quality_dir:
         raise ValueError("lifecycle capture is separate from trace/quality collection")
-    cycles = [run_owner_census(args) for _ in range(args.census_lifecycle_cycles)]
+    from hipengine.core.hip import HipRuntime
+    from .native_lifecycle import observe_handles
+    cycles = []
+    with observe_handles(HipRuntime) as snapshot:
+        for _ in range(args.census_lifecycle_cycles):
+            before = snapshot()
+            cycle = run_owner_census(args)
+            cycle['native_handles_before_create'] = before
+            cycle['native_handles_after_close'] = snapshot()
+            cycles.append(cycle)
     return {"schema_version": 1, "kind": "perflint_owner_lifecycle", "cycles": cycles}
 
 
