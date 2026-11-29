@@ -183,13 +183,16 @@ def _scheduler_appends(samples):
     failures, unknown = [], [] if samples else ['no samples observed']
     for index, (quality, _) in enumerate(samples):
         appends, events = quality.get('scheduler_appends'), quality.get('scheduler_events')
-        if not appends or events is None:
-            unknown.append(f'sample {index}: append or event observations unavailable')
+        if not appends:
+            unknown.append(f'sample {index}: append observations unavailable')
             continue
         if any(a.get('status') != 'returned' for a in appends):
             failures.append(f'sample {index}: scheduler append did not return successfully')
         if [a.get('ordinal') for a in appends] != list(range(len(appends))):
             failures.append(f'sample {index}: append observation order differs')
+        if events is None:
+            unknown.append(f'sample {index}: event observations unavailable')
+            continue
         fields = ('request_id', 'token_id', 'finished', 'request_completed')
         if ([tuple(a.get(k) for k in fields) for a in appends]
                 != [tuple(e.get(k) for k in fields) for e in events]):

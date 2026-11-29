@@ -21,6 +21,13 @@ def test_missing_observations_are_unknown():
     assert _scheduler_appends([({}, None)])['status'] == 'unknown'
 
 
+def test_observed_failure_survives_missing_events():
+    samples = fixture()
+    samples[0][0]['scheduler_appends'][0]['status'] = 'raised'
+    samples[0][0]['scheduler_events'] = None
+    assert _scheduler_appends(samples)['status'] == 'failed'
+
+
 def test_failed_reordered_and_wrong_owner_appends_fail():
     for field, value in [('status', 'raised'), ('ordinal', 9), ('request_id', -1),
                          ('token_id', -1), ('request_completed', True)]:
