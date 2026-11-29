@@ -166,7 +166,11 @@ def _resolved_groups(samples):
             if not group or not work.get('slot_ids'):
                 unknown.append(f'sample {index}: resolved group or submitted slots unavailable')
                 continue
+            if row.get('request_id') is None:
+                unknown.append(f'sample {index}: captured row request unavailable')
+                continue
             if (group.get('request_ids') != work.get('request_ids')
+                    or group.get('request_ids') != [row['request_id']]
                     or group.get('global_slot_indices') != work['slot_ids']):
                 failures.append(f'sample {index}: resolved group differs from submitted request/slots')
     if not any(r.get('phase') == 'decode' for q, _ in samples for r in q.get('rows', [])):

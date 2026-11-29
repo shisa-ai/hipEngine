@@ -5,8 +5,12 @@ from audit.hipaudit.perflint.quality_report import _submitted_work
 def test_resolved_group_matches_actual_submitted_slots():
     from audit.hipaudit.perflint.quality_report import _resolved_groups
     group = {'request_ids': [7], 'global_slot_indices': [2]}
-    samples = [({'rows': [{'phase': 'decode', 'execution_manifest': {'physical_group': group}}],
+    samples = [({'rows': [{'phase': 'decode', 'request_id': 7, 'execution_manifest': {'physical_group': group}}],
                  'publications': [{'submitted_work': {'request_ids': [7], 'slot_ids': [2]}}]}, None)]
+    assert _resolved_groups(samples)['status'] == 'passed'
+    samples[0][0]['rows'][0]['request_id'] = 8
+    assert _resolved_groups(samples)['status'] == 'failed'
+    samples[0][0]['rows'][0]['request_id'] = 7
     assert _resolved_groups(samples)['status'] == 'passed'
     group['global_slot_indices'] = [0]
     assert _resolved_groups(samples)['status'] == 'failed'
