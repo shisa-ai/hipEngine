@@ -77,6 +77,41 @@ def test_replay_existing_gate_without_trusting_stored_pass(tmp_path):
     assert not result["evaluation"]["control_semantics"]["passed"]
 
 
+def test_real_evaluator_schedule_reaches_closeout_without_profile_promotion(tmp_path):
+    from scripts.execution_profile_gguf_control_smoke import _write_capture_provenance
+    from audit.hipaudit.perflint.closeout import closeout_report
+    from audit.tests.test_unit_perflint_census import run_record
+    packet = packet_fixture(tmp_path)
+    run = run_record()
+    run['builds'] = [{'output_sha256': {'binary': 'fixture'}}]
+    receipt_path = _write_capture_provenance(
+        tmp_path, source_before=run['source'], source_after=run['source'],
+        model={'fingerprint': run['scenario']['model']}, builds=run['builds'],
+        backend='fixture', target_arch='fixture',
+        capture_paths=[tmp_path / f'{name}.json' for name in ('strict', 'candidate', 'repeat', 'isolation')])
+    # This fixture explicitly models a public producer; it is not a GPU run.
+    receipt = json.loads(receipt_path.read_text())
+    receipt['entry_point'] = run['scenario']['entry_point']
+    receipt_path.write_text(json.dumps(receipt))
+    payload = json.loads(packet.read_text())
+    payload['capture_provenance'] = receipt_path.name
+    packet.write_text(json.dumps(payload))
+    replay = replay_evaluator(packet, root=ROOT)
+    assert replay['evaluation']['decision']['status'] == 'passed'
+    quality = {'census_binding': {'status': 'observed'}, 'observed_schedules': [[
+        {'phase': 'prefill', 'request_id': 'request', 'input_token_id': 2, 'position': 1, 'context_length': 2},
+        {'phase': 'decode', 'request_id': 'request', 'input_token_id': 0, 'position': 2, 'context_length': 3}]]}
+    report = closeout_report(run, replay=replay, quality=quality)
+    checks = {c['name']: c for c in report['checks']}
+    assert checks['profile_public_schedule_match']['status'] == 'observed'
+    assert checks['evaluation_to_measurement_binding']['status'] == 'unknown'
+    assert 'producer controls are not recorded as observed' in checks['evaluation_to_measurement_binding']['evidence']['reasons']
+    assert not report['eligible_for_performance_claim']
+    quality['observed_schedules'][0][1]['input_token_id'] = 3
+    report = closeout_report(run, replay=replay, quality=quality)
+    assert next(c for c in report['checks'] if c['name'] == 'profile_public_schedule_match')['status'] == 'unknown'
+
+
 def test_replay_checks_producer_receipt_without_promoting_smoke(tmp_path):
     from scripts.execution_profile_gguf_control_smoke import _write_capture_provenance
     packet = packet_fixture(tmp_path)
