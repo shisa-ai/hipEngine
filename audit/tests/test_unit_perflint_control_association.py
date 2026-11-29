@@ -13,6 +13,12 @@ def test_complete_partial_mismatched_and_missing_controls():
     observed = [[record]]
     assert associate_controls(observed, [[dict(record)]])['status'] == 'matched'
     changed = dict(record, kv_base_offset=8)
+    assert associate_controls([[record], [changed]], [[changed], [record]],
+                              observed_logits=['a', 'b'], scored_logits=['a', 'b'])['status'] == 'mismatch'
+    assert associate_controls([[record], [changed]], [[changed], [record]],
+                              observed_logits=['a', 'b'], scored_logits=['b', 'a'])['status'] == 'matched'
+    assert associate_controls(observed, [[record]],
+                              observed_logits=[None], scored_logits=['a'])['status'] == 'unknown'
     assert associate_controls(observed, [[changed]])['status'] == 'mismatch'
     partial = dict(record)
     partial.pop('rng_counter')

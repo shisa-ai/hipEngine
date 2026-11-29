@@ -254,7 +254,7 @@ def test_control_match_requires_evaluator_schedule_and_logits_binding():
     report = closeout_report(run_record(), quality=quality, replay=replay)
     check = next(c for c in report['checks'] if c['name'] == 'profile_public_controls_match')
     assert check['status'] == 'unknown'
-    assert check['evidence']['status'] == 'matched'
+    assert check['evidence']['status'] == 'unknown'  # No per-sample logits association.
 
 
 def test_complete_control_match_is_reachable_but_not_full_profile_acceptance():

@@ -2,7 +2,7 @@
 from dataclasses import asdict
 
 
-def associate_controls(observed, scored):
+def associate_controls(observed, scored, *, observed_logits=None, scored_logits=None):
     from hipengine.benchmark.execution_profiles import ControlRecord
 
     def normalize(samples):
@@ -24,6 +24,14 @@ def associate_controls(observed, scored):
         left, right = normalize(observed), normalize(scored)
     except (TypeError, ValueError, KeyError) as exc:
         return {'status': 'unknown', 'reason': str(exc), 'scope': scope}
+    if observed_logits is not None or scored_logits is not None:
+        if (not isinstance(observed_logits, list) or not isinstance(scored_logits, list)
+                or len(observed_logits) != len(left) or len(scored_logits) != len(right)
+                or any(not isinstance(value, str) or not value
+                       for value in [*observed_logits, *scored_logits])):
+            return {'status': 'unknown', 'reason': 'control/logits pairs unavailable', 'scope': scope}
+        left = list(zip(left, observed_logits))
+        right = list(zip(right, scored_logits))
     remaining = list(right)
     for rows in left:
         if rows not in remaining:

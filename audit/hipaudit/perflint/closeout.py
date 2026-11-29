@@ -72,7 +72,10 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         repeats = (replay or {}).get('capture_inputs', {}).get('repeat_capture', [])
         from .control_association import associate_controls
         controls = associate_controls(quality.get('observed_controls'),
-                                      [ref.get('controls') for ref in [*refs, *repeats]])
+                                      [ref.get('controls') for ref in [*refs, *repeats]],
+                                      observed_logits=quality.get('observed_logits_sha256', []),
+                                      scored_logits=[ref.get('logits', {}).get('sha256')
+                                                     for ref in [*refs, *repeats]])
         scored = [signature(ref.get('control_schedule', [])) for ref in [*refs, *repeats]]
         observed = [signature(rows) for rows in schedules]
         remaining = list(scored)
