@@ -109,6 +109,24 @@ def _ownership(samples, capture):
     return {"status": "failed" if failures else "unknown" if unknown else "passed", "failures": failures, "unknown": unknown}
 
 
+def _commit_events(samples):
+    failures, unknown = [], [] if samples else ['no samples observed']
+    for index, (quality, _) in enumerate(samples):
+        events = quality.get('commit_events')
+        owners = {row.get('request_id') for row in quality.get('rows', [])}
+        if not events or not owners or None in owners:
+            unknown.append(f'sample {index}: commit calls or request owners unavailable')
+            continue
+        for ordinal, event in enumerate(events):
+            if event.get('observation_point') != 'note_execution_commit':
+                unknown.append(f'sample {index}: unknown commit observation point')
+            elif (event.get('request_id') not in owners or event.get('ordinal') != ordinal
+                  or event.get('status') != 'returned'):
+                failures.append(f'sample {index} event {ordinal}: foreign owner, invalid order or incomplete commit call')
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
+
+
 def _publications(samples, capture):
     failures, unknown = [], [] if samples else ['no samples observed']
     for index, ((quality, _), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
@@ -275,6 +293,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
             for row in sample[0]['rows']] for sample in samples],
         "host_ownership": _ownership(samples, candidate), "strict_host_ownership": _ownership(reference, strict),
         "containment_consistency": _containment(samples),
+        "commit_event_consistency": _commit_events(samples),
         "publication_consistency": _publications(samples, candidate),
         "scheduler_event_consistency": _scheduler_events(samples, candidate),
         "scheduler_append_consistency": _scheduler_appends(samples),

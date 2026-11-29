@@ -93,6 +93,24 @@ def test_scheduler_events_check_publication_and_completion():
     assert _scheduler_events(samples, capture)['status'] == 'failed'
 
 
+def test_commit_events_require_observed_calls_and_known_request():
+    from audit.hipaudit.perflint.quality_report import _commit_events
+    sample = {'rows': [{'request_id': 7}]}
+    assert _commit_events([(sample, None)])['status'] == 'unknown'
+    sample['commit_events'] = []
+    assert _commit_events([(sample, None)])['status'] == 'unknown'
+    event = {'request_id': 7, 'ordinal': 0, 'status': 'returned',
+             'observation_point': 'note_execution_commit'}
+    sample['commit_events'] = [event]
+    assert _commit_events([(sample, None)])['status'] == 'passed'
+    for key, value in [('request_id', 8), ('ordinal', 4), ('status', 'raised')]:
+        original = event[key]
+        event[key] = value
+        assert _commit_events([(sample, None)])['status'] == 'failed'
+        event[key] = original
+    assert _commit_events([(sample, None)])['complete_transaction_contract'] is False
+
+
 def test_containment_preserves_unknown_and_detects_foreign_request():
     from audit.hipaudit.perflint.quality_report import _containment
     row = {'request_id': 7, 'phase': 'prefill'}
