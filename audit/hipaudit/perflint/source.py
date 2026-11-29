@@ -132,6 +132,15 @@ def analyze_source(text, path):
         compute = resolved in NATIVE or (resolved.startswith("hipengine.kernels.") and not leaf.startswith("build"))
         if loops and resolved.startswith(("hipengine.quant.gguf_x8.repack_gguf_", "hipengine.quant.gguf_t16.repack_gguf_")):
             rules.append(("PERF010", "Weight repacking inside a compute loop; inspect input generations and invalidation before assuming redundant work."))
+        if resolved in {'numpy.argmax', 'numpy.argsort', 'numpy.argpartition'}:
+            for argument in call.args:
+                if not isinstance(argument, ast.Call):
+                    continue
+                arg_root, _, arg_suffix = _name(argument.func).partition('.')
+                arg_name = local_aliases.get(arg_root, arg_root) + ('.' + arg_suffix if arg_suffix else '')
+                if arg_name == 'hipengine.core.memory.copy_device_to_host':
+                    rules.append(('PERF020', 'Host selection directly consumes device readback; inspect sampling/routing semantics and existing device implementations.'))
+                    break
         if loops and compute:
             rules.append(("PERF003", "Compute invocation inside a Python loop; check independent rows/tokens versus required sequencing."))
         if resolved in COPY or leaf in {"cpu", "numpy", "item"}:

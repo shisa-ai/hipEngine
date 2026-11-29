@@ -56,6 +56,16 @@ def test_architecture_literal_branch_repair_and_backend_controls():
     assert not analyze_source('ARCH_HELP = "hip_gfx1151"', 'hipengine/runtime/example.py')['findings']
 
 
+def test_host_selection_on_direct_readback_repair_and_controls():
+    imports = 'import numpy as np\nfrom hipengine.core.memory import copy_device_to_host as readback\n'
+    bad = imports + 'def decode(logits):\n return np.argmax(readback(logits))\n'
+    assert 'PERF020' in ids(bad)
+    assert 'PERF020' not in ids('def decode(logits):\n return device_sampler(logits)\n')
+    assert 'PERF020' not in ids(imports + 'def cpu_reference(logits):\n return np.argmax(readback(logits))\n')
+    assert 'PERF020' not in ids(imports + 'def decode(metadata):\n return np.argmax(metadata)\n')
+    assert 'PERF020' not in ids(imports + 'def decode(logits, readback):\n return np.argmax(readback(logits))\n')
+
+
 def test_sync_in_loop_not_final_readiness():
     assert "PERF007" in ids("def decode(rows):\n for row in rows:\n  runtime.device_synchronize()\n")
     assert "PERF007" not in ids("def decode(rows):\n runtime.device_synchronize()\n")
