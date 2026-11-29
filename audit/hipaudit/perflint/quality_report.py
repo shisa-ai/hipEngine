@@ -191,6 +191,9 @@ def _resolved_groups(samples):
                     or group.get('request_ids') != [row['request_id']]
                     or group.get('global_slot_indices') != work['slot_ids']):
                 failures.append(f'sample {index}: resolved group differs from submitted request/slots')
+            if (row.get('physical_slot') is not None
+                    and group.get('global_slot_indices') != [row['physical_slot']]):
+                failures.append(f'sample {index}: captured physical slot differs from published mapping')
     if not any(r.get('phase') == 'decode' for q, _ in samples for r in q.get('rows', [])):
         unknown.append('no decode rows observed')
     return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',

@@ -27,6 +27,10 @@ def test_resolved_group_matches_actual_submitted_slots():
                  'publications': [{'execution_manifest': {'physical_group': group},
                                    'submitted_work': {'request_ids': [7], 'slot_ids': [2]}}]}, None)]
     assert _resolved_groups(samples)['status'] == 'passed'
+    samples[0][0]['rows'][0]['physical_slot'] = 3
+    assert _resolved_groups(samples)['status'] == 'failed'
+    samples[0][0]['rows'][0]['physical_slot'] = 2
+    assert _resolved_groups(samples)['status'] == 'passed'
     samples[0][0]['rows'][0]['request_id'] = 8
     assert _resolved_groups(samples)['status'] == 'failed'
     samples[0][0]['rows'][0]['request_id'] = 7
