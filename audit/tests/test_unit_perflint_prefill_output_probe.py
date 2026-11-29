@@ -1,0 +1,40 @@
+"""Output row order follows the slab's explicit sampled-slot order."""
+from audit.hipaudit.perflint.prefill_output_probe import capture_prefill_outputs
+
+
+def test_output_subset_order_and_restoration():
+    class Session:
+        def _prefill_batch_native_single_slab(self, prompts, *, sessions=None,
+                sample_output=True, _sample_output_slot_indices=None):
+            self._verify_logits_buf = 'buffer'
+            return 'result'
+    owner, first, second = Session(), Session(), Session()
+    original = Session._prefill_batch_native_single_slab
+    with capture_prefill_outputs(Session) as records:
+        assert owner._prefill_batch_native_single_slab([[1], [2]],
+            sessions=(first, second), _sample_output_slot_indices=(1, 0)) == 'result'
+        assert records[-1]['output_slot_indices'] == (1, 0)
+        assert records[-1]['sessions'] == (first, second)
+        assert records[-1]['logits_buffer'] == 'buffer'
+        owner._prefill_batch_native_single_slab([[1]], sample_output=False)
+        assert records[-1]['output_slot_indices'] == ()
+    assert Session._prefill_batch_native_single_slab is original
+
+
+def test_default_single_session_and_exception_restore():
+    class Session:
+        def _prefill_batch_native_single_slab(self, prompts, *, sessions=None,
+                sample_output=True, _sample_output_slot_indices=None):
+            if not prompts:
+                raise ValueError('empty')
+    owner = Session()
+    original = Session._prefill_batch_native_single_slab
+    import pytest
+    with pytest.raises(ValueError):
+        with capture_prefill_outputs(Session) as records:
+            owner._prefill_batch_native_single_slab([[1]])
+            assert records[0]['sessions'] == (owner,)
+            assert records[0]['output_slot_indices'] == (0,)
+            owner._prefill_batch_native_single_slab([])
+    assert len(records) == 1
+    assert Session._prefill_batch_native_single_slab is original
