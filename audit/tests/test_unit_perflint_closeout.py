@@ -24,6 +24,20 @@ def test_incomplete_work_is_invalid_and_impact_gaps_are_visible():
     assert tests["status"] == "unknown" and tests["evidence"]["unresolved"]
 
 
+def test_bound_smoke_is_not_full_profile_pass():
+    quality = {'census_binding': {'status': 'observed'},
+               'numerical': {'hard_gates_passed': True},
+               'host_ownership': {'status': 'passed'}}
+    report = closeout_report(run_record(), quality=quality)
+    checks = {c['name']: c['status'] for c in report['checks']}
+    assert checks['public_numerical_smoke'] == 'passed'
+    assert checks['independent_profile_evaluation'] == 'unknown'
+    assert not report['eligible_for_measured_best']
+    quality['census_binding']['status'] = 'unknown'
+    report = closeout_report(run_record(), quality=quality)
+    assert next(c for c in report['checks'] if c['name'] == 'public_numerical_smoke')['status'] == 'unknown'
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"

@@ -126,6 +126,8 @@ def main(argv=None):
     closeout.add_argument("--packet", type=Path, help="raw evaluator input packet; never a stored PASS")
     closeout.add_argument("--root", type=Path, default=Path.cwd())
     closeout.add_argument("--scorer-base", default="HEAD")
+    closeout.add_argument("--quality-strict", type=Path, help="raw strict diagnostic capture; paired with --quality-candidate")
+    closeout.add_argument("--quality-candidate", type=Path, help="raw candidate diagnostic capture, replayed rather than trusting a stored verdict")
     traffic = sub.add_parser("traffic", help="estimate declared operation traffic; never infer DRAM from logical bytes")
     traffic.add_argument("--input", type=Path, required=True, help="operation descriptor JSON")
     traffic.add_argument("--run", type=Path, help="optional retained phase observations shown separately")
@@ -204,11 +206,19 @@ def main(argv=None):
                 from .closeout import closeout_report
                 from .checks import replay_checks
                 run = json.loads(args.run.read_text())
+                quality = None
+                if bool(args.quality_strict) != bool(args.quality_candidate):
+                    raise ValueError("--quality-strict and --quality-candidate must be supplied together")
+                if args.quality_candidate:
+                    from .quality_report import compare_quality
+                    from .report import bind_quality_capture
+                    quality = compare_quality(args.quality_strict, args.quality_candidate, root=args.root, base=args.scorer_base)
+                    quality["census_binding"] = bind_quality_capture(run, json.loads(args.quality_candidate.read_text()))
                 impact = json.loads(args.impact.read_text()) if args.impact else None
                 tests = replay_checks(args.test_results, root=args.root, source=run["source"], impact=impact) if args.test_results else None
                 payload = closeout_report(run, replay=replay,
                     baseline=json.loads(args.base.read_text()) if args.base else None,
-                    impact=impact, test_execution=tests)
+                    impact=impact, test_execution=tests, quality=quality)
         elif args.action == "traffic":
             from .traffic import traffic_report
             payload = traffic_report(json.loads(args.input.read_text()), json.loads(args.run.read_text()) if args.run else None)

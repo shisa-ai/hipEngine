@@ -5,7 +5,7 @@ from .records import compare_runs, measurement_validity, validate_run
 from .rules import finding
 
 
-def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execution=None):
+def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execution=None, quality=None):
     validate_run(run)
     checks, findings = [], list(run.get("findings", []))
     def check(name, status, evidence):
@@ -37,6 +37,16 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     # data, shape, source/build or row ownership binding to this timing capture.
     check("evaluation_to_measurement_binding", "unknown",
           "Separate profile captures are not yet bound to this public census's model/source/build/shape. Numerical results remain separate.")
+    if quality is not None:
+        binding = quality.get("census_binding", {})
+        check("public_diagnostic_binding", binding.get("status", "unknown"), binding)
+        bound = binding.get("status") == "observed"
+        numerical = quality.get("numerical")
+        check("public_numerical_smoke", ("passed" if numerical["hard_gates_passed"] else "failed")
+              if bound and numerical else "unknown", numerical)
+        for field in ("host_ownership", "device_span_consistency"):
+            result = quality.get(field, {})
+            check(field, result.get("status", "unknown") if bound else "unknown", result)
     if test_execution is not None:
         check("owning_tests", test_execution["verdict"], test_execution)
         findings.extend(test_execution["impact"].get("findings", []))
