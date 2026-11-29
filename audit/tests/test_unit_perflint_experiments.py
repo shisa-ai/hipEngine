@@ -9,7 +9,8 @@ from audit.tests.test_unit_perflint_census import run_record
 def attempt(name):
     run = run_record()
     run.update(run_id=name, builds=[{'output_sha256': {'binary': 'abc'}}],
-               source_changed_during_capture=False, work_valid=False)
+               source_changed_during_capture=False, work_valid=False,
+               variant_manifest={'variant': 'candidate'})
     run['workload_identity'] = {'prompt_sha256': 'prompt', 'decode_tokens': 4,
                                'repetitions': 2, 'prefix_cache': 'off'}
     return {'hypothesis': 'reuse stable input', 'run': run}
@@ -36,7 +37,7 @@ def test_repeated_failure_and_repaired_control():
     assert not experiment_history(rows)['findings']
 
 
-@pytest.mark.parametrize('field', ['source', 'builds', 'scenario', 'environment', 'collector', 'workload_identity', 'work'])
+@pytest.mark.parametrize('field', ['source', 'builds', 'scenario', 'environment', 'collector', 'workload_identity', 'work', 'variant_manifest'])
 def test_material_change_allows_retesting(field):
     rows = [attempt('a'), attempt('b')]
     if field == 'builds':
@@ -52,11 +53,16 @@ def test_unknown_identity_duplicate_receipt_and_new_hypothesis_controls():
     rows = [attempt('a'), attempt('b')]
     rows[1]['hypothesis'] = 'different mechanism'
     assert not experiment_history(rows)['findings']
-    for field in ('builds', 'workload_identity'):
+    for field in ('builds', 'workload_identity', 'variant_manifest'):
         rows = [attempt('a'), attempt('b')]
         for row in rows:
             row['run'].pop(field)
         result = experiment_history(rows)
         assert not result['findings'] and len(result['unknown']) == 2
+    rows = [attempt('a'), attempt('b')]
+    for row in rows:
+        row['run']['builds'] = [{'output_sha256': {}}]
+    result = experiment_history(rows)
+    assert not result['findings'] and len(result['unknown']) == 2
     row = attempt('a')
     assert not experiment_history([row, copy.deepcopy(row)])['findings']

@@ -16,7 +16,7 @@ def experiment_history(attempts):
         if not isinstance(hypothesis, str) or not hypothesis.strip():
             raise ValueError('each attempt needs a nonempty hypothesis')
         identity = {key: run.get(key) for key in (
-            'source', 'builds', 'environment', 'collector', 'scenario', 'work', 'workload_identity')}
+            'source', 'builds', 'environment', 'collector', 'scenario', 'work', 'workload_identity', 'variant_manifest')}
         identity['hypothesis'] = hypothesis
         missing = [key for key, value in identity.items() if not value]
         if (run.get('source_changed_during_capture') is not False
@@ -25,6 +25,13 @@ def experiment_history(attempts):
                 or not all((run.get('workload_identity') or {}).get(k) is not None
                            for k in ('prompt_sha256', 'decode_tokens', 'repetitions', 'prefix_cache'))):
             missing.append('stable complete experiment identity')
+        builds = run.get('builds')
+        if (not isinstance(builds, list) or not builds
+                or any(not isinstance(b, dict) or not isinstance(b.get('output_sha256'), dict)
+                       or not b['output_sha256']
+                       or not all(isinstance(v, str) and v for v in b['output_sha256'].values())
+                       for b in builds)):
+            missing.append('loaded build output hashes')
         if missing:
             unknown.append({'run_id': run['run_id'], 'missing': missing})
             continue
