@@ -53,7 +53,7 @@ CATALOG = {
     "PERF019": {"name": "scratch-clear-amplification", "requires": ["memory.cleared_bytes", "required_clear_bytes", "buffer_update_identity"],
                 "next_action": "Verify the tagged scratch lifetime and required clear extent before narrowing writes; do not remove security or initialization clears.",
                 "exceptions": ["security clear", "required initialization", "unknown scratch lifetime"]},
-    "PERF020": {"name": "host-selection-readback", "requires": ["host_selection", "direct_device_readback"],
+    "PERF020": {"name": "host-selection-readback", "requires": ["host_selection", "named_array_device_readback"],
                 "next_action": "Trace tensor size/role and verify sampling or routing semantics before comparing an existing device implementation.",
                 "exceptions": ["CPU reference", "required host result", "small control metadata", "diagnostics"]},
     "PERF021": {"name": "resource-lifetime-growth", "requires": ["repeated_create_use_close", "tracked_live_bytes"],

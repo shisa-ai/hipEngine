@@ -132,15 +132,33 @@ def analyze_source(text, path):
         compute = resolved in NATIVE or (resolved.startswith("hipengine.kernels.") and not leaf.startswith("build"))
         if loops and resolved.startswith(("hipengine.quant.gguf_x8.repack_gguf_", "hipengine.quant.gguf_t16.repack_gguf_")):
             rules.append(("PERF010", "Weight repacking inside a compute loop; inspect input generations and invalidation before assuming redundant work."))
-        if resolved in {'numpy.argmax', 'numpy.argsort', 'numpy.argpartition'}:
-            for argument in call.args:
-                if not isinstance(argument, ast.Call):
-                    continue
-                arg_root, _, arg_suffix = _name(argument.func).partition('.')
-                arg_name = local_aliases.get(arg_root, arg_root) + ('.' + arg_suffix if arg_suffix else '')
-                if arg_name == 'hipengine.core.memory.copy_device_to_host':
-                    rules.append(('PERF020', 'Host selection directly consumes device readback; inspect sampling/routing semantics and existing device implementations.'))
+        if resolved in {'numpy.argmax', 'numpy.argsort', 'numpy.argpartition'} and call.args and isinstance(call.args[0], ast.Name):
+            host = call.args[0].id
+            copied = False
+            def resolve_expr(expr):
+                key, _, tail = _name(expr).partition('.')
+                return local_aliases.get(key, key) + ('.' + tail if tail else '')
+            # Only straight-line statements: branches and aliases need dataflow
+            # analysis rather than an inferred buffer association.
+            for stmt in fn.body:
+                if stmt.lineno >= call.lineno:
                     break
+                if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == host
+                       for n in ast.walk(stmt)):
+                    copied = False
+                if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                    continue
+                copy_call = stmt.value
+                if resolve_expr(copy_call.func) != 'hipengine.core.memory.copy_device_to_host' or len(copy_call.args) < 2:
+                    continue
+                pointer = copy_call.args[0]
+                if (isinstance(pointer, ast.Call)
+                        and resolve_expr(pointer.func) == 'hipengine.core.memory.host_array_ptr'
+                        and len(pointer.args) == 1 and isinstance(pointer.args[0], ast.Name)
+                        and pointer.args[0].id == host):
+                    copied = True
+            if copied:
+                rules.append(('PERF020', 'Host selection follows device readback into the same named array; inspect sampling/routing semantics and existing device implementations.'))
         if loops and compute:
             rules.append(("PERF003", "Compute invocation inside a Python loop; check independent rows/tokens versus required sequencing."))
         if resolved in COPY or leaf in {"cpu", "numpy", "item"}:
