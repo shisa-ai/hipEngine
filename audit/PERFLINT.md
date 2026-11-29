@@ -41,6 +41,10 @@ arithmetic contracts are not resolved. Literal loops of at most 32 iterations
 are omitted as a noise control, not a hardware limit. Dynamic loop extents remain
 unknown; tiny runtime loops and strict ordered reductions may be legitimate.
 Parse errors are unknown coverage, not clean results.
+PERF010 flags known GGUF weight repackers inside compute loops as source clues;
+it does not infer invariant inputs. Its observation rule requires repeated
+`packing.executions` with role `invariant` and a shared generation identity in
+`correlation`. The public capture does not collect that metric automatically.
 
 Analysis commands support `--format text|json` and `--output`. Counts belong to
 the batch and measured owner window. Scaling normalizes by logical steps and
@@ -155,7 +159,9 @@ coverage labels; matching hashes do not establish producer authenticity or a
 complete profile contract.
 
 `closeout` combines a phase report with optional parent, impact, and raw evaluator
-inputs. It reruns the evaluator rather than trusting an earlier report. Completed
+inputs. It reruns the evaluator rather than trusting an earlier report.
+Missing or incompatible parents produce a PERF015 advisory, not an invalid-work
+verdict; a compatible parent alone does not establish the strongest baseline. Completed
 analysis, including a rejected numerical candidate, exits `0`; a scorer crash or
 malformed packet exits `2`. Missing raw data remains unavailable. Supplied task
 verdicts and expected controls still require independent provenance review.
@@ -227,10 +233,18 @@ historical code. Missing objects remain unavailable. This verifies source
 identity, not historical GPU results, incident rates or agent attribution.
 
 `audit/fixtures/perflint/replay.json` contains known bad, repaired and legitimate
-source controls. Run it with
-`.venv/bin/python -m pytest audit/tests/test_unit_perflint_replay.py`.
-These fixtures test detector behavior; they do not measure agent productivity
-or performance on unseen tasks.
+source controls. Run the corpus through the local interface:
+
+```bash
+python3 audit/audit.py perflint replay --input audit/fixtures/perflint/replay.json \
+  --output /tmp/perflint-replay.json
+```
+
+The report records the corpus hash, per-case mismatches, true positives, false
+positives and misses. Source is parsed, not executed. A malformed corpus exits
+`2`; a completed replay exits `0` even when its report status is `failed`.
+Parser errors cannot count as matching negative controls. These fixtures test
+detector behavior; they do not measure agent productivity or unseen-task results.
 
 ## Capture a real route
 
