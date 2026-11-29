@@ -56,6 +56,14 @@ def test_quadratic_relocation_repair_and_attention_control():
     result = scaling(runs, axis='context_length', metric=metric)
     assert [f['rule_id'] for f in result['findings']] == ['PERF024']
     for run in runs:
+        run['observations'][0]['role'] = 'required_compaction'
+    assert not scaling(runs, axis='context_length', metric=metric)['findings']
+    for run in runs:
+        run['observations'][0].pop('role')
+    runs[-1]['work']['input_positions'] = 4
+    assert not scaling(runs, axis='context_length', metric=metric)['findings']
+    runs[-1]['work']['input_positions'] = 2
+    for run in runs:
         run['observations'][0]['value'] = 64
     assert not scaling(runs, axis='context_length', metric=metric)['findings']
     for run in runs:

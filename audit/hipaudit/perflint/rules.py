@@ -180,6 +180,8 @@ def scaling(runs, axis="batch_width", metric="native.compute_entries"):
         findings.append(finding("PERF018", "Prefill submissions/dispatches grow with input length; inspect token loops versus necessary tiles and groups.", points, confidence="heuristic"))
     if (not reasons and axis == 'context_length' and metric == 'kv.relocation_bytes'
             and len(points) >= 3 and all(s[2] == 'bytes' for s in signatures)
+            and not any(o.get('role') in {'required_compaction', 'required_relocation', 'storage_policy_change'}
+                        for r in runs for o in r['observations'] if o['metric'] == metric)
             and all(r['work'].get('input_positions') and r['work'].get('logical_steps')
                     and r['work']['input_positions'] / r['work']['logical_steps'] ==
                     runs[0]['work']['input_positions'] / runs[0]['work']['logical_steps'] for r in runs)
