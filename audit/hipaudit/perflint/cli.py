@@ -65,6 +65,8 @@ def emit(payload, args):
             print(f"  Independent profile verdict: {payload['evaluation']['decision']['status']}")
         for action in payload.get("next_actions", []): print(f"  Next: {action}")
         for finding in payload.get("findings", []):
+            if finding.get("disposition") == "reviewed_tradeoff":
+                continue
             if finding.get("location"): print(f"  Location: {finding['location']}")
             print(f"  {finding['rule_id']} {finding['confidence']}: {finding['message']}")
             print(f"    Next: {finding['next_action']}")
@@ -146,6 +148,7 @@ def main(argv=None):
     report.add_argument("--capture", type=Path, required=True)
     report.add_argument("--trace-dir", type=Path, required=True)
     report.add_argument("--phase", choices=("prefill", "decode"), required=True)
+    report.add_argument("--dispositions", type=Path, help="exact-scope reviewed tradeoffs; JSON retains findings")
     history = sub.add_parser("history", help="verify curated historical source references from local Git; no checkout, fetch or code execution")
     history.add_argument("--root", type=Path, default=Path.cwd())
     history.add_argument("--catalog", type=Path, default=Path(__file__).resolve().parents[2] / "fixtures/perflint/history-seeds.json")
@@ -236,6 +239,9 @@ def main(argv=None):
             payload = collect_trace(args.input, args.marker)
         elif args.action == "report":
             payload = assemble(json.loads(args.capture.read_text()), args.trace_dir, args.phase)
+            from .dispositions import apply_dispositions
+            payload = apply_dispositions(payload, json.loads(args.dispositions.read_text())
+                                         if args.dispositions else {"schema_version": 1, "entries": []})
         elif args.action == "history":
             from .history import verify_history
             payload = verify_history(args.root, args.catalog)

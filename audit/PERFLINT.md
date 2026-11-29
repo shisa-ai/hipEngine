@@ -53,6 +53,22 @@ separate scaling series; do not mix their implementations into one sweep.
 Numerical eligibility is unknown until independently
 validated evaluator evidence is attached; a census cannot certify correctness.
 
+## Review repeated census findings
+
+`report` includes a `scope` hash on each finding. To omit a reviewed advisory
+from text output, pass `--dispositions /path/to/dispositions.json`:
+
+```json
+{"schema_version":1,"entries":[{"scope":"<copy the finding scope>","disposition":"reviewed_tradeoff","reason":"Required output readiness"}]}
+```
+
+JSON retains the finding, evidence and rationale. The scope includes rule/version,
+evidence, source/build, environment, scenario and workload identity; a change
+leaves the disposition unmatched. `unmatched_dispositions` lists stale or
+inapplicable entries. Only opportunity findings can be marked this way;
+measurement-validity checks and numerical verdicts are unchanged. This applies
+to census `report` output, not a global rule allowlist.
+
 ## Select tests and probes
 
 `preflight` uses the same Git diff selection as `diff`, or explicit repeatable

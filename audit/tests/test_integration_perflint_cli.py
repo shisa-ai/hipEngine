@@ -50,6 +50,23 @@ def test_preflight_docs_only_is_read_only_and_selects_no_gpu(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_reviewed_findings_remain_in_json_not_text(capsys):
+    from argparse import Namespace
+    from audit.hipaudit.perflint.cli import emit
+    from audit.hipaudit.perflint.dispositions import apply_dispositions, finding_scope
+    from audit.hipaudit.perflint.rules import finding
+    from audit.tests.test_unit_perflint_census import run_record
+    run = run_record()
+    run['findings'] = [finding('PERF007', 'reviewed wait', [])]
+    packet = {'schema_version': 1, 'entries': [{'scope': finding_scope(run, run['findings'][0]),
+              'disposition': 'reviewed_tradeoff', 'reason': 'output readiness'}]}
+    result = apply_dispositions(run, packet)
+    emit(result, Namespace(output=None, format='text', action='report'))
+    assert 'reviewed wait' not in capsys.readouterr().out
+    emit(result, Namespace(output=None, format='json', action='report'))
+    assert json.loads(capsys.readouterr().out)['findings'][0]['disposition_reason'] == 'output readiness'
+
+
 def test_product_import_does_not_import_audit():
     result = subprocess.run([sys.executable, "-c", "import hipengine, sys; assert not any(k == 'audit' or k.startswith('audit.') or k.startswith('hipaudit') for k in sys.modules)"],
                             cwd=ROOT, text=True, capture_output=True)
