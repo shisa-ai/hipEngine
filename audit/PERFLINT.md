@@ -412,8 +412,16 @@ Declared logical bytes are not hardware-measured DRAM traffic.
   migration, coherency traffic or DRAM reads.
 - Live allocation capacity and total allocation traffic are separate. The
   capture includes existing tracked-memory snapshots and loaded build hashes.
-- Coarse owner submissions are not compute FFI entries. FFI, build/load counts
-  and DRAM traffic remain unavailable. Intermediate roles are available only for
+- Coarse owner submissions are not compute FFI entries. FFI, successful
+  compilation counts, process-wide library loads and DRAM traffic remain unavailable.
+  Explicit capture records `build.compiler_process_attempts` and
+  `build.library_load_attempts` through module-local proxies on
+  `hipengine.core.build`, only on threads inside measured owner windows.
+  Compiler attempts include version probes; load attempts include failures.
+  Cached resolutions do not count as new loads. Other loaders and work outside
+  those thread windows are not covered. Missing fields in older captures stay
+  unknown; zeros apply only to this collector's scope. The proxies are restored
+  on exit and are not installed by normal inference or `--census-no-hooks`. Intermediate roles are available only for
   explicitly tagged diagnostic copies; untagged traffic stays unclassified.
 - Same-schedule output repeat and completed counts are smoke checks, not a
   replacement for execution-profile numerical and ownership evaluation.
