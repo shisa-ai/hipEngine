@@ -147,6 +147,21 @@ def test_cli_quality_uses_raw_references(tmp_path):
     assert report['full_profile_contract'] == 'unknown'
 
 
+def test_integrated_public_evidence_does_not_promote_partial_contracts():
+    evidence = json.loads((ROOT / 'audit/fixtures/perflint/integrated-public-gfx1151-20261129.json').read_text())
+    assert not evidence['performance_claim']
+    assert evidence['entry_point'] == 'LLM.generate_detailed'
+    for phase, report in evidence['phases'].items():
+        checks = {c['name']: c['status'] for c in report['checks']}
+        assert checks['actual_route'] == 'observed'
+        assert checks['public_diagnostic_binding'] == 'observed'
+        assert checks['prefill_argument_consistency'] == 'passed'
+        assert checks['public_numerical_smoke'] == 'passed'
+        assert checks['evaluation_to_measurement_binding'] == 'unknown'
+        assert report['measurement_validity'] == 'unknown'
+        assert not report['eligible_for_performance_claim']
+
+
 def test_retained_public_route_quality_evidence_keeps_scope_explicit():
     evidence = json.loads((ROOT / 'audit/fixtures/perflint/public-quality-gfx1151-20261129.json').read_text())
     result = evidence['evaluation']
