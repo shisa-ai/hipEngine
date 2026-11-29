@@ -106,6 +106,12 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
                 capture_inputs.setdefault(key, []).append({
                     'path': str(path), 'run_id': capture.get('run_id'),
                     'sha256': hashlib.sha256(capture_bytes).hexdigest(),
+                    'rows': capture.get('rows'),
+                    'control_schedule': [{key: control.get(key) for key in
+                        ('scenario_id', 'scenario_step', 'request_id', 'input_token_id',
+                         'position', 'context_length', 'physical_slot', 'execution_row',
+                         'physical_width', 'active')}
+                        for control in capture.get('controls', [])],
                     'logits': {'path': str(logits_path)}})
     missing = [str(p) for p in sorted(paths) if not p.is_file()]
     report = {"schema_version": 1, "kind": "perflint_evaluator_replay", "status": "unavailable",

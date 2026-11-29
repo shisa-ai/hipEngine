@@ -62,6 +62,9 @@ def test_replay_existing_gate_without_trusting_stored_pass(tmp_path):
     assert candidate_ref['path'] == str(tmp_path / 'candidate.json')
     assert candidate_ref['run_id'] == 'candidate'
     assert candidate_ref['logits']['sha256']
+    assert candidate_ref['rows'] == json.loads((tmp_path / 'candidate.json').read_text())['rows']
+    assert candidate_ref['control_schedule'][0]['input_token_id'] == 2
+    assert candidate_ref['control_schedule'][1]['position'] == 2
     assert candidate_ref['sha256'] == next(i['sha256'] for i in result['inputs']
                                            if i['path'] == candidate_ref['path'])
     candidate = tmp_path / "candidate.json"
