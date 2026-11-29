@@ -1,0 +1,3146 @@
+{
+ "captures": {
+  "16": {
+   "capture_sha256": "1be9eb45af87073d130bbea5006f6cc4946cb73627189cc02a3720d1ca1a798e",
+   "collector_mode": "trace",
+   "command": [
+    "audit/audit.py",
+    "perflint",
+    "capture",
+    "--model",
+    "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "--backend",
+    "hip_gfx1151",
+    "--concurrency",
+    "1",
+    "--decode-tokens",
+    "8",
+    "--compiler-version-file",
+    "/tmp/hipengine-perflint/hipcc-version.txt",
+    "--cache-root",
+    "/home/lhl/.cache/hipengine/build",
+    "--census-repetitions",
+    "3",
+    "--prompt-length",
+    "16",
+    "--require-cached-build",
+    "--profile",
+    "--out",
+    "/tmp/hipengine-perflint/scaling/p16.json"
+   ],
+   "decode_tokens": 8,
+   "disabled_output_equal": true,
+   "memory_after_close": {
+    "active_allocations": 0,
+    "current_allocated_bytes": 0,
+    "peak_allocated_bytes": 17411783728,
+    "peak_allocations": 1371,
+    "total_allocated_bytes": 17411783728,
+    "total_freed_bytes": 17411783728
+   },
+   "process_id": 670085,
+   "run_id": "340aeb1a-e2c7-4531-91e2-19df6d4c4cce",
+   "same_schedule_repeat_equal": true,
+   "shape": {
+    "batch_width": 1,
+    "context_length": 16
+   },
+   "timestamp": "2026-11-29T06:05:39.131376+00:00",
+   "warmup_runs": 1,
+   "work_valid": true
+  },
+  "192": {
+   "capture_sha256": "a99bad09d27641c21edf642e83430a916b69080f87a6205cf7d82e5b8e305651",
+   "collector_mode": "trace",
+   "command": [
+    "audit/audit.py",
+    "perflint",
+    "capture",
+    "--model",
+    "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "--backend",
+    "hip_gfx1151",
+    "--concurrency",
+    "1",
+    "--decode-tokens",
+    "8",
+    "--compiler-version-file",
+    "/tmp/hipengine-perflint/hipcc-version.txt",
+    "--cache-root",
+    "/home/lhl/.cache/hipengine/build",
+    "--census-repetitions",
+    "3",
+    "--prompt-length",
+    "192",
+    "--require-cached-build",
+    "--profile",
+    "--out",
+    "/tmp/hipengine-perflint/scaling/p192.json"
+   ],
+   "decode_tokens": 8,
+   "disabled_output_equal": true,
+   "memory_after_close": {
+    "active_allocations": 0,
+    "current_allocated_bytes": 0,
+    "peak_allocated_bytes": 17411783728,
+    "peak_allocations": 1371,
+    "total_allocated_bytes": 17411783728,
+    "total_freed_bytes": 17411783728
+   },
+   "process_id": 673000,
+   "run_id": "435ab284-d613-4e93-b9c3-7815077ad795",
+   "same_schedule_repeat_equal": true,
+   "shape": {
+    "batch_width": 1,
+    "context_length": 192
+   },
+   "timestamp": "2026-11-29T06:08:14.605793+00:00",
+   "warmup_runs": 1,
+   "work_valid": true
+  },
+  "65": {
+   "capture_sha256": "adfd7149dd092102f5d51165c5cbd96a65a46152607ea3ab2733350c2cda94a9",
+   "collector_mode": "trace",
+   "command": [
+    "audit/audit.py",
+    "perflint",
+    "capture",
+    "--model",
+    "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "--backend",
+    "hip_gfx1151",
+    "--concurrency",
+    "1",
+    "--decode-tokens",
+    "8",
+    "--compiler-version-file",
+    "/tmp/hipengine-perflint/hipcc-version.txt",
+    "--cache-root",
+    "/home/lhl/.cache/hipengine/build",
+    "--census-repetitions",
+    "3",
+    "--prompt-length",
+    "65",
+    "--require-cached-build",
+    "--profile",
+    "--out",
+    "/tmp/hipengine-perflint/scaling/p65.json"
+   ],
+   "decode_tokens": 8,
+   "disabled_output_equal": true,
+   "memory_after_close": {
+    "active_allocations": 0,
+    "current_allocated_bytes": 0,
+    "peak_allocated_bytes": 17411783728,
+    "peak_allocations": 1371,
+    "total_allocated_bytes": 17411783728,
+    "total_freed_bytes": 17411783728
+   },
+   "process_id": 671574,
+   "run_id": "54ca632d-ed33-473b-b188-33696001bdda",
+   "same_schedule_repeat_equal": true,
+   "shape": {
+    "batch_width": 1,
+    "context_length": 65
+   },
+   "timestamp": "2026-11-29T06:06:56.341952+00:00",
+   "warmup_runs": 1,
+   "work_valid": true
+  }
+ },
+ "common": {
+  "builds": [
+   {
+    "cache_key": "3837db24bc38fa2161c19746a448fc9f6e6e53930f6c220d618d6acff16d07d5",
+    "family": "cast",
+    "output_sha256": {
+     "cast.so": "48c2daa6f3f01ef4799ca3061714d03e16911fad8f7e8272d4df79e2b69fa7f5"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/cast-3837db24bc38fa21/manifest.txt",
+    "profile": "decode",
+    "sha256": "1a7010305cca1eb7e0bbec295fd7069c95ee546c9460969a849db97784dbf02f",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "fb33008273133e4dfb233f4a5b4a546d2102e65f41522d213185fbb75427164f",
+    "family": "gguf_iq4_q4_pair",
+    "output_sha256": {
+     "gguf_iq4_q4_pair.so": "35a044e633a8f01bdbfa946bd8c9cf4d406993f9e33cbd74d00f6ecc41ec34fd"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_iq4_q4_pair-fb33008273133e4d/manifest.txt",
+    "profile": "decode",
+    "sha256": "ce6fd0501c599ea331f43908b7db79bff1e7a90a3bbd51c54301babc0788ef66",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "f4c3409475bd1e2cd7eff6d0a22bfc337504a915fc6ddf5c63e8859d4e5fad61",
+    "family": "gguf_iq_dense",
+    "output_sha256": {
+     "gguf_iq_dense.so": "55fb1403c42ad6cb3636574096845a2d5130535987e0bf48eecbbbdc8c227565"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_iq_dense-f4c3409475bd1e2c/manifest.txt",
+    "profile": "decode",
+    "sha256": "3065b55053ba49a4987f0078e27659d6a93357f97e5543aac40802850933c3b9",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "08a73d808acfcb11818c46b704d05c4947dbaaf68febe755cae2d0ab75463d99",
+    "family": "gguf_iq_wmma_prefill",
+    "output_sha256": {
+     "gguf_iq_wmma_prefill.so": "ee1c1658d4ace5a2d63f3471c47fa91b49b28fc383540931d7f136fcd3c6e5cb"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_iq_wmma_prefill-08a73d808acfcb11/manifest.txt",
+    "profile": "prefill",
+    "sha256": "d08474ea7d696f01f191697a87a90a78beb62763dbd3505673607591392f1be2",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "08b65006260598b9007529b4aeaa357c89e4de6d3a2860e5f4e5280e40861b70",
+    "family": "gguf_k_t16_selected_prefill",
+    "output_sha256": {
+     "gguf_k_t16_selected_prefill.so": "03cbde32fbe0904f0b2398cf8b974457c5f9d0eb70a40a359234c5f6f92197cb"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_k_t16_selected_prefill-08b65006260598b9/manifest.txt",
+    "profile": "prefill",
+    "sha256": "94be57c751630ee92b46f14df2ace7b204997121bdc747de9880a9a2fdd3ce11",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "ebc9c877d2d6a0f4503c94b45b3a96f11670451ce7a6d618e69a29d13290d605",
+    "family": "gguf_ops",
+    "output_sha256": {
+     "gguf_ops.so": "320c194239408c5d4429fec246a95e265d329b34dc8abed0521b47041982e80b"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_ops-ebc9c877d2d6a0f4/manifest.txt",
+    "profile": "decode",
+    "sha256": "975e20b5c88011d2049d14e0892b1ea30e94933a8345aeda749b1bb4efc71bc5",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "8c83f05ff0e8657e5e704552075e008dfaee8967c55883420014254a8e2d8baf",
+    "family": "gguf_q6_k_embedding",
+    "output_sha256": {
+     "gguf_q6_k_embedding.so": "91491ce3a2442a61cf56ffa7a4086eb3eb641e58e3ed5107065c9d776866ceae"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_q6_k_embedding-8c83f05ff0e8657e/manifest.txt",
+    "profile": "decode",
+    "sha256": "072be6c87a79dba6ae3c74681ba699b8f0de816526fd4f9d34599500fe5012f0",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "ec9269d31243589457a8fcfe7b8d1efc282f58437c11f5e932ffc998f886e14e",
+    "family": "gguf_q6_k_t16_gemv",
+    "output_sha256": {
+     "gguf_q6_k_t16_gemv.so": "6b93db67a541e0cc581d17af70d9f69a773f8d610b6e8df2966b5085cf351c5a"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_q6_k_t16_gemv-ec9269d312435894/manifest.txt",
+    "profile": "decode",
+    "sha256": "eda9e6bbdbb24a700ef83332795426824f3eab359dc5831dc113b65728b662a7",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "db9d9b3b0d0502f6d18d6733c992673ac5bc4802c99fee53cf1f674ba173150d",
+    "family": "gguf_q8_0_t16_gemv",
+    "output_sha256": {
+     "gguf_q8_0_t16_gemv.so": "b8c534dccfc8063afec3a059f6cc8f470952bbb18ce170827db16c9f1c0396e6"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_q8_0_t16_gemv-db9d9b3b0d0502f6/manifest.txt",
+    "profile": "decode",
+    "sha256": "9a3b045c1b850941c0f952a92d3447aa32776ceef1dab111c99484bc6e5dbb00",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "28d4c8b5a23e7c235842bebc16b128c9736f06513e92c68e06c645ede3ccdb84",
+    "family": "gguf_q8_0_t16_prefill",
+    "output_sha256": {
+     "gguf_q8_0_t16_prefill.so": "23d3006af24f1a2bf8e14b14979a6d8ffea15677cfd01f7252c23ec14b27d8e6"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_q8_0_t16_prefill-28d4c8b5a23e7c23/manifest.txt",
+    "profile": "prefill",
+    "sha256": "63e4e3af975fd410bd3fff64a7994aa59022be2e514b1f29b87fd27e5fac9750",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "b233cc31b2b95b4a0fe0de547ce0d2807781c76190f46cfab087f1907b801fdf",
+    "family": "gguf_t16_selected_gemv",
+    "output_sha256": {
+     "gguf_t16_selected_gemv.so": "0dfbfa68a25bf7cc6cf137cc5b8fa581dca23e5184b77d22bf4edbaedf047977"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/gguf_t16_selected_gemv-b233cc31b2b95b4a/manifest.txt",
+    "profile": "decode",
+    "sha256": "9986d79c3a8cea92775707a3ab3162898512dd6680e0d7ed97d8f7746e986f01",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "2ab80f573de6082ad8c1d38a0a7a508a73387aa658b7697439c497442a501e84",
+    "family": "lm_head",
+    "output_sha256": {
+     "lm_head.so": "25fd6ed6571587a3deebb41b1d55f44a8781ae4ef26b453f440becba13f978f1"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/lm_head-2ab80f573de6082a/manifest.txt",
+    "profile": "decode",
+    "sha256": "b21b5ce0497c5bf87d3cf06658ecf81382511497c88556613eb1250263d5a16c",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "ad8c3304eedd4192f99f2bfdf381cca12b32729298126d46ba54263efb8ddfd6",
+    "family": "paro_silu",
+    "output_sha256": {
+     "paro_silu.so": "5f194b8c805443257010c8c3cc545c9a2e1229e1a8ad42a2be335035f6b2b348"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/paro_silu-ad8c3304eedd4192/manifest.txt",
+    "profile": "decode",
+    "sha256": "c7964bb70731fcf0c28f3ea06a09af6798d0ab2c8b0411976e79b1077f2a3af0",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "6a43309c6abc9fccb512b53ad6d54956f4fb9b96bb740ddd53deb507bae0149f",
+    "family": "qwen35_linear_attn_conv",
+    "output_sha256": {
+     "qwen35_linear_attn_conv.so": "0ebd41fd93a617404b4e5b88ee9633eda9b3ff4321f466595f37a9bf1e77bcf5"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/qwen35_linear_attn_conv-6a43309c6abc9fcc/manifest.txt",
+    "profile": "decode",
+    "sha256": "5a0f7df0d0a03362e734940fd1ce547628ab1f2a2bfab6a76015a8ffb5aab0a4",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "f4ce37df1e99ebbb0b6ed630597743e9ef766d346013a5f9190e8775d44875df",
+    "family": "qwen35_linear_attn_gdn",
+    "output_sha256": {
+     "qwen35_linear_attn_gdn.so": "34c01c15ac7bc5bdf22e2f76957a7bedb0b091e960963762159513fc21d649f9"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/qwen35_linear_attn_gdn-f4ce37df1e99ebbb/manifest.txt",
+    "profile": "decode",
+    "sha256": "0c3d22cc0a472a7169137204fe1b8e37b31428d86718adc93a069c077c552692",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "8a25ebe110d02bea1bd29c72c3126ed71d7986df455ad883851f8bf81b52817f",
+    "family": "qwen35_paged_attn_decode",
+    "output_sha256": {
+     "qwen35_paged_attn_decode.so": "76e080b679d51168d9fe6550a017b84a8bcfb02a203fa21d33384775a3c273a5"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/qwen35_paged_attn_decode-8a25ebe110d02bea/manifest.txt",
+    "profile": "decode",
+    "sha256": "fb64ad305e580b1cac5f0940c5e2e0f024cf0fd1db3271bf40b120e002c85b32",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "aa3fea21f1cf834a7ad302009b36e9641232d6f32973382ec85d7960135a5d6c",
+    "family": "qwen35_paged_kv_write",
+    "output_sha256": {
+     "qwen35_paged_kv_write.so": "9ad5a295bf5901c9af54848d2ebc14edaee9381a4b3cdcd9d7f387e182528696"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/qwen35_paged_kv_write-aa3fea21f1cf834a/manifest.txt",
+    "profile": "decode",
+    "sha256": "5ee455d51934839d05159b67163c25c503c76df21fbb92b989ffbcab1e1b3b05",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "049aac9fdab0bcda81e39d5431a3beea0dc8fe7f26136b1779137e806b39944d",
+    "family": "qwen35_rotary",
+    "output_sha256": {
+     "qwen35_rotary.so": "7dc59315e5a4ad789c61600228e6897591b97ff2928630c9a9e481fe4f05264d"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/qwen35_rotary-049aac9fdab0bcda/manifest.txt",
+    "profile": "decode",
+    "sha256": "b3994091484831e63f60331b48182067b918c87d5e96403877e92fd5af761129",
+    "target_arch": "gfx1151"
+   },
+   {
+    "cache_key": "5ea8ff1ab08e8253b865a652864f6e5d5c9b077d5b95dff42c1df4a745809b4d",
+    "family": "runtime_state",
+    "output_sha256": {
+     "runtime_state.so": "f52b49cad54d2f701b83cc82ea8f3527cee242ee264fa5811ad17c8a76cb82f9"
+    },
+    "path": "/home/lhl/.cache/hipengine/build/runtime_state-5ea8ff1ab08e8253/manifest.txt",
+    "profile": "decode",
+    "sha256": "427e650c8824a3fa39d77ddd918fd5158028dd122328ca8ac42c53565b3dffac",
+    "target_arch": "gfx1151"
+   }
+  ],
+  "environment": {
+   "arch": "gfx1151",
+   "compiler": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\n",
+   "device": "AMD Radeon 8060S Graphics",
+   "host": "gfx1151",
+   "policy": {
+    "GPU_MAX_HW_QUEUES": "2",
+    "HIPENGINE_REQUIRE_CACHED_BUILD": "1",
+    "HSA_SCRATCH_SINGLE_LIMIT": null
+   }
+  },
+  "model": {
+   "fingerprint": {
+    "algorithm": "sha256-sampled-v1",
+    "exists": true,
+    "path_type": "file",
+    "sample_offsets": [
+     0,
+     8231695824,
+     16463391648
+    ],
+    "sampled_bytes": 3145728,
+    "size_bytes": 16464440224,
+    "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+   },
+   "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+   "revision": null
+  },
+  "source": {
+   "commit": "e8b56510152db9c6ec933aa5ceaba0b5fdce1082",
+   "dirty_fingerprint": "f6e55e5705eb9520d282efa2826a92f6dca66c5d7024e643273bd7d7da4c411e",
+   "repo_state": {
+    "dirty": true,
+    "dirty_path_count": 1,
+    "dirty_paths": [
+     "audit/hipaudit/perflint/rules.py"
+    ],
+    "execution_affecting_dirty": true,
+    "execution_affecting_paths": [
+     "audit/hipaudit/perflint/rules.py",
+     "audit/tests/test_unit_perflint_scaling.py"
+    ],
+    "git_branch": "main",
+    "hipengine_commit": "e8b56510152db9c6ec933aa5ceaba0b5fdce1082",
+    "repo_root": "/home/lhl/hipEngine",
+    "staged_dirty": false,
+    "unstaged_dirty": true,
+    "untracked_count": 3,
+    "untracked_dirty": true,
+    "untracked_paths": [
+     "audit/tests/test_unit_perflint_scaling.py",
+     "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md",
+     "worklog/entries/20261129T055447.148090Z-lhl-perflint-scaling-bfd7cc.md"
+    ]
+   }
+  },
+  "variant_manifest": {
+   "backend": "hip_gfx1151",
+   "execution_profile": "production",
+   "graph_policy": "specdec2_eager_c1",
+   "kind": "hipengine_execution_profile_manifest",
+   "kv_policy": "paged_bf16",
+   "model": "qwen3_5_gguf",
+   "quant": "gguf_q4_k_m",
+   "schema_version": 1,
+   "selections": [
+    {
+     "evidence_artifact": null,
+     "layer": "gdn_chain_recurrent_rmsnorm_gate",
+     "registry_quant": "gguf_qwen35",
+     "scope": "specdec2_mtp2_target_state_rows",
+     "selected_variant": "bf16_c1_exact_state_rows_tloop",
+     "strict_fallback_variant": "bf16_c1_exact_state_rows_tloop"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-28-gfx1151-qwen38-c2-production-q4-rowtile-retained.json",
+     "layer": "linear",
+     "registry_quant": "gguf_q4_k_t16_v1",
+     "scope": "specdec2_mtp2_c2_k3_r8_q4_single",
+     "selected_variant": "dense_rowtile_bf16_bf16_out",
+     "strict_fallback_variant": "t16_wmma_prefill_smallm_bf16_bf16_out"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-28-gfx1151-qwen38-c3-production-rowtiles-retained.json",
+     "layer": "linear",
+     "registry_quant": "gguf_q4_k_t16_v1",
+     "scope": "specdec2_mtp2_c3_k1_r6_q4_single",
+     "selected_variant": "dense_rowtile_bf16_bf16_out",
+     "strict_fallback_variant": "t16_wmma_prefill_smallm_bf16_bf16_out"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-28-gfx1151-qwen38-c3-production-rowtiles-retained.json",
+     "layer": "linear",
+     "registry_quant": "gguf_q4_k_t16_v1",
+     "scope": "specdec2_mtp2_c3_k2_r9_q4_single",
+     "selected_variant": "dense_rowtile_bf16_bf16_out",
+     "strict_fallback_variant": "t16_wmma_prefill_smallm_bf16_bf16_out"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-28-gfx1151-qwen38-c3-production-rowtiles-retained.json",
+     "layer": "linear",
+     "registry_quant": "gguf_q4_k_t16_v1",
+     "scope": "specdec2_mtp2_c3_k3_r12_q4_single",
+     "selected_variant": "dense_rowtile_bf16_bf16_out",
+     "strict_fallback_variant": "t16_wmma_prefill_smallm_bf16_bf16_out"
+    },
+    {
+     "evidence_artifact": null,
+     "layer": "linear_attn_chain_conv_decode",
+     "registry_quant": "gguf_qwen35",
+     "scope": "specdec2_mtp2_c1",
+     "selected_variant": "bf16_c1_exact_state_rows_tloop",
+     "strict_fallback_variant": "bf16_c1_exact_state_rows_tloop"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-28-gfx1151-qwen38-c2-production-q4-rowtile-retained.json",
+     "layer": "linear_pair_silu",
+     "registry_quant": "gguf_q4_k_t16_v1",
+     "scope": "specdec2_mtp2_c2_k3_r8_q4_gate_up",
+     "selected_variant": "dense_dual_rowtile_bf16_bf16_out",
+     "strict_fallback_variant": "dense_dual_wmma_prefill_bf16_bf16_out"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-28-gfx1151-qwen38-c3-production-rowtiles-retained.json",
+     "layer": "linear_pair_silu",
+     "registry_quant": "gguf_q4_k_t16_v1",
+     "scope": "specdec2_mtp2_c3_k1_r6_q4_gate_up",
+     "selected_variant": "dense_dual_rowtile_bf16_bf16_out",
+     "strict_fallback_variant": "dense_dual_wmma_prefill_bf16_bf16_out"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-28-gfx1151-qwen38-c3-production-rowtiles-retained.json",
+     "layer": "linear_pair_silu",
+     "registry_quant": "gguf_q4_k_t16_v1",
+     "scope": "specdec2_mtp2_c3_k2_r9_q4_gate_up",
+     "selected_variant": "dense_dual_rowtile_bf16_bf16_out",
+     "strict_fallback_variant": "dense_dual_wmma_prefill_bf16_bf16_out"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-28-gfx1151-qwen38-c3-production-rowtiles-retained.json",
+     "layer": "linear_pair_silu",
+     "registry_quant": "gguf_q4_k_t16_v1",
+     "scope": "specdec2_mtp2_c3_k3_r12_q4_gate_up",
+     "selected_variant": "dense_dual_rowtile_bf16_bf16_out",
+     "strict_fallback_variant": "dense_dual_wmma_prefill_bf16_bf16_out"
+    },
+    {
+     "evidence_artifact": "benchmarks/results/2026-08-20-gfx1151-qwen36-35b-c1-short_c1_attn_1024_threads.json",
+     "layer": "paged_attn_decode",
+     "registry_quant": "w4_paro",
+     "scope": "short_c1_attention",
+     "selected_variant": "bf16_context_batch_threads1024_spans",
+     "strict_fallback_variant": "bf16_context_batch_c1_exact_spans"
+    }
+   ]
+  }
+ },
+ "kind": "perflint_public_scaling",
+ "limitations": [
+  "Short dense c1 lengths only; no long-context, MoE or cross-backend claim.",
+  "Work/repeat and actual route observed; independent numerical/ownership gate still unknown.",
+  "Trace omits byte fields; copy/DRAM bytes unknown.",
+  "Source lexical/scale analysis changed after capture, not product code; original capture fingerprint retained."
+ ],
+ "performance_claim": false,
+ "reports": {
+  "decode": {
+   "advisory_scale_fraction": 0.75,
+   "axis": "context_length",
+   "comparable": true,
+   "eligible_for_performance_claim": false,
+   "findings": [],
+   "metric": "gpu.actual_dispatches",
+   "note": "Structural ratios do not certify numerical validity, asymptotic complexity or actual DRAM traffic.",
+   "points": [
+    {
+     "absolute": 15267,
+     "axis": 16,
+     "per_active_row": 727.0,
+     "per_input_position": null,
+     "per_step": 727.0,
+     "per_useful_token": 727.0,
+     "ratio_to_first": 1.0,
+     "run_id": "340aeb1a-e2c7-4531-91e2-19df6d4c4cce:decode"
+    },
+    {
+     "absolute": 15267,
+     "axis": 65,
+     "per_active_row": 727.0,
+     "per_input_position": null,
+     "per_step": 727.0,
+     "per_useful_token": 727.0,
+     "ratio_to_first": 1.0,
+     "run_id": "54ca632d-ed33-473b-b188-33696001bdda:decode"
+    },
+    {
+     "absolute": 15267,
+     "axis": 192,
+     "per_active_row": 727.0,
+     "per_input_position": null,
+     "per_step": 727.0,
+     "per_useful_token": 727.0,
+     "ratio_to_first": 1.0,
+     "run_id": "435ab284-d613-4e93-b9c3-7815077ad795:decode"
+    }
+   ],
+   "reasons": [],
+   "schema_version": 1
+  },
+  "prefill": {
+   "advisory_scale_fraction": 0.75,
+   "axis": "context_length",
+   "comparable": true,
+   "eligible_for_performance_claim": false,
+   "findings": [],
+   "metric": "gpu.actual_dispatches",
+   "note": "Structural ratios do not certify numerical validity, asymptotic complexity or actual DRAM traffic.",
+   "points": [
+    {
+     "absolute": 4086,
+     "axis": 16,
+     "per_active_row": 1362.0,
+     "per_input_position": 85.125,
+     "per_step": 1362.0,
+     "per_useful_token": 85.125,
+     "ratio_to_first": 1.0,
+     "run_id": "340aeb1a-e2c7-4531-91e2-19df6d4c4cce:prefill"
+    },
+    {
+     "absolute": 4620,
+     "axis": 65,
+     "per_active_row": 1540.0,
+     "per_input_position": 23.692307692307693,
+     "per_step": 1540.0,
+     "per_useful_token": 23.692307692307693,
+     "ratio_to_first": 1.1306901615271658,
+     "run_id": "54ca632d-ed33-473b-b188-33696001bdda:prefill"
+    },
+    {
+     "absolute": 4971,
+     "axis": 192,
+     "per_active_row": 1657.0,
+     "per_input_position": 8.630208333333334,
+     "per_step": 1657.0,
+     "per_useful_token": 8.630208333333334,
+     "ratio_to_first": 1.2165932452276065,
+     "run_id": "435ab284-d613-4e93-b9c3-7815077ad795:prefill"
+    }
+   ],
+   "reasons": [],
+   "schema_version": 1
+  }
+ },
+ "runs": {
+  "16-decode": {
+   "collector": {
+    "mode": "trace",
+    "name": "rocprofv3+owner",
+    "version": 1
+   },
+   "correctness": {
+    "reason": "work counts and same-schedule repeat checked; not a full numerical/ownership profile gate",
+    "references": [],
+    "status": "unknown"
+   },
+   "observations": [
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.kernel_launch_api_calls",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 15225
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_launches",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_captures",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_instantiations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.device_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.blocking_copies",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 42
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.allocations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.frees",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_create",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_destroy",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_create",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_destroy",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "gpu.actual_dispatches",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 15267
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "memory.allocated_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.h2d.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.h2d.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2h.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2h.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2d.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2d.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.other.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.other.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "native.compute_entries",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.compilations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.library_loads",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.symbol_bindings",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "memory.dram_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.intermediate_roundtrip_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "gguf_continuous_owner_profile_child",
+     "coverage": "observed",
+     "method": "public_owner_boundary",
+     "metric": "owner.submissions",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 21
+    }
+   ],
+   "run_id": "340aeb1a-e2c7-4531-91e2-19df6d4c4cce:decode",
+   "same_schedule_repeat_equal": true,
+   "scenario": {
+    "diagnostic_mutation": "none",
+    "entry_point": "LLM.generate_detailed",
+    "fallback_reasons": {},
+    "graph_mode": "eager",
+    "model": {
+     "algorithm": "sha256-sampled-v1",
+     "exists": true,
+     "path_type": "file",
+     "sample_offsets": [
+      0,
+      8231695824,
+      16463391648
+     ],
+     "sampled_bytes": 3145728,
+     "size_bytes": 16464440224,
+     "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "phase": "decode",
+    "profile": "production",
+    "quant": "gguf_q4_k_m",
+    "route": "gguf_ar_c1_execution_manifest:native_c1_eager",
+    "route_observed": true,
+    "sampling": "greedy",
+    "shape": {
+     "batch_width": 1,
+     "context_length": 16
+    }
+   },
+   "schema_version": 1,
+   "source_changed_during_capture": false,
+   "trace": {
+    "files": [
+     {
+      "domain": "api",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_hip_api_trace.csv"
+     },
+     {
+      "domain": "kernel",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_kernel_trace.csv"
+     },
+     {
+      "domain": "marker",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_marker_api_trace.csv"
+     },
+     {
+      "domain": "allocation",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_memory_allocation_trace.csv"
+     },
+     {
+      "domain": "copy",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_memory_copy_trace.csv"
+     }
+    ],
+    "status": "partial",
+    "uncorrelated_dispatches": 0
+   },
+   "work": {
+    "active_rows": 21,
+    "input_positions": 0,
+    "logical_steps": 21,
+    "useful_tokens": 21
+   },
+   "work_valid": true
+  },
+  "16-prefill": {
+   "collector": {
+    "mode": "trace",
+    "name": "rocprofv3+owner",
+    "version": 1
+   },
+   "correctness": {
+    "reason": "work counts and same-schedule repeat checked; not a full numerical/ownership profile gate",
+    "references": [],
+    "status": "unknown"
+   },
+   "observations": [
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.kernel_launch_api_calls",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 3381
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_launches",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_captures",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_instantiations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.device_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 6
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.blocking_copies",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 30
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.allocations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.frees",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_create",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_destroy",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_create",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_destroy",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "gpu.actual_dispatches",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 4086
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "memory.allocated_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.h2d.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.h2d.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2h.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2h.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2d.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2d.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.other.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.other.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "native.compute_entries",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.compilations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.library_loads",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.symbol_bindings",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "memory.dram_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.intermediate_roundtrip_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "gguf_continuous_owner_profile_child",
+     "coverage": "observed",
+     "method": "public_owner_boundary",
+     "metric": "owner.submissions",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 3
+    }
+   ],
+   "run_id": "340aeb1a-e2c7-4531-91e2-19df6d4c4cce:prefill",
+   "same_schedule_repeat_equal": true,
+   "scenario": {
+    "diagnostic_mutation": "none",
+    "entry_point": "LLM.generate_detailed",
+    "fallback_reasons": {},
+    "graph_mode": "eager",
+    "model": {
+     "algorithm": "sha256-sampled-v1",
+     "exists": true,
+     "path_type": "file",
+     "sample_offsets": [
+      0,
+      8231695824,
+      16463391648
+     ],
+     "sampled_bytes": 3145728,
+     "size_bytes": 16464440224,
+     "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "phase": "prefill",
+    "profile": "production",
+    "quant": "gguf_q4_k_m",
+    "route": "prefill_batch",
+    "route_observed": true,
+    "sampling": "greedy",
+    "shape": {
+     "batch_width": 1,
+     "context_length": 16
+    }
+   },
+   "schema_version": 1,
+   "source_changed_during_capture": false,
+   "trace": {
+    "files": [
+     {
+      "domain": "api",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_hip_api_trace.csv"
+     },
+     {
+      "domain": "kernel",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_kernel_trace.csv"
+     },
+     {
+      "domain": "marker",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_marker_api_trace.csv"
+     },
+     {
+      "domain": "allocation",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_memory_allocation_trace.csv"
+     },
+     {
+      "domain": "copy",
+      "path": "/tmp/hipengine-perflint/scaling/p16-trace/gfx1151/670085_memory_copy_trace.csv"
+     }
+    ],
+    "status": "partial",
+    "uncorrelated_dispatches": 0
+   },
+   "work": {
+    "active_rows": 3,
+    "input_positions": 48,
+    "logical_steps": 3,
+    "useful_tokens": 48
+   },
+   "work_valid": true
+  },
+  "192-decode": {
+   "collector": {
+    "mode": "trace",
+    "name": "rocprofv3+owner",
+    "version": 1
+   },
+   "correctness": {
+    "reason": "work counts and same-schedule repeat checked; not a full numerical/ownership profile gate",
+    "references": [],
+    "status": "unknown"
+   },
+   "observations": [
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.kernel_launch_api_calls",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 15225
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_launches",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_captures",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_instantiations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.device_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.blocking_copies",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 42
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.allocations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.frees",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_create",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_destroy",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_create",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_destroy",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "gpu.actual_dispatches",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 15267
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "memory.allocated_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.h2d.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.h2d.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2h.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2h.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2d.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2d.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.other.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.other.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "native.compute_entries",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.compilations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.library_loads",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.symbol_bindings",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "memory.dram_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.intermediate_roundtrip_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "gguf_continuous_owner_profile_child",
+     "coverage": "observed",
+     "method": "public_owner_boundary",
+     "metric": "owner.submissions",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 21
+    }
+   ],
+   "run_id": "435ab284-d613-4e93-b9c3-7815077ad795:decode",
+   "same_schedule_repeat_equal": true,
+   "scenario": {
+    "diagnostic_mutation": "none",
+    "entry_point": "LLM.generate_detailed",
+    "fallback_reasons": {},
+    "graph_mode": "eager",
+    "model": {
+     "algorithm": "sha256-sampled-v1",
+     "exists": true,
+     "path_type": "file",
+     "sample_offsets": [
+      0,
+      8231695824,
+      16463391648
+     ],
+     "sampled_bytes": 3145728,
+     "size_bytes": 16464440224,
+     "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "phase": "decode",
+    "profile": "production",
+    "quant": "gguf_q4_k_m",
+    "route": "gguf_ar_c1_execution_manifest:native_c1_eager",
+    "route_observed": true,
+    "sampling": "greedy",
+    "shape": {
+     "batch_width": 1,
+     "context_length": 192
+    }
+   },
+   "schema_version": 1,
+   "source_changed_during_capture": false,
+   "trace": {
+    "files": [
+     {
+      "domain": "api",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_hip_api_trace.csv"
+     },
+     {
+      "domain": "kernel",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_kernel_trace.csv"
+     },
+     {
+      "domain": "marker",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_marker_api_trace.csv"
+     },
+     {
+      "domain": "allocation",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_memory_allocation_trace.csv"
+     },
+     {
+      "domain": "copy",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_memory_copy_trace.csv"
+     }
+    ],
+    "status": "partial",
+    "uncorrelated_dispatches": 0
+   },
+   "work": {
+    "active_rows": 21,
+    "input_positions": 0,
+    "logical_steps": 21,
+    "useful_tokens": 21
+   },
+   "work_valid": true
+  },
+  "192-prefill": {
+   "collector": {
+    "mode": "trace",
+    "name": "rocprofv3+owner",
+    "version": 1
+   },
+   "correctness": {
+    "reason": "work counts and same-schedule repeat checked; not a full numerical/ownership profile gate",
+    "references": [],
+    "status": "unknown"
+   },
+   "observations": [
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.kernel_launch_api_calls",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 4266
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_launches",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_captures",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_instantiations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.device_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 6
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.blocking_copies",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 30
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.allocations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.frees",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_create",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_destroy",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_create",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_destroy",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "gpu.actual_dispatches",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 4971
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "memory.allocated_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.h2d.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.h2d.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2h.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2h.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2d.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2d.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.other.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.other.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "native.compute_entries",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.compilations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.library_loads",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.symbol_bindings",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "memory.dram_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.intermediate_roundtrip_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "gguf_continuous_owner_profile_child",
+     "coverage": "observed",
+     "method": "public_owner_boundary",
+     "metric": "owner.submissions",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 3
+    }
+   ],
+   "run_id": "435ab284-d613-4e93-b9c3-7815077ad795:prefill",
+   "same_schedule_repeat_equal": true,
+   "scenario": {
+    "diagnostic_mutation": "none",
+    "entry_point": "LLM.generate_detailed",
+    "fallback_reasons": {},
+    "graph_mode": "eager",
+    "model": {
+     "algorithm": "sha256-sampled-v1",
+     "exists": true,
+     "path_type": "file",
+     "sample_offsets": [
+      0,
+      8231695824,
+      16463391648
+     ],
+     "sampled_bytes": 3145728,
+     "size_bytes": 16464440224,
+     "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "phase": "prefill",
+    "profile": "production",
+    "quant": "gguf_q4_k_m",
+    "route": "prefill_batch",
+    "route_observed": true,
+    "sampling": "greedy",
+    "shape": {
+     "batch_width": 1,
+     "context_length": 192
+    }
+   },
+   "schema_version": 1,
+   "source_changed_during_capture": false,
+   "trace": {
+    "files": [
+     {
+      "domain": "api",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_hip_api_trace.csv"
+     },
+     {
+      "domain": "kernel",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_kernel_trace.csv"
+     },
+     {
+      "domain": "marker",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_marker_api_trace.csv"
+     },
+     {
+      "domain": "allocation",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_memory_allocation_trace.csv"
+     },
+     {
+      "domain": "copy",
+      "path": "/tmp/hipengine-perflint/scaling/p192-trace/gfx1151/673000_memory_copy_trace.csv"
+     }
+    ],
+    "status": "partial",
+    "uncorrelated_dispatches": 0
+   },
+   "work": {
+    "active_rows": 3,
+    "input_positions": 576,
+    "logical_steps": 3,
+    "useful_tokens": 576
+   },
+   "work_valid": true
+  },
+  "65-decode": {
+   "collector": {
+    "mode": "trace",
+    "name": "rocprofv3+owner",
+    "version": 1
+   },
+   "correctness": {
+    "reason": "work counts and same-schedule repeat checked; not a full numerical/ownership profile gate",
+    "references": [],
+    "status": "unknown"
+   },
+   "observations": [
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.kernel_launch_api_calls",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 15225
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_launches",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_captures",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_instantiations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.device_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_sync",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.blocking_copies",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 42
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.allocations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.frees",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_create",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_destroy",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_create",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_destroy",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "gpu.actual_dispatches",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 15267
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "memory.allocated_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.h2d.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.h2d.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2h.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2h.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2d.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2d.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.other.bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.other.count",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "native.compute_entries",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.compilations",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.library_loads",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.symbol_bindings",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "memory.dram_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.intermediate_roundtrip_bytes",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "gguf_continuous_owner_profile_child",
+     "coverage": "observed",
+     "method": "public_owner_boundary",
+     "metric": "owner.submissions",
+     "region": "perflint.decode",
+     "scope": "batch",
+     "unit": "count",
+     "value": 21
+    }
+   ],
+   "run_id": "54ca632d-ed33-473b-b188-33696001bdda:decode",
+   "same_schedule_repeat_equal": true,
+   "scenario": {
+    "diagnostic_mutation": "none",
+    "entry_point": "LLM.generate_detailed",
+    "fallback_reasons": {},
+    "graph_mode": "eager",
+    "model": {
+     "algorithm": "sha256-sampled-v1",
+     "exists": true,
+     "path_type": "file",
+     "sample_offsets": [
+      0,
+      8231695824,
+      16463391648
+     ],
+     "sampled_bytes": 3145728,
+     "size_bytes": 16464440224,
+     "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "phase": "decode",
+    "profile": "production",
+    "quant": "gguf_q4_k_m",
+    "route": "gguf_ar_c1_execution_manifest:native_c1_eager",
+    "route_observed": true,
+    "sampling": "greedy",
+    "shape": {
+     "batch_width": 1,
+     "context_length": 65
+    }
+   },
+   "schema_version": 1,
+   "source_changed_during_capture": false,
+   "trace": {
+    "files": [
+     {
+      "domain": "api",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_hip_api_trace.csv"
+     },
+     {
+      "domain": "kernel",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_kernel_trace.csv"
+     },
+     {
+      "domain": "marker",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_marker_api_trace.csv"
+     },
+     {
+      "domain": "allocation",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_memory_allocation_trace.csv"
+     },
+     {
+      "domain": "copy",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_memory_copy_trace.csv"
+     }
+    ],
+    "status": "partial",
+    "uncorrelated_dispatches": 0
+   },
+   "work": {
+    "active_rows": 21,
+    "input_positions": 0,
+    "logical_steps": 21,
+    "useful_tokens": 21
+   },
+   "work_valid": true
+  },
+  "65-prefill": {
+   "collector": {
+    "mode": "trace",
+    "name": "rocprofv3+owner",
+    "version": 1
+   },
+   "correctness": {
+    "reason": "work counts and same-schedule repeat checked; not a full numerical/ownership profile gate",
+    "references": [],
+    "status": "unknown"
+   },
+   "observations": [
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.kernel_launch_api_calls",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 3915
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_launches",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_captures",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.graph_instantiations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.device_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 6
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_sync",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.blocking_copies",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 30
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.allocations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.frees",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_create",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.stream_destroy",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_create",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "hip.event_destroy",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "gpu.actual_dispatches",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 4620
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "memory.allocated_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.h2d.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.h2d.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2h.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2h.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.d2d.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.d2d.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.other.bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "partial",
+     "method": "activity_trace",
+     "metric": "copy.other.count",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 0
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "native.compute_entries",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.compilations",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.library_loads",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "build.symbol_bindings",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "memory.dram_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "rocprofv3",
+     "coverage": "unavailable",
+     "method": "activity_trace",
+     "metric": "copy.intermediate_roundtrip_bytes",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "bytes",
+     "value": null
+    },
+    {
+     "aggregation": "sum",
+     "collector": "gguf_continuous_owner_profile_child",
+     "coverage": "observed",
+     "method": "public_owner_boundary",
+     "metric": "owner.submissions",
+     "region": "perflint.prefill",
+     "scope": "batch",
+     "unit": "count",
+     "value": 3
+    }
+   ],
+   "run_id": "54ca632d-ed33-473b-b188-33696001bdda:prefill",
+   "same_schedule_repeat_equal": true,
+   "scenario": {
+    "diagnostic_mutation": "none",
+    "entry_point": "LLM.generate_detailed",
+    "fallback_reasons": {},
+    "graph_mode": "eager",
+    "model": {
+     "algorithm": "sha256-sampled-v1",
+     "exists": true,
+     "path_type": "file",
+     "sample_offsets": [
+      0,
+      8231695824,
+      16463391648
+     ],
+     "sampled_bytes": 3145728,
+     "size_bytes": 16464440224,
+     "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "phase": "prefill",
+    "profile": "production",
+    "quant": "gguf_q4_k_m",
+    "route": "prefill_batch",
+    "route_observed": true,
+    "sampling": "greedy",
+    "shape": {
+     "batch_width": 1,
+     "context_length": 65
+    }
+   },
+   "schema_version": 1,
+   "source_changed_during_capture": false,
+   "trace": {
+    "files": [
+     {
+      "domain": "api",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_hip_api_trace.csv"
+     },
+     {
+      "domain": "kernel",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_kernel_trace.csv"
+     },
+     {
+      "domain": "marker",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_marker_api_trace.csv"
+     },
+     {
+      "domain": "allocation",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_memory_allocation_trace.csv"
+     },
+     {
+      "domain": "copy",
+      "path": "/tmp/hipengine-perflint/scaling/p65-trace/gfx1151/671574_memory_copy_trace.csv"
+     }
+    ],
+    "status": "partial",
+    "uncorrelated_dispatches": 0
+   },
+   "work": {
+    "active_rows": 3,
+    "input_positions": 195,
+    "logical_steps": 3,
+    "useful_tokens": 195
+   },
+   "work_valid": true
+  }
+ },
+ "schema_version": 1,
+ "shell": "#!/usr/bin/env bash\nset -euo pipefail\nPY=\"$HOME/miniforge3/envs/therock/bin/python3.12\"\nROOT=$(\"$PY\" -m rocm_sdk path --root)\nSITE=$(dirname \"$ROOT\")\nOUT=/tmp/hipengine-perflint/scaling\nmkdir -p \"$OUT/roctx\"\n\"$PY\" - \"$OUT/roctx\" <<'PY'\nimport sys\nfrom pathlib import Path\nfrom hipengine.benchmark.roctx_discovery import default_sdk, prepare_override\nprepare_override(default_sdk(), Path(sys.argv[1]), require_file=True)\nPY\nENV=(env -i HOME=\"$HOME\" USER=\"$USER\" PATH=\"$ROOT/bin:$(dirname \"$PY\"):/usr/bin:/bin\"\n LD_LIBRARY_PATH=\"$OUT/roctx:$SITE/_rocm_sdk_core/lib:$SITE/_rocm_sdk_core/lib/rocm_sysdeps/lib:$SITE/_rocm_sdk_libraries_gfx1151/lib:$ROOT/lib\"\n HIP_PATH=\"$ROOT\" ROCM_PATH=\"$ROOT\" HIPENGINE_HIP_ARCH=gfx1151 PYTHONPATH=\"$PWD\")\n\"${ENV[@]}\" \"$PY\" -c 'import ctypes; h=ctypes.CDLL(\"libamdhip64.so\"); n=ctypes.c_int(); assert h.hipGetDeviceCount(ctypes.byref(n)) == 0 and n.value > 0; print(\"HIP alive\", n.value)'\nARGS=(audit/audit.py perflint capture --model /models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf\n --backend hip_gfx1151 --concurrency 1 --decode-tokens 8\n --compiler-version-file /tmp/hipengine-perflint/hipcc-version.txt\n --cache-root \"$HOME/.cache/hipengine/build\" --census-repetitions 3)\nfor length in 16 65 192; do\n name=\"p$length\"\n \"${ENV[@]}\" \"$PY\" \"${ARGS[@]}\" --prompt-length \"$length\" --census-no-hooks --out \"$OUT/$name-disabled.json\"\n \"${ENV[@]}\" \"$ROOT/bin/rocprofv3\" --kernel-trace --marker-trace --hip-runtime-trace --memory-copy-trace --memory-allocation-trace --output-format csv -d \"$OUT/$name-trace\" -- \"$PY\" \"${ARGS[@]}\" --prompt-length \"$length\" --require-cached-build --profile --out \"$OUT/$name.json\"\n python3 audit/audit.py perflint report --capture \"$OUT/$name.json\" --trace-dir \"$OUT/$name-trace\" --phase decode --output \"$OUT/$name-decode.json\"\n python3 audit/audit.py perflint report --capture \"$OUT/$name.json\" --trace-dir \"$OUT/$name-trace\" --phase prefill --output \"$OUT/$name-prefill.json\"\ndone\nfor phase in prefill decode; do\n python3 audit/audit.py perflint scaling --input \"$OUT/p16-$phase.json\" \"$OUT/p65-$phase.json\" \"$OUT/p192-$phase.json\" --axis context_length --metric gpu.actual_dispatches --output \"$OUT/$phase-scaling.json\"\ndone\n"
+}

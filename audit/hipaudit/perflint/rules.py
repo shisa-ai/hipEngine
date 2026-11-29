@@ -32,6 +32,9 @@ CATALOG = {
     "PERF016": {"name": "kv-append-relocation", "requires": ["appended_positions", "relocated_positions"],
                 "next_action": "Separate append writes from cache relocation; keep necessary attention reads outside this scope.",
                 "exceptions": ["compaction", "page growth", "required relocation"]},
+    "PERF018": {"name": "prefill-submission-scaling", "requires": ["input_positions", "dispatches", "prefill_length"],
+                "next_action": "Inspect per-token versus bulk prefill submission at matching tiling and routing; proportional dispatches alone do not prove a defect.",
+                "exceptions": ["shape-specific tiling", "chunked prefill", "expert grouping"]},
     "PERF013": {"name": "compiled-resource-change", "requires": ["code_object_sha256", "arch", "kernel_resources"],
                 "next_action": "Inspect the same kernel binary and launch shape; measure resource tradeoffs before tuning ISA.",
                 "exceptions": ["profitable resource tradeoff", "different algorithm or shape", "unsupported resource model"]},
@@ -72,35 +75,53 @@ def evaluate(run):
 
 
 def scaling(runs, axis="batch_width", metric="native.compute_entries"):
-    from .records import compare_runs, validate_run
+    from .records import compare_runs, measurement_validity, validate_run
     import copy
     if len(runs) < 2: raise ValueError("scaling needs at least two independently recorded points")
-    points, reasons = [], []
+    points, reasons, signatures = [], [], []
     for run in runs:
         validate_run(run)
         width = run["scenario"]["shape"].get(axis)
         if type(width) is not int or width <= 0: raise ValueError(f"positive integer {axis} required")
         obs = [x for x in run["observations"] if x["metric"] == metric]
         count = obs[0]["value"] if len(obs) == 1 else None
+        if len(obs) != 1 or count is None:
+            reasons.append(f"{run['run_id']}: missing or ambiguous metric")
+        else:
+            signatures.append(tuple(obs[0][key] for key in ("scope", "region", "unit", "method", "coverage", "collector", "aggregation")))
+        if run["source"] != runs[0]["source"]:
+            reasons.append("source differs; separate parent/candidate scaling series required")
+        if run.get("source_changed_during_capture") is True:
+            reasons.append(f"{run['run_id']}: source changed during capture")
+        if measurement_validity(run) == "invalid":
+            reasons.append(f"{run['run_id']}: invalid work or correctness")
         steps = run["work"].get("logical_steps")
+        if not steps: reasons.append(f"{run['run_id']}: logical steps unavailable or zero")
         per_step = count / steps if count is not None and steps else None
         active_rows = run["work"].get("active_rows")
         points.append({"run_id": run["run_id"], "axis": width, "absolute": count, "per_step": per_step,
                        "per_active_row": count / active_rows if count is not None and active_rows else None,
-                       "per_useful_token": count / run["work"]["useful_tokens"] if count is not None and run["work"].get("useful_tokens") else None})
+                       "per_useful_token": count / run["work"]["useful_tokens"] if count is not None and run["work"].get("useful_tokens") else None,
+                       "per_input_position": count / run["work"]["input_positions"] if count is not None and run["work"].get("input_positions") else None})
         normalized = copy.deepcopy(run)
         normalized["scenario"]["shape"][axis] = runs[0]["scenario"]["shape"][axis]
         normalized["work"] = runs[0]["work"]
         reasons.extend(compare_runs(runs[0], normalized)["reasons"])
+    if len(set(signatures)) > 1: reasons.append("observation scope/unit/coverage/method differs")
     points.sort(key=lambda p: p["axis"])
     if len({p["axis"] for p in points}) != len(points): raise ValueError("duplicate scale points")
     baseline = points[0]["per_step"]
-    for p in points: p["ratio_to_first"] = p["per_step"] / baseline if p["per_step"] is not None and baseline else None
+    for p in points: p["ratio_to_first"] = p["per_step"] / baseline if not reasons and p["per_step"] is not None and baseline else None
     findings = []
     last = points[-1]
     width_ratio = last["axis"] / points[0]["axis"]
     if not reasons and axis == "batch_width" and metric in {"native.compute_entries", "hip.kernel_launch_api_calls", "gpu.actual_dispatches"} and last["ratio_to_first"] is not None and last["ratio_to_first"] >= width_ratio * .75:
         findings.append(finding("PERF003", "Submissions/dispatches grow with independent rows; this is a scaling lead, not a proven serial defect.", points, confidence="heuristic"))
+    if (not reasons and runs[0]["scenario"]["phase"] == "prefill" and axis in {"context_length", "prefill_length"}
+            and metric in {"native.compute_entries", "hip.kernel_launch_api_calls", "gpu.actual_dispatches"}
+            and last["ratio_to_first"] is not None and last["ratio_to_first"] >= width_ratio * .75):
+        findings.append(finding("PERF018", "Prefill submissions/dispatches grow with input length; inspect token loops versus necessary tiles and groups.", points, confidence="heuristic"))
     return {"schema_version": 1, "axis": axis, "metric": metric, "points": points,
             "comparable": not reasons, "reasons": sorted(set(reasons)), "findings": findings,
-            "advisory_scale_fraction": .75, "note": "Ratios do not prove asymptotic complexity or actual DRAM traffic."}
+            "eligible_for_performance_claim": False,
+            "advisory_scale_fraction": .75, "note": "Structural ratios do not certify numerical validity, asymptotic complexity or actual DRAM traffic."}

@@ -36,9 +36,13 @@ Parse errors are unknown coverage, not clean results.
 
 Analysis commands support `--format text|json` and `--output`. Counts belong to
 the batch and measured owner window. Scaling normalizes by logical steps and
-useful work; a proportional trend is a lead, not proof of a defect. Differences
-in route, shape, graph mode, profile, environment or instrumentation prevent a
-definitive comparison. Numerical eligibility is unknown until independently
+useful work, including actual input positions. `--axis context_length` analyzes
+prefill-length or decode-context changes in retained reports. A proportional
+trend is a lead, not proof of a defect. Different source, route, shape, graph
+mode, profile, environment, instrumentation, or observation scope prevents
+ratios. Missing/ambiguous metrics remain unknown. Parent and candidate need
+separate scaling series; do not mix their implementations into one sweep.
+Numerical eligibility is unknown until independently
 validated evaluator evidence is attached; a census cannot certify correctness.
 
 ## Capture a real route
