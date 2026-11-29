@@ -23,6 +23,19 @@ def test_resolved_group_matches_actual_submitted_slots():
     assert _resolved_groups([])['status'] == 'unknown'
 
 
+def test_prefill_publication_cannot_certify_resolved_decode_groups():
+    from audit.hipaudit.perflint.quality_report import _resolved_groups
+    publication = {'execution_manifest': {'physical_group': {
+        'request_ids': [6], 'global_slot_indices': [0]}},
+        'submitted_work': {'request_ids': [7], 'slot_ids': [0]}}
+    quality = {'rows': [{'phase': 'prefill', 'request_id': 7}],
+               'publications': [publication]}
+    result = _resolved_groups([(quality, None)])
+    assert result['status'] == 'unknown'
+    assert not result['failures']
+    assert 'no decode rows observed' in result['unknown']
+
+
 def test_submitted_slots_bad_repaired_and_missing_controls():
     work = {'request_ids': [7], 'slot_ids': [2], 'active_mask': [False, False, True]}
     publication = {'requested_ids': [7], 'submitted_work': work}
