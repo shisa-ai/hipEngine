@@ -250,7 +250,11 @@ class PublicQualityCapture(AbstractContextManager):
                     write_context = (capture_kv_writes(qwen35_gguf_layer_attn,
                         read=lambda tensor: read_integer_tensor(tensor, runtime=model.runtime))
                         if _phase == 'decode' and model is not None else nullcontext([]))
-                    with context as prefill_arguments, write_context as kv_writes:
+                    from .kv_transfer_probe import capture_kv_transfers
+                    from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
+                    transfer_context = (capture_kv_transfers(Qwen35GGUFResidentSession)
+                                        if _phase == 'prefill' else nullcontext([]))
+                    with context as prefill_arguments, write_context as kv_writes, transfer_context as transfers:
                         result = _original(item, *args, **kwargs)
                     if len(rows) != 1:
                         self.unavailable.append("quality adapter supports one active row; packed rows were not read")
@@ -260,6 +264,7 @@ class PublicQualityCapture(AbstractContextManager):
                         self._record(owner, row, _phase, inputs[0])
                         self.rows[-1][f"{_phase}_layer_arguments"] = prefill_arguments
                         self.rows[-1]['kv_write_calls'] = kv_writes
+                        self.rows[-1]['kv_transfer_calls'] = transfers
                         if _phase == "prefill":
                             self.prefilled.add(row.request_id)
                     return result
