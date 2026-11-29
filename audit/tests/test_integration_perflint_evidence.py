@@ -58,6 +58,12 @@ def test_replay_existing_gate_without_trusting_stored_pass(tmp_path):
     assert result["evaluation"]["decision"]["status"] == "passed"
     assert not result["eligible_for_performance_claim"]
     assert any(i["path"].endswith("logits.npy") for i in result["inputs"])
+    candidate_ref = result['capture_inputs']['candidate_capture'][0]
+    assert candidate_ref['path'] == str(tmp_path / 'candidate.json')
+    assert candidate_ref['run_id'] == 'candidate'
+    assert candidate_ref['logits']['sha256']
+    assert candidate_ref['sha256'] == next(i['sha256'] for i in result['inputs']
+                                           if i['path'] == candidate_ref['path'])
     candidate = tmp_path / "candidate.json"
     bad = json.loads(candidate.read_text())
     bad["controls"][1]["state_owner_request_id"] = "wrong-owner"

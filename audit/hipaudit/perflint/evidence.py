@@ -77,6 +77,7 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
     if packet.get("arithmetic_class") not in {"T0", "T1", "T2", "T3"}:
         raise ValueError("evaluation packet needs arithmetic_class T0/T1/T2/T3")
     paths, command_args = {packet_path}, []
+    capture_inputs = {}
     for key in (*REQUIRED, *REPEATED, *OPTIONAL):
         values = packet.get(key, [] if key in REPEATED else None)
         if key in REQUIRED and values is None: raise ValueError(f"{key} needs a nonempty path")
@@ -88,15 +89,21 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
             paths.add(path)
             command_args.extend(["--" + key.replace("_", "-"), str(path)])
             if key.endswith("capture") and path.is_file():
-                capture = json.loads(path.read_text())
+                capture_bytes = path.read_bytes()
+                capture = json.loads(capture_bytes)
                 if not isinstance(capture, dict): raise ValueError(f"{path}: capture must be an object")
                 logits = capture.get("logits_path")
                 if not isinstance(logits, str) or not logits: raise ValueError(f"{path}: missing logits_path")
-                paths.add((path.parent / logits).resolve())
+                logits_path = (path.parent / logits).resolve()
+                paths.add(logits_path)
+                capture_inputs.setdefault(key, []).append({
+                    'path': str(path), 'run_id': capture.get('run_id'),
+                    'sha256': hashlib.sha256(capture_bytes).hexdigest(),
+                    'logits': {'path': str(logits_path)}})
     missing = [str(p) for p in sorted(paths) if not p.is_file()]
     report = {"schema_version": 1, "kind": "perflint_evaluator_replay", "status": "unavailable",
               "scorer": None,
-              "packet": str(packet_path), "inputs": [], "evaluation": None,
+              "packet": str(packet_path), "inputs": [], "capture_inputs": {}, "evaluation": None,
               "eligible_for_performance_claim": False,
               "limitations": ["Numerical/ownership result applies to supplied captures, not an unbound census.",
                               "Task verdicts and expected-control fixtures are supplied gate inputs; their provenance needs independent review.",
@@ -107,6 +114,9 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
         report["elapsed_seconds"] = time.perf_counter() - started
         return report
     before = {str(p): file_digest(p) for p in sorted(paths)}
+    if any(ref['sha256'] != before[ref['path']]
+           for refs in capture_inputs.values() for ref in refs):
+        raise ValueError('capture changed while resolving evaluator inputs')
     with frozen_scorer(root, base) as (frozen, metadata):
         report["scorer"] = metadata
         output = frozen / "evaluation.json"
@@ -129,6 +139,11 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
                 report["status"] = "error"
                 report["reasons"].append("existing evaluator failed to produce a verdict")
     report["inputs"] = [{"path": path, "sha256": digest} for path, digest in before.items()]
+    for references in capture_inputs.values():
+        for ref in references:
+            ref['sha256'] = before[ref['path']]
+            ref['logits']['sha256'] = before[ref['logits']['path']]
+    report['capture_inputs'] = capture_inputs
     changed = [path for path, digest in before.items() if not Path(path).is_file() or file_digest(path) != digest]
     if changed:
         report["status"] = "error"
