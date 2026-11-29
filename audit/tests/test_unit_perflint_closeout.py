@@ -114,6 +114,15 @@ def test_resolved_group_failure_requires_matching_census():
     assert not closeout_report(run_record(), quality=quality)['eligible_for_measured_best']
 
 
+def test_profile_binding_names_missing_producer_inputs():
+    report = closeout_report(run_record())
+    binding = next(c for c in report['checks'] if c['name'] == 'evaluation_to_measurement_binding')
+    assert binding['status'] == 'unknown'
+    assert 'source differs or is unavailable' in binding['evidence']['reasons']
+    assert 'producer controls are not recorded as observed' in binding['evidence']['reasons']
+    assert not report['eligible_for_measured_best']
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"

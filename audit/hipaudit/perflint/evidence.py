@@ -180,6 +180,8 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
             'status': 'invalid' if reasons else 'observed', 'reasons': reasons,
             'path': str(receipt_path), 'sha256': before[str(receipt_path)],
             'coverage': receipt.get('coverage', {}),
+            'identity': {key: receipt.get(key) for key in
+                         ('source', 'builds', 'model', 'backend', 'target_arch', 'entry_point')},
             'limitations': ['Association checks supplied capture hashes, not producer authenticity or census binding.'],
         }
     changed = [path for path, digest in before.items() if not Path(path).is_file() or file_digest(path) != digest]

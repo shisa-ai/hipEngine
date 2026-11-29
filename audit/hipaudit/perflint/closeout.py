@@ -38,8 +38,20 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
                                     evaluation["decision"], kind="measurement_issue", confidence="proven"))
     # A matching variant manifest alone is not enough: it carries no actual model
     # data, shape, source/build or row ownership binding to this timing capture.
-    check("evaluation_to_measurement_binding", "unknown",
-          "Separate profile captures are not yet bound to this public census's model/source/build/shape. Numerical results remain separate.")
+    identity = receipt.get('identity', {})
+    binding_gaps = ['Producer receipt has no measured workload/row schedule association.']
+    for key, expected in (('source', run.get('source')), ('builds', run.get('builds')),
+                          ('entry_point', run['scenario'].get('entry_point'))):
+        actual = identity.get(key)
+        if not actual or actual != expected:
+            binding_gaps.append(f'{key} differs or is unavailable')
+    model = identity.get('model') or {}
+    if not isinstance(model, dict) or not model.get('fingerprint') or model['fingerprint'] != run['scenario'].get('model'):
+        binding_gaps.append('model fingerprint differs or is unavailable')
+    if receipt.get('coverage', {}).get('controls') != 'observed':
+        binding_gaps.append('producer controls are not recorded as observed')
+    check("evaluation_to_measurement_binding", "unknown", {'reasons': binding_gaps,
+          'scope': 'Provenance diagnostics only; full-profile association remains unimplemented.'})
     if quality is not None:
         binding = quality.get("census_binding", {})
         check("public_diagnostic_binding", binding.get("status", "unknown"), binding)
