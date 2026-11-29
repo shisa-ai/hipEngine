@@ -2,6 +2,19 @@
 from audit.hipaudit.perflint.quality_report import _submitted_work
 
 
+def test_resolved_group_matches_actual_submitted_slots():
+    from audit.hipaudit.perflint.quality_report import _resolved_groups
+    group = {'request_ids': [7], 'global_slot_indices': [2]}
+    samples = [({'rows': [{'phase': 'decode', 'execution_manifest': {'physical_group': group}}],
+                 'publications': [{'submitted_work': {'request_ids': [7], 'slot_ids': [2]}}]}, None)]
+    assert _resolved_groups(samples)['status'] == 'passed'
+    group['global_slot_indices'] = [0]
+    assert _resolved_groups(samples)['status'] == 'failed'
+    samples[0][0]['rows'][0]['execution_manifest'] = {}
+    assert _resolved_groups(samples)['status'] == 'unknown'
+    assert _resolved_groups([])['status'] == 'unknown'
+
+
 def test_submitted_slots_bad_repaired_and_missing_controls():
     work = {'request_ids': [7], 'slot_ids': [2], 'active_mask': [False, False, True]}
     publication = {'requested_ids': [7], 'submitted_work': work}

@@ -151,6 +151,30 @@ def _submitted_work(samples):
             'failures': failures, 'unknown': unknown, 'scope': 'host submission only, not device ownership'}
 
 
+def _resolved_groups(samples):
+    failures, unknown = [], [] if samples else ['no samples observed']
+    for index, (quality, _) in enumerate(samples):
+        rows, publications = quality.get('rows', []), quality.get('publications', [])
+        if not rows or len(rows) != len(publications):
+            unknown.append(f'sample {index}: c1 row/publication alignment unavailable')
+            continue
+        for row, publication in zip(rows, publications, strict=True):
+            if row['phase'] != 'decode':
+                continue
+            group = (row.get('execution_manifest') or {}).get('physical_group') or {}
+            work = publication.get('submitted_work') or {}
+            if not group or not work.get('slot_ids'):
+                unknown.append(f'sample {index}: resolved group or submitted slots unavailable')
+                continue
+            if (group.get('request_ids') != work.get('request_ids')
+                    or group.get('global_slot_indices') != work['slot_ids']):
+                failures.append(f'sample {index}: resolved group differs from submitted request/slots')
+    if not any(r.get('phase') == 'decode' for q, _ in samples for r in q.get('rows', [])):
+        unknown.append('no decode rows observed')
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown, 'scope': 'c1 resolved owner mapping, not device memory ownership'}
+
+
 def _scheduler_events(samples, capture):
     failures, unknown = [], [] if samples else ['no samples observed']
     for index, ((quality, _), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
@@ -222,6 +246,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
         "publication_consistency": _publications(samples, candidate),
         "scheduler_event_consistency": _scheduler_events(samples, candidate),
         "submitted_work_consistency": _submitted_work(samples),
+        "resolved_group_consistency": _resolved_groups(samples),
         "repeat_logits_exact": _repeat_exact(samples),
         "strict_repeat_logits_exact": _repeat_exact(reference),
         "full_profile_contract": "unknown", "eligible_for_performance_claim": False,
