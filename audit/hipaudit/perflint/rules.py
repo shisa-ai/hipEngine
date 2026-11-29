@@ -66,9 +66,13 @@ def finding(rule, message, evidence, *, confidence="strong", kind="opportunity",
 
 
 def evaluate(run):
-    from .records import validate_run
+    from .records import measurement_validity, validate_run
     validate_run(run)
     findings = []
+    if measurement_validity(run) == "invalid":
+        findings.append(finding("PERF026", "Capture records invalid work, failed correctness or changing source; not a measured win.",
+                                {key: run.get(key) for key in ("work_valid", "correctness", "source_changed_during_capture")},
+                                kind="measurement_issue"))
     if not run["scenario"].get("route_observed"):
         findings.append(finding("PERF014", "Requested route has no observed execution evidence.", [], kind="measurement_issue"))
     for obs in run["observations"]:

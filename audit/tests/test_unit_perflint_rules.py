@@ -66,6 +66,19 @@ class MutationTest(unittest.TestCase):
             r['observations'] = [observation('hip.graph_launches', 2, 'count')]
             self.assertEqual(evaluate(r), [])
 
+    def test_invalid_capture_reports_validity_without_promoting_unknown(self):
+        for key, value in (("work_valid", False), ("source_changed_during_capture", True),
+                           ("correctness", {"status": "failed", "references": []})):
+            r = run_record()
+            r[key] = value
+            self.assertIn('PERF026', {f['rule_id'] for f in evaluate(r)})
+        for status in ('unknown', 'passed', 'requires_review'):
+            r = run_record()
+            r['work_valid'] = True
+            r['source_changed_during_capture'] = False
+            r['correctness']['status'] = status
+            self.assertNotIn('PERF026', {f['rule_id'] for f in evaluate(r)})
+
     def test_serial_batch_and_batched_control(self):
         runs = []
         for width in (1, 2, 4):
