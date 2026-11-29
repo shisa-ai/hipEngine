@@ -121,6 +121,9 @@ def check_prefill_arguments(rows):
     for index, row in enumerate(rows):
         if row.get('phase') != 'prefill':
             continue
+        readback = row.get('prefill_output_readback') or {}
+        if readback.get('last_output_matches') is False:
+            failures.append(f'row {index}: slab-return logits differ from post-prefill readback')
         arguments = row.get('prefill_layer_arguments', [])
         if not arguments:
             unknown.append(f'row {index}: prefill arguments not observed')

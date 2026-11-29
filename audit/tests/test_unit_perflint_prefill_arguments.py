@@ -19,6 +19,11 @@ def test_prefill_argument_consistency_controls_and_mutations():
             field: {'status': 'observed', 'values': [5, 6, 7, 8]}
             for field in ('row_positions', 'live_counts')}}
     assert check_prefill_arguments([good])['status'] == 'passed'
+    bad_readback = copy.deepcopy(good)
+    bad_readback['prefill_output_readback'] = {'last_output_matches': False}
+    assert check_prefill_arguments([bad_readback])['status'] == 'failed'
+    bad_readback['prefill_output_readback']['last_output_matches'] = True
+    assert check_prefill_arguments([bad_readback])['status'] == 'passed'
     for field in ('row_positions', 'live_counts'):
         bad = copy.deepcopy(good)
         bad['prefill_layer_arguments'][0]['append_spans']['tensors'][field]['values'][0] = 6
