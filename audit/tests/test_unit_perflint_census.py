@@ -86,6 +86,12 @@ class TraceTest(unittest.TestCase):
         self.assertIsNone(metrics["copy.d2h.bytes"])
         self.assertIsNone(metrics["build.compilations"])
         self.assertEqual(result["kernels"][0]["name"], "async")
+        self.assertIsNone(result["kernels"][0]["launch_geometries"][0]["Grid_Size_X"])
+        self.csv("x_kernel_trace.csv", ["Kernel_Name", "Start_Timestamp", "End_Timestamp", "Correlation_Id", "Grid_Size_X", "Workgroup_Size_X"],
+                 [["async", 40, 50, 2, 512, 256]])
+        geometry = collect_trace(self.root, "measured")["kernels"][0]["launch_geometries"][0]
+        self.assertEqual(geometry["Grid_Size_X"], 512)
+        self.assertEqual(geometry["Workgroup_Size_X"], 256)
 
     def test_installed_rocprof_pid_and_missing_copy_sizes(self):
         self.csv("123_marker_api_trace.csv", ["Function", "Process_Id", "Thread_Id", "Start_Timestamp", "End_Timestamp"],

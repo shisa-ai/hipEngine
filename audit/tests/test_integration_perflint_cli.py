@@ -32,6 +32,14 @@ def test_malformed_analysis_is_tool_error(tmp_path):
     assert "missing fields" in result.stderr
 
 
+def test_text_trace_keeps_dispatch_rows_usable(tmp_path, capsys):
+    from argparse import Namespace
+    from audit.hipaudit.perflint.cli import emit
+    emit({"status": "observed", "kernels": [{"name": "actual_kernel", "dispatches": 2}]},
+         Namespace(output=None, format="text", action="trace"))
+    assert "actual_kernel: 2 dispatches" in capsys.readouterr().out
+
+
 def test_product_import_does_not_import_audit():
     result = subprocess.run([sys.executable, "-c", "import hipengine, sys; assert not any(k == 'audit' or k.startswith('audit.') or k.startswith('hipaudit') for k in sys.modules)"],
                             cwd=ROOT, text=True, capture_output=True)

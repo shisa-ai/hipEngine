@@ -28,6 +28,11 @@ def emit(payload, args):
             print(f"  {obs['metric']}: {value} {obs['unit']} [{obs['coverage']}]")
         for delta in payload.get("deltas", []):
             print(f"  {delta['metric']}: {delta['base']} -> {delta['candidate']} delta={delta['delta']} {delta['reason'] or ''}")
+        for kernel in payload.get("kernels", []):
+            if "kernel" in kernel:
+                print(f"  {kernel['kernel']}: VGPR={kernel['vgpr_count']} SGPR={kernel['sgpr_count']} LDS={kernel['group_segment_fixed_size']} private={kernel['private_segment_fixed_size']} wave={kernel['wavefront_size']}")
+            else:
+                print(f"  {kernel['name']}: {kernel['dispatches']} dispatches")
         for finding in payload.get("findings", []):
             if finding.get("location"): print(f"  Location: {finding['location']}")
             print(f"  {finding['rule_id']} {finding['confidence']}: {finding['message']}")
@@ -55,6 +60,14 @@ def main(argv=None):
     diff.add_argument("--root", type=Path, default=Path.cwd())
     diff.add_argument("--staged", action="store_true")
     diff.add_argument("--merge-base", action="store_true")
+    kernels = sub.add_parser("kernels", help="inspect an existing HIP library/code object; no compile or GPU")
+    kernels.add_argument("--input", type=Path, required=True)
+    kernels.add_argument("--arch", required=True)
+    kernels.add_argument("--base", type=Path, help="optional parent binary for resource deltas")
+    kernels.add_argument("--objdump", type=Path, help="optional installed LLVM objdump for static instruction counts")
+    kernels.add_argument("--filter", help="kernel symbol substring")
+    kernels.add_argument("--capture", type=Path, help="bind candidate hash to a retained loaded-build capture")
+    kernels.add_argument("--run", type=Path, help="matching phase report for observed symbol counts")
     trace = sub.add_parser("trace", help="analyze existing rocprofv3 CSVs; never launch GPU work")
     trace.add_argument("--input", type=Path, required=True)
     trace.add_argument("--marker", required=True, help="exact measured ROCTx range label")
@@ -71,7 +84,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (diff, trace, compare, report, scale, explain):
+    for child in (diff, kernels, trace, compare, report, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -79,6 +92,15 @@ def main(argv=None):
         if args.action == "diff":
             from .source import diff_report
             payload = diff_report(args.root, args.base, staged=args.staged, merge_base=args.merge_base)
+        elif args.action == "kernels":
+            from .resources import inspect_binary, resource_delta, bind_route
+            payload = inspect_binary(args.input, args.arch, objdump=args.objdump, name_filter=args.filter)
+            if bool(args.capture) != bool(args.run):
+                raise ValueError("--capture and --run must be supplied together")
+            if args.capture:
+                bind_route(payload, json.loads(args.capture.read_text()), json.loads(args.run.read_text()))
+            if args.base:
+                payload = resource_delta(inspect_binary(args.base, args.arch, objdump=args.objdump, name_filter=args.filter), payload)
         elif args.action == "trace":
             if not args.input.is_dir(): raise ValueError("--input must be a trace directory")
             payload = collect_trace(args.input, args.marker)

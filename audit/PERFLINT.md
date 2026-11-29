@@ -15,6 +15,9 @@ python3 audit/audit.py perflint report --capture /tmp/capture.json \
 python3 audit/audit.py perflint compare --base /tmp/parent.json --candidate /tmp/candidate.json
 python3 audit/audit.py perflint scaling --input /tmp/c1.json /tmp/c2.json /tmp/c4.json \
   --metric hip.kernel_launch_api_calls
+python3 audit/audit.py perflint kernels --arch gfx1151 --input /tmp/candidate.so \
+  --base /tmp/parent.so --objdump "$ROCM_PATH/lib/llvm/bin/llvm-objdump" \
+  --output /tmp/resources.json
 python3 audit/audit.py perflint explain PERF004 --format json
 ```
 
@@ -67,6 +70,23 @@ joined to asynchronous device activity by process/correlation ID, not guessed
 idle gaps. Raw traces stay outside Git. Reanalyze them without GPU work.
 `hipengine.benchmark.rocprof_cache` provides cache-only checks and bounded
 process-group cleanup for automated campaigns.
+
+## Inspect compiled kernels
+
+`kernels` reads existing HIP libraries, classic clang bundles, or AMDGPU ELF
+code objects. It never compiles, loads a library, or reserves a GPU. `--base`
+compares matching kernel symbols; missing fields and changed architecture/wave
+modes do not produce definitive deltas. `--objdump` optionally adds static
+instruction counts from the installed LLVM tool. Tool failure preserves the
+metadata report and names unavailable ISA coverage.
+
+The register ceiling reuses `scripts/gguf_prefill_kernel_resources.py` only for
+its supported architecture and wave mode. It is not observed occupancy or useful
+lane activity. Scratch growth is a reason to inspect, not proof of a slowdown.
+Use `--capture /tmp/capture.json --run /tmp/decode.json` to bind the candidate
+hash to retained loaded builds and phase kernel symbols. The trace lacks
+code-object addresses, so this join cannot exclude symbol collisions. Other
+backends and newer bundle formats need adapters; none are product restrictions.
 
 ## Diagnostic controls
 
