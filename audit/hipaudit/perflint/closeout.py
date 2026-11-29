@@ -47,6 +47,11 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         numerical = quality.get("numerical")
         check("public_numerical_smoke", ("passed" if numerical["hard_gates_passed"] else "failed")
               if bound and numerical else "unknown", numerical)
+        repeat = quality.get("repeat_logits_exact")
+        check("public_repeat_determinism", ("passed" if repeat else "failed")
+              if bound and repeat is not None else "unknown", repeat)
+        check("state_finiteness", quality.get("state_finiteness", "unknown")
+              if bound else "unknown", quality.get("state_finiteness"))
         for field in ("host_ownership", "device_span_consistency"):
             result = quality.get(field, {})
             check(field, result.get("status", "unknown") if bound else "unknown", result)
@@ -70,7 +75,8 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         ownership_failed = any(quality.get(k, {}).get("status") == "failed"
                                for k in ("host_ownership", "device_span_consistency"))
         state_failed = quality.get("state_finiteness") == "failed"
-        known_invalid = known_invalid or smoke_failed or ownership_failed or state_failed
+        repeat_failed = quality.get("repeat_logits_exact") is False
+        known_invalid = known_invalid or smoke_failed or ownership_failed or state_failed or repeat_failed
     validity = "invalid" if known_invalid else "unknown"
     return {"schema_version": 1, "kind": "perflint_closeout", "run_id": run["run_id"],
             "status": "partial", "measurement_validity": validity,

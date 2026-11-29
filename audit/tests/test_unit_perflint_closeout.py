@@ -46,6 +46,20 @@ def test_bound_numerical_failure_invalidates_evidence_but_unbound_does_not():
     assert closeout_report(run_record(), quality=quality)['measurement_validity'] == 'unknown'
 
 
+def test_bound_repeat_failure_is_visible_and_invalid():
+    for bound in (True, False):
+        for repeat in (True, False, None):
+            quality = {'census_binding': {'status': 'observed' if bound else 'unknown'},
+                       'repeat_logits_exact': repeat, 'state_finiteness': 'passed'}
+            report = closeout_report(run_record(), quality=quality)
+            checks = {c['name']: c['status'] for c in report['checks']}
+            expected = ('passed' if repeat else 'failed') if bound and repeat is not None else 'unknown'
+            assert checks['public_repeat_determinism'] == expected
+            assert checks['state_finiteness'] == ('passed' if bound else 'unknown')
+            assert report['measurement_validity'] == ('invalid' if bound and repeat is False else 'unknown')
+            assert not report['eligible_for_measured_best']
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"

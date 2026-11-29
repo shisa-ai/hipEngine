@@ -65,6 +65,17 @@ def test_existing_numerical_gate_replays_raw_arrays_without_full_pass(tmp_path):
     assert report['scorer']['revision']
 
 
+def test_repeat_comparison_requires_the_same_schedule():
+    from audit.hipaudit.perflint.quality_report import _repeat_exact
+    row = {'phase': 'decode', 'input_token_id': 2, 'position': 1, 'context_length': 2}
+    first = ({'rows': [row]}, np.array([[1., 2.]]))
+    different = ({'rows': [dict(row, input_token_id=3)]}, np.array([[3., 4.]]))
+    assert _repeat_exact([first, different]) is None
+    assert _repeat_exact([first, (first[0], different[1])]) is False
+    assert _repeat_exact([first, first]) is True
+    assert _repeat_exact([first]) is None
+
+
 def test_candidate_changed_after_scoring_cannot_bind(tmp_path):
     from audit.hipaudit.perflint.quality_report import bind_scored_capture
     strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')

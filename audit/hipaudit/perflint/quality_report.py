@@ -63,8 +63,9 @@ def _repeat_exact(samples):
     import numpy as np
     if len(samples) < 2:
         return None
-    return all(_schedule(samples[0]) == _schedule(s) and np.array_equal(samples[0][1], s[1])
-               for s in samples[1:])
+    if any(_schedule(samples[0]) != _schedule(s) for s in samples[1:]):
+        return None
+    return all(np.array_equal(samples[0][1], s[1]) for s in samples[1:])
 
 
 def _state_finiteness(samples):
