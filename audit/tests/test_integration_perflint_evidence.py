@@ -74,6 +74,41 @@ def test_replay_existing_gate_without_trusting_stored_pass(tmp_path):
     assert not result["evaluation"]["control_semantics"]["passed"]
 
 
+def test_replay_checks_producer_receipt_without_promoting_smoke(tmp_path):
+    from scripts.execution_profile_gguf_control_smoke import _write_capture_provenance
+    packet = packet_fixture(tmp_path)
+    receipt = _write_capture_provenance(
+        tmp_path, source_before={'commit': 'a'}, source_after={'commit': 'a'},
+        model={}, builds=[], backend='fixture', target_arch='fixture',
+        capture_paths=[tmp_path / f'{name}.json'
+                       for name in ('strict', 'candidate', 'repeat', 'isolation')])
+    payload = json.loads(packet.read_text())
+    payload['capture_provenance'] = receipt.name
+    packet.write_text(json.dumps(payload))
+    result = replay_evaluator(packet, root=ROOT)
+    assert result['producer_provenance']['status'] == 'observed'
+    assert result['producer_provenance']['coverage']['full_profile_contract'] == 'unknown'
+    assert not result['eligible_for_performance_claim']
+    original = receipt.read_text()
+    for mutation in ('source', 'duplicate', 'missing'):
+        content = json.loads(original)
+        if mutation == 'source':
+            content['source_after'] = {'commit': 'different'}
+        elif mutation == 'duplicate':
+            content['captures'].append(content['captures'][0])
+        else:
+            content['captures'] = []
+        receipt.write_text(json.dumps(content))
+        assert replay_evaluator(packet, root=ROOT)['producer_provenance']['status'] == 'invalid'
+    receipt.write_text(original)
+    capture = tmp_path / 'candidate.json'
+    capture.write_text(capture.read_text() + '\n')
+    result = replay_evaluator(packet, root=ROOT)
+    assert result['producer_provenance']['status'] == 'invalid'
+    assert result['evaluation']['decision']['status'] == 'passed'
+    assert not result['eligible_for_performance_claim']
+
+
 def test_nonfinite_logits_and_missing_repeat_cannot_win(tmp_path):
     packet = packet_fixture(tmp_path)
     np.save(tmp_path / "bad.npy", np.full((2, 4), np.nan, dtype=np.float32))

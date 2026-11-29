@@ -69,7 +69,7 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
     started = time.perf_counter()
     root, packet_path = Path(root).resolve(), Path(packet_path).resolve()
     packet = json.loads(packet_path.read_text())
-    fields = {"schema_version", "arithmetic_class", *REQUIRED, *REPEATED, *OPTIONAL}
+    fields = {"schema_version", "arithmetic_class", "capture_provenance", *REQUIRED, *REPEATED, *OPTIONAL}
     if not isinstance(packet, dict) or set(packet) - fields:
         raise ValueError("evaluation packet has unknown fields; verdicts/threshold overrides are not inputs")
     if packet.get("schema_version") != 1 or set(REQUIRED) - packet.keys():
@@ -77,6 +77,13 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
     if packet.get("arithmetic_class") not in {"T0", "T1", "T2", "T3"}:
         raise ValueError("evaluation packet needs arithmetic_class T0/T1/T2/T3")
     paths, command_args = {packet_path}, []
+    receipt_path = None
+    if 'capture_provenance' in packet:
+        value = packet['capture_provenance']
+        if not isinstance(value, str) or not value:
+            raise ValueError('capture_provenance needs a nonempty path')
+        receipt_path = (packet_path.parent / value).resolve()
+        paths.add(receipt_path)
     capture_inputs = {}
     for key in (*REQUIRED, *REPEATED, *OPTIONAL):
         values = packet.get(key, [] if key in REPEATED else None)
@@ -103,6 +110,7 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
     missing = [str(p) for p in sorted(paths) if not p.is_file()]
     report = {"schema_version": 1, "kind": "perflint_evaluator_replay", "status": "unavailable",
               "scorer": None,
+              "producer_provenance": {"status": "unknown"},
               "packet": str(packet_path), "inputs": [], "capture_inputs": {}, "evaluation": None,
               "eligible_for_performance_claim": False,
               "limitations": ["Numerical/ownership result applies to supplied captures, not an unbound census.",
@@ -144,6 +152,34 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
             ref['sha256'] = before[ref['path']]
             ref['logits']['sha256'] = before[ref['logits']['path']]
     report['capture_inputs'] = capture_inputs
+    if receipt_path is not None:
+        receipt_bytes = receipt_path.read_bytes()
+        receipt = json.loads(receipt_bytes)
+        reasons = []
+        if not isinstance(receipt, dict) or receipt.get('kind') != 'execution_profile_capture_provenance' or receipt.get('schema_version') != 1:
+            reasons.append('unsupported producer receipt')
+            receipt = {}
+        declared = receipt.get('captures', [])
+        if not isinstance(declared, list):
+            declared = []
+        for refs in capture_inputs.values():
+            for ref in refs:
+                matches = [item for item in declared if isinstance(item, dict)
+                           and item.get('path') == ref['path']]
+                if len(matches) != 1 or matches[0].get('sha256') != ref['sha256']:
+                    reasons.append('missing, duplicate or mismatched capture: ' + ref['path'])
+        if (receipt.get('source_changed_during_capture') is not False
+                or not receipt.get('source')
+                or receipt.get('source') != receipt.get('source_after')):
+            reasons.append('producer source stability is not established')
+        if hashlib.sha256(receipt_bytes).hexdigest() != before[str(receipt_path)]:
+            reasons.append('producer receipt changed during replay')
+        report['producer_provenance'] = {
+            'status': 'invalid' if reasons else 'observed', 'reasons': reasons,
+            'path': str(receipt_path), 'sha256': before[str(receipt_path)],
+            'coverage': receipt.get('coverage', {}),
+            'limitations': ['Association checks supplied capture hashes, not producer authenticity or census binding.'],
+        }
     changed = [path for path, digest in before.items() if not Path(path).is_file() or file_digest(path) != digest]
     if changed:
         report["status"] = "error"
