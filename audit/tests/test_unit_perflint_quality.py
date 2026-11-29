@@ -132,6 +132,23 @@ def test_allocation_coordinates_are_observed_without_defaults():
         'chunk_start_block_id': 8, 'pool_page_capacity': 32}
 
 
+def test_probe_uses_copied_logits_without_shared_buffer_read(monkeypatch):
+    from audit.hipaudit.perflint import quality
+    from hipengine.runtime import qwen35_gguf_runner as runtime
+    session = NS(runner=NS(vocab_size=2, fp16_recurrent_state=True),
+                 scratch=NS(), runtime=None, device_kv_layout_audit=lambda: {})
+    row = NS(slot=NS(session=session))
+    monkeypatch.setattr(runtime, '_gguf_device_kv_contiguous_base_row', lambda s: None)
+    monkeypatch.setattr(quality, 'read_logits', lambda *a: pytest.fail('shared buffer read'))
+    supplied = np.array([1., 2.], dtype=np.float32)
+    logits, state = quality.probe_row(None, row, 'prefill', 1, logits=supplied)
+    supplied[0] = 99
+    assert logits.tolist() == [1., 2.]
+    assert state['logits_finite']
+    with pytest.raises(ValueError, match='vocabulary'):
+        quality.probe_row(None, row, 'prefill', 1, logits=np.zeros((1, 2)))
+
+
 def test_missing_physical_slot_is_not_invented_as_zero():
     owner, row = owner_fixture()
     del row.slot.session._resident_slot_index

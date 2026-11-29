@@ -98,11 +98,17 @@ def read_logits(owner, row, phase):
     return host
 
 
-def probe_row(owner, row, phase, input_token):
+def probe_row(owner, row, phase, input_token, *, logits=None):
     """Read existing outputs only; do not change sampling or request state."""
     import numpy as np
     session = row.slot.session
-    logits = read_logits(owner, row, phase)
+    if logits is None:
+        logits = read_logits(owner, row, phase)
+    else:
+        logits = np.asarray(logits)
+        if logits.ndim != 1 or logits.size != int(session.runner.vocab_size):
+            raise ValueError('observed logits do not match the session vocabulary')
+        logits = logits.copy()
     state = {"logits_finite": bool(np.all(np.isfinite(logits))),
              "state_finite": None, "kv_finite": None,
              "kv_layout": session.device_kv_layout_audit(), "checkpoint": None}
