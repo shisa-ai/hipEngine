@@ -168,6 +168,50 @@ def test_gpu_hy4_expert_i8_wrappers_reject_geometry_they_do_not_support(case):
             free(allocation, runtime=runtime)
 
 
+def test_gpu_hy4_dense_panel_preserves_q8_projection_bits():
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        build_hy4_expert_i8, hy4_dense_panel_q8_i8, hy4_expert_gemm_q8_i8,
+        hy4_expert_stage_i8, hy4_pack_dense_panel,
+    )
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
+
+    rows, n, k = 64, 48, 192  # multiple panel and K-block transitions
+    rng = np.random.default_rng(29410)
+    x = rng.standard_normal((rows, k), dtype=np.float32)
+    raw = _q8_0_pack(rng.standard_normal((n, k), dtype=np.float32))
+    expected = x.astype(np.float64) @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).astype(np.float64).T
+    rt = get_hip_runtime()
+    opts = dict(runtime=rt, library=build_hy4_expert_i8())
+    allocations = []
+    try:
+        def put(a): return _upload(a, rt, allocations)
+        def alloc(shape, dtype): return _alloc(shape, dtype, rt, allocations)
+        wp, bp = put(raw), alloc(raw.shape, np.uint8)
+        hy4_pack_dense_panel(wp, bp, n, k, **opts)
+        planes = alloc((3, rows, k), np.int8)
+        da = alloc((rows, k // 32, 3), np.float32)
+        xs = alloc((rows, k // 32), np.float32)
+        hy4_expert_stage_i8(put(x), None, put(np.ones(rows, np.int32)), planes, da, xs, rows, k, 3, **opts)
+        tiles = rows // 16
+        plan = (put(np.zeros(tiles, np.int32)), put(np.arange(tiles, dtype=np.int32) * 16),
+                put(np.full(tiles, 16, np.int32)), None)
+        outputs = []
+        for weight, project in ((wp, hy4_expert_gemm_q8_i8), (bp, hy4_dense_panel_q8_i8)):
+            out = put(np.full((rows, n), np.nan, np.float32))
+            project(planes, da, weight, *plan, out, rows, n, k, tiles, 3, **opts)
+            rt.stream_synchronize(0)
+            outputs.append(_download(out, (rows, n), np.float32, rt))
+        assert np.isfinite(outputs).all()
+        np.testing.assert_array_equal(outputs[0].view(np.uint32), outputs[1].view(np.uint32))
+        assert np.abs(outputs[1] - expected).max() <= 3e-6 * np.abs(expected).max()
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
 @pytest.mark.parametrize("k,n", [(192, 48), (512, 16)])
 def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_reference(k, n):
     """Expert = head: token-major [tokens, heads, k] input, raw Q8_0 [heads][n][k] weights."""

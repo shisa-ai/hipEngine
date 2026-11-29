@@ -138,7 +138,7 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
 // out_row[r] (negative rows are skipped); without it, compact rows map to
 // themselves.
 // ---------------------------------------------------------------------------
-template <int P, bool Q8>
+template <int P, bool Q8, bool Panel>
 __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int8_t* __restrict__ planes, const float* __restrict__ da, const float* __restrict__ xsum,
     const uint8_t* __restrict__ qweight, const int32_t* __restrict__ tile_expert,
@@ -178,7 +178,11 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
 #pragma unroll
   for (int c = 0; c < 2; ++c) {
     const int col = cbase + c * 8 + a_s;
-    wbase[c] = qweight + a_expert * expert_bytes + static_cast<int64_t>(col < n ? col : 0) * row_bytes;
+    if constexpr (Panel) {
+      wbase[c] = qweight + (int64_t)blockIdx.x * nb * 544;  // dense matrix, not per-expert
+    } else {
+      wbase[c] = qweight + a_expert * expert_bytes + static_cast<int64_t>(col < n ? col : 0) * row_bytes;
+    }
   }
   const i32x4 mask = i32x4{0x0F0F0F0Fu, 0x0F0F0F0Fu, 0x0F0F0F0Fu, 0x0F0F0F0Fu};
 
@@ -201,7 +205,17 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     for (int c = 0; c < 2; ++c) {
       float scol0, ccol0, scol1, ccol1;
       i32x4 wj[2][2];
-      if constexpr (Q8) {
+      if constexpr (Panel) {
+        const int col = c * 8 + a_s;
+        const uint8_t* wb = wbase[c] + (int64_t)b0 * 544;
+        scol0 = (float)reinterpret_cast<const _Float16*>(wb + 512)[col];
+        scol1 = (float)reinterpret_cast<const _Float16*>(wb + 544 + 512)[col];
+        ccol0 = ccol1 = 0.f;
+        wj[0][0] = load_i8x16(wb + col * 16);
+        wj[0][1] = load_i8x16(wb + 256 + col * 16);
+        wj[1][0] = load_i8x16(wb + 544 + col * 16);
+        wj[1][1] = load_i8x16(wb + 544 + 256 + col * 16);
+      } else if constexpr (Q8) {
         // Q8_0: [d fp16][32 int8] per block; the two sub-blocks are 34 bytes apart
         const uint8_t* wb0 = wbase[c] + static_cast<int64_t>(b0) * 34;
         const uint8_t* wb1 = wb0 + 34;
@@ -278,18 +292,18 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
 }
 
 namespace {
-template <int P, bool Q8>
+template <int P, bool Q8, bool Panel = false>
 int launch_gemm(const int8_t* planes, const float* da, const float* xsum, const uint8_t* qweight,
                 const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt,
                 const int32_t* out_row, float* out, int rows, int n, int k, int tiles, hipStream_t stream) {
   const dim3 block(32);
   const dim3 grid(static_cast<unsigned>((n + 15) / 16), static_cast<unsigned>(tiles / 2));
-  hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8>), grid, block, 0, stream, planes, da, xsum, qweight, tile_expert,
+  hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<P, Q8, Panel>), grid, block, 0, stream, planes, da, xsum, qweight, tile_expert,
                      tile_row0, tile_cnt, out_row, out, rows, n, k);
   return static_cast<int>(hipGetLastError());
 }
 
-template <bool Q8>
+template <bool Q8, bool Panel = false>
 int gemm_entry(const int8_t* planes, const float* da, const float* xsum, const uint8_t* qweight,
                const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt, const int32_t* out_row,
                float* out, int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
@@ -299,9 +313,9 @@ int gemm_entry(const int8_t* planes, const float* da, const float* xsum, const u
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (planes_n == 3) {
-    return launch_gemm<3, Q8>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
+    return launch_gemm<3, Q8, Panel>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
   }
-  return launch_gemm<2, Q8>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
+  return launch_gemm<2, Q8, Panel>(planes, da, xsum, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles, stream);
 }
 }  // namespace
 
@@ -336,4 +350,28 @@ extern "C" int hipengine_hy4_expert_gemm_q8_i8(const int8_t* planes, const float
                                                int n, int k, int tiles, int planes_n, hipStream_t stream) {
   return gemm_entry<true>(planes, da, nullptr, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles,
                           planes_n, stream);
+}
+
+extern "C" int hipengine_hy4_dense_panel_q8_i8(const int8_t* planes, const float* da, const uint8_t* weights,
+    const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
+    int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
+  return gemm_entry<true, true>(planes, da, nullptr, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
+}
+
+// Each wave copies 16 adjacent output columns, one K block per column.
+__global__ void hy4_pack_dense_panel(const uint8_t* src, uint8_t* dst, int nb) {
+  const int col = threadIdx.x & 15, half = threadIdx.x >> 4;
+  const int panel = blockIdx.x, b = blockIdx.y;
+  uint8_t* out = dst + ((int64_t)panel * nb + b) * 544;
+  const uint8_t* in = src + ((int64_t)(panel * 16 + col) * nb + b) * 34;
+  uint4 codes;
+  memcpy(&codes, in + 2 + half * 16, 16);
+  reinterpret_cast<uint4*>(out)[half * 16 + col] = codes;
+  if (!half) memcpy(out + 512 + 2 * col, in, 2);
+}
+
+extern "C" int hipengine_hy4_pack_dense_panel(const uint8_t* src, uint8_t* dst, int n, int k, hipStream_t stream) {
+  if (!src || !dst || n <= 0 || (n & 15) || k <= 0 || (k & 63) || k / 32 > 65535) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(hy4_pack_dense_panel, dim3(n / 16, k / 32), dim3(32), 0, stream, src, dst, k / 32);
+  return hipGetLastError();
 }

@@ -362,6 +362,9 @@ class Hy4DeviceSession:
         opts = dict(runtime=self.runtime, library=self.w._expert_i8_library)
         hy4_expert_stage_i8(src, None, buf['dense_mask'], buf['head_planes'], buf['head_da'], buf['head_xs'],
                             rows, k, EXPERT_I8_PLANES, **opts)
+        panel_ptr = self.w._dense_panels.get(ptr)
+        if panel_ptr is not None:
+            gemm, ptr = self.w._dense_panel_gemm, panel_ptr
         gemm(buf['head_planes'], buf['head_da'], ptr, buf['dense_te'], buf['dense_tr'], buf['dense_tc'], None,
              dst, rows, n, k, rows // EXPERT_TILE, EXPERT_I8_PLANES, **opts)
         return True

@@ -16,7 +16,8 @@ def test_dense_staged_uses_only_complete_tile_pairs_and_private_plan(monkeypatch
     s._bytes = {key: 1 << 30 for key in s._buf}
     s.rows, s._dense_plan_ready = 512, False
     s.runtime = SimpleNamespace(memcpy=lambda dst, *args: calls.append(dst))
-    s.w = SimpleNamespace(_head_grouped_i8=lambda *a, **kw: calls.append('gemm'), _expert_i8_library=object())
+    s.w = SimpleNamespace(_head_grouped_i8=lambda *a, **kw: calls.append('gemm'), _expert_i8_library=object(),
+                          _dense_panels={})
     monkeypatch.setattr(mod, 'hy4_expert_stage_i8', lambda *a, **kw: calls.append('stage'))
     assert s._dense_staged(1, 2, 3, rows, k, n) is want
     if want:
@@ -28,3 +29,20 @@ def test_dense_staged_uses_only_complete_tile_pairs_and_private_plan(monkeypatch
         assert not s._dense_staged(1, 2, 3, rows, k, n)
     else:
         assert calls == []
+
+
+def test_dense_prefill_selects_packed_weights_without_replacing_decode_storage(monkeypatch):
+    s = object.__new__(mod.Hy4DeviceSession)
+    s.rows, s._dense_plan_ready = 512, True
+    s._buf = dict.fromkeys(('head_planes', 'head_da', 'head_xs', 'dense_te', 'dense_tr', 'dense_tc', 'dense_mask'), 1)
+    s._bytes = dict.fromkeys(s._buf, 1 << 30)
+    calls = []
+    s.runtime = object()
+    s.w = SimpleNamespace(_expert_i8_library=object(), _dense_panels={101: 202},
+                          _dense_panel_gemm=lambda *a, **kw: calls.append(('panel', a[2])),
+                          _head_grouped_i8=lambda *a, **kw: calls.append(('raw', a[2])))
+    monkeypatch.setattr(mod, 'hy4_expert_stage_i8', lambda *a, **kw: None)
+    assert not s._dense_staged(1, 101, 3, 1, 3072, 1024)
+    assert s._dense_staged(1, 101, 3, 512, 3072, 1024)
+    assert s._dense_staged(1, 103, 3, 512, 3072, 1024)
+    assert calls == [('panel', 202), ('raw', 103)]

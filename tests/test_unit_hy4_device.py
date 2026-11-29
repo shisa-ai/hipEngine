@@ -104,6 +104,32 @@ def test_plain_weights_use_the_host_session(monkeypatch):
     assert [type(s).__name__ for s in FakeSession.built] == ['FakeSession']
 
 
+@pytest.mark.parametrize('short_on_memory', [True, False])
+def test_optional_dense_panels_preserve_raw_weights_on_allocation_failure(short_on_memory):
+    from hipengine.core.hip import HipError
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    # Two eligible large matrices require separate owners. If allocation races
+    # the capacity check, the first owner must be freed before raw fallback.
+    shape = (16384, 4096)
+    size = shape[0] * (shape[1] // 32) * 34
+    raw = {name: (ptr, shape, Q.Q8_0, size) for name, ptr in [('left', 128), ('right', 256)]}
+    calls = []
+
+    def malloc(nbytes):
+        calls.append(('malloc', nbytes))
+        if len(calls) == 2:
+            raise HipError(2, 'out of memory')
+        return 4096
+
+    runtime = SimpleNamespace(mem_get_info=lambda: (0 if short_on_memory else 16 << 30, 32 << 30),
+                              malloc=malloc, free=lambda ptr: calls.append(('free', ptr)))
+    w = SimpleNamespace(runtime=runtime, _device=raw.copy(), _dense_panels={}, resident_bytes=2 * size)
+    Hy4Weights._prepare_dense_panels(w)
+    assert calls == ([] if short_on_memory else [('malloc', size), ('malloc', size), ('free', 4096)])
+    assert not w._dense_panels and w._device == raw and w.resident_bytes == 2 * size
+
+
 def test_session_is_released_when_generation_fails(monkeypatch):
     g = generator(monkeypatch)
     FakeSession.fail_after = 0

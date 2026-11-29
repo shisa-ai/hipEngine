@@ -15,6 +15,7 @@ from hipengine.core.hip import get_hip_runtime
 _STAGE_ARGS = (ctypes.c_void_p,) * 7 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,)
 _GEMM_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 5 + (ctypes.c_void_p,)
 _GEMM_Q8_ARGS = (ctypes.c_void_p,) * 8 + (ctypes.c_int,) * 5 + (ctypes.c_void_p,)
+_PACK_ARGS = (ctypes.c_void_p,) * 2 + (ctypes.c_int,) * 2 + (ctypes.c_void_p,)
 EXPERT_I8_PLANES = 3
 
 
@@ -56,6 +57,19 @@ def hy4_expert_gemm_q4k_i8(planes, da, xsum, qweight, tile_expert, tile_row0, ti
                 planes_n, stream)
     if status:
         runtime.check(status)
+
+def hy4_pack_dense_panel(src, dst, n, k, *, stream=0, library=None, runtime=None):
+    """Pack one resident Q8 matrix; complete panels occupy exactly the raw byte count."""
+    fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_pack_dense_panel', _PACK_ARGS, ctypes.c_int)
+    (runtime or get_hip_runtime()).check(fn(src, dst, n, k, stream))
+
+
+def hy4_dense_panel_q8_i8(planes, da, qweight, te, tr, tc, out_row, out, rows, n, k, tiles, planes_n,
+                          *, stream=0, library=None, runtime=None):
+    """Multiply by one dense panel-packed Q8 matrix (not a per-head weight)."""
+    fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_dense_panel_q8_i8', _GEMM_Q8_ARGS, ctypes.c_int)
+    (runtime or get_hip_runtime()).check(fn(planes, da, qweight, te, tr, tc, out_row or 0, out, rows, n, k, tiles, planes_n, stream))
+
 
 def hy4_expert_gemm_q8_i8(planes, da, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k, tiles,
                           planes_n, *, stream=0, library=None, runtime=None):

@@ -7,20 +7,19 @@ Last updated: **2026-11-29 UTC**
 Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
 FP32 latent KV and no speculation in hipEngine.
 
-At 512 input tokens, hipEngine reached **58.98% and 59.22% of llama.cpp's
-prefill throughput** in two runs, up from 55.83–55.88% before skipping future
-attention scores. Decode was 1.23–1.25× as fast as llama.cpp. These are geometric
-means across four prompts; the table spans per-prompt medians from both
-runs. Both engines used the same shards and input tokens. All 24 greedy
-continuations matched across 33 outputs (32 timed decode transitions).
+At 512 input tokens, hipEngine reached **61.22% and 61.09% of llama.cpp's
+prefill throughput**, up from 58.98–59.22% before caching packed Q8 weights.
+The cache adds 5.52 GiB when memory permits. Decode was 1.24–1.25× as fast.
+Ratios are geometric means across four prompts; the table spans per-prompt
+medians. All 24 greedy continuations matched (33 outputs, 32 timed transitions).
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 144.07–146.85 | 13.54–13.68 |
-| llama.cpp (ROCm) | 243.31–248.95 | 10.92–11.28 |
+| hipEngine | 147.28–151.05 | 13.52–13.67 |
+| llama.cpp (ROCm) | 241.78–248.30 | 10.78–11.13 |
 
-[Attention timings, full-logit checks and paired answers](results/2026-11-29-gfx1151-hy4-causal-scores.json)
-· [Previous routed expert results](results/2026-11-29-gfx1151-hy4-expert-superblock.json)
+[Packed-weight timings, memory and quality checks](results/2026-11-29-gfx1151-hy4-dense-q8-panels.json)
+· [Previous attention results](results/2026-11-29-gfx1151-hy4-causal-scores.json)
 · [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop

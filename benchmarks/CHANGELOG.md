@@ -1,3 +1,5 @@
+- **2026-11-29** — Caching 5.52 GiB of packed dense Q8 weights raised ZBook Hy4 p512 prefill from 145–146 to 150 tok/s (2.6–3.5% faster by run). Full logits and all 18 completed answers matched the previous build. [Public runs and packing cost](results/2026-11-29-gfx1151-hy4-dense-q8-panels.json).
+
 - **2026-11-29** — Skipping future Hy4 attention scores raised ZBook p512 prefill from 136–139 to 144–147 tok/s. The matched ratio against llama.cpp rose 5.6–6.0%; all 1,248 full-logit rows matched the previous build bit for bit. [Timings and correctness checks](results/2026-11-29-gfx1151-hy4-causal-scores.json).
 
 - **2026-11-29** — Accumulating Hy4 routed Q4_K projections over whole superblocks raised ZBook p512 prefill from 120–123 to 136–139 tok/s. The matched ratio against llama.cpp rose by 12.9–13.0% across two runs, with all 24 continuations matching. [Performance, accuracy and task checks](results/2026-11-29-gfx1151-hy4-expert-superblock.json).
