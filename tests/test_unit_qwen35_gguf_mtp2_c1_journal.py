@@ -95,6 +95,7 @@ class _Target:
             memcpy=lambda *args: None,
             device_synchronize=lambda: None,
         )
+        self._last_target_hidden_normalized = True
         self.last_target_hidden = Tensor.from_handle(
             0x1100, (1, 8), DType.BF16, Device("hip", 0)
         )

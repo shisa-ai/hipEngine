@@ -750,6 +750,7 @@ class _StateJournal:
     initial_state_only: bool
     initial_state_captured: bool
     buffers: tuple[DeviceBuffer, ...]
+    initial_hidden_normalized: bool = False
 
     @classmethod
     def allocate(
@@ -916,6 +917,9 @@ class _StateJournal:
     ) -> None:
         self.initial_state_captured = False
         hidden = self.target.last_target_hidden
+        self.initial_hidden_normalized = bool(
+            getattr(self.target, "_last_target_hidden_normalized", False)
+        )
         self._copy_d2d(self.initial_hidden.ptr, hidden.ptr, self.hidden_nbytes, stream=stream)
         if self.producer_capture_initial_state and not bool(force_consumer_state):
             return
@@ -968,6 +972,7 @@ class _StateJournal:
             if not self._copy_initial_state(restore=True, stream=stream):
                 self._restore_state_index(0, stream=stream)
         self._restore_hidden(self.initial_hidden.ptr, stream=stream)
+        self.target._last_target_hidden_normalized = self.initial_hidden_normalized
 
     def restore_row(self, row: int, *, stream: int = 0) -> None:
         if self.initial_state_only:

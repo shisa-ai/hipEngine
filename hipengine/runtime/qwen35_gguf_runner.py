@@ -13579,7 +13579,8 @@ class Qwen35GGUFResidentSession:
     _logits_host: np.ndarray | None = field(default=None, init=False)
     _buffers: tuple[object, ...] = field(default=(), init=False)
     _position = resident_state_field("canonical", "position")
-    _last_target_hidden_ptr: int = field(default=0, init=False)
+    _target_hidden_ptr: int = field(default=0, init=False)
+    _last_target_hidden_normalized: bool = field(default=False, init=False)
     _reset_current_slot_only: bool = field(default=False, init=False)
     _hidden_seed_fp32_populated: bool = field(default=False, init=False)
     _last_pre_output_norm_hidden: np.ndarray | None = field(default=None, init=False)
@@ -14699,7 +14700,9 @@ class Qwen35GGUFResidentSession:
             HipMemcpyKind.DEVICE_TO_DEVICE,
             int(stream),
         )
+        normalized = self._last_target_hidden_normalized
         self._last_target_hidden_ptr = int(hidden.ptr)
+        self._last_target_hidden_normalized = normalized
         return True
 
     def _finalize_external_dms_prefill(
@@ -17534,13 +17537,24 @@ class Qwen35GGUFResidentSession:
         )
 
     @property
-    def last_target_hidden(self) -> Tensor:
-        """Final trunk hidden row that produced the most recent target sample.
+    def _last_target_hidden_ptr(self) -> int:
+        return self._target_hidden_ptr
 
-        Target-attached draft models consume the pre-output-norm trunk row
-        together with the next root token. The pointer is owned by the resident
-        target session and is valid until the next target forward overwrites
-        its scratch.
+    @_last_target_hidden_ptr.setter
+    def _last_target_hidden_ptr(self, value: int) -> None:
+        # Most producers publish the trunk row. A producer that publishes an
+        # output-normalized row sets the flag after the pointer.
+        self._target_hidden_ptr = int(value)
+        self._last_target_hidden_normalized = False
+
+    @property
+    def last_target_hidden(self) -> Tensor:
+        """Final hidden row that produced the most recent target sample.
+
+        The row is the pre-output-norm trunk row unless
+        ``_last_target_hidden_normalized`` is set. The pointer is owned by the
+        resident target session and is valid until the next target forward
+        overwrites its scratch.
         """
 
         if self.runner is None or self._last_target_hidden_ptr == 0:
@@ -25395,6 +25409,7 @@ class Qwen35GGUFResidentSession:
                 int(stream),
             )
             session._last_target_hidden_ptr = int(destination.ptr)
+            session._last_target_hidden_normalized = True
         token_host = self._read_target_block_row_tokens(rows, stream=stream)
         logits_host = None
         if return_logits:
