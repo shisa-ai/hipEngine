@@ -2,6 +2,12 @@
   "schema_version": 1,
   "scope": "Known synthetic source fixtures, not unseen agent tasks",
   "cases": [
+    {"id":"host-selection-bad","expected":["PERF004","PERF020"],"source":"import numpy as np\nfrom hipengine.core.memory import copy_device_to_host, host_array_ptr\ndef decode(device, host):\n copy_device_to_host(host_array_ptr(host), device)\n return np.argmax(host)\n"},
+    {"id":"host-selection-repair","expected":[],"source":"def decode(device):\n return device_sampler(device)\n"},
+    {"id":"host-selection-reference-control","expected":[],"source":"import numpy as np\nfrom hipengine.core.memory import copy_device_to_host, host_array_ptr\ndef cpu_reference(device, host):\n copy_device_to_host(host_array_ptr(host), device)\n return np.argmax(host)\n"},
+    {"id":"architecture-branch-bad","path":"hipengine/dispatch/example.py","expected":["PERF023"],"source":"def choose(backend):\n if backend == 'hip_gfx1151':\n  return special()\n return generic()\n"},
+    {"id":"architecture-branch-repair","path":"hipengine/dispatch/example.py","expected":[],"source":"def choose(backend):\n return registry.resolve(backend)\n"},
+    {"id":"architecture-backend-control","path":"hipengine/kernels/hip_gfx1151/example.py","expected":[],"source":"def choose(backend):\n if backend == 'hip_gfx1151':\n  return special()\n return generic()\n"},
     {"id":"lane-reduction-bad","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":["PERF002"],"source":"__global__ void reduce(const float* x, float* out, int n) { float sum=0; if(threadIdx.x==0) { for(int i=0;i<n;++i) sum+=x[i]; out[blockIdx.x]=sum; } }"},
     {"id":"lane-reduction-repair","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":[],"source":"__global__ void reduce(const float* x, float* out, int n) { float sum=0; for(int i=threadIdx.x;i<n;i+=blockDim.x) sum+=x[i]; sum=block_reduce_sum(sum); if(threadIdx.x==0) out[blockIdx.x]=sum; }"},
     {"id":"lane-reduction-small-control","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":[],"source":"__global__ void reduce(const float* x, float* out, int n) { float sum=0; if(threadIdx.x==0) { for(int i=0;i<4;++i) sum+=x[i]; out[blockIdx.x]=sum; } }"},
@@ -23,8 +29,8 @@
     {"id":"load-bad","expected":["PERF006"],"source":"import ctypes\ndef step(x):\n return ctypes.CDLL(x)\n"},
     {"id":"load-repair","expected":[],"source":"def step(x):\n return x.library\n"},
     {"id":"load-cold-control","expected":[],"source":"import ctypes\ndef prepare(x):\n return ctypes.CDLL(x)\n"},
-    {"id":"copy-bad","expected":["PERF004"],"source":"from hipengine.core.memory import copy_device_to_host as readback\ndef decode(x):\n readback(x)\n"},
+    {"id":"copy-bad","expected":["PERF004"],"source":"from hipengine.core.memory import copy_device_to_host as readback\ndef decode(host_ptr, device):\n readback(host_ptr, device)\n"},
     {"id":"copy-repair","expected":[],"source":"def decode(x):\n return x\n"},
-    {"id":"copy-output-control","expected":[],"source":"from hipengine.core.memory import copy_device_to_host as readback\ndef publish_token(x):\n readback(x)\n"}
+    {"id":"copy-output-control","expected":[],"source":"from hipengine.core.memory import copy_device_to_host as readback\ndef publish_token(host_ptr, device):\n readback(host_ptr, device)\n"}
   ]
 }
