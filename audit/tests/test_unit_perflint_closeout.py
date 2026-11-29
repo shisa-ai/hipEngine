@@ -1,8 +1,27 @@
 """Closeout never turns unbound verdicts or selected tests into measured wins."""
 import copy
 
+import pytest
+
 from audit.hipaudit.perflint.closeout import closeout_report
 from audit.tests.test_unit_perflint_census import run_record
+
+
+@pytest.mark.parametrize('field', [
+    'kv_transfer_consistency', 'cache_view_consistency',
+    'allocation_coordinate_consistency', 'prefill_argument_consistency',
+])
+@pytest.mark.parametrize('bound', [True, False])
+@pytest.mark.parametrize('status', ['passed', 'failed', 'unknown'])
+def test_observed_ownership_checks_require_capture_binding(field, bound, status):
+    quality = {'census_binding': {'status': 'observed' if bound else 'unknown'},
+               field: {'status': status}}
+    report = closeout_report(run_record(), quality=quality)
+    checks = {check['name']: check['status'] for check in report['checks']}
+    assert checks[field] == (status if bound else 'unknown')
+    assert report['measurement_validity'] == (
+        'invalid' if bound and status == 'failed' else 'unknown')
+    assert not report['eligible_for_measured_best']
 
 
 def test_self_certified_pass_does_not_substantiate_a_win():
