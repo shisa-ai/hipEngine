@@ -2,10 +2,56 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 
 from .records import observation, validate_run
 from .rules import evaluate
 from .trace import collect_trace
+
+
+def workload_identity(capture):
+    """Exact workload digest, not a correctness verdict or runtime admission key."""
+    prompt = capture.get('prompt_token_ids')
+    outputs = [s.get('generated_token_ids') for s in capture.get('samples', [])]
+    if (not prompt or not outputs or any(o is None for o in outputs)
+            or capture.get('decode_tokens') is None or capture.get('prefix_cache') is None):
+        return None
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
+    return {'prompt_sha256': digest(prompt), 'outputs_sha256': digest(outputs),
+            'decode_tokens': capture['decode_tokens'], 'repetitions': len(outputs),
+            'prefix_cache': capture['prefix_cache']}
+
+
+def bind_quality_capture(run, capture):
+    """Compare provenance only; matching diagnostics do not certify a full gate."""
+    expected = {
+        'source': capture.get('source'), 'builds': capture.get('builds'),
+        'environment': capture.get('environment'),
+        'variant_manifest': capture.get('variant_manifest'),
+        'workload_identity': workload_identity(capture),
+    }
+    reasons = []
+    for key, value in expected.items():
+        if not value or run.get(key) != value:
+            reasons.append(f'{key} differs or is unavailable')
+    scenario = run.get('scenario', {})
+    for key, value in {
+        'model': capture.get('model', {}).get('fingerprint'), 'quant': capture.get('quant'),
+        'profile': capture.get('profile'), 'shape': capture.get('shape'),
+        'entry_point': capture.get('entry_point'),
+        'diagnostic_mutation': capture.get('diagnostic_mutation'),
+    }.items():
+        if value is None or scenario.get(key) != value:
+            reasons.append(f'{key} differs or is unavailable')
+    if capture.get('collector_mode') != 'quality':
+        reasons.append('not a diagnostic quality capture')
+    if capture.get('source_changed_during_capture') is not False or run.get('source_changed_during_capture') is not False:
+        reasons.append('stable source not established')
+    return {'status': 'unknown' if reasons else 'observed', 'reasons': reasons,
+            'full_profile_contract': 'unknown', 'eligible_for_performance_claim': False,
+            'scope': 'matching diagnostic workload and provenance, not complete profile validation'}
 
 
 def assemble(capture, trace_dir, phase):
@@ -53,6 +99,7 @@ def assemble(capture, trace_dir, phase):
     run = {
         "schema_version": 1, "run_id": f"{capture['run_id']}:{phase}",
         "source": capture["source"], "builds": capture["builds"],
+        "capture_run_id": capture["run_id"], "workload_identity": workload_identity(capture),
         "environment": capture["environment"],
         "scenario": {"model": capture["model"]["fingerprint"], "quant": capture["quant"],
                      "profile": capture["profile"], "phase": phase, "shape": capture["shape"],

@@ -41,6 +41,33 @@ class ReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no phase work"):
             assemble(c, "/tmp/fixture", "decode")
 
+    def test_schedule_identity_is_preserved_without_raw_prompt(self):
+        c = capture()
+        c.update(prompt_token_ids=[1, 2], decode_tokens=2, prefix_cache='off')
+        c['samples'][0]['generated_token_ids'] = [[3, 4], [3, 4]]
+        with patch('audit.hipaudit.perflint.report.collect_trace', return_value=self.trace()):
+            first = assemble(c, '/tmp/fixture', 'decode')
+            c['prompt_token_ids'] = [2, 1]
+            second = assemble(c, '/tmp/fixture', 'decode')
+        self.assertNotEqual(first['workload_identity'], second['workload_identity'])
+        self.assertNotIn('prompt_token_ids', first['workload_identity'])
+        self.assertEqual(first['capture_run_id'], 'r')
+
+    def test_binding_rejects_same_shape_different_prompt(self):
+        from audit.hipaudit.perflint.report import bind_quality_capture
+        c = capture()
+        c.update(prompt_token_ids=[1, 2], decode_tokens=2, prefix_cache='off',
+                 source_changed_during_capture=False, diagnostic_mutation='none',
+                 builds=[{'sha256': 'fixture'}], variant_manifest={'fixture': True})
+        c['samples'][0]['generated_token_ids'] = [[3, 4], [3, 4]]
+        with patch('audit.hipaudit.perflint.report.collect_trace', return_value=self.trace()):
+            run = assemble(c, '/tmp/fixture', 'decode')
+        c['collector_mode'] = 'quality'
+        self.assertEqual(bind_quality_capture(run, c)['status'], 'observed')
+        self.assertFalse(bind_quality_capture(run, c)['eligible_for_performance_claim'])
+        c['prompt_token_ids'] = [2, 1]
+        self.assertEqual(bind_quality_capture(run, c)['status'], 'unknown')
+
     def test_legacy_capture_is_not_claimed_observed(self):
         old = capture(); old.pop("process_id")
         with patch("audit.hipaudit.perflint.report.collect_trace", return_value=self.trace()):

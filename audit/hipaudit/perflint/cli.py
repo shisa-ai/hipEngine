@@ -113,6 +113,7 @@ def main(argv=None):
     quality.add_argument("--candidate", type=Path, required=True)
     quality.add_argument("--root", type=Path, default=Path.cwd())
     quality.add_argument("--scorer-base", default="HEAD")
+    quality.add_argument("--run", type=Path, help="optional census report to check diagnostic workload/provenance binding")
     evidence = sub.add_parser("evaluate", help="replay raw captures with the existing base-revision profile evaluator; CPU only")
     evidence.add_argument("--packet", type=Path, required=True)
     evidence.add_argument("--root", type=Path, default=Path.cwd())
@@ -190,6 +191,10 @@ def main(argv=None):
         elif args.action == "quality":
             from .quality_report import compare_quality
             payload = compare_quality(args.strict, args.candidate, root=args.root, base=args.scorer_base)
+            if args.run:
+                from .report import bind_quality_capture
+                payload["census_binding"] = bind_quality_capture(
+                    json.loads(args.run.read_text()), json.loads(args.candidate.read_text()))
         elif args.action in {"evaluate", "closeout"}:
             from .evidence import replay_evaluator
             replay = replay_evaluator(args.packet, root=args.root, base=args.scorer_base) if args.packet else None
