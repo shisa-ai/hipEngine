@@ -25,9 +25,14 @@ python3 audit/audit.py perflint explain PERF004 --format json
 `diff` compares the selected revision with the worktree (including untracked
 source) or, with `--staged`, the index. It reports new findings, with pre-existing
 and resolved findings in separate JSON sections. Python compute-owner AST checks
-resolve imported launch, copy, allocation and setup calls. Parse errors are
-unknown coverage, not clean results. Native-source and indirect-call analysis
-remain unsupported; source clues are heuristic, never measured defects.
+resolve imported launch, copy, allocation and setup calls in warmed owners.
+Native HIP/CUDA checks tokenize explicit `__global__`
+kernels and flag lane-zero reductions or long index-free loops. These are
+heuristics: macro expansion, indirect calls, launch geometry, dependencies and
+arithmetic contracts are not resolved. Literal loops of at most 32 iterations
+are omitted as a noise control, not a hardware limit. Dynamic loop extents remain
+unknown; tiny runtime loops and strict ordered reductions may be legitimate.
+Parse errors are unknown coverage, not clean results.
 
 Analysis commands support `--format text|json` and `--output`. Counts belong to
 the batch and measured owner window. Scaling normalizes by logical steps and

@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 CATALOG = {
+    "PERF001": {"name": "independent-axis-parallelism", "requires": ["native_source", "loop_extent", "index_use"],
+                "next_action": "Inspect actual launch geometry and dependencies before distributing independent work; confirm with the affected route.",
+                "exceptions": ["tiny control work", "true dependencies", "small-shape crossover"]},
+    "PERF002": {"name": "single-lane-reduction", "requires": ["native_source", "lane_guard", "loop_extent"],
+                "next_action": "Check cooperative reduction against the existing numerical contract; source alone does not permit reassociation.",
+                "exceptions": ["tiny serial finalization", "ordered arithmetic contract", "measured resource tradeoff"]},
     "PERF003": {"name": "serial-row-submission", "requires": ["native.compute_entries", "batch_width"],
                 "next_action": "Compare native batch submission at the same grouping; check ragged groups and chunk limits.",
                 "exceptions": ["ragged groups", "memory-limited chunks", "measured small-shape crossover"]},

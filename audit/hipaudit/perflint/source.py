@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..checks import SourceIndex
 from .rules import finding
+from .native_source import SUFFIXES, analyze_native
 
 PRODUCT = ("hipengine/runtime/", "hipengine/generation/", "hipengine/dispatch/", "hipengine/models/", "hipengine/kernels/")
 HOT = re.compile(r"(?:^|_)(?:step|decode|prefill|forward|compute)(?:_|$)")
@@ -39,7 +40,9 @@ def _name(node):
 
 
 def analyze_source(text, path):
-    """Analyze one Python owner. Tests/control-plane/cold setup are not hot paths."""
+    """Analyze known compute owners; source clues never prove dynamic cost."""
+    if path.startswith("hipengine/kernels/") and path.endswith(SUFFIXES):
+        return analyze_native(text, path)
     if not path.endswith(".py") or not path.startswith(PRODUCT):
         return {"status": "not_applicable", "findings": [], "reason": "not a supported Python compute owner"}
     try:
@@ -150,7 +153,8 @@ def diff_report(root, base="HEAD", *, staged=False, merge_base=False):
     changes, introduced, existing, resolved, unavailable = [], [], [], [], []
     for raw in sorted(paths):
         path = raw.decode("utf-8")
-        if not path.endswith(".py") or not path.startswith(PRODUCT):
+        supported = (path.endswith(".py") and path.startswith(PRODUCT)) or (path.startswith("hipengine/kernels/") and path.endswith(SUFFIXES))
+        if not supported:
             changes.append({"path": path, "status": "not_analyzed"})
             continue
         old = _text(_git(root, "show", f"{revision}:{path}", allow_missing=True), path)
@@ -171,6 +175,8 @@ def diff_report(root, base="HEAD", *, staged=False, merge_base=False):
                 changed_lines.update(range(j1 + 1, j2 + 1))
         change["changed_lines"] = sorted(changed_lines)
         before, after = analyze_source(old, path), analyze_source(new, path)
+        if after["status"] == "partial":
+            change["coverage"] = after["reason"]
         if after["status"] == "error" or before["status"] == "error":
             unavailable.append({"path": path, "reason": f"before: {before['reason']}; after: {after['reason']}"})
             # A broken parse cannot prove old findings repaired.
@@ -187,8 +193,8 @@ def diff_report(root, base="HEAD", *, staged=False, merge_base=False):
             else:
                 existing.append(f)
         resolved.extend(f for f in before["findings"] if f["fingerprint"] not in after_keys)
-    return {"schema_version": 1, "status": "partial" if unavailable else "observed", "base": revision,
+    return {"schema_version": 1, "status": "partial" if unavailable or any("coverage" in c for c in changes) else "observed", "base": revision,
             "mode": "staged" if staged else "worktree", "changes": changes, "findings": introduced,
             "preexisting_findings": existing, "resolved_findings": resolved, "unavailable": unavailable,
             "elapsed_seconds": time.perf_counter() - started,
-            "coverage": "Changed Python compute owners only; native source, indirect calls and whole-program behavior are not inferred."}
+            "coverage": "Changed Python compute owners and explicit native kernels; indirect calls, preprocessor expansion and whole-program behavior are not inferred."}
