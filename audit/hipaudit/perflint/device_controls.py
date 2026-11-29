@@ -19,6 +19,39 @@ def read_integer_tensor(tensor, *, runtime, max_elements=65536):
     return host.tolist()
 
 
+def check_cache_views(rows):
+    """Check observed prefill views against session backing, not page identity."""
+    failures, unknown, observed = [], [], 0
+    for index, row in enumerate(rows):
+        if row.get('phase') != 'prefill':
+            continue
+        backing = (row.get('state') or {}).get('cache_backing') or {}
+        layers = backing.get('layers', [])
+        arguments = row.get('prefill_layer_arguments') or []
+        if not arguments:
+            unknown.append(f'row {index}: prefill cache views unavailable')
+        for arg in arguments:
+            matches = [layer for layer in layers if layer.get('layer') == arg.get('layer_id')]
+            if len(matches) != 1:
+                unknown.append(f'row {index}: unique layer backing unavailable')
+                continue
+            for name in ('key_cache', 'value_cache'):
+                base = matches[0].get(name) or {}
+                view = (arg.get('cache_views') or {}).get(name) or {}
+                values = [base.get('ptr'), base.get('nbytes'), view.get('ptr'), view.get('nbytes')]
+                if any(value is None for value in values):
+                    unknown.append(f'row {index}: {name} address or extent unavailable')
+                elif any(type(value) is not int or value <= 0 for value in values):
+                    failures.append(f'row {index}: invalid {name} address or extent')
+                elif view['ptr'] < base['ptr'] or view['ptr'] + view['nbytes'] > base['ptr'] + base['nbytes']:
+                    failures.append(f'row {index}: {name} view outside session backing')
+                else:
+                    observed += 1
+    return {'status': 'failed' if failures else 'unknown' if unknown or not observed else 'passed',
+            'failures': failures, 'unknown': unknown, 'observed_views': observed,
+            'scope': 'Prefill cache view containment only, not exact request-page addressing or device writes.'}
+
+
 def check_allocation_coordinates(rows):
     """Validate host allocation coordinates without requiring contiguous pages."""
     failures, unknown = [], [] if rows else ['no allocation rows observed']
