@@ -242,6 +242,21 @@ def test_profile_schedule_association_requires_exact_bound_public_rows():
     assert association()['status'] == 'unknown'
 
 
+def test_control_match_requires_evaluator_schedule_and_logits_binding():
+    from dataclasses import asdict
+    from hipengine.benchmark.control_capture import RowControlPrimitives, derive_control_record
+    control = asdict(derive_control_record(RowControlPrimitives(
+        scenario_id='s', scenario_step=0, request_id='r', input_token_id=2,
+        position=3, context_length=4, route_top_k=1, graph_bucket='eager', rng_seed=0)))
+    quality = {'census_binding': {'status': 'observed'}, 'observed_controls': [[control]]}
+    replay = {'status': 'observed', 'capture_inputs': {
+        'candidate_capture': [{'controls': [control]}]}}
+    report = closeout_report(run_record(), quality=quality, replay=replay)
+    check = next(c for c in report['checks'] if c['name'] == 'profile_public_controls_match')
+    assert check['status'] == 'unknown'
+    assert check['evidence']['status'] == 'matched'
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"

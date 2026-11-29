@@ -72,7 +72,6 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         from .control_association import associate_controls
         controls = associate_controls(quality.get('observed_controls'),
                                       [ref.get('controls') for ref in [*refs, *repeats]])
-        check('profile_public_controls_match', controls['status'] if bound else 'unknown', controls)
         scored = [signature(ref.get('control_schedule', [])) for ref in [*refs, *repeats]]
         observed = [signature(rows) for rows in schedules]
         remaining = list(scored)
@@ -95,6 +94,8 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
                 else:
                     break
             logits_match = schedule_match and not remaining_pairs
+        check('profile_public_controls_match',
+              controls['status'] if logits_match and matches else 'unknown', controls)
         check('profile_public_logits_match', 'observed' if logits_match else 'unknown', {
             'scope': 'Exact logits file bytes paired with each recorded schedule.'})
         if schedule_match:
