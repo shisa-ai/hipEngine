@@ -75,6 +75,18 @@ def test_span_coverage_is_selected_by_measured_phase():
         assert report['measurement_validity'] == 'unknown'
 
 
+def test_owning_test_failure_invalidates_only_matching_source():
+    run = run_record()
+    execution = {'verdict': 'failed', 'source': dict(run['source']),
+                 'impact': {'findings': []}}
+    assert closeout_report(run, test_execution=execution)['measurement_validity'] == 'invalid'
+    execution['source']['commit'] = 'other'
+    assert closeout_report(run, test_execution=execution)['measurement_validity'] == 'unknown'
+    execution['source'] = dict(run['source'])
+    execution['verdict'] = 'unknown'
+    assert closeout_report(run, test_execution=execution)['measurement_validity'] == 'unknown'
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"

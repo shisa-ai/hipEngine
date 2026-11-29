@@ -71,6 +71,12 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     comparison = compare_runs(baseline, run) if baseline is not None else None
     check("compatible_parent", "observed" if comparison and comparison["comparable"] else "unknown", comparison)
     known_invalid = measurement_validity(run) == "invalid" or stable is True
+    if test_execution and test_execution.get("verdict") == "failed":
+        test_source = test_execution.get("source", {})
+        source_matches = all(run["source"].get(key) and
+                             run["source"][key] == test_source.get(key)
+                             for key in ("commit", "dirty_fingerprint"))
+        known_invalid = known_invalid or source_matches
     # Bound smoke can disprove correctness even though it cannot establish the
     # entire profile contract. Unbound failures say nothing about this census.
     if quality and quality.get("census_binding", {}).get("status") == "observed":
