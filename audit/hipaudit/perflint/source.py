@@ -63,6 +63,25 @@ def analyze_source(text, path):
                 aliases[a.asname or a.name] = (node.module or "") + "." + a.name
     index = SourceIndex(text)
     findings = []
+    bodies = {}
+    for fn in tree.body:
+        if (not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                or fn.decorator_list or not HOT.search(fn.name) or COLD.search(fn.name)
+                or len(fn.body) < 3):
+            continue
+        signature = (type(fn).__name__, ast.dump(fn.args),
+                     tuple(ast.dump(stmt) for stmt in fn.body),
+                     ast.dump(fn.returns) if fn.returns else None)
+        if signature in bodies:
+            original = bodies[signature]
+            item = finding('PERF011', 'Source-identical compute bodies in one module; inspect reuse and semantic contracts.',
+                           [{'original': original.name, 'duplicate': fn.name, 'source_only': True}],
+                           confidence='heuristic', location={'path': path, 'line': fn.lineno, 'symbol': fn.name})
+            item['fingerprint'] = hashlib.sha256(repr(('PERF011', original.name, fn.name, signature)).encode()).hexdigest()
+            item['source_span'] = [fn.lineno, fn.end_lineno]
+            findings.append(item)
+        else:
+            bodies[signature] = fn
     function_bindings = {}
     for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
         ancestors = []

@@ -60,6 +60,18 @@ def test_shadowed_symbols_do_not_inherit_import_identity():
     assert "PERF006" in ids("def step(x):\n import ctypes as ffi\n return ffi.CDLL(x)\n")
 
 
+def test_duplicate_compute_body_repair_and_legitimate_controls():
+    body = '\n values = list(rows)\n total = sum(values)\n scale = total / len(values)\n return [x * scale for x in values]\n'
+    first = 'def decode_first(rows):' + body
+    duplicate = first + 'def decode_second(rows):' + body
+    assert 'PERF011' in ids(duplicate)
+    assert 'PERF011' not in ids(first + 'def decode_second(rows):\n return decode_first(rows)\n')
+    assert 'PERF011' not in ids(first + '@specialized\ndef decode_second(rows):' + body)
+    assert 'PERF011' not in ids(first + 'def decode_second(rows, mode):' + body)
+    assert 'PERF011' not in ids('def decode_first(x):\n return x\ndef decode_second(x):\n return x\n')
+    assert 'PERF011' not in ids(first + 'def cpu_reference(rows):' + body)
+
+
 def test_parse_failure_is_unknown_not_clean():
     result = analyze_source("def broken(\n", PATH)
     assert result["status"] == "error"
