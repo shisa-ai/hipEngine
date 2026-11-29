@@ -2,6 +2,24 @@
 from audit.hipaudit.perflint.quality_report import _submitted_work
 
 
+def test_real_public_resolved_groups_replay():
+    import json
+    from pathlib import Path
+    from audit.hipaudit.perflint.quality_report import _resolved_groups
+    path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/public-resolved-groups.json'
+    evidence = json.loads(path.read_text())
+    samples = [(q, None) for q in evidence['quality']]
+    assert _resolved_groups(samples) == evidence['check']
+    assert evidence['check']['status'] == 'passed'
+    assert evidence['work_valid'] and not evidence['source_changed_during_capture']
+    for quality, _ in samples:
+        first = quality['publications'][0]
+        assert quality['rows'][0]['phase'] == 'prefill'
+        assert first['execution_manifest']['physical_group']['request_ids'] != first['submitted_work']['request_ids']
+    samples[0][0]['publications'][1]['execution_manifest']['physical_group']['global_slot_indices'] = [99]
+    assert _resolved_groups(samples)['status'] == 'failed'
+
+
 def test_resolved_group_matches_actual_submitted_slots():
     from audit.hipaudit.perflint.quality_report import _resolved_groups
     group = {'request_ids': [7], 'global_slot_indices': [2]}
