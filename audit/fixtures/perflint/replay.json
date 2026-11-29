@@ -2,6 +2,12 @@
   "schema_version": 1,
   "scope": "Known synthetic source fixtures, not unseen agent tasks",
   "cases": [
+    {"id":"python-compute-bad","expected":["PERF005"],"source":"import numpy as np\ndef decode(layers, x):\n for layer in layers:\n  x = np.matmul(x, layer)\n return x\n"},
+    {"id":"python-compute-repair","expected":[],"source":"def decode(owner, x):\n return owner.forward(x)\n"},
+    {"id":"python-control-legitimate","expected":[],"source":"def decode(requests, owner):\n for request in requests:\n  owner.record_status(request)\n"},
+    {"id":"sync-loop-bad","expected":["PERF007"],"source":"def decode(layers, runtime):\n for layer in layers:\n  layer.submit()\n  runtime.device_synchronize()\n"},
+    {"id":"sync-loop-repair","expected":[],"source":"def decode(layers, runtime):\n for layer in layers:\n  layer.submit()\n runtime.device_synchronize()\n"},
+    {"id":"sync-publication-control","expected":[],"source":"def publish(outputs, runtime):\n for output in outputs:\n  runtime.event_synchronize(output.ready)\n  output.publish()\n"},
     {"id":"native-serial-bad","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":["PERF001"],"source":"__global__ void copy(float* x, float* out) { for(int i=0;i<1024;++i) out[i]=x[i]; }"},
     {"id":"native-serial-repair","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":[],"source":"__global__ void copy(float* x, float* out) { for(int i=threadIdx.x;i<1024;i+=blockDim.x) out[i]=x[i]; }"},
     {"id":"native-small-control","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":[],"source":"__global__ void copy(float* x, float* out) { for(int i=0;i<4;++i) out[i]=x[i]; }"},
