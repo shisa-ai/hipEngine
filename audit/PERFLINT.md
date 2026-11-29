@@ -129,6 +129,15 @@ paths named after the existing gate options: `variant_manifest`,
 `comparison_controls`. `bf16_logits` is optional. Paths are relative to the
 packet. See `docs/TESTING.md` for the gate's capture and fixture contracts.
 
+Optional `capture_provenance` names the separate receipt emitted by
+`scripts/execution_profile_gguf_control_smoke.py`. Replay checks its capture and
+external logits hashes against the inputs actually scored, rejects missing or
+duplicate capture references, and checks recorded source stability. Closeout
+reports this as `producer_capture_association`, separately from census binding.
+The receipt preserves the producer's schedule-derived control and smoke-only
+coverage labels; matching hashes do not establish producer authenticity or a
+complete profile contract.
+
 `closeout` combines a phase report with optional parent, impact, and raw evaluator
 inputs. It reruns the evaluator rather than trusting an earlier report. Completed
 analysis, including a rejected numerical candidate, exits `0`; a scorer crash or
@@ -168,12 +177,26 @@ source, builds, environment, manifest and workload digests with a census.
 Missing identity or mismatches remain unknown. To replay this bounded evidence
 in closeout, supply both `--quality-strict /tmp/strict-capture.json` and
 `--quality-candidate /tmp/production-capture.json`. A matching diagnostic is
-not a full profile pass.
+not a full profile pass. Closeout reports same-schedule repeatability and state
+finiteness separately. A bound numerical, repeatability, state or ownership
+failure invalidates the evidence; missing observations remain unknown. Replayed
+owning-test failures invalidate a census only when source commit and dirty
+fingerprint match.
 
 Exposed device-span tensors are read with a bounded diagnostic copy. Uniform
 c1 live counts are compared with host context; global page-table entries are
 compared with request allocation pages. Absent fields, unsupported coordinate
-systems and unavailable prefill spans remain unknown.
+systems and unavailable prefill spans remain unknown. Results are also separated
+by measured phase, so missing prefill observations do not hide observed decode
+checks.
+
+During prefill, a temporary hook records scratch arguments at the
+full-attention layer call. `prefill_argument_consistency` checks observed c1
+chunk bounds, device row positions and live counts against the request context.
+It does not establish that every layer was observed, validate all page ownership,
+or replace transaction checks. The hook is restored on normal and exceptional
+exit. `audit/fixtures/perflint/integrated-public-gfx1151-20261129.json` records a
+real public-route validation of these diagnostics and its remaining unknowns.
 
 These readbacks add synchronization and copies. They cannot be combined with
 `--profile`, `--census-no-hooks`, or wider batches, and `report` refuses to use
