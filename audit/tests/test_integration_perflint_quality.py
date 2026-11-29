@@ -93,6 +93,21 @@ def test_scheduler_events_check_publication_and_completion():
     assert _scheduler_events(samples, capture)['status'] == 'failed'
 
 
+def test_retained_public_commit_boundaries_replay_without_gpu():
+    from audit.hipaudit.perflint.quality_report import _commit_events, _scheduler_appends, _scheduler_events, _publications
+    path = ROOT / 'audit/fixtures/perflint/public-commit-boundaries.json'
+    evidence = json.loads(path.read_text())
+    samples = [(q, None) for q in evidence['quality']]
+    actual = {'commit_events': _commit_events(samples),
+              'scheduler_append': _scheduler_appends(samples),
+              'scheduler_events': _scheduler_events(samples, evidence['capture']),
+              'publication': _publications(samples, evidence['capture'])}
+    assert actual == evidence['checks']
+    assert actual['commit_events']['status'] == 'unknown'
+    assert all(actual[key]['status'] == 'passed' for key in ('scheduler_append', 'scheduler_events', 'publication'))
+    assert evidence['work_valid'] and not evidence['source_changed_during_capture']
+
+
 def test_commit_events_require_observed_calls_and_known_request():
     from audit.hipaudit.perflint.quality_report import _commit_events
     sample = {'rows': [{'request_id': 7}]}
