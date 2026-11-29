@@ -28,6 +28,22 @@ def test_transfer_probe_restores_and_preserves_distinct_page_spaces(fail):
     assert not records[0]['device_completion_observed']
 
 
+def test_transfer_checks_bad_repaired_and_missing():
+    from audit.hipaudit.perflint.kv_transfer_probe import check_kv_transfers
+    call = dict(request_id=7, start_position=0, rows=16, status='returned')
+    row = dict(phase='prefill', request_id=7, context_length=16, kv_transfer_calls=[call])
+    assert check_kv_transfers([row])['status'] == 'passed'
+    for field, bad in [('request_id', 8), ('rows', 17), ('status', 'raised')]:
+        prior = call[field]
+        call[field] = bad
+        assert check_kv_transfers([row])['status'] == 'failed'
+        call[field] = prior
+        assert check_kv_transfers([row])['status'] == 'passed'
+    call.pop('request_id')
+    assert check_kv_transfers([row])['status'] == 'unknown'
+    assert check_kv_transfers([])['status'] == 'unknown'
+
+
 def test_missing_transfer_method_is_empty_not_success():
     class Session:
         pass

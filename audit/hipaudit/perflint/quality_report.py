@@ -384,6 +384,8 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
     from .kv_write_probe import check_kv_writes
     report['kv_write_consistency'] = check_kv_writes([r for q, _ in samples for r in q['rows']])
     from .device_controls import check_span_rows, check_prefill_arguments, check_decode_arguments, check_allocation_coordinates
+    from .kv_transfer_probe import check_kv_transfers
+    report['kv_transfer_consistency'] = check_kv_transfers([r for q, _ in samples for r in q['rows']])
     from .device_controls import check_cache_views
     report['cache_view_consistency'] = check_cache_views([r for q, _ in samples for r in q['rows']])
     report['allocation_coordinate_consistency'] = check_allocation_coordinates([r for q, _ in samples for r in q['rows']])

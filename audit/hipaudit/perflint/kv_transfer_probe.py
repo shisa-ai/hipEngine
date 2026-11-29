@@ -2,6 +2,38 @@
 from contextlib import contextmanager
 
 
+def check_kv_transfers(rows):
+    """Validate observed call ownership/ranges, not copy completeness or contents."""
+    failures, unknown, observed = [], [], 0
+    for index, row in enumerate(rows):
+        if row.get('phase') != 'prefill':
+            continue
+        calls = row.get('kv_transfer_calls') or []
+        if not calls:
+            unknown.append(f'row {index}: transfer calls unavailable')
+        for call in calls:
+            label = f'row {index} layer {call.get("layer_id")}'
+            if call.get('status') in ('entered', 'raised'):
+                failures.append(label + ': transfer did not return')
+            elif call.get('status') != 'returned':
+                unknown.append(label + ': transfer return unavailable')
+            request, owner = call.get('request_id'), row.get('request_id')
+            if request is None or owner is None:
+                unknown.append(label + ': request identity unavailable')
+            elif request != owner:
+                failures.append(label + ': transfer belongs to another request')
+            start, count, end = call.get('start_position'), call.get('rows'), row.get('context_length')
+            if any(type(value) is not int for value in (start, count, end)):
+                unknown.append(label + ': transfer bounds unavailable')
+            elif start < 0 or count <= 0 or start + count > end:
+                failures.append(label + ': transfer outside request context')
+            observed += 1
+    return {'status': 'failed' if failures else 'unknown' if unknown or not observed else 'passed',
+            'failures': failures, 'unknown': unknown, 'observed_calls': observed,
+            'complete_ownership_contract': False,
+            'scope': 'Observed transfer request identity and logical bounds; not page mapping, coverage or device completion.'}
+
+
 @contextmanager
 def capture_kv_transfers(session_type):
     name = '_copy_session_packed_kv_segments'
