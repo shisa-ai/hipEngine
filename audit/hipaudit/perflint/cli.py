@@ -163,6 +163,8 @@ def main(argv=None):
     closeout.add_argument("--scorer-base", default="HEAD")
     closeout.add_argument("--quality-strict", type=Path, help="raw strict diagnostic capture; paired with --quality-candidate")
     closeout.add_argument("--quality-candidate", type=Path, help="raw candidate diagnostic capture, replayed rather than trusting a stored verdict")
+    experiments = sub.add_parser("experiments", help="advise on repeated invalid experiments; never block retesting")
+    experiments.add_argument("--input", type=Path, required=True)
     route = sub.add_parser("route", help="replay a raw service-proof sampler arm with the existing route gate")
     route.add_argument("--input", type=Path, required=True)
     route.add_argument("--label", choices=("host", "native"), required=True)
@@ -202,7 +204,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (replay_parser, diff, preflight, checks, quality, trajectories, evidence, closeout, route, traffic, kernels, trace, compare, report, history, lifecycle, scale, explain):
+    for child in (replay_parser, diff, preflight, checks, quality, trajectories, evidence, closeout, route, experiments, traffic, kernels, trace, compare, report, history, lifecycle, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -288,6 +290,9 @@ def main(argv=None):
                 bind_route(payload, json.loads(args.capture.read_text()), json.loads(args.run.read_text()))
             if args.base:
                 payload = resource_delta(inspect_binary(args.base, args.arch, objdump=args.objdump, name_filter=args.filter), payload)
+        elif args.action == "experiments":
+            from .experiments import experiment_history
+            payload = experiment_history(json.loads(args.input.read_text()))
         elif args.action == "route":
             from .route import sampling_route
             payload = sampling_route(json.loads(args.input.read_text()), label=args.label)
