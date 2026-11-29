@@ -4,6 +4,18 @@ import pytest
 from audit.hipaudit.perflint import phase_check
 
 
+@pytest.mark.parametrize('status,expected', [('failed', 2), ('observed', 0), ('not_applicable', 0)])
+def test_check_cli_propagates_phase_failure(tmp_path, monkeypatch, status, expected):
+    from audit.hipaudit.perflint import checks, cli
+    monkeypatch.setattr(checks, 'execute_checks', lambda *a, **kw: {
+        'status': 'observed', 'impact': {}, 'summary': {'failed': 0, 'errors': 0}})
+    monkeypatch.setattr(phase_check, 'execute_phase', lambda *a, **kw: {'status': status})
+    result = cli.main(['check', '--path', 'owner.py', '--results-dir', str(tmp_path),
+                       '--phase-model', 'model', '--phase-backend', 'backend', '--format', 'json'])
+    assert result == expected
+    assert json.loads((tmp_path / 'phase-execution.json').read_text())['status'] == status
+
+
 def test_no_phase_does_not_execute(tmp_path, monkeypatch):
     monkeypatch.setattr(phase_check, '_run_monitored', lambda *a, **kw: (_ for _ in ()).throw(AssertionError()))
     assert phase_check.execute_phase(tmp_path, {}, tmp_path, model='model', backend='backend', timeout=1)['status'] == 'not_applicable'

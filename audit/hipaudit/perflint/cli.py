@@ -299,7 +299,7 @@ def main(argv=None):
             payload = compare_runs(json.loads(args.base.read_text()), json.loads(args.candidate.read_text()))
         emit(payload, args)
         if args.action == "check":
-            if payload["status"] == "error":
+            if payload["status"] == "error" or payload.get('phase_execution', {}).get('status') == 'failed':
                 return 2
             if args.fail_on_test_failure and (payload["summary"]["failed"] or payload["summary"]["errors"]):
                 return 1
