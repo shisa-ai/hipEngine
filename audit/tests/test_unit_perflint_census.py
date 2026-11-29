@@ -45,6 +45,18 @@ class RecordsTest(unittest.TestCase):
         c = run_record(); c["collector"]["mode"] = "uninstrumented"
         self.assertFalse(compare_runs(run_record(), c)["comparable"])
 
+    def test_workload_identity_checks_inputs_not_generated_token_equality(self):
+        b, c = run_record(), run_record()
+        identity = dict(prompt_sha256='prompt', outputs_sha256='out', decode_tokens=4,
+                        repetitions=2, prefix_cache='off')
+        b['workload_identity'] = dict(identity)
+        c['workload_identity'] = dict(identity, outputs_sha256='different-output')
+        self.assertTrue(compare_runs(b, c)['comparable'])
+        c['workload_identity']['prompt_sha256'] = 'different-prompt'
+        self.assertFalse(compare_runs(b, c)['comparable'])
+        c.pop('workload_identity')
+        self.assertFalse(compare_runs(b, c)['comparable'])
+
     def test_invalid_values_and_duplicate_metrics_fail(self):
         for value in (-1, float("nan"), True):
             r = run_record(); r["observations"][0]["value"] = value

@@ -74,6 +74,14 @@ def compare_runs(base, candidate):
             reasons.append(f"scenario.{name} differs")
         elif base["scenario"][name] is None:
             reasons.append(f"scenario.{name} unknown")
+    # Generated tokens may legitimately differ under the production profile;
+    # compare requested inputs here, not output-token equality as an oracle.
+    if 'workload_identity' in base or 'workload_identity' in candidate:
+        for key in ('prompt_sha256', 'decode_tokens', 'repetitions', 'prefix_cache'):
+            before = (base.get('workload_identity') or {}).get(key)
+            after = (candidate.get('workload_identity') or {}).get(key)
+            if before is None or after is None or before != after:
+                reasons.append(f'workload_identity.{key} differs or is unknown')
     for name in ("environment", "collector", "work"):
         if base[name] != candidate[name]:
             reasons.append(f"{name} differs")
