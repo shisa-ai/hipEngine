@@ -96,6 +96,8 @@ def analyze_source(text, path):
         leaf = name.rsplit(".", 1)[-1]
         rules = []
         compute = resolved in NATIVE or (resolved.startswith("hipengine.kernels.") and not leaf.startswith("build"))
+        if loops and resolved.startswith(("hipengine.quant.gguf_x8.repack_gguf_", "hipengine.quant.gguf_t16.repack_gguf_")):
+            rules.append(("PERF010", "Weight repacking inside a compute loop; inspect input generations and invalidation before assuming redundant work."))
         if loops and compute:
             rules.append(("PERF003", "Compute invocation inside a Python loop; check independent rows/tokens versus required sequencing."))
         if resolved in COPY or leaf in {"cpu", "numpy", "item"}:

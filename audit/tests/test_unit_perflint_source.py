@@ -32,6 +32,18 @@ def test_warm_setup_and_cold_control():
     assert "PERF006" not in ids("def step(x):\n return x.library\n")
 
 
+def test_weight_repack_loop_repair_and_legitimate_controls():
+    imp = 'from hipengine.quant.gguf_x8 import repack_gguf_q4_k_x8 as pack\n'
+    bad = imp + 'def decode(rows, weights):\n for row in rows:\n  pack(weights)\n'
+    result = analyze_source(bad, PATH)
+    assert 'PERF010' in ids(bad)
+    assert all(f['confidence'] == 'heuristic' for f in result['findings'])
+    assert 'PERF010' not in ids(imp + 'def prepare(rows, weights):\n for row in rows:\n  pack(weights)\n')
+    assert 'PERF010' not in ids(imp + 'def decode(rows, packed):\n for row in rows:\n  use(packed)\n')
+    assert 'PERF010' not in ids(imp + 'def decode(rows, pack):\n for row in rows:\n  pack(row)\n')
+    assert 'PERF010' not in ids('from hipengine.speculative.packing import pack_speculative_requests as pack\ndef decode(rows):\n for row in rows:\n  pack(row)\n')
+
+
 def test_sync_in_loop_not_final_readiness():
     assert "PERF007" in ids("def decode(rows):\n for row in rows:\n  runtime.device_synchronize()\n")
     assert "PERF007" not in ids("def decode(rows):\n runtime.device_synchronize()\n")
