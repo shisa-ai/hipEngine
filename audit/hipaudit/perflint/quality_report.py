@@ -139,6 +139,10 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
     from .device_controls import check_span_rows
     report["device_span_consistency"] = check_span_rows([r for q, _ in samples for r in q["rows"]])
     report["strict_device_span_consistency"] = check_span_rows([r for q, _ in reference for r in q["rows"]])
+    report["device_span_consistency_by_phase"] = {
+        phase: check_span_rows([r for q, _ in samples for r in q["rows"] if r["phase"] == phase])
+        for phase in ("prefill", "decode")
+    }
     report["state_finiteness"] = _state_finiteness(samples)
     report["strict_state_finiteness"] = _state_finiteness(reference)
     if aligned:

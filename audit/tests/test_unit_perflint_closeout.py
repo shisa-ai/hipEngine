@@ -60,6 +60,21 @@ def test_bound_repeat_failure_is_visible_and_invalid():
             assert not report['eligible_for_measured_best']
 
 
+def test_span_coverage_is_selected_by_measured_phase():
+    quality = {'census_binding': {'status': 'observed'},
+               'device_span_consistency': {'status': 'unknown'},
+               'device_span_consistency_by_phase': {'decode': {'status': 'passed'},
+                                                     'prefill': {'status': 'unknown'}}}
+    for phase in ('decode', 'prefill'):
+        run = run_record()
+        run['scenario']['phase'] = phase
+        report = closeout_report(run, quality=quality)
+        checks = {c['name']: c['status'] for c in report['checks']}
+        assert checks['measured_phase_device_spans'] == ('passed' if phase == 'decode' else 'unknown')
+        assert checks['device_span_consistency'] == 'unknown'
+        assert report['measurement_validity'] == 'unknown'
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"

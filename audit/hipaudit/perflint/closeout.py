@@ -55,6 +55,9 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         for field in ("host_ownership", "device_span_consistency"):
             result = quality.get(field, {})
             check(field, result.get("status", "unknown") if bound else "unknown", result)
+        phase_spans = quality.get("device_span_consistency_by_phase", {}).get(run["scenario"]["phase"], {})
+        check("measured_phase_device_spans", phase_spans.get("status", "unknown")
+              if bound else "unknown", phase_spans)
     if test_execution is not None:
         check("owning_tests", test_execution["verdict"], test_execution)
         findings.extend(test_execution["impact"].get("findings", []))
