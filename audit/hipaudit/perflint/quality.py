@@ -26,7 +26,9 @@ def capture_prefill_arguments(runner, *, read, phase="prefill"):
     had, prior = name in vars(runner), vars(runner).get(name)
     def wrapped(owner, layer_id, hidden_ptr, out_ptr, scratch, *args, **kwargs):
         from .device_controls import capture_spans
-        spans = capture_spans(getattr(scratch, f"{phase}_spans", None), read=read)
+        resolve = getattr(scratch, 'decode_spans_for_layer', None) if phase == 'decode' else None
+        actual_spans = resolve(layer_id) if resolve is not None else getattr(scratch, f"{phase}_spans", None)
+        spans = capture_spans(actual_spans, read=read)
         spans["observation_point"] = f"before_full_attention_{phase}_layer"
         spans["limitations"] = ["Layer-call scratch snapshot, not proof of every kernel argument.",
                                 "Transaction, routing and neighbor-isolation contracts are separate."]

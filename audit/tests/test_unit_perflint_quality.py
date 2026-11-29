@@ -40,6 +40,18 @@ def test_decode_arguments_observe_layer_call_and_restore():
     assert not vars(runner)
 
 
+def test_decode_arguments_use_layer_specific_spans(monkeypatch):
+    from audit.hipaudit.perflint.quality import capture_prefill_arguments
+    from audit.hipaudit.perflint import device_controls
+    seen = []
+    monkeypatch.setattr(device_controls, 'capture_spans', lambda spans, **kw: seen.append(spans) or {})
+    runner = NS(_run_full_attention_attn_only=lambda *a, **kw: None)
+    scratch = NS(decode_spans='shared', decode_spans_for_layer=lambda layer: ('layer', layer))
+    with capture_prefill_arguments(runner, phase='decode', read=lambda x: x):
+        runner._run_full_attention_attn_only(7, 1, 2, scratch, position=17)
+    assert seen == [('layer', 7)]
+
+
 def test_sampling_capture_does_not_infer_draws_from_steps():
     from audit.hipaudit.perflint.quality import capture_sampling_state
     row = NS()
