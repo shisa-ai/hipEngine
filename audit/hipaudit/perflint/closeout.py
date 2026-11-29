@@ -60,7 +60,14 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     comparison = compare_runs(baseline, run) if baseline is not None else None
     check("compatible_parent", "observed" if comparison and comparison["comparable"] else "unknown", comparison)
     known_invalid = measurement_validity(run) == "invalid" or stable is True
-    # An unbound numerical failure does not prove this different census failed.
+    # Bound smoke can disprove correctness even though it cannot establish the
+    # entire profile contract. Unbound failures say nothing about this census.
+    if quality and quality.get("census_binding", {}).get("status") == "observed":
+        smoke_failed = (quality.get("numerical") or {}).get("hard_gates_passed") is False
+        ownership_failed = any(quality.get(k, {}).get("status") == "failed"
+                               for k in ("host_ownership", "device_span_consistency"))
+        state_failed = quality.get("state_finiteness") == "failed"
+        known_invalid = known_invalid or smoke_failed or ownership_failed or state_failed
     validity = "invalid" if known_invalid else "unknown"
     return {"schema_version": 1, "kind": "perflint_closeout", "run_id": run["run_id"],
             "status": "partial", "measurement_validity": validity,
