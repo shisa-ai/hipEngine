@@ -67,6 +67,17 @@ class ReportTest(unittest.TestCase):
         self.assertNotEqual(measurement_validity(untraced), 'invalid')
         self.assertTrue(untraced['work_valid'])
 
+    def test_missing_source_stability_is_unknown_not_observed_change(self):
+        from audit.hipaudit.perflint.records import measurement_validity
+        c = capture()
+        with patch('audit.hipaudit.perflint.report.collect_trace', return_value=self.trace()):
+            unknown = assemble(c, '/tmp/fixture', 'decode')
+            self.assertIsNone(unknown['source_changed_during_capture'])
+            self.assertEqual(measurement_validity(unknown), 'unknown')
+            c['source_changed_during_capture'] = True
+            changed = assemble(c, '/tmp/fixture', 'decode')
+            self.assertEqual(measurement_validity(changed), 'invalid')
+
     def test_mismatched_work_window_count_is_rejected(self):
         trace = self.trace(); trace["windows"] *= 2
         with patch("audit.hipaudit.perflint.report.collect_trace", return_value=trace):

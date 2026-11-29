@@ -120,7 +120,7 @@ def assemble(capture, trace_dir, phase):
         "correctness": capture["correctness"], "observations": observations,
         "variant_manifest": capture["variant_manifest"],
         "same_schedule_repeat_equal": capture["same_schedule_repeat_equal"],
-        "source_changed_during_capture": capture.get("source_changed_during_capture", True),
+        "source_changed_during_capture": capture.get("source_changed_during_capture"),
         "trace": {key: value for key, value in trace.items() if key != "observations"},
     }
     validate_run(run)
