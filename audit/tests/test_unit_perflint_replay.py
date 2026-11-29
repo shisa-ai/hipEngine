@@ -16,6 +16,9 @@ def test_replay_reports_misses_false_positives_and_parse_errors(tmp_path):
     assert result['status'] == 'failed'
     assert result['summary'] == dict(cases=3, true_positives=0, false_positives=1, false_negatives=1)
     assert not result['cases'][2]['matched']
+    assert result['by_rule']['PERF003'] == dict(true_positives=0, false_positives=0, false_negatives=1)
+    assert result['by_rule']['PERF006'] == dict(true_positives=0, false_positives=1, false_negatives=0)
+    assert result['unresolved_cases'] == ['parse']
 
 
 def test_replay_non_source_adapters_and_unknown_coverage(tmp_path):

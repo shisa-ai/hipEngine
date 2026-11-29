@@ -14,6 +14,7 @@ def replay_corpus(path):
     if not isinstance(corpus, dict) or corpus.get('schema_version') != 1 or not isinstance(corpus.get('cases'), list) or not corpus['cases']:
         raise ValueError('replay requires schema 1 and nonempty cases')
     seen, results = set(), []
+    by_rule, unresolved = {}, []
     counts = dict(true_positives=0, false_positives=0, false_negatives=0)
     for case in corpus['cases']:
         if not isinstance(case, dict):
@@ -47,6 +48,13 @@ def replay_corpus(path):
             raise ValueError(f'unsupported replay kind: {kind}')
         actual, expected = {f['rule_id'] for f in analysis['findings']}, set(expected)
         extra, missed = sorted(actual - expected), sorted(expected - actual)
+        if analysis['status'] not in {'observed', 'partial'}:
+            unresolved.append(name)
+        for rule in sorted(actual | expected):
+            tally = by_rule.setdefault(rule, dict(true_positives=0, false_positives=0, false_negatives=0))
+            key = ('true_positives' if rule in actual & expected else
+                   'false_positives' if rule in actual else 'false_negatives')
+            tally[key] += 1
         counts['true_positives'] += len(actual & expected)
         counts['false_positives'] += len(extra)
         counts['false_negatives'] += len(missed)
@@ -60,4 +68,5 @@ def replay_corpus(path):
             'status': 'passed' if all(r['matched'] for r in results) else 'failed',
             'scope': 'Known synthetic fixtures, not unseen or matched-agent tasks',
             'corpus_sha256': hashlib.sha256(raw).hexdigest(),
+            'by_rule': dict(sorted(by_rule.items())), 'unresolved_cases': unresolved,
             'summary': {'cases': len(results), **counts}, 'cases': results}
