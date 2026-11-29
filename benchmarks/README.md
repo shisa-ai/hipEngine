@@ -18,28 +18,8 @@ matched llama.cpp. That comparison did not measure task quality.
 | hipEngine | 120.16–122.58 | 13.64–13.66 |
 | llama.cpp (ROCm) | 243.78–248.51 | 10.99–11.17 |
 
-[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json).
-The [device-resident forward](results/2026-11-24-gfx1151-hy4-device-resident-p512.json)
-raised prefill throughput by 52.2% and decode throughput by 101.2% versus the
-previous session at the same shape. It keeps every activation on the GPU
-between projections, so a decode step makes no blocking upload and one
-readback, for its logits. hipEngine decode exceeded llama.cpp on all twelve
-requests.
-The [specialized expert loops](results/2026-11-23-gfx1151-hy4-paired-routebranch-production.json)
-raised prefill throughput by 6.15% and lowered request latency by 3.85%
-versus the previous kernel across 65- and 545-token prompts. The
-[GPU-resident attention output](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json)
-separately raised prefill throughput by 2.96% and lowered request latency
-by 1.75% at the same lengths. Both comparisons matched full logits and
-greedy tokens; neither changed decode dispatch. The [unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
-found no gain over the default two-block loop.
-
-The [default eight-row attention output tile](results/2026-11-23-gfx1151-hy4-dense-rows8-production.json)
-raised prefill throughput by 2.62% and reduced request latency by 1.63%
-versus the four-row tile at 65 and 545 input tokens in an isolated run.
-All 16 requests matched full logits and greedy tokens. Decode dispatch was unchanged.
-
-[Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history) · [512-token host and GPU profile](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json)
+[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json)
+· [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 

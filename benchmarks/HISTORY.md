@@ -589,8 +589,9 @@ and the default trace confirmed checked dispatch for complete row tiles.
 A [device-resident forward](results/2026-11-24-gfx1151-hy4-device-resident-p512.json)
 kept every activation on the GPU between projections, so a decode step queues
 the whole forward and reads back only its logits. At 512 input tokens, prefill
-rose from 26.12–26.35 to 39.50–40.38 tok/s and decode from 6.69–6.78 to
-13.12–13.68 tok/s. All twelve greedy continuations matched llama.cpp,
+rose from 26.12–26.35 to 39.50–40.38 tok/s (+52.2%) and decode from
+6.69–6.78 to 13.12–13.68 tok/s (+101.2%). HipEngine outpaced llama.cpp in
+decode on all twelve requests. All twelve greedy continuations matched,
 including the three mixed-language requests that had diverged at token 17.
 In a serialized kernel trace of one decode step, weight-reading projections
 took about 63 of 72 ms, an average of roughly 170 GB/s against the 240 GB/s
@@ -598,6 +599,11 @@ this host streams. Wider prefill chunks did not help on their own: above 32
 rows the dense projections fall back to a per-row kernel, and one 512-token
 prompt took 37.9 s with 64-row chunks in the parity harness against 12.8 s
 for the benchmarked 32-row route.
+
+The [default eight-row attention output tile](results/2026-11-23-gfx1151-hy4-dense-rows8-production.json)
+raised prefill throughput by 2.62% and reduced request latency by 1.63%
+versus the four-row tile at 65 and 545 input tokens in an isolated run.
+All 16 requests matched full logits and greedy tokens. Decode dispatch did not change.
 
 ## Qwen3.8 27B UD prefill experiments on Radeon 8060S
 
