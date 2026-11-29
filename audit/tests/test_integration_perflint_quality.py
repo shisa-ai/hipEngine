@@ -161,6 +161,12 @@ def test_wrong_owner_and_missing_state_remain_distinct(tmp_path):
     assert report['state_finiteness'] == 'unknown'
 
 
+def test_missing_physical_slot_keeps_ownership_unknown(tmp_path):
+    strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
+    change_sample(candidate, lambda p: [r.update(physical_slot=None) for r in p['rows']])
+    assert compare_quality(strict, candidate, root=ROOT)['host_ownership']['status'] == 'unknown'
+
+
 def test_quality_runs_cannot_be_used_as_timing_phase_reports(tmp_path):
     from audit.hipaudit.perflint.report import assemble
     capture = json.loads(fixture(tmp_path, 'production').read_text())

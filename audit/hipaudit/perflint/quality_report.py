@@ -79,7 +79,10 @@ def _ownership(samples, capture):
         rows = quality["rows"]
         ids = [r["selected_token_id"] for r in rows]
         if sample["generated_token_ids"] != [ids]: failures.append(f"sample {index}: published outputs differ from captured outputs")
-        if len({r.get("request_id") for r in rows}) != 1 or len({r.get("physical_slot") for r in rows}) != 1:
+        slots = {r.get("physical_slot") for r in rows}
+        if None in slots:
+            unknown.append(f"sample {index}: physical slot unavailable")
+        if len({r.get("request_id") for r in rows}) != 1 or len(slots - {None}) > 1:
             failures.append(f"sample {index}: c1 request or slot changed during generation")
         for step, row in enumerate(rows):
             if row["phase"] != ("prefill" if step == 0 else "decode"):
