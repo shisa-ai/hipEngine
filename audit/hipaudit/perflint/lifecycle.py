@@ -29,18 +29,21 @@ def lifecycle_report(packet):
     for previous, current in zip(points, points[1:]):
         if previous["memory_after_close"] != current["memory_before_create"]:
             reasons.append("tracked memory changed between lifecycle cycles")
-    growth, returned, findings = None, None, []
+    growth, allocation_growth, returned, findings = None, None, None, []
     if not reasons:
         before = points[0]["memory_before_create"]
         after = [point["memory_after_close"] for point in points]
         growth = [b["current_allocated_bytes"] - a["current_allocated_bytes"] for a, b in zip(after, after[1:])]
+        allocation_growth = [b['active_allocations'] - a['active_allocations'] for a, b in zip(after, after[1:])]
         returned = all(value == before for value in after)
         # One-time process cache growth is not the same as growth every cycle.
         # This advisory needs repeated increases, not a capacity threshold.
-        if len(growth) >= 2 and all(value > 0 for value in growth):
-            findings.append(finding("PERF021", "Tracked live bytes grow after every repeated public-owner close; inspect ownership and intended cache lifetime.", points))
+        if len(growth) >= 2 and (all(value > 0 for value in growth)
+                                 or all(value > 0 for value in allocation_growth)):
+            findings.append(finding("PERF021", "Tracked live bytes or allocation count grow after every repeated public-owner close; inspect ownership and intended cache lifetime.", points))
     return {"schema_version": 1, "kind": "perflint_lifecycle_report", "status": "partial" if reasons else "observed",
             "reasons": sorted(set(reasons)), "cycles": points, "post_close_growth_bytes": growth,
+            "post_close_growth_allocations": allocation_growth,
             "tracked_memory_returned": returned, "findings": findings,
             "coverage": "hipengine.core.memory malloc and committed VMM accounting only; cumulative peaks are not leaks",
             "unavailable": ["streams", "events", "HIP/library-internal allocations", "driver cache", "child processes"],

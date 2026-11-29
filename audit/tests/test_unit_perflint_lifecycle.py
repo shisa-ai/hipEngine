@@ -37,6 +37,21 @@ def test_leaking_repaired_and_intentionally_longer_cache_controls():
     assert "streams" in cache["unavailable"]  # never infer native resource balance
 
 
+def test_allocation_count_growth_is_independent_of_live_bytes():
+    p = packet((32, 32, 32))
+    for index, cycle in enumerate(p['cycles']):
+        cycle['memory_before_create']['active_allocations'] = index
+        cycle['memory_after_close']['active_allocations'] = index + 1
+    result = lifecycle_report(p)
+    assert result['post_close_growth_bytes'] == [0, 0]
+    assert result['post_close_growth_allocations'] == [1, 1]
+    assert [f['rule_id'] for f in result['findings']] == ['PERF021']
+    for index, cycle in enumerate(p['cycles']):
+        cycle['memory_before_create']['active_allocations'] = 1 if index else 0
+        cycle['memory_after_close']['active_allocations'] = 1
+    assert not lifecycle_report(p)['findings']
+
+
 def test_missing_or_incompatible_cycles_remain_unknown():
     p = packet(); p["cycles"][1].pop("memory_after_close")
     assert lifecycle_report(p)["status"] == "partial"
