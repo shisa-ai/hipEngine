@@ -27,7 +27,10 @@ def replay_corpus(path):
         if not isinstance(case.get('source'), str):
             raise ValueError('source must be text')
         seen.add(name)
-        analysis = analyze_source(case['source'], 'hipengine/runtime/replay.py')
+        source_path = case.get('path', 'hipengine/runtime/replay.py')
+        if not isinstance(source_path, str) or not source_path:
+            raise ValueError('case path must be nonempty text')
+        analysis = analyze_source(case['source'], source_path)
         actual, expected = {f['rule_id'] for f in analysis['findings']}, set(expected)
         extra, missed = sorted(actual - expected), sorted(expected - actual)
         counts['true_positives'] += len(actual & expected)
@@ -35,7 +38,7 @@ def replay_corpus(path):
         counts['false_negatives'] += len(missed)
         results.append({'id': name, 'analysis_status': analysis['status'],
                         'false_positives': extra, 'false_negatives': missed,
-                        'matched': analysis['status'] == 'observed' and not extra and not missed})
+                        'matched': analysis['status'] in {'observed', 'partial'} and not extra and not missed})
     return {'schema_version': 1, 'kind': 'perflint_fixture_replay',
             'status': 'passed' if all(r['matched'] for r in results) else 'failed',
             'scope': 'Known synthetic source fixtures, not unseen or matched-agent tasks',

@@ -21,9 +21,11 @@ def test_replay_reports_misses_false_positives_and_parse_errors(tmp_path):
 def test_known_replay_corpus():
     path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/replay.json'
     corpus = json.loads(path.read_text())
+    from audit.hipaudit.perflint.replay import replay_corpus
+    assert replay_corpus(path)['status'] == 'passed'
     assert corpus['schema_version'] == 1
     assert len({c['id'] for c in corpus['cases']}) == len(corpus['cases'])
     for case in corpus['cases']:
-        result = analyze_source(case['source'], 'hipengine/runtime/replay.py')
+        result = analyze_source(case['source'], case.get('path', 'hipengine/runtime/replay.py'))
         actual = {f['rule_id'] for f in result['findings']}
         assert actual == set(case['expected']), (case['id'], actual)

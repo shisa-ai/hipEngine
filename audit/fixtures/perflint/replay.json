@@ -2,6 +2,9 @@
   "schema_version": 1,
   "scope": "Known synthetic source fixtures, not unseen agent tasks",
   "cases": [
+    {"id":"native-serial-bad","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":["PERF001"],"source":"__global__ void copy(float* x, float* out) { for(int i=0;i<1024;++i) out[i]=x[i]; }"},
+    {"id":"native-serial-repair","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":[],"source":"__global__ void copy(float* x, float* out) { for(int i=threadIdx.x;i<1024;i+=blockDim.x) out[i]=x[i]; }"},
+    {"id":"native-small-control","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":[],"source":"__global__ void copy(float* x, float* out) { for(int i=0;i<4;++i) out[i]=x[i]; }"},
     {"id":"pack-bad","expected":["PERF010"],"source":"from hipengine.quant.gguf_x8 import repack_gguf_q4_k_x8 as pack\ndef decode(rows, weights):\n for row in rows:\n  pack(weights)\n"},
     {"id":"pack-repair","expected":[],"source":"def decode(rows, packed):\n for row in rows:\n  use(packed)\n"},
     {"id":"pack-cold-control","expected":[],"source":"from hipengine.quant.gguf_x8 import repack_gguf_q4_k_x8 as pack\ndef prepare(weights):\n for weight in weights:\n  pack(weight)\n"},
