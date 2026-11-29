@@ -63,6 +63,21 @@ def analyze_source(text, path):
                 aliases[a.asname or a.name] = (node.module or "") + "." + a.name
     index = SourceIndex(text)
     findings = []
+    if not path.startswith('hipengine/kernels/'):
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            literals = sorted({n.value for n in ast.walk(node)
+                               if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                               and re.fullmatch(r'(?:hip_)?gfx[0-9a-f]+|(?:cuda_)?sm[0-9]+', n.value)})
+            if not literals:
+                continue
+            item = finding('PERF023', 'Architecture literal comparison outside a backend owner; inspect capability/registry ownership.',
+                           [{'architectures': literals, 'source_only': True}], confidence='heuristic',
+                           location={'path': path, 'line': node.lineno, 'symbol': index.scope(node.lineno)})
+            item['fingerprint'] = hashlib.sha256(repr(('PERF023', index.scope(node.lineno), ast.dump(node))).encode()).hexdigest()
+            item['source_span'] = [node.lineno, node.end_lineno]
+            findings.append(item)
     bodies = {}
     for fn in tree.body:
         if (not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))

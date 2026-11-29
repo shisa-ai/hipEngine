@@ -44,6 +44,18 @@ def test_weight_repack_loop_repair_and_legitimate_controls():
     assert 'PERF010' not in ids('from hipengine.speculative.packing import pack_speculative_requests as pack\ndef decode(rows):\n for row in rows:\n  pack(row)\n')
 
 
+def test_architecture_literal_branch_repair_and_backend_controls():
+    source = 'def choose(backend):\n if backend == "hip_gfx1151":\n  return special()\n return generic()\n'
+    result = analyze_source(source, 'hipengine/dispatch/example.py')
+    assert {f['rule_id'] for f in result['findings']} == {'PERF023'}
+    assert result['findings'][0]['confidence'] == 'heuristic'
+    repair = 'def choose(backend):\n return registry.resolve(backend)\n'
+    assert not analyze_source(repair, 'hipengine/dispatch/example.py')['findings']
+    assert not analyze_source(source, 'hipengine/kernels/hip_gfx1151/example.py')['findings']
+    assert not analyze_source(source, 'tests/test_unit_example.py')['findings']
+    assert not analyze_source('ARCH_HELP = "hip_gfx1151"', 'hipengine/runtime/example.py')['findings']
+
+
 def test_sync_in_loop_not_final_readiness():
     assert "PERF007" in ids("def decode(rows):\n for row in rows:\n  runtime.device_synchronize()\n")
     assert "PERF007" not in ids("def decode(rows):\n runtime.device_synchronize()\n")
