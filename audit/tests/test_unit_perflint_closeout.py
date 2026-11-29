@@ -291,6 +291,10 @@ def test_complete_control_match_is_reachable_but_not_full_profile_acceptance():
     assert status() == 'matched'
     quality['observed_controls'][0][0]['kv_base_offset'] = 8
     assert status() == 'mismatch'
+    assert closeout_report(run, quality=quality, replay=replay)['measurement_validity'] == 'invalid'
+    quality['census_binding']['status'] = 'unknown'
+    assert closeout_report(run, quality=quality, replay=replay)['measurement_validity'] == 'unknown'
+    quality['census_binding']['status'] = 'observed'
     quality['observed_controls'][0][0]['kv_base_offset'] = control['kv_base_offset']
     for target, key, value in [
         (quality, 'observed_logits_sha256', ['other']),

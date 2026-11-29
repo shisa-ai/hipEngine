@@ -29,6 +29,7 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     matches = False
     schedule_match = False
     logits_match = False
+    controls = {'status': 'unknown'}
     if evaluation:
         from hipengine.execution_profiles import manifest_sha256
         manifest = run.get("variant_manifest")
@@ -142,7 +143,9 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         findings.append(finding('PERF026', 'The independent evaluator rejected captures associated with this measured workload; inspect the failed contract.',
                                 evaluation['decision'], kind='measurement_issue', confidence='proven'))
     known_invalid = (measurement_validity(run) == "invalid" or stable is True
-                     or bound_profile_failure or (phase_execution or {}).get('status') == 'failed')
+                     or bound_profile_failure
+                     or (matches and logits_match and controls['status'] == 'mismatch')
+                     or (phase_execution or {}).get('status') == 'failed')
     if test_execution and test_execution.get("verdict") == "failed":
         test_source = test_execution.get("source", {})
         source_matches = all(run["source"].get(key) and
