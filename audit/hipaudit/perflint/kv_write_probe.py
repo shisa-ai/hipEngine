@@ -38,8 +38,23 @@ def check_kv_writes(rows):
             'scope': 'Observed BF16 append positions only; not device completion or page ownership'}
 
 
+_capture_lock = threading.Lock()
+
+
 @contextmanager
 def capture_kv_writes(module, *, read):
+    """Reject overlapping diagnostic patches; ordinary writes never take this lock."""
+    if not _capture_lock.acquire(blocking=False):
+        raise RuntimeError('KV write capture already active in this process')
+    try:
+        with _capture_kv_writes(module, read=read) as records:
+            yield records
+    finally:
+        _capture_lock.release()
+
+
+@contextmanager
+def _capture_kv_writes(module, *, read):
     """Observe this thread's calls through the layer owner's imported wrapper."""
     name = 'qwen35_write_paged_kv_mixed_value_bf16_spans'
     original = getattr(module, name, None)

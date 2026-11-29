@@ -4,6 +4,26 @@ import pytest
 from audit.hipaudit.perflint.kv_write_probe import capture_kv_writes
 
 
+def test_overlapping_capture_refused_and_other_thread_calls_unchanged():
+    from concurrent.futures import ThreadPoolExecutor
+    original = lambda *args: 'original'
+    name = 'qwen35_write_paged_kv_mixed_value_bf16_spans'
+    module = NS(**{name: original})
+    with capture_kv_writes(module, read=lambda x: x) as records:
+        installed = getattr(module, name)
+        with pytest.raises(RuntimeError, match='already active'):
+            with capture_kv_writes(module, read=lambda x: x):
+                pass
+        assert getattr(module, name) is installed
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(getattr(module, name)).result() == 'original'
+        assert records == []
+    assert getattr(module, name) is original
+    with capture_kv_writes(module, read=lambda x: x):
+        pass
+    assert getattr(module, name) is original
+
+
 def test_actual_arguments_return_and_failure(monkeypatch):
     from audit.hipaudit.perflint import kv_write_probe
     monkeypatch.setattr(kv_write_probe, 'capture_spans', lambda spans, **kw: {'observed': spans})
