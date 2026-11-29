@@ -14,7 +14,18 @@ def test_prefill_argument_consistency_controls_and_mutations():
          'span_role': 'prefill', 'tensors': {
              'row_positions': {'status': 'observed', 'values': [5, 6, 7, 8]},
              'live_counts': {'status': 'observed', 'values': [6, 7, 8, 9]}}}}]}
+    good['prefill_layer_arguments'][0]['append_spans'] = {
+        'spans_mode': 'uniform', 'span_role': 'prefill', 'tensors': {
+            field: {'status': 'observed', 'values': [5, 6, 7, 8]}
+            for field in ('row_positions', 'live_counts')}}
     assert check_prefill_arguments([good])['status'] == 'passed'
+    for field in ('row_positions', 'live_counts'):
+        bad = copy.deepcopy(good)
+        bad['prefill_layer_arguments'][0]['append_spans']['tensors'][field]['values'][0] = 6
+        assert check_prefill_arguments([bad])['status'] == 'failed'
+    absent_append = copy.deepcopy(good)
+    absent_append['prefill_layer_arguments'][0].pop('append_spans')
+    assert check_prefill_arguments([absent_append])['status'] == 'unknown'
     for field in ('row_positions', 'live_counts'):
         bad = copy.deepcopy(good)
         bad['prefill_layer_arguments'][0]['spans']['tensors'][field]['values'][0] = 99

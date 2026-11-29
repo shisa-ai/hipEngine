@@ -147,6 +147,19 @@ def check_prefill_arguments(rows):
                 elif tensor.get('values') != list(range(start + offset, start + count + offset)):
                     failures.append(label + ': ' + field + ' differs from chunk schedule')
                     complete = False
+            append = arg.get('append_spans', {})
+            if append.get('spans_mode') != 'uniform' or append.get('span_role') != 'prefill':
+                unknown.append(label + ': uniform prefill append spans unavailable')
+                complete = False
+            else:
+                for field in ('row_positions', 'live_counts'):
+                    tensor = append.get('tensors', {}).get(field, {})
+                    if tensor.get('status') != 'observed':
+                        unknown.append(label + ': append ' + field + ' unavailable')
+                        complete = False
+                    elif tensor.get('values') != list(range(start, start + count)):
+                        failures.append(label + ': append ' + field + ' differs from chunk schedule')
+                        complete = False
             observed += int(complete)
     return {'status': 'failed' if failures else 'unknown' if unknown or not observed else 'passed',
             'failures': failures, 'unknown': unknown, 'observed_layer_calls': observed,
