@@ -55,6 +55,12 @@ def test_text_trace_keeps_dispatch_rows_usable(tmp_path, capsys):
     emit({"status": "observed", "kernels": [{"name": "actual_kernel", "dispatches": 2}]},
          Namespace(output=None, format="text", action="trace"))
     assert "actual_kernel: 2 dispatches" in capsys.readouterr().out
+    emit({'kernel_timing_scope': 'activity, not wall time',
+          'kernels': [{'name': 'actual_kernel', 'dispatches': 2, 'summed_duration_ns': 40}]},
+         Namespace(output=None, format='text', action='trace'))
+    text = capsys.readouterr().out
+    assert 'not wall time' in text
+    assert 'summed device activity 40 ns' in text
 
 
 def test_preflight_docs_only_is_read_only_and_selects_no_gpu(tmp_path):

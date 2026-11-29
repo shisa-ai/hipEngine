@@ -29,11 +29,15 @@ def emit(payload, args):
             print(f"  {obs['metric']}: {value} {obs['unit']} [{obs['coverage']}]")
         for delta in payload.get("deltas", []):
             print(f"  {delta['metric']}: {delta['base']} -> {delta['candidate']} delta={delta['delta']} {delta['reason'] or ''}")
+        if payload.get("kernel_timing_scope"):
+            print(f"  {payload['kernel_timing_scope']}")
         for kernel in payload.get("kernels", []):
             if "kernel" in kernel:
                 print(f"  {kernel['kernel']}: VGPR={kernel['vgpr_count']} SGPR={kernel['sgpr_count']} LDS={kernel['group_segment_fixed_size']} private={kernel['private_segment_fixed_size']} wave={kernel['wavefront_size']}")
             else:
-                print(f"  {kernel['name']}: {kernel['dispatches']} dispatches")
+                duration = kernel.get('summed_duration_ns')
+                suffix = f"; summed device activity {duration} ns" if duration is not None else ""
+                print(f"  {kernel['name']}: {kernel['dispatches']} dispatches{suffix}")
         for level in ("semantic_work", "ideal_logical", "implementation_estimate", "observed"):
             if level in payload:
                 summary = {k: v for k, v in payload[level].items() if k != "evidence"} if isinstance(payload[level], dict) else payload[level]
