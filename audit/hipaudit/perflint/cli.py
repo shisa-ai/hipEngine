@@ -194,9 +194,9 @@ def main(argv=None):
             from .quality_report import compare_quality
             payload = compare_quality(args.strict, args.candidate, root=args.root, base=args.scorer_base)
             if args.run:
-                from .report import bind_quality_capture
-                payload["census_binding"] = bind_quality_capture(
-                    json.loads(args.run.read_text()), json.loads(args.candidate.read_text()))
+                from .quality_report import bind_scored_capture
+                payload["census_binding"] = bind_scored_capture(
+                    json.loads(args.run.read_text()), args.candidate, payload)
         elif args.action in {"evaluate", "closeout"}:
             from .evidence import replay_evaluator
             replay = replay_evaluator(args.packet, root=args.root, base=args.scorer_base) if args.packet else None
@@ -211,9 +211,9 @@ def main(argv=None):
                     raise ValueError("--quality-strict and --quality-candidate must be supplied together")
                 if args.quality_candidate:
                     from .quality_report import compare_quality
-                    from .report import bind_quality_capture
+                    from .quality_report import bind_scored_capture
                     quality = compare_quality(args.quality_strict, args.quality_candidate, root=args.root, base=args.scorer_base)
-                    quality["census_binding"] = bind_quality_capture(run, json.loads(args.quality_candidate.read_text()))
+                    quality["census_binding"] = bind_scored_capture(run, args.quality_candidate, quality)
                 impact = json.loads(args.impact.read_text()) if args.impact else None
                 tests = replay_checks(args.test_results, root=args.root, source=run["source"], impact=impact) if args.test_results else None
                 payload = closeout_report(run, replay=replay,

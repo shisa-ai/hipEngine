@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -12,10 +13,22 @@ from .evidence import file_digest, frozen_scorer
 
 def _load(path, expected=None):
     path = Path(path).resolve()
-    digest = file_digest(path)
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
     if expected and digest != expected:
         raise ValueError(f"quality input hash mismatch: {path}")
-    return json.loads(path.read_text()), {"path": str(path), "sha256": digest}
+    return json.loads(raw), {"path": str(path), "sha256": digest}
+
+
+def bind_scored_capture(run, candidate_path, quality):
+    """Bind only the candidate bytes included in the completed scorer replay."""
+    from .report import bind_quality_capture
+    path = str(Path(candidate_path).resolve())
+    references = [item for item in quality.get('inputs', []) if item.get('path') == path]
+    if len(references) != 1:
+        raise ValueError('scored candidate identity missing or ambiguous')
+    candidate, _ = _load(path, references[0]['sha256'])
+    return bind_quality_capture(run, candidate)
 
 
 def _samples(capture, inputs):

@@ -65,6 +65,17 @@ def test_existing_numerical_gate_replays_raw_arrays_without_full_pass(tmp_path):
     assert report['scorer']['revision']
 
 
+def test_candidate_changed_after_scoring_cannot_bind(tmp_path):
+    from audit.hipaudit.perflint.quality_report import bind_scored_capture
+    strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
+    report = compare_quality(strict, candidate, root=ROOT)
+    payload = json.loads(candidate.read_text())
+    payload['source']['commit'] = 'different'
+    candidate.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match='hash mismatch'):
+        bind_scored_capture({}, candidate, report)
+
+
 def test_schedule_divergence_and_corruption_are_not_compared(tmp_path):
     strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
     change_sample(candidate, lambda p: p['rows'][1].update(input_token_id=1))
