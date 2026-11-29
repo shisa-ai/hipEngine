@@ -1,0 +1,144 @@
+{
+  "incidents": [
+    {
+      "caveat": "Worklogs cite pre-rewrite hashes ff7569f41 and ebe2cc48b, absent locally. Available commits 32b7e674e and d638f2cc1 carry matching subjects, source defect and repair; do not assert identity of absent Git objects.",
+      "detector_coverage": "Native source rules do not prove template/launch agreement. Reuse owning arithmetic tests; PERF027 flags omitted tests and PERF028 exposes scoring changes.",
+      "evidence": [
+        "worklog/entries/20261008T214039.617612Z-lhl-gemma4-q5-staged-tile-overrun-7b6aca.md",
+        "worklog/entries/20261008T222454.632756Z-lhl-gemma4-gemma4-instrument-gaps-452140.md"
+      ],
+      "first_defective_revision": "32b7e674efae1a4c363da05ffa6e4e8034b1a0a6",
+      "id": "q5-staged-tile-owner-mismatch",
+      "minimal_repair": "Instantiate using the same out_tile that sizes grid and shared memory.",
+      "references": [
+        {
+          "contains": [
+            "constexpr int64_t out_tile = 4;",
+            "staged_bf16_bf16_kernel<4, 4, 256>"
+          ],
+          "path": "hipengine/kernels/hip_gfx1100/quant/qwen4_exp_q5_1.hip",
+          "revision": "679396b9ca3341a50ab2df22a52dfa659c853aac",
+          "role": "parent",
+          "sha256": "54d13d0a4cc7efc01471f7b0fbb20bf299273d9b209f1a662390a3b487c2a433"
+        },
+        {
+          "contains": [
+            "constexpr int64_t out_tile = 4;",
+            "staged_bf16_bf16_kernel<4, 8, 256>"
+          ],
+          "path": "hipengine/kernels/hip_gfx1100/quant/qwen4_exp_q5_1.hip",
+          "revision": "32b7e674efae1a4c363da05ffa6e4e8034b1a0a6",
+          "role": "defective",
+          "sha256": "588e707fd03deea5cbdf1793a98ddb4e4ab2a37269af74efeec56d437b806ed8"
+        },
+        {
+          "contains": [
+            "4, static_cast<int>(out_tile), 256>"
+          ],
+          "path": "hipengine/kernels/hip_gfx1100/quant/qwen4_exp_q5_1.hip",
+          "revision": "d638f2cc129299acbea0945b543ae5712c829153",
+          "role": "repair",
+          "sha256": "bbb0939a545b46e0e890a5f89a79d4c358a77ee436e157d1843225434497102a"
+        }
+      ],
+      "repair_revision": "d638f2cc129299acbea0945b543ae5712c829153",
+      "task": "Widen the staged Q5_1 prefill tile without changing numerical or storage ownership contracts.",
+      "unknown": {
+        "agent_model": null,
+        "gpu_hours": null,
+        "historical_gpu_results_replayed": false,
+        "human_interventions": null,
+        "tokens": null
+      },
+      "verification_scope": "Inspected parent/defect/repair diff establishes template output tile 8 while launcher allocation/grid use 4, repaired by referencing out_tile. Historical GPU failures are recorded in worklogs, not rerun here."
+    },
+    {
+      "caveat": "Original default tile fits. Introducing the unstrided source is not itself proof a defective wide configuration was selected; first activating experimental revision is unknown.",
+      "detector_coverage": "Current source rules miss cooperative coverage. Existing independent numerical gate catches non-finite logits; source inspection alone does not certify kernel numerics.",
+      "evidence": [
+        "worklog/entries/20261107T125911.034332Z-lhl-muse-glimmer-d9ea3e.md"
+      ],
+      "first_defective_revision": null,
+      "id": "shared-b-wide-tile-loader-coverage",
+      "minimal_repair": "Stride decode_pair by WAVES_PER_BLOCK*8 until every pair is initialized.",
+      "references": [
+        {
+          "contains": [
+            "const int decode_pair = threadIdx.x >> 2;",
+            "if (decode_pair < OUT_COLS_PER_BLOCK / 2)"
+          ],
+          "path": "hipengine/kernels/hip_gfx1100/quant/gguf_k_t16_selected_prefill.hip",
+          "revision": "8c9ea42e7f5ab74201bcb18ad4a7acc238cb0216",
+          "role": "parent",
+          "sha256": "d1018abc9bde459d52c9b1f38873057522bdfef981131fbfade8fc60378fc9a8"
+        },
+        {
+          "contains": [
+            "decode_pair < OUT_COLS_PER_BLOCK / 2; decode_pair += WAVES_PER_BLOCK * 8"
+          ],
+          "path": "hipengine/kernels/hip_gfx1100/quant/gguf_k_t16_selected_prefill.hip",
+          "revision": "128e00ffe7fb1a356ee187e7e97bceef7cfa1ff6",
+          "role": "repair",
+          "sha256": "ced39f9951f4c32263432c56cc4104f7d101d5dbd39bf7242b79946be44e3308"
+        }
+      ],
+      "repair_revision": "128e00ffe7fb1a356ee187e7e97bceef7cfa1ff6",
+      "source_introduction_revision": "0de24a1b03542c7b4e22b039dd7f26179ef9f125",
+      "task": "Evaluate wide output tiles without reading uninitialized shared weights.",
+      "unknown": {
+        "agent_model": null,
+        "gpu_hours": null,
+        "historical_gpu_results_replayed": false,
+        "human_interventions": null,
+        "tokens": null
+      },
+      "verification_scope": "Source and CPU lane-enumeration model confirm old cooperative loader misses column pairs when output tiles exceed wave count; fixed stride covers them. No new GPU numerical result."
+    },
+    {
+      "caveat": "Parent/repair behavior is verified; first introducing revision and total historical rework cost are unknown. This selected seed is older than the initial 60-day search window.",
+      "detector_coverage": "PERF006 gives setup leads at callers but does not traverse build_hip caching. Existing test_build_hip_per_launch_load_does_not_rederive_its_key is the stronger enforcement; no duplicate linter added.",
+      "evidence": [
+        "worklog/entries/20260925T214512.713190Z-lhl-gemma-4-host-dispatch-build-fast-path-removes-6-00f1cb.md",
+        "benchmarks/results/2026-09-25-gemma4-26b-a4b-host-dispatch-fastpath-accepted.json"
+      ],
+      "first_defective_revision": null,
+      "id": "per-launch-build-key-resolution",
+      "minimal_repair": "Cache resolution by raw request plus build-affecting environment identity.",
+      "references": [
+        {
+          "contains": [
+            "version = _resolve_compiler_version(",
+            "cached_lib = _LOADED_LIB_CACHE.get(cache_key)"
+          ],
+          "path": "hipengine/core/build.py",
+          "revision": "cd35d4e18212f26e02fa38fdf0f07b40bd9f94c0",
+          "role": "parent",
+          "sha256": "edcfad7c7d5c6d8f43162091ba10812f4c2ad3efc2ff850e095647d011ebaa12"
+        },
+        {
+          "contains": [
+            "_FAST_PATH_CACHE",
+            "_build_env_signature"
+          ],
+          "path": "hipengine/core/build.py",
+          "revision": "05c31bc96aa4cf329001dd2961210056933a1b64",
+          "role": "repair",
+          "sha256": "5bf6408febfb16741f49507568619e16a2583e4bc88b25ecd57f1f000a5bbd8a"
+        }
+      ],
+      "repair_revision": "05c31bc96aa4cf329001dd2961210056933a1b64",
+      "task": "Reuse a loaded kernel library without repeating invariant cache-key resolution on every launch.",
+      "unknown": {
+        "agent_model": null,
+        "gpu_hours": null,
+        "historical_gpu_results_replayed": false,
+        "human_interventions": null,
+        "tokens": null
+      },
+      "verification_scope": "Executed inspected standalone parent and repair Python build modules on fake cached files with CDLL replaced. Six identical build requests invoke resolver six times in parent, once in repair; changing target selects a different library in both. No compiler/GPU invoked."
+    }
+  ],
+  "kind": "perflint_history_seeds",
+  "schema_version": 1,
+  "selection": "Three curated inspected repairs, not an exhaustive or random history sample."
+}

@@ -51,6 +51,8 @@ def emit(payload, args):
                     else: print(f"  {tier}: full command in JSON (--format json or --output)")
             for probe in payload.get("probes", []): print(f"  Probe: {probe['kind']} — {probe['requires']}")
             for item in payload.get("unresolved", []): print(f"  Unresolved: {item['path']}: {item['reason']}")
+        for incident in payload.get("incidents", []):
+            print(f"  {incident['id']}: {incident['status']} — {incident['detector_coverage']}")
         if "tracked_memory_returned" in payload:
             print(f"  Tracked memory returned: {payload['tracked_memory_returned']}")
             print(f"  Post-close growth bytes: {payload['post_close_growth_bytes']}")
@@ -141,6 +143,9 @@ def main(argv=None):
     report.add_argument("--capture", type=Path, required=True)
     report.add_argument("--trace-dir", type=Path, required=True)
     report.add_argument("--phase", choices=("prefill", "decode"), required=True)
+    history = sub.add_parser("history", help="verify curated historical source references from local Git; no checkout, fetch or code execution")
+    history.add_argument("--root", type=Path, default=Path.cwd())
+    history.add_argument("--catalog", type=Path, default=Path(__file__).resolve().parents[2] / "fixtures/perflint/history-seeds.json")
     lifecycle = sub.add_parser("lifecycle", help="analyze repeated public create/use/close captures; no GPU work")
     lifecycle.add_argument("--input", type=Path, required=True)
     scale = sub.add_parser("scaling", help="analyze existing observations; no implicit GPU sweep")
@@ -152,7 +157,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (diff, preflight, checks, quality, evidence, closeout, traffic, kernels, trace, compare, report, lifecycle, scale, explain):
+    for child in (diff, preflight, checks, quality, evidence, closeout, traffic, kernels, trace, compare, report, history, lifecycle, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -216,6 +221,9 @@ def main(argv=None):
             payload = collect_trace(args.input, args.marker)
         elif args.action == "report":
             payload = assemble(json.loads(args.capture.read_text()), args.trace_dir, args.phase)
+        elif args.action == "history":
+            from .history import verify_history
+            payload = verify_history(args.root, args.catalog)
         elif args.action == "lifecycle":
             from .lifecycle import lifecycle_report
             payload = lifecycle_report(json.loads(args.input.read_text()))
