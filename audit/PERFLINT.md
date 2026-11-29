@@ -45,6 +45,12 @@ PERF010 flags known GGUF weight repackers inside compute loops as source clues;
 it does not infer invariant inputs. Its observation rule requires repeated
 `packing.executions` with role `invariant` and a shared generation identity in
 `correlation`. The public capture does not collect that metric automatically.
+PERF011 compares same-module, undecorated top-level compute-named functions with
+identical signatures and bodies of at least three statements. It excludes
+reference/preparation names and trivial wrappers. Names can include control
+helpers, so a match is a source-reuse lead, not proof of duplicated GPU work or
+semantic equivalence. Cross-module implementations and registry resolution are
+outside this check.
 
 Analysis commands support `--format text|json` and `--output`. Counts belong to
 the batch and measured owner window. Scaling normalizes by logical steps and
