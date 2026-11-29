@@ -65,6 +65,7 @@ def emit(payload, args):
         if "tracked_memory_returned" in payload:
             print(f"  Tracked memory returned: {payload['tracked_memory_returned']}")
             print(f"  Post-close growth bytes: {payload['post_close_growth_bytes']}")
+            print(f"  Post-close growth allocations: {payload.get('post_close_growth_allocations')}")
         for check in payload.get("checks", []):
             print(f"  {check['name']}: {check['status']}")
         if payload.get("numerical"):

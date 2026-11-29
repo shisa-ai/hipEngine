@@ -49,6 +49,17 @@ def test_malformed_analysis_is_tool_error(tmp_path):
     assert "missing fields" in result.stderr
 
 
+def test_lifecycle_text_distinguishes_allocation_growth(capsys):
+    from argparse import Namespace
+    from audit.hipaudit.perflint.cli import emit
+    emit({'tracked_memory_returned': False, 'post_close_growth_bytes': [0, 0],
+          'post_close_growth_allocations': [1, 1]},
+         Namespace(output=None, format='text', action='lifecycle'))
+    text = capsys.readouterr().out
+    assert 'Post-close growth bytes: [0, 0]' in text
+    assert 'Post-close growth allocations: [1, 1]' in text
+
+
 def test_text_residency_shows_capacity_separately(capsys):
     from argparse import Namespace
     from audit.hipaudit.perflint.cli import emit
