@@ -184,8 +184,10 @@ def collect_trace(directory: Path, marker: str, *, max_rows=2_000_000):
         values["copy.intermediate_roundtrip_bytes"] = sum(t["bytes"] * 2 for t in intermediate)
     counts = Counter(r["Kernel_Name"] for r in kernels)
     geometry_fields = tuple(f"{kind}_Size_{axis}" for kind in ("Grid", "Workgroup") for axis in "XYZ")
-    geometries = {}
+    geometries, durations = {}, Counter()
     for row in kernels:
+        start, end = _interval(row)
+        durations[row['Kernel_Name']] += end - start
         geometry = tuple(int(row[key]) if row.get(key) not in (None, "") else None for key in geometry_fields)
         if any(v is not None and v <= 0 for v in geometry):
             raise ValueError("nonpositive traced launch geometry")
@@ -198,7 +200,8 @@ def collect_trace(directory: Path, marker: str, *, max_rows=2_000_000):
     return {"status": "partial", "reason": "HIP API correlation coverage; uncorrelated activity excluded; buffer roles only from explicit diagnostic tags",
             "files": files, "windows": windows, "tagged_copies": tagged, "host_api_calls": len(apis),
             "uncorrelated_dispatches": sum(_identity(r)[1] is None for r in domains["kernel"]),
-            "kernels": [{"name": k, "dispatches": v,
+            "kernel_timing_scope": "Summed correlated device activity; overlaps count repeatedly, not wall time or critical-path attribution.",
+            "kernels": [{"name": k, "dispatches": v, "summed_duration_ns": durations[k],
                          "launch_geometries": [dict(zip(geometry_fields, g)) for g in sorted(geometries[k], key=repr)]}
                         for k, v in sorted(counts.items())],
             "observations": observations}

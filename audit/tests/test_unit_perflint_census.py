@@ -114,6 +114,17 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(geometry["Grid_Size_X"], 512)
         self.assertEqual(geometry["Workgroup_Size_X"], 256)
 
+    def test_overlapping_kernel_durations_are_activity_not_wall_time(self):
+        self.csv('x_marker_api_trace.csv', ['Function', 'Start_Timestamp', 'End_Timestamp'],
+                 [['measured', 0, 20]])
+        self.csv('x_hip_api_trace.csv', ['Function', 'Start_Timestamp', 'End_Timestamp', 'Correlation_Id'],
+                 [['hipLaunchKernel', 1, 2, 1], ['hipLaunchKernel', 3, 4, 2]])
+        self.csv('x_kernel_trace.csv', ['Kernel_Name', 'Start_Timestamp', 'End_Timestamp', 'Correlation_Id'],
+                 [['kernel', 30, 50, 1], ['kernel', 35, 55, 2]])
+        result = collect_trace(self.root, 'measured')
+        self.assertEqual(result['kernels'][0]['summed_duration_ns'], 40)
+        self.assertIn('not wall time', result['kernel_timing_scope'])
+
     def test_installed_rocprof_pid_and_missing_copy_sizes(self):
         self.csv("123_marker_api_trace.csv", ["Function", "Process_Id", "Thread_Id", "Start_Timestamp", "End_Timestamp"],
                  [["measured", 123, 7, 10, 30]])
