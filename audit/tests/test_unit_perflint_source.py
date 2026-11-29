@@ -61,7 +61,7 @@ def test_host_selection_on_direct_readback_repair_and_controls():
     bad = imports + 'def decode(logits, host):\n readback(host_array_ptr(host), logits)\n return np.argmax(host)\n'
     assert 'PERF020' in ids(bad)
     assert 'PERF020' not in ids('def decode(logits):\n return device_sampler(logits)\n')
-    assert 'PERF020' not in ids(imports + 'def cpu_reference(logits):\n return np.argmax(readback(logits))\n')
+    assert 'PERF020' not in ids(bad.replace('def decode(', 'def cpu_reference('))
     assert 'PERF020' not in ids(imports + 'def decode(metadata):\n return np.argmax(metadata)\n')
     assert 'PERF020' not in ids(imports + 'def decode(logits, host, readback):\n readback(host_array_ptr(host), logits)\n return np.argmax(host)\n')
     assert 'PERF020' not in ids(bad.replace(' return np.argmax(host)', ' host = metadata()\n return np.argmax(host)'))

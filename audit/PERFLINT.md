@@ -51,6 +51,14 @@ reference/preparation names and trivial wrappers. Names can include control
 helpers, so a match is a source-reuse lead, not proof of duplicated GPU work or
 semantic equivalence. Cross-module implementations and registry resolution are
 outside this check.
+PERF020 recognizes straight-line `copy_device_to_host(host_array_ptr(host), ...)`
+followed by NumPy `argmax`, `argsort`, or `argpartition` on the same named host
+array in a compute owner. The copy writes into the array; its return value is not
+a tensor. Rebinding the array breaks this association. Aliases, indirect calls,
+array mutation and branch-dependent dataflow are not resolved. A match is a
+source clue; buffer size, avoidability and equivalent device semantics still
+need runtime inspection. CPU-reference owners and unrelated host metadata
+selection are controls, not findings.
 PERF023 flags literal architecture comparisons in the Python dispatch, model,
 generation and runtime owners. Backend kernel files, tests and standalone help
 strings are excluded. Capability errors and guards for recorded failures can
