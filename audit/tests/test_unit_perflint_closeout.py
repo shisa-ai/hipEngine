@@ -123,6 +123,22 @@ def test_profile_binding_names_missing_producer_inputs():
     assert not report['eligible_for_measured_best']
 
 
+def test_matching_producer_identity_does_not_manufacture_schedule_binding():
+    run = run_record()
+    run['builds'] = [{'sha256': 'binary'}]
+    receipt = {'status': 'observed', 'coverage': {'controls': 'schedule_derived'},
+               'identity': {'source': copy.deepcopy(run['source']), 'builds': run['builds'],
+                            'entry_point': run['scenario']['entry_point'],
+                            'model': {'fingerprint': run['scenario']['model']}}}
+    report = closeout_report(run, replay={'status': 'observed', 'producer_provenance': receipt})
+    binding = next(c for c in report['checks'] if c['name'] == 'evaluation_to_measurement_binding')
+    assert binding['status'] == 'unknown'
+    assert not any('differs' in reason for reason in binding['evidence']['reasons'])
+    assert any('schedule' in reason for reason in binding['evidence']['reasons'])
+    assert 'producer controls are not recorded as observed' in binding['evidence']['reasons']
+    assert not report['eligible_for_measured_best']
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"
