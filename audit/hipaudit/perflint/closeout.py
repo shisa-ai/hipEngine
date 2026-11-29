@@ -34,9 +34,8 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         check("profile_manifest_match", "observed" if matches else "failed", {
             "evaluated": evaluation["variant_manifest_sha256"],
             "measured": manifest_sha256(manifest) if manifest else None})
-        if verdict == "failed":
-            findings.append(finding("PERF026", "Independent profile evaluator rejected the supplied captures; not a measured win.",
-                                    evaluation["decision"], kind="measurement_issue", confidence="proven"))
+        # Preserve a failed evaluator check above, but do not attribute it to
+        # this census without capture-to-measurement binding.
     # A matching variant manifest alone is not enough: it carries no actual model
     # data, shape, source/build or row ownership binding to this timing capture.
     identity = receipt.get('identity', {})

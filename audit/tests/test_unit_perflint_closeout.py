@@ -139,6 +139,20 @@ def test_matching_producer_identity_does_not_manufacture_schedule_binding():
     assert not report['eligible_for_measured_best']
 
 
+def test_unbound_profile_failure_is_not_a_census_finding():
+    run = run_record()
+    replay = {'status': 'observed', 'evaluation': {
+        'decision': {'status': 'failed'},
+        'variant_manifest_sha256': 'unrelated',
+        'execution_profile': run['scenario']['profile']}}
+    report = closeout_report(run, replay=replay)
+    checks = {c['name']: c['status'] for c in report['checks']}
+    assert checks['independent_profile_evaluation'] == 'failed'
+    assert checks['evaluation_to_measurement_binding'] == 'unknown'
+    assert 'PERF026' not in {f['rule_id'] for f in report['findings']}
+    assert report['measurement_validity'] == 'unknown'
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"
