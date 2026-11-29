@@ -70,6 +70,11 @@
       "path": "/home/lhl/comparators-20261012/gufo-src",
       "baseline_ref": "88090afb",
       "baseline_note": "gufo v0.12.0 (MIT), the cross-engine pass-1 pin. Source of the routed F16 GEMM port."
+    },
+    "gufo-9cde650": {
+      "path": "~/comparators-20261130/gufo-src",
+      "baseline_ref": "9cde650fa7e514b45ebcd756f9d02f3fdd2b06c4",
+      "baseline_note": "gufo head compared in the Qwen3.8-27B UD-Q4_K_M cross-engine lane (MIT). Source of the 256-tile dense prefill GEMM port."
     }
   },
   "files": [
@@ -498,6 +503,13 @@
       "kind": "kernel",
       "family": "Qwen4Exp routed-expert F16 WMMA GEMM (RoutedF16GEMMKernel) ported to quant/qwen4_exp_routed_f16.hip; WMMA masked prefill attention (WmmaCausalAttentionKernel) ported to attention/qwen4_exp_qsa_wmma.hip",
       "baseline_ref": "88090afb"
+    },
+    {
+      "repo": "gufo-9cde650",
+      "path": "src/families/qwen/kernels/prefill_fp16.hip",
+      "kind": "kernel",
+      "family": "Dense F16 WMMA prefill tile (HalfPrefillGemmKernel) ported to hip_gfx1151/gguf_tile256_prefill.hip",
+      "baseline_ref": "9cde650fa7e514b45ebcd756f9d02f3fdd2b06c4"
     }
   ],
   "external_artifacts": [

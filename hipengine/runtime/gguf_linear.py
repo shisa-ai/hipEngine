@@ -127,6 +127,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
 from hipengine.kernels.hip_gfx1100.runtime.laguna_launch_batch import (
     register_laguna_launch_batch_kernels,
 )
+from hipengine.kernels.policy import tile_rows_admitted
 from hipengine.kernels.registry import (
     _KERNELS as _REGISTRY_KERNELS,
     KernelKey,
@@ -514,7 +515,21 @@ def _iq_prefill_f16_staged_variant(
         return None
     policy = backend_package_capability(backend, "GGUF_IQ_DENSE_PREFILL_POLICY", {})
     entry = policy.get(quant) if isinstance(policy, Mapping) else None
-    if not isinstance(entry, Mapping) or variant != entry.get("variant"):
+    if not isinstance(entry, Mapping):
+        return None
+    cooperative = entry.get("cooperative")
+    inline = {entry.get("variant")} | (
+        {cooperative.get("variant")} if isinstance(cooperative, Mapping) else set()
+    )
+    if variant not in inline:
+        return None
+    tiles = backend_package_capability(backend, "GGUF_TILE256_PREFILL_MIN_ROWS", {})
+    min_rows = tiles.get(quant, {}).get((in_features, out_features))
+    if tile_rows_admitted(rows, 256, min_rows):
+        sibling = "dense_tile256_prefill_fp16_in_bf16_out"
+        if is_registered(KernelKey(backend, layer, quant, sibling)):
+            return sibling
+    if variant != entry.get("variant"):
         return None
     staging = entry.get("f16_staging")
     if not isinstance(staging, Mapping):
@@ -9395,6 +9410,88 @@ def _execute_gguf_linear_pair_silu_plan(
     return True
 
 
+def _launch_tile256_pair_silu(
+    weight_a: GGUFDeviceWeight,
+    weight_b: GGUFDeviceWeight,
+    x_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    backend: str | None,
+    stream: int,
+    runtime,
+) -> bool:
+    """Run a bulk-prefill gate/up pair through the backend's 256-tile owner.
+
+    T16 and raw-IQ operands may be mixed. Each side keeps the admission its
+    single projection has: FP16 staging for T16, an open dense-IQ prefill
+    session without a strict slot pin for raw IQ.
+    """
+
+    workspace = prefill_f16_staging_workspace()
+    if workspace is None:
+        return False
+    resolved_backend = _weight_backend(weight_a, backend=backend)
+    min_rows = backend_package_capability(
+        resolved_backend, "GGUF_TILE256_PREFILL_PAIR_MIN_ROWS", {}
+    ).get((int(in_features), int(out_features)))
+    stage_ptr = _prefill_f16_stage_ptr(int(rows) * int(in_features))
+    if not tile_rows_admitted(int(rows), 256, min_rows) or stage_ptr <= 0:
+        return False
+    operands = []
+    for weight in (weight_a, weight_b):
+        spec = getattr(weight, "spec", None)
+        if weight.has_allocation("tiles"):
+            admitted = prefill_f16_staging_enabled()
+            operand = weight.allocation("tiles").tensor.ptr
+        elif weight.has_allocation("raw"):
+            admitted = (
+                iq_dense_mmq_workspace() is not None
+                and getattr(spec, "slot_path", None) not in iq_dense_mmq_strict_slots()
+            )
+            operand = weight.allocation("raw").tensor.ptr
+        else:
+            return False
+        if not admitted:
+            return False
+        operands.append(operand)
+    key = KernelKey(
+        resolved_backend,
+        "linear_pair_silu",
+        f"{weight_a.spec.quant_key}+{weight_b.spec.quant_key}",
+        "dense_tile256_prefill_fp16_in_bf16_out",
+    )
+    if not is_registered(key):
+        return False
+    from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_cast_bf16_to_f16
+
+    fn = resolve(
+        backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant
+    )
+    _invalidate_wide_f16_pair()
+    gguf_cast_bf16_to_f16(
+        x_ptr,
+        stage_ptr,
+        int(rows) * int(in_features),
+        stream=stream,
+        runtime=runtime,
+    )
+    fn(
+        stage_ptr,
+        operands[0],
+        operands[1],
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        stream=stream,
+        runtime=runtime,
+    )
+    return True
+
+
 def launch_gguf_linear_pair_silu(
     weight_a: GGUFDeviceWeight,
     weight_b: GGUFDeviceWeight,
@@ -9420,6 +9517,19 @@ def launch_gguf_linear_pair_silu(
 ) -> bool:
     """Launch a registered gate/up pair plus SiLU, or return False."""
 
+    if _launch_tile256_pair_silu(
+        weight_a,
+        weight_b,
+        x_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        backend=backend,
+        stream=stream,
+        runtime=runtime,
+    ):
+        return True
     plan = _resolve_gguf_linear_pair_silu_plan(
         weight_a,
         weight_b,

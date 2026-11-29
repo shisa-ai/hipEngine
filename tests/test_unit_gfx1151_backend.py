@@ -328,6 +328,7 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
 
     backend.register_gfx1151_kernels()
 
+    registered = [key for key in registered if key.variant != backend.TILE256_VARIANT]
     assert registered == [
         KernelKey("hip_gfx1151", "elementwise", "fp32", "mul"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_pairrows_f32"),
@@ -622,6 +623,8 @@ def test_gfx1151_q5_standard_prefill_shared8r3_is_scoped(
     ],
 )
 def test_gfx1151_q5_f16_prefill_shared_weight_band(monkeypatch, rows, shape, expected):
+    # The 256-tile owner has its own routing test; pin the ladder below it.
+    monkeypatch.setattr(gfx1151_backend, "_tile256_owner", lambda *_args: None)
     calls = []
     for suffix in ("", "shared8r3_", "shared8r3_pair_", "shared8r1_pair_", "lowvgpr48_"):
         def launch(*args, stream, selected=suffix):
@@ -678,6 +681,8 @@ def test_gfx1151_q5_f16_prefill_measured_owner_bands(monkeypatch, rows, shape, e
     the bands the ladder's owner is unchanged.
     """
 
+    # The 256-tile owner has its own routing test; pin the ladder below it.
+    monkeypatch.setattr(gfx1151_backend, "_tile256_owner", lambda *_args: None)
     calls = []
 
     def recorder(selected):
@@ -4067,6 +4072,8 @@ def test_gfx1151_q4_f16_prefill_serving_band_selects_measured_owners(monkeypatch
     shapes and row counts keep the ladder's owner.
     """
 
+    # The 256-tile owner has its own routing test; pin the ladder below it.
+    monkeypatch.setattr(gfx1151_backend, "_tile256_owner", lambda *_args: None)
     calls = []
 
     def recorder(selected):

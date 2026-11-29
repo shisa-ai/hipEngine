@@ -45,7 +45,7 @@ def test_staging_uses_the_current_scratch_after_a_dispatch_cache_hit(monkeypatch
 
     def launch():
         gl.launch_gguf_linear(
-            weight, 1, 3, 256, 5120, 17408, backend=_BACKEND,
+            weight, 1, 3, 256, 5120, 12288, backend=_BACKEND,
             runtime=runtime, stream=stream, use_wmma_prefill=True,
             libraries={f"{_QUANT}:{_STAGED}": "staged-dso", _QUANT: "parent-dso"},
         )
@@ -62,15 +62,15 @@ def test_staging_uses_the_current_scratch_after_a_dispatch_cache_hit(monkeypatch
                     launch()
             launch()
         assert [entry["key"]["variant"] for entry in records] == [_PARENT, _STAGED, _STAGED, _PARENT]
-        inline = ("inline", 1, 2, 3, 256, 5120, 17408,
+        inline = ("inline", 1, 2, 3, 256, 5120, 12288,
                   dict(stream=stream, runtime=runtime, library="parent-dso"))
         assert events == [
             inline,
             ("cast", 1, 5000, 256 * 5120, dict(stream=stream, runtime=runtime, library="cast-dso")),
-            ("staged", 5000, 2, 3, 256, 5120, 17408,
+            ("staged", 5000, 2, 3, 256, 5120, 12288,
              dict(stream=stream, runtime=runtime, library="staged-dso")),
             ("cast", 1, 8000, 256 * 5120, dict(stream=stream, runtime=runtime, library="cast-dso")),
-            ("staged", 8000, 2, 3, 256, 5120, 17408,
+            ("staged", 8000, 2, 3, 256, 5120, 12288,
              dict(stream=stream, runtime=runtime, library="staged-dso")),
             inline,
         ]
@@ -80,7 +80,8 @@ def test_staging_uses_the_current_scratch_after_a_dispatch_cache_hit(monkeypatch
 
 @pytest.mark.parametrize("backend,quant,enabled", [
     (_BACKEND, _QUANT, True),
-    (_BACKEND, "gguf_iq4_nl", False),
+    (_BACKEND, "gguf_iq4_nl", True),
+    (_BACKEND, "gguf_iq3_s", False),
     ("hip_gfx1100", _QUANT, False),
     (None, _QUANT, False),
 ])

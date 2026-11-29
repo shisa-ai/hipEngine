@@ -156,9 +156,20 @@ QWEN35_MOE_H2048_E256_GEOMETRY = GGUFModelGeometry(
 )
 
 
+def tile_rows_admitted(rows: int, tile_rows: int, min_rows: int | None) -> bool:
+    """Whether the last ``tile_rows`` tile of a launch holds ``min_rows`` rows.
+
+    A partial tile costs as much as a full one, so ``min_rows`` bounds every
+    tail, not only launches below one tile. ``None`` admits nothing.
+    """
+
+    return min_rows is not None and rows > 0 and (rows - 1) % tile_rows + 1 >= min_rows
+
+
 __all__ = [
     "GGUFModelGeometry",
     "QWEN35_DENSE_H1024_GEOMETRY",
     "QWEN35_DENSE_H5120_GEOMETRY",
     "QWEN35_MOE_H2048_E256_GEOMETRY",
+    "tile_rows_admitted",
 ]

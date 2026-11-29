@@ -18643,6 +18643,9 @@ class Qwen35GGUFResidentSession:
                 quant for quant, entry in policy.items()
                 if isinstance(entry, Mapping) and entry.get("f16_staging")
             } if isinstance(policy, Mapping) else set()
+            staged_quants |= set(policy) & set(
+                backend_package_capability(backend, "GGUF_TILE256_PREFILL_MIN_ROWS", {})
+            )
             if staged_quants:
                 iq_enabled = any(
                     weight.spec.quant_key in staged_quants

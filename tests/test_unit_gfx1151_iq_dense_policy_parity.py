@@ -276,7 +276,8 @@ def test_iq4_xs_staged_owner_requires_qualified_shape_and_bounded_scratch():
         with gl.prefill_f16_staging_session(False, workspace_ptr=101, workspace_nbytes=nbytes):
             assert pick(*args, 256, 5120, 17408) is None
         with gl.prefill_f16_staging_session(True, workspace_ptr=101, workspace_nbytes=nbytes):
-            assert pick(*args, 256, 5120, 17408) == sibling
+            assert pick(*args, 256, 5120, 12288) == sibling
+            assert pick(*args, 256, 5120, 17408) == "dense_tile256_prefill_fp16_in_bf16_out"
             assert pick(*args, 127, 5120, 17408) is None
             assert pick(*args, 129, 5120, 17408) == sibling
             assert pick(*args, 256, 5120, 8192) is None

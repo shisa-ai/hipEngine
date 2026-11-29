@@ -23,6 +23,7 @@ from hipengine.kernels.policy import (
     QWEN35_DENSE_H1024_GEOMETRY,
     QWEN35_DENSE_H5120_GEOMETRY,
     QWEN35_MOE_H2048_E256_GEOMETRY,
+    tile_rows_admitted,
 )
 from hipengine.kernels.hip_gfx1100.attention.laguna_kv import (
     laguna_global_f16_projection_head_kv_nontemporal_tile2_bf16_spans,
@@ -91,6 +92,11 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q5_k_t16_wmma_prefill_lowvgpr48_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r3_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_lowvgpr_bf16_bf16_out,
+)
+from hipengine.kernels.hip_gfx1151.gguf_tile256_prefill import (
+    LAUNCHERS as TILE256_LAUNCHERS,
+    PAIR_LAUNCHERS as TILE256_PAIR_LAUNCHERS,
+    VARIANT as TILE256_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
     gguf_q6_k_t16_qmicro_planar_wmma_prefill_bf16_bf16_out,
@@ -467,6 +473,14 @@ _Q5_F16_OWNERS = {
 }
 
 
+def _tile256_owner(quant, shape, row_count):
+    """The 256 x 256 tile owner when it runs this shape and row count."""
+
+    min_rows = _capability("GGUF_TILE256_PREFILL_MIN_ROWS")[quant].get(shape)
+    admitted = tile_rows_admitted(row_count, 256, min_rows)
+    return TILE256_LAUNCHERS[quant] if admitted else None
+
+
 def _measured_owner(table, owners, shape, row_count):
     """Owner measured fastest for this shape and row band, or None."""
 
@@ -495,7 +509,7 @@ def gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
-    measured = _measured_owner(
+    measured = _tile256_owner("gguf_q4_k_t16_v1", shape, row_count) or _measured_owner(
         _capability("GGUF_Q4_T16_F16_MEASURED_OWNERS"),
         _Q4_F16_OWNERS,
         shape,
@@ -666,7 +680,7 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
-    measured = _measured_owner(
+    measured = _tile256_owner("gguf_q5_k_t16_v1", shape, row_count) or _measured_owner(
         _capability("GGUF_Q5_T16_F16_MEASURED_OWNERS"),
         _Q5_F16_OWNERS,
         shape,
@@ -1995,6 +2009,15 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out,
         gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out,
     )
+    for layer, launchers in (
+        ("linear", TILE256_LAUNCHERS),
+        ("linear_pair_silu", TILE256_PAIR_LAUNCHERS),
+    ):
+        for quant, launch in launchers.items():
+            key = KernelKey(_capability("BACKEND"), layer, quant, TILE256_VARIANT)
+            if replace or not is_registered(key):
+                register(key, launch, replace=replace)
+
     from hipengine.kernels.hip_gfx1151.hy4_routed_sum import hy4_routed_sum
     from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import mtp_mul_f32
 

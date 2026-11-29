@@ -876,6 +876,42 @@ GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"] = {
         }),
     },
 }
+# Bit-identical 256 x 256 tile owner for dense FP16-input prefill, as the first
+# row count where it is faster, per (in_features, out_features). A group fills
+# one workgroup processor, so it loses on outputs whose group count packs the
+# device badly; those shapes are absent and keep the smaller tile owners
+# (Radeon 8060S, 2026-11-30, 129-256 rows).
+GGUF_TILE256_PREFILL_MIN_ROWS = {
+    "gguf_iq4_xs": {
+        (5_120, 10_240): 145,
+        (5_120, 17_408): 255,
+        (6_144, 5_120): 129,
+        (17_408, 5_120): 129,
+    },
+    "gguf_iq4_nl": {
+        (5_120, 10_240): 129,
+        (5_120, 12_288): 129,
+        (5_120, 17_408): 129,
+        (6_144, 5_120): 129,
+        (17_408, 5_120): 129,
+    },
+    "gguf_q4_k_t16_v1": {
+        (5_120, 10_240): 193,
+        (5_120, 17_408): 225,
+        (6_144, 5_120): 193,
+        (17_408, 5_120): 193,
+    },
+    "gguf_q5_k_t16_v1": {
+        (5_120, 10_240): 129,
+        (5_120, 12_288): 255,
+        (5_120, 17_408): 193,
+        (6_144, 5_120): 129,
+        (17_408, 5_120): 129,
+    },
+}
+# The same owner for a fused gate/up/SiLU pair, whose 128 logical columns per
+# group pack the 17,408-wide FFN well from 129 rows.
+GGUF_TILE256_PREFILL_PAIR_MIN_ROWS = {(5_120, 17_408): 129}
 # Share weight expansion at the measured bulk geometries; keep one-wave
 # W4A16 for other shapes and small tails, and honor the strict slot pin.
 for _quant, _variant, _shapes in (
@@ -1459,6 +1495,8 @@ __all__ = [
     "GGUF_PAGED_ATTN_PARALLEL_REDUCE",
     "GGUF_PAGED_ATTN_PARALLEL_REDUCE_MIN_CONTEXT",
     "GGUF_PREFILL_CHUNK_SIZES_BY_GEOMETRY",
+    "GGUF_TILE256_PREFILL_MIN_ROWS",
+    "GGUF_TILE256_PREFILL_PAIR_MIN_ROWS",
     "GGUF_PREFILL_DEVICE_METADATA_MAX_TOKENS",
     "GGUF_PREFILL_ROUTER_SELECT_THREADS",
     "GGUF_PREFILL_SCRATCH_ARENA_GROUPING",
