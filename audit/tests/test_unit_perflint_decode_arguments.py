@@ -8,6 +8,16 @@ def row(count=18):
          'span_role': 'decode', 'tensors': {'live_counts': {'status': 'observed', 'values': [count]}}}}]}
 
 
+def test_bound_decode_failure_invalidates_closeout_only_when_bound():
+    from audit.hipaudit.perflint.closeout import closeout_report
+    from audit.tests.test_unit_perflint_census import run_record
+    quality = {'census_binding': {'status': 'observed'},
+               'decode_argument_consistency': check_decode_arguments([row(17)])}
+    assert closeout_report(run_record(), quality=quality)['measurement_validity'] == 'invalid'
+    quality['census_binding']['status'] = 'unknown'
+    assert closeout_report(run_record(), quality=quality)['measurement_validity'] == 'unknown'
+
+
 def test_bad_repaired_and_missing_arguments():
     assert check_decode_arguments([row(17)])['status'] == 'failed'
     result = check_decode_arguments([row()])
