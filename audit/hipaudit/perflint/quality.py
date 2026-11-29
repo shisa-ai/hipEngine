@@ -129,6 +129,17 @@ def probe_row(owner, row, phase, input_token):
                             full_value_caches=views(session.scratch.full_value_caches)))
         checkpoint = _capture_checkpoint(view, position=session.position,
                 input_token_id=input_token, predicted_token_id=row.slot.prev_token)
+        state['cache_backing'] = {
+            'row_nbytes': row_bytes,
+            'block_size': getattr(getattr(session, 'kv_policy', None), 'block_size', None),
+            'layers': [
+                {'layer': layer, 'key_cache': {'ptr': int(key.ptr), 'nbytes': int(key.nbytes)},
+                 'value_cache': {'ptr': int(value.ptr), 'nbytes': int(value.nbytes)}}
+                for layer, (key, value) in enumerate(zip(session.scratch.full_key_caches,
+                                                        session.scratch.full_value_caches, strict=True))
+                if key is not None and value is not None
+            ],
+        }
         state["checkpoint"] = checkpoint
         linear = checkpoint["linear_states"]
         kv = checkpoint["kv_states"]
