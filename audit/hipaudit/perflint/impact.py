@@ -107,7 +107,7 @@ def impact_report(root, changed_paths, *, selected_tests=None):
                 yield path
     tests, coverage, truncated = {}, {}, set()
     for path in changed:
-        max_edges = 3 if path.endswith(SUFFIXES) else 1
+        max_edges = 3
         chain, queue = {path: [path]}, deque([path])
         while queue:
             current = queue.popleft()
@@ -117,8 +117,8 @@ def impact_report(root, changed_paths, *, selected_tests=None):
                 coverage.setdefault(path, []).append(current)
                 continue
             if len(chain[current]) >= max_edges:
-                # Native files may need wrapper/caller edges; Python owners use
-                # direct tests. Report deeper callers rather than expand globally.
+                # Both native and Python owners may have wrapper/caller edges.
+                # Report deeper callers rather than expand globally.
                 for parent in parents(current):
                     match = TEST_NAME.fullmatch(Path(parent).name)
                     if match:

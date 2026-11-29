@@ -89,6 +89,15 @@ def test_multiline_and_inline_imports_are_not_filtered_out(tmp_path):
     assert len(report["tests"]) == 3
 
 
+def test_python_owner_selects_tests_through_wrapper(tmp_path):
+    put(tmp_path, 'hipengine/runtime/leaf.py', '')
+    put(tmp_path, 'hipengine/runtime/wrapper.py', 'from .leaf import run\n')
+    put(tmp_path, 'tests/test_integration_wrapped.py', 'from hipengine.runtime.wrapper import run\n')
+    report = impact_report(tmp_path, ['hipengine/runtime/leaf.py'])
+    assert [t['path'] for t in report['tests']] == ['tests/test_integration_wrapped.py']
+    assert not report['unresolved']
+
+
 def test_depth_bound_is_reported_not_silently_complete(tmp_path):
     put(tmp_path, "hipengine/runtime/a.py", "")
     for name, dep in (("b", "a"), ("c", "b"), ("d", "c")):
