@@ -6,6 +6,38 @@ import threading
 from .device_controls import capture_spans
 
 
+def check_kv_writes(rows):
+    """Validate observed c1 BF16 append positions, not cache ownership."""
+    failures, unknown, observed = [], [], 0
+    for index, row in enumerate(rows):
+        if row.get('phase') != 'decode':
+            continue
+        calls = row.get('kv_write_calls') or []
+        if not calls:
+            unknown.append(f'row {index}: write calls unavailable')
+        for call in calls:
+            if call.get('status') == 'raised':
+                failures.append(f'row {index}: write wrapper raised')
+            elif call.get('status') != 'submitted':
+                unknown.append(f'row {index}: submission outcome unavailable')
+            spans = call.get('spans', {})
+            if (call.get('wrapper') != 'qwen35_write_paged_kv_mixed_value_bf16_spans'
+                    or spans.get('spans_mode') != 'uniform' or spans.get('span_role') != 'decode'):
+                unknown.append(f'row {index}: unsupported write contract')
+                continue
+            count = spans.get('tensors', {}).get('live_counts', {})
+            if type(row.get('position')) is not int or count.get('status') != 'observed':
+                unknown.append(f'row {index}: append position unavailable')
+            elif count.get('values') != [row['position']]:
+                failures.append(f'row {index}: wrapper append position differs from request')
+            else:
+                observed += 1
+    return {'status': 'failed' if failures else 'unknown' if unknown or not observed else 'passed',
+            'failures': failures, 'unknown': unknown, 'observed_calls': observed,
+            'complete_ownership_contract': False,
+            'scope': 'Observed BF16 append positions only; not device completion or page ownership'}
+
+
 @contextmanager
 def capture_kv_writes(module, *, read):
     """Observe this thread's calls through the layer owner's imported wrapper."""
