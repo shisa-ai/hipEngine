@@ -41,6 +41,9 @@ CATALOG = {
     "PERF021": {"name": "resource-lifetime-growth", "requires": ["repeated_create_use_close", "tracked_live_bytes"],
                 "next_action": "Inspect resource ownership after close; distinguish per-cycle leaks from intentional process-lifetime caches.",
                 "exceptions": ["one-time cache growth", "explicit longer resource lifetime", "untracked native resources"]},
+    "PERF022": {"name": "warm-graph-setup", "requires": ["hip.graph_captures", "hip.graph_instantiations"],
+                "next_action": "Check whether warmed graph setup repeats an existing bucket; distinguish new shapes and recovery before reusing graphs.",
+                "exceptions": ["new graph bucket", "pool growth", "recovery", "explicit diagnostics"]},
     "PERF026": {"name": "invalid-performance-evidence", "requires": ["independent_profile_evaluation", "work_accounting"],
                 "next_action": "Inspect raw numerical and ownership failures with the existing evaluator; do not retain invalid results as measured wins.",
                 "exceptions": ["explicit non-equivalent diagnostic", "unbound evidence describes a different run"]},
@@ -81,6 +84,8 @@ def evaluate(run):
             findings.append(finding("PERF003", "Owner records separate one-row executions within each logical batch step.", [obs]))
         elif name in {"hip.allocations", "build.compilations", "build.library_loads", "build.symbol_bindings"}:
             findings.append(finding("PERF006", f"Measured-region {name}: {value}; verify invariant setup versus necessary growth.", [obs]))
+        elif name in {"hip.graph_captures", "hip.graph_instantiations"}:
+            findings.append(finding("PERF022", f"Measured-region {name}: {value}; bucket reuse is not established.", [obs], confidence="heuristic"))
         elif name in {"hip.device_sync", "hip.stream_sync", "hip.event_sync"}:
             findings.append(finding("PERF007", f"Measured-region {name}: {value}; dependency reason not established.", [obs]))
     return findings

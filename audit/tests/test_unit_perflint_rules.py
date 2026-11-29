@@ -47,6 +47,25 @@ class MutationTest(unittest.TestCase):
             r["observations"][0].update(value=None, coverage="unavailable")
             self.assertEqual(evaluate(r), [])
 
+    def test_graph_setup_mutation_repair_and_new_bucket_controls(self):
+        for metric in ("hip.graph_captures", "hip.graph_instantiations"):
+            r = run_record()
+            r["observations"] = [observation(metric, 2, "count")]
+            findings = evaluate(r)
+            self.assertEqual([f['rule_id'] for f in findings], ['PERF022'])
+            self.assertEqual(findings[0]['confidence'], 'heuristic')
+            for role in ('pool_growth', 'recovery', 'diagnostics'):
+                control = copy.deepcopy(r)
+                control['observations'][0]['role'] = role
+                self.assertEqual(evaluate(control), [])
+            warm = copy.deepcopy(r)
+            warm['observations'][0]['region'] = 'warmup.graph'
+            self.assertEqual(evaluate(warm), [])
+            r['observations'][0]['value'] = 0
+            self.assertEqual(evaluate(r), [])
+            r['observations'] = [observation('hip.graph_launches', 2, 'count')]
+            self.assertEqual(evaluate(r), [])
+
     def test_serial_batch_and_batched_control(self):
         runs = []
         for width in (1, 2, 4):
