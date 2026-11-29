@@ -7,6 +7,39 @@ import pytest
 from scripts import execution_profile_gguf_control_smoke as smoke
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_capture_receipt_preserves_identity_and_smoke_limits(tmp_path, changed):
+    import hashlib
+    import json
+
+    capture = tmp_path / "candidate.json"
+    raw = b'{"run_id": "candidate"}\n'
+    capture.write_bytes(raw)
+    before = {"commit": "before", "dirty_fingerprint": "clean"}
+    after = dict(before, commit="after") if changed else dict(before)
+    path = smoke._write_capture_provenance(
+        tmp_path, source_before=before, source_after=after,
+        model={"path": "fixture.gguf"}, builds=[{"digest": "fixture"}],
+        backend="fixture", target_arch="fixture", capture_paths=[capture],
+    )
+    receipt = json.loads(path.read_text())
+    assert receipt["source"] == before
+    assert receipt["source_after"] == after
+    assert receipt["source_changed_during_capture"] is changed
+    assert receipt["captures"] == [{"path": str(capture.resolve()),
+                                     "sha256": hashlib.sha256(raw).hexdigest()}]
+    assert receipt["coverage"] == {"controls": "schedule_derived",
+                                    "task_quality": "smoke_only",
+                                    "full_profile_contract": "unknown"}
+    assert capture.read_bytes() == raw
+    capture.unlink()
+    with pytest.raises(FileNotFoundError):
+        smoke._write_capture_provenance(
+            tmp_path, source_before=before, source_after=after, model={}, builds=[],
+            backend="fixture", target_arch="fixture", capture_paths=[capture],
+        )
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_route_owner_restores_fields_without_process_mutation(monkeypatch, fail):
     owner = SimpleNamespace(router_f32w_coop=None,
