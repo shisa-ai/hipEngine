@@ -51,6 +51,7 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     producer_identity_matches = receipt.get('status') == 'observed' and len(binding_gaps) == 1
     if receipt.get('coverage', {}).get('controls') != 'observed':
         binding_gaps.append('producer controls are not recorded as observed')
+    binding_gaps.append('Complete observed profile-control and task coverage is not established.')
     check("evaluation_to_measurement_binding", "unknown", {'reasons': binding_gaps,
           'scope': 'Provenance diagnostics only; full-profile association remains unimplemented.'})
     if quality is not None:
@@ -68,6 +69,8 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         schedule_match = (bound and producer_identity_matches and (replay or {}).get('status') == 'observed'
                           and scored is not None and bool(schedules)
                           and all(signature(rows) == scored for rows in schedules))
+        if schedule_match:
+            binding_gaps.remove('Producer receipt has no measured workload/row schedule association.')
         check('profile_public_schedule_match', 'observed' if schedule_match else 'unknown', {
             'scope': 'Exact recorded request/input/position/context association only; not device controls or full-profile coverage.',
             'candidate_capture': refs[0].get('path') if len(refs) == 1 else None})

@@ -168,7 +168,13 @@ def test_profile_schedule_association_requires_exact_bound_public_rows():
     def association():
         report = closeout_report(run, quality=quality, replay=replay)
         assert not report['eligible_for_measured_best']
-        return next(c for c in report['checks'] if c['name'] == 'profile_public_schedule_match')
+        schedule = next(c for c in report['checks'] if c['name'] == 'profile_public_schedule_match')
+        binding = next(c for c in report['checks'] if c['name'] == 'evaluation_to_measurement_binding')
+        assert binding['status'] == 'unknown'
+        missing_schedule = 'Producer receipt has no measured workload/row schedule association.'
+        assert (missing_schedule in binding['evidence']['reasons']) == (schedule['status'] != 'observed')
+        assert 'Complete observed profile-control and task coverage is not established.' in binding['evidence']['reasons']
+        return schedule
     assert association()['status'] == 'observed'
     for key in ('source', 'builds', 'model', 'entry_point'):
         original = receipt['identity'][key]
