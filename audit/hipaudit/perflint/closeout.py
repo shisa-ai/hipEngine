@@ -69,6 +69,10 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
                 return None
             return [tuple(row[key] for key in keys) for row in rows]
         repeats = (replay or {}).get('capture_inputs', {}).get('repeat_capture', [])
+        from .control_association import associate_controls
+        controls = associate_controls(quality.get('observed_controls'),
+                                      [ref.get('controls') for ref in [*refs, *repeats]])
+        check('profile_public_controls_match', controls['status'] if bound else 'unknown', controls)
         scored = [signature(ref.get('control_schedule', [])) for ref in [*refs, *repeats]]
         observed = [signature(rows) for rows in schedules]
         remaining = list(scored)
