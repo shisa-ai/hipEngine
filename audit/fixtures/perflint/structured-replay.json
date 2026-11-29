@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "scope": "Known synthetic route and dataflow controls; not runtime observations",
+  "cases": [
+    {"id":"route-bad","kind":"route","label":"native","expected":["PERF025"],"input":{"enabled":true,"route_counter":"native_sampler_requests","route_delta":0,"reference_status":200,"survivor_status":200,"reference_text":"same","survivor_text":"same"}},
+    {"id":"route-repair","kind":"route","label":"native","expected":[],"input":{"enabled":true,"route_counter":"native_sampler_requests","route_delta":2,"reference_status":200,"survivor_status":200,"reference_text":"same","survivor_text":"same"}},
+    {"id":"route-output-failure-control","kind":"route","label":"native","expected":[],"input":{"enabled":true,"route_counter":"native_sampler_requests","route_delta":2,"reference_status":200,"survivor_status":200,"reference_text":"same","survivor_text":"different"}},
+    {"id":"dataflow-bad","kind":"dataflow","expected":["PERF029"],"input":{"schema_version":1,"external_values":["x:1"],"required_values":["y:2"],"nodes":[{"id":"first","operation":"projection","parameters":{"shape":[4,8]},"inputs":["x:1"],"outputs":["y:1"],"after":[],"side_effects":false},{"id":"second","operation":"projection","parameters":{"shape":[4,8]},"inputs":["x:1"],"outputs":["y:2"],"after":["first"],"side_effects":false}]}},
+    {"id":"dataflow-repair","kind":"dataflow","expected":[],"input":{"schema_version":1,"external_values":["x:1"],"required_values":["y:2"],"nodes":[{"id":"second","operation":"projection","parameters":{"shape":[4,8]},"inputs":["x:1"],"outputs":["y:2"],"after":[],"side_effects":false}]}},
+    {"id":"dataflow-reuse-control","kind":"dataflow","expected":[],"input":{"schema_version":1,"external_values":["x:1"],"required_values":["y:1","y:2"],"nodes":[{"id":"first","operation":"projection","parameters":{"shape":[4,8]},"inputs":["x:1"],"outputs":["y:1"],"after":[],"side_effects":false},{"id":"second","operation":"projection","parameters":{"shape":[4,8]},"inputs":["x:1"],"outputs":["y:2"],"after":["first"],"side_effects":false}]}}
+  ]
+}

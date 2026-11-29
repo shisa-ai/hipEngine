@@ -36,6 +36,14 @@ def test_replay_non_source_adapters_and_unknown_coverage(tmp_path):
     assert not result['cases'][-1]['matched']
 
 
+def test_persisted_structured_replay_corpus():
+    from audit.hipaudit.perflint.replay import replay_corpus
+    path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/structured-replay.json'
+    result = replay_corpus(path)
+    assert result['status'] == 'passed'
+    assert result['summary'] == dict(cases=6, true_positives=2, false_positives=0, false_negatives=0)
+
+
 def test_known_replay_corpus():
     path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/replay.json'
     corpus = json.loads(path.read_text())
