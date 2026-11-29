@@ -88,6 +88,20 @@ def test_sampling_capture_does_not_infer_draws_from_steps():
     assert capture_sampling_state(row)['rng_draw_count'] is None
 
 
+def test_allocation_coordinates_are_observed_without_defaults():
+    owner, row = owner_fixture()
+    capture = PublicQualityCapture(owner, probe=lambda *args: (np.array([1., 2.]), {}))
+    capture._record(owner, row, 'prefill', 2)
+    assert capture.rows[-1]['kv_allocation']['block_ids'] is None
+    assert capture.rows[-1]['kv_allocation']['chunk_start_block_id'] is None
+    row.kv_allocation = NS(request_id=7, block_ids=[12, 13], chunk_start_block_id=8,
+                           pool_page_capacity=32)
+    capture._record(owner, row, 'prefill', 2)
+    row.kv_allocation.block_ids.append(14)
+    assert capture.rows[-1]['kv_allocation'] == {'request_id': 7, 'block_ids': [12, 13],
+        'chunk_start_block_id': 8, 'pool_page_capacity': 32}
+
+
 def test_missing_physical_slot_is_not_invented_as_zero():
     owner, row = owner_fixture()
     del row.slot.session._resident_slot_index

@@ -265,6 +265,12 @@ class PublicQualityCapture(AbstractContextManager):
                       len(set(owners)) == 1 and lease_session is slot.session)
         self.rows.append({"phase": phase, "request_id": row.request_id,
             "slot_request_id": slot.request_id, "kv_request_id": owners[-1],
+            "kv_allocation": {
+                "request_id": getattr(allocation, 'request_id', None),
+                "block_ids": list(allocation.block_ids) if getattr(allocation, 'block_ids', None) is not None else None,
+                "chunk_start_block_id": getattr(allocation, 'chunk_start_block_id', None),
+                "pool_page_capacity": getattr(allocation, 'pool_page_capacity', None),
+            },
             "lease_matches_slot": lease_session is slot.session if lease_session is not None else None,
             "ownership_consistent": consistent, "input_token_id": input_token,
             "execution_state": capture_execution_state(owner),
