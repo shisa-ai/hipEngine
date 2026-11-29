@@ -65,6 +65,9 @@ CATALOG = {
     "PERF023": {"name": "architecture-literal-branch", "requires": ["source_architecture_comparison"],
                 "next_action": "Check whether this architecture branch belongs in the existing backend capability or registry owner; inspect semantics before changing it.",
                 "exceptions": ["backend implementation", "architecture diagnostics", "explicit unsupported capability"]},
+    "PERF024": {"name": "superlinear-relocation", "requires": ["kv.relocation_bytes", "context_length", "fixed_append_work"],
+                "next_action": "Inspect attributed KV relocation at fixed appended work; distinguish necessary compaction and changed storage policy before proposing a repair.",
+                "exceptions": ["required compaction", "changed storage policy", "attention reads"]},
     "PERF026": {"name": "invalid-performance-evidence", "requires": ["independent_profile_evaluation", "work_accounting"],
                 "next_action": "Inspect raw numerical and ownership failures with the existing evaluator; do not retain invalid results as measured wins.",
                 "exceptions": ["explicit non-equivalent diagnostic", "unbound evidence describes a different run"]},
@@ -175,6 +178,15 @@ def scaling(runs, axis="batch_width", metric="native.compute_entries"):
             and metric in {"native.compute_entries", "hip.kernel_launch_api_calls", "gpu.actual_dispatches"}
             and last["ratio_to_first"] is not None and last["ratio_to_first"] >= width_ratio * .75):
         findings.append(finding("PERF018", "Prefill submissions/dispatches grow with input length; inspect token loops versus necessary tiles and groups.", points, confidence="heuristic"))
+    if (not reasons and axis == 'context_length' and metric == 'kv.relocation_bytes'
+            and len(points) >= 3 and all(s[2] == 'bytes' for s in signatures)
+            and all(r['work'].get('input_positions') and r['work'].get('logical_steps')
+                    and r['work']['input_positions'] / r['work']['logical_steps'] ==
+                    runs[0]['work']['input_positions'] / runs[0]['work']['logical_steps'] for r in runs)
+            and all(p['ratio_to_first'] is not None and
+                    p['ratio_to_first'] > (p['axis'] / points[0]['axis']) ** 1.5 for p in points[1:])):
+        findings.append(finding('PERF024', 'Attributed KV relocation grows faster than context^1.5 at fixed appended work; inspect avoidable copying versus required compaction. This finite sweep is not an asymptotic proof.',
+                                points, confidence='heuristic'))
     return {"schema_version": 1, "axis": axis, "metric": metric, "points": points,
             "comparable": not reasons, "reasons": sorted(set(reasons)), "findings": findings,
             "eligible_for_performance_claim": False,

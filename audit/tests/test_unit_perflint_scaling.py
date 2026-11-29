@@ -46,6 +46,24 @@ def test_prefill_uses_actual_positions_and_context_not_called_serial_batch():
     assert not scaling(runs, axis="context_length", metric="gpu.actual_dispatches")["findings"]
 
 
+def test_quadratic_relocation_repair_and_attention_control():
+    metric = 'kv.relocation_bytes'
+    runs = points('decode', 'context_length', metric)
+    for run in runs:
+        width = run['scenario']['shape']['context_length']
+        run['observations'][0].update(value=width * width * 64, unit='bytes')
+        run['work']['input_positions'] = 2  # Fixed appended work, varying retained context.
+    result = scaling(runs, axis='context_length', metric=metric)
+    assert [f['rule_id'] for f in result['findings']] == ['PERF024']
+    for run in runs:
+        run['observations'][0]['value'] = 64
+    assert not scaling(runs, axis='context_length', metric=metric)['findings']
+    for run in runs:
+        width = run['scenario']['shape']['context_length']
+        run['observations'][0].update(metric='attention.read_bytes', value=width * width * 64)
+    assert not scaling(runs, axis='context_length', metric='attention.read_bytes')['findings']
+
+
 def test_invalid_work_source_or_route_prevents_ratio():
     for change in (lambda r: r.update(work_valid=False),
                    lambda r: r.update(source_changed_during_capture=True),
