@@ -125,9 +125,24 @@ class PublicQualityCapture(AbstractContextManager):
         self.runner, self.probe = runner, probe
         self.originals, self.rows, self.logits, self.unavailable = [], [], [], []
         self.prefilled = set()
+        self.publications = []
 
     def __enter__(self):
         try:
+            name = "decode_batch"
+            original = getattr(self.runner, name, None)
+            if original is not None:
+                had, prior = name in vars(self.runner), vars(self.runner).get(name)
+                def published(owner, work, *args, _original=original, **kwargs):
+                    result = _original(work, *args, **kwargs)
+                    self.publications.append({
+                        "requested_ids": list(work.request_ids),
+                        "tokens": [{"request_id": token.request_id, "token_id": token.token_id,
+                                    "finished": token.finished} for token in result],
+                        "observation_point": "decode_batch_return_before_scheduler_commit"})
+                    return result
+                self.originals.append((name, had, prior))
+                setattr(self.runner, name, MethodType(published, self.runner))
             for name, phase in (("prefill_batch", "prefill"), ("_step_native_rows", "decode")):
                 original = getattr(self.runner, name)
                 had, prior = name in vars(self.runner), vars(self.runner).get(name)
@@ -192,6 +207,7 @@ class PublicQualityCapture(AbstractContextManager):
         directory.mkdir(parents=True, exist_ok=True)
         payload = {"schema_version": 1, "kind": "perflint_public_quality", "rows": self.rows,
                    "unavailable": self.unavailable, "logits": None,
+                   "publications": self.publications,
                    "limitations": ["Host request/slot/KV ownership and live state readbacks, not complete device control telemetry.",
                                    "Free-running outputs: compare logits only when input-token schedules match.",
                                    "Explicit synchronization/readbacks make this unsuitable for timing."]}

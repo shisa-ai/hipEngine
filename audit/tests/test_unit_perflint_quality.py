@@ -43,6 +43,19 @@ def test_execution_state_preserves_absent_empty_and_actual_owners():
     assert state['fields']['stepped_request_ids'] == [7, 9]
 
 
+def test_publication_probe_preserves_return_and_restores():
+    owner, row = owner_fixture()
+    tokens = (NS(request_id=7, token_id=3, finished=False),)
+    original = lambda work, **kwargs: tokens
+    owner.decode_batch = original
+    with PublicQualityCapture(owner, probe=lambda *a: (np.array([1.]), {})) as capture:
+        result = owner.decode_batch(NS(request_ids=(7,)), commit=True)
+        assert result is tokens
+    assert owner.decode_batch is original
+    assert capture.publications[0]['tokens'] == [dict(request_id=7, token_id=3, finished=False)]
+    assert capture.publications[0]['requested_ids'] == [7]
+
+
 def test_public_hooks_capture_actual_inputs_without_changing_tokens():
     owner, row = owner_fixture()
     seen = []
