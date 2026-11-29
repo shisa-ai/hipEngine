@@ -29,8 +29,27 @@ def test_raw_trajectories_preserve_repeat_inputs(tmp_path):
     with np.load(tmp_path / 'raw' / refs['candidate_runs']['candidate'][1]['path']) as data:
         np.testing.assert_array_equal(data['logits'], [[2., 1.]])
         np.testing.assert_array_equal(data['token_ids'], [0])
+    restored = gate.load_retained_trajectories(result)
+    kwargs = {'candidate_mode': 'candidate', 'scenario_id': 'roundtrip'}
+    assert gate.build_candidate_quality(restored, **kwargs) == gate.build_candidate_quality(captures, **kwargs)
+    assert not gate.build_candidate_quality(restored, **kwargs)['repeat_determinism']['passed']
+    path.write_bytes(path.read_bytes() + b'changed')
+    with pytest.raises(ValueError, match='hash mismatch'):
+        gate.load_retained_trajectories(result)
     with pytest.raises(FileExistsError):
         gate.retain_trajectories(captures, tmp_path / 'raw')
+
+
+def test_raw_loader_rejects_paths_outside_artifact_directory(tmp_path):
+    record = {'schema_version': 1, 'kind': 'c1_route_raw_trajectories',
+              'directory': str(tmp_path), 'prompts': [
+                  {'prompt_id': 'p', 'category': 'c',
+                   'strict': {'path': '../outside.npz', 'sha256': ''}}]}
+    with pytest.raises(ValueError, match='escapes'):
+        gate.load_retained_trajectories(record)
+    record['prompts'] = []
+    with pytest.raises(ValueError, match='at least one'):
+        gate.load_retained_trajectories(record)
 
 
 def _state(prompt_id: str, digest: str, **overrides):

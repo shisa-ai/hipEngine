@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -350,6 +351,34 @@ def retain_trajectories(captures, directory: Path) -> dict[str, Any]:
     return {'schema_version': 1, 'kind': 'c1_route_raw_trajectories',
             'directory': str(directory.resolve()), 'prompts': prompts,
             'scope': 'Numerical and repeat replay inputs; no ownership or task-quality certification.'}
+
+
+def load_retained_trajectories(record) -> tuple[PromptCalibrationCapture, ...]:
+    """Read the hashed bytes once; never consume a stored scoring verdict."""
+    if record.get('schema_version') != 1 or record.get('kind') != 'c1_route_raw_trajectories':
+        raise ValueError('unsupported raw trajectory record')
+    directory = Path(record['directory']).resolve()
+    def load(ref):
+        path = (directory / ref['path']).resolve()
+        if path.parent != directory:
+            raise ValueError('trajectory path escapes artifact directory')
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != ref['sha256']:
+            raise ValueError('trajectory hash mismatch')
+        with np.load(io.BytesIO(raw), allow_pickle=False) as data:
+            logits, ids = data['logits'], data['token_ids']
+        if (logits.dtype != np.float32 or logits.ndim != 2 or not all(logits.shape)
+                or ids.dtype.kind not in 'iu' or ids.shape != (len(logits),)):
+            raise ValueError('invalid trajectory arrays')
+        return tuple({'logits': row, 'token_id': int(token)}
+                     for row, token in zip(logits, ids, strict=True))
+    captures = tuple(PromptCalibrationCapture(
+        row['prompt_id'], row['category'], load(row['strict']),
+        {mode: tuple(load(ref) for ref in refs) for mode, refs in row['candidate_runs'].items()})
+        for row in record['prompts'])
+    if not captures:
+        raise ValueError('raw trajectories need at least one prompt')
+    return captures
 
 
 def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
