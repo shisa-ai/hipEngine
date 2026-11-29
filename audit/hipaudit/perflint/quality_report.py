@@ -241,6 +241,37 @@ def _scheduler_events(samples, capture):
             'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
 
 
+def _sampling(samples):
+    failures, unknown = [], [] if samples else ['no samples observed']
+    for index, (quality, _) in enumerate(samples):
+        previous = {}
+        if not quality.get('rows'):
+            unknown.append(f'sample {index}: no sampling rows observed')
+        for step, row in enumerate(quality.get('rows', [])):
+            state = row.get('sampling_state') or {}
+            label = f'sample {index} row {step}'
+            fields = ('request_id', 'seed', 'row_index', 'step_index', 'rng_draw_count')
+            if row.get('request_id') is None or any(state.get(k) is None for k in fields):
+                unknown.append(label + ': sampling fields unavailable')
+                continue
+            if state['request_id'] != row['request_id']:
+                failures.append(label + ': foreign sampling owner')
+            counters = ('row_index', 'step_index', 'rng_draw_count')
+            if any(type(state[k]) is not int or state[k] < 0 for k in counters):
+                failures.append(label + ': invalid sampling counter')
+                continue
+            prior = previous.get(row['request_id'])
+            if prior:
+                if state['seed'] != prior['seed']:
+                    failures.append(label + ': request seed changed')
+                if any(state[k] < prior[k] for k in ('step_index', 'rng_draw_count')):
+                    failures.append(label + ': sampling counter regressed')
+            previous[row['request_id']] = state
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown,
+            'scope': 'Observed host sampler ownership and monotonic counters, not device RNG equivalence.'}
+
+
 def _containment(samples):
     failures, unknown = [], []
     for index, (quality, _) in enumerate(samples):
@@ -294,6 +325,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
             for row in sample[0]['rows']] for sample in samples],
         "host_ownership": _ownership(samples, candidate), "strict_host_ownership": _ownership(reference, strict),
         "containment_consistency": _containment(samples),
+        "sampling_consistency": _sampling(samples),
         "commit_event_consistency": _commit_events(samples),
         "publication_consistency": _publications(samples, candidate),
         "scheduler_event_consistency": _scheduler_events(samples, candidate),

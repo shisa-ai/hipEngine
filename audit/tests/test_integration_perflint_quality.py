@@ -11,6 +11,23 @@ from audit.hipaudit.perflint.quality_report import compare_quality
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_sampling_observations_check_owner_and_monotonic_counters():
+    from audit.hipaudit.perflint.quality_report import _sampling
+    import copy
+    rows = [{'request_id': 7, 'sampling_state': {'request_id': 7, 'seed': 42,
+             'row_index': 0, 'step_index': i, 'rng_draw_count': 0}} for i in (1, 2)]
+    assert _sampling([({'rows': rows}, None)])['status'] == 'passed'
+    bad = copy.deepcopy(rows)
+    bad[1]['sampling_state']['request_id'] = 8
+    assert _sampling([({'rows': bad}, None)])['status'] == 'failed'
+    bad = copy.deepcopy(rows)
+    bad[1]['sampling_state']['step_index'] = 0
+    assert _sampling([({'rows': bad}, None)])['status'] == 'failed'
+    del bad[1]['sampling_state']['step_index']
+    assert _sampling([({'rows': bad}, None)])['status'] == 'unknown'
+    assert _sampling([])['status'] == 'unknown'
+
+
 def fixture(root, profile):
     directory = root / profile
     directory.mkdir(exist_ok=True)
