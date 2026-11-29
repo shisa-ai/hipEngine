@@ -2,6 +2,9 @@
   "schema_version": 1,
   "scope": "Known synthetic source fixtures, not unseen agent tasks",
   "cases": [
+    {"id":"lane-reduction-bad","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":["PERF002"],"source":"__global__ void reduce(const float* x, float* out, int n) { float sum=0; if(threadIdx.x==0) { for(int i=0;i<n;++i) sum+=x[i]; out[blockIdx.x]=sum; } }"},
+    {"id":"lane-reduction-repair","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":[],"source":"__global__ void reduce(const float* x, float* out, int n) { float sum=0; for(int i=threadIdx.x;i<n;i+=blockDim.x) sum+=x[i]; sum=block_reduce_sum(sum); if(threadIdx.x==0) out[blockIdx.x]=sum; }"},
+    {"id":"lane-reduction-small-control","path":"hipengine/kernels/hip_gfx1151/replay.hip","expected":[],"source":"__global__ void reduce(const float* x, float* out, int n) { float sum=0; if(threadIdx.x==0) { for(int i=0;i<4;++i) sum+=x[i]; out[blockIdx.x]=sum; } }"},
     {"id":"python-compute-bad","expected":["PERF005"],"source":"import numpy as np\ndef decode(layers, x):\n for layer in layers:\n  x = np.matmul(x, layer)\n return x\n"},
     {"id":"python-compute-repair","expected":[],"source":"def decode(owner, x):\n return owner.forward(x)\n"},
     {"id":"python-control-legitimate","expected":[],"source":"def decode(requests, owner):\n for request in requests:\n  owner.record_status(request)\n"},
