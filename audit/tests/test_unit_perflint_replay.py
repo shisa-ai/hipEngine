@@ -22,7 +22,12 @@ def test_known_replay_corpus():
     path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/replay.json'
     corpus = json.loads(path.read_text())
     from audit.hipaudit.perflint.replay import replay_corpus
-    assert replay_corpus(path)['status'] == 'passed'
+    replay = replay_corpus(path)
+    assert replay['status'] == 'passed'
+    native = next(case for case in replay['cases'] if case['id'] == 'lane-reduction-small-control')
+    assert native['analysis_status'] == 'partial'
+    assert 'macros' in native['coverage_reason']
+    assert native['matched']  # Expected lexical result, not complete native coverage.
     assert corpus['schema_version'] == 1
     assert len({c['id'] for c in corpus['cases']}) == len(corpus['cases'])
     for case in corpus['cases']:

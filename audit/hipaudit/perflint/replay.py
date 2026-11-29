@@ -37,6 +37,7 @@ def replay_corpus(path):
         counts['false_positives'] += len(extra)
         counts['false_negatives'] += len(missed)
         results.append({'id': name, 'analysis_status': analysis['status'],
+                        'coverage_reason': analysis.get('reason'),
                         'false_positives': extra, 'false_negatives': missed,
                         'matched': analysis['status'] in {'observed', 'partial'} and not extra and not missed})
     return {'schema_version': 1, 'kind': 'perflint_fixture_replay',
