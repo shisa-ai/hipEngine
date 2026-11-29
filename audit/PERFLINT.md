@@ -342,8 +342,8 @@ backends and newer bundle formats need adapters; none are product restrictions.
 
 ## Estimate operation traffic
 
-`traffic` accepts a JSON descriptor for `dense_matmul`, `selected_experts`, or
-`kv_append`. It separates semantic work, ideal logical bytes, implementation
+`traffic` accepts a JSON descriptor for `dense_matmul`, `selected_experts`,
+`kv_append`, or `scratch_clear`. It separates semantic work, ideal logical bytes, implementation
 estimates and optional phase observations (`--run`). GGUF weight sizes reuse
 `hipengine.quant.gguf`; block scales and quantization metadata are included.
 Example descriptor for a synthetic Q4_K matrix:
@@ -360,6 +360,17 @@ and `intermediate_consumers` account for padded work and materialization.
 uniform routing assumption. For `kv_append`, supply `appended_positions`,
 `existing_positions`, `bytes_per_position` (K plus V), and, if known,
 `relocated_positions`. Attention reads are excluded from append traffic.
+
+For `scratch_clear`, declare per-update `required_clear_bytes`, optional
+`cleared_bytes`, a positive `updates` count, and `role`: `discardable_scratch`,
+`required_initialization`, `security_clear`, or `unknown`. Only excess clears
+with role `discardable_scratch` raise PERF019. These are caller-supplied lifetime
+and extent declarations, not automatic memset observations. For example:
+
+```json
+{"family":"scratch_clear","phase":"decode","required_clear_bytes":64,
+ "cleared_bytes":4096,"updates":3,"role":"discardable_scratch"}
+```
 
 These descriptors do not prove launch tiling or DRAM traffic. Phase-wide
 observations remain separate from operation estimates; missing copy/counter
