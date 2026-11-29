@@ -10,6 +10,26 @@ from audit.tests.test_unit_perflint_census import run_record
 
 
 class MutationTest(unittest.TestCase):
+    def test_clear_amplification_requires_scoped_scratch_accounting(self):
+        r = run_record()
+        item = observation('memory.cleared_bytes', 4096, 'bytes')
+        item.update(role='discardable_scratch', correlation='scratch-update-1', required_clear_bytes=64)
+        r['observations'] = [item]
+        self.assertEqual([f['rule_id'] for f in evaluate(r)], ['PERF019'])
+        item['value'] = 64
+        self.assertEqual(evaluate(r), [])
+        item['value'] = 4096
+        for role in ('security_clear', 'required_initialization', 'diagnostics', None):
+            item['role'] = role
+            self.assertEqual(evaluate(r), [])
+        item['role'] = 'discardable_scratch'
+        for required in (None, -1, True, 4097):
+            item['required_clear_bytes'] = required
+            self.assertEqual(evaluate(r), [])
+        item['required_clear_bytes'] = 64
+        item.pop('correlation')
+        self.assertEqual(evaluate(r), [])
+
     def test_intermediate_copy_requires_role_and_correlation(self):
         r = run_record()
         item = observation("copy.intermediate_roundtrip_bytes", 1024, "bytes")

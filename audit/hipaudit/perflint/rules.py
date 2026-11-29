@@ -47,6 +47,9 @@ CATALOG = {
     "PERF013": {"name": "compiled-resource-change", "requires": ["code_object_sha256", "arch", "kernel_resources"],
                 "next_action": "Inspect the same kernel binary and launch shape; measure resource tradeoffs before tuning ISA.",
                 "exceptions": ["profitable resource tradeoff", "different algorithm or shape", "unsupported resource model"]},
+    "PERF019": {"name": "scratch-clear-amplification", "requires": ["memory.cleared_bytes", "required_clear_bytes", "buffer_update_identity"],
+                "next_action": "Verify the tagged scratch lifetime and required clear extent before narrowing writes; do not remove security or initialization clears.",
+                "exceptions": ["security clear", "required initialization", "unknown scratch lifetime"]},
     "PERF021": {"name": "resource-lifetime-growth", "requires": ["repeated_create_use_close", "tracked_live_bytes"],
                 "next_action": "Inspect resource ownership after close; distinguish per-cycle leaks from intentional process-lifetime caches.",
                 "exceptions": ["one-time cache growth", "explicit longer resource lifetime", "untracked native resources"]},
@@ -103,6 +106,11 @@ def evaluate(run):
         elif (name == "packing.executions" and value > 1
               and obs.get("role") == "invariant" and obs.get("correlation")):
             findings.append(finding("PERF010", "Repeated packing of a tagged invariant generation; verify reuse is worthwhile.", [obs]))
+        elif (name == "memory.cleared_bytes" and obs["unit"] == "bytes"
+              and obs.get("role") == "discardable_scratch" and obs.get("correlation")
+              and type(obs.get("required_clear_bytes")) is int
+              and 0 <= obs["required_clear_bytes"] < value):
+            findings.append(finding("PERF019", "Tagged scratch clear exceeds its declared required extent; verify lifetime and touched range.", [obs], confidence="heuristic"))
         elif name in {"hip.graph_captures", "hip.graph_instantiations"}:
             findings.append(finding("PERF022", f"Measured-region {name}: {value}; bucket reuse is not established.", [obs], confidence="heuristic"))
         elif name in {"hip.device_sync", "hip.stream_sync", "hip.event_sync"}:
