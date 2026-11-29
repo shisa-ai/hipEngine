@@ -46,6 +46,18 @@ def test_bound_numerical_failure_invalidates_evidence_but_unbound_does_not():
     assert closeout_report(run_record(), quality=quality)['measurement_validity'] == 'unknown'
 
 
+def test_sampling_failure_requires_bound_diagnostic():
+    for bound in (True, False):
+        for status in ('passed', 'failed', 'unknown'):
+            quality = {'census_binding': {'status': 'observed' if bound else 'unknown'},
+                       'sampling_consistency': {'status': status}}
+            report = closeout_report(run_record(), quality=quality)
+            checks = {c['name']: c['status'] for c in report['checks']}
+            assert checks['sampling_consistency'] == (status if bound else 'unknown')
+            assert report['measurement_validity'] == ('invalid' if bound and status == 'failed' else 'unknown')
+            assert not report['eligible_for_measured_best']
+
+
 def test_bound_repeat_failure_is_visible_and_invalid():
     for bound in (True, False):
         for repeat in (True, False, None):
