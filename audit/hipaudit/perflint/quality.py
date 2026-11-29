@@ -73,8 +73,11 @@ def capture_execution_state(owner):
 def capture_sampling_state(row):
     """Snapshot the existing sampler owner; never reconstruct draws from steps."""
     state = getattr(row, "sampling_state", None)
-    return {name: getattr(state, name, None) for name in
-            ("request_id", "row_index", "seed", "step_index", "rng_draw_count")}
+    result = {name: getattr(state, name, None) for name in
+              ("request_id", "row_index", "seed", "step_index", "rng_draw_count")}
+    result.update({name: getattr(row, name, None) for name in
+                   ('native_greedy', 'native_sampled', 'native_sampler')})
+    return result
 
 
 def read_logits(owner, row, phase):

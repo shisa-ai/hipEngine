@@ -105,6 +105,12 @@ def test_sampling_capture_does_not_infer_draws_from_steps():
     from audit.hipaudit.perflint.quality import capture_sampling_state
     row = NS()
     assert all(v is None for v in capture_sampling_state(row).values())
+    row.native_greedy, row.native_sampled, row.native_sampler = True, False, False
+    result = capture_sampling_state(row)
+    assert result['native_greedy'] is True
+    assert result['native_sampled'] is False
+    assert result['native_sampler'] is False
+    assert result['rng_draw_count'] is None
     row.sampling_state = NS(request_id=7, row_index=0, seed=42, step_index=3, rng_draw_count=0)
     result = capture_sampling_state(row)
     assert result['step_index'] == 3 and result['rng_draw_count'] == 0
