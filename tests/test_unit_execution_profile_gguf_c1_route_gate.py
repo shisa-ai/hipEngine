@@ -10,6 +10,29 @@ import pytest
 from scripts import execution_profile_gguf_c1_route_gate as gate
 
 
+def test_raw_trajectories_preserve_repeat_inputs(tmp_path):
+    import hashlib
+    import numpy as np
+    trajectory = ({'token_id': 1, 'logits': np.array([0., 1.], dtype=np.float32)},)
+    changed = ({'token_id': 0, 'logits': np.array([2., 1.], dtype=np.float32)},)
+    captures = (gate.PromptCalibrationCapture('prompt/unsafe', 'control', trajectory,
+                 {'candidate': (trajectory, changed, trajectory)}),)
+    result = gate.retain_trajectories(captures, tmp_path / 'raw')
+    assert result['prompts'][0]['prompt_id'] == 'prompt/unsafe'
+    refs = result['prompts'][0]
+    for ref in [refs['strict'], *refs['candidate_runs']['candidate']]:
+        path = tmp_path / 'raw' / ref['path']
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == ref['sha256']
+        with np.load(path, allow_pickle=False) as data:
+            assert data['logits'].dtype == np.float32
+            assert data['token_ids'].shape == (1,)
+    with np.load(tmp_path / 'raw' / refs['candidate_runs']['candidate'][1]['path']) as data:
+        np.testing.assert_array_equal(data['logits'], [[2., 1.]])
+        np.testing.assert_array_equal(data['token_ids'], [0])
+    with pytest.raises(FileExistsError):
+        gate.retain_trajectories(captures, tmp_path / 'raw')
+
+
 def _state(prompt_id: str, digest: str, **overrides):
     row = {
         "prompt_id": prompt_id,
