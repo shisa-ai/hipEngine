@@ -33,6 +33,10 @@ def emit(payload, args):
                 print(f"  {kernel['kernel']}: VGPR={kernel['vgpr_count']} SGPR={kernel['sgpr_count']} LDS={kernel['group_segment_fixed_size']} private={kernel['private_segment_fixed_size']} wave={kernel['wavefront_size']}")
             else:
                 print(f"  {kernel['name']}: {kernel['dispatches']} dispatches")
+        for level in ("semantic_work", "ideal_logical", "implementation_estimate", "observed"):
+            if level in payload:
+                summary = {k: v for k, v in payload[level].items() if k != "evidence"} if isinstance(payload[level], dict) else payload[level]
+                print(f"  {level}: {json.dumps(summary, sort_keys=True)}")
         for finding in payload.get("findings", []):
             if finding.get("location"): print(f"  Location: {finding['location']}")
             print(f"  {finding['rule_id']} {finding['confidence']}: {finding['message']}")
@@ -60,6 +64,9 @@ def main(argv=None):
     diff.add_argument("--root", type=Path, default=Path.cwd())
     diff.add_argument("--staged", action="store_true")
     diff.add_argument("--merge-base", action="store_true")
+    traffic = sub.add_parser("traffic", help="estimate declared operation traffic; never infer DRAM from logical bytes")
+    traffic.add_argument("--input", type=Path, required=True, help="operation descriptor JSON")
+    traffic.add_argument("--run", type=Path, help="optional retained phase observations shown separately")
     kernels = sub.add_parser("kernels", help="inspect an existing HIP library/code object; no compile or GPU")
     kernels.add_argument("--input", type=Path, required=True)
     kernels.add_argument("--arch", required=True)
@@ -84,7 +91,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (diff, kernels, trace, compare, report, scale, explain):
+    for child in (diff, traffic, kernels, trace, compare, report, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -92,6 +99,9 @@ def main(argv=None):
         if args.action == "diff":
             from .source import diff_report
             payload = diff_report(args.root, args.base, staged=args.staged, merge_base=args.merge_base)
+        elif args.action == "traffic":
+            from .traffic import traffic_report
+            payload = traffic_report(json.loads(args.input.read_text()), json.loads(args.run.read_text()) if args.run else None)
         elif args.action == "kernels":
             from .resources import inspect_binary, resource_delta, bind_route
             payload = inspect_binary(args.input, args.arch, objdump=args.objdump, name_filter=args.filter)

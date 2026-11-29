@@ -18,6 +18,7 @@ python3 audit/audit.py perflint scaling --input /tmp/c1.json /tmp/c2.json /tmp/c
 python3 audit/audit.py perflint kernels --arch gfx1151 --input /tmp/candidate.so \
   --base /tmp/parent.so --objdump "$ROCM_PATH/lib/llvm/bin/llvm-objdump" \
   --output /tmp/resources.json
+python3 audit/audit.py perflint traffic --input /tmp/operation.json --output /tmp/traffic.json
 python3 audit/audit.py perflint explain PERF004 --format json
 ```
 
@@ -87,6 +88,33 @@ Use `--capture /tmp/capture.json --run /tmp/decode.json` to bind the candidate
 hash to retained loaded builds and phase kernel symbols. The trace lacks
 code-object addresses, so this join cannot exclude symbol collisions. Other
 backends and newer bundle formats need adapters; none are product restrictions.
+
+## Estimate operation traffic
+
+`traffic` accepts a JSON descriptor for `dense_matmul`, `selected_experts`, or
+`kv_append`. It separates semantic work, ideal logical bytes, implementation
+estimates and optional phase observations (`--run`). GGUF weight sizes reuse
+`hipengine.quant.gguf`; block scales and quantization metadata are included.
+Example descriptor for a synthetic Q4_K matrix:
+
+```json
+{"family":"dense_matmul","phase":"decode","rows":4,"input_features":256,
+ "output_features":64,"ggml_type":12,"activation_bytes":2,"output_bytes":2,"row_tile":1}
+```
+
+`row_tile` declares shared-weight reuse across rows; omitting it leaves the
+implementation estimate unknown. Optional `padded_rows`, `intermediate_bytes`
+and `intermediate_consumers` account for padded work and materialization.
+`selected_experts` additionally requires actual `expert_rows` counts, not a
+uniform routing assumption. For `kv_append`, supply `appended_positions`,
+`existing_positions`, `bytes_per_position` (K plus V), and, if known,
+`relocated_positions`. Attention reads are excluded from append traffic.
+
+These descriptors do not prove launch tiling or DRAM traffic. Phase-wide
+observations remain separate from operation estimates; missing copy/counter
+bytes stay null. A scoped `tradeoff` object with `reason` and `evidence` suppresses
+only the advisory, never byte accounting. Worked examples and their assumptions
+are in `audit/fixtures/perflint/traffic-examples.json`.
 
 ## Diagnostic controls
 

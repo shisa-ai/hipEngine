@@ -1,0 +1,507 @@
+{
+  "dense_row_tiles": {
+    "1": {
+      "assumptions": [
+        "Logical bytes, not measured DRAM; no cache residency or hit rate inferred.",
+        "Ideal reads each selected weight once at operation scope; GGUF bytes include block metadata.",
+        "Implementation weight reads follow declared row tiles; activation reuse across output tiles is optimistic.",
+        "KV relocation counts read plus write; required attention reads are outside append scope."
+      ],
+      "descriptor": {
+        "activation_bytes": 2,
+        "evidence": "Local GGUF tensor table; row_tile is a hypothetical diagnostic, not observed dispatch tiling.",
+        "family": "dense_matmul",
+        "ggml_type": 23,
+        "input_features": 5120,
+        "operation": "blk.0.ffn_gate.weight",
+        "output_bytes": 2,
+        "output_features": 17408,
+        "phase": "decode",
+        "row_tile": 1,
+        "rows": 4
+      },
+      "excluded_attention_read_bytes": null,
+      "findings": [
+        {
+          "confidence": "heuristic",
+          "disposition": "investigate",
+          "evidence": [
+            {
+              "activation_read_bytes": 40960,
+              "materialization_bytes": 0,
+              "output_write_bytes": 139264,
+              "total_bytes": 189579264,
+              "weight_bytes": 189399040
+            },
+            {
+              "activation_read_bytes": 40960,
+              "output_write_bytes": 139264,
+              "total_bytes": 47529984,
+              "weight_bytes": 47349760
+            }
+          ],
+          "kind": "opportunity",
+          "location": null,
+          "message": "Declared row tiling rereads shared weights; compare native grouping under matching capacity constraints.",
+          "next_action": "Compare logical shared-weight reads at matching shape and reuse scope; do not equate these with DRAM bytes.",
+          "rule_id": "PERF008",
+          "severity": "warning",
+          "version": 1
+        }
+      ],
+      "ideal_logical": {
+        "activation_read_bytes": 40960,
+        "output_write_bytes": 139264,
+        "total_bytes": 47529984,
+        "weight_bytes": 47349760
+      },
+      "implementation_estimate": {
+        "activation_read_bytes": 40960,
+        "materialization_bytes": 0,
+        "output_write_bytes": 139264,
+        "total_bytes": 189579264,
+        "weight_bytes": 189399040
+      },
+      "kind": "perflint_traffic",
+      "method": "estimated_from_descriptor",
+      "observed": {
+        "dram_bytes": null,
+        "explicit_copy_bytes": null,
+        "run_id": null,
+        "scope": "unavailable"
+      },
+      "schema_version": 1,
+      "semantic_work": {
+        "expert_row_assignments": null,
+        "input_features": 5120,
+        "output_features": 17408,
+        "quant": "IQ4_XS",
+        "rows": 4,
+        "selected_experts": null
+      },
+      "status": "partial",
+      "weight_amplification": 4.0
+    },
+    "2": {
+      "assumptions": [
+        "Logical bytes, not measured DRAM; no cache residency or hit rate inferred.",
+        "Ideal reads each selected weight once at operation scope; GGUF bytes include block metadata.",
+        "Implementation weight reads follow declared row tiles; activation reuse across output tiles is optimistic.",
+        "KV relocation counts read plus write; required attention reads are outside append scope."
+      ],
+      "descriptor": {
+        "activation_bytes": 2,
+        "evidence": "Local GGUF tensor table; row_tile is a hypothetical diagnostic, not observed dispatch tiling.",
+        "family": "dense_matmul",
+        "ggml_type": 23,
+        "input_features": 5120,
+        "operation": "blk.0.ffn_gate.weight",
+        "output_bytes": 2,
+        "output_features": 17408,
+        "phase": "decode",
+        "row_tile": 2,
+        "rows": 4
+      },
+      "excluded_attention_read_bytes": null,
+      "findings": [
+        {
+          "confidence": "heuristic",
+          "disposition": "investigate",
+          "evidence": [
+            {
+              "activation_read_bytes": 40960,
+              "materialization_bytes": 0,
+              "output_write_bytes": 139264,
+              "total_bytes": 94879744,
+              "weight_bytes": 94699520
+            },
+            {
+              "activation_read_bytes": 40960,
+              "output_write_bytes": 139264,
+              "total_bytes": 47529984,
+              "weight_bytes": 47349760
+            }
+          ],
+          "kind": "opportunity",
+          "location": null,
+          "message": "Declared row tiling rereads shared weights; compare native grouping under matching capacity constraints.",
+          "next_action": "Compare logical shared-weight reads at matching shape and reuse scope; do not equate these with DRAM bytes.",
+          "rule_id": "PERF008",
+          "severity": "warning",
+          "version": 1
+        }
+      ],
+      "ideal_logical": {
+        "activation_read_bytes": 40960,
+        "output_write_bytes": 139264,
+        "total_bytes": 47529984,
+        "weight_bytes": 47349760
+      },
+      "implementation_estimate": {
+        "activation_read_bytes": 40960,
+        "materialization_bytes": 0,
+        "output_write_bytes": 139264,
+        "total_bytes": 94879744,
+        "weight_bytes": 94699520
+      },
+      "kind": "perflint_traffic",
+      "method": "estimated_from_descriptor",
+      "observed": {
+        "dram_bytes": null,
+        "explicit_copy_bytes": null,
+        "run_id": null,
+        "scope": "unavailable"
+      },
+      "schema_version": 1,
+      "semantic_work": {
+        "expert_row_assignments": null,
+        "input_features": 5120,
+        "output_features": 17408,
+        "quant": "IQ4_XS",
+        "rows": 4,
+        "selected_experts": null
+      },
+      "status": "partial",
+      "weight_amplification": 2.0
+    },
+    "4": {
+      "assumptions": [
+        "Logical bytes, not measured DRAM; no cache residency or hit rate inferred.",
+        "Ideal reads each selected weight once at operation scope; GGUF bytes include block metadata.",
+        "Implementation weight reads follow declared row tiles; activation reuse across output tiles is optimistic.",
+        "KV relocation counts read plus write; required attention reads are outside append scope."
+      ],
+      "descriptor": {
+        "activation_bytes": 2,
+        "evidence": "Local GGUF tensor table; row_tile is a hypothetical diagnostic, not observed dispatch tiling.",
+        "family": "dense_matmul",
+        "ggml_type": 23,
+        "input_features": 5120,
+        "operation": "blk.0.ffn_gate.weight",
+        "output_bytes": 2,
+        "output_features": 17408,
+        "phase": "decode",
+        "row_tile": 4,
+        "rows": 4
+      },
+      "excluded_attention_read_bytes": null,
+      "findings": [],
+      "ideal_logical": {
+        "activation_read_bytes": 40960,
+        "output_write_bytes": 139264,
+        "total_bytes": 47529984,
+        "weight_bytes": 47349760
+      },
+      "implementation_estimate": {
+        "activation_read_bytes": 40960,
+        "materialization_bytes": 0,
+        "output_write_bytes": 139264,
+        "total_bytes": 47529984,
+        "weight_bytes": 47349760
+      },
+      "kind": "perflint_traffic",
+      "method": "estimated_from_descriptor",
+      "observed": {
+        "dram_bytes": null,
+        "explicit_copy_bytes": null,
+        "run_id": null,
+        "scope": "unavailable"
+      },
+      "schema_version": 1,
+      "semantic_work": {
+        "expert_row_assignments": null,
+        "input_features": 5120,
+        "output_features": 17408,
+        "quant": "IQ4_XS",
+        "rows": 4,
+        "selected_experts": null
+      },
+      "status": "partial",
+      "weight_amplification": 1.0
+    }
+  },
+  "kind": "perflint_traffic_examples",
+  "kv_contexts": {
+    "128": {
+      "assumptions": [
+        "Logical bytes, not measured DRAM; no cache residency or hit rate inferred.",
+        "Ideal reads each selected weight once at operation scope; GGUF bytes include block metadata.",
+        "Implementation weight reads follow declared row tiles; activation reuse across output tiles is optimistic.",
+        "KV relocation counts read plus write; required attention reads are outside append scope."
+      ],
+      "descriptor": {
+        "appended_positions": 1,
+        "bytes_per_position": 256,
+        "evidence": "Synthetic cache-copy mutation descriptor; not a GPU measurement.",
+        "existing_positions": 128,
+        "family": "kv_append",
+        "phase": "decode",
+        "relocated_positions": 128
+      },
+      "excluded_attention_read_bytes": null,
+      "findings": [
+        {
+          "confidence": "heuristic",
+          "disposition": "investigate",
+          "evidence": [
+            {
+              "append_bytes": 256,
+              "relocation_bytes": 65536,
+              "total_bytes": 65792
+            }
+          ],
+          "kind": "opportunity",
+          "location": null,
+          "message": "KV append estimate includes existing-position read/write relocation; inspect append-only ownership.",
+          "next_action": "Separate append writes from cache relocation; keep necessary attention reads outside this scope.",
+          "rule_id": "PERF016",
+          "severity": "warning",
+          "version": 1
+        }
+      ],
+      "ideal_logical": {
+        "append_bytes": 256,
+        "total_bytes": 256
+      },
+      "implementation_estimate": {
+        "append_bytes": 256,
+        "relocation_bytes": 65536,
+        "total_bytes": 65792
+      },
+      "kind": "perflint_traffic",
+      "method": "estimated_from_descriptor",
+      "observed": {
+        "dram_bytes": null,
+        "explicit_copy_bytes": null,
+        "run_id": null,
+        "scope": "unavailable"
+      },
+      "schema_version": 1,
+      "semantic_work": {
+        "appended_positions": 1,
+        "bytes_per_position": 256,
+        "existing_positions": 128
+      },
+      "status": "partial",
+      "weight_amplification": null
+    },
+    "31": {
+      "assumptions": [
+        "Logical bytes, not measured DRAM; no cache residency or hit rate inferred.",
+        "Ideal reads each selected weight once at operation scope; GGUF bytes include block metadata.",
+        "Implementation weight reads follow declared row tiles; activation reuse across output tiles is optimistic.",
+        "KV relocation counts read plus write; required attention reads are outside append scope."
+      ],
+      "descriptor": {
+        "appended_positions": 1,
+        "bytes_per_position": 256,
+        "evidence": "Synthetic cache-copy mutation descriptor; not a GPU measurement.",
+        "existing_positions": 31,
+        "family": "kv_append",
+        "phase": "decode",
+        "relocated_positions": 31
+      },
+      "excluded_attention_read_bytes": null,
+      "findings": [
+        {
+          "confidence": "heuristic",
+          "disposition": "investigate",
+          "evidence": [
+            {
+              "append_bytes": 256,
+              "relocation_bytes": 15872,
+              "total_bytes": 16128
+            }
+          ],
+          "kind": "opportunity",
+          "location": null,
+          "message": "KV append estimate includes existing-position read/write relocation; inspect append-only ownership.",
+          "next_action": "Separate append writes from cache relocation; keep necessary attention reads outside this scope.",
+          "rule_id": "PERF016",
+          "severity": "warning",
+          "version": 1
+        }
+      ],
+      "ideal_logical": {
+        "append_bytes": 256,
+        "total_bytes": 256
+      },
+      "implementation_estimate": {
+        "append_bytes": 256,
+        "relocation_bytes": 15872,
+        "total_bytes": 16128
+      },
+      "kind": "perflint_traffic",
+      "method": "estimated_from_descriptor",
+      "observed": {
+        "dram_bytes": null,
+        "explicit_copy_bytes": null,
+        "run_id": null,
+        "scope": "unavailable"
+      },
+      "schema_version": 1,
+      "semantic_work": {
+        "appended_positions": 1,
+        "bytes_per_position": 256,
+        "existing_positions": 31
+      },
+      "status": "partial",
+      "weight_amplification": null
+    },
+    "8": {
+      "assumptions": [
+        "Logical bytes, not measured DRAM; no cache residency or hit rate inferred.",
+        "Ideal reads each selected weight once at operation scope; GGUF bytes include block metadata.",
+        "Implementation weight reads follow declared row tiles; activation reuse across output tiles is optimistic.",
+        "KV relocation counts read plus write; required attention reads are outside append scope."
+      ],
+      "descriptor": {
+        "appended_positions": 1,
+        "bytes_per_position": 256,
+        "evidence": "Synthetic cache-copy mutation descriptor; not a GPU measurement.",
+        "existing_positions": 8,
+        "family": "kv_append",
+        "phase": "decode",
+        "relocated_positions": 8
+      },
+      "excluded_attention_read_bytes": null,
+      "findings": [
+        {
+          "confidence": "heuristic",
+          "disposition": "investigate",
+          "evidence": [
+            {
+              "append_bytes": 256,
+              "relocation_bytes": 4096,
+              "total_bytes": 4352
+            }
+          ],
+          "kind": "opportunity",
+          "location": null,
+          "message": "KV append estimate includes existing-position read/write relocation; inspect append-only ownership.",
+          "next_action": "Separate append writes from cache relocation; keep necessary attention reads outside this scope.",
+          "rule_id": "PERF016",
+          "severity": "warning",
+          "version": 1
+        }
+      ],
+      "ideal_logical": {
+        "append_bytes": 256,
+        "total_bytes": 256
+      },
+      "implementation_estimate": {
+        "append_bytes": 256,
+        "relocation_bytes": 4096,
+        "total_bytes": 4352
+      },
+      "kind": "perflint_traffic",
+      "method": "estimated_from_descriptor",
+      "observed": {
+        "dram_bytes": null,
+        "explicit_copy_bytes": null,
+        "run_id": null,
+        "scope": "unavailable"
+      },
+      "schema_version": 1,
+      "semantic_work": {
+        "appended_positions": 1,
+        "bytes_per_position": 256,
+        "existing_positions": 8
+      },
+      "status": "partial",
+      "weight_amplification": null
+    }
+  },
+  "limitations": [
+    "Source tensor geometry/storage is read from the local model; tile choices are hypothetical.",
+    "No DRAM counters or actual kernel load bytes asserted."
+  ],
+  "model": {
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "exists": true,
+      "path_type": "file",
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "sampled_bytes": 3145728,
+      "size_bytes": 16464440224,
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null
+  },
+  "performance_claim": false,
+  "schema_version": 1,
+  "selected_prefill": {
+    "assumptions": [
+      "Logical bytes, not measured DRAM; no cache residency or hit rate inferred.",
+      "Ideal reads each selected weight once at operation scope; GGUF bytes include block metadata.",
+      "Implementation weight reads follow declared row tiles; activation reuse across output tiles is optimistic.",
+      "KV relocation counts read plus write; required attention reads are outside append scope."
+    ],
+    "descriptor": {
+      "activation_bytes": 2,
+      "evidence": "Synthetic selected-expert histogram; not a measured model route.",
+      "expert_rows": [
+        3,
+        0,
+        1,
+        4
+      ],
+      "family": "selected_experts",
+      "ggml_type": 12,
+      "input_features": 256,
+      "output_bytes": 2,
+      "output_features": 512,
+      "phase": "prefill",
+      "row_tile": 4,
+      "rows": 4
+    },
+    "excluded_attention_read_bytes": null,
+    "findings": [],
+    "ideal_logical": {
+      "activation_read_bytes": 2048,
+      "output_write_bytes": 8192,
+      "total_bytes": 231424,
+      "weight_bytes": 221184
+    },
+    "implementation_estimate": {
+      "activation_read_bytes": 4096,
+      "materialization_bytes": 0,
+      "output_write_bytes": 8192,
+      "total_bytes": 233472,
+      "weight_bytes": 221184
+    },
+    "kind": "perflint_traffic",
+    "method": "estimated_from_descriptor",
+    "observed": {
+      "dram_bytes": null,
+      "explicit_copy_bytes": null,
+      "run_id": null,
+      "scope": "unavailable"
+    },
+    "schema_version": 1,
+    "semantic_work": {
+      "expert_row_assignments": 8,
+      "input_features": 256,
+      "output_features": 512,
+      "quant": "Q4_K",
+      "rows": 4,
+      "selected_experts": 3
+    },
+    "status": "partial",
+    "weight_amplification": 1.0
+  },
+  "source_tensor": {
+    "name": "blk.0.ffn_gate.weight",
+    "nbytes": 47349760,
+    "shape": [
+      17408,
+      5120
+    ],
+    "type": 23
+  }
+}
