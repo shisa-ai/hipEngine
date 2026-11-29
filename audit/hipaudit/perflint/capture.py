@@ -95,6 +95,16 @@ def loaded_builds():
     return [entry for path in sorted(paths) for entry in cache_build_manifest_summary(path)]
 
 
+def run_owner_lifecycle(args):
+    """Repeat the existing public workload in one process; no new runtime hooks."""
+    if args.census_lifecycle_cycles < 2:
+        raise ValueError("lifecycle capture requires at least two cycles")
+    if args.profile or args.census_quality_dir:
+        raise ValueError("lifecycle capture is separate from trace/quality collection")
+    cycles = [run_owner_census(args) for _ in range(args.census_lifecycle_cycles)]
+    return {"schema_version": 1, "kind": "perflint_owner_lifecycle", "cycles": cycles}
+
+
 def run_owner_census(args):
     """Reuse the GGUF owner child's CLI and public LLM surface, with warm reset."""
     from hipengine import LLM, SamplingParams
@@ -118,6 +128,7 @@ def run_owner_census(args):
     if not model.is_file(): raise ValueError(f"model does not exist: {model}")
     root = Path(__file__).resolve().parents[3]
     source_before = source_identity(root)
+    memory_before_create = memory_stats()
     params = SamplingParams(max_tokens=args.decode_tokens, ignore_eos=True, temperature=0)
     llm = LLM(str(model), backend=args.backend, quant=args.quant,
               max_active_requests=args.concurrency,
@@ -182,6 +193,7 @@ def run_owner_census(args):
             "collector_mode": "quality" if quality_dir else "disabled" if no_hooks else "trace" if args.profile else "owner",
             "diagnostic_mutation": mutation, "samples": samples, "work_valid": complete,
             "same_schedule_repeat_equal": all(s["repeat_equal"] for s in samples),
-            "route_snapshot": snapshot, "memory_after_close": memory_stats(),
+            "route_snapshot": snapshot, "memory_before_create": memory_before_create,
+            "memory_after_close": memory_stats(),
             "correctness": {"status": "unknown", "references": [],
                             "reason": "work counts and same-schedule repeat checked; not a full numerical/ownership profile gate"}}

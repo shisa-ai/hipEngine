@@ -1,0 +1,79 @@
+"""Lifecycle findings need repeated comparable observations, not peak capacity."""
+from pathlib import Path
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from audit.hipaudit.perflint.lifecycle import lifecycle_report
+from audit.hipaudit.perflint.capture import PhaseWindows
+
+
+def packet(values=(0, 0, 0)):
+    cycles = []
+    for index, value in enumerate(values):
+        cycles.append({"run_id": str(index), "source": {"commit": "a", "dirty_fingerprint": "b"},
+                       "source_changed_during_capture": False, "environment": {"host": "fixture"},
+                       "model": "fixture", "quant": "q4", "profile": "strict", "shape": {"batch_width": 1},
+                       "entry_point": "LLM.generate_detailed", "collector_mode": "owner", "decode_tokens": 4,
+                       "diagnostic_mutation": "none", "work_valid": True, "process_id": 123,
+                       "prompt_token_ids": [1], "prefix_cache": "off", "builds": [],
+                       "memory_before_create": {"current_allocated_bytes": values[index-1] if index else 0,
+                                                "active_allocations": values[index-1] // 16 if index else 0},
+                       "memory_after_close": {"current_allocated_bytes": value, "active_allocations": value // 16},
+                       "samples": [{"memory_after": {"peak_allocated_bytes": 999}}]})
+    return {"schema_version": 1, "kind": "perflint_owner_lifecycle", "cycles": cycles}
+
+
+def test_leaking_repaired_and_intentionally_longer_cache_controls():
+    bad = lifecycle_report(packet((16, 32, 48)))
+    assert bad["findings"][0]["rule_id"] == "PERF021"
+    assert bad["findings"][0]["confidence"] == "strong"
+    fixed = lifecycle_report(packet())
+    assert not fixed["findings"] and fixed["tracked_memory_returned"] is True
+    cache = lifecycle_report(packet((32, 32, 32)))
+    assert not cache["findings"] and cache["tracked_memory_returned"] is False
+    assert cache["post_close_growth_bytes"] == [0, 0]
+    assert "streams" in cache["unavailable"]  # never infer native resource balance
+
+
+def test_missing_or_incompatible_cycles_remain_unknown():
+    p = packet(); p["cycles"][1].pop("memory_after_close")
+    assert lifecycle_report(p)["status"] == "partial"
+    assert lifecycle_report(p)["tracked_memory_returned"] is None
+    for key, value in (("shape", {"batch_width": 2}), ("profile", "production"),
+                       ("source_changed_during_capture", True), ("work_valid", False),
+                       ("process_id", 456), ("prompt_token_ids", [2])):
+        p = packet((16, 32, 48)); p["cycles"][1][key] = value
+        result = lifecycle_report(p)
+        assert result["status"] == "partial" and not result["findings"]
+        assert result["tracked_memory_returned"] is None
+    with pytest.raises(ValueError): lifecycle_report(packet((0,)))
+
+
+def test_retained_public_capture_replays_without_gpu():
+    path = Path(__file__).resolve().parents[1] / "fixtures/perflint/lifecycle-gfx1151-20261129.json"
+    result = lifecycle_report(json.loads(path.read_text()))
+    assert result["status"] == "observed"
+    assert result["tracked_memory_returned"] is True
+    assert not result["findings"]
+
+
+def test_phase_windows_restore_instance_overrides_after_exception():
+    calls = []
+    def fail(*args): raise RuntimeError("injected")
+    runner = SimpleNamespace(prefill_batch=fail, _step_native_rows=fail)
+    originals = dict(vars(runner))
+    marker = SimpleNamespace(push=lambda s: calls.append(s), pop=lambda: calls.append("pop"))
+    with pytest.raises(RuntimeError, match="injected"):
+        with PhaseWindows(runner, marker): runner._step_native_rows([1])
+    assert vars(runner) == originals
+    assert calls == ["perflint.decode", "pop"]
+
+
+def test_phase_windows_partial_install_is_rolled_back():
+    runner = SimpleNamespace(prefill_batch=lambda rows: None)
+    originals = dict(vars(runner))
+    with pytest.raises(AttributeError):
+        with PhaseWindows(runner): pass
+    assert vars(runner) == originals

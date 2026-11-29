@@ -51,6 +51,9 @@ def emit(payload, args):
                     else: print(f"  {tier}: full command in JSON (--format json or --output)")
             for probe in payload.get("probes", []): print(f"  Probe: {probe['kind']} — {probe['requires']}")
             for item in payload.get("unresolved", []): print(f"  Unresolved: {item['path']}: {item['reason']}")
+        if "tracked_memory_returned" in payload:
+            print(f"  Tracked memory returned: {payload['tracked_memory_returned']}")
+            print(f"  Post-close growth bytes: {payload['post_close_growth_bytes']}")
         for check in payload.get("checks", []):
             print(f"  {check['name']}: {check['status']}")
         if payload.get("numerical"):
@@ -137,6 +140,8 @@ def main(argv=None):
     report.add_argument("--capture", type=Path, required=True)
     report.add_argument("--trace-dir", type=Path, required=True)
     report.add_argument("--phase", choices=("prefill", "decode"), required=True)
+    lifecycle = sub.add_parser("lifecycle", help="analyze repeated public create/use/close captures; no GPU work")
+    lifecycle.add_argument("--input", type=Path, required=True)
     scale = sub.add_parser("scaling", help="analyze existing observations; no implicit GPU sweep")
     scale.add_argument("--input", type=Path, nargs="+", required=True)
     scale.add_argument("--axis", default="batch_width")
@@ -146,7 +151,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (diff, preflight, checks, quality, evidence, closeout, traffic, kernels, trace, compare, report, scale, explain):
+    for child in (diff, preflight, checks, quality, evidence, closeout, traffic, kernels, trace, compare, report, lifecycle, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -210,6 +215,9 @@ def main(argv=None):
             payload = collect_trace(args.input, args.marker)
         elif args.action == "report":
             payload = assemble(json.loads(args.capture.read_text()), args.trace_dir, args.phase)
+        elif args.action == "lifecycle":
+            from .lifecycle import lifecycle_report
+            payload = lifecycle_report(json.loads(args.input.read_text()))
         elif args.action == "scaling":
             payload = scaling([json.loads(p.read_text()) for p in args.input], args.axis, args.metric)
         elif args.action == "explain":

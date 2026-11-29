@@ -76,9 +76,9 @@ def configure_build_environment(args: argparse.Namespace) -> dict[str, str | Non
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "census", False):
-        from audit.hipaudit.perflint.capture import run_owner_census
+        from audit.hipaudit.perflint.capture import run_owner_census, run_owner_lifecycle
 
-        return run_owner_census(args)
+        return run_owner_lifecycle(args) if args.census_lifecycle_cycles else run_owner_census(args)
     model = Path(args.model).expanduser().resolve()
     if not model.is_file():
         raise ValueError(f"model does not exist: {model}")
@@ -203,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--census", action="store_true", help="capture warmed public prefill/decode owner ranges")
     parser.add_argument("--census-repetitions", type=int, default=3)
+    parser.add_argument("--census-lifecycle-cycles", type=int, default=0, help="repeat create/use/close in one process; at least two cycles when selected")
     parser.add_argument("--census-quality-dir", type=Path, help="explicit diagnostic logits/ownership readbacks; never use these runs for timing")
     parser.add_argument("--census-no-hooks", action="store_true", help="time the public route without analysis wrappers or markers")
     parser.add_argument("--census-mutation", choices=("none", "serial_rows", "intermediate_roundtrip", "required_output", "warm_allocation"), default="none", help="isolated diagnostic mutation; never a product performance result")

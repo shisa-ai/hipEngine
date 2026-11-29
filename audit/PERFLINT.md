@@ -192,6 +192,21 @@ idle gaps. Raw traces stay outside Git. Reanalyze them without GPU work.
 `hipengine.benchmark.rocprof_cache` provides cache-only checks and bounded
 process-group cleanup for automated campaigns.
 
+## Observe resource lifetimes
+
+Use `capture --census-lifecycle-cycles 3` to repeat the same public workload's
+create/use/close sequence in one process. It cannot be combined with trace or
+quality capture. Analyze the resulting file with
+`perflint lifecycle --input /tmp/lifecycle.json`. Only the explicit capture
+uses the GPU; report replay is CPU-only.
+
+The report compares live tracked bytes and allocation counts after close, not
+cumulative allocation traffic or peak capacity. Repeated growth raises PERF021;
+a one-time cache plateau does not. Missing snapshots or incompatible cycles
+remain unknown. Coverage is the existing `hipengine.core.memory` allocation and
+committed VMM accounting; stream/event counts, driver caches, library-internal
+allocations and child-process inventories are not inferred from it.
+
 ## Inspect compiled kernels
 
 `kernels` reads existing HIP libraries, classic clang bundles, or AMDGPU ELF
