@@ -107,6 +107,7 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
                     'path': str(path), 'run_id': capture.get('run_id'),
                     'sha256': hashlib.sha256(capture_bytes).hexdigest(),
                     'rows': capture.get('rows'),
+                    'controls': capture.get('controls'),
                     'control_schedule': [{key: control.get(key) for key in
                         ('scenario_id', 'scenario_step', 'request_id', 'input_token_id',
                          'position', 'context_length', 'physical_slot', 'execution_row',
