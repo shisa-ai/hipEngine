@@ -21,6 +21,23 @@ def test_output_subset_order_and_restoration():
     assert Session._prefill_batch_native_single_slab is original
 
 
+def test_readback_runs_before_shared_buffer_is_overwritten():
+    class Session:
+        def __init__(self):
+            self._verify_logits_buf = [0]
+        def _prefill_batch_native_single_slab(self, prompts, *, sessions=None,
+                sample_output=True, _sample_output_slot_indices=None):
+            self._verify_logits_buf[0] = prompts[0][0]
+    owner = Session()
+    def read(record):
+        return list(record['logits_buffer'])
+    with capture_prefill_outputs(Session, read=read) as records:
+        owner._prefill_batch_native_single_slab([[7]])
+        owner._prefill_batch_native_single_slab([[9]])
+    assert [r['readback'] for r in records] == [[7], [9]]
+    assert records[0]['logits_buffer'] is records[1]['logits_buffer']
+
+
 def test_default_single_session_and_exception_restore():
     class Session:
         def _prefill_batch_native_single_slab(self, prompts, *, sessions=None,

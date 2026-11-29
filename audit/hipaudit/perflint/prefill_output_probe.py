@@ -4,7 +4,7 @@ from inspect import signature
 
 
 @contextmanager
-def capture_prefill_outputs(session_type):
+def capture_prefill_outputs(session_type, *, read=None):
     name = '_prefill_batch_native_single_slab'
     original = getattr(session_type, name, None)
     records = []
@@ -32,6 +32,8 @@ def capture_prefill_outputs(session_type):
         records.append({'owner': owner, 'sessions': sessions, 'output_slot_indices': indices,
                         'logits_buffer': getattr(owner, '_verify_logits_buf', None),
                         'status': 'returned'})
+        if read is not None and indices:
+            records[-1]['readback'] = read(records[-1])
         return result
 
     setattr(session_type, name, wrapped)
