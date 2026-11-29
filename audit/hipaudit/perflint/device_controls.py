@@ -19,6 +19,38 @@ def read_integer_tensor(tensor, *, runtime, max_elements=65536):
     return host.tolist()
 
 
+def check_span_rows(rows):
+    """Check exposed uniform c1 metadata; not the full ownership contract."""
+    failures, unknown = [], []
+    observed = 0
+    for index, row in enumerate(rows):
+        state = row.get('state', {})
+        spans = state.get('device_spans', {})
+        tensors = spans.get('tensors', {})
+        if spans.get('spans_mode') != 'uniform':
+            unknown.append(f'row {index}: uniform spans not observed')
+            continue
+        counts = tensors.get('live_counts', {})
+        if counts.get('status') != 'observed' or row.get('context_length') is None:
+            unknown.append(f'row {index}: live count or context unavailable')
+        elif counts.get('values') != [row['context_length']]:
+            failures.append(f'row {index}: device live count differs from host context')
+        else:
+            observed += 1
+        # Compare pages only when the allocation audit declares global page IDs.
+        layout = state.get('kv_layout', {})
+        pages = tensors.get('base_offsets', {})
+        if not str(layout.get('pool_storage_layout', '')).startswith('global-arbitrary-pages:'):
+            unknown.append(f'row {index}: page-table coordinate system not established')
+        elif pages.get('status') != 'observed' or not layout.get('request_block_ids'):
+            unknown.append(f'row {index}: page table or allocation unavailable')
+        elif pages.get('values') != layout['request_block_ids']:
+            failures.append(f'row {index}: device pages differ from request allocation')
+    return {'status': 'failed' if failures else 'unknown' if unknown or not observed else 'passed',
+            'failures': failures, 'unknown': unknown, 'observed_rows': observed,
+            'complete_ownership_contract': False}
+
+
 def capture_spans(spans, *, read):
     if spans is None:
         return {'status': 'unavailable', 'reason': 'no live spans exposed',
