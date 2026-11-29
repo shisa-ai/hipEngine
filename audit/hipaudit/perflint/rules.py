@@ -29,6 +29,9 @@ CATALOG = {
     "PERF009": {"name": "intermediate-materialization", "requires": ["intermediate_bytes", "intermediate_consumers"],
                 "next_action": "Compare single-consumer fusion against its resource and numerical contracts.",
                 "exceptions": ["multiple consumers", "profitable resource tradeoff", "reusable cache"]},
+    "PERF010": {"name": "repeated-invariant-packing", "requires": ["packing.executions", "invariant_generation_identity"],
+                "next_action": "Inspect repeated packing of the same tagged invariant generation; compare caching against memory and invalidation costs.",
+                "exceptions": ["new input or shape", "invalidation", "deliberate memory tradeoff", "diagnostics"]},
     "PERF016": {"name": "kv-append-relocation", "requires": ["appended_positions", "relocated_positions"],
                 "next_action": "Separate append writes from cache relocation; keep necessary attention reads outside this scope.",
                 "exceptions": ["compaction", "page growth", "required relocation"]},
@@ -88,6 +91,9 @@ def evaluate(run):
             findings.append(finding("PERF003", "Owner records separate one-row executions within each logical batch step.", [obs]))
         elif name in {"hip.allocations", "build.compilations", "build.library_loads", "build.symbol_bindings"}:
             findings.append(finding("PERF006", f"Measured-region {name}: {value}; verify invariant setup versus necessary growth.", [obs]))
+        elif (name == "packing.executions" and value > 1
+              and obs.get("role") == "invariant" and obs.get("correlation")):
+            findings.append(finding("PERF010", "Repeated packing of a tagged invariant generation; verify reuse is worthwhile.", [obs]))
         elif name in {"hip.graph_captures", "hip.graph_instantiations"}:
             findings.append(finding("PERF022", f"Measured-region {name}: {value}; bucket reuse is not established.", [obs], confidence="heuristic"))
         elif name in {"hip.device_sync", "hip.stream_sync", "hip.event_sync"}:

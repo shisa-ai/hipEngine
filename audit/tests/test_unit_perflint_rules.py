@@ -22,6 +22,23 @@ class MutationTest(unittest.TestCase):
         item["value"] = 0
         self.assertEqual(evaluate(r), [])
 
+    def test_repeated_invariant_pack_requires_identity_and_reuse_contract(self):
+        r = run_record()
+        item = observation('packing.executions', 3, 'count')
+        item.update(role='invariant', correlation='weights-generation-7')
+        r['observations'] = [item]
+        self.assertEqual([f['rule_id'] for f in evaluate(r)], ['PERF010'])
+        for role in ('new_input', 'invalidation', 'memory_tradeoff', 'diagnostics', None):
+            control = copy.deepcopy(r)
+            control['observations'][0]['role'] = role
+            self.assertEqual(evaluate(control), [])
+        for value in (0, 1):
+            control = copy.deepcopy(r)
+            control['observations'][0]['value'] = value
+            self.assertEqual(evaluate(control), [])
+        item.pop('correlation')
+        self.assertEqual(evaluate(r), [])
+
     def test_allocation_mutation_and_pool_growth_control(self):
         r = run_record(); r["observations"] = [observation("hip.allocations", 8, "count")]
         self.assertEqual(evaluate(r)[0]["rule_id"], "PERF006")
