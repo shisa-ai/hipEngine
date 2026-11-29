@@ -26,6 +26,20 @@ def owner_fixture():
     return Owner(), row
 
 
+def test_decode_arguments_observe_layer_call_and_restore():
+    from audit.hipaudit.perflint.quality import capture_prefill_arguments
+    class Runner:
+        def _run_full_attention_attn_only(self, layer, hidden, output, scratch, **kwargs):
+            return 'executed'
+    runner = Runner()
+    with capture_prefill_arguments(runner, phase='decode', read=lambda x: x) as records:
+        assert runner._run_full_attention_attn_only(3, 1, 2, NS(decode_spans=None), position=17) == 'executed'
+    assert records[0]['layer_id'] == 3
+    assert records[0]['position'] == 17
+    assert records[0]['spans']['observation_point'] == 'before_full_attention_decode_layer'
+    assert not vars(runner)
+
+
 def test_sampling_capture_does_not_infer_draws_from_steps():
     from audit.hipaudit.perflint.quality import capture_sampling_state
     row = NS()

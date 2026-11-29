@@ -14,9 +14,10 @@ from types import MethodType, SimpleNamespace
 
 
 @contextmanager
-def capture_prefill_arguments(runner, *, read):
+def capture_prefill_arguments(runner, *, read, phase="prefill"):
     """Snapshot actual layer scratch arguments, not post-step session defaults."""
-    name = "_run_full_attention_prefill_layer_aotriton"
+    name = ("_run_full_attention_prefill_layer_aotriton" if phase == "prefill"
+            else "_run_full_attention_attn_only")
     records = []
     original = getattr(runner, name, None)
     if original is None:
@@ -25,12 +26,14 @@ def capture_prefill_arguments(runner, *, read):
     had, prior = name in vars(runner), vars(runner).get(name)
     def wrapped(owner, layer_id, hidden_ptr, out_ptr, scratch, *args, **kwargs):
         from .device_controls import capture_spans
-        spans = capture_spans(getattr(scratch, "prefill_spans", None), read=read)
-        spans["observation_point"] = "before_full_attention_prefill_layer"
+        spans = capture_spans(getattr(scratch, f"{phase}_spans", None), read=read)
+        spans["observation_point"] = f"before_full_attention_{phase}_layer"
         spans["limitations"] = ["Layer-call scratch snapshot, not proof of every kernel argument.",
                                 "Transaction, routing and neighbor-isolation contracts are separate."]
-        records.append({"layer_id": int(layer_id), "rows": int(scratch.rows),
-                        "start": int(scratch.start), "spans": spans})
+        records.append({"layer_id": int(layer_id),
+                        "rows": getattr(scratch, 'rows', None),
+                        "start": getattr(scratch, 'start', None),
+                        "position": kwargs.get('position'), "spans": spans})
         return original(layer_id, hidden_ptr, out_ptr, scratch, *args, **kwargs)
     setattr(runner, name, MethodType(wrapped, runner))
     try:
@@ -196,8 +199,8 @@ class PublicQualityCapture(AbstractContextManager):
                     inputs = [int(r.prompt_ids[-1]) if _phase == "prefill" else int(r.slot.prev_token) for r in rows]
                     model = getattr(getattr(owner, "generator", None), "_shared_runner", None)
                     from .device_controls import read_integer_tensor
-                    context = (capture_prefill_arguments(model, read=lambda tensor: read_integer_tensor(
-                        tensor, runtime=model.runtime)) if _phase == "prefill" and model is not None
+                    context = (capture_prefill_arguments(model, phase=_phase, read=lambda tensor: read_integer_tensor(
+                        tensor, runtime=model.runtime)) if model is not None
                         else nullcontext([]))
                     with context as prefill_arguments:
                         result = _original(item, *args, **kwargs)
@@ -207,8 +210,8 @@ class PublicQualityCapture(AbstractContextManager):
                     row = rows[0]
                     if row.slot is not None and (_phase != "prefill" or row.request_id not in self.prefilled):
                         self._record(owner, row, _phase, inputs[0])
+                        self.rows[-1][f"{_phase}_layer_arguments"] = prefill_arguments
                         if _phase == "prefill":
-                            self.rows[-1]["prefill_layer_arguments"] = prefill_arguments
                             self.prefilled.add(row.request_id)
                     return result
                 self.originals.append((name, had, prior))
