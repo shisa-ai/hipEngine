@@ -51,6 +51,45 @@ def check_span_rows(rows):
             'complete_ownership_contract': False}
 
 
+def check_prefill_arguments(rows):
+    """Check observed uniform c1 layer arguments, not complete layer coverage."""
+    failures, unknown, observed = [], [], 0
+    for index, row in enumerate(rows):
+        if row.get('phase') != 'prefill':
+            continue
+        arguments = row.get('prefill_layer_arguments', [])
+        if not arguments:
+            unknown.append(f'row {index}: prefill arguments not observed')
+        for arg in arguments:
+            label = f"row {index} layer {arg.get('layer_id')}"
+            start, count, context = arg.get('start'), arg.get('rows'), row.get('context_length')
+            if any(type(v) is not int for v in (start, count, context)):
+                unknown.append(label + ': schedule bounds unavailable')
+                continue
+            if start < 0 or count <= 0 or start + count > context:
+                failures.append(label + ': chunk lies outside request context')
+                continue
+            spans = arg.get('spans', {})
+            if spans.get('spans_mode') != 'uniform' or spans.get('span_role') != 'prefill':
+                unknown.append(label + ': uniform prefill spans unavailable')
+                continue
+            tensors = spans.get('tensors', {})
+            complete = True
+            for field, offset in (('row_positions', 0), ('live_counts', 1)):
+                tensor = tensors.get(field, {})
+                if tensor.get('status') != 'observed':
+                    unknown.append(label + ': ' + field + ' unavailable')
+                    complete = False
+                elif tensor.get('values') != list(range(start + offset, start + count + offset)):
+                    failures.append(label + ': ' + field + ' differs from chunk schedule')
+                    complete = False
+            observed += int(complete)
+    return {'status': 'failed' if failures else 'unknown' if unknown or not observed else 'passed',
+            'failures': failures, 'unknown': unknown, 'observed_layer_calls': observed,
+            'complete_ownership_contract': False,
+            'limitations': ['Checks only observed c1 chunk positions/counts; layer completeness, page ownership and transactions are separate.']}
+
+
 def capture_spans(spans, *, read):
     if spans is None:
         return {'status': 'unavailable', 'reason': 'no live spans exposed',

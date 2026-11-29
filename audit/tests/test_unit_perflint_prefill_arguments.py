@@ -6,6 +6,26 @@ import pytest
 from audit.hipaudit.perflint.quality import capture_prefill_arguments
 
 
+def test_prefill_argument_consistency_controls_and_mutations():
+    from audit.hipaudit.perflint.device_controls import check_prefill_arguments
+    import copy
+    good = {'phase': 'prefill', 'context_length': 9, 'prefill_layer_arguments': [
+        {'layer_id': 3, 'start': 5, 'rows': 4, 'spans': {'spans_mode': 'uniform',
+         'span_role': 'prefill', 'tensors': {
+             'row_positions': {'status': 'observed', 'values': [5, 6, 7, 8]},
+             'live_counts': {'status': 'observed', 'values': [6, 7, 8, 9]}}}}]}
+    assert check_prefill_arguments([good])['status'] == 'passed'
+    for field in ('row_positions', 'live_counts'):
+        bad = copy.deepcopy(good)
+        bad['prefill_layer_arguments'][0]['spans']['tensors'][field]['values'][0] = 99
+        assert check_prefill_arguments([bad])['status'] == 'failed'
+    missing = copy.deepcopy(good)
+    missing['prefill_layer_arguments'][0]['spans']['tensors'].pop('live_counts')
+    assert check_prefill_arguments([missing])['status'] == 'unknown'
+    assert check_prefill_arguments([])['status'] == 'unknown'
+    assert not check_prefill_arguments([good])['complete_ownership_contract']
+
+
 @pytest.mark.parametrize('fail', [False, True])
 def test_prefill_hook_observes_call_scratch_and_restores(fail):
     class Runner:
