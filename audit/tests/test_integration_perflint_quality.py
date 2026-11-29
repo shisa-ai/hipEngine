@@ -1,0 +1,143 @@
+"""Numerical smoke replays do not certify the full execution-profile contract."""
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from audit.hipaudit.perflint.evidence import file_digest
+from audit.hipaudit.perflint.quality_report import compare_quality
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def fixture(root, profile):
+    directory = root / profile
+    directory.mkdir(exist_ok=True)
+    samples = []
+    for index in range(2):
+        logits_path = directory / f'{index}.npy'
+        np.save(logits_path, np.array([[0., 1., 4.], [0., 1., 4.]], dtype=np.float32))
+        rows = [{"phase": "prefill" if i == 0 else "decode", "request_id": index,
+                 "slot_request_id": index, "kv_request_id": index, "lease_matches_slot": True,
+                 "input_token_id": 1 if i == 0 else 2, "position": i+1,
+                 "context_length": i+2, "slot_position": i+2, "physical_slot": 0,
+                 "selected_token_id": 2, "generated_ids": [2]*(i+1),
+                 "state": {"state_finite": True, "kv_finite": True},
+                 "execution_manifest": {"mode": "native_c1_eager"} if i else None} for i in range(2)]
+        path = directory / f'{index}.json'
+        path.write_text(json.dumps({"kind": "perflint_public_quality", "schema_version": 1,
+            "rows": rows, "unavailable": [], "logits": {"path": str(logits_path), "sha256": file_digest(logits_path)}}))
+        samples.append({"quality": {"path": str(path), "sha256": file_digest(path)},
+                        "generated_token_ids": [[2, 2]]})
+    capture = {"kind": "perflint_owner_capture", "schema_version": 1, "run_id": profile,
+        "profile": profile, "source": {"commit": "a", "dirty_fingerprint": "b"},
+        "source_changed_during_capture": False, "work_valid": True, "collector_mode": "quality",
+        "shape": {"batch_width": 1, "context_length": 2}, "decode_tokens": 2,
+        "prompt_token_ids": [1, 1], "model": {"fingerprint": "model"}, "quant": "q4",
+        "environment": {"arch": "gfx1151", "host": "fixture"}, "builds": [{"sha256": "built"}],
+        "entry_point": "LLM.generate_detailed", "variant_manifest": {"profile": profile},
+        "diagnostic_mutation": "none", "samples": samples}
+    path = root / f'{profile}.json'; path.write_text(json.dumps(capture))
+    return path
+
+
+def change_sample(capture_path, change):
+    capture = json.loads(capture_path.read_text())
+    reference = capture['samples'][0]['quality']
+    path = Path(reference['path']); payload = json.loads(path.read_text())
+    change(payload)
+    path.write_text(json.dumps(payload)); reference['sha256'] = file_digest(path)
+    capture_path.write_text(json.dumps(capture))
+
+
+def test_existing_numerical_gate_replays_raw_arrays_without_full_pass(tmp_path):
+    strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
+    report = compare_quality(strict, candidate, root=ROOT)
+    assert report['numerical']['hard_gates_passed']
+    assert report['repeat_logits_exact'] is True
+    assert report['strict_repeat_logits_exact'] is True
+    assert report['strict_state_finiteness'] == 'passed'
+    assert report['host_ownership']['status'] == 'passed'
+    assert report['status'] == 'partial'
+    assert not report['eligible_for_performance_claim']
+    assert report['full_profile_contract'] == 'unknown'
+    assert report['scorer']['revision']
+
+
+def test_schedule_divergence_and_corruption_are_not_compared(tmp_path):
+    strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
+    change_sample(candidate, lambda p: p['rows'][1].update(input_token_id=1))
+    report = compare_quality(strict, candidate, root=ROOT)
+    assert report['numerical'] is None and not report['aligned_schedule']
+    candidate = fixture(tmp_path, 'production')
+    path = Path(json.loads(candidate.read_text())['samples'][0]['quality']['path'])
+    path.write_text('{}')
+    with pytest.raises(ValueError, match='hash'):
+        compare_quality(strict, candidate, root=ROOT)
+
+
+def test_wrong_owner_and_missing_state_remain_distinct(tmp_path):
+    strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
+    change_sample(candidate, lambda p: p['rows'][1].update(kv_request_id=99))
+    report = compare_quality(strict, candidate, root=ROOT)
+    assert report['host_ownership']['status'] == 'failed'
+    assert not report['eligible_for_performance_claim']
+    candidate = fixture(tmp_path, 'production')
+    change_sample(candidate, lambda p: p['rows'][1]['state'].update(kv_finite=None))
+    report = compare_quality(strict, candidate, root=ROOT)
+    assert report['state_finiteness'] == 'unknown'
+
+
+def test_quality_runs_cannot_be_used_as_timing_phase_reports(tmp_path):
+    from audit.hipaudit.perflint.report import assemble
+    capture = json.loads(fixture(tmp_path, 'production').read_text())
+    with pytest.raises(ValueError, match='quality'):
+        assemble(capture, tmp_path, 'decode')
+
+
+def test_nonfinite_logits_and_wrong_phase_are_not_clean(tmp_path):
+    strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
+    def nonfinite(payload):
+        ref = payload['logits']
+        np.save(ref['path'], np.full((2, 3), np.nan, dtype=np.float32))
+        ref['sha256'] = file_digest(ref['path'])
+    change_sample(candidate, nonfinite)
+    report = compare_quality(strict, candidate, root=ROOT)
+    assert not report['numerical']['hard_gates_passed']
+    candidate = fixture(tmp_path, 'production')
+    change_sample(candidate, lambda p: p['rows'][1].update(phase='prefill'))
+    report = compare_quality(strict, candidate, root=ROOT)
+    assert report['host_ownership']['status'] == 'failed'
+    assert not report['aligned_schedule']
+
+
+def test_cli_quality_uses_raw_references(tmp_path):
+    import subprocess
+    import sys
+    strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
+    result = subprocess.run([sys.executable, str(ROOT / 'audit/audit.py'), 'perflint', 'quality',
+        '--strict', str(strict), '--candidate', str(candidate), '--root', str(ROOT), '--format', 'json'],
+        cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report['numerical']['hard_gates_passed']
+    assert report['full_profile_contract'] == 'unknown'
+
+
+def test_retained_public_route_quality_evidence_keeps_scope_explicit():
+    evidence = json.loads((ROOT / 'audit/fixtures/perflint/public-quality-gfx1151-20261129.json').read_text())
+    result = evidence['evaluation']
+    assert not evidence['performance_claim']
+    assert result['full_profile_contract'] == 'unknown'
+    assert result['numerical']['hard_gates_passed']
+    for profile, capture in evidence['captures'].items():
+        assert capture['profile'] == profile
+        assert capture['entry_point'] == 'LLM.generate_detailed'
+        assert not capture['timing_eligible']
+        assert capture['work_valid'] and not capture['source_changed_during_capture']
+        assert capture['memory_after_close']['active_allocations'] == 0
+        for sample in capture['samples']:
+            assert len(sample['rows']) == capture['decode_tokens']
+            assert {r['phase'] for r in sample['rows']} == {'prefill', 'decode'}
+            assert all(r['finiteness']['state_finite'] and r['finiteness']['kv_finite'] for r in sample['rows'])

@@ -105,7 +105,10 @@ def run_owner_census(args):
     from .mutations import DiagnosticMutation
 
     no_hooks = getattr(args, "census_no_hooks", False)
+    quality_dir = getattr(args, "census_quality_dir", None)
     mutation = getattr(args, "census_mutation", "none")
+    if quality_dir and (no_hooks or args.profile or args.concurrency != 1):
+        raise ValueError("quality readbacks require c1 owner mode, without --profile or --census-no-hooks")
     if no_hooks and (args.profile or mutation != "none"):
         raise ValueError("--census-no-hooks cannot be combined with profiling or mutations")
     if args.concurrency < 1 or args.prompt_length < 1 or args.decode_tokens < 2 or args.census_repetitions < 1:
@@ -134,8 +137,13 @@ def run_owner_census(args):
         for index in range(args.census_repetitions):
             before = memory_stats()
             windows = PhaseWindows(runner, marker)
+            if quality_dir:
+                from .quality import PublicQualityCapture
+                quality = PublicQualityCapture(runner)
+            else:
+                quality = nullcontext()
             started = time.perf_counter_ns()
-            with DiagnosticMutation(runner, mutation, marker):
+            with DiagnosticMutation(runner, mutation, marker), quality:
                 with nullcontext() if no_hooks else windows:
                     outputs = llm.generate_detailed(prompts, params)
             elapsed = time.perf_counter_ns() - started
@@ -144,6 +152,8 @@ def run_owner_census(args):
                             "generated_token_ids": ids, "repeat_equal": ids == expected,
                             "work": dict(windows.work), "manifests": windows.manifests,
                             "memory_before": before, "memory_after": memory_stats()})
+            if quality_dir:
+                samples[-1]["quality"] = quality.save(quality_dir, index)
         snapshot = adapter.live_loop_snapshot()
         manifest = llm.execution_profile_manifest
         if callable(manifest): manifest = manifest()
@@ -166,9 +176,10 @@ def run_owner_census(args):
             "model": collect_model_identity(model), "quant": args.quant, "profile": profile,
             "variant_manifest": manifest, "entry_point": "LLM.generate_detailed",
             "shape": {"batch_width": args.concurrency, "context_length": args.prompt_length},
-            "decode_tokens": args.decode_tokens, "warmup_runs": 1, "prefix_cache": "off",
+            "decode_tokens": args.decode_tokens, "prompt_token_ids": list(prompt), "warmup_runs": 1, "prefix_cache": "off",
+            "timing_eligible": not bool(quality_dir),
             "instrumented": args.profile or not no_hooks,
-            "collector_mode": "disabled" if no_hooks else "trace" if args.profile else "owner",
+            "collector_mode": "quality" if quality_dir else "disabled" if no_hooks else "trace" if args.profile else "owner",
             "diagnostic_mutation": mutation, "samples": samples, "work_valid": complete,
             "same_schedule_repeat_equal": all(s["repeat_equal"] for s in samples),
             "route_snapshot": snapshot, "memory_after_close": memory_stats(),

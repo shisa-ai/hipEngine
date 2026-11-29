@@ -50,6 +50,9 @@ def emit(payload, args):
             for item in payload.get("unresolved", []): print(f"  Unresolved: {item['path']}: {item['reason']}")
         for check in payload.get("checks", []):
             print(f"  {check['name']}: {check['status']}")
+        if payload.get("numerical"):
+            print(f"  Numerical smoke: {'passed' if payload['numerical']['hard_gates_passed'] else 'failed'}; full profile contract remains {payload['full_profile_contract']}")
+            print(f"  Host ownership: {payload['host_ownership']['status']}; state finiteness: {payload['state_finiteness']}")
         if payload.get("evaluation"):
             print(f"  Independent profile verdict: {payload['evaluation']['decision']['status']}")
         for action in payload.get("next_actions", []): print(f"  Next: {action}")
@@ -87,6 +90,11 @@ def main(argv=None):
     preflight.add_argument("--merge-base", action="store_true")
     preflight.add_argument("--path", action="append", help="explicit changed path instead of Git discovery; repeatable")
     preflight.add_argument("--selected-test", action="append", help="module already selected by a loop; report omissions")
+    quality = sub.add_parser("quality", help="compare raw public-route diagnostic captures with the existing numerical scorer; not a full profile gate")
+    quality.add_argument("--strict", type=Path, required=True)
+    quality.add_argument("--candidate", type=Path, required=True)
+    quality.add_argument("--root", type=Path, default=Path.cwd())
+    quality.add_argument("--scorer-base", default="HEAD")
     evidence = sub.add_parser("evaluate", help="replay raw captures with the existing base-revision profile evaluator; CPU only")
     evidence.add_argument("--packet", type=Path, required=True)
     evidence.add_argument("--root", type=Path, default=Path.cwd())
@@ -125,7 +133,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (diff, preflight, evidence, closeout, traffic, kernels, trace, compare, report, scale, explain):
+    for child in (diff, preflight, quality, evidence, closeout, traffic, kernels, trace, compare, report, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -146,6 +154,9 @@ def main(argv=None):
                 if args.staged:
                     payload["status"] = "partial"
                     payload["unresolved"].append({"path": "<index>", "reason": "changed paths come from the index; dependency mapping reads the current worktree, not staged bytes"})
+        elif args.action == "quality":
+            from .quality_report import compare_quality
+            payload = compare_quality(args.strict, args.candidate, root=args.root, base=args.scorer_base)
         elif args.action in {"evaluate", "closeout"}:
             from .evidence import replay_evaluator
             replay = replay_evaluator(args.packet, root=args.root, base=args.scorer_base) if args.packet else None

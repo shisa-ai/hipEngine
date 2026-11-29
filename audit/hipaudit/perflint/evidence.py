@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 
 # The existing gate's complete local import closure. Package initializers are
 # intentionally empty: importing the candidate's product package is not scoring.
@@ -38,6 +39,26 @@ def _git(root, *args):
     return result.stdout
 
 
+@contextmanager
+def frozen_scorer(root, base):
+    """Stage the existing scorer closure without importing candidate code."""
+    root = Path(root).resolve()
+    revision = _git(root, "rev-parse", "--verify", f"{base}^{{commit}}").decode().strip()
+    blobs = {path: _git(root, "show", f"{revision}:{path}") for path in SCORER_FILES}
+    hashes = {path: hashlib.sha256(data).hexdigest() for path, data in blobs.items()}
+    metadata = {"revision": revision, "files": hashes, "worktree_differences": [
+        path for path in SCORER_FILES if not (root / path).is_file() or file_digest(root / path) != hashes[path]]}
+    with tempfile.TemporaryDirectory(prefix="perflint-scorer-") as directory:
+        frozen = Path(directory)
+        for path, data in blobs.items():
+            target = frozen / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        for package in ("hipengine", "hipengine/benchmark"):
+            (frozen / package / "__init__.py").write_text("")
+        yield frozen, metadata
+
+
 def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
     """Run the existing base-revision gate; stored verdicts are never inputs.
 
@@ -55,10 +76,6 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
         raise ValueError("evaluation packet missing required paths or unsupported schema")
     if packet.get("arithmetic_class") not in {"T0", "T1", "T2", "T3"}:
         raise ValueError("evaluation packet needs arithmetic_class T0/T1/T2/T3")
-    revision = _git(root, "rev-parse", "--verify", f"{base}^{{commit}}").decode().strip()
-    blobs = {path: _git(root, "show", f"{revision}:{path}") for path in SCORER_FILES}
-    scorer = {path: hashlib.sha256(data).hexdigest() for path, data in blobs.items()}
-    drift = [path for path in SCORER_FILES if not (root / path).is_file() or file_digest(root / path) != scorer[path]]
     paths, command_args = {packet_path}, []
     for key in (*REQUIRED, *REPEATED, *OPTIONAL):
         values = packet.get(key, [] if key in REPEATED else None)
@@ -78,7 +95,7 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
                 paths.add((path.parent / logits).resolve())
     missing = [str(p) for p in sorted(paths) if not p.is_file()]
     report = {"schema_version": 1, "kind": "perflint_evaluator_replay", "status": "unavailable",
-              "scorer": {"revision": revision, "files": scorer, "worktree_differences": drift},
+              "scorer": None,
               "packet": str(packet_path), "inputs": [], "evaluation": None,
               "eligible_for_performance_claim": False,
               "limitations": ["Numerical/ownership result applies to supplied captures, not an unbound census.",
@@ -90,14 +107,8 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
         report["elapsed_seconds"] = time.perf_counter() - started
         return report
     before = {str(p): file_digest(p) for p in sorted(paths)}
-    with tempfile.TemporaryDirectory(prefix="perflint-scorer-") as directory:
-        frozen = Path(directory)
-        for path, data in blobs.items():
-            target = frozen / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        for package in ("hipengine", "hipengine/benchmark"):
-            (frozen / package / "__init__.py").write_text("")
+    with frozen_scorer(root, base) as (frozen, metadata):
+        report["scorer"] = metadata
         output = frozen / "evaluation.json"
         command = [sys.executable, "-I", str(frozen / SCORER_FILES[0]), *command_args,
                    "--arithmetic-class", packet["arithmetic_class"], "--output", str(output)]

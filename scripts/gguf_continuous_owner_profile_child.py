@@ -203,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--census", action="store_true", help="capture warmed public prefill/decode owner ranges")
     parser.add_argument("--census-repetitions", type=int, default=3)
+    parser.add_argument("--census-quality-dir", type=Path, help="explicit diagnostic logits/ownership readbacks; never use these runs for timing")
     parser.add_argument("--census-no-hooks", action="store_true", help="time the public route without analysis wrappers or markers")
     parser.add_argument("--census-mutation", choices=("none", "serial_rows", "intermediate_roundtrip", "required_output", "warm_allocation"), default="none", help="isolated diagnostic mutation; never a product performance result")
     parser.add_argument("--execution-profile", choices=("strict", "production", "batch_invariant"), default="production")

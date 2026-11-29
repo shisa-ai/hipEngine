@@ -11,6 +11,8 @@ from .trace import collect_trace
 def assemble(capture, trace_dir, phase):
     if capture.get("kind") != "perflint_owner_capture":
         raise ValueError("expected perflint_owner_capture")
+    if capture.get("collector_mode") == "quality":
+        raise ValueError("quality readbacks cannot be used as a timing census")
     if capture.get("collector_mode") == "disabled":
         raise ValueError("disabled collector capture has no phase work; use an owner/trace capture")
     if phase not in {"prefill", "decode"}: raise ValueError("phase must be prefill or decode")

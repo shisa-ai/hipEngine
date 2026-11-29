@@ -1,0 +1,150 @@
+"""Opt-in public-route logits and ownership probes, never a timing collector.
+
+The first adapter observes c1 greedy GGUF. It records raw ownership facts rather
+than manufacturing the complete device-control telemetry required by the profile
+gate. Missing state or unsupported routes are explicit, not a numerical pass.
+"""
+from __future__ import annotations
+
+import copy
+import json
+from contextlib import AbstractContextManager
+from pathlib import Path
+from types import MethodType, SimpleNamespace
+
+
+def read_logits(owner, row, phase):
+    import numpy as np
+    from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
+    session = row.slot.session
+    vocab = int(session.runner.vocab_size)
+    host = np.empty(vocab, dtype=np.float32)
+    if phase == "prefill" and row.slot.native_compact_prefill:
+        packed = getattr(owner, "_resident_batch_owner", None) or session
+        buffer = packed._verify_logits_buf
+    else:
+        buffer = session._logits_buf
+    if buffer is None or int(buffer.nbytes) < host.nbytes:
+        raise ValueError("public quality probe has no complete c1 logits buffer")
+    copy_device_to_host(host_array_ptr(host), DeviceBuffer(int(buffer.ptr), host.nbytes),
+                        host.nbytes, runtime=session.runtime)
+    return host
+
+
+def probe_row(owner, row, phase, input_token):
+    """Read existing outputs only; do not change sampling or request state."""
+    import numpy as np
+    session = row.slot.session
+    logits = read_logits(owner, row, phase)
+    state = {"logits_finite": bool(np.all(np.isfinite(logits))),
+             "state_finite": None, "kv_finite": None,
+             "kv_layout": session.device_kv_layout_audit(), "checkpoint": None}
+    # The existing checkpoint reader owns FP32 recurrent and token-major
+    # BF16/INT8 state. Do not reinterpret FP16 state or noncontiguous storage.
+    from hipengine.core.dtype import DType
+    from hipengine.runtime.qwen35_gguf_runner import _gguf_device_kv_contiguous_base_row
+    base = _gguf_device_kv_contiguous_base_row(session)
+    state["kv_base_row"] = base
+    if (not session.runner.fp16_recurrent_state
+            and session.kv_storage_dtype == DType.BF16
+            and state["kv_layout"]["storage_layout"] == "uniform"
+            and base is not None and state["kv_layout"]["contiguous_in_backing"]):
+        from dataclasses import replace
+        from hipengine.runtime.qwen35_gguf_runner import _gguf_device_kv_contiguous_cache_view
+        from scripts.gguf_decode_graph_g5 import _capture_checkpoint
+        # The checkpoint helper expects request-relative token-major caches;
+        # production scratch holds shared pool planes. A plain data object
+        # avoids session descriptors backed by shared mutable storage.
+        cfg = session.runner.weights.config
+        row_bytes = int(cfg.head_count_kv) * int(cfg.key_length) * DType.BF16.itemsize
+        def views(caches):
+            return tuple(None if c is None else _gguf_device_kv_contiguous_cache_view(
+                session, c, row_nbytes=row_bytes) for c in caches)
+        view = SimpleNamespace(runner=session.runner, runtime=session.runtime,
+            kv_storage_dtype=session.kv_storage_dtype,
+            _hidden_seed_fp32_populated=getattr(session, "_hidden_seed_fp32_populated", False),
+            scratch=replace(session.scratch, full_key_caches=views(session.scratch.full_key_caches),
+                            full_value_caches=views(session.scratch.full_value_caches)))
+        checkpoint = _capture_checkpoint(view, position=session.position,
+                input_token_id=input_token, predicted_token_id=row.slot.prev_token)
+        state["checkpoint"] = checkpoint
+        linear = checkpoint["linear_states"]
+        kv = checkpoint["kv_states"]
+        state["state_finite"] = all(r[k]["finite"] for r in linear for k in ("conv", "recurrent")) if linear else None
+        state["kv_finite"] = all(r[k]["finite"] for r in kv for k in ("key", "value")) if kv else None
+    return logits, state
+
+
+class PublicQualityCapture(AbstractContextManager):
+    def __init__(self, runner, *, probe=probe_row):
+        self.runner, self.probe = runner, probe
+        self.originals, self.rows, self.logits, self.unavailable = [], [], [], []
+        self.prefilled = set()
+
+    def __enter__(self):
+        try:
+            for name, phase in (("prefill_batch", "prefill"), ("_step_native_rows", "decode")):
+                original = getattr(self.runner, name)
+                had, prior = name in vars(self.runner), vars(self.runner).get(name)
+                def wrapped(owner, item, *args, _original=original, _phase=phase, **kwargs):
+                    rows = ([owner._row(i) for i in item.request_ids] if _phase == "prefill" else list(item))
+                    inputs = [int(r.prompt_ids[-1]) if _phase == "prefill" else int(r.slot.prev_token) for r in rows]
+                    result = _original(item, *args, **kwargs)
+                    if len(rows) != 1:
+                        self.unavailable.append("quality adapter supports one active row; packed rows were not read")
+                        return result
+                    row = rows[0]
+                    if row.slot is not None and (_phase != "prefill" or row.request_id not in self.prefilled):
+                        self._record(owner, row, _phase, inputs[0])
+                        if _phase == "prefill": self.prefilled.add(row.request_id)
+                    return result
+                self.originals.append((name, had, prior))
+                setattr(self.runner, name, MethodType(wrapped, self.runner))
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def _record(self, owner, row, phase, input_token):
+        import numpy as np
+        logits, state = self.probe(owner, row, phase, input_token)
+        slot = row.slot
+        lease_session = getattr(getattr(row, "lease", None), "session", None)
+        allocation = getattr(row, "kv_allocation", None)
+        owners = [row.request_id, slot.request_id, getattr(allocation, "request_id", None)]
+        consistent = (None if None in owners or lease_session is None else
+                      len(set(owners)) == 1 and lease_session is slot.session)
+        self.rows.append({"phase": phase, "request_id": row.request_id,
+            "slot_request_id": slot.request_id, "kv_request_id": owners[-1],
+            "lease_matches_slot": lease_session is slot.session if lease_session is not None else None,
+            "ownership_consistent": consistent, "input_token_id": input_token,
+            "position": int(slot.session.position) - 1, "context_length": int(slot.session.position),
+            "slot_position": int(slot.seq_position), "physical_slot": int(getattr(slot.session, "_resident_slot_index", 0)),
+            "generated_ids": list(slot.generated_ids), "selected_token_id": int(slot.prev_token),
+            "logits_argmax": int(np.argmax(logits)), "state": state,
+            "execution_manifest": copy.deepcopy(getattr(owner, "_last_execution_manifest", {})) if phase == "decode" else None})
+        self.logits.append(logits)
+
+    def __exit__(self, *exc):
+        for name, had, prior in reversed(self.originals):
+            if had: setattr(self.runner, name, prior)
+            else: delattr(self.runner, name)
+        self.originals.clear()
+
+    def save(self, directory, index):
+        import numpy as np
+        from .evidence import file_digest
+        directory = Path(directory).resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        payload = {"schema_version": 1, "kind": "perflint_public_quality", "rows": self.rows,
+                   "unavailable": self.unavailable, "logits": None,
+                   "limitations": ["Host request/slot/KV ownership and live state readbacks, not complete device control telemetry.",
+                                   "Free-running outputs: compare logits only when input-token schedules match.",
+                                   "Explicit synchronization/readbacks make this unsuitable for timing."]}
+        if self.logits:
+            path = directory / f"sample-{index}-logits.npy"
+            np.save(path, np.stack(self.logits))
+            payload["logits"] = {"path": str(path), "sha256": file_digest(path)}
+        path = directory / f"sample-{index}.json"
+        path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        return {"path": str(path), "sha256": file_digest(path)}

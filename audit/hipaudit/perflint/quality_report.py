@@ -1,0 +1,155 @@
+"""Independent numerical smoke for public captures; incomplete contracts stay unknown."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from .evidence import file_digest, frozen_scorer
+
+
+def _load(path, expected=None):
+    path = Path(path).resolve()
+    digest = file_digest(path)
+    if expected and digest != expected:
+        raise ValueError(f"quality input hash mismatch: {path}")
+    return json.loads(path.read_text()), {"path": str(path), "sha256": digest}
+
+
+def _samples(capture, inputs):
+    import numpy as np
+    samples = []
+    for sample in capture["samples"]:
+        ref = sample.get("quality")
+        if not ref: raise ValueError("capture has no public quality references")
+        quality, identity = _load(ref["path"], ref["sha256"])
+        inputs.append(identity)
+        if quality.get("kind") != "perflint_public_quality" or quality.get("schema_version") != 1:
+            raise ValueError("unsupported public quality schema")
+        ref = quality.get("logits")
+        if not ref: raise ValueError("quality sample has no logits")
+        if file_digest(ref["path"]) != ref["sha256"]: raise ValueError("quality logits hash mismatch")
+        inputs.append(ref)
+        logits = np.load(ref["path"], allow_pickle=False)
+        if logits.ndim != 2 or logits.shape[0] != len(quality["rows"]):
+            raise ValueError("quality rows do not align with logits")
+        if len(quality["rows"]) != capture["decode_tokens"]:
+            raise ValueError("quality readbacks do not cover requested outputs")
+        samples.append((quality, logits))
+    if not samples: raise ValueError("quality capture needs samples")
+    return samples
+
+
+def _schedule(sample):
+    return [(r["phase"], r["input_token_id"], r["position"], r["context_length"]) for r in sample[0]["rows"]]
+
+
+def _repeat_exact(samples):
+    import numpy as np
+    if len(samples) < 2:
+        return None
+    return all(_schedule(samples[0]) == _schedule(s) and np.array_equal(samples[0][1], s[1])
+               for s in samples[1:])
+
+
+def _state_finiteness(samples):
+    finite = [r["state"].get(k) for q, _ in samples for r in q["rows"] for k in ("state_finite", "kv_finite")]
+    return "failed" if False in finite else "unknown" if not finite or any(v is not True for v in finite) else "passed"
+
+
+def _ownership(samples, capture):
+    failures, unknown = [], []
+    for index, ((quality, logits), sample) in enumerate(zip(samples, capture["samples"], strict=True)):
+        rows = quality["rows"]
+        ids = [r["selected_token_id"] for r in rows]
+        if sample["generated_token_ids"] != [ids]: failures.append(f"sample {index}: published outputs differ from captured outputs")
+        if len({r.get("request_id") for r in rows}) != 1 or len({r.get("physical_slot") for r in rows}) != 1:
+            failures.append(f"sample {index}: c1 request or slot changed during generation")
+        for step, row in enumerate(rows):
+            if row["phase"] != ("prefill" if step == 0 else "decode"):
+                failures.append(f"sample {index} row {step}: phase does not match public schedule")
+            owners = [row.get(k) for k in ("request_id", "slot_request_id", "kv_request_id")]
+            if None in owners or row.get("lease_matches_slot") is None:
+                unknown.append(f"sample {index} row {step}: missing owner")
+            elif len(set(owners)) != 1 or row["lease_matches_slot"] is not True:
+                failures.append(f"sample {index} row {step}: request/slot/KV owner mismatch")
+            position = len(capture["prompt_token_ids"]) - 1 + step
+            expected_input = capture["prompt_token_ids"][-1] if step == 0 else ids[step-1]
+            if (row["position"] != position or row["context_length"] != position+1
+                    or row["slot_position"] != position+1 or row["input_token_id"] != expected_input
+                    or row["generated_ids"] != ids[:step+1]):
+                failures.append(f"sample {index} row {step}: public schedule mismatch")
+            # This adapter is greedy only; this is output-buffer verification,
+            # not a cross-profile generated-token equality gate.
+            if int(logits[step].argmax()) != row["selected_token_id"]:
+                failures.append(f"sample {index} row {step}: logits buffer does not explain sampled token")
+        unknown.extend(quality.get("unavailable", []))
+    return {"status": "failed" if failures else "unknown" if unknown else "passed", "failures": failures, "unknown": unknown}
+
+
+def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
+    """Use existing committed numerical thresholds on exactly aligned inputs.
+
+    This is intentionally not a substitute for replay_evaluator: the c1 probe
+    does not observe all device-control, isolation, or task-quality contracts.
+    """
+    import numpy as np
+    strict, si = _load(strict_path)
+    candidate, ci = _load(candidate_path)
+    inputs = [si, ci]
+    for capture in (strict, candidate):
+        if capture.get("kind") != "perflint_owner_capture" or capture.get("collector_mode") != "quality":
+            raise ValueError("expected an explicit public quality capture")
+    if strict["profile"] != "strict": raise ValueError("reference capture must use strict profile")
+    reference, samples = _samples(strict, inputs), _samples(candidate, inputs)
+    reasons = []
+    for key in ("model", "quant", "shape", "decode_tokens", "prompt_token_ids", "entry_point", "environment", "diagnostic_mutation"):
+        if strict.get(key) is None or strict.get(key) != candidate.get(key): reasons.append(f"{key} differs or is unknown")
+    for capture in (strict, candidate):
+        if capture.get("work_valid") is not True or capture.get("source_changed_during_capture") is not False:
+            reasons.append(f"{capture['run_id']}: incomplete work or unstable source")
+    aligned = _schedule(reference[0]) == _schedule(samples[0]) and not reasons
+    report = {"schema_version": 1, "kind": "perflint_public_quality_comparison", "status": "partial",
+        "strict_run_id": strict["run_id"], "candidate_run_id": candidate["run_id"],
+        "aligned_schedule": aligned, "reasons": reasons, "numerical": None, "scorer": None,
+        "host_ownership": _ownership(samples, candidate), "strict_host_ownership": _ownership(reference, strict),
+        "repeat_logits_exact": _repeat_exact(samples),
+        "strict_repeat_logits_exact": _repeat_exact(reference),
+        "full_profile_contract": "unknown", "eligible_for_performance_claim": False,
+        "inputs": inputs,
+        "limitations": ["Short public-route numerical smoke, not the complete profile gate or task suite.",
+            "Device ownership/transactions, neighbor isolation and task quality remain outside this adapter.",
+            "Free-running schedules are compared only when every captured input token/position agrees."]}
+    report["state_finiteness"] = _state_finiteness(samples)
+    report["strict_state_finiteness"] = _state_finiteness(reference)
+    if aligned:
+        rows = [{"scenario_id": "public-c1", "scenario_step": i, "request_id": "request", "teacher_step": i,
+                 "category": "public_smoke", "shape": r["phase"],
+                 "transition": "prefill_to_c1" if i == 0 else "steady",
+                 "teacher_token_id": r["selected_token_id"]} for i, r in enumerate(reference[0][0]["rows"])]
+        with frozen_scorer(root, base) as (frozen, scorer):
+            report["scorer"] = scorer
+            (frozen / "rows.json").write_text(json.dumps(rows))
+            np.save(frozen / "strict.npy", reference[0][1]); np.save(frozen / "candidate.npy", samples[0][1])
+            # Only the adapter invocation is new; all metrics and thresholds
+            # come from the existing frozen profile evaluator.
+            script = frozen / "smoke.py"
+            script.write_text('import sys,json,numpy as np\nfrom pathlib import Path\nsys.path.insert(0,str(Path(__file__).parent))\n'
+                'from hipengine.benchmark.execution_profiles import RowDescriptor,compare_profile_logits\n'
+                'rows=[RowDescriptor(**r) for r in json.loads(Path("rows.json").read_text())]\n'
+                'result=compare_profile_logits(np.load("strict.npy"),np.load("candidate.npy"),rows)\n'
+                'Path("result.json").write_text(json.dumps(result,allow_nan=False))\n')
+            try:
+                result = subprocess.run([sys.executable, "-I", str(script)], cwd=frozen, capture_output=True, text=True,
+                    timeout=120, env={k:v for k,v in os.environ.items() if not k.startswith("PYTHON")})
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("frozen numerical smoke exceeded replay timeout") from exc
+            if result.returncode: raise ValueError("frozen numerical smoke failed: " + result.stderr[-2000:])
+            report["numerical"] = json.loads((frozen / "result.json").read_text())
+    elif not reasons:
+        report["reasons"].append("free-running input schedules diverged; collect teacher-forced evidence instead")
+    if any(file_digest(r["path"]) != r["sha256"] for r in inputs):
+        raise ValueError("quality input hash changed during comparison")
+    return report

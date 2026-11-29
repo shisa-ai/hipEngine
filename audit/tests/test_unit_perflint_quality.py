@@ -1,0 +1,121 @@
+"""Public quality probes are analysis-only, and restore owner methods on failure."""
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from audit.hipaudit.perflint.quality import PublicQualityCapture, read_logits
+
+
+def owner_fixture():
+    session = NS(position=2, _resident_slot_index=0)
+    row = NS(request_id=7, prompt_ids=(1, 2), row_index=0,
+             lease=NS(session=session), kv_allocation=NS(request_id=7),
+             slot=NS(request_id=7, session=session, generated_ids=[3], prev_token=3,
+                     seq_position=2, native_compact_prefill=False))
+    class Owner:
+        _rows = {7: row}
+        _last_execution_manifest = {"mode": "native_c1_eager"}
+        def prefill_batch(self, work, **kwargs): pass
+        def _step_native_rows(self, rows, **kwargs):
+            session.position += 1
+            row.slot.seq_position += 1
+            row.slot.generated_ids.append(4)
+            row.slot.prev_token = 4
+        def _row(self, request): return self._rows[request]
+    return Owner(), row
+
+
+def test_public_hooks_capture_actual_inputs_without_changing_tokens():
+    owner, row = owner_fixture()
+    seen = []
+    def probe(owner, row, phase, input_token):
+        seen.append((phase, input_token, row.slot.session.position))
+        return np.array([0, 1, 2, 3, 4], dtype=np.float32), {"finite": True}
+    with PublicQualityCapture(owner, probe=probe) as capture:
+        owner.prefill_batch(NS(request_ids=(7,)), commit=True)
+        owner._step_native_rows([row], work=NS(request_ids=(7,)))
+    assert seen == [("prefill", 2, 2), ("decode", 3, 3)]
+    assert row.slot.generated_ids == [3, 4]
+    assert [r["ownership_consistent"] for r in capture.rows] == [True, True]
+    assert not vars(owner)
+
+
+def test_exception_restores_methods_and_unknown_ownership_is_not_pass():
+    owner, row = owner_fixture()
+    row.kv_allocation = None
+    def probe(*args): return np.array([1.], dtype=np.float32), {"finite": True}
+    with pytest.raises(RuntimeError, match="stop"):
+        with PublicQualityCapture(owner, probe=probe) as capture:
+            owner.prefill_batch(NS(request_ids=(7,)), commit=True)
+            raise RuntimeError("stop")
+    assert capture.rows[0]["ownership_consistent"] is None
+    assert not vars(owner)
+
+
+def test_wrong_request_owner_is_observed_not_normalized_away():
+    owner, row = owner_fixture()
+    row.slot.request_id = 8
+    with PublicQualityCapture(owner, probe=lambda *a: (np.array([1.]), {"finite": True})) as capture:
+        owner.prefill_batch(NS(request_ids=(7,)), commit=True)
+    assert capture.rows[0]["ownership_consistent"] is False
+    assert capture.rows[0]["slot_request_id"] == 8
+
+
+def test_incomplete_prefill_and_unsupported_width_are_not_invented():
+    owner, row = owner_fixture()
+    row.slot = None
+    with PublicQualityCapture(owner, probe=lambda *a: pytest.fail("not ready")) as capture:
+        owner.prefill_batch(NS(request_ids=(7,)), commit=True)
+    assert not capture.rows
+    owner, row = owner_fixture()
+    with PublicQualityCapture(owner) as capture:
+        owner._step_native_rows([row, row])
+    assert capture.unavailable and not capture.rows
+
+
+def test_prefill_logits_use_actual_packed_buffer_and_decode_uses_scalar(monkeypatch):
+    from hipengine.core import memory
+    owner, row = owner_fixture()
+    row.slot.session.runner = NS(vocab_size=3)
+    row.slot.session.runtime = object()
+    row.slot.session._logits_buf = NS(ptr=100, nbytes=12)
+    owner._resident_batch_owner = NS(_verify_logits_buf=NS(ptr=200, nbytes=12))
+    row.slot.native_compact_prefill = True
+    copied = []
+    monkeypatch.setattr(memory, "copy_device_to_host", lambda dst, src, size, **kw: copied.append((src.ptr, size)))
+    assert read_logits(owner, row, "prefill").shape == (3,)
+    assert read_logits(owner, row, "decode").shape == (3,)
+    assert copied == [(200, 12), (100, 12)]
+
+
+def test_checkpoint_reads_request_relative_pages_without_rebinding_live_session(monkeypatch):
+    from dataclasses import make_dataclass
+    from hipengine.core.dtype import DType
+    from hipengine.runtime import qwen35_gguf_runner as runtime
+    from scripts import gguf_decode_graph_g5 as g5
+    from audit.hipaudit.perflint import quality
+    owner, row = owner_fixture()
+    # Exercise the real descriptor: shallow copies share its backing store.
+    session = object.__new__(runtime.Qwen35GGUFResidentSession)
+    row.slot.session = session
+    session._position = 2
+    session.runner = NS(fp16_recurrent_state=False, weights=NS(config=NS(head_count_kv=1, key_length=2)))
+    session.runtime = object()
+    session.kv_storage_dtype = DType.BF16
+    session.device_kv_layout_audit = lambda: {"storage_layout": "uniform", "contiguous_in_backing": True}
+    Scratch = make_dataclass("Scratch", ["full_key_caches", "full_value_caches"])
+    session.scratch = Scratch((NS(ptr=100, nbytes=8192),), (NS(ptr=200, nbytes=8192),))
+    original = session.scratch
+    monkeypatch.setattr(quality, "read_logits", lambda *a: np.array([1.]))
+    monkeypatch.setattr(runtime, "_gguf_device_kv_contiguous_base_row", lambda s: 256)
+    monkeypatch.setattr(runtime, "_gguf_device_kv_contiguous_cache_view",
+                        lambda s, c, row_nbytes: NS(ptr=c.ptr+256*row_nbytes, nbytes=c.nbytes-256*row_nbytes))
+    def checkpoint(view, **kwargs):
+        assert view is not session and view.scratch.full_key_caches[0].ptr == 1124
+        assert session.scratch is original
+        return {"linear_states": [{"conv": {"finite": True}, "recurrent": {"finite": True}}],
+                "kv_states": [{"key": {"finite": True}, "value": {"finite": True}}]}
+    monkeypatch.setattr(g5, "_capture_checkpoint", checkpoint)
+    _, state = quality.probe_row(owner, row, "decode", 3)
+    assert state["kv_finite"] is state["state_finite"] is True

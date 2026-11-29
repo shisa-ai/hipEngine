@@ -102,6 +102,30 @@ limits on claims, not restrictions on running a candidate. A frozen scorer also
 assumes a trusted base revision and Python environment; it is not a sandbox for
 untrusted code.
 
+## Capture public-route numerical diagnostics
+
+Add `--census-quality-dir /tmp/quality` to an explicit c1 capture to save full
+logits and host request/slot/KV ownership facts after each public prefill/decode
+step. Capture strict and production separately, with different output directories:
+
+```bash
+python3 audit/audit.py perflint quality --strict /tmp/strict-capture.json \
+  --candidate /tmp/production-capture.json --scorer-base HEAD --output /tmp/quality.json
+```
+
+`quality` checks raw input hashes and replays the committed evaluator's numerical
+smoke on aligned input-token schedules. It reports repeated-logit equality,
+observed host ownership and live-state finiteness separately. Diverged
+free-running schedules are not compared. Request-relative checkpoint reads
+support contiguous uniform BF16 KV and FP32 recurrent state; other state formats
+remain unknown. This does not supply device transaction telemetry, neighbor
+isolation, or the full task suite, and cannot certify the full profile contract.
+
+These readbacks add synchronization and copies. They cannot be combined with
+`--profile`, `--census-no-hooks`, or wider batches, and `report` refuses to use
+them as timing evidence. Only the explicit analysis invocation installs hooks;
+ordinary product inference has no audit dependency.
+
 ## Capture a real route
 
 Use the host's existing ROCm environment. No download is performed. The driver
