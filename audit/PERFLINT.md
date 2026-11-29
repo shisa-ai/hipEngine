@@ -292,9 +292,15 @@ malformed packet exits `2`. Missing raw data remains unavailable. Supplied task
 verdicts and expected controls still require independent provenance review.
 
 A matching variant manifest does not bind separate quality captures to a census's
-model data, source/build, shape or actual route. Full-profile binding remains
-unimplemented, so closeout keeps measured-best eligibility false. Public
-numerical diagnostics have a narrower provenance binding, described below. Selected tests alone are not proof they ran; attach the raw
+model data, source/build, shape or actual route. With census-bound public
+diagnostics, `profile_public_schedule_match` compares candidate and repeat
+capture schedules one-to-one using exact request IDs, input tokens, positions
+and context lengths. `evaluation_provenance_association` additionally requires
+the evaluated profile/manifest and producer source, builds, model fingerprint
+and entry point to match. These checks associate recorded inputs; they do not
+establish complete observed controls, isolation or task quality. Full-profile
+coverage remains unknown, so closeout keeps measured-best eligibility false.
+Public numerical diagnostics have a narrower provenance binding, described below. Selected tests alone are not proof they ran; attach the raw
 execution receipt separately. These are
 limits on claims, not restrictions on running a candidate. A frozen scorer also
 assumes a trusted base revision and Python environment; it is not a sandbox for
@@ -344,6 +350,15 @@ It does not establish that every layer was observed, validate all page ownership
 or replace transaction checks. The hook is restored on normal and exceptional
 exit. `audit/fixtures/perflint/integrated-public-gfx1151-20261129.json` records a
 real public-route validation of these diagnostics and its remaining unknowns.
+
+Diagnostic capture also records calls to the owner's `note_execution_commit`
+boundary, including return and exception outcomes. `commit_event_consistency`
+checks recorded request IDs and event order. An absent hook or empty event
+stream remains unknown, not a complete transaction pass. The validated
+`native_c1_eager` autoregressive route does not call this boundary; its production
+caller is the MTP adapter. Scheduler append and publication checks cover separate
+host boundaries. `audit/fixtures/perflint/public-commit-boundaries.json` retains
+a hash-linked real public-run example and its CPU-replayable observations.
 
 These readbacks add synchronization and copies. They cannot be combined with
 `--profile`, `--census-no-hooks`, or wider batches, and `report` refuses to use
