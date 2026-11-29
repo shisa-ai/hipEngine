@@ -160,6 +160,33 @@ Performance findings stay advisory; only test failures or tool errors fail the
 job. Release validation in `publish.yml` is unchanged. This does not configure
 branch-protection requirements or prove the workflow ran on GitHub.
 
+## Replay retained c1 numerical trajectories
+
+`scripts/execution_profile_gguf_c1_route_gate.py` saves raw strict and repeated
+candidate trajectories by default in a unique directory beside its `--json`
+output. The result's `raw_trajectories` field records that directory, prompt
+labels, and hashes of the NPZ files containing FP32 logits and selected token IDs.
+Keep those files with the JSON; copying the JSON alone does not preserve the inputs.
+The directory reference is absolute; update it when moving the artifact bundle.
+
+```bash
+.venv/bin/python audit/audit.py perflint trajectory-replay \
+  --input /tmp/c1-gate.json --candidate router_f32w_coop_persistent \
+  --scorer-base HEAD --output /tmp/c1-replay.json
+```
+
+This CPU-only adapter checks file hashes and runs the existing numerical scorer
+from the committed revision. Stored numerical verdicts are ignored. Input
+adaptation and exact repeat comparison run locally, not in the frozen scorer.
+Default text output shows numerical and repeat results separately. Exit `0`
+means analysis completed, even if a check failed; malformed inputs exit `2`.
+
+This is numerical-only evidence. It does not independently validate producer
+identity, actual route engagement, ownership, state-repeat summaries, task
+quality, or association with a timing census. It never marks a measured best.
+A producer run with `--limit` remains a screening run even when replay passes.
+Use the full profile interface below for its separate capture contracts.
+
 ## Replay correctness evidence and generate closeout
 
 `evaluate` runs the existing `scripts/execution_profile_gate.py` from a committed
