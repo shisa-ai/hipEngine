@@ -193,6 +193,7 @@ class PublicQualityCapture(AbstractContextManager):
         slot = row.slot
         lease_session = getattr(getattr(row, "lease", None), "session", None)
         allocation = getattr(row, "kv_allocation", None)
+        physical_slot = getattr(slot.session, "_resident_slot_index", None)
         owners = [row.request_id, slot.request_id, getattr(allocation, "request_id", None)]
         consistent = (None if None in owners or lease_session is None else
                       len(set(owners)) == 1 and lease_session is slot.session)
@@ -202,7 +203,7 @@ class PublicQualityCapture(AbstractContextManager):
             "ownership_consistent": consistent, "input_token_id": input_token,
             "execution_state": capture_execution_state(owner),
             "position": int(slot.session.position) - 1, "context_length": int(slot.session.position),
-            "slot_position": int(slot.seq_position), "physical_slot": int(getattr(slot.session, "_resident_slot_index", 0)),
+            "slot_position": int(slot.seq_position), "physical_slot": int(physical_slot) if physical_slot is not None else None,
             "generated_ids": list(slot.generated_ids), "selected_token_id": int(slot.prev_token),
             "logits_argmax": int(np.argmax(logits)), "state": state,
             "execution_manifest": copy.deepcopy(getattr(owner, "_last_execution_manifest", {})) if phase == "decode" else None})

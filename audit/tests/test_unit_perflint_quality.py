@@ -26,6 +26,17 @@ def owner_fixture():
     return Owner(), row
 
 
+def test_missing_physical_slot_is_not_invented_as_zero():
+    owner, row = owner_fixture()
+    del row.slot.session._resident_slot_index
+    capture = PublicQualityCapture(owner, probe=lambda *args: (np.array([1., 2.]), {}))
+    capture._record(owner, row, 'prefill', 2)
+    assert capture.rows[0]['physical_slot'] is None
+    row.slot.session._resident_slot_index = 0
+    capture._record(owner, row, 'prefill', 2)
+    assert capture.rows[1]['physical_slot'] == 0
+
+
 def test_execution_state_preserves_absent_empty_and_actual_owners():
     from audit.hipaudit.perflint.quality import capture_execution_state
     owner = NS()
