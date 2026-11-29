@@ -20,4 +20,5 @@ def test_actual_arguments_return_and_failure(monkeypatch):
     assert module.qwen35_write_paged_kv_mixed_value_bf16_spans is write
     assert [r['status'] for r in records] == ['submitted', 'raised']
     assert records[0]['key_cache_ptr'] == 3
-    assert records[0]['spans'] == {'observed': 'actual'}
+    assert records[0]['spans']['observed'] == 'actual'
+    assert records[0]['spans']['observation_point'] == 'before_kv_write_wrapper'

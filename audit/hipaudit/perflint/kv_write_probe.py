@@ -26,8 +26,11 @@ def capture_kv_writes(module, *, read):
         values = bound.arguments
         record = {key: values[key] for key in
                   ('key_cache_ptr', 'value_cache_ptr', 'block_size', 'num_kv_heads', 'head_dim', 'stream')}
-        record.update(wrapper=name, ordinal=len(records), status='entered',
-                      spans=capture_spans(values['spans'], read=read))
+        spans = capture_spans(values['spans'], read=read)
+        spans['observation_point'] = 'before_kv_write_wrapper'
+        spans['limitations'] = ['Actual wrapper input snapshot; submission does not prove device completion.',
+                               'Other write variants and graph replay are not covered by this hook.']
+        record.update(wrapper=name, ordinal=len(records), status='entered', spans=spans)
         records.append(record)
         try:
             result = original(*args, **kwargs)
