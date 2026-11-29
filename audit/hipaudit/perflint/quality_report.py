@@ -142,6 +142,26 @@ def _scheduler_events(samples, capture):
             'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
 
 
+def _containment(samples):
+    failures, unknown = [], []
+    for index, (quality, _) in enumerate(samples):
+        for step, row in enumerate(quality['rows']):
+            fields = row.get('execution_state', {}).get('fields', {})
+            label = f'sample {index} row {step}'
+            for name in ('stepped_request_ids', 'completed_prefill_request_ids', 'committed_request_ids'):
+                ids = fields.get(name)
+                if ids is None:
+                    unknown.append(label + ': ' + name + ' unavailable')
+                    continue
+                if any(request != row['request_id'] for request in ids):
+                    failures.append(label + ': foreign request in ' + name)
+                required = name == 'stepped_request_ids' or (name == 'completed_prefill_request_ids' and row['phase'] == 'prefill')
+                if required and row['request_id'] not in ids:
+                    failures.append(label + ': active request missing from ' + name)
+    return {'status': 'failed' if failures else 'unknown' if unknown or not samples else 'passed',
+            'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
+
+
 def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
     """Use existing committed numerical thresholds on exactly aligned inputs.
 
@@ -168,6 +188,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
         "strict_run_id": strict["run_id"], "candidate_run_id": candidate["run_id"],
         "aligned_schedule": aligned, "reasons": reasons, "numerical": None, "scorer": None,
         "host_ownership": _ownership(samples, candidate), "strict_host_ownership": _ownership(reference, strict),
+        "containment_consistency": _containment(samples),
         "publication_consistency": _publications(samples, candidate),
         "scheduler_event_consistency": _scheduler_events(samples, candidate),
         "repeat_logits_exact": _repeat_exact(samples),

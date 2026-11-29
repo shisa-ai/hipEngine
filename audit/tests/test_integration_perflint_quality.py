@@ -93,6 +93,21 @@ def test_scheduler_events_check_publication_and_completion():
     assert _scheduler_events(samples, capture)['status'] == 'failed'
 
 
+def test_containment_preserves_unknown_and_detects_foreign_request():
+    from audit.hipaudit.perflint.quality_report import _containment
+    row = {'request_id': 7, 'phase': 'prefill'}
+    samples = [({'rows': [row]}, None)]
+    assert _containment(samples)['status'] == 'unknown'
+    fields = {'stepped_request_ids': [7], 'completed_prefill_request_ids': [7],
+              'committed_request_ids': []}
+    row['execution_state'] = {'fields': fields}
+    assert _containment(samples)['status'] == 'passed'
+    fields['stepped_request_ids'] = [8]
+    assert _containment(samples)['status'] == 'failed'
+    fields['stepped_request_ids'] = []
+    assert _containment(samples)['status'] == 'failed'
+
+
 def test_repeat_comparison_requires_the_same_schedule():
     from audit.hipaudit.perflint.quality_report import _repeat_exact
     row = {'phase': 'decode', 'input_token_id': 2, 'position': 1, 'context_length': 2}
