@@ -49,6 +49,15 @@ def test_persisted_structured_replay_corpus():
     assert any('not automatically observed' in text for text in dataflow['limitations'])
 
 
+def test_persisted_experiment_replay_corpus():
+    from audit.hipaudit.perflint.replay import replay_corpus
+    path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/experiment-replay.json'
+    result = replay_corpus(path)
+    assert result['status'] == 'passed'
+    assert result['summary'] == dict(cases=3, true_positives=1, false_positives=0, false_negatives=0)
+    assert all(case['limitations'] for case in result['cases'])
+
+
 def test_known_replay_corpus():
     path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/replay.json'
     corpus = json.loads(path.read_text())
