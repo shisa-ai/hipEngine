@@ -2,6 +2,9 @@
   "schema_version": 1,
   "scope": "Known synthetic source fixtures, not unseen agent tasks",
   "cases": [
+    {"id":"pack-bad","expected":["PERF010"],"source":"from hipengine.quant.gguf_x8 import repack_gguf_q4_k_x8 as pack\ndef decode(rows, weights):\n for row in rows:\n  pack(weights)\n"},
+    {"id":"pack-repair","expected":[],"source":"def decode(rows, packed):\n for row in rows:\n  use(packed)\n"},
+    {"id":"pack-cold-control","expected":[],"source":"from hipengine.quant.gguf_x8 import repack_gguf_q4_k_x8 as pack\ndef prepare(weights):\n for weight in weights:\n  pack(weight)\n"},
     {"id":"serial-bad","expected":["PERF003"],"source":"from hipengine.runtime.gguf_linear import launch_gguf_linear as gemv\ndef decode(rows):\n for row in rows:\n  gemv(row)\n"},
     {"id":"serial-repair","expected":[],"source":"from hipengine.runtime.gguf_linear import launch_gguf_linear as gemv\ndef decode(rows):\n gemv(rows)\n"},
     {"id":"publication-control","expected":[],"source":"def publish(rows):\n for row in rows:\n  print(row)\n"},
