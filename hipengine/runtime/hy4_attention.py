@@ -43,6 +43,24 @@ def _pinned_stage(runtime, name: str, nbytes: int):
         return buf[:nbytes], buf.__array_interface__["data"][0], nbytes
 
 
+_SCORE_QUERY_ROWS = 64
+
+
+def _score_rectangles(tokens, seq, pos0, ring_rows):
+    """Yield (first query, query count, key prefix) for the score product."""
+    end = pos0 + tokens
+    # Too few queries or too much prior context: the work saved is small.
+    # After a ring wraps, its physical rows are no longer a chronological prefix.
+    if tokens < 2 * _SCORE_QUERY_ROWS or pos0 > tokens or seq != end or (ring_rows and end > ring_rows):
+        yield 0, tokens, seq
+        return
+    for start in range(0, tokens, _SCORE_QUERY_ROWS):
+        stop = min(start + _SCORE_QUERY_ROWS, tokens)
+        # Round up for rocBLAS. The row mask still decides which keys are visible.
+        prefix = min(seq, (pos0 + stop + 31) // 32 * 32)
+        yield start, stop - start, prefix
+
+
 def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, head_dim, kv_rank,
                       seq, pos0, window, ring_rows, scale, *, runtime=None, library=None):
     """Score, normalize and aggregate one chunk with every operand on the device.
@@ -60,14 +78,16 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
             trans_a=True, batch=heads,
         )
     else:
-        # C[h] = K^T Q[h]^T: column-major [seq, tokens] == row-major [tokens, seq].
-        blas.sgemm_strided_batched(
-            keys, query, scores,
-            m=seq, n=tokens, k=head_dim,
-            lda=head_dim, ldb=heads * head_dim, ldc=seq,
-            stride_a=0, stride_b=head_dim, stride_c=tokens * seq,
-            batch=heads, trans_a=True, trans_b=False,
-        )
+        # Tile only the output rectangle, not the dot-product reduction. Keep
+        # the full score strides: the softmax overwrites skipped future keys.
+        for start, count, prefix in _score_rectangles(tokens, seq, pos0, ring_rows):
+            blas.sgemm_strided_batched(
+                keys, query + start * heads * head_dim * 4, scores + start * seq * 4,
+                m=prefix, n=count, k=head_dim,
+                lda=head_dim, ldb=heads * head_dim, ldc=seq,
+                stride_a=0, stride_b=head_dim, stride_c=tokens * seq,
+                batch=heads, trans_a=True, trans_b=False,
+            )
     hy4_sink_softmax_rows(scores, sinks, tokens, heads, seq, pos0, window, ring_rows, scale,
                           runtime=runtime, library=library)
     if tokens == 1:

@@ -1,3 +1,5 @@
+- **2026-11-29** — Skipping future Hy4 attention scores raised ZBook p512 prefill from 136–139 to 144–147 tok/s. The matched ratio against llama.cpp rose 5.6–6.0%; all 1,248 full-logit rows matched the previous build bit for bit. [Timings and correctness checks](results/2026-11-29-gfx1151-hy4-causal-scores.json).
+
 - **2026-11-29** — Accumulating Hy4 routed Q4_K projections over whole superblocks raised ZBook p512 prefill from 120–123 to 136–139 tok/s. The matched ratio against llama.cpp rose by 12.9–13.0% across two runs, with all 24 continuations matching. [Performance, accuracy and task checks](results/2026-11-29-gfx1151-hy4-expert-superblock.json).
 
 - **2026-11-28** — Staging each wide dense projection's inputs once raised Hy4 prefill from 112–114 to 120–123 tok/s on the ZBook p512 suite. The matched speed ratio rose 7.3%; all 680 teacher-forced rows were bit-identical to the previous build. [Both runs and GPU timings](results/2026-11-28-gfx1151-hy4-staged-dense.json).

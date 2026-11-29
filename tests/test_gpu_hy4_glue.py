@@ -396,7 +396,8 @@ def test_sink_softmax_rows_matches_reference(pos0, tokens, window, rows):
 
 # ---------------------------------------------------- strided attention
 
-def test_strided_batched_attention_matches_reference():
+@pytest.mark.parametrize("tokens,pos0,ring", [(9, 141, 0), (128, 0, 128), (193, 11, 0), (129, 150, 256)])
+def test_strided_batched_attention_matches_reference(tokens, pos0, ring):
     """The rocBLAS strided call reads token-major queries and writes token-major values."""
     from hipengine.kernels.cpu_reference.hy4 import mla_attend
     from hipengine.runtime.hy4_attention import strided_attention
@@ -405,13 +406,16 @@ def test_strided_batched_attention_matches_reference():
 
     runtime = get_hip_runtime()
     rng = _rng()
-    tokens, heads, head_dim, kv_rank, seq = 9, 8, 128, 96, 150
+    heads, head_dim, kv_rank = 8, 128, 96
+    end = pos0 + tokens
+    seq = min(end, ring) if ring else end
     query = rng.standard_normal((tokens, heads, head_dim), dtype=np.float32)
     keys = rng.standard_normal((seq, head_dim), dtype=np.float32)
     sinks = rng.standard_normal(heads).astype(np.float32)
     scale = float(np.float32(1 / np.sqrt(head_dim)))
-    pos0 = seq - tokens
-    scores = np.empty((heads, tokens, seq), np.float32)
+    # Skipped future scores are uninitialized in production. Poison them to
+    # prove the mask excludes them before normalization and value aggregation.
+    scores = np.full((heads, tokens, seq), np.nan, np.float32)
     values = np.empty((tokens, heads, kv_rank), np.float32)
     query_ptr, _ = _upload(query, runtime)
     keys_ptr, _ = _upload(keys, runtime)
@@ -419,11 +423,15 @@ def test_strided_batched_attention_matches_reference():
     scores_ptr, _ = _upload(scores, runtime)
     values_ptr, _ = _upload(values, runtime)
     strided_attention(get_rocblas(), query_ptr, keys_ptr, scores_ptr, values_ptr, sinks_ptr,
-                      tokens, heads, head_dim, kv_rank, seq, pos0, 0, 0, scale, runtime=runtime)
+                      tokens, heads, head_dim, kv_rank, seq, pos0, ring, ring, scale, runtime=runtime)
     actual = _download(values_ptr, values.shape, np.float32, runtime)
-    positions = np.arange(pos0, pos0 + tokens)
-    for j, pos in enumerate(positions):
-        active = keys[:pos + 1]
+    probabilities = _download(scores_ptr, scores.shape, np.float32, runtime)
+    physical = np.arange(seq)
+    absolute = end - 1 - (end - 1 - physical) % ring if ring and end > ring else physical
+    for j, pos in enumerate(range(pos0, end)):
+        valid = (absolute <= pos) & ((pos - absolute < ring) if ring else True)
+        assert np.isfinite(probabilities[:, j]).all() and not probabilities[:, j, ~valid].any()
+        active = keys[valid]
         expected = mla_attend(query[j], active, active[:, :kv_rank], sinks, np.float32(scale))
         np.testing.assert_allclose(actual[j], expected, rtol=3e-5, atol=3e-5)
     _release(runtime, query_ptr, keys_ptr, sinks_ptr, scores_ptr, values_ptr)
