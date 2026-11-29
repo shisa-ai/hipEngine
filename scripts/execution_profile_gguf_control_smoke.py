@@ -353,6 +353,15 @@ def _write_fixture(
 def _write_capture_provenance(output_dir, *, source_before, source_after,
                               model, builds, backend, target_arch, capture_paths):
     # This receipt describes smoke inputs, not full observed control coverage.
+    captures = []
+    for path in capture_paths:
+        raw = path.read_bytes()
+        capture = json.loads(raw)
+        logits_path = (path.parent / capture["logits_path"]).resolve()
+        captures.append({"path": str(path.resolve()),
+                         "sha256": hashlib.sha256(raw).hexdigest(),
+                         "logits": {"path": str(logits_path),
+                                    "sha256": _sha256_file(logits_path)}})
     receipt = {
         "schema_version": 1, "kind": "execution_profile_capture_provenance",
         "source": source_before, "source_after": source_after,
@@ -362,8 +371,7 @@ def _write_capture_provenance(output_dir, *, source_before, source_after,
         "entry_point": "Qwen35GGUFResidentSession",
         "coverage": {"controls": "schedule_derived", "task_quality": "smoke_only",
                      "full_profile_contract": "unknown"},
-        "captures": [{"path": str(path.resolve()), "sha256": _sha256_file(path)}
-                     for path in capture_paths],
+        "captures": captures,
     }
     path = output_dir / "capture-provenance.json"
     path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")

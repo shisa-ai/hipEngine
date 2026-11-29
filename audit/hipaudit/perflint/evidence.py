@@ -168,6 +168,8 @@ def replay_evaluator(packet_path, *, root, base="HEAD", timeout=120):
                            and item.get('path') == ref['path']]
                 if len(matches) != 1 or matches[0].get('sha256') != ref['sha256']:
                     reasons.append('missing, duplicate or mismatched capture: ' + ref['path'])
+                elif matches[0].get('logits') != ref['logits']:
+                    reasons.append('missing or mismatched capture logits: ' + ref['path'])
         if (receipt.get('source_changed_during_capture') is not False
                 or not receipt.get('source')
                 or receipt.get('source') != receipt.get('source_after')):

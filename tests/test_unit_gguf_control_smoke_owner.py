@@ -13,8 +13,10 @@ def test_capture_receipt_preserves_identity_and_smoke_limits(tmp_path, changed):
     import json
 
     capture = tmp_path / "candidate.json"
-    raw = b'{"run_id": "candidate"}\n'
+    raw = b'{"run_id": "candidate", "logits_path": "logits.npy"}\n'
     capture.write_bytes(raw)
+    logits = tmp_path / "logits.npy"
+    logits.write_bytes(b"fixture array bytes")
     before = {"commit": "before", "dirty_fingerprint": "clean"}
     after = dict(before, commit="after") if changed else dict(before)
     path = smoke._write_capture_provenance(
@@ -27,7 +29,9 @@ def test_capture_receipt_preserves_identity_and_smoke_limits(tmp_path, changed):
     assert receipt["source_after"] == after
     assert receipt["source_changed_during_capture"] is changed
     assert receipt["captures"] == [{"path": str(capture.resolve()),
-                                     "sha256": hashlib.sha256(raw).hexdigest()}]
+                                     "sha256": hashlib.sha256(raw).hexdigest(),
+                                     "logits": {"path": str(logits.resolve()),
+                                                "sha256": hashlib.sha256(logits.read_bytes()).hexdigest()}}]
     assert receipt["coverage"] == {"controls": "schedule_derived",
                                     "task_quality": "smoke_only",
                                     "full_profile_contract": "unknown"}

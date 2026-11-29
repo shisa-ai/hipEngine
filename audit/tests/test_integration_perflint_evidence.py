@@ -89,6 +89,11 @@ def test_replay_checks_producer_receipt_without_promoting_smoke(tmp_path):
     assert result['producer_provenance']['status'] == 'observed'
     assert result['producer_provenance']['coverage']['full_profile_contract'] == 'unknown'
     assert not result['eligible_for_performance_claim']
+    from audit.hipaudit.perflint.closeout import closeout_report
+    from audit.tests.test_unit_perflint_census import run_record
+    checks = {c['name']: c for c in closeout_report(run_record(), replay=result)['checks']}
+    assert checks['producer_capture_association']['status'] == 'observed'
+    assert checks['evaluation_to_measurement_binding']['status'] == 'unknown'
     original = receipt.read_text()
     for mutation in ('source', 'duplicate', 'missing'):
         content = json.loads(original)
@@ -101,6 +106,12 @@ def test_replay_checks_producer_receipt_without_promoting_smoke(tmp_path):
         receipt.write_text(json.dumps(content))
         assert replay_evaluator(packet, root=ROOT)['producer_provenance']['status'] == 'invalid'
     receipt.write_text(original)
+    logits = tmp_path / 'logits.npy'
+    saved_logits = logits.read_bytes()
+    np.save(logits, np.array([[5., 1., 0., -1.], [5., 1., 0., -1.]], dtype=np.float32))
+    result = replay_evaluator(packet, root=ROOT)
+    assert result['producer_provenance']['status'] == 'invalid'
+    logits.write_bytes(saved_logits)
     capture = tmp_path / 'candidate.json'
     capture.write_text(capture.read_text() + '\n')
     result = replay_evaluator(packet, root=ROOT)

@@ -22,6 +22,9 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     evaluation = replay.get("evaluation") if replay and replay.get("status") == "observed" else None
     verdict = evaluation["decision"]["status"] if evaluation else "unknown"
     check("independent_profile_evaluation", verdict, replay)
+    receipt = replay.get("producer_provenance", {}) if replay else {}
+    check("producer_capture_association", receipt.get("status", "unknown")
+          if replay and replay.get("status") == "observed" else "unknown", receipt)
     if evaluation:
         from hipengine.execution_profiles import manifest_sha256
         manifest = run.get("variant_manifest")
