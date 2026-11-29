@@ -44,6 +44,29 @@ class ReportTest(unittest.TestCase):
             trace["windows"][0]["Process_Id"] = "13"
             with self.assertRaisesRegex(ValueError, "process"): assemble(capture(), "/tmp/fixture", "decode")
 
+    def test_route_evidence_missing_repaired_and_untraced_control(self):
+        from audit.hipaudit.perflint.records import measurement_validity
+        c = capture()
+        c['source_changed_during_capture'] = False
+        trace = self.trace()
+        trace['kernels'] = []
+        with patch('audit.hipaudit.perflint.report.collect_trace', return_value=trace):
+            missing = assemble(c, '/tmp/fixture', 'decode')
+        self.assertFalse(missing['scenario']['route_observed'])
+        self.assertIn('PERF014', {f['rule_id'] for f in missing['findings']})
+        self.assertNotEqual(measurement_validity(missing), 'invalid')
+        trace['kernels'] = [{'name': 'k'}]
+        with patch('audit.hipaudit.perflint.report.collect_trace', return_value=trace):
+            repaired = assemble(c, '/tmp/fixture', 'decode')
+        self.assertTrue(repaired['scenario']['route_observed'])
+        self.assertNotIn('PERF014', {f['rule_id'] for f in repaired['findings']})
+        import tempfile
+        with tempfile.TemporaryDirectory() as empty_trace:
+            untraced = assemble(c, empty_trace, 'decode')
+        self.assertFalse(untraced['scenario']['route_observed'])
+        self.assertNotEqual(measurement_validity(untraced), 'invalid')
+        self.assertTrue(untraced['work_valid'])
+
     def test_mismatched_work_window_count_is_rejected(self):
         trace = self.trace(); trace["windows"] *= 2
         with patch("audit.hipaudit.perflint.report.collect_trace", return_value=trace):
