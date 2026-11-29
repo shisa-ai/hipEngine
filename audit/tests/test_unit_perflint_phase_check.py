@@ -30,12 +30,27 @@ def test_replay_requires_raw_phase_work_and_matching_capture(tmp_path):
     capture = {'kind': 'perflint_owner_capture', 'run_id': 'actual', 'source': {'commit': 'a'},
                'source_changed_during_capture': False, 'work_valid': True,
                'samples': [{'work': {'decode': {'logical_steps': 3}}}]}
+    capture.update(builds=[{'sha256': 'binary'}], environment={'arch': 'test'},
+                   variant_manifest={'variant': 'test'}, model={'fingerprint': 'model'},
+                   shape={'batch_width': 1}, profile='strict', quant='bf16', entry_point='public',
+                   prompt_token_ids=[1], decode_tokens=4, prefix_cache='off')
+    capture['samples'][0]['generated_token_ids'] = [2, 3, 4, 5]
     raw.write_text(json.dumps(capture))
     packet = {'status': 'failed', 'returncode': 0, 'phases': ['decode'],
               'inputs': {'capture': {'path': str(raw), 'sha256': phase_check.file_digest(raw)}}}
     receipt.write_text(json.dumps(packet))
     run = {'scenario': {'phase': 'decode'}, 'capture_run_id': 'actual', 'source': capture['source']}
+    from audit.hipaudit.perflint.report import workload_identity
+    run.update({key: capture[key] for key in ('builds', 'environment', 'variant_manifest')})
+    run['workload_identity'] = workload_identity(capture)
+    run['scenario'].update({key: capture[key] for key in ('shape', 'profile', 'quant', 'entry_point')})
+    run['scenario']['model'] = capture['model']['fingerprint']
     assert phase_check.replay_phase(receipt, run)['status'] == 'observed'
+    for key in ('model', 'shape', 'profile', 'quant', 'entry_point'):
+        original = run['scenario'][key]
+        run['scenario'][key] = 'different'
+        assert phase_check.replay_phase(receipt, run)['status'] == 'unknown'
+        run['scenario'][key] = original
     run['capture_run_id'] = 'other'
     assert phase_check.replay_phase(receipt, run)['status'] == 'unknown'
     run['capture_run_id'] = 'actual'

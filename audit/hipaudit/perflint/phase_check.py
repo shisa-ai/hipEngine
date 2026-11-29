@@ -29,6 +29,18 @@ def replay_phase(receipt, run):
         reasons.append('capture identity differs from measured run')
     if capture.get('source') != run.get('source') or capture.get('source_changed_during_capture') is not False:
         reasons.append('source differs or changed during capture')
+    from .report import workload_identity
+    for key, expected in {'builds': capture.get('builds'),
+                          'environment': capture.get('environment'),
+                          'variant_manifest': capture.get('variant_manifest'),
+                          'workload_identity': workload_identity(capture)}.items():
+        if not expected or run.get(key) != expected:
+            reasons.append(f'{key} differs or is unavailable')
+    for key, expected in {'model': capture.get('model', {}).get('fingerprint'),
+                          'shape': capture.get('shape'), 'profile': capture.get('profile'),
+                          'quant': capture.get('quant'), 'entry_point': capture.get('entry_point')}.items():
+        if expected is None or run['scenario'].get(key) != expected:
+            reasons.append(f'{key} differs or is unavailable')
     if phase not in packet.get('phases', []):
         reasons.append('measured phase was not requested')
     steps = sum(sample.get('work', {}).get(phase, {}).get('logical_steps', 0)
