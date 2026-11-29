@@ -78,6 +78,47 @@ def test_scheduler_events_are_recorded_after_append_and_hook_restored():
     assert capture.scheduler_events == [dict(request_id=7, token_id=3, finished=True, request_completed=True)]
 
 
+def test_append_probe_observes_real_scheduler_publication():
+    from hipengine.generation.batch_scheduler import ResidentBatchScheduler, GeneratedToken
+    owner, _ = owner_fixture()
+    scheduler = ResidentBatchScheduler(capacity=1, context_bucket_size=4)
+    request_id = scheduler.submit([10, 11], max_new_tokens=2)
+    scheduler.admit_pending()
+    scheduler.next_prefill_work(chunk_size=8)
+    with PublicQualityCapture(owner, scheduler=scheduler) as capture:
+        first = scheduler.record_generated_events([GeneratedToken(request_id, 55)])
+        last = scheduler.record_generated_events([GeneratedToken(request_id, 56)])
+    assert first[0].completed is None
+    assert last[0].completed is not None
+    assert [r['request_completed'] for r in capture.scheduler_appends] == [False, True]
+    assert [r['ordinal'] for r in capture.scheduler_appends] == [0, 1]
+    assert all(r['status'] == 'returned' for r in capture.scheduler_appends)
+    assert '_append_generated_token_with_stream_chunk' not in vars(scheduler)
+
+
+def test_scheduler_append_observations_preserve_partial_failure():
+    owner, _ = owner_fixture()
+    class Scheduler:
+        def _append_generated_token_with_stream_chunk(self, token, **kwargs):
+            if token.token_id == 4:
+                raise RuntimeError('append failed')
+            return None, 'chunk'
+        def record_generated_events(self, tokens):
+            for token in tokens:
+                self._append_generated_token_with_stream_chunk(token)
+            return ()
+    scheduler = Scheduler()
+    tokens = [NS(request_id=7, token_id=i, finished=False) for i in (3, 4)]
+    with PublicQualityCapture(owner, scheduler=scheduler) as capture:
+        with pytest.raises(RuntimeError, match='append failed'):
+            scheduler.record_generated_events(tokens)
+    assert [event['status'] for event in capture.scheduler_appends] == ['returned', 'raised']
+    assert [event['token_id'] for event in capture.scheduler_appends] == [3, 4]
+    assert capture.scheduler_appends[1]['exception_type'] == 'RuntimeError'
+    assert not capture.scheduler_events
+    assert not vars(scheduler)
+
+
 def test_publication_probe_preserves_return_and_restores():
     owner, row = owner_fixture()
     tokens = (NS(request_id=7, token_id=3, finished=False),)

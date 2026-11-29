@@ -133,6 +133,8 @@ class PublicQualityCapture(AbstractContextManager):
         self.scheduler = scheduler
         self.scheduler_events = []
         self.scheduler_original = None
+        self.scheduler_append_original = None
+        self.scheduler_appends = []
         self.originals, self.rows, self.logits, self.unavailable = [], [], [], []
         self.prefilled = set()
         self.publications = []
@@ -150,6 +152,25 @@ class PublicQualityCapture(AbstractContextManager):
                         "request_completed": event.completed is not None} for event in events)
                     return events
                 setattr(self.scheduler, name, MethodType(recorded, self.scheduler))
+                append_name = '_append_generated_token_with_stream_chunk'
+                append = getattr(self.scheduler, append_name, None)
+                if append is not None:
+                    self.scheduler_append_original = (append_name, append_name in vars(self.scheduler),
+                                                      vars(self.scheduler).get(append_name))
+                    def appended(owner, token, *args, _append=append, **kwargs):
+                        record = {'request_id': token.request_id, 'token_id': token.token_id,
+                                  'finished': token.finished, 'status': 'entered',
+                                  'observation_point': 'scheduler_token_append',
+                                  'ordinal': len(self.scheduler_appends)}
+                        self.scheduler_appends.append(record)
+                        try:
+                            result = _append(token, *args, **kwargs)
+                        except BaseException as error:
+                            record.update(status='raised', exception_type=type(error).__name__)
+                            raise
+                        record.update(status='returned', request_completed=result[0] is not None)
+                        return result
+                    setattr(self.scheduler, append_name, MethodType(appended, self.scheduler))
             name = "decode_batch"
             original = getattr(self.runner, name, None)
             if original is not None:
@@ -221,6 +242,11 @@ class PublicQualityCapture(AbstractContextManager):
         self.logits.append(logits)
 
     def __exit__(self, *exc):
+        if self.scheduler_append_original is not None:
+            name, had, prior = self.scheduler_append_original
+            if had: setattr(self.scheduler, name, prior)
+            else: delattr(self.scheduler, name)
+            self.scheduler_append_original = None
         if self.scheduler_original is not None:
             name, had, prior = self.scheduler_original
             if had: setattr(self.scheduler, name, prior)
@@ -240,6 +266,7 @@ class PublicQualityCapture(AbstractContextManager):
                    "unavailable": self.unavailable, "logits": None,
                    "publications": self.publications,
                    "scheduler_events": self.scheduler_events if self.scheduler is not None else None,
+                   "scheduler_appends": self.scheduler_appends if self.scheduler is not None else None,
                    "limitations": ["Host request/slot/KV ownership and live state readbacks, not complete device control telemetry.",
                                    "Free-running outputs: compare logits only when input-token schedules match.",
                                    "Explicit synchronization/readbacks make this unsuitable for timing."]}
