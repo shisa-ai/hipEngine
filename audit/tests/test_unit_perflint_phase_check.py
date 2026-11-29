@@ -51,13 +51,19 @@ def test_replay_requires_raw_phase_work_and_matching_capture(tmp_path):
     packet = {'status': 'failed', 'returncode': 0, 'phases': ['decode'],
               'inputs': {'capture': {'path': str(raw), 'sha256': phase_check.file_digest(raw)}}}
     receipt.write_text(json.dumps(packet))
-    run = {'scenario': {'phase': 'decode'}, 'capture_run_id': 'actual', 'source': capture['source']}
+    run = {'scenario': {'phase': 'decode'}, 'capture_run_id': 'actual', 'source': capture['source'],
+           'work': {'logical_steps': 3}}
     from audit.hipaudit.perflint.report import workload_identity
     run.update({key: capture[key] for key in ('builds', 'environment', 'variant_manifest')})
     run['workload_identity'] = workload_identity(capture)
     run['scenario'].update({key: capture[key] for key in ('shape', 'profile', 'quant', 'entry_point')})
     run['scenario']['model'] = capture['model']['fingerprint']
     assert phase_check.replay_phase(receipt, run)['status'] == 'observed'
+    run['work']['logical_steps'] = 99
+    result = phase_check.replay_phase(receipt, run)
+    assert result['status'] == 'unknown'
+    assert 'logical steps differ from measured report' in result['reasons']
+    run['work']['logical_steps'] = 3
     for key in ('model', 'shape', 'profile', 'quant', 'entry_point'):
         original = run['scenario'][key]
         run['scenario'][key] = 'different'

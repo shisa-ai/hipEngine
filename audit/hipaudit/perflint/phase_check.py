@@ -47,6 +47,8 @@ def replay_phase(receipt, run):
                 for sample in capture.get('samples', []))
     if steps <= 0:
         reasons.append('no observed phase work')
+    if run.get('work', {}).get('logical_steps') != steps:
+        reasons.append('logical steps differ from measured report')
     failed = packet.get('returncode') != 0 or bool(packet.get('error')) or capture.get('work_valid') is not True
     return {'status': 'unknown' if reasons else 'failed' if failed else 'observed',
             'reasons': reasons, 'phase': phase, 'logical_steps': steps,
