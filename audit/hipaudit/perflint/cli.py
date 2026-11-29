@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -37,6 +38,16 @@ def emit(payload, args):
             if level in payload:
                 summary = {k: v for k, v in payload[level].items() if k != "evidence"} if isinstance(payload[level], dict) else payload[level]
                 print(f"  {level}: {json.dumps(summary, sort_keys=True)}")
+        if "tests" in payload:
+            counts = {}
+            for test in payload["tests"]: counts[test["tier"]] = counts.get(test["tier"], 0) + 1
+            print(f"  Suggested test modules by tier: {counts}; not executed")
+            for tier, commands in payload["commands"].items():
+                for command in commands:
+                    if len(command) <= 12: print(f"  {tier}: {shlex.join(command)}")
+                    else: print(f"  {tier}: full command in JSON (--format json or --output)")
+            for probe in payload.get("probes", []): print(f"  Probe: {probe['kind']} — {probe['requires']}")
+            for item in payload.get("unresolved", []): print(f"  Unresolved: {item['path']}: {item['reason']}")
         for finding in payload.get("findings", []):
             if finding.get("location"): print(f"  Location: {finding['location']}")
             print(f"  {finding['rule_id']} {finding['confidence']}: {finding['message']}")
@@ -64,6 +75,13 @@ def main(argv=None):
     diff.add_argument("--root", type=Path, default=Path.cwd())
     diff.add_argument("--staged", action="store_true")
     diff.add_argument("--merge-base", action="store_true")
+    preflight = sub.add_parser("preflight", help="derive owning tests and probes from a diff; never execute them")
+    preflight.add_argument("--base", default="HEAD")
+    preflight.add_argument("--root", type=Path, default=Path.cwd())
+    preflight.add_argument("--staged", action="store_true")
+    preflight.add_argument("--merge-base", action="store_true")
+    preflight.add_argument("--path", action="append", help="explicit changed path instead of Git discovery; repeatable")
+    preflight.add_argument("--selected-test", action="append", help="module already selected by a loop; report omissions")
     traffic = sub.add_parser("traffic", help="estimate declared operation traffic; never infer DRAM from logical bytes")
     traffic.add_argument("--input", type=Path, required=True, help="operation descriptor JSON")
     traffic.add_argument("--run", type=Path, help="optional retained phase observations shown separately")
@@ -91,7 +109,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (diff, traffic, kernels, trace, compare, report, scale, explain):
+    for child in (diff, preflight, traffic, kernels, trace, compare, report, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -99,6 +117,19 @@ def main(argv=None):
         if args.action == "diff":
             from .source import diff_report
             payload = diff_report(args.root, args.base, staged=args.staged, merge_base=args.merge_base)
+        elif args.action == "preflight":
+            from .impact import impact_report
+            from .source import diff_report
+            source = None if args.path else diff_report(args.root, args.base, staged=args.staged, merge_base=args.merge_base)
+            paths = args.path if args.path else [c["path"] for c in source["changes"]]
+            payload = impact_report(args.root, paths, selected_tests=args.selected_test)
+            if source is not None:
+                payload["source_diff"] = source
+                payload["findings"].extend(source["findings"])
+                if source["status"] != "observed": payload["status"] = "partial"
+                if args.staged:
+                    payload["status"] = "partial"
+                    payload["unresolved"].append({"path": "<index>", "reason": "changed paths come from the index; dependency mapping reads the current worktree, not staged bytes"})
         elif args.action == "traffic":
             from .traffic import traffic_report
             payload = traffic_report(json.loads(args.input.read_text()), json.loads(args.run.read_text()) if args.run else None)

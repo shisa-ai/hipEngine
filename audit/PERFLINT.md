@@ -7,6 +7,8 @@ you explicitly invoke `capture`. Exit status is `0` for completed analysis
 A failed workload retains its ordinary exception/nonzero exit; it is not a pass.
 
 ```bash
+python3 audit/audit.py perflint preflight --base HEAD
+python3 audit/audit.py perflint preflight --path hipengine/runtime/gguf_linear.py
 python3 audit/audit.py perflint diff --base HEAD
 python3 audit/audit.py perflint diff --base main --merge-base --staged --format json
 python3 audit/audit.py perflint trace --input /tmp/profile --marker perflint.decode
@@ -44,6 +46,28 @@ ratios. Missing/ambiguous metrics remain unknown. Parent and candidate need
 separate scaling series; do not mix their implementations into one sweep.
 Numerical eligibility is unknown until independently
 validated evaluator evidence is attached; a census cannot certify correctness.
+
+## Select tests and probes
+
+`preflight` uses the same Git diff selection as `diff`, or explicit repeatable
+`--path` arguments. Dependency mapping reads the current worktree; staged path
+selection explicitly reports that limitation. It follows imports and literal
+native-source references to suggest owning tests, grouped by the existing
+execution tiers. Dependency chains
+are included in JSON. Nothing is imported or executed for discovery; GPU probes
+require a separate explicit invocation with local assets.
+
+Python owners select direct test dependencies. Native source traversal allows
+three edges to reach tests through a wrapper and caller. Missing owners, parse
+failures and deeper callers are reported as unresolved, with broader-tier fallback
+commands. A matching import establishes relevance, not complete test adequacy.
+Dynamic registry dependencies still need review. Docs-only changes select the
+existing documentation gate and no GPU work.
+
+Pass repeatable `--selected-test` module paths from an optimization loop to expose
+omitted tests as PERF027. Changed tests/evaluator inputs receive a PERF028 review
+lead, not an accusation of weakened scoring. Compare with the independent base
+scorer before accepting a performance claim; preflight does not certify a win.
 
 ## Capture a real route
 

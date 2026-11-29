@@ -40,6 +40,16 @@ def test_text_trace_keeps_dispatch_rows_usable(tmp_path, capsys):
     assert "actual_kernel: 2 dispatches" in capsys.readouterr().out
 
 
+def test_preflight_docs_only_is_read_only_and_selects_no_gpu(tmp_path):
+    result = subprocess.run([sys.executable, str(ROOT / "audit/audit.py"), "perflint", "preflight",
+                             "--root", str(tmp_path), "--path", "docs/example.md", "--format", "json"],
+                            cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert not payload["probes"] and not payload["tests"]
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_product_import_does_not_import_audit():
     result = subprocess.run([sys.executable, "-c", "import hipengine, sys; assert not any(k == 'audit' or k.startswith('audit.') or k.startswith('hipaudit') for k in sys.modules)"],
                             cwd=ROOT, text=True, capture_output=True)
