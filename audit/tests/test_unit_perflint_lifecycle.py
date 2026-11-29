@@ -101,6 +101,18 @@ def test_retained_public_capture_replays_without_gpu():
     assert not result["findings"]
 
 
+def test_retained_native_lifecycle_capture_replays_without_gpu():
+    path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/native-lifecycle-gfx1151.json'
+    captured = json.loads(path.read_text())
+    assert captured['raw_capture']['sha256']
+    result = lifecycle_report(captured)
+    assert not result['findings']
+    for kind in ('stream', 'event'):
+        assert result['native_handles'][kind] == {
+            'status': 'observed', 'post_close_growth': [0, 0], 'returned': True}
+        assert all(c['native_handles_after_close'][kind]['created'] == 0 for c in captured['cycles'])
+
+
 def test_phase_windows_restore_instance_overrides_after_exception():
     calls = []
     def fail(*args): raise RuntimeError("injected")
