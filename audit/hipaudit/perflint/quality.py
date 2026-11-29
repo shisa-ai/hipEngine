@@ -40,6 +40,7 @@ def capture_prefill_arguments(runner, *, read, phase="prefill"):
         records.append({"layer_id": int(layer_id), "cache_views": caches,
                         "rows": getattr(scratch, 'rows', None),
                         "start": getattr(scratch, 'start', None),
+                        "paged_max_context_len": kwargs.get('paged_max_context_len'),
                         "position": kwargs.get('position'), "spans": spans})
         return original(layer_id, hidden_ptr, out_ptr, scratch, *args, **kwargs)
     setattr(runner, name, MethodType(wrapped, runner))

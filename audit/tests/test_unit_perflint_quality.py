@@ -59,10 +59,20 @@ def test_decode_arguments_observe_layer_call_and_restore():
         assert runner._run_full_attention_attn_only(3, 1, 2, scratch, position=17) == 'executed'
     assert records[0]['layer_id'] == 3
     assert records[0]['position'] == 17
+    assert records[0]['paged_max_context_len'] is None
     assert records[0]['cache_views'] == {'key_cache': {'ptr': 123, 'nbytes': 256},
                                          'value_cache': {'ptr': 456, 'nbytes': 256}}
     assert records[0]['spans']['observation_point'] == 'before_full_attention_decode_layer'
     assert not vars(runner)
+
+
+def test_prefill_arguments_record_explicit_paged_context():
+    from audit.hipaudit.perflint.quality import capture_prefill_arguments
+    runner = NS(_run_full_attention_prefill_layer_aotriton=lambda *a, **kw: None)
+    with capture_prefill_arguments(runner, read=lambda x: x) as records:
+        runner._run_full_attention_prefill_layer_aotriton(
+            3, 1, 2, NS(prefill_spans=None), paged_max_context_len=19)
+    assert records[0]['paged_max_context_len'] == 19
 
 
 def test_decode_arguments_use_layer_specific_spans(monkeypatch):
