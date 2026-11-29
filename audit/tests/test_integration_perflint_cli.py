@@ -49,6 +49,18 @@ def test_malformed_analysis_is_tool_error(tmp_path):
     assert "missing fields" in result.stderr
 
 
+def test_closeout_text_exposes_binding_reasons(capsys):
+    from argparse import Namespace
+    from audit.hipaudit.perflint.cli import emit
+    emit({'checks': [{'name': 'evaluation_to_measurement_binding', 'status': 'unknown',
+                     'evidence': {'reasons': ['source differs or is unavailable',
+                                              'producer controls are not recorded as observed']}}]},
+         Namespace(output=None, format='text', action='closeout'))
+    text = capsys.readouterr().out
+    assert 'source differs or is unavailable' in text
+    assert 'producer controls are not recorded as observed' in text
+
+
 def test_lifecycle_text_distinguishes_allocation_growth(capsys):
     from argparse import Namespace
     from audit.hipaudit.perflint.cli import emit

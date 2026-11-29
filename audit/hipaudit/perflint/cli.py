@@ -68,6 +68,9 @@ def emit(payload, args):
             print(f"  Post-close growth allocations: {payload.get('post_close_growth_allocations')}")
         for check in payload.get("checks", []):
             print(f"  {check['name']}: {check['status']}")
+            if check['name'] == 'evaluation_to_measurement_binding' and isinstance(check.get('evidence'), dict):
+                for reason in check['evidence'].get('reasons', []):
+                    print(f"    {reason}")
         if payload.get("numerical"):
             print(f"  Numerical smoke: {'passed' if payload['numerical']['hard_gates_passed'] else 'failed'}; full profile contract remains {payload['full_profile_contract']}")
             print(f"  Host ownership: {payload['host_ownership']['status']}; state finiteness: {payload['state_finiteness']}")
