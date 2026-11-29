@@ -1,0 +1,41 @@
+"""Known source-fixture evaluation; never execute corpus source."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from .source import analyze_source
+
+
+def replay_corpus(path):
+    raw = Path(path).read_bytes()
+    corpus = json.loads(raw)
+    if corpus.get('schema_version') != 1 or not isinstance(corpus.get('cases'), list) or not corpus['cases']:
+        raise ValueError('replay requires schema 1 and nonempty cases')
+    seen, results = set(), []
+    counts = dict(true_positives=0, false_positives=0, false_negatives=0)
+    for case in corpus['cases']:
+        name = case.get('id')
+        expected = case.get('expected')
+        if not isinstance(name, str) or not name or name in seen:
+            raise ValueError('replay case IDs must be nonempty and unique')
+        if not isinstance(expected, list) or not all(isinstance(v, str) for v in expected):
+            raise ValueError('expected rules must be a list of strings')
+        if not isinstance(case.get('source'), str):
+            raise ValueError('source must be text')
+        seen.add(name)
+        analysis = analyze_source(case['source'], 'hipengine/runtime/replay.py')
+        actual, expected = {f['rule_id'] for f in analysis['findings']}, set(expected)
+        extra, missed = sorted(actual - expected), sorted(expected - actual)
+        counts['true_positives'] += len(actual & expected)
+        counts['false_positives'] += len(extra)
+        counts['false_negatives'] += len(missed)
+        results.append({'id': name, 'analysis_status': analysis['status'],
+                        'false_positives': extra, 'false_negatives': missed,
+                        'matched': analysis['status'] == 'observed' and not extra and not missed})
+    return {'schema_version': 1, 'kind': 'perflint_fixture_replay',
+            'status': 'passed' if all(r['matched'] for r in results) else 'failed',
+            'scope': 'Known synthetic source fixtures, not unseen or matched-agent tasks',
+            'corpus_sha256': hashlib.sha256(raw).hexdigest(),
+            'summary': {'cases': len(results), **counts}, 'cases': results}

@@ -41,6 +41,9 @@ def emit(payload, args):
         if payload.get("kind") in {"perflint_test_execution", "perflint_test_replay"}:
             print(f"  Tests: {payload['verdict']} {payload['summary']}")
             print(f"  Raw execution receipt: {payload['receipt']}")
+        if payload.get("kind") == "perflint_fixture_replay":
+            print(f"  {payload['scope']}")
+            print(f"  Results: {payload['summary']}")
         if "tests" in payload:
             counts = {}
             for test in payload["tests"]: counts[test["tier"]] = counts.get(test["tier"], 0) + 1
@@ -156,6 +159,8 @@ def main(argv=None):
     report.add_argument("--trace-dir", type=Path, required=True)
     report.add_argument("--phase", choices=("prefill", "decode"), required=True)
     report.add_argument("--dispositions", type=Path, help="exact-scope reviewed tradeoffs; JSON retains findings")
+    replay_parser = sub.add_parser("replay", help="score known source fixtures without executing them; not agent effectiveness")
+    replay_parser.add_argument("--input", type=Path, required=True)
     history = sub.add_parser("history", help="verify curated historical source references from local Git; no checkout, fetch or code execution")
     history.add_argument("--root", type=Path, default=Path.cwd())
     history.add_argument("--catalog", type=Path, default=Path(__file__).resolve().parents[2] / "fixtures/perflint/history-seeds.json")
@@ -170,12 +175,15 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (diff, preflight, checks, quality, evidence, closeout, traffic, kernels, trace, compare, report, history, lifecycle, scale, explain):
+    for child in (replay_parser, diff, preflight, checks, quality, evidence, closeout, traffic, kernels, trace, compare, report, history, lifecycle, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.action == "diff":
+        if args.action == "replay":
+            from .replay import replay_corpus
+            payload = replay_corpus(args.input)
+        elif args.action == "diff":
             from .source import diff_report
             payload = diff_report(args.root, args.base, staged=args.staged, merge_base=args.merge_base)
         elif args.action == "preflight":
