@@ -42,6 +42,18 @@ def capture_prefill_arguments(runner, *, read):
             delattr(runner, name)
 
 
+def capture_execution_state(owner):
+    """Read containment bookkeeping at the probe boundary, not a commit oracle."""
+    fields = {}
+    for name in ("_execution_stepped_request_ids", "_execution_committed_request_ids",
+                 "_execution_completed_prefill_request_ids"):
+        value = getattr(owner, name, None)
+        fields[name.removeprefix("_execution_")] = sorted(value) if value is not None else None
+    fields["mutation_window"] = getattr(owner, "_execution_mutation_window", None)
+    return {"observation_point": "after_owner_compute_before_outer_publication",
+            "fields": fields, "complete_transaction_contract": False}
+
+
 def read_logits(owner, row, phase):
     import numpy as np
     from hipengine.core.memory import DeviceBuffer, copy_device_to_host, host_array_ptr
@@ -159,6 +171,7 @@ class PublicQualityCapture(AbstractContextManager):
             "slot_request_id": slot.request_id, "kv_request_id": owners[-1],
             "lease_matches_slot": lease_session is slot.session if lease_session is not None else None,
             "ownership_consistent": consistent, "input_token_id": input_token,
+            "execution_state": capture_execution_state(owner),
             "position": int(slot.session.position) - 1, "context_length": int(slot.session.position),
             "slot_position": int(slot.seq_position), "physical_slot": int(getattr(slot.session, "_resident_slot_index", 0)),
             "generated_ids": list(slot.generated_ids), "selected_token_id": int(slot.prev_token),

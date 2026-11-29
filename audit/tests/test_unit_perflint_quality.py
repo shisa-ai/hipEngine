@@ -26,6 +26,23 @@ def owner_fixture():
     return Owner(), row
 
 
+def test_execution_state_preserves_absent_empty_and_actual_owners():
+    from audit.hipaudit.perflint.quality import capture_execution_state
+    owner = NS()
+    assert capture_execution_state(owner)['fields']['committed_request_ids'] is None
+    owner._execution_committed_request_ids = set()
+    owner._execution_stepped_request_ids = {9, 7}
+    owner._execution_completed_prefill_request_ids = {7}
+    owner._execution_mutation_window = 'unknown'
+    state = capture_execution_state(owner)
+    assert state['fields']['committed_request_ids'] == []
+    assert state['fields']['stepped_request_ids'] == [7, 9]
+    assert state['fields']['completed_prefill_request_ids'] == [7]
+    assert not state['complete_transaction_contract']
+    owner._execution_stepped_request_ids.add(10)
+    assert state['fields']['stepped_request_ids'] == [7, 9]
+
+
 def test_public_hooks_capture_actual_inputs_without_changing_tokens():
     owner, row = owner_fixture()
     seen = []
