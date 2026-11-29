@@ -157,7 +157,7 @@ def impact_report(root, changed_paths, *, selected_tests=None):
     probes = []
     if any(p.startswith("hipengine/kernels/") and p.endswith(SUFFIXES) for p in changed):
         probes.append({"kind": "compiled_resources", "command": ["python3", "audit/audit.py", "perflint", "kernels", "--arch", "<actual-arch>", "--input", "<existing-build>"], "requires": "actual compiled object and architecture; no implicit build"})
-    if any(p.startswith(("hipengine/runtime/", "hipengine/generation/", "hipengine/kernels/", "hipengine/dispatch/", "hipengine/core/")) for p in changed):
+    if any(p.startswith(("hipengine/runtime/", "hipengine/generation/", "hipengine/kernels/", "hipengine/dispatch/", "hipengine/core/", "hipengine/models/", "hipengine/quant/")) for p in changed):
         probes.append({"kind": "public_route_census", "phases": ["prefill", "decode"], "axes": ["batch_width", "context_length"], "requires": "explicit local model/backend and existing numerical/ownership gate; preflight never launches GPU work"})
     return {"schema_version": 1, "kind": "perflint_impact", "status": "partial" if unresolved else "observed",
             "changed_paths": changed, "tests": [tests[p] for p in sorted(tests)], "commands": commands,

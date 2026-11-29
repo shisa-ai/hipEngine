@@ -46,6 +46,16 @@ def test_unknown_dependency_expands_tiers_not_silent_success(tmp_path):
     assert "--suite" in report["fallback_commands"][0]
 
 
+def test_model_and_quant_plugins_select_public_phase_probes(tmp_path):
+    for path in ('hipengine/models/example.py', 'hipengine/quant/example.py'):
+        put(tmp_path, path, 'def run(): pass\n')
+        report = impact_report(tmp_path, [path])
+        probes = [p for p in report['probes'] if p['kind'] == 'public_route_census']
+        assert len(probes) == 1
+        assert probes[0]['phases'] == ['prefill', 'decode']
+        assert report['unresolved']  # A probe recommendation is not owning-test coverage.
+
+
 def test_docs_only_does_not_scan_or_select_gpu(tmp_path):
     put(tmp_path, "tests/test_gpu_broken.py", "def broken(")
     report = impact_report(tmp_path, ["docs/example.md"])
