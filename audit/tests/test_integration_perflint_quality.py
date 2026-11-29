@@ -11,6 +11,21 @@ from audit.hipaudit.perflint.quality_report import compare_quality
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_greedy_sampling_applicability_requires_observed_route_and_absent_state():
+    from audit.hipaudit.perflint.quality_report import _sampling
+    state = dict(native_greedy=True, native_sampled=False, native_sampler=False)
+    row = dict(request_id=7, sampling_state=state)
+    samples = [({'rows': [row]}, None)]
+    assert _sampling(samples)['status'] == 'not_applicable'
+    state.pop('native_sampler')
+    assert _sampling(samples)['status'] == 'unknown'
+    state['native_sampler'] = False
+    state['request_id'] = 8
+    assert _sampling(samples)['status'] == 'failed'
+    state['request_id'] = 7
+    assert _sampling(samples)['status'] == 'unknown'
+
+
 def test_sampling_observations_check_owner_and_monotonic_counters():
     from audit.hipaudit.perflint.quality_report import _sampling
     import copy

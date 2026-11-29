@@ -283,6 +283,7 @@ def _repeat_state(samples):
 
 def _sampling(samples):
     failures, unknown = [], [] if samples else ['no samples observed']
+    applicable, greedy = 0, 0
     for index, (quality, _) in enumerate(samples):
         previous = {}
         if not quality.get('rows'):
@@ -291,6 +292,12 @@ def _sampling(samples):
             state = row.get('sampling_state') or {}
             label = f'sample {index} row {step}'
             fields = ('request_id', 'seed', 'row_index', 'step_index', 'rng_draw_count')
+            if (state.get('native_greedy') is True and state.get('native_sampled') is False
+                    and state.get('native_sampler') is False
+                    and all(state.get(k) is None for k in fields)):
+                greedy += 1
+                continue
+            applicable += 1
             if (row.get('request_id') is not None and state.get('request_id') is not None
                     and state['request_id'] != row['request_id']):
                 failures.append(label + ': foreign sampling owner')
@@ -308,9 +315,11 @@ def _sampling(samples):
                 if any(state[k] < prior[k] for k in ('step_index', 'rng_draw_count')):
                     failures.append(label + ': sampling counter regressed')
             previous[row['request_id']] = state
-    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+    return {'status': 'failed' if failures else 'unknown' if unknown else
+                     'not_applicable' if greedy and not applicable else 'passed',
             'failures': failures, 'unknown': unknown,
-            'scope': 'Observed host sampler ownership and monotonic counters, not device RNG equivalence.'}
+            'greedy_rows_without_sampling_state': greedy,
+            'scope': 'Observed host sampler ownership and monotonic counters, not device RNG equivalence. Explicit native greedy without sampling state has no RNG-state check.'}
 
 
 def _containment(samples):
