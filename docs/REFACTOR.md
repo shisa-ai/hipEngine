@@ -309,8 +309,9 @@ acceptance, then remove the env read and the BF16 fallback branch.
 
 ### R0530 — Buffered MoE NextN prompt priming
 
-Owner: `hipengine/runtime/qwen35_gguf_nextn.py` (`_bulk_prompt_prime`,
-`_prime_prompt_rows_bulk`) and
+Owner: `hipengine/runtime/qwen35_gguf_nextn.py`.
+
+Scope: `_bulk_prompt_prime`, `_prime_prompt_rows_bulk` and
 `Qwen35GGUFResidentSession.prime_hidden_sequence_kv`.
 
 A multi-request MoE NextN executor buffers every prompt hidden row up to the full
@@ -319,8 +320,7 @@ Every other executor appends bounded runs of 256 rows while the target prefills
 (`_append_prompt_kv_rows`), which needs no context-sized buffer. The append never
 runs the draft FFN, so MoE needs no separate path.
 
-Remove the buffered path when a multi-request run of a GGUF MoE NextN model on
-gfx1100 gives the same draft counts and outputs with `_bulk_prompt_prime` false.
+Done when: a multi-request run of a GGUF MoE NextN model on gfx1100 gives the same draft counts and outputs with `_bulk_prompt_prime` false.
 
 ### R0526 — GGUF direct INT8 prefill rollback control
 
