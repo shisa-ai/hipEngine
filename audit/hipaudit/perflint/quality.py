@@ -45,6 +45,10 @@ def probe_row(owner, row, phase, input_token):
     from hipengine.runtime.qwen35_gguf_runner import _gguf_device_kv_contiguous_base_row
     base = _gguf_device_kv_contiguous_base_row(session)
     state["kv_base_row"] = base
+    from .device_controls import capture_spans, read_integer_tensor
+    state["device_spans"] = capture_spans(
+        getattr(session.scratch, "prefill_spans" if phase == "prefill" else "decode_spans", None),
+        read=lambda tensor: read_integer_tensor(tensor, runtime=session.runtime))
     if (not session.runner.fp16_recurrent_state
             and session.kv_storage_dtype == DType.BF16
             and state["kv_layout"]["storage_layout"] == "uniform"
