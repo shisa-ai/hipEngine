@@ -241,6 +241,46 @@ def _scheduler_events(samples, capture):
             'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
 
 
+def _repeat_state(samples):
+    failures, unknown = [], []
+    def fingerprints(row):
+        checkpoint = (row.get('state') or {}).get('checkpoint')
+        if not checkpoint:
+            return None
+        result = {}
+        for family, parts in (('linear_states', ('conv', 'recurrent')),
+                              ('kv_states', ('key', 'value', 'k_scale', 'v_scale'))):
+            for layer in checkpoint.get(family, []):
+                for part in parts:
+                    if part not in layer and part in ('k_scale', 'v_scale'):
+                        continue
+                    value = layer.get(part) or {}
+                    key = (family, layer.get('layer'), part)
+                    if key in result or key[1] is None or not value.get('blake2b_128') or not value.get('nbytes'):
+                        return None
+                    result[key] = (value['nbytes'], value['blake2b_128'])
+        return result or None
+    if len(samples) < 2:
+        unknown.append('repeat samples unavailable')
+    else:
+        reference = samples[0]
+        if not reference[0].get('rows'):
+            unknown.append('reference state rows unavailable')
+        for index, sample in enumerate(samples[1:], 1):
+            if _schedule(reference) != _schedule(sample):
+                unknown.append(f'sample {index}: input schedule differs')
+                continue
+            for step, (left, right) in enumerate(zip(reference[0]['rows'], sample[0]['rows'])):
+                a, b = fingerprints(left), fingerprints(right)
+                if a is None or b is None:
+                    unknown.append(f'sample {index} row {step}: state fingerprints unavailable')
+                elif a != b:
+                    failures.append(f'sample {index} row {step}: recurrent or KV state differs')
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown,
+            'scope': 'Captured recurrent/KV fingerprints on identical repeat schedules; not neighbor isolation or complete state coverage.'}
+
+
 def _sampling(samples):
     failures, unknown = [], [] if samples else ['no samples observed']
     for index, (quality, _) in enumerate(samples):
@@ -333,6 +373,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
         "scheduler_append_consistency": _scheduler_appends(samples),
         "submitted_work_consistency": _submitted_work(samples),
         "resolved_group_consistency": _resolved_groups(samples),
+        "repeat_state_consistency": _repeat_state(samples),
         "repeat_logits_exact": _repeat_exact(samples),
         "strict_repeat_logits_exact": _repeat_exact(reference),
         "full_profile_contract": "unknown", "eligible_for_performance_claim": False,

@@ -32,6 +32,26 @@ def test_sampling_observations_check_owner_and_monotonic_counters():
     assert result['unknown']  # Missing counter must not hide a known owner failure.
 
 
+def test_repeat_state_requires_observed_matching_schedule_and_fingerprints():
+    from audit.hipaudit.perflint.quality_report import _repeat_state
+    import copy
+    fingerprint = {'nbytes': 16, 'blake2b_128': 'abc', 'finite': True}
+    row = {'phase': 'decode', 'input_token_id': 3, 'position': 4, 'context_length': 5,
+           'state': {'checkpoint': {'hidden_seed': None,
+               'linear_states': [{'layer': 0, 'conv': fingerprint, 'recurrent': fingerprint}],
+               'kv_states': [{'layer': 1, 'key': fingerprint, 'value': fingerprint}]}}}
+    samples = [({'rows': [row]}, None), ({'rows': [copy.deepcopy(row)]}, None)]
+    assert _repeat_state(samples)['status'] == 'passed'
+    samples[1][0]['rows'][0]['state']['checkpoint']['kv_states'][0]['key'] = dict(fingerprint, blake2b_128='other')
+    assert _repeat_state(samples)['status'] == 'failed'
+    samples[1][0]['rows'][0]['input_token_id'] = 9
+    assert _repeat_state(samples)['status'] == 'unknown'
+    assert _repeat_state(samples[:1])['status'] == 'unknown'
+    samples[1][0]['rows'][0] = copy.deepcopy(row)
+    samples[1][0]['rows'][0]['state']['checkpoint'] = None
+    assert _repeat_state(samples)['status'] == 'unknown'
+
+
 def fixture(root, profile):
     directory = root / profile
     directory.mkdir(exist_ok=True)
