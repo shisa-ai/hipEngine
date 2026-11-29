@@ -170,7 +170,9 @@ def test_scheduler_append_observations_preserve_partial_failure():
 def test_publication_probe_preserves_return_and_restores():
     owner, row = owner_fixture()
     tokens = (NS(request_id=7, token_id=3, finished=False),)
-    original = lambda work, **kwargs: tokens
+    def original(work, **kwargs):
+        owner._last_execution_manifest = {'physical_group': {'request_ids': [7], 'global_slot_indices': [2]}}
+        return tokens
     owner.decode_batch = original
     with PublicQualityCapture(owner, probe=lambda *a: (np.array([1.]), {})) as capture:
         result = owner.decode_batch(NS(request_ids=(7,), slot_ids=(2,), active_mask=(False, False, True)), commit=True)
@@ -178,6 +180,9 @@ def test_publication_probe_preserves_return_and_restores():
     assert owner.decode_batch is original
     assert capture.publications[0]['tokens'] == [dict(request_id=7, token_id=3, finished=False)]
     assert capture.publications[0]['requested_ids'] == [7]
+    assert capture.publications[0]['execution_manifest']['physical_group']['global_slot_indices'] == [2]
+    owner._last_execution_manifest['physical_group']['global_slot_indices'][0] = 9
+    assert capture.publications[0]['execution_manifest']['physical_group']['global_slot_indices'] == [2]
     assert capture.publications[0]['submitted_work'] == {
         'request_ids': [7], 'slot_ids': [2], 'active_mask': [False, False, True]}
 

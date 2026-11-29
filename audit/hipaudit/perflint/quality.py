@@ -207,6 +207,7 @@ class PublicQualityCapture(AbstractContextManager):
                         "submitted_work": submitted,
                         "tokens": [{"request_id": token.request_id, "token_id": token.token_id,
                                     "finished": token.finished} for token in result],
+                        "execution_manifest": copy.deepcopy(getattr(owner, '_last_execution_manifest', None)),
                         "observation_point": "decode_batch_return_before_scheduler_commit"})
                     return result
                 self.originals.append((name, had, prior))
