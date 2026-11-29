@@ -155,9 +155,12 @@ class PublicQualityCapture(AbstractContextManager):
             if original is not None:
                 had, prior = name in vars(self.runner), vars(self.runner).get(name)
                 def published(owner, work, *args, _original=original, **kwargs):
+                    submitted = {name: list(getattr(work, name)) if getattr(work, name, None) is not None else None
+                                 for name in ('request_ids', 'slot_ids', 'active_mask')}
                     result = _original(work, *args, **kwargs)
                     self.publications.append({
-                        "requested_ids": list(work.request_ids),
+                        "requested_ids": submitted['request_ids'],
+                        "submitted_work": submitted,
                         "tokens": [{"request_id": token.request_id, "token_id": token.token_id,
                                     "finished": token.finished} for token in result],
                         "observation_point": "decode_batch_return_before_scheduler_commit"})

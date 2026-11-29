@@ -84,11 +84,13 @@ def test_publication_probe_preserves_return_and_restores():
     original = lambda work, **kwargs: tokens
     owner.decode_batch = original
     with PublicQualityCapture(owner, probe=lambda *a: (np.array([1.]), {})) as capture:
-        result = owner.decode_batch(NS(request_ids=(7,)), commit=True)
+        result = owner.decode_batch(NS(request_ids=(7,), slot_ids=(2,), active_mask=(False, False, True)), commit=True)
         assert result is tokens
     assert owner.decode_batch is original
     assert capture.publications[0]['tokens'] == [dict(request_id=7, token_id=3, finished=False)]
     assert capture.publications[0]['requested_ids'] == [7]
+    assert capture.publications[0]['submitted_work'] == {
+        'request_ids': [7], 'slot_ids': [2], 'active_mask': [False, False, True]}
 
 
 def test_public_hooks_capture_actual_inputs_without_changing_tokens():
