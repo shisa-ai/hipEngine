@@ -138,6 +138,11 @@ def main(argv=None):
     quality.add_argument("--root", type=Path, default=Path.cwd())
     quality.add_argument("--scorer-base", default="HEAD")
     quality.add_argument("--run", type=Path, help="optional census report to check diagnostic workload/provenance binding")
+    trajectories = sub.add_parser("trajectory-replay", help="replay retained c1 numerical inputs with the base scorer; not full-profile qualification")
+    trajectories.add_argument("--input", type=Path, required=True)
+    trajectories.add_argument("--candidate", required=True)
+    trajectories.add_argument("--root", type=Path, default=Path.cwd())
+    trajectories.add_argument("--scorer-base", default="HEAD")
     evidence = sub.add_parser("evaluate", help="replay raw captures with the existing base-revision profile evaluator; CPU only")
     evidence.add_argument("--packet", type=Path, required=True)
     evidence.add_argument("--root", type=Path, default=Path.cwd())
@@ -189,7 +194,7 @@ def main(argv=None):
     compare = sub.add_parser("compare", help="compare compatible observation envelopes")
     compare.add_argument("--base", type=Path, required=True)
     compare.add_argument("--candidate", type=Path, required=True)
-    for child in (replay_parser, diff, preflight, checks, quality, evidence, closeout, traffic, kernels, trace, compare, report, history, lifecycle, scale, explain):
+    for child in (replay_parser, diff, preflight, checks, quality, trajectories, evidence, closeout, traffic, kernels, trace, compare, report, history, lifecycle, scale, explain):
         child.add_argument("--format", choices=("text", "json"), default="text")
         child.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -229,6 +234,9 @@ def main(argv=None):
                 payload['phase_execution'] = execute_phase(args.root, payload['impact'], args.results_dir,
                     model=args.phase_model, backend=args.phase_backend, timeout=args.timeout)
                 (args.results_dir / 'phase-execution.json').write_text(json.dumps(payload['phase_execution'], indent=2) + '\n')
+        elif args.action == "trajectory-replay":
+            from .trajectory_replay import replay_trajectories
+            payload = replay_trajectories(args.input, candidate=args.candidate, root=args.root, base=args.scorer_base)
         elif args.action == "quality":
             from .quality_report import compare_quality
             payload = compare_quality(args.strict, args.candidate, root=args.root, base=args.scorer_base)
