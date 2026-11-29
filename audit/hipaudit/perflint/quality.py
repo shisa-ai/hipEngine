@@ -257,7 +257,10 @@ class PublicQualityCapture(AbstractContextManager):
                     from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
                     transfer_context = (capture_kv_transfers(Qwen35GGUFResidentSession)
                                         if _phase == 'prefill' else nullcontext([]))
-                    with context as prefill_arguments, write_context as kv_writes, transfer_context as transfers:
+                    from .prefill_output_probe import capture_prefill_outputs, read_prefill_outputs
+                    output_context = (capture_prefill_outputs(Qwen35GGUFResidentSession, read=read_prefill_outputs)
+                                      if _phase == 'prefill' and model is not None else nullcontext([]))
+                    with context as prefill_arguments, write_context as kv_writes, transfer_context as transfers, output_context as outputs:
                         result = _original(item, *args, **kwargs)
                     if len(rows) != 1:
                         self.unavailable.append("quality adapter supports one active row; packed rows were not read")
@@ -268,6 +271,16 @@ class PublicQualityCapture(AbstractContextManager):
                         self.rows[-1][f"{_phase}_layer_arguments"] = prefill_arguments
                         self.rows[-1]['kv_write_calls'] = kv_writes
                         self.rows[-1]['kv_transfer_calls'] = transfers
+                        if _phase == 'prefill':
+                            import numpy as np
+                            matched = [logits for output in outputs
+                                       for session, logits in output.get('readback', [])
+                                       if session is row.slot.session]
+                            self.rows[-1]['prefill_output_readback'] = {
+                                'observed_outputs': len(matched),
+                                'last_output_matches': bool(np.array_equal(matched[-1], self.logits[-1])) if matched else None,
+                                'scope': 'Slab-return logits compared with post-prefill readback for the same session.'}
+
                         if _phase == "prefill":
                             self.prefilled.add(row.request_id)
                     return result
