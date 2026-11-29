@@ -136,9 +136,9 @@ malformed packet exits `2`. Missing raw data remains unavailable. Supplied task
 verdicts and expected controls still require independent provenance review.
 
 A matching variant manifest does not bind separate quality captures to a census's
-model data, source/build, shape or actual route. That binding is not implemented
-in this adapter yet. Closeout reports it as unknown and keeps measured-best
-eligibility false. Selected tests alone are not proof they ran; attach the raw
+model data, source/build, shape or actual route. Full-profile binding remains
+unimplemented, so closeout keeps measured-best eligibility false. Public
+numerical diagnostics have a narrower provenance binding, described below. Selected tests alone are not proof they ran; attach the raw
 execution receipt separately. These are
 limits on claims, not restrictions on running a candidate. A frozen scorer also
 assumes a trusted base revision and Python environment; it is not a sandbox for
@@ -163,10 +163,35 @@ support contiguous uniform BF16 KV and FP32 recurrent state; other state formats
 remain unknown. This does not supply device transaction telemetry, neighbor
 isolation, or the full task suite, and cannot certify the full profile contract.
 
+Pass `quality --run /tmp/decode.json` to compare the candidate diagnostic's
+source, builds, environment, manifest and workload digests with a census.
+Missing identity or mismatches remain unknown. To replay this bounded evidence
+in closeout, supply both `--quality-strict /tmp/strict-capture.json` and
+`--quality-candidate /tmp/production-capture.json`. A matching diagnostic is
+not a full profile pass.
+
+Exposed device-span tensors are read with a bounded diagnostic copy. Uniform
+c1 live counts are compared with host context; global page-table entries are
+compared with request allocation pages. Absent fields, unsupported coordinate
+systems and unavailable prefill spans remain unknown.
+
 These readbacks add synchronization and copies. They cannot be combined with
 `--profile`, `--census-no-hooks`, or wider batches, and `report` refuses to use
 them as timing evidence. Only the explicit analysis invocation installs hooks;
 ordinary product inference has no audit dependency.
+
+## Historical references and replay fixtures
+
+`python3 audit/audit.py perflint history` verifies curated local Git source
+hashes and inspected fragments without fetching, checking out or executing
+historical code. Missing objects remain unavailable. This verifies source
+identity, not historical GPU results, incident rates or agent attribution.
+
+`audit/fixtures/perflint/replay.json` contains known bad, repaired and legitimate
+source controls. Run it with
+`.venv/bin/python -m pytest audit/tests/test_unit_perflint_replay.py`.
+These fixtures test detector behavior; they do not measure agent productivity
+or performance on unseen tasks.
 
 ## Capture a real route
 
