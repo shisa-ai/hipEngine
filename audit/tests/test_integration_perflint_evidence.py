@@ -84,6 +84,8 @@ def test_real_evaluator_schedule_reaches_closeout_without_profile_promotion(tmp_
     packet = packet_fixture(tmp_path)
     run = run_record()
     run['builds'] = [{'output_sha256': {'binary': 'fixture'}}]
+    run['variant_manifest'] = json.loads((tmp_path / 'production-manifest.json').read_text())
+    run['scenario']['profile'] = 'production'
     receipt_path = _write_capture_provenance(
         tmp_path, source_before=run['source'], source_after=run['source'],
         model={'fingerprint': run['scenario']['model']}, builds=run['builds'],
@@ -106,9 +108,14 @@ def test_real_evaluator_schedule_reaches_closeout_without_profile_promotion(tmp_
     report = closeout_report(run, replay=replay, quality=quality)
     checks = {c['name']: c for c in report['checks']}
     assert checks['profile_public_schedule_match']['status'] == 'observed'
+    assert checks['evaluation_provenance_association']['status'] == 'observed'
     assert checks['evaluation_to_measurement_binding']['status'] == 'unknown'
     assert 'producer controls are not recorded as observed' in checks['evaluation_to_measurement_binding']['evidence']['reasons']
     assert not report['eligible_for_performance_claim']
+    run['scenario']['profile'] = 'strict'
+    mismatch = closeout_report(run, replay=replay, quality=quality)
+    assert next(c for c in mismatch['checks'] if c['name'] == 'evaluation_provenance_association')['status'] == 'unknown'
+    run['scenario']['profile'] = 'production'
     quality['observed_schedules'][0][1]['input_token_id'] = 3
     report = closeout_report(run, replay=replay, quality=quality)
     assert next(c for c in report['checks'] if c['name'] == 'profile_public_schedule_match')['status'] == 'unknown'

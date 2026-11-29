@@ -26,6 +26,8 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     receipt = replay.get("producer_provenance", {}) if replay else {}
     check("producer_capture_association", receipt.get("status", "unknown")
           if replay and replay.get("status") == "observed" else "unknown", receipt)
+    matches = False
+    schedule_match = False
     if evaluation:
         from hipengine.execution_profiles import manifest_sha256
         manifest = run.get("variant_manifest")
@@ -96,6 +98,11 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
         phase_spans = quality.get("device_span_consistency_by_phase", {}).get(run["scenario"]["phase"], {})
         check("measured_phase_device_spans", phase_spans.get("status", "unknown")
               if bound else "unknown", phase_spans)
+    check('evaluation_provenance_association',
+          'observed' if matches and schedule_match else 'unknown', {
+              'manifest_matches': matches, 'producer_identity_matches': producer_identity_matches,
+              'public_schedule_matches': schedule_match,
+              'scope': 'Capture provenance and recorded schedule only; numerical, control, isolation and task coverage remain separate.'})
     if test_execution is not None:
         check("owning_tests", test_execution["verdict"], test_execution)
         findings.extend(test_execution["impact"].get("findings", []))
