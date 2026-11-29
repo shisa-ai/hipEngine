@@ -25,6 +25,11 @@ def test_frozen_trajectory_replay_ignores_stored_verdict(tmp_path, capsys):
     from audit.hipaudit.perflint.cli import main
     assert main(['trajectory-replay', '--input', str(artifact), '--candidate', 'candidate', '--format', 'json']) == 0
     assert json.loads(capsys.readouterr().out)['repeat_logits_and_tokens_exact'] is False
+    assert main(['trajectory-replay', '--input', str(artifact), '--candidate', 'candidate']) == 0
+    text = capsys.readouterr().out
+    assert 'Numerical check: passed' in text
+    assert 'Repeat logits/token IDs: failed' in text
+    assert 'not established' in text
     path = tmp_path / 'raw' / raw['prompts'][0]['strict']['path']
     path.write_bytes(path.read_bytes() + b'bad')
     with pytest.raises(ValueError, match='hash mismatch'):

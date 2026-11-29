@@ -71,7 +71,12 @@ def emit(payload, args):
             if check['name'] == 'evaluation_to_measurement_binding' and isinstance(check.get('evidence'), dict):
                 for reason in check['evidence'].get('reasons', []):
                     print(f"    {reason}")
-        if payload.get("numerical"):
+        if payload.get('kind') == 'perflint_trajectory_replay':
+            print(f"  Numerical check: {'passed' if payload['numerical']['hard_gates_passed'] else 'failed'}")
+            print(f"  Repeat logits/token IDs: {'passed' if payload['repeat_logits_and_tokens_exact'] else 'failed'}")
+            for limitation in payload['limitations']:
+                print(f"  {limitation}")
+        elif payload.get("numerical"):
             print(f"  Numerical smoke: {'passed' if payload['numerical']['hard_gates_passed'] else 'failed'}; full profile contract remains {payload['full_profile_contract']}")
             print(f"  Host ownership: {payload['host_ownership']['status']}; state finiteness: {payload['state_finiteness']}")
         if payload.get("evaluation"):
