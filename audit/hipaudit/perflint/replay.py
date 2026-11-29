@@ -24,13 +24,27 @@ def replay_corpus(path):
             raise ValueError('replay case IDs must be nonempty and unique')
         if not isinstance(expected, list) or not all(isinstance(v, str) for v in expected):
             raise ValueError('expected rules must be a list of strings')
-        if not isinstance(case.get('source'), str):
-            raise ValueError('source must be text')
         seen.add(name)
         source_path = case.get('path', 'hipengine/runtime/replay.py')
         if not isinstance(source_path, str) or not source_path:
             raise ValueError('case path must be nonempty text')
-        analysis = analyze_source(case['source'], source_path)
+        kind = case.get('kind', 'source')
+        if kind == 'source':
+            if not isinstance(case.get('source'), str):
+                raise ValueError('source must be text')
+            analysis = analyze_source(case['source'], source_path)
+        elif kind == 'dataflow':
+            from .dataflow import dataflow_report
+            analysis = dataflow_report(case.get('input'))
+        elif kind == 'route':
+            from .route import sampling_route
+            analysis = sampling_route(case.get('input'), label=case.get('label'))
+        elif kind == 'experiments':
+            from .experiments import experiment_history
+            analysis = experiment_history(case.get('input'))
+            analysis['status'] = 'unknown' if analysis['unknown'] else 'observed'
+        else:
+            raise ValueError(f'unsupported replay kind: {kind}')
         actual, expected = {f['rule_id'] for f in analysis['findings']}, set(expected)
         extra, missed = sorted(actual - expected), sorted(expected - actual)
         counts['true_positives'] += len(actual & expected)
@@ -42,6 +56,6 @@ def replay_corpus(path):
                         'matched': analysis['status'] in {'observed', 'partial'} and not extra and not missed})
     return {'schema_version': 1, 'kind': 'perflint_fixture_replay',
             'status': 'passed' if all(r['matched'] for r in results) else 'failed',
-            'scope': 'Known synthetic source fixtures, not unseen or matched-agent tasks',
+            'scope': 'Known synthetic fixtures, not unseen or matched-agent tasks',
             'corpus_sha256': hashlib.sha256(raw).hexdigest(),
             'summary': {'cases': len(results), **counts}, 'cases': results}

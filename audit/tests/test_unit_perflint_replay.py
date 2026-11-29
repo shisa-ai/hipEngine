@@ -18,6 +18,24 @@ def test_replay_reports_misses_false_positives_and_parse_errors(tmp_path):
     assert not result['cases'][2]['matched']
 
 
+def test_replay_non_source_adapters_and_unknown_coverage(tmp_path):
+    from audit.hipaudit.perflint.replay import replay_corpus
+    from audit.tests.test_unit_perflint_dataflow import graph
+    from audit.tests.test_unit_perflint_route import arm
+    from audit.tests.test_unit_perflint_experiments import attempt
+    path = tmp_path / 'cases.json'
+    path.write_text(json.dumps({'schema_version': 1, 'cases': [
+        {'id': 'dataflow', 'kind': 'dataflow', 'input': graph(), 'expected': ['PERF029']},
+        {'id': 'route', 'kind': 'route', 'label': 'native', 'input': arm(), 'expected': ['PERF025']},
+        {'id': 'experiments', 'kind': 'experiments', 'input': [attempt('a'), attempt('b')], 'expected': ['PERF030']},
+        {'id': 'missing', 'kind': 'route', 'label': 'native', 'input': None, 'expected': []}]}))
+    result = replay_corpus(path)
+    assert result['summary']['true_positives'] == 3
+    assert result['status'] == 'failed'
+    assert all(case['matched'] for case in result['cases'][:3])
+    assert not result['cases'][-1]['matched']
+
+
 def test_known_replay_corpus():
     path = Path(__file__).resolve().parents[1] / 'fixtures/perflint/replay.json'
     corpus = json.loads(path.read_text())
