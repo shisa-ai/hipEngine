@@ -55,9 +55,12 @@ def test_decode_arguments_observe_layer_call_and_restore():
             return 'executed'
     runner = Runner()
     with capture_prefill_arguments(runner, phase='decode', read=lambda x: x) as records:
-        assert runner._run_full_attention_attn_only(3, 1, 2, NS(decode_spans=None), position=17) == 'executed'
+        scratch = NS(decode_spans=None, key_cache=NS(ptr=123, nbytes=256), value_cache=NS(ptr=456, nbytes=256))
+        assert runner._run_full_attention_attn_only(3, 1, 2, scratch, position=17) == 'executed'
     assert records[0]['layer_id'] == 3
     assert records[0]['position'] == 17
+    assert records[0]['cache_views'] == {'key_cache': {'ptr': 123, 'nbytes': 256},
+                                         'value_cache': {'ptr': 456, 'nbytes': 256}}
     assert records[0]['spans']['observation_point'] == 'before_full_attention_decode_layer'
     assert not vars(runner)
 

@@ -32,7 +32,12 @@ def capture_prefill_arguments(runner, *, read, phase="prefill"):
         spans["observation_point"] = f"before_full_attention_{phase}_layer"
         spans["limitations"] = ["Layer-call scratch snapshot, not proof of every kernel argument.",
                                 "Transaction, routing and neighbor-isolation contracts are separate."]
-        records.append({"layer_id": int(layer_id),
+        caches = {}
+        for cache_name in ('key_cache', 'value_cache'):
+            cache = getattr(scratch, cache_name, None)
+            caches[cache_name] = ({'ptr': int(cache.ptr), 'nbytes': int(cache.nbytes)}
+                                  if cache is not None else None)
+        records.append({"layer_id": int(layer_id), "cache_views": caches,
                         "rows": getattr(scratch, 'rows', None),
                         "start": getattr(scratch, 'start', None),
                         "position": kwargs.get('position'), "spans": spans})
