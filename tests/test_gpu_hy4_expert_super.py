@@ -20,11 +20,15 @@ def test_q4_superblock_projection_matches_fp64_and_preserves_padding(gather, sca
     from hipengine.kernels.registry import resolve
 
     rng = np.random.default_rng(3741)
-    experts, tokens, top_k, n, k = 7, 43, 3, 39, 768
+    # Counts cover both sides of the eight-row cutoff, a full tile followed
+    # by a short tile, and the empty tile appended to keep the count even.
+    counts = [1, 7, 8, 9, 16, 19]
+    experts, top_k, n, k = len(counts), 3, 39, 768
+    tokens = sum(counts) // top_k
     raw, weights = _q4_k_pack(rng, experts, n, k)
-    ids = rng.integers(experts, size=(tokens, top_k))
-    ids[:13, :] = 2  # one expert spans multiple tiles; the last tile is not full
+    ids = rng.permutation(np.repeat(np.arange(experts), counts)).reshape(tokens, top_k)
     plan = expert_tile_plan(ids)
+    assert plan['tile_cnt'].tolist() == [1, 7, 8, 9, 16, 16, 3, 0]
     valid = plan['rowmask'].astype(bool)
     routes = plan['row_route'][valid]
     source = plan['row_src'].copy()

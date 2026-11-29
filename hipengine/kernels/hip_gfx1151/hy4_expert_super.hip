@@ -80,15 +80,16 @@ __device__ __forceinline__ u8v load16(const uint8_t *p) {
 
 // Each wave owns one expert tile (16 compact rows) and 32 columns. B is
 // per-lane column; A rows 2*s/17+2*s are duplicated across the two halves.
-__global__ __launch_bounds__(32) void expert_super(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
-                                                   const _Float16 *__restrict__ sums, const uint8_t *__restrict__ raw,
-                                                   const int *__restrict__ te, const int *__restrict__ tr,
-                                                   const int *__restrict__ tc, const int *__restrict__ route,
-                                                   float *__restrict__ out, int rows, int n, int ns) {
+template <int Groups>
+__device__ __forceinline__ void project(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
+                                        const _Float16 *__restrict__ sums, const uint8_t *__restrict__ raw,
+                                        const int *__restrict__ te, const int *__restrict__ tr,
+                                        const int *__restrict__ tc, const int *__restrict__ route,
+                                        float *__restrict__ out, int rows, int n, int ns) {
   const int lane = threadIdx.x, col = blockIdx.x * 32 + lane, tile = blockIdx.y, r0 = tr[tile];
   const int ra = r0 + ((lane & 15) >> 1);
   const uint8_t *wrow = raw + ((int64_t)te[tile] * n + (col < n ? col : 0)) * ns * 144;
-  f8 acc[2] = {};
+  f8 acc[Groups] = {};
   for (int sb = 0; sb < ns; ++sb) {
     const uint8_t *w = wrow + (int64_t)sb * 144;
     u4 h;
@@ -96,7 +97,7 @@ __global__ __launch_bounds__(32) void expert_super(const _Float16 *__restrict__ 
     _Float16 d, dm;
     __builtin_memcpy(&d, w, 2);
     __builtin_memcpy(&dm, w + 2, 2);
-    f8 hi[2] = {}, lo[2] = {};
+    f8 hi[Groups] = {}, lo[Groups] = {};
 #pragma unroll
     for (int pair = 0; pair < 4; ++pair) {
       const u8v w0 = load16(w + 16 + pair * 32), w1 = load16(w + 32 + pair * 32);
@@ -107,7 +108,7 @@ __global__ __launch_bounds__(32) void expert_super(const _Float16 *__restrict__ 
         const h16 wa = __builtin_convertvector((w0 >> (p * 4)) & (uint8_t)15, h16) * sc;
         const h16 wb = __builtin_convertvector((w1 >> (p * 4)) & (uint8_t)15, h16) * sc;
 #pragma unroll
-        for (int g = 0; g < 2; ++g) {
+        for (int g = 0; g < Groups; ++g) {
           const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * 64);
           hi[g] = dot(a[1], wb, dot(a[0], wa, hi[g]));
           lo[g] = dot(a[3], wb, dot(a[2], wa, lo[g]));
@@ -122,7 +123,7 @@ __global__ __launch_bounds__(32) void expert_super(const _Float16 *__restrict__ 
       m[8 + j] = (_Float16)(mn * 0x1p-12f);
     }
 #pragma unroll
-    for (int g = 0; g < 2; ++g) {
+    for (int g = 0; g < Groups; ++g) {
       const int64_t sr = (int64_t)sb * rows + ra + 8 * g;
       const f8 z = {};
       const f8 correction = dot(reinterpret_cast<const h16 *>(sums)[sr], m, z);
@@ -139,7 +140,7 @@ __global__ __launch_bounds__(32) void expert_super(const _Float16 *__restrict__ 
     return;
   const int count = tc[tile];
 #pragma unroll
-  for (int g = 0; g < 2; ++g)
+  for (int g = 0; g < Groups; ++g)
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
       const int rel = 8 * g + s;
@@ -149,6 +150,21 @@ __global__ __launch_bounds__(32) void expert_super(const _Float16 *__restrict__ 
           out[(int64_t)y * n + col] = acc[g][s];
       }
     }
+}
+
+__global__ __launch_bounds__(32) void expert_super(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
+                                                   const _Float16 *__restrict__ sums, const uint8_t *__restrict__ raw,
+                                                   const int *__restrict__ te, const int *__restrict__ tr,
+                                                   const int *__restrict__ tc, const int *__restrict__ route,
+                                                   float *__restrict__ out, int rows, int n, int ns) {
+  // Each wave handles one tile. Omit the upper eight rows only when all are padding.
+  const int count = tc[blockIdx.y];
+  if (count == 0)
+    return;
+  if (count <= 8)
+    project<1>(parts, scale, sums, raw, te, tr, tc, route, out, rows, n, ns);
+  else
+    project<2>(parts, scale, sums, raw, te, tr, tc, route, out, rows, n, ns);
 }
 } // namespace
 
