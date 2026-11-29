@@ -42,6 +42,11 @@ def capture_prefill_arguments(runner, *, read, phase="prefill"):
                         "start": getattr(scratch, 'start', None),
                         "paged_max_context_len": kwargs.get('paged_max_context_len'),
                         "position": kwargs.get('position'), "spans": spans})
+        if phase == 'prefill':
+            append = capture_spans(getattr(scratch, 'append_spans', None), read=read)
+            append['observation_point'] = spans['observation_point']
+            append['limitations'] = list(spans['limitations'])
+            records[-1]['append_spans'] = append
         return original(layer_id, hidden_ptr, out_ptr, scratch, *args, **kwargs)
     setattr(runner, name, MethodType(wrapped, runner))
     try:

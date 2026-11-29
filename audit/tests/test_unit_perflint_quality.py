@@ -75,6 +75,20 @@ def test_prefill_arguments_record_explicit_paged_context():
     assert records[0]['paged_max_context_len'] == 19
 
 
+def test_prefill_arguments_capture_write_spans_separately(monkeypatch):
+    from audit.hipaudit.perflint.quality import capture_prefill_arguments
+    from audit.hipaudit.perflint import device_controls
+    monkeypatch.setattr(device_controls, 'capture_spans',
+                        lambda spans, **kw: {'source': spans})
+    runner = NS(_run_full_attention_prefill_layer_aotriton=lambda *a, **kw: None)
+    scratch = NS(prefill_spans='attention', append_spans='write')
+    with capture_prefill_arguments(runner, read=lambda x: x) as records:
+        runner._run_full_attention_prefill_layer_aotriton(3, 1, 2, scratch)
+    assert records[0]['spans']['source'] == 'attention'
+    assert records[0]['append_spans']['source'] == 'write'
+    assert records[0]['append_spans']['observation_point'] == 'before_full_attention_prefill_layer'
+
+
 def test_decode_arguments_use_layer_specific_spans(monkeypatch):
     from audit.hipaudit.perflint.quality import capture_prefill_arguments
     from audit.hipaudit.perflint import device_controls
