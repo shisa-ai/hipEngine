@@ -116,6 +116,25 @@ def test_real_evaluator_schedule_reaches_closeout_without_profile_promotion(tmp_
     mismatch = closeout_report(run, replay=replay, quality=quality)
     assert next(c for c in mismatch['checks'] if c['name'] == 'evaluation_provenance_association')['status'] == 'unknown'
     run['scenario']['profile'] = 'production'
+    candidate_path = tmp_path / 'candidate.json'
+    candidate = json.loads(candidate_path.read_text())
+    candidate['controls'][1]['state_owner_request_id'] = 'foreign'
+    candidate_path.write_text(json.dumps(candidate))
+    # Refresh the synthetic producer receipt, not the evaluator verdict.
+    from audit.hipaudit.perflint.evidence import file_digest
+    receipt = json.loads(receipt_path.read_text())
+    for ref in receipt['captures']:
+        if ref['path'] == str(candidate_path):
+            ref['sha256'] = file_digest(candidate_path)
+    receipt_path.write_text(json.dumps(receipt))
+    failed_replay = replay_evaluator(packet, root=ROOT)
+    assert failed_replay['evaluation']['decision']['status'] == 'failed'
+    failed_report = closeout_report(run, replay=failed_replay, quality=quality)
+    assert failed_report['measurement_validity'] == 'invalid'
+    assert 'PERF026' in {f['rule_id'] for f in failed_report['findings']}
+    quality['observed_schedules'][0][1]['input_token_id'] = 3
+    unbound = closeout_report(run, replay=failed_replay, quality=quality)
+    assert unbound['measurement_validity'] == 'unknown'
     quality['observed_schedules'][0][1]['input_token_id'] = 3
     report = closeout_report(run, replay=replay, quality=quality)
     assert next(c for c in report['checks'] if c['name'] == 'profile_public_schedule_match')['status'] == 'unknown'

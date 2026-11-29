@@ -118,8 +118,12 @@ def closeout_report(run, *, replay=None, baseline=None, impact=None, test_execut
     if not comparison or not comparison["comparable"]:
         findings.append(finding("PERF015", "No compatible baseline supplied; comparative improvement is not established.",
                                 comparison, kind="measurement_issue", confidence="proven"))
+    bound_profile_failure = matches and schedule_match and verdict == 'failed'
+    if bound_profile_failure:
+        findings.append(finding('PERF026', 'The independent evaluator rejected captures associated with this measured workload; inspect the failed contract.',
+                                evaluation['decision'], kind='measurement_issue', confidence='proven'))
     known_invalid = (measurement_validity(run) == "invalid" or stable is True
-                     or (phase_execution or {}).get('status') == 'failed')
+                     or bound_profile_failure or (phase_execution or {}).get('status') == 'failed')
     if test_execution and test_execution.get("verdict") == "failed":
         test_source = test_execution.get("source", {})
         source_matches = all(run["source"].get(key) and
