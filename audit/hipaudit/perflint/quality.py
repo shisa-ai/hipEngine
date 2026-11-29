@@ -285,6 +285,14 @@ class PublicQualityCapture(AbstractContextManager):
         lease_session = getattr(getattr(row, "lease", None), "session", None)
         allocation = getattr(row, "kv_allocation", None)
         physical_slot = getattr(slot.session, "_resident_slot_index", None)
+        if phase == 'decode' and physical_slot is None:
+            group = (getattr(owner, '_last_execution_manifest', None) or {}).get('physical_group', {})
+            request_ids = group.get('request_ids') or []
+            slot_ids = group.get('global_slot_indices') or []
+            if (len(request_ids) == len(slot_ids) and request_ids.count(row.request_id) == 1):
+                observed_slot = slot_ids[request_ids.index(row.request_id)]
+                if type(observed_slot) is int and observed_slot >= 0:
+                    physical_slot = observed_slot
         owners = [row.request_id, slot.request_id, getattr(allocation, "request_id", None)]
         consistent = (None if None in owners or lease_session is None else
                       len(set(owners)) == 1 and lease_session is slot.session)

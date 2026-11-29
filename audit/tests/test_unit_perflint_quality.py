@@ -143,6 +143,21 @@ def test_missing_physical_slot_is_not_invented_as_zero():
     assert capture.rows[1]['physical_slot'] == 0
 
 
+def test_decode_slot_uses_request_mapping_not_row_order():
+    owner, row = owner_fixture()
+    del row.slot.session._resident_slot_index
+    owner._last_execution_manifest = {'physical_group': {
+        'request_ids': [99, row.request_id], 'global_slot_indices': [2, 5]}}
+    capture = PublicQualityCapture(owner, probe=lambda *args: (np.array([1., 2.]), {}))
+    capture._record(owner, row, 'decode', 2)
+    assert capture.rows[-1]['physical_slot'] == 5
+    capture._record(owner, row, 'prefill', 2)
+    assert capture.rows[-1]['physical_slot'] is None
+    owner._last_execution_manifest['physical_group']['request_ids'] = [99, 99]
+    capture._record(owner, row, 'decode', 2)
+    assert capture.rows[-1]['physical_slot'] is None
+
+
 def test_execution_state_preserves_absent_empty_and_actual_owners():
     from audit.hipaudit.perflint.quality import capture_execution_state
     owner = NS()
