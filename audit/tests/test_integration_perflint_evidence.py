@@ -1,0 +1,139 @@
+"""Real CPU evaluator replay; synthetic logits/controls do not establish GPU coverage."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from audit.hipaudit.perflint.evidence import replay_evaluator
+from hipengine.benchmark.control_capture import schedule_c1_control_records, build_control_fixture
+from hipengine.benchmark.execution_profiles import EXECUTION_PROFILE_CAPTURE_KIND
+from hipengine.execution_profiles import build_variant_manifest, VariantSelection, manifest_sha256
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def packet_fixture(root):
+    def save(name, payload):
+        (root / name).write_text(json.dumps(payload))
+        return name
+    manifests = {}
+    for profile in ("strict", "production"):
+        manifests[profile] = build_variant_manifest(
+            profile=profile, backend="hip_gfx1151", model="fixture", quant="fixture",
+            kv_policy="paged_bf16", graph_policy="eager",
+            selections=(VariantSelection(layer="linear", scope="c1", selected_variant="exact",
+                                         strict_fallback_variant="exact"),))
+        save(f"{profile}-manifest.json", manifests[profile])
+    np.save(root / "logits.npy", np.array([[4., 1., 0., -1.], [4., 1., 0., -1.]], dtype=np.float32))
+    for name, profile, scenario in (("strict", "strict", "main"), ("candidate", "production", "main"),
+                                    ("repeat", "production", "main"), ("isolation", "production", "neighbor")):
+        controls = schedule_c1_control_records(scenario_id=scenario, request_id="request", prompt_ids=[1, 2],
+                                               teacher_token_ids=[0], route_top_k=1, graph_bucket="eager")
+        save(f"{scenario}-expected.json", build_control_fixture(scenario_id=scenario, records=controls))
+        save(f"{name}.json", {"kind": EXECUTION_PROFILE_CAPTURE_KIND, "schema_version": 1,
+            "execution_profile": profile, "scenario_id": scenario, "run_id": name,
+            "variant_manifest_sha256": manifest_sha256(manifests[profile]), "repeat_index": int(name == "repeat"),
+            "logits_path": "logits.npy", "selected_token_ids": [0, 0],
+            "controls": [c.to_dict() for c in controls],
+            "rows": [{"scenario_id": scenario, "scenario_step": i, "request_id": "request", "teacher_step": i,
+                      "category": "fixture", "shape": "c1", "transition": "steady", "teacher_token_id": 0} for i in range(2)]})
+    save("tasks.json", {"synthetic_task": {"passed": True, "evidence": "synthetic control"}})
+    packet = {"schema_version": 1, "arithmetic_class": "T0",
+              "variant_manifest": "production-manifest.json", "strict_manifest": "strict-manifest.json",
+              "strict_capture": "strict.json", "candidate_capture": "candidate.json",
+              "repeat_capture": ["repeat.json"], "isolation_capture": ["isolation.json"],
+              "comparison_controls": ["neighbor-expected.json"], "expected_controls": "main-expected.json",
+              "strict_expected_controls": "main-expected.json", "task_results": "tasks.json"}
+    save("packet.json", packet)
+    return root / "packet.json"
+
+
+def test_replay_existing_gate_without_trusting_stored_pass(tmp_path):
+    packet = packet_fixture(tmp_path)
+    result = replay_evaluator(packet, root=ROOT)
+    assert result["status"] == "observed", result
+    assert result["evaluation"]["decision"]["status"] == "passed"
+    assert not result["eligible_for_performance_claim"]
+    assert any(i["path"].endswith("logits.npy") for i in result["inputs"])
+    candidate = tmp_path / "candidate.json"
+    bad = json.loads(candidate.read_text())
+    bad["controls"][1]["state_owner_request_id"] = "wrong-owner"
+    candidate.write_text(json.dumps(bad))
+    result = replay_evaluator(packet, root=ROOT)
+    assert result["status"] == "observed"
+    assert result["evaluation"]["decision"]["status"] == "failed"
+    assert not result["evaluation"]["control_semantics"]["passed"]
+
+
+def test_nonfinite_logits_and_missing_repeat_cannot_win(tmp_path):
+    packet = packet_fixture(tmp_path)
+    np.save(tmp_path / "bad.npy", np.full((2, 4), np.nan, dtype=np.float32))
+    path = tmp_path / "candidate.json"
+    payload = json.loads(path.read_text()); payload["logits_path"] = "bad.npy"; path.write_text(json.dumps(payload))
+    result = replay_evaluator(packet, root=ROOT)
+    assert result["status"] == "observed", result
+    assert result["evaluation"]["decision"]["status"] == "failed"
+    packet_fixture(tmp_path)
+    payload = json.loads(packet.read_text()); payload["repeat_capture"] = []; packet.write_text(json.dumps(payload))
+    result = replay_evaluator(packet, root=ROOT)
+    assert result["evaluation"]["decision"]["status"] == "failed"
+
+
+def test_missing_raw_input_is_unavailable_not_pass(tmp_path):
+    packet = packet_fixture(tmp_path)
+    (tmp_path / "logits.npy").unlink()
+    result = replay_evaluator(packet, root=ROOT)
+    assert result["status"] == "unavailable" and result["evaluation"] is None
+
+
+def test_threshold_override_is_not_accepted(tmp_path):
+    packet = packet_fixture(tmp_path)
+    payload = json.loads(packet.read_text()); payload["thresholds"] = "loosened.json"; packet.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="unknown fields"):
+        replay_evaluator(packet, root=ROOT)
+
+
+def test_timeout_is_a_tool_error_not_a_verdict(tmp_path):
+    packet = packet_fixture(tmp_path)
+    result = replay_evaluator(packet, root=ROOT, timeout=0.000001)
+    assert result["status"] == "error" and result["evaluation"] is None
+
+
+def test_cli_replays_packet_and_keeps_unbound_census_unknown(tmp_path):
+    import subprocess
+    import sys
+    from audit.tests.test_unit_perflint_census import run_record
+    packet = packet_fixture(tmp_path)
+    run = run_record()
+    run["variant_manifest"] = json.loads((tmp_path / "production-manifest.json").read_text())
+    run["scenario"]["profile"] = "production"
+    path = tmp_path / "run.json"; path.write_text(json.dumps(run))
+    result = subprocess.run([sys.executable, str(ROOT / "audit/audit.py"), "perflint", "closeout",
+                             "--run", str(path), "--packet", str(packet), "--root", str(ROOT), "--format", "json"],
+                            cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    checks = {c["name"]: c for c in report["checks"]}
+    assert checks["independent_profile_evaluation"]["status"] == "passed"
+    assert checks["profile_manifest_match"]["status"] == "observed"
+    assert checks["evaluation_to_measurement_binding"]["status"] == "unknown"
+    assert not report["eligible_for_measured_best"]
+
+
+def test_frozen_scorer_ignores_candidate_edits(tmp_path):
+    import subprocess
+    from audit.hipaudit.perflint.evidence import SCORER_FILES
+    repo = tmp_path / "repo"; repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for name in SCORER_FILES:
+        path = repo / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes((ROOT / name).read_bytes())
+    subprocess.run(["git", "add", *SCORER_FILES], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture scorer"], cwd=repo, check=True)
+    (repo / SCORER_FILES[0]).write_text('raise RuntimeError("candidate scorer must not execute")\n')
+    packet = packet_fixture(tmp_path)
+    result = replay_evaluator(packet, root=repo)
+    assert result["evaluation"]["decision"]["status"] == "passed", result
+    assert result["scorer"]["worktree_differences"] == [SCORER_FILES[0]]

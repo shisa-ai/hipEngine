@@ -1,0 +1,57 @@
+"""Generated engineering closeout; evidence gaps are not product failures."""
+from __future__ import annotations
+
+from .records import compare_runs, measurement_validity, validate_run
+from .rules import finding
+
+
+def closeout_report(run, *, replay=None, baseline=None, impact=None):
+    validate_run(run)
+    checks, findings = [], list(run.get("findings", []))
+    def check(name, status, evidence):
+        checks.append({"name": name, "status": status, "evidence": evidence})
+    route = run["scenario"].get("route_observed") is True
+    check("actual_route", "observed" if route else "unknown", {
+        "entry_point": run["scenario"]["entry_point"], "route": run["scenario"]["route"],
+        "phase": run["scenario"]["phase"], "fallback_reasons": run["scenario"].get("fallback_reasons")})
+    check("completed_work", "observed" if run.get("work_valid") is True else
+          "failed" if run.get("work_valid") is False else "unknown", run["work"])
+    stable = run.get("source_changed_during_capture")
+    check("stable_source", "observed" if stable is False else "failed" if stable is True else "unknown", run["source"])
+    check("loaded_builds", "observed" if run.get("builds") else "unknown", run.get("builds", []))
+    evaluation = replay.get("evaluation") if replay and replay.get("status") == "observed" else None
+    verdict = evaluation["decision"]["status"] if evaluation else "unknown"
+    check("independent_profile_evaluation", verdict, replay)
+    if evaluation:
+        from hipengine.execution_profiles import manifest_sha256
+        manifest = run.get("variant_manifest")
+        matches = bool(manifest and manifest_sha256(manifest) == evaluation["variant_manifest_sha256"]
+                       and run["scenario"]["profile"] == evaluation["execution_profile"])
+        check("profile_manifest_match", "observed" if matches else "failed", {
+            "evaluated": evaluation["variant_manifest_sha256"],
+            "measured": manifest_sha256(manifest) if manifest else None})
+        if verdict == "failed":
+            findings.append(finding("PERF026", "Independent profile evaluator rejected the supplied captures; not a measured win.",
+                                    evaluation["decision"], kind="measurement_issue", confidence="proven"))
+    # A matching variant manifest alone is not enough: it carries no actual model
+    # data, shape, source/build or row ownership binding to this timing capture.
+    check("evaluation_to_measurement_binding", "unknown",
+          "Separate profile captures are not yet bound to this public census's model/source/build/shape. Numerical results remain separate.")
+    if impact is None:
+        check("owning_tests", "unknown", "Supply the generated preflight report; recommendations are not test execution.")
+    else:
+        check("owning_tests", "unknown", {"selected": impact.get("tests", []),
+              "unresolved": impact.get("unresolved", []), "missing_selected_tests": impact.get("missing_selected_tests", []),
+              "reason": "Preflight selects tests but contains no independent execution result."})
+        findings.extend(impact.get("findings", []))
+    comparison = compare_runs(baseline, run) if baseline is not None else None
+    check("compatible_parent", "observed" if comparison and comparison["comparable"] else "unknown", comparison)
+    known_invalid = measurement_validity(run) == "invalid" or stable is True
+    # An unbound numerical failure does not prove this different census failed.
+    validity = "invalid" if known_invalid else "unknown"
+    return {"schema_version": 1, "kind": "perflint_closeout", "run_id": run["run_id"],
+            "status": "partial", "measurement_validity": validity,
+            "eligible_for_performance_claim": False, "eligible_for_measured_best": False,
+            "checks": checks, "findings": findings, "comparison": comparison,
+            "next_actions": ["Bind actual numerical/ownership capture identity and provenance to the measured route.",
+                             "Run the selected owning tests and retain their execution result; resolve impact gaps."]}

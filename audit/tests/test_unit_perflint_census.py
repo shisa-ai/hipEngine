@@ -52,6 +52,15 @@ class RecordsTest(unittest.TestCase):
         r = run_record(); r["observations"] *= 2
         with self.assertRaises(ValueError): validate_run(r)
 
+    def test_invalid_or_changed_source_suppresses_comparison_deltas(self):
+        for key in ("work_valid", "source_changed_during_capture"):
+            candidate = run_record()
+            candidate[key] = key != "work_valid"
+            report = compare_runs(run_record(), candidate)
+            self.assertFalse(report["comparable"])
+            self.assertEqual(report["measurement_validity"], "invalid")
+            self.assertTrue(all(d["delta"] is None for d in report["deltas"]))
+
     def test_compatible_structural_delta_does_not_certify_numerics(self):
         b, c = run_record(), run_record(); c["run_id"] = "candidate"
         c["observations"][0]["value"] = 6

@@ -14,6 +14,9 @@ python3 audit/audit.py perflint diff --base main --merge-base --staged --format 
 python3 audit/audit.py perflint trace --input /tmp/profile --marker perflint.decode
 python3 audit/audit.py perflint report --capture /tmp/capture.json \
   --trace-dir /tmp/profile --phase decode --output /tmp/decode.json
+python3 audit/audit.py perflint evaluate --packet /tmp/profile-inputs.json --scorer-base HEAD
+python3 audit/audit.py perflint closeout --run /tmp/decode.json \
+  --packet /tmp/profile-inputs.json --impact /tmp/preflight.json
 python3 audit/audit.py perflint compare --base /tmp/parent.json --candidate /tmp/candidate.json
 python3 audit/audit.py perflint scaling --input /tmp/c1.json /tmp/c2.json /tmp/c4.json \
   --metric hip.kernel_launch_api_calls
@@ -68,6 +71,36 @@ Pass repeatable `--selected-test` module paths from an optimization loop to expo
 omitted tests as PERF027. Changed tests/evaluator inputs receive a PERF028 review
 lead, not an accusation of weakened scoring. Compare with the independent base
 scorer before accepting a performance claim; preflight does not certify a win.
+
+## Replay correctness evidence and generate closeout
+
+`evaluate` runs the existing `scripts/execution_profile_gate.py` from a committed
+`--scorer-base` in an isolated temporary directory. Its local evaluator modules
+come from that revision, not the candidate worktree. It reopens raw captures and
+logit arrays, records input hashes, and detects inputs changed during evaluation.
+It does not accept stored verdicts or threshold overrides. Nothing runs on a GPU.
+
+The packet is JSON with `schema_version: 1`, `arithmetic_class` (`T0`–`T3`), and
+paths named after the existing gate options: `variant_manifest`,
+`strict_manifest`, `strict_capture`, `candidate_capture`, `expected_controls`,
+`strict_expected_controls`, and `task_results`. Repeatable options are lists:
+`repeat_capture`, `isolation_capture`, `batch_invariant_capture`, and
+`comparison_controls`. `bf16_logits` is optional. Paths are relative to the
+packet. See `docs/TESTING.md` for the gate's capture and fixture contracts.
+
+`closeout` combines a phase report with optional parent, impact, and raw evaluator
+inputs. It reruns the evaluator rather than trusting an earlier report. Completed
+analysis, including a rejected numerical candidate, exits `0`; a scorer crash or
+malformed packet exits `2`. Missing raw data remains unavailable. Supplied task
+verdicts and expected controls still require independent provenance review.
+
+A matching variant manifest does not bind separate quality captures to a census's
+model data, source/build, shape or actual route. That binding is not implemented
+in this adapter yet. Closeout reports it as unknown and keeps measured-best
+eligibility false; selected tests are likewise not proof they ran. These are
+limits on claims, not restrictions on running a candidate. A frozen scorer also
+assumes a trusted base revision and Python environment; it is not a sandbox for
+untrusted code.
 
 ## Capture a real route
 

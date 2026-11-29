@@ -53,7 +53,8 @@ def validate_run(run):
 
 def measurement_validity(run):
     """Do not upgrade an agent-written PASS to an independently verified verdict."""
-    if run["correctness"]["status"] == "failed" or run.get("work_valid") is False:
+    if (run["correctness"]["status"] == "failed" or run.get("work_valid") is False
+            or run.get("source_changed_during_capture") is True):
         return "invalid"
     # The evidence adapter must validate the original evaluator artifact and bind
     # its manifest/capture identity, not merely carry a boolean in a census file.
@@ -63,6 +64,11 @@ def measurement_validity(run):
 def compare_runs(base, candidate):
     validate_run(base); validate_run(candidate)
     reasons = []
+    if any(measurement_validity(run) == "invalid" for run in (base, candidate)):
+        reasons.append("invalid work or correctness")
+    for run in (base, candidate):
+        if run.get("source_changed_during_capture") is True:
+            reasons.append(f"{run['run_id']}: source changed during capture")
     for name in SCENARIO_KEYS:
         if base["scenario"][name] != candidate["scenario"][name]:
             reasons.append(f"scenario.{name} differs")
