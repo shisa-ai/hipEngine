@@ -77,6 +77,17 @@ separate scaling series; do not mix their implementations into one sweep.
 Numerical eligibility is unknown until independently
 validated evaluator evidence is attached; a census cannot certify correctness.
 
+PERF024 examines explicitly attributed `kv.relocation_bytes` observations with
+unit `bytes` across at least three compatible `context_length` points. Appended
+input positions per logical step must be positive and unchanged. Every point
+after the smallest context must grow faster than the context ratio raised to
+1.5; this is an advisory threshold, not an asymptotic-complexity verdict.
+Observations tagged `required_compaction`, `required_relocation`, or
+`storage_policy_change` suppress this advisory without changing the reported
+ratios. Attention-read and generic copy metrics do not trigger it. The public
+collector does not currently attribute KV relocation bytes: supply an actual
+operation-specific observation, or leave this coverage unknown.
+
 ## Review repeated census findings
 
 `report` includes a `scope` hash on each finding. To omit a reviewed advisory
