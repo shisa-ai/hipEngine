@@ -145,8 +145,8 @@ def _submitted_work(samples):
                     or any(type(s) is not int or s < 0 or s >= len(mask) for s in slots)
                     or any(type(v) is not bool for v in mask)):
                 failures.append(f'sample {index}: invalid submitted request/slot/mask mapping')
-            elif len(set(slots)) != len(slots) or any(not mask[s] for s in slots):
-                failures.append(f'sample {index}: duplicate or inactive submitted slot')
+            elif len(set(slots)) != len(slots) or [i for i, active in enumerate(mask) if active] != slots:
+                failures.append(f'sample {index}: active mask lanes differ from submitted slots')
     return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
             'failures': failures, 'unknown': unknown, 'scope': 'host submission only, not device ownership'}
 

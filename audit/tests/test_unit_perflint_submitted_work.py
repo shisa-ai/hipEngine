@@ -7,6 +7,9 @@ def test_submitted_slots_bad_repaired_and_missing_controls():
     publication = {'requested_ids': [7], 'submitted_work': work}
     samples = [({'publications': [publication]}, None)]
     assert _submitted_work(samples)['status'] == 'passed'
+    work['active_mask'] = [True, False, True]
+    assert _submitted_work(samples)['status'] == 'failed'
+    work['active_mask'] = [False, False, True]
     work['slot_ids'] = [0]
     assert _submitted_work(samples)['status'] == 'failed'
     work['slot_ids'] = [3]
