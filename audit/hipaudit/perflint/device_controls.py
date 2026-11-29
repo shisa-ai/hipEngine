@@ -90,6 +90,36 @@ def check_prefill_arguments(rows):
             'limitations': ['Checks only observed c1 chunk positions/counts; layer completeness, page ownership and transactions are separate.']}
 
 
+def check_decode_arguments(rows):
+    """Check observed c1 uniform decode calls without inferring absent tensors."""
+    failures, unknown, observed = [], [], 0
+    for index, row in enumerate(rows):
+        if row.get('phase') != 'decode':
+            continue
+        arguments = row.get('decode_layer_arguments', [])
+        if not arguments:
+            unknown.append(f'row {index}: decode arguments not observed')
+        for arg in arguments:
+            label = f"row {index} layer {arg.get('layer_id')}"
+            position = arg.get('position')
+            spans = arg.get('spans', {})
+            if type(position) is not int or spans.get('spans_mode') != 'uniform' or spans.get('span_role') != 'decode':
+                unknown.append(label + ': uniform decode position/spans unavailable')
+                continue
+            counts = spans.get('tensors', {}).get('live_counts', {})
+            if counts.get('status') != 'observed':
+                unknown.append(label + ': live counts unavailable')
+                continue
+            if position != row.get('position') or counts.get('values') != [position + 1]:
+                failures.append(label + ': layer position/live count differs from request')
+            else:
+                observed += 1
+    return {'status': 'failed' if failures else 'unknown' if unknown or not observed else 'passed',
+            'failures': failures, 'unknown': unknown, 'observed_layer_calls': observed,
+            'complete_ownership_contract': False,
+            'limitations': ['Observed c1 positions/counts only; not complete layer, page ownership or transaction coverage.']}
+
+
 def capture_spans(spans, *, read):
     if spans is None:
         return {'status': 'unavailable', 'reason': 'no live spans exposed',

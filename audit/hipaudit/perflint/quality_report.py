@@ -284,7 +284,8 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
         "limitations": ["Short public-route numerical smoke, not the complete profile gate or task suite.",
             "Device ownership/transactions, neighbor isolation and task quality remain outside this adapter.",
             "Free-running schedules are compared only when every captured input token/position agrees."]}
-    from .device_controls import check_span_rows, check_prefill_arguments
+    from .device_controls import check_span_rows, check_prefill_arguments, check_decode_arguments
+    report["decode_argument_consistency"] = check_decode_arguments([r for q, _ in samples for r in q["rows"]])
     report["prefill_argument_consistency"] = check_prefill_arguments([r for q, _ in samples for r in q["rows"]])
     report["device_span_consistency"] = check_span_rows([r for q, _ in samples for r in q["rows"]])
     report["strict_device_span_consistency"] = check_span_rows([r for q, _ in reference for r in q["rows"]])
