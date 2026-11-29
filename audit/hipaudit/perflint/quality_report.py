@@ -179,7 +179,7 @@ def _resolved_groups(samples):
         for row, publication in zip(rows, publications, strict=True):
             if row['phase'] != 'decode':
                 continue
-            group = (row.get('execution_manifest') or {}).get('physical_group') or {}
+            group = (publication.get('execution_manifest') or {}).get('physical_group') or {}
             work = publication.get('submitted_work') or {}
             if not group or not work.get('slot_ids'):
                 unknown.append(f'sample {index}: resolved group or submitted slots unavailable')

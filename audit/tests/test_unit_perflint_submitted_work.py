@@ -6,7 +6,8 @@ def test_resolved_group_matches_actual_submitted_slots():
     from audit.hipaudit.perflint.quality_report import _resolved_groups
     group = {'request_ids': [7], 'global_slot_indices': [2]}
     samples = [({'rows': [{'phase': 'decode', 'request_id': 7, 'execution_manifest': {'physical_group': group}}],
-                 'publications': [{'submitted_work': {'request_ids': [7], 'slot_ids': [2]}}]}, None)]
+                 'publications': [{'execution_manifest': {'physical_group': group},
+                                   'submitted_work': {'request_ids': [7], 'slot_ids': [2]}}]}, None)]
     assert _resolved_groups(samples)['status'] == 'passed'
     samples[0][0]['rows'][0]['request_id'] = 8
     assert _resolved_groups(samples)['status'] == 'failed'
@@ -14,7 +15,10 @@ def test_resolved_group_matches_actual_submitted_slots():
     assert _resolved_groups(samples)['status'] == 'passed'
     group['global_slot_indices'] = [0]
     assert _resolved_groups(samples)['status'] == 'failed'
-    samples[0][0]['rows'][0]['execution_manifest'] = {}
+    group['global_slot_indices'] = [2]
+    samples[0][0]['rows'][0]['execution_manifest'] = {'physical_group': {'request_ids': [999]}}
+    assert _resolved_groups(samples)['status'] == 'passed'  # Earlier snapshot is not authoritative.
+    samples[0][0]['publications'][0].pop('execution_manifest')
     assert _resolved_groups(samples)['status'] == 'unknown'
     assert _resolved_groups([])['status'] == 'unknown'
 
