@@ -52,6 +52,18 @@ def test_native_handles_bad_repaired_and_cache(values, leak, returned):
     assert lifecycle_report(p)['native_handles']['stream']['status'] == 'unknown'
 
 
+def test_inconsistent_native_handle_accounting_is_unknown():
+    p = packet()
+    for cycle in p['cycles']:
+        for stage in ('before_create', 'after_close'):
+            cycle['native_handles_' + stage] = {
+                kind: {'live': 0, 'created': 2, 'destroyed': 1, 'unmatched_destroy': 0}
+                for kind in ('stream', 'event')}
+    result = lifecycle_report(p)
+    assert result['native_handles']['stream']['status'] == 'unknown'
+    assert not result['findings']
+
+
 def test_allocation_count_growth_is_independent_of_live_bytes():
     p = packet((32, 32, 32))
     for index, cycle in enumerate(p['cycles']):

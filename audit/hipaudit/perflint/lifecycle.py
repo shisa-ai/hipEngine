@@ -48,7 +48,10 @@ def lifecycle_report(packet):
         valid = not reasons and all(isinstance(s, dict) and all(
             type(s.get(k)) is int and s[k] >= 0
             for k in ('live', 'created', 'destroyed', 'unmatched_destroy')) for s in snapshots)
-        valid = valid and all(s['unmatched_destroy'] == 0 for s in snapshots)
+        valid = valid and all(s['unmatched_destroy'] == 0
+                              and s['created'] - s['destroyed'] == s['live'] for s in snapshots)
+        valid = valid and all(b[k] >= a[k] for a, b in zip(snapshots, snapshots[1:])
+                              for k in ('created', 'destroyed'))
         valid = valid and all(a == b for a, b in zip(snapshots[1:-1:2], snapshots[2::2]))
         after = [s['live'] for s in snapshots[1::2]] if valid else []
         deltas = [b - a for a, b in zip(after, after[1:])] if valid else None
