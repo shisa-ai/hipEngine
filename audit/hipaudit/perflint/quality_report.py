@@ -383,7 +383,8 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
             "Free-running schedules are compared only when every captured input token/position agrees."]}
     from .kv_write_probe import check_kv_writes
     report['kv_write_consistency'] = check_kv_writes([r for q, _ in samples for r in q['rows']])
-    from .device_controls import check_span_rows, check_prefill_arguments, check_decode_arguments
+    from .device_controls import check_span_rows, check_prefill_arguments, check_decode_arguments, check_allocation_coordinates
+    report['allocation_coordinate_consistency'] = check_allocation_coordinates([r for q, _ in samples for r in q['rows']])
     report["decode_argument_consistency"] = check_decode_arguments([r for q, _ in samples for r in q["rows"]])
     report["prefill_argument_consistency"] = check_prefill_arguments([r for q, _ in samples for r in q["rows"]])
     report["device_span_consistency"] = check_span_rows([r for q, _ in samples for r in q["rows"]])

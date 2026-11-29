@@ -19,6 +19,37 @@ def read_integer_tensor(tensor, *, runtime, max_elements=65536):
     return host.tolist()
 
 
+def check_allocation_coordinates(rows):
+    """Validate host allocation coordinates without requiring contiguous pages."""
+    failures, unknown = [], [] if rows else ['no allocation rows observed']
+    for index, row in enumerate(rows):
+        allocation = row.get('kv_allocation') or {}
+        label = f'row {index}'
+        owner, expected = allocation.get('request_id'), row.get('request_id')
+        if owner is None or expected is None:
+            unknown.append(label + ': allocation owner unavailable')
+        elif owner != expected:
+            failures.append(label + ': foreign allocation owner')
+        pages, origin = allocation.get('block_ids'), allocation.get('chunk_start_block_id')
+        if pages is None or origin is None:
+            unknown.append(label + ': page coordinates unavailable')
+            continue
+        if (not isinstance(pages, list) or not pages or type(origin) is not int or origin < 0
+                or any(type(page) is not int or page < origin for page in pages)):
+            failures.append(label + ': invalid page coordinates')
+            continue
+        if len(set(pages)) != len(pages):
+            failures.append(label + ': duplicate allocation pages')
+        capacity = allocation.get('pool_page_capacity')
+        if capacity is None:
+            unknown.append(label + ': pool page bound unavailable')
+        elif type(capacity) is not int or capacity <= 0 or any(page >= capacity for page in pages):
+            failures.append(label + ': page outside pool capacity')
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown,
+            'scope': 'Host allocation coordinates only; cache pointer mapping and device writes are separate.'}
+
+
 def check_span_rows(rows):
     """Check exposed uniform c1 metadata; not the full ownership contract."""
     failures, unknown = [], []
