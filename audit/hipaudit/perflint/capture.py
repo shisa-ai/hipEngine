@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MethodType
@@ -102,7 +102,12 @@ def run_owner_census(args):
     from hipengine.core.memory import memory_stats
     from scripts.gguf_continuous_owner_profile_child import configure_build_environment
     from scripts.gguf_packed_ar_rocprof import _Roctx
+    from .mutations import DiagnosticMutation
 
+    no_hooks = getattr(args, "census_no_hooks", False)
+    mutation = getattr(args, "census_mutation", "none")
+    if no_hooks and (args.profile or mutation != "none"):
+        raise ValueError("--census-no-hooks cannot be combined with profiling or mutations")
     if args.concurrency < 1 or args.prompt_length < 1 or args.decode_tokens < 2 or args.census_repetitions < 1:
         raise ValueError("census needs positive width/prompt/repetitions and at least two output tokens")
     configure_build_environment(args)
@@ -130,8 +135,9 @@ def run_owner_census(args):
             before = memory_stats()
             windows = PhaseWindows(runner, marker)
             started = time.perf_counter_ns()
-            with windows:
-                outputs = llm.generate_detailed(prompts, params)
+            with DiagnosticMutation(runner, mutation, marker):
+                with nullcontext() if no_hooks else windows:
+                    outputs = llm.generate_detailed(prompts, params)
             elapsed = time.perf_counter_ns() - started
             ids = [list(o.generated_token_ids or ()) for o in outputs]
             samples.append({"index": index, "public_wall_ns": elapsed,
@@ -145,8 +151,9 @@ def run_owner_census(args):
         profile = llm.resolved_execution_profile
     finally:
         llm.close()
-    requested = args.concurrency * args.decode_tokens
-    complete = all(sum(map(len, s["generated_token_ids"])) == requested and len(s["generated_token_ids"]) == args.concurrency for s in samples)
+    complete = all(len(s["generated_token_ids"]) == args.concurrency
+                   and all(len(row) == args.decode_tokens for row in s["generated_token_ids"])
+                   for s in samples)
     source_after = source_identity(root)
     return {"kind": "perflint_owner_capture", "schema_version": 1, "run_id": str(uuid4()),
             "process_id": os.getpid(),
@@ -160,7 +167,9 @@ def run_owner_census(args):
             "variant_manifest": manifest, "entry_point": "LLM.generate_detailed",
             "shape": {"batch_width": args.concurrency, "context_length": args.prompt_length},
             "decode_tokens": args.decode_tokens, "warmup_runs": 1, "prefix_cache": "off",
-            "instrumented": args.profile, "samples": samples, "work_valid": complete,
+            "instrumented": args.profile or not no_hooks,
+            "collector_mode": "disabled" if no_hooks else "trace" if args.profile else "owner",
+            "diagnostic_mutation": mutation, "samples": samples, "work_valid": complete,
             "same_schedule_repeat_equal": all(s["repeat_equal"] for s in samples),
             "route_snapshot": snapshot, "memory_after_close": memory_stats(),
             "correctness": {"status": "unknown", "references": [],

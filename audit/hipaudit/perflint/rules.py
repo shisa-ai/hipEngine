@@ -42,7 +42,10 @@ def evaluate(run):
         if obs.get("role") in {"required_output", "diagnostics", "cpu_reference", "control_metadata", "pool_growth", "recovery"}:
             continue
         if name == "copy.intermediate_roundtrip_bytes" and obs.get("role") == "intermediate" and obs.get("correlation"):
-            findings.append(finding("PERF004", f"Tagged intermediate round trip: {value} bytes.", [obs], confidence="proven"))
+            confidence = "strong" if obs["method"] == "declared_buffer_bytes+traced_copy_calls" else "proven"
+            findings.append(finding("PERF004", f"Tagged intermediate round trip: {value} bytes.", [obs], confidence=confidence))
+        elif name == "owner.serial_row_submissions" and run["scenario"]["shape"].get("batch_width", 1) > 1:
+            findings.append(finding("PERF003", "Owner records separate one-row executions within each logical batch step.", [obs]))
         elif name in {"hip.allocations", "build.compilations", "build.library_loads", "build.symbol_bindings"}:
             findings.append(finding("PERF006", f"Measured-region {name}: {value}; verify invariant setup versus necessary growth.", [obs]))
         elif name in {"hip.device_sync", "hip.stream_sync", "hip.event_sync"}:
@@ -63,8 +66,9 @@ def scaling(runs, axis="batch_width", metric="native.compute_entries"):
         count = obs[0]["value"] if len(obs) == 1 else None
         steps = run["work"].get("logical_steps")
         per_step = count / steps if count is not None and steps else None
+        active_rows = run["work"].get("active_rows")
         points.append({"run_id": run["run_id"], "axis": width, "absolute": count, "per_step": per_step,
-                       "per_active_row": per_step / width if per_step is not None else None,
+                       "per_active_row": count / active_rows if count is not None and active_rows else None,
                        "per_useful_token": count / run["work"]["useful_tokens"] if count is not None and run["work"].get("useful_tokens") else None})
         normalized = copy.deepcopy(run)
         normalized["scenario"]["shape"][axis] = runs[0]["scenario"]["shape"][axis]

@@ -11,6 +11,8 @@ from .trace import collect_trace
 def assemble(capture, trace_dir, phase):
     if capture.get("kind") != "perflint_owner_capture":
         raise ValueError("expected perflint_owner_capture")
+    if capture.get("collector_mode") == "disabled":
+        raise ValueError("disabled collector capture has no phase work; use an owner/trace capture")
     if phase not in {"prefill", "decode"}: raise ValueError("phase must be prefill or decode")
     marker = f"perflint.{phase}"
     trace = collect_trace(trace_dir, marker)
@@ -26,7 +28,8 @@ def assemble(capture, trace_dir, phase):
     # Prefill publishes the first generated token; subsequent owner transitions
     # produce the remaining tokens. Do not count all output tokens in both phases.
     work["useful_tokens"] = work["active_rows"] if phase == "decode" else work["input_positions"]
-    modes = sorted({m["mode"] for s in samples for m in s["manifests"] if m and m.get("mode")})
+    modes = sorted({f"{m['kind']}:{m['mode']}" if m.get("kind") else m["mode"]
+                    for s in samples for m in s["manifests"] if m and m.get("mode")})
     route = "+".join(modes) if phase == "decode" else "prefill_batch"
     graph = "graph" if any("graph" in mode for mode in modes) else "eager"
     observations = copy.deepcopy(trace["observations"])
@@ -36,6 +39,15 @@ def assemble(capture, trace_dir, phase):
                         method="public_owner_boundary", region=marker)
     owner["collector"] = "gguf_continuous_owner_profile_child"
     observations.append(owner)
+    if phase == "decode":
+        serial_rows = sum(len(m["children"]) if m.get("mode") == "diagnostic_serial_rows"
+                          else m.get("model_step", {}).get("host_model_row_iterations", 0)
+                          for s in samples for m in s["manifests"] if m)
+        if serial_rows:
+            item = observation("owner.serial_row_submissions", serial_rows,
+                               "count", coverage="observed", method="owner_child_manifests", region=marker)
+            item["collector"] = "gguf_continuous_owner_profile_child"
+            observations.append(item)
     run = {
         "schema_version": 1, "run_id": f"{capture['run_id']}:{phase}",
         "source": capture["source"], "builds": capture["builds"],
@@ -44,6 +56,7 @@ def assemble(capture, trace_dir, phase):
                      "profile": capture["profile"], "phase": phase, "shape": capture["shape"],
                      "graph_mode": graph, "sampling": "greedy", "entry_point": capture["entry_point"],
                      "route": route, "route_observed": bool(work["logical_steps"] and trace["kernels"] and process_id is not None),
+                     "diagnostic_mutation": capture.get("diagnostic_mutation", "none"),
                      "fallback_reasons": capture["route_snapshot"]["runner"]["routes"]["fallback_reasons"]},
         "work": work, "work_valid": capture["work_valid"],
         "collector": {"name": "rocprofv3+owner", "version": 1, "mode": "trace"},

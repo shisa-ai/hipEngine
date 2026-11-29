@@ -162,11 +162,34 @@ def collect_trace(directory: Path, marker: str, *, max_rows=2_000_000):
                  if "FREE" not in str(_get(r, "Operation", "Function", "Kind")).upper()]
         if all(s is not None for s in sizes):
             values["memory.allocated_bytes"] = sum(int(s) for s in sizes)
+    # Optional buffer-role ranges are supplied only by explicit diagnostic
+    # workloads. A label alone proves nothing: require actual HIP copy calls in
+    # its process/thread range, then report declared bytes, not DRAM traffic.
+    tagged = []
+    for tag in domains["marker"]:
+        match = re.fullmatch(r"perflint\.copy:(intermediate|required_output):(\d+)", tag.get("Function", ""))
+        if not match or not any(_inside(tag, w) for w in windows):
+            continue
+        calls = [r for r in apis if _inside(r, tag) and r.get("Function") == "hipMemcpy"]
+        role, size = match.group(1), int(match.group(2))
+        directions = [str(_get(c, "Direction", "Kind", "Function") or "").lower()
+                      for c in copies if any(_identity(c) == _identity(call) for call in calls)]
+        have_d2h = any("device_to_host" in d for d in directions)
+        have_h2d = any("host_to_device" in d for d in directions)
+        if len(calls) == (2 if role == "intermediate" else 1) and have_d2h and (role != "intermediate" or have_h2d):
+            tagged.append({"role": role, "bytes": size, "process_id": tag.get("Process_Id"),
+                           "correlations": [r.get("Correlation_Id") for r in calls]})
+    intermediate = [t for t in tagged if t["role"] == "intermediate"]
+    if intermediate:
+        values["copy.intermediate_roundtrip_bytes"] = sum(t["bytes"] * 2 for t in intermediate)
     counts = Counter(r["Kernel_Name"] for r in kernels)
     observations = [observation(k, v, METRICS[k], coverage="partial" if v is not None else "unavailable", region=marker)
                     for k, v in values.items()]
-    return {"status": "partial", "reason": "HIP API correlation coverage; uncorrelated activity excluded; buffer roles unavailable",
-            "files": files, "windows": windows, "host_api_calls": len(apis),
+    if intermediate:
+        item = next(o for o in observations if o["metric"] == "copy.intermediate_roundtrip_bytes")
+        item.update(method="declared_buffer_bytes+traced_copy_calls", role="intermediate", correlation=intermediate)
+    return {"status": "partial", "reason": "HIP API correlation coverage; uncorrelated activity excluded; buffer roles only from explicit diagnostic tags",
+            "files": files, "windows": windows, "tagged_copies": tagged, "host_api_calls": len(apis),
             "uncorrelated_dispatches": sum(_identity(r)[1] is None for r in domains["kernel"]),
             "kernels": [{"name": k, "dispatches": v} for k, v in sorted(counts.items())],
             "observations": observations}

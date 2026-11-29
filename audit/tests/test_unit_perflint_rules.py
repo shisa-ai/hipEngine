@@ -44,6 +44,17 @@ class MutationTest(unittest.TestCase):
         runs[-1]["scenario"]["route"] = "chunked"
         self.assertFalse(scaling(runs)["comparable"])
 
+    def test_ragged_active_rows_are_not_nominal_width(self):
+        runs = []
+        for width, active_rows in ((2, 3), (4, 5)):
+            r = run_record(); r["scenario"]["shape"]["batch_width"] = width
+            r["work"]["active_rows"] = active_rows
+            r["observations"] = [observation("native.compute_entries", 12, "count")]
+            runs.append(r)
+        self.assertEqual([p["per_active_row"] for p in scaling(runs)["points"]], [4, 2.4])
+        runs[0]["work"].pop("active_rows")
+        self.assertIsNone(scaling(runs)["points"][0]["per_active_row"])
+
     def test_coarse_window_restores_methods_on_failure_and_counts_success_only(self):
         class Runner:
             _last_execution_manifest = {"mode": "fixture"}

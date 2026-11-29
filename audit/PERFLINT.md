@@ -35,7 +35,7 @@ adapter targets the GGUF Qwen dense/MoE owner, not every model plugin.
 python3 audit/audit.py perflint capture --model /path/to/model.gguf \
   --backend hip_gfx1151 --concurrency 1 --prompt-length 32 --decode-tokens 8 \
   --compiler-version-file /tmp/hipcc-version.txt --census-repetitions 3 \
-  --out /tmp/uninstrumented.json
+  --census-no-hooks --out /tmp/uninstrumented.json
 ```
 
 Warm the exact configuration outside the profiler first. For tracing, use
@@ -59,6 +59,19 @@ idle gaps. Raw traces stay outside Git. Reanalyze them without GPU work.
 `hipengine.benchmark.rocprof_cache` provides cache-only checks and bounded
 process-group cleanup for automated campaigns.
 
+## Diagnostic controls
+
+`capture --census-no-hooks` runs the same warmed public workload without method
+wrappers or markers. Compare independent before/after controls with an
+owner-counting or profiled arm; never mix their timing and structural counts.
+
+`capture --census-mutation` accepts `serial_rows`, `intermediate_roundtrip`,
+`warm_allocation`, or the `required_output` copy control. These process-local
+mutations are restored on exit and cannot be selected through the product API.
+They are collector tests, not performance candidates. Copy markers declare the
+buffer role and size; the parser also requires correlated D2H/H2D activities.
+Declared logical bytes are not hardware-measured DRAM traffic.
+
 ## Coverage and interpretation
 
 - HIP launch API calls, graph submissions and actual device dispatches are
@@ -68,8 +81,9 @@ process-group cleanup for automated campaigns.
   migration, coherency traffic or DRAM reads.
 - Live allocation capacity and total allocation traffic are separate. The
   capture includes existing tracked-memory snapshots and loaded build hashes.
-- Coarse owner submissions are not compute FFI entries. FFI, build/load counts,
-  tagged intermediate roles and DRAM traffic remain unavailable in this adapter.
+- Coarse owner submissions are not compute FFI entries. FFI, build/load counts
+  and DRAM traffic remain unavailable. Intermediate roles are available only for
+  explicitly tagged diagnostic copies; untagged traffic stays unclassified.
 - Same-schedule output repeat and completed counts are smoke checks, not a
   replacement for execution-profile numerical and ownership evaluation.
 - Synchronization and warm allocations are facts to investigate. Necessary

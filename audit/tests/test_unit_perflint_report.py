@@ -9,7 +9,7 @@ def capture():
     return {"kind": "perflint_owner_capture", "run_id": "r", "process_id": 12,
             "source": {"commit": "a"}, "builds": [], "environment": {"host": "fixture"},
             "samples": [{"work": {"decode": {"logical_steps": 1, "active_rows": 2}},
-                         "manifests": [{"mode": "packed_native"}]}],
+                         "manifests": [{"kind": "gguf_packed_ar_execution_manifest", "mode": "decode"}]}],
             "model": {"fingerprint": "fixture"}, "quant": "q4", "profile": "production",
             "shape": {"batch_width": 2}, "entry_point": "LLM.generate_detailed",
             "work_valid": True, "same_schedule_repeat_equal": True,
@@ -27,6 +27,7 @@ class ReportTest(unittest.TestCase):
             report = assemble(capture(), "/tmp/fixture", "decode")
             self.assertTrue(report["scenario"]["route_observed"])
             self.assertEqual(report["work"]["useful_tokens"], 2)
+            self.assertEqual(report["scenario"]["route"], "gguf_packed_ar_execution_manifest:decode")
             trace["windows"][0]["Process_Id"] = "13"
             with self.assertRaisesRegex(ValueError, "process"): assemble(capture(), "/tmp/fixture", "decode")
 
@@ -34,6 +35,11 @@ class ReportTest(unittest.TestCase):
         trace = self.trace(); trace["windows"] *= 2
         with patch("audit.hipaudit.perflint.report.collect_trace", return_value=trace):
             with self.assertRaisesRegex(ValueError, "window count"): assemble(capture(), "/tmp/fixture", "decode")
+
+    def test_disabled_capture_cannot_report_false_zero_work(self):
+        c = capture(); c["collector_mode"] = "disabled"
+        with self.assertRaisesRegex(ValueError, "no phase work"):
+            assemble(c, "/tmp/fixture", "decode")
 
     def test_legacy_capture_is_not_claimed_observed(self):
         old = capture(); old.pop("process_id")

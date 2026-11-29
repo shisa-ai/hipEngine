@@ -102,6 +102,26 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(metrics["copy.d2h.count"], 1)
         self.assertIsNone(metrics["copy.d2h.bytes"])
 
+    def test_tag_requires_copy_activity_and_required_output_is_not_intermediate(self):
+        self.csv("123_marker_api_trace.csv", ["Function", "Start_Timestamp", "End_Timestamp", "Thread_Id"],
+                 [["measured", 0, 100, 7], ["perflint.copy:intermediate:64", 10, 20, 7],
+                  ["perflint.copy:required_output:4", 30, 40, 7], ["perflint.copy:intermediate:999", 50, 60, 7]])
+        self.csv("123_hip_api_trace.csv", ["Function", "Start_Timestamp", "End_Timestamp", "Thread_Id", "Correlation_Id"],
+                 [["hipMemcpy", 11, 12, 7, 1], ["hipMemcpy", 13, 14, 7, 2], ["hipMemcpy", 31, 32, 7, 3]])
+        self.csv("123_memory_copy_trace.csv", ["Direction", "Start_Timestamp", "End_Timestamp", "Correlation_Id"],
+                 [["MEMORY_COPY_DEVICE_TO_HOST", 11, 12, 1], ["MEMORY_COPY_HOST_TO_DEVICE", 13, 14, 2],
+                  ["MEMORY_COPY_DEVICE_TO_HOST", 31, 32, 3]])
+        result = collect_trace(self.root, "measured")
+        item = next(o for o in result["observations"] if o["metric"] == "copy.intermediate_roundtrip_bytes")
+        self.assertEqual(item["value"], 128)
+        self.assertEqual(len(result["tagged_copies"]), 2)
+        self.assertEqual(item["method"], "declared_buffer_bytes+traced_copy_calls")
+        self.csv("123_memory_copy_trace.csv", ["Direction", "Start_Timestamp", "End_Timestamp", "Correlation_Id"],
+                 [["MEMORY_COPY_DEVICE_TO_HOST", 11, 12, 1], ["MEMORY_COPY_DEVICE_TO_HOST", 13, 14, 2]])
+        result = collect_trace(self.root, "measured")
+        item = next(o for o in result["observations"] if o["metric"] == "copy.intermediate_roundtrip_bytes")
+        self.assertIsNone(item["value"])
+
     def test_empty_trace_is_unavailable_not_zero(self):
         result = collect_trace(self.root, "measured")
         self.assertEqual(result["status"], "unavailable")
