@@ -66,9 +66,10 @@ def _dense(spec):
 def traffic_report(spec, run=None):
     if not isinstance(spec, dict): raise ValueError("traffic descriptor must be an object")
     family = spec.get("family")
-    if family not in {"dense_matmul", "selected_experts", "kv_append", "scratch_clear"}:
+    if family not in {"dense_matmul", "selected_experts", "kv_append", "scratch_clear", "residency"}:
         raise ValueError("unsupported traffic family")
-    allowed = COMMON | ({"required_clear_bytes", "cleared_bytes", "updates", "role"}
+    allowed = COMMON | ({"owner", "required_bytes", "resident_bytes", "role"} if family == "residency" else
+                        {"required_clear_bytes", "cleared_bytes", "updates", "role"}
                         if family == "scratch_clear" else KV if family == "kv_append" else DENSE)
     unknown = spec.keys() - allowed
     if unknown: raise ValueError(f"unknown fields: {sorted(unknown)}")
@@ -76,8 +77,22 @@ def traffic_report(spec, run=None):
     tradeoff = spec.get("tradeoff")
     if tradeoff is not None and (not isinstance(tradeoff, dict) or not all(isinstance(tradeoff.get(k), str) and tradeoff[k].strip() for k in ("reason", "evidence"))):
         raise ValueError("tradeoff requires scoped reason and evidence reference")
-    findings, excluded = [], None
-    if family == "scratch_clear":
+    findings, excluded, capacity = [], None, None
+    if family == "residency":
+        owner, role = spec.get("owner"), spec.get("role")
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("residency requires an owner generation identity")
+        if role not in {"shared_immutable", "staging", "sharding", "request_state", "unknown"}:
+            raise ValueError("explicit residency role required")
+        required = _integer(spec, "required_bytes", minimum=1)
+        resident = _integer(spec, "resident_bytes") if spec.get("resident_bytes") is not None else None
+        capacity = {"required_bytes": required, "resident_bytes": resident}
+        semantic = {"owner": owner, "role": role}
+        ideal, estimate, amplification = None, None, None
+        if resident is not None and resident > required and role == "shared_immutable" and not tradeoff:
+            findings.append(finding("PERF017", "Declared shared immutable residency exceeds one owner's required storage; inspect overlapping lifetimes and replicas.",
+                                    [semantic, capacity], confidence="heuristic"))
+    elif family == "scratch_clear":
         required = _integer(spec, "required_clear_bytes")
         updates = _integer(spec, "updates", minimum=1)
         role = spec.get("role")
@@ -131,6 +146,7 @@ def traffic_report(spec, run=None):
                         dram_bytes=metrics.get("memory.dram_bytes", {}).get("value"))
         observed["evidence"] = [o for o in copies if o] + ([metrics["memory.dram_bytes"]] if "memory.dram_bytes" in metrics else [])
     return {"schema_version": 1, "kind": "perflint_traffic", "status": "partial", "method": "estimated_from_descriptor", "descriptor": spec,
+            "residency_capacity": capacity,
             "semantic_work": semantic, "ideal_logical": ideal, "implementation_estimate": estimate,
             "weight_amplification": amplification, "excluded_attention_read_bytes": excluded,
             "observed": observed, "findings": findings,

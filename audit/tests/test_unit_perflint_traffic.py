@@ -20,6 +20,26 @@ def test_scratch_clear_descriptor_bad_repaired_and_required_control():
     assert traffic_report(spec)['implementation_estimate'] is None
 
 
+def test_residency_capacity_is_not_traffic_and_needs_shared_owner():
+    spec = dict(family='residency', phase='decode', owner='weights-generation-1',
+                required_bytes=1024, resident_bytes=2048, role='shared_immutable')
+    result = traffic_report(spec)
+    assert [f['rule_id'] for f in result['findings']] == ['PERF017']
+    assert result['residency_capacity'] == {'required_bytes': 1024, 'resident_bytes': 2048}
+    assert result['implementation_estimate'] is None
+    assert result['ideal_logical'] is None
+    for role in ('staging', 'sharding', 'request_state', 'unknown'):
+        spec['role'] = role
+        assert not traffic_report(spec)['findings']
+    spec.update(role='shared_immutable', resident_bytes=1024)
+    assert not traffic_report(spec)['findings']
+    spec['resident_bytes'] = None
+    assert traffic_report(spec)['residency_capacity']['resident_bytes'] is None
+    spec['owner'] = ''
+    with pytest.raises(ValueError, match='owner'):
+        traffic_report(spec)
+
+
 def dense(**kw):
     return dict(family="dense_matmul", phase="decode", rows=4, input_features=256,
                 output_features=64, ggml_type=12, activation_bytes=2, output_bytes=2,
