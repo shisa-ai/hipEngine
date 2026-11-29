@@ -1,0 +1,64 @@
+"""Bad, repaired and legitimate controls for warm structural advisories."""
+import copy
+import unittest
+from types import SimpleNamespace
+
+from audit.hipaudit.perflint.capture import PhaseWindows
+from audit.hipaudit.perflint.records import observation
+from audit.hipaudit.perflint.rules import evaluate, scaling
+from audit.tests.test_unit_perflint_census import run_record
+
+
+class MutationTest(unittest.TestCase):
+    def test_intermediate_copy_requires_role_and_correlation(self):
+        r = run_record()
+        item = observation("copy.intermediate_roundtrip_bytes", 1024, "bytes")
+        item.update(role="intermediate", correlation="tensor-7")
+        r["observations"] = [item]
+        self.assertEqual(evaluate(r)[0]["rule_id"], "PERF004")
+        for role in ("required_output", "cpu_reference", "diagnostics", None):
+            control = copy.deepcopy(r); control["observations"][0]["role"] = role
+            self.assertEqual(evaluate(control), [])
+        item["value"] = 0
+        self.assertEqual(evaluate(r), [])
+
+    def test_allocation_mutation_and_pool_growth_control(self):
+        r = run_record(); r["observations"] = [observation("hip.allocations", 8, "count")]
+        self.assertEqual(evaluate(r)[0]["rule_id"], "PERF006")
+        r["observations"][0]["role"] = "pool_growth"
+        self.assertEqual(evaluate(r), [])
+        r["observations"][0].pop("role"); r["observations"][0]["value"] = 0
+        self.assertEqual(evaluate(r), [])
+
+    def test_serial_batch_and_batched_control(self):
+        runs = []
+        for width in (1, 2, 4):
+            r = run_record(); r["run_id"] = f"c{width}"
+            r["scenario"]["shape"]["batch_width"] = width
+            r["observations"] = [observation("native.compute_entries", width * 2, "count")]
+            runs.append(r)
+        self.assertEqual(scaling(runs)["findings"][0]["rule_id"], "PERF003")
+        self.assertEqual(scaling(runs)["findings"][0]["confidence"], "heuristic")
+        for r in runs: r["observations"][0]["value"] = 2
+        self.assertEqual(scaling(runs)["findings"], [])
+        runs[-1]["scenario"]["route"] = "chunked"
+        self.assertFalse(scaling(runs)["comparable"])
+
+    def test_coarse_window_restores_methods_on_failure_and_counts_success_only(self):
+        class Runner:
+            _last_execution_manifest = {"mode": "fixture"}
+            def prefill_batch(self, work, **kwargs): return "prefill"
+            def _step_native_rows(self, rows, **kwargs):
+                if not rows: raise RuntimeError("injected")
+                return "decode"
+        calls = []
+        marker = SimpleNamespace(push=lambda s: calls.append(s), pop=lambda: calls.append("pop"))
+        runner = Runner()
+        with self.assertRaisesRegex(RuntimeError, "injected"):
+            with PhaseWindows(runner, marker) as windows:
+                self.assertEqual(runner._step_native_rows([1, 2]), "decode")
+                runner._step_native_rows([])
+        self.assertEqual(windows.work["decode"]["logical_steps"], 1)
+        self.assertEqual(windows.work["decode"]["active_rows"], 2)
+        self.assertNotIn("_step_native_rows", vars(runner))
+        self.assertEqual(calls, ["perflint.decode", "pop", "perflint.decode", "pop"])

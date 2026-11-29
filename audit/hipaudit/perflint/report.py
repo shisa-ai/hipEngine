@@ -1,0 +1,58 @@
+"""Join retained public-owner captures with independently collected traces."""
+from __future__ import annotations
+
+import copy
+
+from .records import observation, validate_run
+from .rules import evaluate
+from .trace import collect_trace
+
+
+def assemble(capture, trace_dir, phase):
+    if capture.get("kind") != "perflint_owner_capture":
+        raise ValueError("expected perflint_owner_capture")
+    if phase not in {"prefill", "decode"}: raise ValueError("phase must be prefill or decode")
+    marker = f"perflint.{phase}"
+    trace = collect_trace(trace_dir, marker)
+    samples = capture["samples"]
+    expected_windows = sum(s["work"].get(phase, {}).get("logical_steps", 0) for s in samples)
+    if trace["windows"] and len(trace["windows"]) != expected_windows:
+        raise ValueError("trace window count does not match capture work")
+    process_id = capture.get("process_id")
+    if process_id is not None and any(w.get("Process_Id") != str(process_id) for w in trace["windows"]):
+        raise ValueError("trace process does not match capture process")
+    work = {key: sum(s["work"].get(phase, {}).get(key, 0) for s in samples)
+            for key in ("logical_steps", "active_rows", "input_positions")}
+    # Prefill publishes the first generated token; subsequent owner transitions
+    # produce the remaining tokens. Do not count all output tokens in both phases.
+    work["useful_tokens"] = work["active_rows"] if phase == "decode" else work["input_positions"]
+    modes = sorted({m["mode"] for s in samples for m in s["manifests"] if m and m.get("mode")})
+    route = "+".join(modes) if phase == "decode" else "prefill_batch"
+    graph = "graph" if any("graph" in mode for mode in modes) else "eager"
+    observations = copy.deepcopy(trace["observations"])
+    # Coarse model-owner submissions are NOT compute FFI entries. Keep that
+    # collector unknown instead of relabeling a convenient Python call count.
+    owner = observation("owner.submissions", work["logical_steps"], "count", coverage="observed",
+                        method="public_owner_boundary", region=marker)
+    owner["collector"] = "gguf_continuous_owner_profile_child"
+    observations.append(owner)
+    run = {
+        "schema_version": 1, "run_id": f"{capture['run_id']}:{phase}",
+        "source": capture["source"], "builds": capture["builds"],
+        "environment": capture["environment"],
+        "scenario": {"model": capture["model"]["fingerprint"], "quant": capture["quant"],
+                     "profile": capture["profile"], "phase": phase, "shape": capture["shape"],
+                     "graph_mode": graph, "sampling": "greedy", "entry_point": capture["entry_point"],
+                     "route": route, "route_observed": bool(work["logical_steps"] and trace["kernels"] and process_id is not None),
+                     "fallback_reasons": capture["route_snapshot"]["runner"]["routes"]["fallback_reasons"]},
+        "work": work, "work_valid": capture["work_valid"],
+        "collector": {"name": "rocprofv3+owner", "version": 1, "mode": "trace"},
+        "correctness": capture["correctness"], "observations": observations,
+        "variant_manifest": capture["variant_manifest"],
+        "same_schedule_repeat_equal": capture["same_schedule_repeat_equal"],
+        "source_changed_during_capture": capture.get("source_changed_during_capture", True),
+        "trace": {key: value for key, value in trace.items() if key != "observations"},
+    }
+    validate_run(run)
+    run["findings"] = evaluate(run)
+    return run

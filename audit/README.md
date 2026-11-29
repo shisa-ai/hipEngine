@@ -345,6 +345,10 @@ a gate nobody reads.
 
 ## Reference
 
+For explicit, advisory performance census and evidence analysis, see
+[Performance analysis](PERFLINT.md). `audit.py perflint` does not participate in
+the cleanup budget or product capability decisions.
+
 ### Commands
 
 ```bash

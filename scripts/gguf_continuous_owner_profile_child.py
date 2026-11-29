@@ -75,6 +75,10 @@ def configure_build_environment(args: argparse.Namespace) -> dict[str, str | Non
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "census", False):
+        from audit.hipaudit.perflint.capture import run_owner_census
+
+        return run_owner_census(args)
     model = Path(args.model).expanduser().resolve()
     if not model.is_file():
         raise ValueError(f"model does not exist: {model}")
@@ -197,6 +201,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cache-root", type=Path)
     parser.add_argument("--require-cached-build", action="store_true")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--census", action="store_true", help="capture warmed public prefill/decode owner ranges")
+    parser.add_argument("--census-repetitions", type=int, default=3)
+    parser.add_argument("--execution-profile", choices=("strict", "production", "batch_invariant"), default="production")
     parser.add_argument("--out", type=Path, required=True)
     return parser
 

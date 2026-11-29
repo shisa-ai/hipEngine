@@ -1,0 +1,38 @@
+"""Process boundary checks for the local advisory command."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_perflint_help_from_another_directory(tmp_path):
+    result = subprocess.run([sys.executable, str(ROOT / "audit/audit.py"), "perflint", "--help"],
+                            cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert "scaling" in result.stdout
+
+
+def test_trace_unavailable_is_success_not_zero(tmp_path):
+    result = subprocess.run([sys.executable, str(ROOT / "audit/audit.py"), "perflint", "trace",
+                             "--input", str(tmp_path), "--marker", "perflint.decode", "--format", "json"],
+                            cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "unavailable"
+    assert all(row["value"] is None for row in payload["observations"])
+
+
+def test_malformed_analysis_is_tool_error(tmp_path):
+    bad = tmp_path / "bad.json"; bad.write_text("{}")
+    result = subprocess.run([sys.executable, str(ROOT / "audit/audit.py"), "perflint", "compare",
+                             "--base", str(bad), "--candidate", str(bad)], text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "missing fields" in result.stderr
+
+
+def test_product_import_does_not_import_audit():
+    result = subprocess.run([sys.executable, "-c", "import hipengine, sys; assert not any(k == 'audit' or k.startswith('audit.') or k.startswith('hipaudit') for k in sys.modules)"],
+                            cwd=ROOT, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr

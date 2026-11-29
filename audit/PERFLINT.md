@@ -1,0 +1,84 @@
+# Performance analysis
+
+`python3 audit/audit.py perflint --help` is the advisory interface. It does
+not refresh debt inventories, change product dispatch, or reserve a GPU unless
+you explicitly invoke `capture`. Exit status is `0` for completed analysis
+(including findings or unavailable collectors), `2` for malformed analysis input.
+A failed workload retains its ordinary exception/nonzero exit; it is not a pass.
+
+```bash
+python3 audit/audit.py perflint trace --input /tmp/profile --marker perflint.decode
+python3 audit/audit.py perflint report --capture /tmp/capture.json \
+  --trace-dir /tmp/profile --phase decode --output /tmp/decode.json
+python3 audit/audit.py perflint compare --base /tmp/parent.json --candidate /tmp/candidate.json
+python3 audit/audit.py perflint scaling --input /tmp/c1.json /tmp/c2.json /tmp/c4.json \
+  --metric hip.kernel_launch_api_calls
+python3 audit/audit.py perflint explain PERF004 --format json
+```
+
+Analysis commands support `--format text|json` and `--output`. Counts belong to
+the batch and measured owner window. Scaling normalizes by logical steps and
+useful work; a proportional trend is a lead, not proof of a defect. Differences
+in route, shape, graph mode, profile, environment or instrumentation prevent a
+definitive comparison. Numerical eligibility is unknown until independently
+validated evaluator evidence is attached; a census cannot certify correctness.
+
+## Capture a real route
+
+Use the host's existing ROCm environment. No download is performed. The driver
+calls `LLM.generate_detailed()` with prefix reuse off, discards one same-shape
+warmup, then records independent repeated requests. Existing native owner
+manifests and actual kernel traces establish route engagement. This first
+adapter targets the GGUF Qwen dense/MoE owner, not every model plugin.
+
+```bash
+python3 audit/audit.py perflint capture --model /path/to/model.gguf \
+  --backend hip_gfx1151 --concurrency 1 --prompt-length 32 --decode-tokens 8 \
+  --compiler-version-file /tmp/hipcc-version.txt --census-repetitions 3 \
+  --out /tmp/uninstrumented.json
+```
+
+Warm the exact configuration outside the profiler first. For tracing, use
+`hipengine.benchmark.roctx_discovery.prepare_override` to resolve the installed
+SDK ROCTx library, and put its override and dependency directories on
+`LD_LIBRARY_PATH`. Verify `rocprofv3 --help` before selecting trace domains:
+
+```bash
+rocprofv3 --kernel-trace --marker-trace --hip-runtime-trace \
+  --memory-copy-trace --memory-allocation-trace --output-format csv \
+  -d /tmp/profile -- python3 audit/audit.py perflint capture \
+  --model /path/to/model.gguf --backend hip_gfx1151 --concurrency 1 \
+  --prompt-length 32 --decode-tokens 8 --compiler-version-file /tmp/hipcc-version.txt \
+  --cache-root ~/.cache/hipengine/build --require-cached-build --profile \
+  --out /tmp/capture.json
+```
+
+The scoped trace adds no synchronization inside owner calls. Host ranges are
+joined to asynchronous device activity by process/correlation ID, not guessed
+idle gaps. Raw traces stay outside Git. Reanalyze them without GPU work.
+`hipengine.benchmark.rocprof_cache` provides cache-only checks and bounded
+process-group cleanup for automated campaigns.
+
+## Coverage and interpretation
+
+- HIP launch API calls, graph submissions and actual device dispatches are
+  different metrics. A graph can reduce host calls without reducing GPU work.
+- Copy activity count is not all explicit copy calls. Small copies can run as
+  kernels. Missing byte fields remain null; no HIP copies does not mean no UMA
+  migration, coherency traffic or DRAM reads.
+- Live allocation capacity and total allocation traffic are separate. The
+  capture includes existing tracked-memory snapshots and loaded build hashes.
+- Coarse owner submissions are not compute FFI entries. FFI, build/load counts,
+  tagged intermediate roles and DRAM traffic remain unavailable in this adapter.
+- Same-schedule output repeat and completed counts are smoke checks, not a
+  replacement for execution-profile numerical and ownership evaluation.
+- Synchronization and warm allocations are facts to investigate. Necessary
+  publication, pool growth, resource constraints and recovery are legitimate.
+
+Rules live in `hipaudit/perflint/rules.py`; each has a version, required
+observations, next action and legitimate exceptions. Add bad, repaired and
+legitimate-control tests before adding a rule. Demote or remove noisy rules;
+findings never become a runtime capability gate. Synthetic fixtures establish
+parser/detector behavior, not GPU coverage. See the
+[implementation plan](../docs/campaigns/PROCESS-EFFICIENCY/PLAN.md) for remaining
+first-pass milestones and acceptance criteria.

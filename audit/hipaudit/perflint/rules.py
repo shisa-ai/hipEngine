@@ -1,0 +1,84 @@
+"""Versioned advisory rules. Observed cost is not proof of avoidability."""
+from __future__ import annotations
+
+CATALOG = {
+    "PERF003": {"name": "serial-row-submission", "requires": ["native.compute_entries", "batch_width"],
+                "next_action": "Compare native batch submission at the same grouping; check ragged groups and chunk limits.",
+                "exceptions": ["ragged groups", "memory-limited chunks", "measured small-shape crossover"]},
+    "PERF004": {"name": "intermediate-host-roundtrip", "requires": ["copy.intermediate_roundtrip_bytes"],
+                "next_action": "Keep the tagged intermediate on device using the existing operation owner.",
+                "exceptions": ["required output", "explicit CPU reference", "diagnostics", "control metadata"]},
+    "PERF005": {"name": "fine-grained-native-boundary", "requires": ["native.compute_entries"],
+                "next_action": "Measure coarse native submission versus repeated Python compute calls.",
+                "exceptions": ["cheap control plane", "publication"]},
+    "PERF006": {"name": "warm-resource-setup", "requires": ["hip.allocations", "build.compilations", "build.library_loads"],
+                "next_action": "Check whether same-shape warm work can reuse existing workspace or loaded handles.",
+                "exceptions": ["first shape use", "pool growth", "recovery", "resource limits"]},
+    "PERF007": {"name": "host-synchronization", "requires": ["hip.device_sync", "hip.stream_sync", "hip.event_sync"],
+                "next_action": "Attribute waits to readiness/ownership dependencies before removing synchronization.",
+                "exceptions": ["required output readiness", "ownership", "error recovery", "profiling"]},
+    "PERF014": {"name": "actual-route-evidence", "requires": ["route_observed"],
+                "next_action": "Capture the affected phase through the public entry point and inspect native execution.",
+                "exceptions": ["explicitly labeled microbenchmark"]},
+}
+
+
+def finding(rule, message, evidence, *, confidence="strong", kind="opportunity", location=None):
+    return {"rule_id": rule, "version": 1, "kind": kind, "confidence": confidence,
+            "severity": "warning", "message": message, "evidence": evidence,
+            "location": location, "next_action": CATALOG[rule]["next_action"], "disposition": "investigate"}
+
+
+def evaluate(run):
+    from .records import validate_run
+    validate_run(run)
+    findings = []
+    if not run["scenario"].get("route_observed"):
+        findings.append(finding("PERF014", "Requested route has no observed execution evidence.", [], kind="measurement_issue"))
+    for obs in run["observations"]:
+        value, name = obs["value"], obs["metric"]
+        if value is None or value <= 0 or obs["region"].startswith("warmup"):
+            continue
+        if obs.get("role") in {"required_output", "diagnostics", "cpu_reference", "control_metadata", "pool_growth", "recovery"}:
+            continue
+        if name == "copy.intermediate_roundtrip_bytes" and obs.get("role") == "intermediate" and obs.get("correlation"):
+            findings.append(finding("PERF004", f"Tagged intermediate round trip: {value} bytes.", [obs], confidence="proven"))
+        elif name in {"hip.allocations", "build.compilations", "build.library_loads", "build.symbol_bindings"}:
+            findings.append(finding("PERF006", f"Measured-region {name}: {value}; verify invariant setup versus necessary growth.", [obs]))
+        elif name in {"hip.device_sync", "hip.stream_sync", "hip.event_sync"}:
+            findings.append(finding("PERF007", f"Measured-region {name}: {value}; dependency reason not established.", [obs]))
+    return findings
+
+
+def scaling(runs, axis="batch_width", metric="native.compute_entries"):
+    from .records import compare_runs, validate_run
+    import copy
+    if len(runs) < 2: raise ValueError("scaling needs at least two independently recorded points")
+    points, reasons = [], []
+    for run in runs:
+        validate_run(run)
+        width = run["scenario"]["shape"].get(axis)
+        if type(width) is not int or width <= 0: raise ValueError(f"positive integer {axis} required")
+        obs = [x for x in run["observations"] if x["metric"] == metric]
+        count = obs[0]["value"] if len(obs) == 1 else None
+        steps = run["work"].get("logical_steps")
+        per_step = count / steps if count is not None and steps else None
+        points.append({"run_id": run["run_id"], "axis": width, "absolute": count, "per_step": per_step,
+                       "per_active_row": per_step / width if per_step is not None else None,
+                       "per_useful_token": count / run["work"]["useful_tokens"] if count is not None and run["work"].get("useful_tokens") else None})
+        normalized = copy.deepcopy(run)
+        normalized["scenario"]["shape"][axis] = runs[0]["scenario"]["shape"][axis]
+        normalized["work"] = runs[0]["work"]
+        reasons.extend(compare_runs(runs[0], normalized)["reasons"])
+    points.sort(key=lambda p: p["axis"])
+    if len({p["axis"] for p in points}) != len(points): raise ValueError("duplicate scale points")
+    baseline = points[0]["per_step"]
+    for p in points: p["ratio_to_first"] = p["per_step"] / baseline if p["per_step"] is not None and baseline else None
+    findings = []
+    last = points[-1]
+    width_ratio = last["axis"] / points[0]["axis"]
+    if not reasons and axis == "batch_width" and metric in {"native.compute_entries", "hip.kernel_launch_api_calls", "gpu.actual_dispatches"} and last["ratio_to_first"] is not None and last["ratio_to_first"] >= width_ratio * .75:
+        findings.append(finding("PERF003", "Submissions/dispatches grow with independent rows; this is a scaling lead, not a proven serial defect.", points, confidence="heuristic"))
+    return {"schema_version": 1, "axis": axis, "metric": metric, "points": points,
+            "comparable": not reasons, "reasons": sorted(set(reasons)), "findings": findings,
+            "advisory_scale_fraction": .75, "note": "Ratios do not prove asymptotic complexity or actual DRAM traffic."}

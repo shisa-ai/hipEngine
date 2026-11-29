@@ -474,8 +474,15 @@ NEEDS_CURRENT_ROWS = {cmd_status, cmd_open, cmd_show, cmd_triage, cmd_confirm, c
 
 
 def main() -> int:
+    # Performance advisories do not refresh debt stores or participate in their budget.
+    if len(sys.argv) > 1 and sys.argv[1] == "perflint":
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+        from hipaudit.perflint.cli import main as perflint_main
+
+        return perflint_main(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("perflint", help="advisory source, trace and evidence analysis (perflint --help)")
 
     p = sub.add_parser("inventory", help="re-extract the inventories")
     p.add_argument("kind", nargs="*", choices=sorted(EXTRACTORS) or None)

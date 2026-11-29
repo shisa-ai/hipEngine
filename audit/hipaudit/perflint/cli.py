@@ -1,0 +1,88 @@
+"""Read-only performance analysis under the existing audit command."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .records import compare_runs
+from .trace import collect_trace
+from .rules import CATALOG, scaling
+from .report import assemble
+
+
+def emit(payload, args):
+    text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text)
+    if args.format == "json":
+        print(text, end="")
+    else:
+        print(f"PERFLINT {args.action} | {payload.get('status', payload.get('measurement_validity', 'analysis'))}")
+        for reason in payload.get("reasons", []): print(f"  {reason}")
+        if payload.get("reason"): print(f"  {payload['reason']}")
+        for obs in payload.get("observations", []):
+            value = "unknown" if obs["value"] is None else obs["value"]
+            print(f"  {obs['metric']}: {value} {obs['unit']} [{obs['coverage']}]")
+        for delta in payload.get("deltas", []):
+            print(f"  {delta['metric']}: {delta['base']} -> {delta['candidate']} delta={delta['delta']} {delta['reason'] or ''}")
+        for finding in payload.get("findings", []):
+            print(f"  {finding['rule_id']} {finding['confidence']}: {finding['message']}")
+            print(f"    Next: {finding['next_action']}")
+        if args.output: print(f"Evidence: {args.output}")
+        print("Advisory analysis; does not restrict product execution.")
+
+
+def main(argv=None):
+    if argv and argv[0] == "capture":
+        # Reuse the existing workload and options, not a second benchmark runner.
+        from scripts.gguf_continuous_owner_profile_child import build_parser, run
+        args = build_parser().parse_args(["--census", *argv[1:]])
+        payload = run(args)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        print(f"Capture: {args.out}")
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("capture", help="explicit GPU run using the existing GGUF public-owner workload; capture --help for options")
+    trace = sub.add_parser("trace", help="analyze existing rocprofv3 CSVs; never launch GPU work")
+    trace.add_argument("--input", type=Path, required=True)
+    trace.add_argument("--marker", required=True, help="exact measured ROCTx range label")
+    report = sub.add_parser("report", help="join a public owner capture with its existing trace")
+    report.add_argument("--capture", type=Path, required=True)
+    report.add_argument("--trace-dir", type=Path, required=True)
+    report.add_argument("--phase", choices=("prefill", "decode"), required=True)
+    scale = sub.add_parser("scaling", help="analyze existing observations; no implicit GPU sweep")
+    scale.add_argument("--input", type=Path, nargs="+", required=True)
+    scale.add_argument("--axis", default="batch_width")
+    scale.add_argument("--metric", default="native.compute_entries")
+    explain = sub.add_parser("explain", help="show applicability and legitimate controls for a rule")
+    explain.add_argument("rule", choices=sorted(CATALOG))
+    compare = sub.add_parser("compare", help="compare compatible observation envelopes")
+    compare.add_argument("--base", type=Path, required=True)
+    compare.add_argument("--candidate", type=Path, required=True)
+    for child in (trace, compare, report, scale, explain):
+        child.add_argument("--format", choices=("text", "json"), default="text")
+        child.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "trace":
+            if not args.input.is_dir(): raise ValueError("--input must be a trace directory")
+            payload = collect_trace(args.input, args.marker)
+        elif args.action == "report":
+            payload = assemble(json.loads(args.capture.read_text()), args.trace_dir, args.phase)
+        elif args.action == "scaling":
+            payload = scaling([json.loads(p.read_text()) for p in args.input], args.axis, args.metric)
+        elif args.action == "explain":
+            payload = {"rule_id": args.rule, "version": 1, **CATALOG[args.rule]}
+            payload["reason"] = json.dumps(payload, sort_keys=True)
+        else:
+            payload = compare_runs(json.loads(args.base.read_text()), json.loads(args.candidate.read_text()))
+        emit(payload, args)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        print(f"perflint: {exc}", file=sys.stderr)
+        return 2
+    return 0
