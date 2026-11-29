@@ -129,6 +129,28 @@ def _publications(samples, capture):
             'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
 
 
+def _submitted_work(samples):
+    failures, unknown = [], [] if samples else ['no samples observed']
+    for index, (quality, _) in enumerate(samples):
+        publications = quality.get('publications') or []
+        if not publications:
+            unknown.append(f'sample {index}: no submitted work')
+        for publication in publications:
+            work = publication.get('submitted_work') or {}
+            ids, slots, mask = (work.get(k) for k in ('request_ids', 'slot_ids', 'active_mask'))
+            if not ids or not slots or not mask:
+                unknown.append(f'sample {index}: slot/mask observations unavailable')
+                continue
+            if (ids != publication['requested_ids'] or len(ids) != len(slots)
+                    or any(type(s) is not int or s < 0 or s >= len(mask) for s in slots)
+                    or any(type(v) is not bool for v in mask)):
+                failures.append(f'sample {index}: invalid submitted request/slot/mask mapping')
+            elif len(set(slots)) != len(slots) or any(not mask[s] for s in slots):
+                failures.append(f'sample {index}: duplicate or inactive submitted slot')
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown, 'scope': 'host submission only, not device ownership'}
+
+
 def _scheduler_events(samples, capture):
     failures, unknown = [], [] if samples else ['no samples observed']
     for index, ((quality, _), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
@@ -199,6 +221,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
         "containment_consistency": _containment(samples),
         "publication_consistency": _publications(samples, candidate),
         "scheduler_event_consistency": _scheduler_events(samples, candidate),
+        "submitted_work_consistency": _submitted_work(samples),
         "repeat_logits_exact": _repeat_exact(samples),
         "strict_repeat_logits_exact": _repeat_exact(reference),
         "full_profile_contract": "unknown", "eligible_for_performance_claim": False,
