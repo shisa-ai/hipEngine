@@ -101,6 +101,19 @@ def test_baseline_advisory_missing_compatible_and_incompatible_controls():
     assert not report['eligible_for_measured_best']
 
 
+def test_resolved_group_failure_requires_matching_census():
+    quality = {'census_binding': {'status': 'observed'},
+               'resolved_group_consistency': {'status': 'failed'}}
+    report = closeout_report(run_record(), quality=quality)
+    assert report['measurement_validity'] == 'invalid'
+    assert next(c for c in report['checks'] if c['name'] == 'resolved_group_consistency')['status'] == 'failed'
+    quality['census_binding']['status'] = 'unknown'
+    assert closeout_report(run_record(), quality=quality)['measurement_validity'] == 'unknown'
+    quality['census_binding']['status'] = 'observed'
+    quality['resolved_group_consistency']['status'] = 'passed'
+    assert not closeout_report(run_record(), quality=quality)['eligible_for_measured_best']
+
+
 def test_changed_source_is_not_a_stable_measurement():
     run = run_record(); run["source_changed_during_capture"] = True
     assert closeout_report(run)["measurement_validity"] == "invalid"
