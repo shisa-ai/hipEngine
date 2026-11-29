@@ -211,7 +211,7 @@ def launch_mixed_pair_silu_shared_rows(
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Share weight decoding across two or four rows with the scalar reduction order."""
+    """Share weight decoding across two to four rows with the scalar reduction order."""
     lib = library or _default_library()
     fn = signed_kernel_fn(
         lib,

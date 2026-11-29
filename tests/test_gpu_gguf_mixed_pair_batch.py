@@ -118,7 +118,7 @@ def test_mixed_pair_batch_matches_scalar_rows(reverse, rows, k, n):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("rows", [2, 4])
+@pytest.mark.parametrize("rows", [2, 3, 4])
 def test_gfx1151_mixed_pair_shared_rows_matches_parent(reverse, rows):
     from hipengine.core.specdec2_scope import single_native_verifier_session
     from hipengine.kernels.backends import load_backend_kernel_package

@@ -876,12 +876,15 @@ extern "C" int hipengine_gguf_iq4_q4_pair_shared_rows_silu(
     const uint16_t* x, const uint8_t* a, const uint8_t* b, uint16_t* y,
     int64_t k, int64_t n, int64_t rows, int reverse, void* stream) {
     if (!x || !a || !b || !y || k != 5120 || n != 17408 ||
-        (rows != 2 && rows != 4)) return int(hipErrorInvalidValue);
+        rows < 2 || rows > 4) return int(hipErrorInvalidValue);
     const dim3 grid(n / 4);
     const hipStream_t s = (hipStream_t)stream;
     if (rows == 2) {
         if (reverse) iq4_q4_pair_shared_rows_silu_kernel<2, true><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
         else iq4_q4_pair_shared_rows_silu_kernel<2, false><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
+    } else if (rows == 3) {
+        if (reverse) iq4_q4_pair_shared_rows_silu_kernel<3, true><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
+        else iq4_q4_pair_shared_rows_silu_kernel<3, false><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
     } else {
         if (reverse) iq4_q4_pair_shared_rows_silu_kernel<4, true><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
         else iq4_q4_pair_shared_rows_silu_kernel<4, false><<<grid, 64, 0, s>>>(x, a, b, y, k, n);

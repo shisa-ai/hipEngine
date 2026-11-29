@@ -1039,7 +1039,7 @@ def _gguf_mixed_pair_silu_gfx1151(
 ):
     args = (x_ptr, gate_ptr, up_ptr, out_ptr, rows, in_features, out_features)
     if (
-        rows in (2, 4)
+        2 <= rows <= 4
         and (in_features, out_features) == (5120, 17408)
         and single_native_verifier_enabled()
     ):

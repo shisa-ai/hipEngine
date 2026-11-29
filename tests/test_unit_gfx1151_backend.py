@@ -1886,7 +1886,7 @@ def test_mixed_pair_shares_weights_only_in_single_native_verifier(monkeypatch, r
         for rows in (1, 2, 3, 4, 5):
             fn(1, 2, 3, 4, rows, 5120, 17408, **opts)
         fn(1, 2, 3, 4, 4, 5120, 17424, **opts)
-    assert [c[0] for c in calls] == ["parent", "parent", "shared", "parent", "shared", "parent", "parent"]
+    assert [c[0] for c in calls] == ["parent", "parent", "shared", "shared", "shared", "parent", "parent"]
     for _, args, kwargs in calls:
         assert args[:4] == (1, 2, 3, 4) and all(kwargs[k] is v for k, v in opts.items())
     assert all(kw["reverse"] is reverse for route, _, kw in calls if route == "shared")
