@@ -7,6 +7,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_quality_text_exposes_state_checks_without_numerical_result(capsys):
+    from types import SimpleNamespace
+    from audit.hipaudit.perflint.cli import emit
+    emit({'kind': 'perflint_public_quality_comparison', 'numerical': None,
+          'repeat_state_consistency': {'status': 'failed'},
+          'sampling_consistency': {'status': 'unknown'}},
+         SimpleNamespace(output=None, format='text', action='quality'))
+    text = capsys.readouterr().out
+    assert 'Repeat state: failed' in text
+    assert 'Sampler observations: unknown' in text
+
+
 def test_perflint_help_from_another_directory(tmp_path):
     result = subprocess.run([sys.executable, str(ROOT / "audit/audit.py"), "perflint", "--help"],
                             cwd=tmp_path, text=True, capture_output=True)

@@ -79,6 +79,9 @@ def emit(payload, args):
         elif payload.get("numerical"):
             print(f"  Numerical smoke: {'passed' if payload['numerical']['hard_gates_passed'] else 'failed'}; full profile contract remains {payload['full_profile_contract']}")
             print(f"  Host ownership: {payload['host_ownership']['status']}; state finiteness: {payload['state_finiteness']}")
+        if payload.get('kind') == 'perflint_public_quality_comparison':
+            print(f"  Repeat state: {payload.get('repeat_state_consistency', {}).get('status', 'unknown')}")
+            print(f"  Sampler observations: {payload.get('sampling_consistency', {}).get('status', 'unknown')}")
         if payload.get("evaluation"):
             print(f"  Independent profile verdict on supplied inputs: {payload['evaluation']['decision']['status']}")
             provenance = payload.get("producer_provenance", {})
