@@ -1,4 +1,4 @@
-"""Known source-fixture evaluation; never execute corpus source."""
+"""Known typed-fixture evaluation; never execute corpus source."""
 from __future__ import annotations
 
 import hashlib
@@ -51,6 +51,8 @@ def replay_corpus(path):
         counts['false_positives'] += len(extra)
         counts['false_negatives'] += len(missed)
         results.append({'id': name, 'analysis_status': analysis['status'],
+                        'adapter_kind': kind, 'adapter_scope': analysis.get('scope'),
+                        'limitations': analysis.get('limitations', []),
                         'coverage_reason': analysis.get('reason'),
                         'false_positives': extra, 'false_negatives': missed,
                         'matched': analysis['status'] in {'observed', 'partial'} and not extra and not missed})

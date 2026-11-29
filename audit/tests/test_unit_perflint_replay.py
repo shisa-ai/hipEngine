@@ -42,6 +42,11 @@ def test_persisted_structured_replay_corpus():
     result = replay_corpus(path)
     assert result['status'] == 'passed'
     assert result['summary'] == dict(cases=6, true_positives=2, false_positives=0, false_negatives=0)
+    route = result['cases'][0]
+    assert route['adapter_kind'] == 'route'
+    assert 'not kernel-symbol' in route['adapter_scope']
+    dataflow = next(c for c in result['cases'] if c['id'] == 'dataflow-bad')
+    assert any('not automatically observed' in text for text in dataflow['limitations'])
 
 
 def test_known_replay_corpus():
