@@ -168,7 +168,8 @@ def test_gpu_hy4_expert_i8_wrappers_reject_geometry_they_do_not_support(case):
             free(allocation, runtime=runtime)
 
 
-def test_gpu_hy4_dense_panel_preserves_q8_projection_bits():
+@pytest.mark.parametrize('k,force_sliced', [(192, False), (2112, True)])
+def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(k, force_sliced):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import free
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
@@ -178,7 +179,7 @@ def test_gpu_hy4_dense_panel_preserves_q8_projection_bits():
     from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
     from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
 
-    rows, n, k = 64, 48, 192  # multiple panel and K-block transitions
+    rows, n = 64, 48  # 2112 exercises a short final K slice after 2048 inputs.
     rng = np.random.default_rng(29410)
     x = rng.standard_normal((rows, k), dtype=np.float32)
     raw = _q8_0_pack(rng.standard_normal((n, k), dtype=np.float32))
@@ -201,7 +202,17 @@ def test_gpu_hy4_dense_panel_preserves_q8_projection_bits():
         outputs = []
         for weight, project in ((wp, hy4_expert_gemm_q8_i8), (bp, hy4_dense_panel_q8_i8)):
             out = put(np.full((rows, n), np.nan, np.float32))
-            project(planes, da, weight, *plan, out, rows, n, k, tiles, 3, **opts)
+            if force_sliced and project is hy4_dense_panel_q8_i8:
+                # Exercise the native entry on a small fixture, independent of dispatch policy.
+                import ctypes
+                from hipengine.core.ctypes_cache import signed_kernel_fn
+                from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import _GEMM_Q8_ARGS
+
+                fn = signed_kernel_fn(opts['library'], 'hipengine_hy4_dense_panel_q8_i8_sliced',
+                                      _GEMM_Q8_ARGS, ctypes.c_int)
+                rt.check(fn(planes, da, weight, *plan, out, rows, n, k, tiles, 3, 0))
+            else:
+                project(planes, da, weight, *plan, out, rows, n, k, tiles, 3, **opts)
             rt.stream_synchronize(0)
             outputs.append(_download(out, (rows, n), np.float32, rt))
         assert np.isfinite(outputs).all()

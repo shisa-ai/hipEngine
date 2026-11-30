@@ -138,12 +138,12 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
 // out_row[r] (negative rows are skipped); without it, compact rows map to
 // themselves.
 // ---------------------------------------------------------------------------
-template <int P, bool Q8, bool Panel, bool PerHead>
+template <int P, bool Q8, bool Panel, bool PerHead, bool Sliced = false>
 __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int8_t* __restrict__ planes, const float* __restrict__ da, const float* __restrict__ xsum,
     const uint8_t* __restrict__ qweight, const int32_t* __restrict__ tile_expert,
     const int32_t* __restrict__ tile_row0, const int32_t* __restrict__ tile_cnt,
-    const int32_t* __restrict__ out_row, float* __restrict__ out, int rows, int n, int k) {
+    const int32_t* __restrict__ out_row, float* __restrict__ out, int rows, int n, int k, int begin = 0, int end = 0) {
   const int lane = threadIdx.x;
   const int r = lane & 15;
   const int nb = k >> 5;
@@ -167,7 +167,13 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
 #pragma unroll
   for (int c = 0; c < 2; ++c)
 #pragma unroll
-    for (int s = 0; s < 8; ++s) sum[c][s] = 0.f;
+    for (int s = 0; s < 8; ++s) {
+      sum[c][s] = 0.f;
+      if constexpr (Sliced) {
+        // Ordered launches carry the FP32 accumulator through the output buffer.
+        if (begin && row_ok) sum[c][s] = out[(int64_t)srow * n + cbase + c * 8 + s];
+      }
+    }
 
   const int8_t* brow[P];
 #pragma unroll
@@ -187,7 +193,7 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
   }
   const i32x4 mask = i32x4{0x0F0F0F0Fu, 0x0F0F0F0Fu, 0x0F0F0F0Fu, 0x0F0F0F0Fu};
 
-  for (int b0 = 0; b0 < nb; b0 += 2) {
+  for (int b0 = Sliced ? begin : 0; b0 < (Sliced ? end : nb); b0 += 2) {
     i32x4 bfrag[2][P][2];
     float dpar[2][P], xs[2] = {0.f, 0.f};
 #pragma unroll
@@ -357,6 +363,24 @@ extern "C" int hipengine_hy4_dense_panel_q8_i8(const int8_t* planes, const float
     const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
     int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
   return gemm_entry<true, true>(planes, da, nullptr, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
+}
+
+extern "C" int hipengine_hy4_dense_panel_q8_i8_sliced(const int8_t* planes, const float* da, const uint8_t* weights,
+    const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
+    int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
+  if (!planes || !da || !weights || !te || !tr || !tc || !out || map || rows <= 0 || n <= 0 || (n & 15) ||
+      k <= 0 || (k & 63) || tiles <= 0 || (tiles & 1) || planes_n != 3) return static_cast<int>(hipErrorInvalidValue);
+  const dim3 grid(static_cast<unsigned>(n / 16), static_cast<unsigned>(tiles / 2));
+  constexpr int slice_blocks = 2048 / 32;
+  const int nb = k / 32;
+  for (int begin = 0; begin < nb; begin += slice_blocks) {
+    const int end = begin + slice_blocks < nb ? begin + slice_blocks : nb;
+    hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<3, true, true, false, true>), grid, dim3(32), 0, stream,
+                       planes, da, nullptr, weights, te, tr, tc, nullptr, out, rows, n, k, begin, end);
+    const auto status = hipGetLastError();
+    if (status != hipSuccess) return static_cast<int>(status);
+  }
+  return 0;
 }
 
 extern "C" int hipengine_hy4_head_panel_q8_i8(const int8_t* planes, const float* da, const uint8_t* weights,

@@ -46,3 +46,19 @@ def test_dense_prefill_selects_packed_weights_without_replacing_decode_storage(m
     assert s._dense_staged(1, 101, 3, 512, 3072, 1024)
     assert s._dense_staged(1, 103, 3, 512, 3072, 1024)
     assert calls == [('panel', 202), ('raw', 103)]
+
+
+@pytest.mark.parametrize('rows,n,k,scatter,planes,sliced', [
+    (352, 3072, 16384, None, 3, False), (384, 3072, 16384, None, 3, True),
+    (448, 3072, 13824, None, 3, True), (512, 16384, 3072, None, 3, False),
+    (512, 3072, 8192, None, 3, False), (512, 3072, 16384, 77, 3, False),
+    (512, 3072, 16384, None, 2, False),
+])
+def test_dense_panel_selects_serial_k_only_for_long_identity_projections(monkeypatch, rows, n, k, scatter, planes, sliced):
+    from hipengine.kernels.hip_gfx1151 import hy4_expert_i8 as kernel
+
+    symbols = []
+    monkeypatch.setattr(kernel, 'signed_kernel_fn', lambda lib, symbol, *args: symbols.append(symbol) or (lambda *a: 0))
+    kernel.hy4_dense_panel_q8_i8(1, 2, 3, 4, 5, 6, scatter, 8, rows, n, k, rows // 16, planes,
+                                library=object(), runtime=SimpleNamespace(check=lambda status: None))
+    assert symbols == ['hipengine_hy4_dense_panel_q8_i8_sliced' if sliced else 'hipengine_hy4_dense_panel_q8_i8']

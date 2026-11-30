@@ -67,7 +67,12 @@ def hy4_pack_dense_panel(src, dst, n, k, *, stream=0, library=None, runtime=None
 def hy4_dense_panel_q8_i8(planes, da, qweight, te, tr, tc, out_row, out, rows, n, k, tiles, planes_n,
                           *, stream=0, library=None, runtime=None):
     """Multiply by one dense panel-packed Q8 matrix (not a per-head weight)."""
-    fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_dense_panel_q8_i8', _GEMM_Q8_ARGS, ctypes.c_int)
+    # Long reductions reuse input panels between waves. For small row counts the
+    # extra output traffic costs more than those reads save.
+    sliced = (rows >= 384 and rows % 32 == 0 and n == 3072 and k >= 13824
+              and not out_row and tiles == rows // 16 and planes_n == 3)
+    symbol = 'hipengine_hy4_dense_panel_q8_i8_sliced' if sliced else 'hipengine_hy4_dense_panel_q8_i8'
+    fn = signed_kernel_fn(library or build_hy4_expert_i8(), symbol, _GEMM_Q8_ARGS, ctypes.c_int)
     (runtime or get_hip_runtime()).check(fn(planes, da, qweight, te, tr, tc, out_row or 0, out, rows, n, k, tiles, planes_n, stream))
 
 

@@ -1,3 +1,5 @@
+- **2026-11-30** — Splitting long dense Q8 reductions raised ZBook Hy4 p512 prefill from 156.41 to 157.69 tok/s across four pairs (median paired gain 0.81%). Decode held steady and all 18 complete answers matched. [Public timings and accuracy](results/2026-11-30-gfx1151-hy4-dense-q8-slices.json).
+
 - **2026-11-29** — Skipping padded expert rows raised ZBook Hy4 p512 prefill from 151.29 to 157.64 tok/s and from 150.90 to 157.25 tok/s (+4.2% in each run). Decode held steady. [Public timings, trace and accuracy](results/2026-11-29-gfx1151-hy4-short-expert-tiles.json).
 
 - **2026-11-29** — Packing the per-head Q8 weights raised ZBook Hy4 p512 prefill from 149.61 to 149.98 tok/s across four pairs (median paired gain 0.23%). The cache uses 535.5 MiB. Decode held steady, and all 18 completed answers matched token for token. [Matched timings and quality checks](results/2026-11-29-gfx1151-hy4-head-q8-panels.json).
