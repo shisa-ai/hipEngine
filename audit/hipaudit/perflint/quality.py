@@ -344,8 +344,9 @@ class PublicQualityCapture(AbstractContextManager):
         slot = row.slot
         lease_session = getattr(getattr(row, "lease", None), "session", None)
         allocation = getattr(row, "kv_allocation", None)
-        physical_slot = getattr(slot.session, "_resident_slot_index", None)
-        if phase == 'decode' and physical_slot is None:
+        resident_storage_slot = getattr(slot.session, "_resident_slot_index", None)
+        physical_slot = None
+        if phase == 'decode':
             group = (getattr(owner, '_last_execution_manifest', None) or {}).get('physical_group', {})
             request_ids = group.get('request_ids') or []
             slot_ids = group.get('global_slot_indices') or []
@@ -370,6 +371,7 @@ class PublicQualityCapture(AbstractContextManager):
             "sampling_state": capture_sampling_state(row),
             "position": int(slot.session.position) - 1, "context_length": int(slot.session.position),
             "slot_position": int(slot.seq_position), "physical_slot": int(physical_slot) if physical_slot is not None else None,
+             "resident_storage_slot": int(resident_storage_slot) if resident_storage_slot is not None else None,
             "generated_ids": list(slot.generated_ids), "selected_token_id": int(slot.prev_token),
             "logits_argmax": int(np.argmax(logits)), "state": state,
             "execution_manifest": copy.deepcopy(getattr(owner, "_last_execution_manifest", {})) if phase == "decode" else None})

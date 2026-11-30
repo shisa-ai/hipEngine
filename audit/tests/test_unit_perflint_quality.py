@@ -201,7 +201,13 @@ def test_missing_physical_slot_is_not_invented_as_zero():
     assert capture.rows[0]['physical_slot'] is None
     row.slot.session._resident_slot_index = 0
     capture._record(owner, row, 'prefill', 2)
-    assert capture.rows[1]['physical_slot'] == 0
+    assert capture.rows[1]['physical_slot'] is None
+    assert capture.rows[1]['resident_storage_slot'] == 0
+    owner._last_execution_manifest = {'physical_group': {
+        'request_ids': [row.request_id], 'global_slot_indices': [3]}}
+    capture._record(owner, row, 'decode', 2)
+    assert capture.rows[-1]['physical_slot'] == 3
+    assert capture.rows[-1]['resident_storage_slot'] == 0
 
 
 def test_decode_slot_uses_request_mapping_not_row_order():
