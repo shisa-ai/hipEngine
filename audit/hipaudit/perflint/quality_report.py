@@ -212,10 +212,20 @@ def _resolved_groups(samples):
     failures, unknown = [], [] if samples else ['no samples observed']
     for index, (quality, _) in enumerate(samples):
         rows, publications = quality.get('rows', []), quality.get('publications', [])
-        if not rows or len(rows) != len(publications):
-            unknown.append(f'sample {index}: c1 row/publication alignment unavailable')
+        widths = [len(p.get('submitted_work', {}).get('request_ids') or []) for p in publications]
+        if not rows or not all(widths) or sum(widths) != len(rows):
+            unknown.append(f'sample {index}: row/publication alignment unavailable')
             continue
-        for row, publication in zip(rows, publications, strict=True):
+        aligned = []
+        offset = 0
+        for publication, width in zip(publications, widths, strict=True):
+            chunk = rows[offset:offset + width]
+            if any(row.get('phase') == 'decode' for row in chunk):
+                if [row.get('request_id') for row in chunk] != publication['submitted_work']['request_ids']:
+                    failures.append(f'sample {index}: captured rows differ from submitted requests')
+            aligned.extend((row, publication) for row in chunk)
+            offset += width
+        for row, publication in aligned:
             if row['phase'] != 'decode':
                 continue
             group = (publication.get('execution_manifest') or {}).get('physical_group') or {}
@@ -226,12 +236,16 @@ def _resolved_groups(samples):
             if row.get('request_id') is None:
                 unknown.append(f'sample {index}: captured row request unavailable')
                 continue
-            if (group.get('request_ids') != work.get('request_ids')
-                    or group.get('request_ids') != [row['request_id']]
+            request_ids = group.get('request_ids') or []
+            if (request_ids != work.get('request_ids')
+                    or request_ids.count(row['request_id']) != 1
+                    or len(request_ids) != len(work['slot_ids'])
                     or group.get('global_slot_indices') != work['slot_ids']):
                 failures.append(f'sample {index}: resolved group differs from submitted request/slots')
+                continue
+            expected_slot = work['slot_ids'][request_ids.index(row['request_id'])]
             if (row.get('physical_slot') is not None
-                    and group.get('global_slot_indices') != [row['physical_slot']]):
+                    and expected_slot != row['physical_slot']):
                 failures.append(f'sample {index}: captured physical slot differs from published mapping')
     if not any(r.get('phase') == 'decode' for q, _ in samples for r in q.get('rows', [])):
         unknown.append('no decode rows observed')

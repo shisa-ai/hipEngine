@@ -45,6 +45,23 @@ def test_resolved_group_matches_actual_submitted_slots():
     assert _resolved_groups([])['status'] == 'unknown'
 
 
+def test_packed_resolved_group_checks_each_request_slot():
+    from audit.hipaudit.perflint.quality_report import _resolved_groups
+    group = dict(request_ids=[7, 9], global_slot_indices=[2, 0])
+    rows = [dict(phase='decode', request_id=7, physical_slot=2),
+            dict(phase='decode', request_id=9, physical_slot=0)]
+    publication = dict(execution_manifest={'physical_group': group},
+                       submitted_work=dict(request_ids=[7, 9], slot_ids=[2, 0]))
+    samples = [(dict(rows=rows, publications=[publication]), None)]
+    assert _resolved_groups(samples)['status'] == 'passed'
+    rows[1]['physical_slot'] = 2
+    assert _resolved_groups(samples)['status'] == 'failed'
+    rows[1]['physical_slot'] = 0
+    assert _resolved_groups(samples)['status'] == 'passed'
+    rows.pop()
+    assert _resolved_groups(samples)['status'] == 'unknown'
+
+
 def test_prefill_publication_cannot_certify_resolved_decode_groups():
     from audit.hipaudit.perflint.quality_report import _resolved_groups
     publication = {'execution_manifest': {'physical_group': {
