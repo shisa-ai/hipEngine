@@ -564,7 +564,8 @@ class Rocblas:
                 ctypes.c_int(batch),
                 ctypes.c_int(ROCBLAS_DATATYPE_F32_R),
                 ctypes.c_int(ROCBLAS_GEMM_ALGO_STANDARD),
-                ctypes.c_uint32(0),
+                ctypes.c_int(0),  # solution_index
+                ctypes.c_uint32(0),  # flags
             ),
             "rocblas_gemm_strided_batched_ex",
         )
@@ -945,6 +946,7 @@ def _configure(library: ctypes.CDLL) -> None:
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
+        ctypes.c_int,  # solution_index is signed, independent of flags
         ctypes.c_uint32,
     ]
     library.rocblas_gemm_strided_batched_ex.restype = ctypes.c_int

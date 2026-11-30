@@ -586,7 +586,7 @@ class Hy4DeviceSession:
         else:
             strided_attention(self._blas, buf["query"], self._keys[i], buf["scores"], buf["v"],
                               self._c(i, "attn_sinks.weight"), count, heads, self._rank, c.kv_rank, seq, pos0,
-                              window, ring_rows, scale, runtime=self.runtime)
+                              window, ring_rows, scale, runtime=self.runtime, value_product=w._value_product)
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
         ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]

@@ -215,6 +215,9 @@ class Hy4Weights:
         self._expert_gate_up = (resolve(backend=backend, layer=gate_up_key.layer, quant=gate_up_key.quant,
                                         variant=gate_up_key.variant)
                                 if self._expert_super is not None and is_registered(gate_up_key) else None)
+        value_key = KernelKey(backend, "attention_value", "fp32", "full_strided_solution")
+        self._value_product = (resolve(backend=backend, layer=value_key.layer, quant=value_key.quant,
+                                       variant=value_key.variant) if is_registered(value_key) else None)
         grouped_q8_key = KernelKey(backend, "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
         self._head_grouped_i8 = (resolve(backend=backend, layer=grouped_q8_key.layer, quant=grouped_q8_key.quant,
                                          variant=grouped_q8_key.variant)

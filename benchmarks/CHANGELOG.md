@@ -1,3 +1,5 @@
+- **2026-11-30** — Selecting a faster full FP32 attention value product raised ZBook Hy4 p512 prefill from 161.88 to 170.31 tok/s (+5.21% across both run orders). Both builds decoded at 13.58 tok/s. [Timings, dispatch and accuracy](results/2026-11-30-gfx1151-hy4-selected-value-gemm.json).
+
 - **2026-11-30** — Fusing the routed expert gate and up projections with their activation raised ZBook Hy4 p512 prefill from 158.49 to 161.19 tok/s (+1.71% across four pairs). Decode held at 13.54 tok/s; all 18 complete answers matched the previous build token for token. [Timings, dispatch and accuracy](results/2026-11-30-gfx1151-hy4-fused-expert-gate-up.json).
 
 - **2026-11-30** — Sharing one activation scale across three bytes in the largest attention projections raised ZBook Hy4 p512 prefill from 157.56 to 158.88 tok/s (+0.84% across four pairs). Decode stayed within the parent's measured range. [Public timings and accuracy](results/2026-11-30-gfx1151-hy4-q8-shared-scale.json).

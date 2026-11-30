@@ -62,7 +62,7 @@ def _score_rectangles(tokens, seq, pos0, ring_rows):
 
 
 def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, head_dim, kv_rank,
-                      seq, pos0, window, ring_rows, scale, *, runtime=None, library=None):
+                      seq, pos0, window, ring_rows, scale, *, runtime=None, library=None, value_product=None):
     """Score, normalize and aggregate one chunk with every operand on the device.
 
     query is token-major [tokens, heads, head_dim]; the rocBLAS leading
@@ -97,6 +97,8 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
             trans_a=False, batch=heads,
         )
     else:
+        if value_product is not None and value_product(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq):
+            return
         # C[h] = K[:, :kv_rank]^T P[h]: ldc strides tokens, so values lands token-major.
         blas.sgemm_strided_batched(
             keys, scores, values,

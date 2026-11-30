@@ -2070,6 +2070,12 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     if replace or not is_registered(gate_up_key):
         register(gate_up_key, hy4_expert_gate_up_super, replace=replace)
 
+    from hipengine.kernels.hip_gfx1151.attention.hy4_value import full_strided_value
+
+    value_key = KernelKey(_capability("BACKEND"), "attention_value", "fp32", "full_strided_solution")
+    if replace or not is_registered(value_key):
+        register(value_key, full_strided_value, replace=replace)
+
     # Per-head Q8_0 projections on the same tiling (expert = head).
     grouped_q8_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
     if replace or not is_registered(grouped_q8_key):
