@@ -105,6 +105,19 @@ def test_known_owner_mismatch_is_not_hidden_by_missing_kv_owner(tmp_path):
     assert result['unknown']
 
 
+def test_containment_uses_submitted_group_not_all_sample_requests():
+    from audit.hipaudit.perflint.quality_report import _containment
+    fields = dict(stepped_request_ids=[7, 9], completed_prefill_request_ids=[], committed_request_ids=[])
+    quality = dict(rows=[dict(request_id=r, phase='decode', execution_state={'fields': fields}) for r in (7, 9)],
+                   publications=[dict(submitted_work={'request_ids': [7, 9]})])
+    assert _containment([(quality, None)])['status'] == 'passed'
+    fields['stepped_request_ids'].append(11)
+    assert _containment([(quality, None)])['status'] == 'failed'
+    fields['stepped_request_ids'].pop()
+    quality['publications'] = []
+    assert _containment([(quality, None)])['status'] == 'unknown'
+
+
 def test_scorer_rows_keep_per_request_steps():
     from audit.hipaudit.perflint.quality_report import _scorer_rows
     rows = [dict(request_id=r, phase=phase, selected_token_id=token)

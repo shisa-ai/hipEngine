@@ -409,7 +409,20 @@ def _containment(samples):
     for index, (quality, _) in enumerate(samples):
         if not quality['rows']:
             unknown.append(f'sample {index}: no containment rows observed')
+        multi_request = len({r.get('request_id') for r in quality['rows']}) > 1
+        submitted_groups = []
+        for publication in quality.get('publications', []):
+            ids = (publication.get('submitted_work') or {}).get('request_ids') or []
+            submitted_groups.extend([ids] * len(ids))
         for step, row in enumerate(quality['rows']):
+            allowed = [row['request_id']]
+            if multi_request:
+                if len(submitted_groups) != len(quality['rows']):
+                    unknown.append(f'sample {index} row {step}: submitted group alignment unavailable')
+                    continue
+                allowed = submitted_groups[step]
+                if row['request_id'] not in allowed:
+                    failures.append(f'sample {index} row {step}: row outside submitted group')
             fields = row.get('execution_state', {}).get('fields', {})
             label = f'sample {index} row {step}'
             for name in ('stepped_request_ids', 'completed_prefill_request_ids', 'committed_request_ids'):
@@ -417,7 +430,7 @@ def _containment(samples):
                 if ids is None:
                     unknown.append(label + ': ' + name + ' unavailable')
                     continue
-                if any(request != row['request_id'] for request in ids):
+                if any(request not in allowed for request in ids):
                     failures.append(label + ': foreign request in ' + name)
                 required = name == 'stepped_request_ids' or (name == 'completed_prefill_request_ids' and row['phase'] == 'prefill')
                 if required and row['request_id'] not in ids:
