@@ -81,6 +81,7 @@ def test_packed_resolved_group_checks_each_request_slot():
                        submitted_work=dict(request_ids=[7, 9], slot_ids=[2, 0]))
     samples = [(dict(rows=rows, publications=[publication]), None)]
     assert _resolved_groups(samples)['status'] == 'passed'
+    assert _resolved_groups(samples)['scope'].startswith('multi-request ')
     rows[1]['physical_slot'] = 2
     assert _resolved_groups(samples)['status'] == 'failed'
     rows[1]['physical_slot'] = 0

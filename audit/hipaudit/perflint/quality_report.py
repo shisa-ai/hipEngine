@@ -271,8 +271,11 @@ def _resolved_groups(samples):
                 failures.append(f'sample {index}: captured physical slot differs from published mapping')
     if not any(r.get('phase') == 'decode' for q, _ in samples for r in q.get('rows', [])):
         unknown.append('no decode rows observed')
+    multi_request = any(len({row.get('request_id') for row in quality.get('rows', [])}) > 1
+                        for quality, _ in samples)
+    scope = ('multi-request' if multi_request else 'c1') + ' resolved owner mapping, not device memory ownership'
     return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
-            'failures': failures, 'unknown': unknown, 'scope': 'c1 resolved owner mapping, not device memory ownership'}
+            'failures': failures, 'unknown': unknown, 'scope': scope}
 
 
 def _scheduler_appends(samples):
