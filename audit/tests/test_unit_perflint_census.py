@@ -114,6 +114,19 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(geometry["Grid_Size_X"], 512)
         self.assertEqual(geometry["Workgroup_Size_X"], 256)
 
+    def test_large_timestamps_preserve_single_nanosecond_durations(self):
+        start = 2 ** 63
+        self.csv('x_marker_api_trace.csv', ['Function', 'Start_Timestamp', 'End_Timestamp'],
+                 [['measured', start, start + 10]])
+        self.csv('x_hip_api_trace.csv', ['Function', 'Start_Timestamp', 'End_Timestamp', 'Correlation_Id'],
+                 [['hipLaunchKernel', start + 1, start + 2, 1]])
+        self.csv('x_kernel_trace.csv', ['Kernel_Name', 'Start_Timestamp', 'End_Timestamp', 'Correlation_Id'],
+                 [['kernel', start + 20, start + 21, 1]])
+        result = collect_trace(self.root, 'measured')
+        self.assertEqual(result['kernels'][0]['summed_duration_ns'], 1)
+        metrics = {o['metric']: o['value'] for o in result['observations']}
+        self.assertEqual(metrics['gpu.actual_dispatches'], 1)
+
     def test_overlapping_kernel_durations_are_activity_not_wall_time(self):
         self.csv('x_marker_api_trace.csv', ['Function', 'Start_Timestamp', 'End_Timestamp'],
                  [['measured', 0, 20]])
