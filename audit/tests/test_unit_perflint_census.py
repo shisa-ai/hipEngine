@@ -114,6 +114,22 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(geometry["Grid_Size_X"], 512)
         self.assertEqual(geometry["Workgroup_Size_X"], 256)
 
+    def test_multiple_streams_use_process_scoped_correlation(self):
+        self.csv('x_marker_api_trace.csv', ['Function', 'Process_Id', 'Start_Timestamp', 'End_Timestamp'],
+                 [['measured', 10, 0, 10]])
+        self.csv('x_hip_api_trace.csv', ['Function', 'Process_Id', 'Start_Timestamp', 'End_Timestamp', 'Correlation_Id'],
+                 [['hipLaunchKernel', 10, 1, 2, 7], ['hipLaunchKernel', 10, 3, 4, 8],
+                  ['hipLaunchKernel', 20, 1, 2, 7]])
+        self.csv('x_kernel_trace.csv', ['Kernel_Name', 'Process_Id', 'Stream_Id',
+                                      'Start_Timestamp', 'End_Timestamp', 'Correlation_Id'],
+                 [['first', 10, 1, 30, 40, 7], ['second', 10, 2, 35, 45, 8],
+                  ['foreign', 20, 1, 30, 40, 7]])
+        result = collect_trace(self.root, 'measured')
+        self.assertEqual({k['name'] for k in result['kernels']}, {'first', 'second'})
+        metrics = {o['metric']: o['value'] for o in result['observations']}
+        self.assertEqual(metrics['gpu.actual_dispatches'], 2)
+        self.assertEqual(metrics['hip.kernel_launch_api_calls'], 2)
+
     def test_large_timestamps_preserve_single_nanosecond_durations(self):
         start = 2 ** 63
         self.csv('x_marker_api_trace.csv', ['Function', 'Start_Timestamp', 'End_Timestamp'],
