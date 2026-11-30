@@ -22,6 +22,15 @@ def test_scope_expires_on_changed_workload_source_or_evidence():
         changed = copy.deepcopy(run)
         changed[field]['changed'] = True
         assert apply_dispositions(changed, packet)['unmatched_dispositions'] == [scope]
+    for field in ('builds', 'workload_identity'):
+        changed = copy.deepcopy(run)
+        changed[field] = {'changed': True}
+        assert apply_dispositions(changed, packet)['unmatched_dispositions'] == [scope]
+    for field, value in (('version', 999), ('rule_id', 'PERF006'),
+                         ('location', 'different-owner.py')):
+        changed = copy.deepcopy(run)
+        changed['findings'][0][field] = value
+        assert apply_dispositions(changed, packet)['unmatched_dispositions'] == [scope]
     changed = copy.deepcopy(run)
     changed['findings'][0]['evidence'] = [{'count': 3}]
     assert apply_dispositions(changed, packet)['unmatched_dispositions'] == [scope]
