@@ -57,6 +57,17 @@ class RecordsTest(unittest.TestCase):
         c.pop('workload_identity')
         self.assertFalse(compare_runs(b, c)['comparable'])
 
+    def test_comparison_requires_source_identity_but_allows_changed_revision(self):
+        base, candidate = run_record(), run_record()
+        candidate['source'] = {'commit': 'changed', 'dirty_fingerprint': 'changed'}
+        self.assertTrue(compare_runs(base, candidate)['comparable'])
+        for key in ('commit', 'dirty_fingerprint'):
+            missing = copy.deepcopy(candidate)
+            missing['source'].pop(key)
+            result = compare_runs(base, missing)
+            self.assertFalse(result['comparable'])
+            self.assertIsNone(result['deltas'][0]['delta'])
+
     def test_invalid_values_and_duplicate_metrics_fail(self):
         for value in (-1, float("nan"), True):
             r = run_record(); r["observations"][0]["value"] = value

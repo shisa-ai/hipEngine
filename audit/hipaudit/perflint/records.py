@@ -67,6 +67,9 @@ def compare_runs(base, candidate):
     if any(measurement_validity(run) == "invalid" for run in (base, candidate)):
         reasons.append("invalid work or correctness")
     for run in (base, candidate):
+        for key in ('commit', 'dirty_fingerprint'):
+            if not isinstance(run['source'].get(key), str) or not run['source'][key]:
+                reasons.append(f"{run['run_id']}: source.{key} unavailable")
         if run.get("source_changed_during_capture") is True:
             reasons.append(f"{run['run_id']}: source changed during capture")
     for name in SCENARIO_KEYS:
