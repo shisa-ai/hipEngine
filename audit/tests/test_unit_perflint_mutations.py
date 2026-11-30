@@ -6,6 +6,27 @@ import pytest
 from audit.hipaudit.perflint.mutations import DiagnosticMutation
 
 
+def test_real_mutation_cost_summary_recomputes_from_raw_samples():
+    import json
+    import statistics
+    from pathlib import Path
+    evidence = json.loads((Path(__file__).resolve().parents[1] /
+        'fixtures/perflint/mutations-gfx1151-20261129.json').read_text())
+    captures = evidence['captures']
+    for capture in captures.values():
+        assert capture['work_valid'] is True
+        assert capture['source_changed_during_capture'] is False
+        assert capture['raw_sha256']
+    control = statistics.median(captures['cost-disabled-before']['wall_ns'] +
+                                captures['cost-disabled-after']['wall_ns'])
+    owner = statistics.median(captures['cost-owner']['wall_ns'])
+    summary = evidence['owner_hook_cost']
+    assert summary['control_median_ns'] == control
+    assert summary['owner_median_ns'] == owner
+    assert summary['relative_percent'] == pytest.approx((owner / control - 1) * 100)
+    assert 'not evidence of a speedup' in summary['interpretation']
+
+
 class Runner:
     def __init__(self):
         self.calls = []
