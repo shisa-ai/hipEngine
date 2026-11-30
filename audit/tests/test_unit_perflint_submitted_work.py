@@ -2,6 +2,24 @@
 from audit.hipaudit.perflint.quality_report import _submitted_work
 
 
+def test_real_packed_storage_and_scheduler_coordinates_replay():
+    import json
+    from pathlib import Path
+    from audit.hipaudit.perflint.quality_report import _resolved_groups, _containment
+    evidence = json.loads((Path(__file__).resolve().parents[1] /
+        'fixtures/perflint/public-packed-slot-coordinates.json').read_text())
+    samples = [(q, None) for q in evidence['quality']]
+    assert evidence['work_valid'] and not evidence['source_changed_during_capture']
+    assert _resolved_groups(samples)['status'] == 'passed'
+    assert _containment(samples)['status'] == 'passed'
+    differing = [r for q, _ in samples for r in q['rows'] if r['phase'] == 'decode'
+                 and r['resident_storage_slot'] is not None
+                 and r['resident_storage_slot'] != r['physical_slot']]
+    assert differing
+    differing[0]['physical_slot'] = differing[0]['resident_storage_slot']
+    assert _resolved_groups(samples)['status'] == 'failed'
+
+
 def test_real_public_resolved_groups_replay():
     import json
     from pathlib import Path
