@@ -115,6 +115,14 @@ def test_real_evaluator_schedule_reaches_closeout_without_profile_promotion(tmp_
     assert checks['evaluation_to_measurement_binding']['status'] == 'unknown'
     assert 'producer controls are not recorded as observed' in checks['evaluation_to_measurement_binding']['evidence']['reasons']
     assert not report['eligible_for_performance_claim']
+    # Coverage labels are producer assertions, not additional observed controls.
+    claimed = copy.deepcopy(replay)
+    claimed['producer_provenance']['coverage'] = {
+        'controls': 'observed', 'task_quality': 'passed', 'full_profile_contract': 'passed'}
+    claimed_report = closeout_report(run, replay=claimed, quality=quality)
+    assert not claimed_report['eligible_for_measured_best']
+    assert next(c for c in claimed_report['checks']
+                if c['name'] == 'evaluation_to_measurement_binding')['status'] == 'unknown'
     run['scenario']['profile'] = 'strict'
     mismatch = closeout_report(run, replay=replay, quality=quality)
     assert next(c for c in mismatch['checks'] if c['name'] == 'evaluation_provenance_association')['status'] == 'unknown'
