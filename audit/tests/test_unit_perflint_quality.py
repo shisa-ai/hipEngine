@@ -149,6 +149,18 @@ def test_probe_uses_copied_logits_without_shared_buffer_read(monkeypatch):
         quality.probe_row(None, row, 'prefill', 1, logits=np.zeros((1, 2)))
 
 
+def test_dirty_packed_state_does_not_read_stale_session_checkpoint():
+    from audit.hipaudit.perflint.quality import probe_row
+    session = NS(runner=NS(vocab_size=2), device_kv_layout_audit=lambda: {})
+    row = NS(slot=NS(session=session, packed_decode_owner=NS(_packed_decode_state_dirty=True)))
+    logits, state = probe_row(None, row, 'decode', 1, logits=np.array([1., 2.]))
+    assert logits.tolist() == [1., 2.]
+    assert state['checkpoint'] is None
+    assert state['state_finite'] is None and state['kv_finite'] is None
+    assert state['state_observation']['status'] == 'unavailable'
+    assert 'packed' in state['state_observation']['reason']
+
+
 def test_packed_prefill_matches_session_identity_and_reports_missing():
     owner, first = owner_fixture()
     _, second = owner_fixture()

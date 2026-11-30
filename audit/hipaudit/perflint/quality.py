@@ -112,6 +112,12 @@ def probe_row(owner, row, phase, input_token, *, logits=None):
     state = {"logits_finite": bool(np.all(np.isfinite(logits))),
              "state_finite": None, "kv_finite": None,
              "kv_layout": session.device_kv_layout_audit(), "checkpoint": None}
+    packed_owner = getattr(row.slot, 'packed_decode_owner', None)
+    if phase == 'decode' and getattr(packed_owner, '_packed_decode_state_dirty', False):
+        state['state_observation'] = {
+            'status': 'unavailable',
+            'reason': 'Live state resides in the packed owner; session checkpoint may be stale.'}
+        return logits, state
     # The existing checkpoint reader owns FP32 recurrent and token-major
     # BF16/INT8 state. Do not reinterpret FP16 state or noncontiguous storage.
     from hipengine.core.dtype import DType
