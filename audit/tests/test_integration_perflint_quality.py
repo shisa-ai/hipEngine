@@ -202,6 +202,44 @@ def change_sample(capture_path, change):
     capture_path.write_text(json.dumps(capture))
 
 
+def test_multi_request_loader_and_frozen_scorer_replay(tmp_path):
+    import copy
+    from audit.hipaudit.perflint.quality_report import _samples
+    paths = [fixture(tmp_path, profile) for profile in ('strict', 'production')]
+    for capture_path in paths:
+        capture = json.loads(capture_path.read_text())
+        capture['shape']['batch_width'] = 2
+        for sample in capture['samples']:
+            path = Path(sample['quality']['path'])
+            quality = json.loads(path.read_text())
+            neighbor = copy.deepcopy(quality['rows'])
+            for row in neighbor:
+                for key in ('request_id', 'slot_request_id', 'kv_request_id'):
+                    row[key] += 100
+                row['physical_slot'] = 1
+            quality['rows'] = [row for pair in zip(quality['rows'], neighbor) for row in pair]
+            logits_path = Path(quality['logits']['path'])
+            np.save(logits_path, np.repeat(np.load(logits_path), 2, axis=0))
+            quality['logits']['sha256'] = file_digest(logits_path)
+            path.write_text(json.dumps(quality))
+            sample['quality']['sha256'] = file_digest(path)
+            sample['generated_token_ids'] = [[2, 2], [2, 2]]
+        capture_path.write_text(json.dumps(capture))
+    report = compare_quality(*paths, root=ROOT)
+    assert report['numerical']['hard_gates_passed']
+    assert report['numerical']['summary']['diagnostics']['sequence_count'] == 2
+    assert report['host_ownership']['status'] == 'passed'
+    assert report['full_profile_contract'] == 'unknown'
+    capture = json.loads(paths[1].read_text())
+    capture['shape']['batch_width'] = 3
+    with pytest.raises(ValueError, match='do not cover'):
+        _samples(capture, [])
+    capture['shape']['batch_width'] = 2
+    capture['decode_tokens'] = 3
+    with pytest.raises(ValueError, match='do not cover'):
+        _samples(capture, [])
+
+
 def test_existing_numerical_gate_replays_raw_arrays_without_full_pass(tmp_path):
     strict, candidate = fixture(tmp_path, 'strict'), fixture(tmp_path, 'production')
     report = compare_quality(strict, candidate, root=ROOT)
