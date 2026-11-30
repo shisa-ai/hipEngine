@@ -54,7 +54,7 @@ def _samples(capture, inputs):
             if identity is None:
                 raise ValueError('quality row request identity unavailable')
             counts[identity] = counts.get(identity, 0) + 1
-        if (len(counts) != capture.get('concurrency', 1)
+        if (len(counts) != capture.get('shape', {}).get('batch_width', 1)
                 or any(count != capture['decode_tokens'] for count in counts.values())):
             raise ValueError("quality readbacks do not cover requested outputs")
         samples.append((quality, logits))
