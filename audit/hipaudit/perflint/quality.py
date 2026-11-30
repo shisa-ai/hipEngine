@@ -272,13 +272,16 @@ class PublicQualityCapture(AbstractContextManager):
                     from .prefill_output_probe import capture_prefill_outputs, read_prefill_outputs
                     output_context = (capture_prefill_outputs(Qwen35GGUFResidentSession, read=read_prefill_outputs)
                                       if _phase == 'prefill' and model is not None else nullcontext([]))
-                    with context as prefill_arguments, write_context as kv_writes, transfer_context as transfers, output_context as outputs:
+                    from .decode_output_probe import capture_decode_outputs
+                    decode_context = (capture_decode_outputs(Qwen35GGUFResidentSession)
+                                      if _phase == 'decode' and model is not None else nullcontext([]))
+                    with context as prefill_arguments, write_context as kv_writes, transfer_context as transfers, output_context as outputs, decode_context as decode_outputs:
                         result = _original(item, *args, **kwargs)
                     if len(rows) != 1:
                         if _phase == 'prefill':
                             self._record_packed_prefill(owner, rows, inputs, outputs)
                         else:
-                            self.unavailable.append("packed decode logits mapping is not observed; rows were not read")
+                            self._record_packed_decode(owner, rows, inputs, decode_outputs)
                         return result
                     row = rows[0]
                     if row.slot is not None and (_phase != "prefill" or row.request_id not in self.prefilled):
@@ -305,6 +308,19 @@ class PublicQualityCapture(AbstractContextManager):
             self.__exit__(None, None, None)
             raise
         return self
+
+    def _record_packed_decode(self, owner, rows, inputs, outputs):
+        for row, input_token in zip(rows, inputs, strict=True):
+            if row.slot is None:
+                self.unavailable.append(f'request {row.request_id}: decode session unavailable')
+                continue
+            matches = [logits for output in outputs for session, logits in output.get('readback', [])
+                       if session is row.slot.session]
+            if len(matches) != 1:
+                self.unavailable.append(f'request {row.request_id}: unique packed decode logits mapping unavailable')
+                continue
+            self._record(owner, row, 'decode', input_token, observed_logits=matches[0])
+            self.rows[-1]['logits_observation_point'] = 'step_batch_native_return'
 
     def _record_packed_prefill(self, owner, rows, inputs, outputs):
         for row, input_token in zip(rows, inputs, strict=True):

@@ -180,6 +180,19 @@ def test_packed_prefill_matches_session_identity_and_reports_missing():
     assert capture.unavailable == ['request 9: packed prefill logits mapping unavailable']
 
 
+def test_packed_decode_requires_unique_session_readback():
+    owner, row = owner_fixture()
+    capture = PublicQualityCapture(owner, probe=lambda *args, logits: (logits, {}))
+    output = {'readback': [(row.slot.session, np.array([7., 1.]))]}
+    capture._record_packed_decode(owner, [row], [2], [output])
+    assert capture.rows[-1]['logits_observation_point'] == 'step_batch_native_return'
+    assert capture.logits[-1].tolist() == [7., 1.]
+    capture._record_packed_decode(owner, [row], [2], [output, output])
+    capture._record_packed_decode(owner, [row], [2], [])
+    assert len(capture.rows) == 1
+    assert len(capture.unavailable) == 2
+
+
 def test_missing_physical_slot_is_not_invented_as_zero():
     owner, row = owner_fixture()
     del row.slot.session._resident_slot_index
