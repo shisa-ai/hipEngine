@@ -11,6 +11,26 @@ from audit.hipaudit.perflint.quality_report import compare_quality
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_interleaved_publication_and_completion_checks_are_per_request():
+    from audit.hipaudit.perflint.quality_report import _publications, _scheduler_events
+    events = [dict(request_id=r, token_id=t, request_completed=done)
+              for r, t, done in [(7, 1, False), (9, 2, False), (7, 3, True), (9, 4, True)]]
+    publications = [dict(requested_ids=[7, 9], tokens=events[:2]),
+                    dict(requested_ids=[7, 9], tokens=events[2:])]
+    quality = dict(scheduler_events=events, publications=publications,
+                   rows=[dict(request_id=e['request_id'], selected_token_id=e['token_id']) for e in events])
+    samples = [(quality, None)]
+    capture = {'samples': [{'generated_token_ids': [[1, 3], [2, 4]]}]}
+    assert _publications(samples, capture)['status'] == 'passed'
+    assert _scheduler_events(samples, capture)['status'] == 'passed'
+    events[0]['request_completed'] = True
+    assert _scheduler_events(samples, capture)['status'] == 'failed'
+    events[0]['request_completed'] = False
+    capture['samples'][0]['generated_token_ids'] = [[2, 4], [1, 3]]
+    assert _publications(samples, capture)['status'] == 'failed'
+    assert _scheduler_events(samples, capture)['status'] == 'failed'
+
+
 def test_greedy_sampling_applicability_requires_observed_route_and_absent_state():
     from audit.hipaudit.perflint.quality_report import _sampling
     state = dict(native_greedy=True, native_sampled=False, native_sampler=False)

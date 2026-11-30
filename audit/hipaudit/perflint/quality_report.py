@@ -127,6 +127,14 @@ def _commit_events(samples):
             'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
 
 
+def _request_token_sequences(pairs):
+    """Group observed tokens in first-seen request order, preserving each sequence."""
+    sequences = {}
+    for request_id, token in pairs:
+        sequences.setdefault(request_id, []).append(token)
+    return list(sequences.values())
+
+
 def _publications(samples, capture):
     failures, unknown = [], [] if samples else ['no samples observed']
     for index, ((quality, _), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
@@ -141,7 +149,7 @@ def _publications(samples, capture):
             if [t['request_id'] for t in tokens] != publication['requested_ids']:
                 failures.append(f'sample {index}: publication request mapping differs')
             actual.extend((t['request_id'], t['token_id']) for t in tokens)
-        if actual != expected or [[token for _, token in actual]] != sample['generated_token_ids']:
+        if actual != expected or _request_token_sequences(actual) != sample['generated_token_ids']:
             failures.append(f'sample {index}: publications differ from captured/final outputs')
     return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
             'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
@@ -235,11 +243,15 @@ def _scheduler_events(samples, capture):
             continue
         actual = [(e['request_id'], e['token_id']) for e in events]
         published = [(t['request_id'], t['token_id']) for p in publications for t in p['tokens']]
-        if not actual or actual != published or [[t for _, t in actual]] != sample['generated_token_ids']:
+        if not actual or actual != published or _request_token_sequences(actual) != sample['generated_token_ids']:
             failures.append(f'sample {index}: scheduler events differ from published/final outputs')
-        if events and (any(e.get('request_completed') is not False for e in events[:-1])
-                       or events[-1].get('request_completed') is not True):
-            failures.append(f'sample {index}: c1 completion does not match final token')
+        by_request = {}
+        for event in events:
+            by_request.setdefault(event['request_id'], []).append(event)
+        for request_events in by_request.values():
+            if (any(e.get('request_completed') is not False for e in request_events[:-1])
+                    or request_events[-1].get('request_completed') is not True):
+                failures.append(f'sample {index}: request completion does not match final token')
     return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
             'failures': failures, 'unknown': unknown, 'complete_transaction_contract': False}
 
