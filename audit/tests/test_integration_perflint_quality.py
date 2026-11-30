@@ -93,6 +93,23 @@ def test_interleaved_ownership_preserves_logits_row_association(tmp_path):
     assert _ownership([(quality, observed)], capture)['status'] == 'failed'
 
 
+def test_extra_request_rows_still_check_known_owner_failures(tmp_path):
+    import copy
+    from audit.hipaudit.perflint.quality_report import _ownership, _samples
+    capture = json.loads(fixture(tmp_path, 'production').read_text())
+    samples = _samples(capture, [])
+    quality, logits = samples[0]
+    extra = copy.deepcopy(quality['rows'])
+    for row in extra:
+        row['request_id'] = 999
+    quality['rows'].extend(extra)
+    result = _ownership([(quality, np.concatenate([logits, logits]))],
+                        dict(capture, samples=[capture['samples'][0]]))
+    assert result['status'] == 'failed'
+    assert any('count differs' in reason for reason in result['failures'])
+    assert any('owner mismatch' in reason for reason in result['failures'])
+
+
 def test_known_owner_mismatch_is_not_hidden_by_missing_kv_owner(tmp_path):
     from audit.hipaudit.perflint.quality_report import _ownership, _samples
     capture = json.loads(fixture(tmp_path, 'production').read_text())

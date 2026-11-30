@@ -112,10 +112,9 @@ def _ownership(samples, capture):
         if len(groups) != len(generated):
             failures.append(f'sample {index}: captured request count differs from final outputs')
         for ordinal, indices in enumerate(groups.values()):
-            if ordinal >= len(generated):
-                break
             request_quality = dict(quality, rows=[quality['rows'][i] for i in indices])
-            request_sample = dict(sample, generated_token_ids=[generated[ordinal]])
+            output = generated[ordinal] if ordinal < len(generated) else []
+            request_sample = dict(sample, generated_token_ids=[output])
             result = _single_request_ownership(
                 [(request_quality, logits[indices])], dict(capture, samples=[request_sample]))
             failures.extend(f'sample {index} request {ordinal}: {message}' for message in result['failures'])
