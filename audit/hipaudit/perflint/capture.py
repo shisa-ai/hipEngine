@@ -131,8 +131,8 @@ def run_owner_census(args):
     no_hooks = getattr(args, "census_no_hooks", False)
     quality_dir = getattr(args, "census_quality_dir", None)
     mutation = getattr(args, "census_mutation", "none")
-    if quality_dir and (no_hooks or args.profile or args.concurrency != 1):
-        raise ValueError("quality readbacks require c1 owner mode, without --profile or --census-no-hooks")
+    if quality_dir and (no_hooks or args.profile):
+        raise ValueError("quality readbacks require owner mode, without --profile or --census-no-hooks")
     if no_hooks and (args.profile or mutation != "none"):
         raise ValueError("--census-no-hooks cannot be combined with profiling or mutations")
     if args.concurrency < 1 or args.prompt_length < 1 or args.decode_tokens < 2 or args.census_repetitions < 1:
