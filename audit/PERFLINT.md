@@ -308,9 +308,12 @@ untrusted code.
 
 ## Capture public-route numerical diagnostics
 
-Add `--census-quality-dir /tmp/quality` to an explicit c1 capture to save full
-logits and host request/slot/KV ownership facts after each public prefill/decode
-step. Capture strict and production separately, with different output directories:
+Add `--census-quality-dir /tmp/quality` to an owner capture to save full
+logits and observed host request/slot/KV ownership facts after public
+prefill/decode steps. Multi-request capture maps packed prefill and eager packed
+decode logits by observed session identity; unsupported or ambiguous mappings
+remain unavailable. Capture strict and production separately, with different
+output directories:
 
 ```bash
 python3 audit/audit.py perflint quality --strict /tmp/strict-capture.json \
@@ -322,7 +325,11 @@ smoke on aligned input-token schedules. It reports repeated-logit equality,
 observed host ownership and live-state finiteness separately. Diverged
 free-running schedules are not compared. Request-relative checkpoint reads
 support contiguous uniform BF16 KV and FP32 recurrent state; other state formats
-remain unknown. This does not supply device transaction telemetry, neighbor
+remain unknown. When live decode state remains in the packed owner, the adapter
+does not read a potentially stale session checkpoint. Graph replay and compact
+decode do not yet have dedicated multi-request logits observers. Scheduler
+`physical_slot` and `resident_storage_slot` are separate coordinates; missing
+prefill scheduler mappings remain unknown. This does not supply device transaction telemetry, neighbor
 isolation, or the full task suite, and cannot certify the full profile contract.
 
 Pass `quality --run /tmp/decode.json` to compare the candidate diagnostic's
