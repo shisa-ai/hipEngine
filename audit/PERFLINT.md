@@ -368,7 +368,7 @@ host boundaries. `audit/fixtures/perflint/public-commit-boundaries.json` retains
 a hash-linked real public-run example and its CPU-replayable observations.
 
 These readbacks add synchronization and copies. They cannot be combined with
-`--profile`, `--census-no-hooks`, or wider batches, and `report` refuses to use
+`--profile` or `--census-no-hooks`, and `report` refuses to use
 them as timing evidence. Only the explicit analysis invocation installs hooks;
 ordinary product inference has no audit dependency.
 
