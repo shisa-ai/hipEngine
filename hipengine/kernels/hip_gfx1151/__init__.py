@@ -2061,11 +2061,14 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     if replace or not is_registered(grouped_key):
         register(grouped_key, hy4_expert_gemm_q4k_i8, replace=replace)
 
-    from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_gemm_super
+    from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_gate_up_super, hy4_expert_gemm_super
 
     super_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "grouped_superblock_wmma_prefill_f32_f32")
     if replace or not is_registered(super_key):
         register(super_key, hy4_expert_gemm_super, replace=replace)
+    gate_up_key = KernelKey(_capability("BACKEND"), "moe_gate_up", "gguf_q4_k", "grouped_superblock_swiglu_f32")
+    if replace or not is_registered(gate_up_key):
+        register(gate_up_key, hy4_expert_gate_up_super, replace=replace)
 
     # Per-head Q8_0 projections on the same tiling (expert = head).
     grouped_q8_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")

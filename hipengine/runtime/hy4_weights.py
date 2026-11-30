@@ -211,6 +211,10 @@ class Hy4Weights:
                                       variant=super_key.variant)
                               if self._expert_grouped_i8 is not None and is_registered(super_key)
                               and cfg.latent == cfg.expert_ff and cfg.latent % 256 == 0 else None)
+        gate_up_key = KernelKey(backend, 'moe_gate_up', super_key.quant, 'grouped_superblock_swiglu_f32')
+        self._expert_gate_up = (resolve(backend=backend, layer=gate_up_key.layer, quant=gate_up_key.quant,
+                                        variant=gate_up_key.variant)
+                                if self._expert_super is not None and is_registered(gate_up_key) else None)
         grouped_q8_key = KernelKey(backend, "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
         self._head_grouped_i8 = (resolve(backend=backend, layer=grouped_q8_key.layer, quant=grouped_q8_key.quant,
                                          variant=grouped_q8_key.variant)

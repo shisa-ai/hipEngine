@@ -10,6 +10,7 @@ from hipengine.core.hip import get_hip_runtime
 
 _STAGE_ARGS = (ctypes.c_void_p,) * 6 + (ctypes.c_int,) * 2 + (ctypes.c_void_p,)
 _GEMM_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,)
+_GATE_UP_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 4 + (ctypes.c_float, ctypes.c_void_p)
 
 
 def build_hy4_expert_super():
@@ -37,5 +38,15 @@ def hy4_expert_gemm_super(parts, scale, sums, qweight, tile_expert, tile_row0, t
                           _GEMM_ARGS, ctypes.c_int)
     status = fn(parts, scale, sums, qweight, tile_expert, tile_row0, tile_cnt, out_row or 0, out, rows, n, k,
                 tiles, stream)
+    if status:
+        (runtime or get_hip_runtime()).check(status)
+
+
+def hy4_expert_gate_up_super(parts, scale, sums, gate, up, tile_expert, tile_row0, tile_cnt, out, rows, n, k,
+                             tiles, limit, *, stream=0, library=None, runtime=None):
+    """Compute both Q4_K projections and write clamped SwiGLU to live compact rows only."""
+    fn = signed_kernel_fn(library or build_hy4_expert_super(), 'hipengine_hy4_expert_gate_up_super',
+                          _GATE_UP_ARGS, ctypes.c_int)
+    status = fn(parts, scale, sums, gate, up, tile_expert, tile_row0, tile_cnt, out, rows, n, k, tiles, limit, stream)
     if status:
         (runtime or get_hip_runtime()).check(status)

@@ -649,9 +649,13 @@ class Hy4DeviceSession:
         planes, da, xs = buf["exp_planes"], buf["exp_da"], buf["exp_xs"]
         te, tr, tc = buf["exp_te"], buf["exp_tr"], buf["exp_tc"]
         stage(buf["z"], buf["exp_rs"], buf["exp_rm"], planes, da, xs, rows, k, **opts)
-        gemm(planes, da, xs, gate_ptr, te, tr, tc, None, buf["eg_c"], rows, n, k, tiles, **opts)
-        gemm(planes, da, xs, up_ptr, te, tr, tc, None, buf["eu_c"], rows, n, k, tiles, **opts)
-        hy4_swiglu(buf["eg_c"], buf["eu_c"], buf["act_c"], rows * n, c.clamps[layer], runtime=runtime)
+        if w._expert_super is not None and w._expert_gate_up is not None and ids.shape[0] == HY4_PREFILL_ROWS:
+            w._expert_gate_up(planes, da, xs, gate_ptr, up_ptr, te, tr, tc, buf["act_c"], rows, n, k, tiles,
+                              c.clamps[layer], **opts)
+        else:
+            gemm(planes, da, xs, gate_ptr, te, tr, tc, None, buf["eg_c"], rows, n, k, tiles, **opts)
+            gemm(planes, da, xs, up_ptr, te, tr, tc, None, buf["eu_c"], rows, n, k, tiles, **opts)
+            hy4_swiglu(buf["eg_c"], buf["eu_c"], buf["act_c"], rows * n, c.clamps[layer], runtime=runtime)
         stage(buf["act_c"], None, buf["exp_rm"], planes, da, xs, rows, n, **opts)
         # down: scatter compact rows back to route order
         gemm(planes, da, xs, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, **opts)

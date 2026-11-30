@@ -4,7 +4,7 @@ owns: Same-host Hy4 prefill measurements, limits of the kernel comparisons, and 
 ---
 # Why Hy4 prefill is still behind
 
-**On `hy4-flash`, 512-token prefill reached 65.81% and 65.58% of pinned llama.cpp throughput.** Four further paired comparisons on `zbook` (Radeon 8060S, gfx1151) confirmed a gain from sharing activation scales in three attention projection shapes. Prefill rose from 157.56 to 158.88 tok/s, versus 242.51 tok/s for llama.cpp in the candidate visits. That leaves **1.11 s per prompt** to save at those rates. Decode stayed ahead at 13.55 vs 10.91 tok/s.
+**On `hy4-flash`, 512-token prefill reached 66.49% and 66.56% of pinned llama.cpp throughput.** In four further paired comparisons on `zbook` (Radeon 8060S, gfx1151), fusing the routed expert gate and up projections with their activation raised prefill from 158.49 to 161.19 tok/s. Pinned llama.cpp ran at 242.70 tok/s in the candidate visits, leaving **1.07 s per prompt** to save at those rates. Decode stayed ahead at 13.54 vs 10.89 tok/s.
 
 | Public p512 comparison on the same Nace Q4_K_M shards | hipEngine prefill | llama.cpp prefill | hipEngine / llama.cpp |
 | --- | ---: | ---: | ---: |
@@ -16,6 +16,7 @@ owns: Same-host Hy4 prefill measurements, limits of the kernel comparisons, and 
 | [Nov 29: skip padded expert rows](../../benchmarks/results/2026-11-29-gfx1151-hy4-short-expert-tiles.json) | 156.00–158.99 tok/s | 240.06–247.82 tok/s | 0.6414, 0.6464 |
 | [Nov 30: split long dense Q8 reductions](../../benchmarks/results/2026-11-30-gfx1151-hy4-dense-q8-slices.json) | 156.60–160.38 tok/s | 241.59–246.94 tok/s | 0.6514, 0.6469 |
 | [Nov 30: share activation scales in three attention projection shapes](../../benchmarks/results/2026-11-30-gfx1151-hy4-q8-shared-scale.json) | 157.62–161.85 tok/s | 238.58–245.36 tok/s | 0.6581, 0.6558 |
+| [Nov 30: fuse routed expert gate, up and activation](../../benchmarks/results/2026-11-30-gfx1151-hy4-fused-expert-gate-up.json) | 160.22–163.42 tok/s | 239.37–247.62 tok/s | 0.6649, 0.6656 |
 
 Each row covers two runs in the `performance` profile: one request at a time, four pretokenized prompts, three repeats, 512 input tokens, 33 greedy outputs and context 1024. Ranges span per-prompt medians; each ratio is a run's geometric mean of paired medians. All 24 continuations matched within each comparison. The artifacts include the commands, comparator identity and numerical checks; matching token IDs alone is not the production accuracy test.
 

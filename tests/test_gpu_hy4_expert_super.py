@@ -78,3 +78,54 @@ def test_q4_superblock_projection_matches_fp64_and_preserves_padding(gather, sca
     finally:
         for allocation in reversed(allocated):
             free(allocation, runtime=rt)
+
+
+@pytest.mark.parametrize('limit', [0., 2.5])
+def test_superblock_gate_up_matches_separate_projections(limit):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.backends import load_backend_kernel_package
+    from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super, hy4_expert_stage_super
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_swiglu
+    from hipengine.kernels.registry import resolve
+
+    load_backend_kernel_package('hip_gfx1151')
+    project = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k',
+                      variant='grouped_superblock_wmma_prefill_f32_f32')
+    fused = resolve(backend='hip_gfx1151', layer='moe_gate_up', quant='gguf_q4_k',
+                    variant='grouped_superblock_swiglu_f32')
+    rng = np.random.default_rng(712)
+    n, k = 39, 512
+    ids = np.repeat(np.arange(3), [8, 9, 16])[:, None]
+    plan = expert_tile_plan(ids)
+    assert plan['tile_cnt'].tolist() == [8, 9, 16, 0]
+    valid = plan['rowmask'].astype(bool)
+    rows, tiles = plan['rows'], plan['tiles']
+    rt, allocations = get_hip_runtime(), []
+    opts = dict(runtime=rt, library=build_hy4_expert_super())
+    def put(a):
+        return _upload(a, rt, allocations)
+    def buf(shape, dtype):
+        return _alloc(shape, dtype, rt, allocations)
+    try:
+        x = rng.standard_normal((len(ids), k), dtype=np.float32)
+        gate, up = [put(_q4_k_pack(rng, 3, n, k)[0]) for _ in range(2)]
+        te, tr, tc, rs, mask = (put(plan[key]) for key in ('tile_expert', 'tile_row0', 'tile_cnt', 'row_src', 'rowmask'))
+        parts, scale, sums = buf((rows, k, 2), np.float16), buf((rows, k//256), np.float32), buf((rows, k//256, 16), np.float16)
+        hy4_expert_stage_super(put(x), rs, mask, parts, scale, sums, rows, k, **opts)
+        g, u, reference = [put(np.zeros((rows, n), np.float32)) for _ in range(3)]
+        for w, y in ((gate, g), (up, u)):
+            project(parts, scale, sums, w, te, tr, tc, None, y, rows, n, k, tiles, **opts)
+        hy4_swiglu(g, u, reference, rows*n, limit, runtime=rt)
+        sentinel = np.float32(-90123.5)
+        out = put(np.full((rows+2, n), sentinel, np.float32))
+        fused(parts, scale, sums, gate, up, te, tr, tc, out+n*4, rows, n, k, tiles, limit, **opts)
+        rt.stream_synchronize(0)
+        actual = _download(out, (rows+2, n), np.float32, rt)
+        expected = _download(reference, (rows, n), np.float32, rt)
+        assert np.isfinite(expected[valid]).all()
+        np.testing.assert_array_equal(actual[1:-1][valid].view(np.uint32), expected[valid].view(np.uint32))
+        assert (actual[[0, -1]] == sentinel).all() and (actual[1:-1][~valid] == sentinel).all()
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)

@@ -7,19 +7,19 @@ Last updated: **2026-11-30 UTC**
 Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
 FP32 latent KV and no speculation in hipEngine.
 
-At 512 input tokens, hipEngine reached **65.81% and 65.58% of llama.cpp's prefill throughput**.
+At 512 input tokens, hipEngine reached **66.49% and 66.56% of llama.cpp's prefill throughput**.
 The table spans per-prompt medians from these two runs; all 24 greedy
-continuations matched (33 outputs, 32 timed transitions). In four further pairs,
-hipEngine prefill improved in both run orders, from 157.56 to 158.88 tok/s
-across the four pairs. Decode stayed faster than llama.cpp.
+continuations matched (33 outputs, 32 timed transitions). In four further
+paired comparisons, fusing the expert gate and up projections raised prefill
+from 158.49 to 161.19 tok/s (+1.71%). Decode held at 13.54 tok/s.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| hipEngine | 157.62–161.85 | 13.57–13.71 |
-| llama.cpp (ROCm) | 238.58–245.36 | 10.85–11.10 |
+| hipEngine | 160.22–163.42 | 13.51–13.69 |
+| llama.cpp (ROCm) | 239.37–247.62 | 10.62–11.02 |
 
-[Timings, dispatch and accuracy](results/2026-11-30-gfx1151-hy4-q8-shared-scale.json)
-· [Previous build](results/2026-11-30-gfx1151-hy4-dense-q8-slices.json)
+[Timings, dispatch and accuracy](results/2026-11-30-gfx1151-hy4-fused-expert-gate-up.json)
+· [Previous build](results/2026-11-30-gfx1151-hy4-q8-shared-scale.json)
 · [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
