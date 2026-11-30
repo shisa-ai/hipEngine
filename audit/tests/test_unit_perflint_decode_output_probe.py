@@ -6,6 +6,30 @@ import pytest
 from audit.hipaudit.perflint.decode_output_probe import read_decode_outputs
 
 
+def test_decode_hook_reads_at_return_and_restores_on_failure():
+    from audit.hipaudit.perflint.decode_output_probe import capture_decode_outputs
+    class Session:
+        def step_batch_native(self, tokens, *, sessions=None, active_slot_indices=None, physical_rows=None):
+            if not tokens:
+                raise ValueError('empty')
+            self.value = tokens[0]
+            return 'result'
+    owner, neighbor = Session(), Session()
+    original = Session.step_batch_native
+    def read(owner, sessions, slots, width):
+        return (owner.value, sessions, slots, width)
+    with pytest.raises(ValueError):
+        with capture_decode_outputs(Session, read=read) as records:
+            assert owner.step_batch_native([7], sessions=(neighbor,),
+                active_slot_indices=(2,), physical_rows=3) == 'result'
+            assert records[-1]['readback'] == (7, (neighbor,), (2,), 3)
+            owner.step_batch_native([9])
+            assert records[-1]['readback'] == (9, (owner,), (0,), 1)
+            owner.step_batch_native([])
+    assert len(records) == 2
+    assert Session.step_batch_native is original
+
+
 def test_sparse_decode_rows_do_not_read_padding(monkeypatch):
     from hipengine.core import memory
     source = np.array([[1, 2], [99, 99], [3, 4]], dtype=np.float32)
