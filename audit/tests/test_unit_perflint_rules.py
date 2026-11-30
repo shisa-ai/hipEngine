@@ -67,6 +67,24 @@ class MutationTest(unittest.TestCase):
         r["observations"][0].pop("role"); r["observations"][0]["value"] = 0
         self.assertEqual(evaluate(r), [])
 
+    def test_warm_build_setup_bad_repaired_and_legitimate_controls(self):
+        for metric in ('build.compilations', 'build.library_loads', 'build.symbol_bindings',
+                       'build.compiler_process_attempts', 'build.library_load_attempts'):
+            r = run_record()
+            r['observations'] = [observation(metric, 2, 'count')]
+            self.assertEqual([f['rule_id'] for f in evaluate(r)], ['PERF006'])
+            for role in ('pool_growth', 'recovery', 'diagnostics'):
+                control = copy.deepcopy(r)
+                control['observations'][0]['role'] = role
+                self.assertEqual(evaluate(control), [])
+            warmup = copy.deepcopy(r)
+            warmup['observations'][0]['region'] = 'warmup.decode'
+            self.assertEqual(evaluate(warmup), [])
+            r['observations'][0]['value'] = 0
+            self.assertEqual(evaluate(r), [])
+            r['observations'][0].update(value=None, coverage='unavailable')
+            self.assertEqual(evaluate(r), [])
+
     def test_sync_mutation_repair_and_required_wait_controls(self):
         for metric in ("hip.device_sync", "hip.stream_sync", "hip.event_sync"):
             r = run_record()
