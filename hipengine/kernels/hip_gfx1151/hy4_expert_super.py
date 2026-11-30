@@ -9,7 +9,7 @@ from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import get_hip_runtime
 
 _STAGE_ARGS = (ctypes.c_void_p,) * 6 + (ctypes.c_int,) * 2 + (ctypes.c_void_p,)
-_GEMM_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,)
+_GEMM_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 5 + (ctypes.c_void_p,)
 _GATE_UP_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 4 + (ctypes.c_float, ctypes.c_void_p)
 
 
@@ -32,12 +32,12 @@ def hy4_expert_stage_super(x, row_map, rowmask, parts, scale, sums, rows, k, *, 
 
 
 def hy4_expert_gemm_super(parts, scale, sums, qweight, tile_expert, tile_row0, tile_cnt, out_row, out, rows, n, k,
-                          tiles, *, stream=0, library=None, runtime=None):
-    """Project compact 16-row tiles through raw Q4_K weights. Scatter only valid rows."""
-    fn = signed_kernel_fn(library or build_hy4_expert_super(), 'hipengine_hy4_expert_gemm_super',
+                          tiles, *, pair_tiles=False, stream=0, library=None, runtime=None):
+    """Project compact tiles through raw Q4_K weights, optionally sharing weights across adjacent tiles."""
+    fn = signed_kernel_fn(library or build_hy4_expert_super(), 'hipengine_hy4_expert_gemm_super_dispatch',
                           _GEMM_ARGS, ctypes.c_int)
     status = fn(parts, scale, sums, qweight, tile_expert, tile_row0, tile_cnt, out_row or 0, out, rows, n, k,
-                tiles, stream)
+                tiles, pair_tiles, stream)
     if status:
         (runtime or get_hip_runtime()).check(status)
 

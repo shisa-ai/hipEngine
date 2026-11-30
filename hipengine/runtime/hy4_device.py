@@ -657,7 +657,9 @@ class Hy4DeviceSession:
             gemm(planes, da, xs, up_ptr, te, tr, tc, None, buf["eu_c"], rows, n, k, tiles, **opts)
             hy4_swiglu(buf["eg_c"], buf["eu_c"], buf["act_c"], rows * n, c.clamps[layer], runtime=runtime)
         stage(buf["act_c"], None, buf["exp_rm"], planes, da, xs, rows, n, **opts)
-        # down: scatter compact rows back to route order
+        # Only the full-chunk Q4_K down projection shares weights between adjacent tiles.
+        if w._expert_super is not None and ids.shape[0] == HY4_PREFILL_ROWS:
+            opts['pair_tiles'] = True
         gemm(planes, da, xs, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, **opts)
         return True
 

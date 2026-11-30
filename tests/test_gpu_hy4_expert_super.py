@@ -20,15 +20,15 @@ def test_q4_superblock_projection_matches_fp64_and_preserves_padding(gather, sca
     from hipengine.kernels.registry import resolve
 
     rng = np.random.default_rng(3741)
-    # Counts cover both sides of the eight-row cutoff, a full tile followed
-    # by a short tile, and the empty tile appended to keep the count even.
-    counts = [1, 7, 8, 9, 16, 19]
+    # Even/odd tile pairs include different experts, 16+8, 16+9, and 16+16.
+    # The last expert straddles a pair boundary; its tail has an empty partner.
+    counts = [24, 25, 32, 1, 7, 8, 9, 16, 19]
     experts, top_k, n, k = len(counts), 3, 39, 768
     tokens = sum(counts) // top_k
     raw, weights = _q4_k_pack(rng, experts, n, k)
     ids = rng.permutation(np.repeat(np.arange(experts), counts)).reshape(tokens, top_k)
     plan = expert_tile_plan(ids)
-    assert plan['tile_cnt'].tolist() == [1, 7, 8, 9, 16, 16, 3, 0]
+    assert plan['tile_cnt'].tolist() == [16, 8, 16, 9, 16, 16, 1, 7, 8, 9, 16, 16, 3, 0]
     valid = plan['rowmask'].astype(bool)
     routes = plan['row_route'][valid]
     source = plan['row_src'].copy()
@@ -66,6 +66,14 @@ def test_q4_superblock_projection_matches_fp64_and_preserves_padding(gather, sca
         gemm(parts, scale, sums, wp, te, tr, tc, ro if scatter else None, dest + n * 4, rows, n, k, tiles, **opts)
         rt.stream_synchronize(0)
         got = _download(dest, (output_rows + 2, n), np.float32, rt)
+        if scatter:
+            # Start from a new sentinel buffer, so missed writes cannot inherit the control.
+            paired = upload(np.full((output_rows + 2, n), sentinel, np.float32))
+            gemm(parts, scale, sums, wp, te, tr, tc, ro, paired + n * 4, rows, n, k, tiles,
+                 pair_tiles=True, **opts)
+            rt.stream_synchronize(0)
+            actual = _download(paired, (output_rows + 2, n), np.float32, rt)
+            np.testing.assert_array_equal(actual.view(np.uint32), got.view(np.uint32))
         assert (got[[0, -1]] == sentinel).all()
         y = got[1:-1]
         if not scatter:

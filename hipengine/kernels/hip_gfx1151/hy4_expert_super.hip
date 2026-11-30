@@ -78,8 +78,8 @@ __device__ __forceinline__ u8v load16(const uint8_t *p) {
   return v;
 }
 
-// Each wave owns one expert tile (16 compact rows) and 32 columns. B is
-// per-lane column; A rows 2*s/17+2*s are duplicated across the two halves.
+// A wave projects up to four groups of eight compact rows through the same
+// 32 weight columns. Paired tiles must be contiguous and share an expert.
 template <int Groups>
 __device__ __forceinline__ void project(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
                                         const _Float16 *__restrict__ sums, const uint8_t *__restrict__ raw,
@@ -138,7 +138,7 @@ __device__ __forceinline__ void project(const _Float16 *__restrict__ parts, cons
   }
   if (col >= n)
     return;
-  const int count = tc[tile];
+  const int count = Groups > 2 ? 16 + tc[tile + 1] : tc[tile];
 #pragma unroll
   for (int g = 0; g < Groups; ++g)
 #pragma unroll
@@ -152,15 +152,29 @@ __device__ __forceinline__ void project(const _Float16 *__restrict__ parts, cons
     }
 }
 
+template <bool PairTiles>
 __global__ __launch_bounds__(32) void expert_super(const _Float16 *__restrict__ parts, const float *__restrict__ scale,
                                                    const _Float16 *__restrict__ sums, const uint8_t *__restrict__ raw,
                                                    const int *__restrict__ te, const int *__restrict__ tr,
                                                    const int *__restrict__ tc, const int *__restrict__ route,
                                                    float *__restrict__ out, int rows, int n, int ns) {
-  // Each wave handles one tile. Omit the upper eight rows only when all are padding.
-  const int count = tc[blockIdx.y];
+  const int tile = blockIdx.y, count = tc[tile];
   if (count == 0)
     return;
+  if constexpr (PairTiles) {
+    const int first = tile & ~1;
+    if (first + 1 < gridDim.y && te[first] == te[first + 1] && tc[first] == 16 &&
+        tc[first + 1] > 0 && tr[first + 1] == tr[first] + 16) {
+      // The even tile writes both. An unpaired tile still owns only its own rows.
+      if (tile == first) {
+        if (tc[first + 1] <= 8)
+          project<3>(parts, scale, sums, raw, te, tr, tc, route, out, rows, n, ns);
+        else
+          project<4>(parts, scale, sums, raw, te, tr, tc, route, out, rows, n, ns);
+      }
+      return;
+    }
+  }
   if (count <= 8)
     project<1>(parts, scale, sums, raw, te, tr, tc, route, out, rows, n, ns);
   else
@@ -297,14 +311,25 @@ extern "C" int hipengine_hy4_expert_stage_super(const float *x, const int *map, 
                      ns);
   return (int)hipGetLastError();
 }
-extern "C" int hipengine_hy4_expert_gemm_super(const _Float16 *parts, const float *scale, const _Float16 *sums,
-                                               const uint8_t *raw, const int *te, const int *tr, const int *tc,
-                                               const int *route, float *out, int rows, int n, int k, int tiles,
-                                               hipStream_t stream) {
+extern "C" int hipengine_hy4_expert_gemm_super_dispatch(const _Float16 *parts, const float *scale, const _Float16 *sums,
+    const uint8_t *raw, const int *te, const int *tr, const int *tc, const int *route, float *out,
+    int rows, int n, int k, int tiles, int pair_tiles, hipStream_t stream) {
   if (!parts || !scale || !sums || !raw || !te || !tr || !tc || !out || rows <= 0 || n <= 0 || k <= 0 || k % 256 ||
       tiles <= 0 || rows != (int64_t)tiles * 16)
     return hipErrorInvalidValue;
-  hipLaunchKernelGGL(expert_super, dim3(1 + (n - 1) / 32, tiles), dim3(32), 0, stream, parts, scale, sums, raw, te, tr,
-                     tc, route, out, rows, n, k / 256);
+  const dim3 grid(1 + (n - 1) / 32, tiles);
+  if (pair_tiles)
+    hipLaunchKernelGGL(expert_super<true>, grid, dim3(32), 0, stream, parts, scale, sums, raw, te, tr, tc, route, out,
+                       rows, n, k / 256);
+  else
+    hipLaunchKernelGGL(expert_super<false>, grid, dim3(32), 0, stream, parts, scale, sums, raw, te, tr, tc, route, out,
+                       rows, n, k / 256);
   return (int)hipGetLastError();
+}
+
+extern "C" int hipengine_hy4_expert_gemm_super(const _Float16 *parts, const float *scale, const _Float16 *sums,
+    const uint8_t *raw, const int *te, const int *tr, const int *tc, const int *route, float *out,
+    int rows, int n, int k, int tiles, hipStream_t stream) {
+  return hipengine_hy4_expert_gemm_super_dispatch(parts, scale, sums, raw, te, tr, tc, route, out, rows, n, k, tiles,
+                                                   0, stream);
 }
