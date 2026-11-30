@@ -67,6 +67,32 @@ def test_sampling_observations_check_owner_and_monotonic_counters():
     assert result['unknown']  # Missing counter must not hide a known owner failure.
 
 
+def test_interleaved_ownership_preserves_logits_row_association(tmp_path):
+    import copy
+    from audit.hipaudit.perflint.quality_report import _ownership, _samples
+    capture = json.loads(fixture(tmp_path, 'production').read_text())
+    samples = _samples(capture, [])
+    quality, logits = samples[0]
+    original = quality['rows']
+    neighbor = copy.deepcopy(original)
+    for row in neighbor:
+        for key in ('request_id', 'slot_request_id', 'kv_request_id'):
+            row[key] = 99
+        row['physical_slot'] = 1
+        row['selected_token_id'] = 1
+        row['generated_ids'] = [1] * len(row['generated_ids'])
+    neighbor[1]['input_token_id'] = 1
+    quality['rows'] = [original[0], neighbor[0], original[1], neighbor[1]]
+    observed = np.array([logits[0], [0., 4., 1.], logits[1], [0., 4., 1.]])
+    capture['samples'] = [dict(capture['samples'][0], generated_token_ids=[[2, 2], [1, 1]])]
+    assert _ownership([(quality, observed)], capture)['status'] == 'passed'
+    neighbor[1]['input_token_id'] = 2
+    assert _ownership([(quality, observed)], capture)['status'] == 'failed'
+    neighbor[1]['input_token_id'] = 1
+    observed[[1, 2]] = observed[[2, 1]]
+    assert _ownership([(quality, observed)], capture)['status'] == 'failed'
+
+
 def test_known_owner_mismatch_is_not_hidden_by_missing_kv_owner(tmp_path):
     from audit.hipaudit.perflint.quality_report import _ownership, _samples
     capture = json.loads(fixture(tmp_path, 'production').read_text())

@@ -75,6 +75,30 @@ def _state_finiteness(samples):
 
 def _ownership(samples, capture):
     failures, unknown = [], []
+    for index, ((quality, logits), sample) in enumerate(zip(samples, capture['samples'], strict=True)):
+        groups = {}
+        for row_index, row in enumerate(quality['rows']):
+            groups.setdefault(row.get('request_id'), []).append(row_index)
+        generated = sample['generated_token_ids']
+        if len(groups) != len(generated):
+            failures.append(f'sample {index}: captured request count differs from final outputs')
+        for ordinal, indices in enumerate(groups.values()):
+            if ordinal >= len(generated):
+                break
+            request_quality = dict(quality, rows=[quality['rows'][i] for i in indices])
+            request_sample = dict(sample, generated_token_ids=[generated[ordinal]])
+            result = _single_request_ownership(
+                [(request_quality, logits[indices])], dict(capture, samples=[request_sample]))
+            failures.extend(f'sample {index} request {ordinal}: {message}' for message in result['failures'])
+            unknown.extend(f'sample {index} request {ordinal}: {message}' for message in result['unknown'])
+        if not groups:
+            unknown.append(f'sample {index}: no request rows observed')
+    return {'status': 'failed' if failures else 'unknown' if unknown else 'passed',
+            'failures': failures, 'unknown': unknown}
+
+
+def _single_request_ownership(samples, capture):
+    failures, unknown = [], []
     for index, ((quality, logits), sample) in enumerate(zip(samples, capture["samples"], strict=True)):
         rows = quality["rows"]
         ids = [r["selected_token_id"] for r in rows]
