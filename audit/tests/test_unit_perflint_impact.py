@@ -78,6 +78,10 @@ def test_changed_tests_and_evaluator_cannot_disappear_from_review(tmp_path):
     assert report["scoring_changes"] == ["hipengine/benchmark/execution_profiles.py", "tests/test_unit_quality.py"]
     assert "PERF028" in {f["rule_id"] for f in report["findings"]}
     assert report["tests"][0]["path"] == "tests/test_unit_quality.py"
+    put(tmp_path, 'hipengine/runtime/ordinary.py', 'def run(): pass\n')
+    ordinary = impact_report(tmp_path, ['hipengine/runtime/ordinary.py'])
+    assert not ordinary['scoring_changes']
+    assert 'PERF028' not in {f['rule_id'] for f in ordinary['findings']}
 
 
 def test_multiline_and_inline_imports_are_not_filtered_out(tmp_path):
