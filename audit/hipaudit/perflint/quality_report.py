@@ -48,11 +48,33 @@ def _samples(capture, inputs):
         logits = np.load(ref["path"], allow_pickle=False)
         if logits.ndim != 2 or logits.shape[0] != len(quality["rows"]):
             raise ValueError("quality rows do not align with logits")
-        if len(quality["rows"]) != capture["decode_tokens"]:
+        counts = {}
+        for row in quality['rows']:
+            identity = row.get('request_id')
+            if identity is None:
+                raise ValueError('quality row request identity unavailable')
+            counts[identity] = counts.get(identity, 0) + 1
+        if (len(counts) != capture.get('concurrency', 1)
+                or any(count != capture['decode_tokens'] for count in counts.values())):
             raise ValueError("quality readbacks do not cover requested outputs")
         samples.append((quality, logits))
     if not samples: raise ValueError("quality capture needs samples")
     return samples
+
+
+def _scorer_rows(rows):
+    identities, steps, result = {}, {}, []
+    for index, row in enumerate(rows):
+        identity = row['request_id']
+        ordinal = identities.setdefault(identity, len(identities))
+        step = steps.get(identity, 0)
+        steps[identity] = step + 1
+        result.append(dict(scenario_id='public-capture', scenario_step=index,
+                           request_id=f'request-{ordinal}', teacher_step=step,
+                           category='public_smoke', shape=row['phase'],
+                           transition='prefill_to_decode' if step == 0 else 'steady',
+                           teacher_token_id=row['selected_token_id']))
+    return result
 
 
 def _schedule(sample):
@@ -469,10 +491,7 @@ def compare_quality(strict_path, candidate_path, *, root, base="HEAD"):
     report["state_finiteness"] = _state_finiteness(samples)
     report["strict_state_finiteness"] = _state_finiteness(reference)
     if aligned:
-        rows = [{"scenario_id": "public-c1", "scenario_step": i, "request_id": "request", "teacher_step": i,
-                 "category": "public_smoke", "shape": r["phase"],
-                 "transition": "prefill_to_c1" if i == 0 else "steady",
-                 "teacher_token_id": r["selected_token_id"]} for i, r in enumerate(reference[0][0]["rows"])]
+        rows = _scorer_rows(reference[0][0]['rows'])
         with frozen_scorer(root, base) as (frozen, scorer):
             report["scorer"] = scorer
             (frozen / "rows.json").write_text(json.dumps(rows))

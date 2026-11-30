@@ -105,6 +105,17 @@ def test_known_owner_mismatch_is_not_hidden_by_missing_kv_owner(tmp_path):
     assert result['unknown']
 
 
+def test_scorer_rows_keep_per_request_steps():
+    from audit.hipaudit.perflint.quality_report import _scorer_rows
+    rows = [dict(request_id=r, phase=phase, selected_token_id=token)
+            for r, phase, token in [(7, 'prefill', 1), (9, 'prefill', 2),
+                                     (7, 'decode', 3), (9, 'decode', 4)]]
+    result = _scorer_rows(rows)
+    assert [r['request_id'] for r in result] == ['request-0', 'request-1', 'request-0', 'request-1']
+    assert [r['teacher_step'] for r in result] == [0, 0, 1, 1]
+    assert [r['teacher_token_id'] for r in result] == [1, 2, 3, 4]
+
+
 def test_repeat_schedule_tracks_request_membership_not_absolute_ids():
     from audit.hipaudit.perflint.quality_report import _schedule, _repeat_exact
     def sample(ids):
