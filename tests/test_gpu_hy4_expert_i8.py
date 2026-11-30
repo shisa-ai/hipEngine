@@ -223,6 +223,63 @@ def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(k, force_sliced):
             free(allocation, runtime=rt)
 
 
+@pytest.mark.parametrize('k', [192, 2112])
+def test_gpu_hy4_shared_scale_dense_projection(k):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        build_hy4_expert_i8, hy4_dense_panel_q8_i8, hy4_expert_stage_i8, hy4_pack_dense_panel,
+    )
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
+
+    rows, n = 32, 48
+    rng = np.random.default_rng(8165)
+    x = rng.standard_normal((rows, k), dtype=np.float32)
+    # One block with a scale of exactly one: exercise both signs of each carry.
+    digits = [0, -128, 127, 128, -129, 32767, 32768, -32769, 127 * 65536, -127 * 65536]
+    x[0, :32] = np.resize(digits, 32)
+    mask = np.ones(rows, np.int32)
+    mask[3] = 0
+    raw = _q8_0_pack(rng.standard_normal((n, k), dtype=np.float32))
+    ref = (x.astype(np.float64) * mask[:, None]) @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).astype(np.float64).T
+    rt = get_hip_runtime()
+    opts = dict(runtime=rt, library=build_hy4_expert_i8())
+    allocations = []
+    try:
+        def put(a): return _upload(a, rt, allocations)
+        def alloc(shape, dtype): return _alloc(shape, dtype, rt, allocations)
+        packed = alloc(raw.shape, np.uint8)
+        hy4_pack_dense_panel(put(raw), packed, n, k, **opts)
+        planes = alloc((3, k // 32, rows, 32), np.int8)
+        scales = alloc((rows, k // 32), np.float32)
+        hy4_expert_stage_i8(put(x), None, put(mask), planes, scales, None, rows, k, 3, shared_scale=True, **opts)
+        rt.stream_synchronize(0)
+        b = _download(planes, (3, k // 32, rows, 32), np.int8, rt).astype(np.int32)
+        np.testing.assert_array_equal(b[0, 0, 0] + 256 * b[1, 0, 0] + 65536 * b[2, 0, 0], x[0, :32])
+        assert not b[:, :, 3].any()
+        out = put(np.full((rows, n), np.nan, np.float32))
+        args = (planes, scales, packed, put(np.zeros(2, 'i')), put(np.array([0, 16], 'i')),
+                put(np.full(2, 16, 'i')), None, out, rows, n, k, 2, 3)
+        if k > 2048:
+            # Exercise a partial final slice without allocating a model-sized fixture.
+            import ctypes
+            from hipengine.core.ctypes_cache import signed_kernel_fn
+            from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import _GEMM_Q8_ARGS
+            fn = signed_kernel_fn(opts['library'], 'hipengine_hy4_dense_panel_q8_shared_scale_sliced',
+                                  _GEMM_Q8_ARGS, ctypes.c_int)
+            rt.check(fn(*args, 0))
+        else:
+            hy4_dense_panel_q8_i8(*args, shared_scale=True, **opts)
+        rt.stream_synchronize(0)
+        y = _download(out, (rows, n), np.float32, rt)
+        assert np.isfinite(y).all() and not y[3].any()
+        assert (np.abs(y - ref).max(axis=1) <= 3e-6 * np.abs(ref).max(axis=1)).all()
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
 @pytest.mark.parametrize("k,n", [(192, 48), (512, 16)])
 def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_reference(k, n):
     """Expert = head: token-major [tokens, heads, k] input, raw Q8_0 [heads][n][k] weights."""

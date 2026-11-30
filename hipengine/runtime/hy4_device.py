@@ -360,11 +360,15 @@ class Hy4DeviceSession:
                 self.runtime.memcpy(buf[key], array.ctypes.data, array.nbytes, MemcpyKind.HOST_TO_DEVICE)
             self._dense_plan_ready = True
         opts = dict(runtime=self.runtime, library=self.w._expert_i8_library)
-        hy4_expert_stage_i8(src, None, buf['dense_mask'], buf['head_planes'], buf['head_da'], buf['head_xs'],
-                            rows, k, EXPERT_I8_PLANES, **opts)
         panel_ptr = self.w._dense_panels.get(ptr)
         if panel_ptr is not None:
             gemm, ptr = self.w._dense_panel_gemm, panel_ptr
+            # Use the same encoding for stage and GEMM. Smaller chunks and the
+            # feed-forward down projection keep the independently scaled planes.
+            if rows == HY4_PREFILL_ROWS and (n, k) in ((16384, 3072), (3072, 16384), (3072, 8192)):
+                opts['shared_scale'] = True
+        hy4_expert_stage_i8(src, None, buf['dense_mask'], buf['head_planes'], buf['head_da'], buf['head_xs'],
+                            rows, k, EXPERT_I8_PLANES, **opts)
         gemm(buf['head_planes'], buf['head_da'], ptr, buf['dense_te'], buf['dense_tr'], buf['dense_tc'], None,
              dst, rows, n, k, rows // EXPERT_TILE, EXPERT_I8_PLANES, **opts)
         return True

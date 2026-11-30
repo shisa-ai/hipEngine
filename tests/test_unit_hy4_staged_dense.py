@@ -48,6 +48,27 @@ def test_dense_prefill_selects_packed_weights_without_replacing_decode_storage(m
     assert calls == [('panel', 202), ('raw', 103)]
 
 
+@pytest.mark.parametrize('rows,n,k,packed,shared', [
+    (512, 16384, 3072, True, True), (512, 3072, 16384, True, True),
+    (512, 3072, 8192, True, True), (512, 3072, 13824, True, False),
+    (480, 3072, 8192, True, False), (192, 16384, 3072, True, False),
+    (512, 3072, 8192, False, False),
+])
+def test_dense_stage_and_project_use_the_same_encoding(monkeypatch, rows, n, k, packed, shared):
+    session = object.__new__(mod.Hy4DeviceSession)
+    session.rows, session._dense_plan_ready, session.runtime = 512, True, object()
+    session._buf = dict.fromkeys(('head_planes', 'head_da', 'head_xs', 'dense_te', 'dense_tr', 'dense_tc', 'dense_mask'), 1)
+    session._bytes = dict.fromkeys(session._buf, 1 << 30)
+    calls = []
+    def record(phase):
+        return lambda *a, **kw: calls.append((phase, kw.get('shared_scale', False)))
+    session.w = SimpleNamespace(_expert_i8_library=object(), _dense_panels={11: 21} if packed else {},
+                                _dense_panel_gemm=record('packed'), _head_grouped_i8=record('raw'))
+    monkeypatch.setattr(mod, 'hy4_expert_stage_i8', record('stage'))
+    assert session._dense_staged(1, 11, 3, rows, k, n)
+    assert calls == [('stage', shared), ('packed' if packed else 'raw', shared)]
+
+
 @pytest.mark.parametrize('rows,n,k,scatter,planes,sliced', [
     (352, 3072, 16384, None, 3, False), (384, 3072, 16384, None, 3, True),
     (448, 3072, 13824, None, 3, True), (512, 16384, 3072, None, 3, False),

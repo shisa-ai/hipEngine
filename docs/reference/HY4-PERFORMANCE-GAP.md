@@ -4,7 +4,7 @@ owns: Same-host Hy4 prefill measurements, limits of the kernel comparisons, and 
 ---
 # Why Hy4 prefill is still behind
 
-**On `hy4-flash`, 512-token prefill reached 65.14% and 64.69% of pinned llama.cpp throughput.** On `zbook` (Radeon 8060S, gfx1151), that leaves **1.12–1.14 s per prompt** to save. Four further paired comparisons confirmed a small gain from splitting long dense Q8 reductions: hipEngine prefill rose from 156.41 to 157.69 tok/s. Decode stayed ahead at 13.57 vs 10.93 tok/s in the candidate visits.
+**On `hy4-flash`, 512-token prefill reached 65.81% and 65.58% of pinned llama.cpp throughput.** Four further paired comparisons on `zbook` (Radeon 8060S, gfx1151) confirmed a gain from sharing activation scales in three attention projection shapes. Prefill rose from 157.56 to 158.88 tok/s, versus 242.51 tok/s for llama.cpp in the candidate visits. That leaves **1.11 s per prompt** to save at those rates. Decode stayed ahead at 13.55 vs 10.91 tok/s.
 
 | Public p512 comparison on the same Nace Q4_K_M shards | hipEngine prefill | llama.cpp prefill | hipEngine / llama.cpp |
 | --- | ---: | ---: | ---: |
@@ -15,6 +15,7 @@ owns: Same-host Hy4 prefill measurements, limits of the kernel comparisons, and 
 | [Nov 29: also pack per-head key and value weights](../../benchmarks/results/2026-11-29-gfx1151-hy4-head-q8-panels.json) | 148.67–152.28 tok/s | 241.47–247.85 tok/s | 0.6163, 0.6147 |
 | [Nov 29: skip padded expert rows](../../benchmarks/results/2026-11-29-gfx1151-hy4-short-expert-tiles.json) | 156.00–158.99 tok/s | 240.06–247.82 tok/s | 0.6414, 0.6464 |
 | [Nov 30: split long dense Q8 reductions](../../benchmarks/results/2026-11-30-gfx1151-hy4-dense-q8-slices.json) | 156.60–160.38 tok/s | 241.59–246.94 tok/s | 0.6514, 0.6469 |
+| [Nov 30: share activation scales in three attention projection shapes](../../benchmarks/results/2026-11-30-gfx1151-hy4-q8-shared-scale.json) | 157.62–161.85 tok/s | 238.58–245.36 tok/s | 0.6581, 0.6558 |
 
 Each row covers two runs in the `performance` profile: one request at a time, four pretokenized prompts, three repeats, 512 input tokens, 33 greedy outputs and context 1024. Ranges span per-prompt medians; each ratio is a run's geometric mean of paired medians. All 24 continuations matched within each comparison. The artifacts include the commands, comparator identity and numerical checks; matching token IDs alone is not the production accuracy test.
 

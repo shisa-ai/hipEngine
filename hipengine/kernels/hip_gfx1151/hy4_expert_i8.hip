@@ -74,6 +74,7 @@ __device__ __inline__ void scale_min_k4(int j, i32x4 hdr, int& d, int& m) {
 // planes and scales. Layout: planes [plane][block][row][32],
 // da [row][block][plane], xsum [row][block].
 // ---------------------------------------------------------------------------
+template <bool SharedScale>
 __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const int* __restrict__ row_map,
                                             const int* __restrict__ rowmask, const int* __restrict__ col_map,
                                             int8_t* __restrict__ planes, float* __restrict__ da,
@@ -99,6 +100,28 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
   } else {
 #pragma unroll
     for (int i = 0; i < 32; ++i) work[i] = 0.f;
+  }
+  if constexpr (SharedScale) {
+    // A balanced base-256 encoding: all three digits are signed int8.
+    constexpr int cap = 127 * 65536;
+    float peak = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) peak = fmaxf(peak, fabsf(work[i]));
+    const float d = peak / cap, inv = d > 0.f ? 1.f / d : 0.f;
+    da[row * (int64_t)nb + b] = d;
+    int8_t digits[3][32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      const int v = max(-cap, min(cap, __float2int_rn(isfinite(inv) ? work[i] * inv : work[i] / d)));
+      const int lo = ((v + 128) & 255) - 128, rest = (v - lo) / 256;
+      const int mid = ((rest + 128) & 255) - 128;
+      digits[0][i] = lo;
+      digits[1][i] = mid;
+      digits[2][i] = (rest - mid) / 256;
+    }
+#pragma unroll
+    for (int p = 0; p < 3; ++p) memcpy(planes + p * plane_stride + ((int64_t)b * rows + row) * 32, digits[p], 32);
+    return;
   }
   float s = 0.f;
 #pragma unroll
@@ -138,7 +161,7 @@ __global__ void hy4_expert_stage_i8_kernel(const float* __restrict__ x, const in
 // out_row[r] (negative rows are skipped); without it, compact rows map to
 // themselves.
 // ---------------------------------------------------------------------------
-template <int P, bool Q8, bool Panel, bool PerHead, bool Sliced = false>
+template <int P, bool Q8, bool Panel, bool PerHead, bool Sliced = false, bool SharedScale = false>
 __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
     const int8_t* __restrict__ planes, const float* __restrict__ da, const float* __restrict__ xsum,
     const uint8_t* __restrict__ qweight, const int32_t* __restrict__ tile_expert,
@@ -178,7 +201,8 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
   const int8_t* brow[P];
 #pragma unroll
   for (int p = 0; p < P; ++p) brow[p] = planes + p * plane_stride + (int64_t)srow * 32;
-  const float* darow = da + srow * (int64_t)nb * P;
+  static_assert(!SharedScale || (P == 3 && Q8 && Panel && !PerHead));
+  const float* darow = da + srow * (int64_t)nb * (SharedScale ? 1 : P);
   const float* xsrow = Q8 ? nullptr : xsum + srow * (int64_t)nb;  // Q8_0 has no minimum term
   const uint8_t* wbase[2];
 #pragma unroll
@@ -203,7 +227,7 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
         const int8_t* src = brow[p] + (int64_t)(b0 + j) * rows * 32;
         bfrag[j][p][0] = load_i8x16(src);
         bfrag[j][p][1] = load_i8x16(src + 16);
-        const float dp = darow[(b0 + j) * P + p];
+        const float dp = SharedScale ? darow[b0 + j] : darow[(b0 + j) * P + p];
         dpar[j][p] = row_ok ? dp : 0.f;
       }
       if constexpr (!Q8) xs[j] = xsrow[b0 + j];
@@ -278,10 +302,17 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
         }
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
-          float t = dpar[j][0] * static_cast<float>(acc[0][s]);
+          if constexpr (SharedScale) {
+            // The low two dot products fit in int32: 32 * 128^2 * 257.
+            const int low = acc[1][s] * 256 + acc[0][s];
+            const float dot = fmaf(static_cast<float>(acc[2][s]), 65536.f, static_cast<float>(low));
+            sum[c][s] = fmaf(sv[j][s], dpar[j][0] * dot, sum[c][s]);
+          } else {
+            float t = dpar[j][0] * static_cast<float>(acc[0][s]);
 #pragma unroll
-          for (int p = 1; p < P; ++p) t = fmaf(dpar[j][p], static_cast<float>(acc[p][s]), t);
-          sum[c][s] = fmaf(sv[j][s], t, fmaf(-cv[j][s], xs[j], sum[c][s]));
+            for (int p = 1; p < P; ++p) t = fmaf(dpar[j][p], static_cast<float>(acc[p][s]), t);
+            sum[c][s] = fmaf(sv[j][s], t, fmaf(-cv[j][s], xs[j], sum[c][s]));
+          }
         }
       }
     }
@@ -336,9 +367,19 @@ extern "C" int hipengine_hy4_expert_stage_i8(const float* x, const int* row_map,
   const int nb = k >> 5;
   const dim3 block(64);
   const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>((nb + 63) / 64));
-  hipLaunchKernelGGL(hy4_expert_stage_i8_kernel, grid, block, 0, stream, x, row_map, rowmask, col_map, planes, da, xsum, k,
+  hipLaunchKernelGGL((hy4_expert_stage_i8_kernel<false>), grid, block, 0, stream, x, row_map, rowmask, col_map, planes, da, xsum, k,
                      pitch, nb, planes_n);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_hy4_dense_stage_shared_scale(const float* x, const int* row_map, const int* rowmask,
+    const int* col_map, int8_t* planes, float* da, float*, int rows, int k, int pitch, int planes_n, hipStream_t stream) {
+  if (!x || row_map || !rowmask || col_map || !planes || !da || rows <= 0 || k <= 0 || (k & 31) ||
+      pitch != k || planes_n != 3) return hipErrorInvalidValue;
+  const int nb = k / 32;
+  hipLaunchKernelGGL((hy4_expert_stage_i8_kernel<true>), dim3(rows, (nb + 63) / 64), dim3(64), 0, stream,
+                     x, nullptr, rowmask, nullptr, planes, da, nullptr, k, k, nb, 3);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_hy4_expert_gemm_q4k_i8(const int8_t* planes, const float* da, const float* xsum,
@@ -365,22 +406,49 @@ extern "C" int hipengine_hy4_dense_panel_q8_i8(const int8_t* planes, const float
   return gemm_entry<true, true>(planes, da, nullptr, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
 }
 
-extern "C" int hipengine_hy4_dense_panel_q8_i8_sliced(const int8_t* planes, const float* da, const uint8_t* weights,
+template <bool Sliced, bool SharedScale>
+static int dense_panel_identity(const int8_t* planes, const float* da, const uint8_t* weights,
     const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
     int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
   if (!planes || !da || !weights || !te || !tr || !tc || !out || map || rows <= 0 || n <= 0 || (n & 15) ||
       k <= 0 || (k & 63) || tiles <= 0 || (tiles & 1) || planes_n != 3) return static_cast<int>(hipErrorInvalidValue);
+  if constexpr (SharedScale) {
+    if ((rows & 31) || tiles != rows / 16) return hipErrorInvalidValue;
+  }
   const dim3 grid(static_cast<unsigned>(n / 16), static_cast<unsigned>(tiles / 2));
+  if constexpr (!Sliced) {
+    hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<3, true, true, false, false, SharedScale>), grid, dim3(32), 0, stream,
+                       planes, da, nullptr, weights, te, tr, tc, nullptr, out, rows, n, k);
+    return hipGetLastError();
+  }
   constexpr int slice_blocks = 2048 / 32;
   const int nb = k / 32;
   for (int begin = 0; begin < nb; begin += slice_blocks) {
     const int end = begin + slice_blocks < nb ? begin + slice_blocks : nb;
-    hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<3, true, true, false, true>), grid, dim3(32), 0, stream,
+    hipLaunchKernelGGL((hy4_expert_gemm_i8_kernel<3, true, true, false, true, SharedScale>), grid, dim3(32), 0, stream,
                        planes, da, nullptr, weights, te, tr, tc, nullptr, out, rows, n, k, begin, end);
     const auto status = hipGetLastError();
     if (status != hipSuccess) return static_cast<int>(status);
   }
   return 0;
+}
+
+extern "C" int hipengine_hy4_dense_panel_q8_i8_sliced(const int8_t* planes, const float* da, const uint8_t* weights,
+    const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
+    int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
+  return dense_panel_identity<true, false>(planes, da, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
+}
+
+extern "C" int hipengine_hy4_dense_panel_q8_shared_scale(const int8_t* planes, const float* da, const uint8_t* weights,
+    const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
+    int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
+  return dense_panel_identity<false, true>(planes, da, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
+}
+
+extern "C" int hipengine_hy4_dense_panel_q8_shared_scale_sliced(const int8_t* planes, const float* da, const uint8_t* weights,
+    const int32_t* te, const int32_t* tr, const int32_t* tc, const int32_t* map, float* out,
+    int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
+  return dense_panel_identity<true, true>(planes, da, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
 }
 
 extern "C" int hipengine_hy4_head_panel_q8_i8(const int8_t* planes, const float* da, const uint8_t* weights,

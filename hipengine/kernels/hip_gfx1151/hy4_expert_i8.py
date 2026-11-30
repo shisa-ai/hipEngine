@@ -24,18 +24,21 @@ def build_hy4_expert_i8():
 
 
 def hy4_expert_stage_i8(x, row_map, rowmask, planes, da, xsum, rows, k, planes_n, *, col_map=None, pitch=None,
-                        stream=0, library=None, runtime=None):
+                        shared_scale=False, stream=0, library=None, runtime=None):
     """Split ``rows`` source rows of ``x`` into ``planes_n`` int8 planes per 32-element block.
 
     Source row ``r`` starts at ``x + row_map[r] * pitch + col_map[r]`` (identity
     rows and no offset when the maps are null; ``pitch`` defaults to ``k``). A
     zero ``rowmask[r]`` yields zero planes and scales. ``planes`` is
     ``[plane][block][row][32]`` int8, ``da`` is ``[row][block][plane]`` and
-    ``xsum`` is ``[row][block]``.
+    ``xsum`` is ``[row][block]``. With ``shared_scale=True`` the three planes
+    are signed base-256 digits, ``da`` is ``[row][block]``, and ``xsum`` is unused.
+    Only a shared-scale dense panel projection can consume that representation.
     """
     library = library or build_hy4_expert_i8()
     runtime = runtime or get_hip_runtime()
-    fn = signed_kernel_fn(library, 'hipengine_hy4_expert_stage_i8', _STAGE_ARGS, ctypes.c_int)
+    symbol = 'hipengine_hy4_dense_stage_shared_scale' if shared_scale else 'hipengine_hy4_expert_stage_i8'
+    fn = signed_kernel_fn(library, symbol, _STAGE_ARGS, ctypes.c_int)
     status = fn(x, row_map or 0, rowmask, col_map or 0, planes, da, xsum, rows, k, pitch or k, planes_n, stream)
     if status:
         runtime.check(status)
@@ -65,13 +68,15 @@ def hy4_pack_dense_panel(src, dst, n, k, *, stream=0, library=None, runtime=None
 
 
 def hy4_dense_panel_q8_i8(planes, da, qweight, te, tr, tc, out_row, out, rows, n, k, tiles, planes_n,
-                          *, stream=0, library=None, runtime=None):
-    """Multiply by one dense panel-packed Q8 matrix (not a per-head weight)."""
+                          *, shared_scale=False, stream=0, library=None, runtime=None):
+    """Multiply by one dense panel-packed Q8 matrix using the staging format specified."""
     # Long reductions reuse input panels between waves. For small row counts the
     # extra output traffic costs more than those reads save.
     sliced = (rows >= 384 and rows % 32 == 0 and n == 3072 and k >= 13824
               and not out_row and tiles == rows // 16 and planes_n == 3)
-    symbol = 'hipengine_hy4_dense_panel_q8_i8_sliced' if sliced else 'hipengine_hy4_dense_panel_q8_i8'
+    symbol = 'hipengine_hy4_dense_panel_q8_shared_scale' if shared_scale else 'hipengine_hy4_dense_panel_q8_i8'
+    if sliced:
+        symbol += '_sliced'
     fn = signed_kernel_fn(library or build_hy4_expert_i8(), symbol, _GEMM_Q8_ARGS, ctypes.c_int)
     (runtime or get_hip_runtime()).check(fn(planes, da, qweight, te, tr, tc, out_row or 0, out, rows, n, k, tiles, planes_n, stream))
 
