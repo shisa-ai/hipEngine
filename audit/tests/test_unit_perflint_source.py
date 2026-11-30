@@ -76,6 +76,11 @@ def test_sync_in_loop_not_final_readiness():
 def test_numpy_inside_compute_loop_not_scalar_control():
     assert "PERF005" in ids("import numpy as np\ndef forward(layers):\n for layer in layers:\n  np.matmul(layer, layer)\n")
     assert "PERF005" not in ids("def decode(rows):\n for row in rows:\n  int(row)\n")
+    assert "PERF005" not in ids("import numpy as np\ndef forward(layers):\n return np.matmul(layers, layers)\n")
+    reference = "import numpy as np\ndef cpu_reference(layers):\n for layer in layers:\n  np.matmul(layer, layer)\n"
+    assert "PERF005" not in ids(reference)
+    findings = analyze_source(reference.replace('cpu_reference', 'forward'), PATH)['findings']
+    assert all(f['confidence'] == 'heuristic' for f in findings if f['rule_id'] == 'PERF005')
 
 
 def test_shadowed_symbols_do_not_inherit_import_identity():
