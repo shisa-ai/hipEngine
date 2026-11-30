@@ -56,7 +56,14 @@ def _samples(capture, inputs):
 
 
 def _schedule(sample):
-    return [(r["phase"], r["input_token_id"], r["position"], r["context_length"]) for r in sample[0]["rows"]]
+    request_ordinals = {}
+    schedule = []
+    for row in sample[0]['rows']:
+        identity = row.get('request_id')
+        ordinal = request_ordinals.setdefault(identity, len(request_ordinals))
+        schedule.append((ordinal, row['phase'], row['input_token_id'],
+                         row['position'], row['context_length']))
+    return schedule
 
 
 def _repeat_exact(samples):

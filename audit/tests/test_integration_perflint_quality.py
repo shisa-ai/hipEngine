@@ -105,6 +105,19 @@ def test_known_owner_mismatch_is_not_hidden_by_missing_kv_owner(tmp_path):
     assert result['unknown']
 
 
+def test_repeat_schedule_tracks_request_membership_not_absolute_ids():
+    from audit.hipaudit.perflint.quality_report import _schedule, _repeat_exact
+    def sample(ids):
+        return ({'rows': [dict(request_id=i, phase='decode', input_token_id=3,
+                              position=4, context_length=5) for i in ids]}, np.ones((4, 2)))
+    a, b = sample([7, 9, 7, 9]), sample([12, 13, 12, 13])
+    assert _schedule(a) == _schedule(b)
+    assert _repeat_exact([a, b]) is True
+    wrong = sample([12, 13, 13, 12])
+    assert _schedule(a) != _schedule(wrong)
+    assert _repeat_exact([a, wrong]) is None
+
+
 def test_repeat_state_requires_observed_matching_schedule_and_fingerprints():
     from audit.hipaudit.perflint.quality_report import _repeat_state
     import copy
