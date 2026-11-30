@@ -150,6 +150,6 @@ def test_evaluator_text_shows_receipt_scope_and_unbound_eligibility(capsys):
 
 
 def test_product_import_does_not_import_audit():
-    result = subprocess.run([sys.executable, "-c", "import hipengine, sys; assert not any(k == 'audit' or k.startswith('audit.') or k.startswith('hipaudit') for k in sys.modules)"],
+    result = subprocess.run([sys.executable, "-c", "import hipengine, hipengine.generation.qwen35_gguf, sys; assert not any(k == 'audit' or k.startswith('audit.') or k.startswith('hipaudit') for k in sys.modules)"],
                             cwd=ROOT, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
