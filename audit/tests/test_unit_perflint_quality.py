@@ -149,6 +149,25 @@ def test_probe_uses_copied_logits_without_shared_buffer_read(monkeypatch):
         quality.probe_row(None, row, 'prefill', 1, logits=np.zeros((1, 2)))
 
 
+def test_packed_prefill_matches_session_identity_and_reports_missing():
+    owner, first = owner_fixture()
+    _, second = owner_fixture()
+    second.request_id = 8
+    capture = PublicQualityCapture(owner, probe=lambda *args, logits: (logits, {}))
+    outputs = [{'readback': [(second.slot.session, np.array([8., 1.])),
+                             (first.slot.session, np.array([7., 1.]))]}]
+    capture._record_packed_prefill(owner, [first, second], [2, 3], outputs)
+    assert [r['request_id'] for r in capture.rows] == [7, 8]
+    assert [a.tolist() for a in capture.logits] == [[7., 1.], [8., 1.]]
+    assert all('prefill_layer_arguments' not in r for r in capture.rows)
+    capture._record_packed_prefill(owner, [first], [2], outputs)
+    assert len(capture.rows) == 2
+    _, missing = owner_fixture()
+    missing.request_id = 9
+    capture._record_packed_prefill(owner, [missing], [2], outputs)
+    assert capture.unavailable == ['request 9: packed prefill logits mapping unavailable']
+
+
 def test_missing_physical_slot_is_not_invented_as_zero():
     owner, row = owner_fixture()
     del row.slot.session._resident_slot_index

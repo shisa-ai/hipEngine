@@ -269,7 +269,10 @@ class PublicQualityCapture(AbstractContextManager):
                     with context as prefill_arguments, write_context as kv_writes, transfer_context as transfers, output_context as outputs:
                         result = _original(item, *args, **kwargs)
                     if len(rows) != 1:
-                        self.unavailable.append("quality adapter supports one active row; packed rows were not read")
+                        if _phase == 'prefill':
+                            self._record_packed_prefill(owner, rows, inputs, outputs)
+                        else:
+                            self.unavailable.append("packed decode logits mapping is not observed; rows were not read")
                         return result
                     row = rows[0]
                     if row.slot is not None and (_phase != "prefill" or row.request_id not in self.prefilled):
@@ -297,9 +300,25 @@ class PublicQualityCapture(AbstractContextManager):
             raise
         return self
 
-    def _record(self, owner, row, phase, input_token):
+    def _record_packed_prefill(self, owner, rows, inputs, outputs):
+        for row, input_token in zip(rows, inputs, strict=True):
+            if row.slot is None or row.request_id in self.prefilled:
+                continue
+            matches = [logits for output in outputs for session, logits in output.get('readback', [])
+                       if session is row.slot.session]
+            if not matches:
+                self.unavailable.append(f'request {row.request_id}: packed prefill logits mapping unavailable')
+                continue
+            self._record(owner, row, 'prefill', input_token, observed_logits=matches[-1])
+            self.rows[-1]['logits_observation_point'] = 'packed_slab_return'
+            self.prefilled.add(row.request_id)
+
+    def _record(self, owner, row, phase, input_token, *, observed_logits=None):
         import numpy as np
-        logits, state = self.probe(owner, row, phase, input_token)
+        if observed_logits is None:
+            logits, state = self.probe(owner, row, phase, input_token)
+        else:
+            logits, state = self.probe(owner, row, phase, input_token, logits=observed_logits)
         slot = row.slot
         lease_session = getattr(getattr(row, "lease", None), "session", None)
         allocation = getattr(row, "kv_allocation", None)
