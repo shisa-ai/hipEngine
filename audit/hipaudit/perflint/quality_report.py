@@ -234,7 +234,7 @@ def _resolved_groups(samples):
     failures, unknown = [], [] if samples else ['no samples observed']
     for index, (quality, _) in enumerate(samples):
         rows, publications = quality.get('rows', []), quality.get('publications', [])
-        widths = [len(p.get('submitted_work', {}).get('request_ids') or []) for p in publications]
+        widths = [len((p.get('submitted_work') or {}).get('request_ids') or []) for p in publications]
         if not rows or not all(widths) or sum(widths) != len(rows):
             unknown.append(f'sample {index}: row/publication alignment unavailable')
             continue

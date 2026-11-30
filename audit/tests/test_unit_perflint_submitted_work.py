@@ -63,6 +63,15 @@ def test_resolved_group_matches_actual_submitted_slots():
     assert _resolved_groups([])['status'] == 'unknown'
 
 
+def test_null_submitted_work_is_unknown_not_an_exception():
+    from audit.hipaudit.perflint.quality_report import _resolved_groups
+    samples = [({'rows': [{'phase': 'decode', 'request_id': 7}],
+                 'publications': [{'submitted_work': None}]}, None)]
+    result = _resolved_groups(samples)
+    assert result['status'] == 'unknown'
+    assert not result['failures']
+
+
 def test_packed_resolved_group_checks_each_request_slot():
     from audit.hipaudit.perflint.quality_report import _resolved_groups
     group = dict(request_ids=[7, 9], global_slot_indices=[2, 0])
