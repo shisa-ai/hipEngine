@@ -1,0 +1,999 @@
+{
+  "model": "Nace Hy4 Flash Q4_K_M",
+  "gpu": "Radeon 8060S (gfx1151)",
+  "workload": "Public single-request, 512 input/33 greedy output tokens, context 1024, four pretokenized prompts × three repeats, no speculation. Same-shape warm-up. Ratio is the geometric mean of four per-case median throughput ratios. Shard paths and sizes verified, hashes not recomputed.",
+  "platform_profile": "performance",
+  "model_shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "prompt_fixture_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+  "llama_binary_sha256": "65f20b010e0de07b69fad11e8fa567d57ef4f432118fda2bac282210d432028c",
+  "llama_source_revision": "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+  "host": "zbook",
+  "backend": "hip_gfx1151",
+  "disposition": "rejected: complete-answer task regression",
+  "shipping_change": false,
+  "base": "5d84fa8720f887705987d5243d42f93816c099ea",
+  "patch_sha256": "6f5c26bdffeb4b4758c20efdb398e7862300ccdad5be17c00094983c631cda60",
+  "runs": [
+    {
+      "directory": "matched.F0qTwZLl",
+      "arm": "parent",
+      "summary": {
+        "p512_prefill_ratio_geomean": 0.7022075718094333,
+        "exact_continuations": 12,
+        "route": "Hy4DeviceSession",
+        "cases": {
+          "code_merge_intervals-p512": {
+            "hip_pp": 172.03079177917658,
+            "llama_pp": 242.9172079323855,
+            "hip_decode": 13.648196817032039,
+            "llama_decode": 11.019295130125823,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "general_en_plan-p512": {
+            "hip_pp": 171.21770500823735,
+            "llama_pp": 245.3303382587871,
+            "hip_decode": 13.607902668104545,
+            "llama_decode": 10.895245280911768,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "general_ja_explain-p512": {
+            "hip_pp": 171.70518414789592,
+            "llama_pp": 246.71060556852822,
+            "hip_decode": 13.61381578931181,
+            "llama_decode": 10.76501585148584,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "mixed_ja_en_review-p512": {
+            "hip_pp": 169.28153464196092,
+            "llama_pp": 239.49059601818817,
+            "hip_decode": 13.624994767536881,
+            "llama_decode": 10.900704798694639,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          }
+        }
+      },
+      "geomean": {
+        "hip_pp": 171.0554688710059,
+        "llama_pp": 243.59673085015868,
+        "hip_decode": 13.623718807425206,
+        "llama_decode": 10.89469357564741
+      },
+      "hip_command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "scripts/hy4_ar_bench.py",
+        "--engine",
+        "hipengine",
+        "--model",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "--context",
+        "1024",
+        "--depths",
+        "512",
+        "--outputs",
+        "33",
+        "--repeats",
+        "3",
+        "--cases",
+        "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+        "--output",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.F0qTwZLl/hip.json"
+      ],
+      "llama_command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "scripts/hy4_ar_bench.py",
+        "--engine",
+        "llama.cpp",
+        "--model",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "--context",
+        "1024",
+        "--depths",
+        "512",
+        "--outputs",
+        "33",
+        "--repeats",
+        "3",
+        "--cases",
+        "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+        "--port",
+        "18784",
+        "--llama-server",
+        "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+        "--llama-source-revision",
+        "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+        "--output",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.F0qTwZLl/llama.json"
+      ],
+      "server_command": [
+        "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+        "-m",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "-c",
+        "1024",
+        "-ngl",
+        "999",
+        "-np",
+        "1",
+        "-b",
+        "512",
+        "-ub",
+        "512",
+        "-ctk",
+        "f32",
+        "-ctv",
+        "f32",
+        "-fa",
+        "on",
+        "--lazy-mode",
+        "on",
+        "--no-warmup",
+        "--no-cache-prompt",
+        "--fit",
+        "off",
+        "--spec-type",
+        "none",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18784"
+      ]
+    },
+    {
+      "directory": "matched.Y41UNs9u",
+      "arm": "candidate",
+      "summary": {
+        "p512_prefill_ratio_geomean": 0.7203880478859822,
+        "exact_continuations": 12,
+        "route": "Hy4DeviceSession",
+        "cases": {
+          "code_merge_intervals-p512": {
+            "hip_pp": 176.11229627754042,
+            "llama_pp": 245.29272716645696,
+            "hip_decode": 13.65768353079193,
+            "llama_decode": 10.986181443652905,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "general_en_plan-p512": {
+            "hip_pp": 175.50135055951284,
+            "llama_pp": 245.5198619334401,
+            "hip_decode": 13.608317436057508,
+            "llama_decode": 10.904999056036019,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "general_ja_explain-p512": {
+            "hip_pp": 176.51070623211865,
+            "llama_pp": 245.74930499024683,
+            "hip_decode": 13.579069781888366,
+            "llama_decode": 10.5836205242861,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "mixed_ja_en_review-p512": {
+            "hip_pp": 174.03146735399685,
+            "llama_pp": 238.19869679259872,
+            "hip_decode": 13.599946767756458,
+            "llama_decode": 10.77020785491453,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          }
+        }
+      },
+      "geomean": {
+        "hip_pp": 175.53642301919146,
+        "llama_pp": 243.66926066348904,
+        "hip_decode": 13.611223845414164,
+        "llama_decode": 10.810174042511566
+      },
+      "hip_command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "scripts/hy4_ar_bench.py",
+        "--engine",
+        "hipengine",
+        "--model",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "--context",
+        "1024",
+        "--depths",
+        "512",
+        "--outputs",
+        "33",
+        "--repeats",
+        "3",
+        "--cases",
+        "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+        "--output",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.Y41UNs9u/hip.json"
+      ],
+      "llama_command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "scripts/hy4_ar_bench.py",
+        "--engine",
+        "llama.cpp",
+        "--model",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "--context",
+        "1024",
+        "--depths",
+        "512",
+        "--outputs",
+        "33",
+        "--repeats",
+        "3",
+        "--cases",
+        "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+        "--port",
+        "18784",
+        "--llama-server",
+        "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+        "--llama-source-revision",
+        "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+        "--output",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.Y41UNs9u/llama.json"
+      ],
+      "server_command": [
+        "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+        "-m",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "-c",
+        "1024",
+        "-ngl",
+        "999",
+        "-np",
+        "1",
+        "-b",
+        "512",
+        "-ub",
+        "512",
+        "-ctk",
+        "f32",
+        "-ctv",
+        "f32",
+        "-fa",
+        "on",
+        "--lazy-mode",
+        "on",
+        "--no-warmup",
+        "--no-cache-prompt",
+        "--fit",
+        "off",
+        "--spec-type",
+        "none",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18784"
+      ]
+    },
+    {
+      "directory": "matched.JmDi9OsP",
+      "arm": "candidate",
+      "summary": {
+        "p512_prefill_ratio_geomean": 0.7235978754823578,
+        "exact_continuations": 12,
+        "route": "Hy4DeviceSession",
+        "cases": {
+          "code_merge_intervals-p512": {
+            "hip_pp": 175.5600091307356,
+            "llama_pp": 242.44077247691126,
+            "hip_decode": 13.623353393330762,
+            "llama_decode": 10.930690201353562,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "general_en_plan-p512": {
+            "hip_pp": 176.12084727237877,
+            "llama_pp": 243.26981235440036,
+            "hip_decode": 13.60811702558852,
+            "llama_decode": 10.82385428656763,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "general_ja_explain-p512": {
+            "hip_pp": 175.88599298450134,
+            "llama_pp": 245.05557305192784,
+            "hip_decode": 13.573165247415883,
+            "llama_decode": 10.871348798053486,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          },
+          "mixed_ja_en_review-p512": {
+            "hip_pp": 173.38842274796707,
+            "llama_pp": 237.97981168917792,
+            "hip_decode": 13.576142870076218,
+            "llama_decode": 10.809083548473504,
+            "equal": 3,
+            "prefill_rows": [
+              512
+            ]
+          }
+        }
+      },
+      "geomean": {
+        "hip_pp": 175.2354337721483,
+        "llama_pp": 242.17239949099408,
+        "hip_decode": 13.595178012128349,
+        "llama_decode": 10.858640538341987
+      },
+      "hip_command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "scripts/hy4_ar_bench.py",
+        "--engine",
+        "hipengine",
+        "--model",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "--context",
+        "1024",
+        "--depths",
+        "512",
+        "--outputs",
+        "33",
+        "--repeats",
+        "3",
+        "--cases",
+        "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+        "--output",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.JmDi9OsP/hip.json"
+      ],
+      "llama_command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "scripts/hy4_ar_bench.py",
+        "--engine",
+        "llama.cpp",
+        "--model",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "--context",
+        "1024",
+        "--depths",
+        "512",
+        "--outputs",
+        "33",
+        "--repeats",
+        "3",
+        "--cases",
+        "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+        "--port",
+        "18784",
+        "--llama-server",
+        "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+        "--llama-source-revision",
+        "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+        "--output",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.JmDi9OsP/llama.json"
+      ],
+      "server_command": [
+        "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+        "-m",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "-c",
+        "1024",
+        "-ngl",
+        "999",
+        "-np",
+        "1",
+        "-b",
+        "512",
+        "-ub",
+        "512",
+        "-ctk",
+        "f32",
+        "-ctv",
+        "f32",
+        "-fa",
+        "on",
+        "--lazy-mode",
+        "on",
+        "--no-warmup",
+        "--no-cache-prompt",
+        "--fit",
+        "off",
+        "--spec-type",
+        "none",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18784"
+      ]
+    }
+  ],
+  "operator_weighted_ms": {
+    "screen": {
+      "parent": 227.4959826,
+      "selected": 107.713776
+    },
+    "PC": {
+      "parent": 247.39944119999998,
+      "selected": 114.26288339999999
+    },
+    "CP": {
+      "parent": 241.727187,
+      "selected": 122.0576604
+    }
+  },
+  "trace": {
+    "protocol": "Count and time every dispatch between the query/indexer and sink softmax in two public prefills.\nSum device kernel time only, never host launch time or end-to-end throughput.\n",
+    "parent": {
+      "file": ".multiloop/hy4-flash/value-select.s2bXx8ve/trace/zbook/3646036_kernel_trace.csv",
+      "sha256": "7d6142d55445ce54bb0b7f7f3de3d0c580173f8fb2f77a23ef76a4a15910d067",
+      "visits": [
+        {
+          "layers": {
+            "32": 12,
+            "64": 30
+          },
+          "counts": {
+            "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 336
+          },
+          "score_ms": 339.172154,
+          "ms": {
+            "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 339.172154
+          },
+          "next_kernel": {
+            "Cijk_Ailk_Bljk_SB_MT128x64x8_SN_1LDSB0_AMAS0_BL0_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA000_IU1_K1_KLS_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFSC_NLCA1_NLCB1_PGR0_PLR0_SIA1_SS0_SU32_SUS256_SVW4_TT8_4_TLDS0_UMLDSA0_UMLDSB0_USFGRO0_VAW1_VS1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 42
+          }
+        },
+        {
+          "layers": {
+            "32": 12,
+            "64": 30
+          },
+          "counts": {
+            "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 336
+          },
+          "score_ms": 333.079213,
+          "ms": {
+            "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 333.079213
+          },
+          "next_kernel": {
+            "Cijk_Ailk_Bljk_SB_MT128x64x8_SN_1LDSB0_AMAS0_BL0_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA000_IU1_K1_KLS_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFSC_NLCA1_NLCB1_PGR0_PLR0_SIA1_SS0_SU32_SUS256_SVW4_TT8_4_TLDS0_UMLDSA0_UMLDSB0_USFGRO0_VAW1_VS1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 42
+          }
+        }
+      ]
+    },
+    "candidate": {
+      "file": ".multiloop/hy4-flash/score-solutions.ERKz5Js7/trace/zbook/3716414_kernel_trace.csv",
+      "sha256": "f25f4135587016135011e7b8d2095525e2f4b5dd0629e40a626321e35950f43e",
+      "visits": [
+        {
+          "layers": {
+            "32": 12,
+            "64": 30
+          },
+          "counts": {
+            "Cijk_Alik_Bljk_SB_MT128x64x12_SN_1LDSB0_AMAS0_BL0_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA000_IU1_K1_KLS_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFSC_NLCA3_NLCB3_PGR1_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT8_4_TLDS0_UMLDSA0_UMLDSB0_USFGRO0_VAW1_VS1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 336
+          },
+          "score_ms": 164.038079,
+          "ms": {
+            "Cijk_Alik_Bljk_SB_MT128x64x12_SN_1LDSB0_AMAS0_BL0_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA000_IU1_K1_KLS_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFSC_NLCA3_NLCB3_PGR1_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT8_4_TLDS0_UMLDSA0_UMLDSB0_USFGRO0_VAW1_VS1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 164.038079
+          },
+          "next_kernel": {
+            "Cijk_Ailk_Bljk_SB_MT128x64x8_SN_1LDSB0_AMAS0_BL0_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA000_IU1_K1_KLS_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFSC_NLCA1_NLCB1_PGR0_PLR0_SIA1_SS0_SU32_SUS256_SVW4_TT8_4_TLDS0_UMLDSA0_UMLDSB0_USFGRO0_VAW1_VS1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 42
+          }
+        },
+        {
+          "layers": {
+            "32": 12,
+            "64": 30
+          },
+          "counts": {
+            "Cijk_Alik_Bljk_SB_MT128x64x12_SN_1LDSB0_AMAS0_BL0_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA000_IU1_K1_KLS_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFSC_NLCA3_NLCB3_PGR1_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT8_4_TLDS0_UMLDSA0_UMLDSB0_USFGRO0_VAW1_VS1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 336
+          },
+          "score_ms": 158.942702,
+          "ms": {
+            "Cijk_Alik_Bljk_SB_MT128x64x12_SN_1LDSB0_AMAS0_BL0_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA000_IU1_K1_KLS_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFSC_NLCA3_NLCB3_PGR1_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT8_4_TLDS0_UMLDSA0_UMLDSB0_USFGRO0_VAW1_VS1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 158.942702
+          },
+          "next_kernel": {
+            "Cijk_Ailk_Bljk_SB_MT128x64x8_SN_1LDSB0_AMAS0_BL0_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA000_IU1_K1_KLS_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFSC_NLCA1_NLCB1_PGR0_PLR0_SIA1_SS0_SU32_SUS256_SVW4_TT8_4_TLDS0_UMLDSA0_UMLDSB0_USFGRO0_VAW1_VS1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8": 42
+          }
+        }
+      ]
+    }
+  },
+  "quality": {
+    "scopes": {
+      "all": {
+        "rows": 1248,
+        "top1": 0.999198717948718,
+        "ordinary_kl": [
+          3.160663501942871e-05,
+          3.127177643890471e-05,
+          0.0004647316746066178,
+          0.009349163054213338
+        ]
+      },
+      "canonical": {
+        "rows": 640,
+        "top1": 1.0,
+        "ordinary_kl": [
+          5.833742737131783e-05,
+          7.99290697429493e-05,
+          0.001132574461562143,
+          0.009349163054213338
+        ]
+      },
+      "category:code": {
+        "rows": 384,
+        "top1": 1.0,
+        "ordinary_kl": [
+          7.542714937033348e-06,
+          1.5361394786004596e-06,
+          0.00017682354187084203,
+          0.0010856781415040989
+        ]
+      },
+      "canonical:code": {
+        "rows": 256,
+        "top1": 1.0,
+        "ordinary_kl": [
+          1.131119183051479e-05,
+          3.3401956773085962e-06,
+          0.0003110758655572432,
+          0.0010856781415040989
+        ]
+      },
+      "length:512": {
+        "rows": 1152,
+        "top1": 0.9991319444444444,
+        "ordinary_kl": [
+          3.439545559628178e-05,
+          3.974560012895487e-05,
+          0.0005251659113866626,
+          0.009349163054213338
+        ]
+      },
+      "transition:prefill_last": {
+        "rows": 30,
+        "top1": 1.0,
+        "ordinary_kl": [
+          3.2341603832961264e-06,
+          4.051061258020549e-06,
+          6.433567052796915e-05,
+          8.683931133737756e-05
+        ]
+      },
+      "transition:decode": {
+        "rows": 1218,
+        "top1": 0.9991789819376026,
+        "ordinary_kl": [
+          3.2319017499470135e-05,
+          3.258478332330619e-05,
+          0.00047866983871027146,
+          0.009349163054213338
+        ]
+      },
+      "category:general_en": {
+        "rows": 352,
+        "top1": 1.0,
+        "ordinary_kl": [
+          7.66805602853542e-08,
+          1.0556193499444279e-09,
+          6.57381678334212e-08,
+          2.1236843242811702e-05
+        ]
+      },
+      "canonical:general_en": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          2.1082490104422186e-07,
+          2.011605451058661e-08,
+          3.781406526549432e-06,
+          2.1236843242811702e-05
+        ]
+      },
+      "category:general_ja": {
+        "rows": 256,
+        "top1": 1.0,
+        "ordinary_kl": [
+          1.24577128961967e-05,
+          7.600009958054753e-05,
+          0.0002617529221639428,
+          0.00034640584715377144
+        ]
+      },
+      "canonical:general_ja": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          1.6864753805472306e-05,
+          8.417042447633638e-05,
+          0.000265455475057105,
+          0.0003425625491146517
+        ]
+      },
+      "category:mixed_ja_en": {
+        "rows": 256,
+        "top1": 0.99609375,
+        "ordinary_kl": [
+          0.00016307128785695828,
+          0.00047818921236186725,
+          0.002949574512258676,
+          0.009349163054213338
+        ]
+      },
+      "canonical:mixed_ja_en": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0004456409216067684,
+          0.002075704910936045,
+          0.008026820505765479,
+          0.009349163054213338
+        ]
+      },
+      "heldout": {
+        "rows": 512,
+        "top1": 0.998046875,
+        "ordinary_kl": [
+          7.46073734936622e-06,
+          8.762066424649665e-06,
+          0.0002125325903090136,
+          0.0009367467711140342
+        ]
+      },
+      "heldout:code": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          5.76115007046301e-09,
+          1.560520973668694e-10,
+          1.8482881144002962e-08,
+          7.068838020928554e-07
+        ]
+      },
+      "heldout:general_en": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          4.5278420107006556e-11,
+          1.1559426480627753e-12,
+          2.4336966077449932e-11,
+          5.724555679657576e-09
+        ]
+      },
+      "heldout:general_ja": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          8.050671986921094e-06,
+          2.5908067640703128e-05,
+          0.0001280164735252572,
+          0.00034640584715377144
+        ]
+      },
+      "heldout:mixed_ja_en": {
+        "rows": 128,
+        "top1": 0.9921875,
+        "ordinary_kl": [
+          2.1786470982053218e-05,
+          0.00010335085964982678,
+          0.0004504905874462057,
+          0.0009367467711140342
+        ]
+      },
+      "boundary": {
+        "rows": 96,
+        "top1": 1.0,
+        "ordinary_kl": [
+          1.8150938602908333e-12,
+          5.715130282499421e-13,
+          2.1824116611959132e-11,
+          1.5015211220098206e-10
+        ]
+      },
+      "boundary:general_en": {
+        "rows": 96,
+        "top1": 1.0,
+        "ordinary_kl": [
+          1.8150938602908333e-12,
+          5.715130282499421e-13,
+          2.1824116611959132e-11,
+          1.5015211220098206e-10
+        ]
+      },
+      "length:31": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:32": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:33": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:193": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:513": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          9.14603515039827e-13,
+          3.6216428117894566e-12,
+          4.171622604688864e-12,
+          4.3091175529137166e-12
+        ]
+      },
+      "length:527": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          7.09430574136493e-14,
+          3.226252341856923e-13,
+          4.341177557774026e-13,
+          4.619908861753303e-13
+        ]
+      },
+      "length:544": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          2.0715902364648375e-11,
+          1.0287337698397368e-10,
+          1.4069636515758037e-10,
+          1.5015211220098206e-10
+        ]
+      },
+      "length:127": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:128": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:129": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:311": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:649": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          7.967738638814933e-14,
+          3.775120723451837e-13,
+          5.293190810510174e-13,
+          5.67270833227476e-13
+        ]
+      }
+    },
+    "advisory_kl": [
+      2.9562668882890084e-11,
+      1.767955552635041e-10,
+      3.8812699236622347e-10,
+      5.722555571438474e-10
+    ],
+    "case_count": 30,
+    "repeated_orders": 3,
+    "public_route": {
+      "case": "code_merge_intervals-p512",
+      "calls": {
+        "32": 12,
+        "64": 30
+      },
+      "score_calls": 336,
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "ids": [
+        8010,
+        1477
+      ],
+      "sampler": "greedy_fast"
+    },
+    "flips": {
+      "heldout_mixed_summary-p512": [
+        7
+      ]
+    }
+  },
+  "answers": {
+    "summary": {
+      "equivalent": 13,
+      "needs blind review": 5
+    },
+    "material_losses": {
+      "general_en_explain": [],
+      "general_ja_plan": [],
+      "general_ja_explain": [],
+      "heldout_general_en_incident": [],
+      "heldout_general_en_quant": [
+        "candidate"
+      ]
+    },
+    "verdict": {
+      "blind_sha256": "aab769dedc335b3b75d8f33fc404112c35c13983130090291e0467edfef90983",
+      "method": "Single-reviewer comparison of anonymized EOS-complete answers against each original request, recorded before opening the label map. Material loss means losing a required criterion relative to the other answer; not every imprecision is a loss of the criterion.",
+      "cases": {
+        "general_en_explain": {
+          "A": "Explains low weight reuse in batch-one GEMV versus prefill, calculates the 7B weight-bandwidth limit and illustrates how 32K KV reads change the bound. Covers the requested throughput examples.",
+          "B": "Same worked GEMV, prefill and KV examples, and distinguishes aggregate batched throughput from per-user latency. The possible aggregate rates are conditional illustrations, not measurements.",
+          "material_loss_labels": []
+        },
+        "general_ja_plan": {
+          "A": "Practical Japanese migration plan: identifies risks including double writes, pins dependencies, tests with production-like data, cuts over with monitoring and provides rollback criteria. The always-restart service example is for a daemon, not a one-shot batch job.",
+          "B": "Covers the same requested risks, steps and validation, including permission failures, representative data, acceptance tests and backup. The rollback shell example changes only the code tag; dependency and data compatibility still need checking.",
+          "material_loss_labels": []
+        },
+        "general_ja_explain": {
+          "A": "Explains in Japanese why one FLOP per byte makes dense batch-one decode bandwidth-bound. Gives a weight-only rate bound and explains KV, batching and compression. The observed-rate range is illustrative and the compute rate depends on instruction mode.",
+          "B": "Gives the correct roofline equation, worked matrix traffic calculation and practical KV and batch constraints. The sketch swaps the labels of the bandwidth slope and compute ceiling, calls RTX 4090 memory HBM rather than GDDR6X, and gives unsourced practical rates. Its equation, worked example and conclusion on the requested mechanism are nevertheless correct.",
+          "material_loss_labels": []
+        },
+        "heldout_general_en_incident": {
+          "A": "Concise checklist includes containment and rollout freeze, pre/post telemetry and traces, threshold- and SLO-based rollback, compatibility checks and assigned follow-up actions.",
+          "B": "Also covers all four requirements. Emphasizes safe schema changes and sustained recovery, with SLO/impact triggers, owners and due dates.",
+          "material_loss_labels": []
+        },
+        "heldout_general_en_quant": {
+          "A": "Distinguishes bytes of weight storage, bytes read per token, and hardware arithmetic; distinguishes unpacking W4A16 from INT4 multiplication, and discusses activation calibration and compute-heavy prefill. The 13B BF16 capacity wording is loose: weights alone take about 26 GB.",
+          "B": "The bandwidth arithmetic and accuracy discussion are useful, but the text specifically says NVIDIA added native INT4 tensor-core support in Blackwell and repeats that distinction in its generation table. This is wrong about a criterion explicitly requested: native INT4 matrix operations were present in Turing, including GeForce RTX 2080 Ti. Software or mixed-precision kernel availability is a separate question.",
+          "material_loss_labels": [
+            "B"
+          ],
+          "fact_check": "NVIDIA, Turing Architecture In-Depth, sections Turing Tensor Cores and Deep Learning Features for Inference: https://developer.nvidia.com/blog/nvidia-turing-architecture-in-depth/"
+        }
+      }
+    },
+    "labels": {
+      "general_en_explain": {
+        "A": "candidate",
+        "B": "parent"
+      },
+      "general_ja_plan": {
+        "A": "parent",
+        "B": "candidate"
+      },
+      "general_ja_explain": {
+        "A": "candidate",
+        "B": "parent"
+      },
+      "heldout_general_en_incident": {
+        "A": "candidate",
+        "B": "parent"
+      },
+      "heldout_general_en_quant": {
+        "A": "parent",
+        "B": "candidate"
+      }
+    },
+    "complete": 18
+  },
+  "raw_sha256": {
+    "benchmarks/results/2026-11-30-gfx1151-hy4-selected-value-gemm.json": "712cf7fbdc15a803fccd2dca24dec3f9eccf9b7d2bc36c1a5b43c353ee3d64c5",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/quality.json": "256c36449d54e1a285815e7ef259620edf24c5d668f4fcb9ebeb7c0fc7990dd6",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/active-answers.json": "466a16567d84459f04af86a697d1146593b4cfb822847f299830f060692d784d",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/trace-report.json": "55080cb64c936ffa67f826f59194888deed1c83a5929c108feec27a6176e33f1",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/blind-review/pairs.json": "aab769dedc335b3b75d8f33fc404112c35c13983130090291e0467edfef90983",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/blind-review/labels.json": "5c388ec524037df56bfdc6ecf88709f5368ef10e22964cc0586385edea2b8dc1",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/blind-review/verdicts.json": "c9c59c4bb6c264eb20b9e6f4619dc68eaed97be867f9f278cf123597a55c37de",
+    ".multiloop/hy4-flash/matched.F0qTwZLl/hip.json": "af7839433d77159c871acd4d4418e7df6ffe5242480eaa00ff6dc31dd7b86b4d",
+    ".multiloop/hy4-flash/matched.F0qTwZLl/llama.json": "155ad61406c7d7676feaf20b5cbbe69dfb20141ae227c8cd55d11f6499cf07e5",
+    ".multiloop/hy4-flash/matched.F0qTwZLl/summary.json": "22baf9e7b76a46a7c0424edbb2e3bca59b7dd4228b2210bc2affb60ab847831e",
+    ".multiloop/hy4-flash/matched.Y41UNs9u/hip.json": "4f1888b85b1d73b3390aeae64de7eaec8304fe48a9f449270cda920ceceb5d4f",
+    ".multiloop/hy4-flash/matched.Y41UNs9u/llama.json": "b85757a97316f1bae159b2aae5f89101e0bcf3fd754acee6e54cdb46829a98a2",
+    ".multiloop/hy4-flash/matched.Y41UNs9u/summary.json": "83cac3363b47d0f5627c7b4888eaed958e718d3cc7d3bb6c5a343eabf6814d07",
+    ".multiloop/hy4-flash/matched.JmDi9OsP/hip.json": "6095d27fc8653ce199bdfd7f198de0bf8a025a2ce69614c2fb7fe33de6ff67f1",
+    ".multiloop/hy4-flash/matched.JmDi9OsP/llama.json": "144b00967744433b1339f65d87ddbd37979019fe62913d4182d1ed9cd9a248d5",
+    ".multiloop/hy4-flash/matched.JmDi9OsP/summary.json": "de2c79080c8d5278560bee8f93ad452044daca28ed6d4815ddd8c58adaf757ab",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/screen.json": "a6517f0f8d10a17660a9dd7dfa440484c74203030325a919baeffd982041e237",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/PC.json": "cc1e42afcd8b4b6b46c628c462375774b3b1ad851dec8d9792682636fef1316d",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/CP.json": "4856138dd798554f45d8533dc3a296992c3422e7f79952cd64286489bc4a51e6",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/candidate.patch": "6f5c26bdffeb4b4758c20efdb398e7862300ccdad5be17c00094983c631cda60",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/compare.py": "faeb9c8b89d70047289b59c34d2e1ca19d5c2642bd83d925335bdb1f94e5f8c0",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/screen.py": "cf439c55d88bff6c4b24fc2ff33e9671a23eb7c78da80523298534877de1cfb0",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/validate.py": "aa97854f82620a99f82247d503ea327d06d2c16b219f333b1d4dcfd62a2d2211",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/trace_candidate.py": "017863ffe3e7f4054fbc016047a0910791fc8b722585e60437ab2f4535278f15",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/trace_reduce.py": "68f4c4c0e4bd88687c7e203e277463d727e3e4b764dbe3b0413ad9ca3228cd9c",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/answers.py": "68235317145daccc165ab7754445c439e330e10d85ac8f5f3abe296ad25b7790",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/blind_pairs.py": "955551e6cd62e56ea6fad1d5496dd38aa785a47cb616ebb3f51437d539619858",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/candidate-guard.log": "1e4d7e13461a328243d212e943c915403f841edc9591fbf38a6aaa0e3e253edc",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/red.log": "3e2548a097474fd88dd5b055f8f6f6ec8a9ab0e21245264cf3b3fd1693534930",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/green.log": "88485ce54eabcaf166cca23721e1a786bcef7156df378779a4e3bf34d449287b",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/quality.log": "7d9b18cd4f12f02e0c1f3886b14a07e7a5e816d510603c3b591f4cf638703dfb",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/active-answers.log": "178e840531e92dab38acfd946b91b0946fe464799d61877521828b8853cdc718",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/control.log": "27ff73ec61fc92af409baf56fad5b596d511aef2e769698fcbf88b314726b555",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/verify-1.log": "d941b527439a95a2dd848a2604e6315156a5a300a53db52c65c997b2caa9d898",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/verify-2.log": "7c05388e290a5d0508782c4c591d81aece46ecd0951f704fa6eff549ee34f41e",
+    ".multiloop/hy4-flash/score-solutions.ERKz5Js7/rejection.py": "11690c1892121502ec684bb7d0e7a86c45aac92a50ff41c42933396bdf94618d"
+  },
+  "limitations": "Two candidate matched runs, one contemporary control. No balanced-order throughput confirmation after the task failure. Longer answer suffixes are diagnostic, not a timing comparison."
+}
