@@ -932,7 +932,10 @@ for gfx1100 and its gfx1151 peer. It keeps the parent's FMA, four-wave
 publication, sigmoid and branch-mean order, changing only the published
 lane-zero reduction to `permlanex16` plus `row_shl8/4/2/1` data-parallel
 primitive (DPP) operations. The wave-scale fused parent, unscaled fused
-parent and projection/sigmoid/mean primitive chain remain available.
+parent and projection/sigmoid/mean primitive chain remain available. The
+`wave_scale_dpp_k256_full_rows_f32_exact` sibling specializes the existing
+DPP route for rank 256, hidden width 2048 and complete groups of four rows
+from 260 through 4096. Partial groups keep the generic DPP kernel.
 
 The resolved profile publishes `gr_dpp_reduction` on its execution owners;
 `gr_dpp_reduction(owner, True)` selects the sibling diagnostically, only

@@ -71,6 +71,23 @@ def test_dpp_route_is_opt_in_and_keeps_scope(monkeypatch):
     ).variant == DPP
 
 
+@pytest.mark.parametrize("rows,k,branches,hidden,selected", [
+    (256, 256, 4, 2048, False), (257, 256, 4, 2048, False),
+    (260, 256, 4, 2048, True), (780, 256, 4, 2048, True),
+    (4096, 256, 4, 2048, True), (4100, 256, 4, 2048, False),
+    (512, 320, 4, 2048, False), (512, 256, 4, 2560, False),
+    (512, 256, 2, 2048, False),
+])
+def test_k256_route_scope_and_missing_registration(monkeypatch, rows, k, branches, hidden, selected):
+    base = KernelKey("hip_gfx1151", "linear+gr_gated_mean", "gguf_q8_0", DPP)
+    shape = dict(rows=rows, branches=branches, low_rank=k, hidden=hidden)
+    monkeypatch.setattr(runner, "is_registered", lambda key: True)
+    want = DPP.replace("dpp_f32", "dpp_k256_full_rows_f32") if selected else DPP
+    assert runner._qwen4_exp_gr_k256_full_rows_key(base, **shape).variant == want
+    monkeypatch.setattr(runner, "is_registered", lambda key: False)
+    assert runner._qwen4_exp_gr_k256_full_rows_key(base, **shape) == base
+
+
 def test_k320_route_ignores_retired_environment(monkeypatch):
     base = KernelKey("hip_gfx1151", "linear+gr_gated_mean", "gguf_q8_0",
                      "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact")

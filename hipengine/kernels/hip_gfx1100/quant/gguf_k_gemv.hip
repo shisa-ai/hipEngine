@@ -1195,7 +1195,7 @@ void q8_0_iu8_wmma_prefill_f32_f32_kernel(
 // waves/CU, or with a body change that lowers the accumulator cost.
 // Evidence: benchmarks/results/2026-10-04-qwen4exp-gr-row-batch-width/
 template <bool WAVE_SCALE = false, bool WRITE_GATE = true, int ROW_BATCH = 4,
-          bool DPP_REDUCTION = false, bool K320_FULL_ROWS = false>
+          bool DPP_REDUCTION = false, int FULL_K = 0>
 __launch_bounds__(128, 2)
 __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
     const float* __restrict__ x,
@@ -1213,52 +1213,72 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
   const int hidden_base = static_cast<int>(blockIdx.x) * HIDDEN_TILE;
   const int row_base = static_cast<int>(blockIdx.y) * ROW_BATCH;
   const int tid = threadIdx.x;
-  if constexpr (!K320_FULL_ROWS) {
+  if constexpr (FULL_K == 0) {
     if (hidden_base >= hidden || row_base >= rows || branches != BRANCHES) return;
   }
-  const int row_bytes = (in_features / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES;
+  // The rank-256 launch checks the complete tile, K and H on the host.
+  const int width = FULL_K == 256 ? 2048 : hidden;
+  const int row_bytes = ((FULL_K == 256 ? FULL_K : in_features) / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES;
   const uint8_t* weight_rows[BRANCHES][HIDDEN_TILE];
 #pragma unroll
   for (int branch = 0; branch < BRANCHES; ++branch) {
 #pragma unroll
     for (int col = 0; col < HIDDEN_TILE; ++col) {
-      const int output = branch * hidden + hidden_base + col;
+      const int output = branch * width + hidden_base + col;
       weight_rows[branch][col] =
           qweight + static_cast<int64_t>(output) * row_bytes;
     }
   }
   float acc[ROW_BATCH][BRANCHES][HIDDEN_TILE] = {};
-  for (int k = tid; k < (K320_FULL_ROWS ? 320 : in_features); k += blockDim.x) {
-    float weights[BRANCHES][HIDDEN_TILE];
+  // Rank 256 takes exactly two ordered FMAs per lane. The compiler can
+  // unroll this fixed trip count; the generic and K320 paths keep their loop.
+  if constexpr (FULL_K == 256) {
 #pragma unroll
-    for (int branch = 0; branch < BRANCHES; ++branch) {
+    for (int tile = 0; tile < 2; ++tile) {
+      const int k = tid + tile * 128;
+      float weights[BRANCHES][HIDDEN_TILE];
 #pragma unroll
-      for (int col = 0; col < HIDDEN_TILE; ++col) {
-        weights[branch][col] = WAVE_SCALE ? q8_0_weight_wave_scale(weight_rows[branch][col], k)
-                                         : q8_0_weight(weight_rows[branch][col], k);
+      for (int branch = 0; branch < BRANCHES; ++branch) {
+#pragma unroll
+        for (int col = 0; col < HIDDEN_TILE; ++col) {
+          weights[branch][col] = q8_0_weight_wave_scale(weight_rows[branch][col], k);
+        }
       }
-    }
 #pragma unroll
-    for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
-      const int row = row_base + row_idx;
-      if constexpr (K320_FULL_ROWS) {
-        const float xv = x[static_cast<int64_t>(row) * in_features + k];
+      for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+        const float xv = x[(row_base + row_idx) * 256 + k];
 #pragma unroll
         for (int branch = 0; branch < BRANCHES; ++branch) {
 #pragma unroll
           for (int col = 0; col < HIDDEN_TILE; ++col) {
-            acc[row_idx][branch][col] =
-                fmaf(xv, weights[branch][col], acc[row_idx][branch][col]);
+            acc[row_idx][branch][col] = fmaf(xv, weights[branch][col], acc[row_idx][branch][col]);
           }
         }
-      } else if (row < rows) {
-        const float xv = x[static_cast<int64_t>(row) * in_features + k];
+      }
+    }
+  } else {
+    for (int k = tid; k < (FULL_K ? FULL_K : in_features); k += blockDim.x) {
+      float weights[BRANCHES][HIDDEN_TILE];
 #pragma unroll
-        for (int branch = 0; branch < BRANCHES; ++branch) {
+      for (int branch = 0; branch < BRANCHES; ++branch) {
 #pragma unroll
-          for (int col = 0; col < HIDDEN_TILE; ++col) {
-            acc[row_idx][branch][col] =
-                fmaf(xv, weights[branch][col], acc[row_idx][branch][col]);
+        for (int col = 0; col < HIDDEN_TILE; ++col) {
+          weights[branch][col] = WAVE_SCALE ? q8_0_weight_wave_scale(weight_rows[branch][col], k)
+                                           : q8_0_weight(weight_rows[branch][col], k);
+        }
+      }
+#pragma unroll
+      for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+        const int row = row_base + row_idx;
+        if (FULL_K != 0 || row < rows) {
+          const float xv = x[static_cast<int64_t>(row) * in_features + k];
+#pragma unroll
+          for (int branch = 0; branch < BRANCHES; ++branch) {
+#pragma unroll
+            for (int col = 0; col < HIDDEN_TILE; ++col) {
+              acc[row_idx][branch][col] =
+                  fmaf(xv, weights[branch][col], acc[row_idx][branch][col]);
+            }
           }
         }
       }
@@ -1305,7 +1325,7 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
   if (tid < ROW_BATCH * HIDDEN_TILE) {
     const int row_idx = tid / HIDDEN_TILE;
     const int col = tid - row_idx * HIDDEN_TILE;
-    if constexpr (K320_FULL_ROWS) {
+    if constexpr (FULL_K != 0) {
       const int row = row_base + row_idx;
       float value = 0.0f;
 #pragma unroll
@@ -1315,16 +1335,17 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
         for (int wave_idx = 0; wave_idx < 4; ++wave_idx) {
           total += wave_sums[wave_idx][row_idx][branch][col];
         }
-        const int64_t index = static_cast<int64_t>(row) * BRANCHES * hidden
-            + branch * hidden + hidden_base + col;
+        const auto index = (FULL_K == 256 ? row * BRANCHES * 2048 :
+            static_cast<int64_t>(row) * BRANCHES * width) + branch * width + hidden_base + col;
         const float sigmoid_gate = 1.0f / (1.0f + expf(-total));
         if (WRITE_GATE) {
           gate[index] = sigmoid_gate;
         }
         value += normalized[index] * sigmoid_gate;
       }
-      mixed[static_cast<int64_t>(row) * hidden + hidden_base + col] =
-          value / static_cast<float>(BRANCHES);
+      const auto index = (FULL_K == 256 ? row * 2048 : static_cast<int64_t>(row) * width)
+          + hidden_base + col;
+      mixed[index] = value / static_cast<float>(BRANCHES);
     } else {
       const int row = row_base + row_idx;
       if (row < rows && hidden_base + col < hidden) {
@@ -6017,7 +6038,7 @@ HIPENGINE_GGUF_Q8_F32_ROWBATCH_EXPORT(32)
 #undef HIPENGINE_GGUF_Q8_F32_ROWBATCH_EXPORT
 
 template <bool WAVE_SCALE, bool WRITE_GATE = true, int ROW_BATCH = 4,
-          bool DPP_REDUCTION = false, bool K320_FULL_ROWS = false>
+          bool DPP_REDUCTION = false, int FULL_K = 0>
 int launch_q8_gr_up_scale(
     const float* x,
     const uint8_t* qweight,
@@ -6035,13 +6056,14 @@ int launch_q8_gr_up_scale(
       in_features <= 0 ||
       in_features % Q8_0_BLOCK != 0 || branches != 4 || hidden <= 0 ||
       hidden % 2 != 0 ||
-      (K320_FULL_ROWS && (in_features != 320 || hidden != 2560 || rows % ROW_BATCH != 0)) ||
+      (FULL_K == 320 && (in_features != 320 || hidden != 2560 || rows % ROW_BATCH != 0)) ||
+      (FULL_K == 256 && (in_features != 256 || hidden != 2048 || rows > 4096 || rows % ROW_BATCH != 0)) ||
       threads != 128) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(
       (q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<WAVE_SCALE, WRITE_GATE,
-                                                                      ROW_BATCH, DPP_REDUCTION, K320_FULL_ROWS>),
+                                                                      ROW_BATCH, DPP_REDUCTION, FULL_K>),
       dim3(
           static_cast<unsigned int>(hidden / 2),
           static_cast<unsigned int>((rows + ROW_BATCH - 1) / ROW_BATCH)),
@@ -6067,18 +6089,19 @@ extern "C" int NAME(const float* x, const uint8_t* qweight, const float* normali
   return launch_q8_gr_up_scale<WAVE, GATE, RB>(x, qweight, normalized, gate, mixed, rows, \
       in_features, branches, hidden, threads, stream); \
 }
-#define Q8_GR_K320_FULL_ENTRY(NAME) \
+#define Q8_GR_FULL_ENTRY(NAME, K) \
 extern "C" int NAME(const float* x, const uint8_t* qweight, const float* normalized, \
     float* gate, float* mixed, int64_t rows, int64_t in_features, int64_t branches, \
     int64_t hidden, int64_t threads, hipStream_t stream) { \
-  return launch_q8_gr_up_scale<true, true, 4, true, true>(x, qweight, normalized, gate, mixed, rows, \
+  return launch_q8_gr_up_scale<true, true, 4, true, K>(x, qweight, normalized, gate, mixed, rows, \
       in_features, branches, hidden, threads, stream); \
 }
 // The strict hyper-connection read above 256 rows launches this entry.
 Q8_GR_SCALE_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32, false, true, 4)
 Q8_GR_SCALE_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_f32, true, true, 4)
-Q8_GR_K320_FULL_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32)
-#undef Q8_GR_K320_FULL_ENTRY
+Q8_GR_FULL_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32, 320)
+Q8_GR_FULL_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32, 256)
+#undef Q8_GR_FULL_ENTRY
 // dead gate store removed. ``gate`` may be null.
 Q8_GR_SCALE_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_no_gate_f32, false, false, 4)
 // Widened row reuse, kept only as the measured record of a rejected lever: bit-identical

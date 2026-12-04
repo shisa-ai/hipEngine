@@ -4139,6 +4139,10 @@ def run_qwen4_exp_gr_read(
         fused_up_key = _qwen4_exp_gr_wave_scale_key(
             fused_up_key, rows=rows, branches=branches,
             published=gr_wave_scale, dpp=gr_dpp_reduction)
+        fused_up_key = _qwen4_exp_gr_k256_full_rows_key(
+            fused_up_key, rows=rows, branches=branches, low_rank=low_rank,
+            hidden=hidden,
+        )
         fused_up_key = _qwen4_exp_gr_k320_full_rows_key(
             fused_up_key, rows=rows, branches=branches, low_rank=low_rank,
             hidden=hidden,
@@ -5577,6 +5581,24 @@ def _qwen4_exp_gr_wave_scale_key(
     return candidate if is_registered(candidate) else key
 
 
+
+
+def _qwen4_exp_gr_k256_full_rows_key(
+    key: KernelKey, *, rows: int, branches: int, low_rank: int, hidden: int,
+) -> KernelKey:
+    """Select the exact DPP sibling for complete native rank-256 tiles."""
+    if (
+        key.variant != "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
+        or not 256 < rows <= 4096
+        or rows % 4 != 0
+        or (low_rank, hidden, branches) != (256, 2048, 4)
+    ):
+        return key
+    candidate = KernelKey(
+        key.backend, key.layer, key.quant,
+        "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact",
+    )
+    return candidate if is_registered(candidate) else key
 
 
 def _qwen4_exp_gr_k320_full_rows_key(

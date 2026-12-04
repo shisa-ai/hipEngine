@@ -14,6 +14,7 @@ from tests.test_gpu_qwen4_exp_pf3_moe_schedules import _alloc, _download, _uploa
 PARENT = "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_f32"
 DPP = "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_f32"
 K320_FULL = "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32"
+K256_FULL = "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32"
 
 
 def hip_available():
@@ -31,7 +32,8 @@ def test_registry_preserves_parent_and_resolves_dpp():
     register_gfx1151_kernels(replace=True)
     for backend in ("hip_gfx1100", "hip_gfx1151"):
         for suffix, name in (("wave_scale", PARENT), ("wave_scale_dpp", DPP),
-                             ("wave_scale_dpp_k320_full_rows", K320_FULL)):
+                             ("wave_scale_dpp_k320_full_rows", K320_FULL),
+                             ("wave_scale_dpp_k256_full_rows", K256_FULL)):
             assert resolve(
                 backend=backend, layer="linear+gr_gated_mean", quant="gguf_q8_0",
                 variant=f"coltile2_branch4_rowbatch4_{suffix}_f32_exact",
@@ -43,6 +45,7 @@ def test_registry_preserves_parent_and_resolves_dpp():
     (1, 32, 6), (7, 96, 18), (17, 160, 64), (37, 320, 2560),
     (257, 320, 2560), (511, 320, 2560), (1023, 320, 2560),
     (1024, 320, 2560), (4096, 320, 2560),
+    (260, 256, 2048), (777, 256, 2048), (4096, 256, 2048),
 ])
 def test_dpp_gate_and_mixed_match_parent_bits(rows, k, h):
     candidate = getattr(q8, DPP)  # RED: absent before implementation.
@@ -72,8 +75,9 @@ def test_dpp_gate_and_mixed_match_parent_bits(rows, k, h):
             actual = run(candidate, 1)
             for got, want in zip(actual, parent, strict=True):
                 np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
-        if k == 320 and h == 2560 and rows % 4 == 0:
-            full = run(getattr(q8, K320_FULL), 0)
+        full_name = {(256, 2048): K256_FULL, (320, 2560): K320_FULL}.get((k, h))
+        if full_name is not None and rows % 4 == 0:
+            full = run(getattr(q8, full_name), 0)
             for got, want in zip(full, parent, strict=True):
                 np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
         unscaled = run(q8.gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_f32, 0)
@@ -93,12 +97,16 @@ def test_dpp_gate_and_mixed_match_parent_bits(rows, k, h):
                      _download(mixed[0], (rows, h), np.float32, runtime))
             for got, want in zip(actual, chain, strict=True):
                 np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+        if h < 32 or (rows, k, h) == (260, 256, 2048):
             from hipengine.kernels.cpu_reference.ops import linear
             from hipengine.kernels.cpu_reference.qwen4_exp import _sigmoid
 
-            logits = linear(x, dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0))
-            gate = _sigmoid(logits).reshape(rows, 4, h)
-            for got, want in zip(actual, (gate, (normalized * gate).mean(axis=1)), strict=True):
+            # Independently check representative rows of the native shape too.
+            count = min(rows, 8)
+            logits = linear(x[:count], dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0))
+            gate = _sigmoid(logits).reshape(count, 4, h)
+            got_rows = (v[:count] for v in (full if (rows, k, h) == (260, 256, 2048) else actual))
+            for got, want in zip(got_rows, (gate, (normalized[:count] * gate).mean(axis=1)), strict=True):
                 np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
                 def log_softmax(a):
                     a = a.astype(np.float64)
