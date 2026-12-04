@@ -741,6 +741,63 @@ __global__ void qsa_sparse_attention_paged_bf16_ordered_values_v2_f32_kernel(
   output[q_head * head_dim + dim] = accumulator / denominator;
 }
 
+// One block per half-head. Keep the token addresses in LDS and broadcast
+// coefficients from global memory; each column retains the same recurrence.
+__global__ __launch_bounds__(128) void qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel(
+    const uint16_t* __restrict__ value_cache,
+    const int64_t* __restrict__ selected_positions,
+    const int32_t* __restrict__ block_table,
+    const float* __restrict__ scores,
+    const float* __restrict__ coefficients,
+    float* __restrict__ output,
+    const int32_t* __restrict__ counts,
+    int selected_stride,
+    int block_table_len) {
+  const int count = counts[0];
+  if (count <= 0 || count > selected_stride) return;
+  const int head = blockIdx.x;
+  const int kv_head = head / 8;
+  const int dim = blockIdx.y * 128 + threadIdx.x;
+  extern __shared__ int tokens[];
+  for (int i = threadIdx.x; i < count; i += 128) {
+    const int64_t pos = selected_positions[i];
+    tokens[i] = pos < 0 || (pos >> 8) >= block_table_len
+        ? -1 : block_table[pos >> 8] * 256 + (pos & 255);
+  }
+  __syncthreads();
+
+  const float* alpha = coefficients + head * selected_stride;
+  const float* beta = alpha + 16 * selected_stride;
+  float acc = 0.0f;
+  constexpr int unroll = 32;
+  int i = 0;
+  for (; i + unroll <= count; i += unroll) {
+    float values[unroll];
+    int token[unroll];
+#pragma unroll
+    for (int u = 0; u < unroll; ++u) {
+      token[u] = tokens[i + u];
+      const int safe = token[u] < 0 ? 0 : token[u];
+      values[u] = bf16_bits_to_float(
+          value_cache[(static_cast<int64_t>(safe) * 2 + kv_head) * 256 + dim]);
+    }
+#pragma unroll
+    for (int u = 0; u < unroll; ++u) {
+      if (token[u] >= 0)
+        acc = fmaf(acc, alpha[i + u], values[u] * beta[i + u]);
+    }
+  }
+  for (; i < count; ++i) {
+    const int token = tokens[i];
+    if (token >= 0) {
+      const float value = bf16_bits_to_float(
+          value_cache[(static_cast<int64_t>(token) * 2 + kv_head) * 256 + dim]);
+      acc = fmaf(acc, alpha[i], value * beta[i]);
+    }
+  }
+  output[head * 256 + dim] = acc / fmaxf(scores[head * selected_stride], 1e-20f);
+}
+
 __global__ void qsa_sparse_attention_paged_bf16_rows_f32_kernel(
     const float* __restrict__ query,
     const uint16_t* __restrict__ key_cache,
@@ -2029,10 +2086,10 @@ extern "C" int hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f3
       dim3(query_heads), dim3(threads), 3 * stride * sizeof(float), stream,
       scores, coefficients, stride, counts);
   if (const auto error = hipGetLastError(); error != hipSuccess) return error;
-  hipLaunchKernelGGL((qsa_sparse_attention_paged_bf16_ordered_values_v2_f32_kernel<true>),
-      dim3(query_heads), dim3(threads), stride * (2 * sizeof(float) + sizeof(int)), stream,
-      value_cache, positions, table, scores, coefficients, output, stride, 256,
-      table_len, query_heads, kv_heads, 256, counts);
+  hipLaunchKernelGGL(qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel,
+      dim3(query_heads, 2), dim3(128), stride * sizeof(int), stream,
+      value_cache, positions, table, scores, coefficients, output, counts,
+      static_cast<int>(stride), table_len);
   return hipGetLastError();
 }
 

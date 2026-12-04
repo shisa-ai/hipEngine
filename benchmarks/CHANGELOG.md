@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: tiling the ordered sparse-attention value pass raised paired public 4K/128 decode from 38.89–39.14 to 39.97–40.10 tok/s (+2.4–2.8%) with the same greedy outputs. [A/B timings and default dispatch trace](results/2026-12-04-gfx1151-qwen4-qsa-value-tile.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: splitting public single-row sparse attention into ordered passes raised matched 4K/128 decode from 26.78 to 38.13–39.01 tok/s (+42.4–45.7%), with identical greedy outputs. [Public timings and GPU trace](results/2026-12-04-gfx1151-qwen4-qsa-public-ordered.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing key/value reads across four query heads raised matched 4K prefill from 431.5–432.6 to 455.6 tok/s (+5.3–5.6%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-qsa-quad16.json).

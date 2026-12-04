@@ -26,8 +26,9 @@ def hip_available():
 @pytest.mark.skipif(not hip_available(), reason="HIP unavailable")
 @pytest.mark.parametrize("stride,count,edge,query_scale", [
     (33, 0, False, 1.0), (33, 34, False, 1.0), (33, 1, True, 1.0),
-    (33, 31, True, 1.0), (2051, 2033, True, 40.0),
-    (2051, 2051, False, 1e-3), (4096, 3000, True, 1.0),
+    (33, 31, True, 1.0), (640, 639, True, 1.0),
+    (2051, 2033, True, 40.0), (2051, 2051, False, 1e-3),
+    (4096, 3073, True, 1.0),
 ])
 def test_ordered_c1_device_count_matches_head_pair(stride, count, edge, query_scale):
     from hipengine.kernels.cpu_reference.qwen4_exp import qsa_sparse_gqa_attention
