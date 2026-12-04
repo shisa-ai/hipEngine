@@ -1144,7 +1144,6 @@ def run_hipengine(args: argparse.Namespace) -> dict[str, Any]:
     from hipengine.generation.qwen4_exp_profiles import (
         QWEN4_EXP_BACKEND,
         QWEN4_EXP_MODEL,
-        QWEN4_EXP_QUANTS,
         register_qwen4_exp_gfx1151_profiles,
     )
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
@@ -1166,10 +1165,11 @@ def run_hipengine(args: argparse.Namespace) -> dict[str, Any]:
     register_qwen4_exp_gfx1151_profiles()
     index = load_gguf_index(discover_gguf_files(model_root)[0])
     plugin = resolve_model(index.architecture or "")
+    quant = plugin.resolve_default_quant(index, model_path=str(model_root))
     resolved = resolve_runtime_profile(
         model=QWEN4_EXP_MODEL,
         backend=QWEN4_EXP_BACKEND,
-        quant=QWEN4_EXP_QUANTS[1],
+        quant=quant,
         profile=ExecutionProfile(str(args.execution_profile)),
     )
 
@@ -1194,6 +1194,7 @@ def run_hipengine(args: argparse.Namespace) -> dict[str, Any]:
         "fixture": str(args.fixture.resolve()),
         "fixture_sha256": fixture_sha256,
         "model_root": str(model_root),
+        "quant": quant,
         "source": _git_metadata(ROOT),
         "profile": {
             "requested": str(args.execution_profile),
