@@ -84,6 +84,11 @@ class Qwen35GGUFTokenizer:
     token_types: Sequence[int]
     eos_token_id: int | None = None
     padding_token_id: int | None = None
+    #: Look a whole pre-token up before applying any merge. llama.cpp calls this
+    #: ``ignore_merges`` and sets it for ``tokenizer.ggml.pre = "qwen4"``.
+    ignore_merges: bool = False
+    #: Encoder recipe for this instance; the class default when unset.
+    encoder_recipe: str | None = None
     token_to_id: dict[str, int] = field(init=False)
     byte_encoder: dict[int, str] = field(default_factory=bytes_to_unicode, init=False)
     byte_decoder: dict[str, int] = field(init=False)
@@ -100,7 +105,8 @@ class Qwen35GGUFTokenizer:
             self.tokens,
             self.merges,
             self.token_types,
-            recipe=self._encoder_recipe,
+            recipe=self.encoder_recipe or self._encoder_recipe,
+            ignore_merges=self.ignore_merges,
             extra_special_ids=self._extra_special_ids(),
         )
 
@@ -222,15 +228,19 @@ class Qwen4ExpGGUFTokenizer(Qwen35GGUFTokenizer):
             raise ValueError("Qwen4Exp tokenizer requires general.architecture='qwen4exp'")
         model = metadata.get("tokenizer.ggml.model")
         pre = metadata.get("tokenizer.ggml.pre")
-        if model != "gpt2" or pre != "qwen35":
+        # Qwen4 hashes like Qwen3.5 but encodes like tiktoken: a pre-token that
+        # is itself a vocabulary entry becomes one token without merging.
+        if model != "gpt2" or pre not in ("qwen35", "qwen4"):
             raise ValueError(
-                "Qwen4Exp GGUF tokenizer expected 'gpt2'/'qwen35', "
+                "Qwen4Exp GGUF tokenizer expected 'gpt2' with pre 'qwen35' or 'qwen4', "
                 f"got {model!r}/{pre!r}"
             )
         return cls(
             tokens=tuple(str(token) for token in metadata["tokenizer.ggml.tokens"]),
             merges=tuple(str(merge) for merge in metadata["tokenizer.ggml.merges"]),
             token_types=tuple(int(kind) for kind in metadata["tokenizer.ggml.token_type"]),
+            encoder_recipe=str(pre),
+            ignore_merges=pre == "qwen4",
             bos_token_id=_optional_int(metadata.get("tokenizer.ggml.bos_token_id")),
             eos_token_id=_optional_int(metadata.get("tokenizer.ggml.eos_token_id")),
             padding_token_id=_optional_int(metadata.get("tokenizer.ggml.padding_token_id")),
@@ -534,11 +544,12 @@ def _build_hf_encoder(
     token_types: Sequence[int],
     *,
     recipe: str,
+    ignore_merges: bool = False,
     extra_special_ids: Sequence[int] = (),
 ) -> Tokenizer:
     token_values = tuple(str(token) for token in tokens)
     type_values = tuple(int(kind) for kind in token_types)
-    if recipe in ("qwen35", "muse_glimmer"):
+    if recipe in ("qwen35", "qwen4", "muse_glimmer"):
         vocabulary = {
             token: token_id
             for token_id, (token, kind) in enumerate(
@@ -569,10 +580,13 @@ def _build_hf_encoder(
             merges=_parse_merges(merges),
             fuse_unk=False,
             byte_fallback=recipe == "gemma4",
+            ignore_merges=ignore_merges,
         )
     )
-    if recipe == "qwen35":
-        encoder.normalizer = normalizers.NFC()
+    if recipe in ("qwen35", "qwen4"):
+        # Qwen4's tokenizer.json carries no normalizer; Qwen3.5's normalizes NFC.
+        if recipe == "qwen35":
+            encoder.normalizer = normalizers.NFC()
         encoder.pre_tokenizer = hf_pre_tokenizers.Sequence(
             [
                 hf_pre_tokenizers.Split(
