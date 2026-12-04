@@ -133,6 +133,35 @@ def _rehash(payload):
 # -- real binding -----------------------------------------------------------
 
 
+def test_ordered_c1_manifest_binds_registered_path_and_head_pair_fallback(profile_manifest):
+    from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import QSA_ORDERED_C1_VARIANT
+
+    runner = _runner()
+    runner.block_size = 256
+    runner.config.attention_head_count = 16
+    runner.config.attention_kv_head_count = 2
+    runner.config.attention_key_length = 256
+    runner.selection = SimpleNamespace(ordered_c1_workspace=object())
+    built = _build(profile_manifest, runner=runner)
+    role = "qsa_rows_attention_ordered_c1"
+    entry = _entry(built, role)
+    assert entry["registry_key"]["variant"] == QSA_ORDERED_C1_VARIANT
+    assert entry["strict_fallback"]["registry_key"]["variant"] == "strict_h256_head_pair_rows_spans"
+    assert _validate(built, profile_manifest)["valid"]
+
+    scope_changed = copy.deepcopy(built)
+    _entry(scope_changed, role)["scope"] = "batch_decode"
+    assert "qsa_ordered_c1_capability_contract_mismatch" in _validate(
+        _rehash(scope_changed), profile_manifest
+    )["reasons"]
+
+    missing = copy.deepcopy(built)
+    missing["entries"].remove(_entry(missing, role))
+    assert "qsa_ordered_c1_capability_role_mismatch" in _validate(
+        _rehash(missing), profile_manifest
+    )["reasons"]
+
+
 def test_head_pair_manifest_binds_actual_geometry_and_strict_rows_oracle(profile_manifest):
     from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
         qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32,

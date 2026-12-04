@@ -1032,8 +1032,11 @@ accounting; canonical A/B 72 trajectories exact, p4096 weighted TG+14.705%
 (arithmetic-mean-rate ratio+16.516%). Evidence:
 `2026-09-08-framework-qwen4exp-qsa-ordered-v2-kernels.json`.
 
-H256 QSA batch decode selects `strict_h256_head_pair_rows_spans`
-for page256 with an even GQA ratio, with `strict_rows_spans` as fallback.
+On gfx1151, H256 QSA batch decode uses `strict_h256_ordered_c1_device_count_spans`
+for one sparse row with device selection, page256, 16 query heads and two KV heads.
+The three passes read the selection count from the device and use runner-owned
+workspace. Other batch rows use `strict_h256_head_pair_rows_spans` for page256
+with an even GQA ratio, or `strict_rows_spans` for other shapes.
 Two adjacent query heads share each K/V
 load but retain independent score/online-softmax state. Explicit
 `fma(acc,old_scale,score_scale*value)` preserves parent's contraction;

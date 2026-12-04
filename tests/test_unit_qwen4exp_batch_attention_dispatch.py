@@ -13,6 +13,24 @@ def test_compatible_geometry_selects_registered_head_pair(query_heads, kv_heads)
     assert variant == "strict_h256_head_pair_rows_spans"
 
 
+@pytest.mark.parametrize("rows,sparse,stride,workspace,registered,expected", [
+    (1, True, 2063, True, True, True),
+    (2, True, 2063, True, True, False),
+    (1, False, 2063, True, True, False),
+    (1, True, 4097, True, True, False),
+    (1, True, 2063, False, True, False),
+    (1, True, 2063, True, False, False),
+])
+def test_ordered_c1_preserves_batch_and_storage_fallbacks(monkeypatch, rows, sparse, stride, workspace, registered, expected):
+    monkeypatch.setattr(qsa, "is_registered", lambda key: registered)
+    key = qsa._ordered_c1_key(
+        backend="hip_gfx1151", rows=rows, device_selection=sparse,
+        selected_stride=stride, head_dim=256, block_size=256, query_heads=16,
+        kv_heads=2, workspace_bytes=(16 * stride * 12 if workspace else 0),
+    )
+    assert (key is not None) is expected
+
+
 @pytest.mark.parametrize("changed", [
     {"head_dim": 128}, {"block_size": 128}, {"query_heads": 6},
     {"kv_heads": 0}, {"query_heads": 0}, {"query_heads": 5},

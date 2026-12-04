@@ -47,6 +47,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
     qwen35_write_paged_kv_f32_spans,
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+    QSA_ORDERED_C1_VARIANT,
     qwen4_exp_qsa_scatter_index_keys_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
@@ -573,6 +574,9 @@ def build_qwen4_exp_batch_variant_manifest(
         raise ValueError("batch variant manifest needs a source revision")
 
     config = _config_summary(getattr(runner, "config", None))
+    selection = getattr(runner, "selection", None)
+    if getattr(selection, "ordered_c1_workspace", None) is not None:
+        config["qsa_ordered_c1_available"] = True
     config["qsa_geometry"] = {
         "head_dim": int(getattr(runner.config, "attention_key_length", 0)),
         "query_heads": int(getattr(runner.config, "attention_head_count", 0)),
@@ -645,6 +649,14 @@ def build_qwen4_exp_batch_variant_manifest(
                 registered_key=registered_keys.get(role),
             )
         )
+
+    if config.get("qsa_ordered_c1_available"):
+        entries.append(_registry_entry(
+            "qsa_rows_attention_ordered_c1",
+            KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT),
+            scope="batch_decode_width_one_device_selection",
+            fallback_key=KernelKey(backend, "qsa_sparse_attention", "bf16_kv", attention_variant),
+        ))
 
     if config["ple_layers"]:
         entries.append(
@@ -1031,6 +1043,10 @@ def normalize_batch_variant_manifest(payload: Mapping[str, Any]) -> dict[str, An
         if not isinstance(geometry, Mapping) or set(geometry) != fields:
             raise ValueError("batch manifest qsa_geometry must name all four shape fields")
         config_result["qsa_geometry"] = {key: int(geometry[key]) for key in sorted(fields)}
+    if "qsa_ordered_c1_available" in raw_config:
+        if raw_config["qsa_ordered_c1_available"] is not True:
+            raise ValueError("batch manifest qsa_ordered_c1_available must be true when present")
+        config_result["qsa_ordered_c1_available"] = True
     config_unknown = set(raw_config) - set(config_result)
     if config_unknown:
         raise ValueError(
@@ -1384,6 +1400,23 @@ def validate_batch_variant_manifest(
                     "projection_dispatch_missing_step_widths:"
                     f"{sorted(step_rows - observed_rows)}"
                 )
+
+    ordered_c1_entries = entries_by_role.get("qsa_rows_attention_ordered_c1", [])
+    ordered_c1 = ordered_c1_entries[0] if ordered_c1_entries else None
+    if bool(ordered_c1) != normalized["runtime_config"].get("qsa_ordered_c1_available", False):
+        reasons.append("qsa_ordered_c1_capability_role_mismatch")
+    if ordered_c1 is not None:
+        geometry = normalized["runtime_config"].get("qsa_geometry", {})
+        expected_geometry = dict(head_dim=256, block_size=256, query_heads=16, kv_heads=2)
+        backend = normalized["backend"]
+        expected_key = KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT)
+        _, fallback_variant = batch_qsa_attention_implementation(**expected_geometry)
+        fallback_key = KernelKey(backend, "qsa_sparse_attention", "bf16_kv", fallback_variant)
+        if (geometry != expected_geometry or ordered_c1["binding"] != "registry"
+                or ordered_c1["registry_key"] != _key_payload(expected_key)
+                or ordered_c1["scope"] != "batch_decode_width_one_device_selection"
+                or (ordered_c1["strict_fallback"] or {}).get("registry_key") != _key_payload(fallback_key)):
+            reasons.append("qsa_ordered_c1_capability_contract_mismatch")
 
     # The manifest may not silently omit a core role from its own requirement
     # list, and PLE roles are required whenever the runtime config has PLE layers.

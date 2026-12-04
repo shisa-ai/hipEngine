@@ -73,6 +73,8 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
     qwen35_write_paged_kv_f32_batch_spans,
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+    QSA_ORDERED_C1_MAX_STRIDE,
+    QSA_ORDERED_C1_VARIANT,
     qwen4_exp_qsa_gate_context_f32,
     qwen4_exp_qsa_norm_mrope_rows_f32,
     qwen4_exp_qsa_norm_rope_rows_f32,
@@ -81,6 +83,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     qwen4_exp_qsa_split_norm_mrope_rows_f32,
     qwen4_exp_qsa_split_norm_rope_rows_f32,
 )
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     GGUF_OUTPUT_F32,
@@ -144,6 +147,8 @@ class Qwen4ExpBatchQsaSelectionScratch:
     # selection overwrote is restored to the arange when it is dense again.
     row_is_arange: np.ndarray | None = None
     device_counts: np.ndarray | None = None
+    ordered_c1_workspace: DeviceBuffer | None = None
+    ordered_c1_backend: str | None = None
 
     @classmethod
     def allocate(
@@ -153,6 +158,7 @@ class Qwen4ExpBatchQsaSelectionScratch:
         stride: int,
         index_heads: int,
         index_dim: int,
+        ordered_c1_backend: str | None = None,
         runtime: HipRuntime | None = None,
     ) -> "Qwen4ExpBatchQsaSelectionScratch":
         parsed_rows = _positive(rows, "rows")
@@ -188,6 +194,8 @@ class Qwen4ExpBatchQsaSelectionScratch:
                 buffers[1], counts_host, counts_host.nbytes,
                 runtime=active_runtime,
             )
+            if ordered_c1_backend is not None and 1 <= parsed_stride <= QSA_ORDERED_C1_MAX_STRIDE:
+                buffers.append(malloc(16 * parsed_stride * 12, runtime=active_runtime))
         except BaseException:
             _free_pending(buffers, active_runtime)
             raise
@@ -205,6 +213,8 @@ class Qwen4ExpBatchQsaSelectionScratch:
             _pending_free=buffers,
             row_is_arange=np.ones(parsed_rows, dtype=bool),
             device_counts=counts_host.copy(),
+            ordered_c1_workspace=buffers[3] if len(buffers) == 4 else None,
+            ordered_c1_backend=ordered_c1_backend,
         )
 
     def close(self) -> None:
@@ -832,12 +842,24 @@ def run_qwen4_exp_batch_qsa_attention(
         selected_positions_ptr = device_selection.positions_ptr
         selected_counts_ptr = device_selection.counts_ptr
         selected_stride = device_selection.stride
-    attention_fn, _ = batch_qsa_attention_implementation(
-        head_dim=head_dim,
-        block_size=attention_state.block_size,
-        query_heads=query_heads,
-        kv_heads=kv_heads,
+    workspace = selection.ordered_c1_workspace
+    ordered_key = _ordered_c1_key(
+        backend=selection.ordered_c1_backend, rows=count, device_selection=device_selection is not None,
+        selected_stride=selected_stride, head_dim=head_dim, block_size=attention_state.block_size,
+        query_heads=query_heads, kv_heads=kv_heads,
+        workspace_bytes=0 if workspace is None else workspace.nbytes,
     )
+    workspace_args = {}
+    if ordered_key is not None:
+        assert workspace is not None
+        attention_fn = resolve(backend=ordered_key.backend, layer=ordered_key.layer,
+                               quant=ordered_key.quant, variant=ordered_key.variant)
+        workspace_args = {"workspace_ptr": workspace.ptr, "workspace_bytes": workspace.nbytes}
+    else:
+        attention_fn, _ = batch_qsa_attention_implementation(
+            head_dim=head_dim, block_size=attention_state.block_size,
+            query_heads=query_heads, kv_heads=kv_heads,
+        )
     attention_fn(
         scratch.query.ptr,
         attention_state.key_cache.ptr,
@@ -855,6 +877,7 @@ def run_qwen4_exp_batch_qsa_attention(
         scale=head_dim**-0.5,
         stream=stream,
         runtime=active_runtime,
+        **workspace_args,
     )
     qwen4_exp_qsa_gate_context_f32(
         scratch.context.ptr,
@@ -1362,6 +1385,18 @@ def _is_finite_positive(value: object, name: str) -> bool:
     except OverflowError:
         return False
     return math.isfinite(parsed) and parsed > 0.0
+
+
+def _ordered_c1_key(
+    *, backend: str | None, rows: int, device_selection: bool, selected_stride: int,
+    head_dim: int, block_size: int, query_heads: int, kv_heads: int, workspace_bytes: int,
+) -> KernelKey | None:
+    if (backend is None or not device_selection or (rows, head_dim, block_size, query_heads, kv_heads)
+            != (1, 256, 256, 16, 2) or not 1 <= selected_stride <= QSA_ORDERED_C1_MAX_STRIDE
+            or workspace_bytes < query_heads * selected_stride * 12):
+        return None
+    key = KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT)
+    return key if is_registered(key) else None
 
 
 def batch_qsa_attention_implementation(

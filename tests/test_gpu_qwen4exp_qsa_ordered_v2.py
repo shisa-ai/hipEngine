@@ -23,6 +23,54 @@ def hip_available():
         return False
 
 
+@pytest.mark.skipif(not hip_available(), reason="HIP unavailable")
+@pytest.mark.parametrize("stride,count,edge,query_scale", [
+    (33, 0, False, 1.0), (33, 34, False, 1.0), (33, 1, True, 1.0),
+    (33, 31, True, 1.0), (2051, 2033, True, 40.0),
+    (2051, 2051, False, 1e-3), (4096, 3000, True, 1.0),
+])
+def test_ordered_c1_device_count_matches_head_pair(stride, count, edge, query_scale):
+    from hipengine.kernels.cpu_reference.qwen4_exp import qsa_sparse_gqa_attention
+    from tests.test_gpu_qwen4exp_qsa_h256_wave import Fixture, bf16_to_float32
+
+    f = Fixture(1, stride, edge=edge, page256=True, query_heads=16)
+    try:
+        f.query *= query_scale
+        query = f.upload(f.query)
+        counts = f.upload(np.array([count], np.int32))
+        # Keep inactive selections and initial workspace explicitly poisoned.
+        if 0 <= count <= stride:
+            f.selected[0, count:] = np.iinfo(np.int64).max
+        positions = f.upload(f.selected)
+        workspace = f.upload(np.full((3, 16, stride), np.nan, np.float32))
+        args = (query.ptr, f.dk.ptr, f.dv.ptr, positions.ptr, counts.ptr)
+        kwargs = dict(rows=1, selected_stride=stride, block_size=256, query_heads=16,
+                      kv_heads=2, head_dim=256, library=f.library, runtime=f.runtime)
+        qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32(
+            *args, f.parent.ptr, f.spans, **kwargs)
+        qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
+            *args, f.output.ptr, f.spans, workspace_ptr=workspace.ptr,
+            workspace_bytes=workspace.nbytes, **kwargs)
+        f.runtime.device_synchronize()
+        parent = f.download(False)
+        if count <= 0 or count > stride:
+            np.testing.assert_array_equal(parent, np.full_like(parent, 23.0))
+        got = f.download(True)
+        np.testing.assert_array_equal(got.view(np.uint32), parent.view(np.uint32))
+        if 1 <= count <= stride:
+            selected = f.selected[0, :count]
+            selected = selected[(selected >= 0) & (selected < 4352)]
+            if selected.size:
+                physical = f.tables[0, selected // 256] * 256 + selected % 256
+                expected = qsa_sparse_gqa_attention(
+                    f.query, bf16_to_float32(f.key[physical]), bf16_to_float32(f.value[physical]),
+                    query_positions=[4351], key_positions=selected, selected_positions=[selected],
+                )
+                np.testing.assert_allclose(got, expected, rtol=2e-4, atol=2e-5)
+    finally:
+        f.close()
+
+
 class OrderedV2Fixture:
     """c1 decode fixture for the ordered parent and its v2 rewrite."""
 

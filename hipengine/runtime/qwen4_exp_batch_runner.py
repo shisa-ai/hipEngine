@@ -108,6 +108,7 @@ from hipengine.runtime.qwen4_exp_batch_ple import (
 )
 from hipengine.runtime.qwen4_exp_batch_qsa import (
     Qwen4ExpBatchQsaSelectionScratch,
+    _ordered_c1_key,
     run_qwen4_exp_batch_qsa_attention,
     run_qwen4_exp_batch_qsa_input_projections,
     run_qwen4_exp_batch_qsa_output_projection,
@@ -1341,14 +1342,20 @@ class Qwen4ExpGGUFBatchRunner:
             )
             self.ple_state = ple_state
             self._owned.append(ple_state)
+        selection_stride = (
+            cfg.qsa_block_budget * cfg.qsa_compression_ratio + cfg.qsa_compression_ratio - 1
+        ) if cfg.qsa_layer_count else 1
+        ordered_key = _ordered_c1_key(
+            backend=self.backend, rows=1, device_selection=bool(cfg.qsa_layer_count),
+            selected_stride=selection_stride, head_dim=cfg.attention_key_length,
+            block_size=self.block_size, query_heads=cfg.attention_head_count,
+            kv_heads=cfg.attention_kv_head_count, workspace_bytes=16 * selection_stride * 12,
+        )
         selection = Qwen4ExpBatchQsaSelectionScratch.allocate(
-            rows=self.state_slots,
-            stride=(
-                cfg.qsa_block_budget * cfg.qsa_compression_ratio
-                + cfg.qsa_compression_ratio - 1
-            ) if cfg.qsa_layer_count else 1,
+            rows=self.state_slots, stride=selection_stride,
             index_heads=cfg.indexer_head_count,
             index_dim=cfg.indexer_key_length,
+            ordered_c1_backend=ordered_key.backend if ordered_key is not None else None,
             runtime=self.runtime,
         )
         self.selection = selection

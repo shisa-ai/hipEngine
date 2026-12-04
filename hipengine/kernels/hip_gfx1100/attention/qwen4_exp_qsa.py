@@ -15,6 +15,8 @@ from hipengine.kvcache import KVLiveSpans
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_qsa.hip")
 _OUTPUT_NAME = "qwen4_exp_qsa.so"
+QSA_ORDERED_C1_VARIANT = "strict_h256_ordered_c1_device_count_spans"
+QSA_ORDERED_C1_MAX_STRIDE = 4096
 _ARGS_SPLIT = (
     ctypes.c_void_p,
     ctypes.c_void_p,
@@ -863,6 +865,40 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32(*args, **k
 def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_rows_f32(*args, **kwargs) -> None:
     qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
         *args, **kwargs, _page256=True, _head_quad=True)
+
+
+def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
+    query_ptr: int, key_cache_ptr: int, value_cache_ptr: int,
+    positions_ptr: int, counts_ptr: int, output_ptr: int, spans: KVLiveSpans,
+    *, workspace_ptr: int, workspace_bytes: int, rows: int, selected_stride: int,
+    block_size: int, query_heads: int, kv_heads: int, head_dim: int,
+    scale: float | None = None, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Run exact split-pass H256 attention over one device-selected row."""
+    if (spans.spans_mode != "uniform" or spans.storage_dtype != DType.BF16
+            or spans.live_counts.numel != 1):
+        raise ValueError("ordered c1 QSA requires one uniform BF16 KV span")
+    if (rows, block_size, query_heads, kv_heads, head_dim) != (1, 256, 16, 2, 256):
+        raise ValueError("ordered c1 QSA requires one H256/page256 row with 16 query and two KV heads")
+    if not 1 <= selected_stride <= QSA_ORDERED_C1_MAX_STRIDE:
+        raise ValueError("ordered c1 QSA selection stride is out of bounds")
+    plane_bytes = query_heads * selected_stride * DType.FP32.itemsize
+    if workspace_ptr <= 0 or workspace_bytes < 3 * plane_bytes:
+        raise ValueError("ordered c1 QSA workspace is missing or undersized")
+    library = library or build_qwen4_exp_qsa(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32",
+        (ctypes.c_void_p,) * 9 + (ctypes.c_int64,) * 4 + (ctypes.c_float, ctypes.c_void_p),
+        ctypes.c_int,
+    )
+    _check_launch(runtime, fn(
+        query_ptr, key_cache_ptr, value_cache_ptr, positions_ptr, spans.base_offsets.ptr,
+        workspace_ptr, workspace_ptr + plane_bytes, output_ptr, counts_ptr, selected_stride,
+        spans.base_offsets.numel, query_heads, kv_heads,
+        head_dim ** -0.5 if scale is None else float(scale), stream,
+    ))
 
 
 def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(
