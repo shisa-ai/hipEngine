@@ -271,6 +271,7 @@ class Qwen4ExpGGUFTextGenerator:
         self.forkb_grouped_down = False
         self.qsa_h256_prefill_mode = "parent"
         self.q5k_row4_prefill = False
+        self.selected_down_decode_pack8: frozenset[str] = frozenset()
         self.q8_down_row4_prefill = False
         self.q8_down_bundle_prefill = False
         self.q8_down_register = False
@@ -1109,6 +1110,7 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
     runner.forkb_grouped_down = bool(
         getattr(generator, "forkb_grouped_down", False))
     runner.q5k_row4_prefill = bool(getattr(generator, "q5k_row4_prefill", False))
+    runner.selected_down_decode_pack8 = getattr(generator, "selected_down_decode_pack8", frozenset())
     runner.q8_down_row4_prefill = bool(
         getattr(generator, "q8_down_row4_prefill", False))
     runner.q8_down_bundle_prefill = bool(

@@ -1,0 +1,98 @@
+"""The exact selected pack8 variant is scoped to the singleton down projection."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from hipengine.execution_profiles import ExecutionProfile
+from hipengine.generation.qwen4_exp_ar_batch import make_qwen4_exp_ar_batch_runner
+from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+from hipengine.generation.qwen4_exp_profiles import (
+    QWEN4_35B_A3B_QUANT,
+    register_qwen4_exp_gfx1151_profiles,
+)
+from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+from hipengine.runtime import qwen4_exp_batch_runner as batch_runner
+from hipengine.runtime import qwen4_exp_runner as runner
+from tests.test_unit_qwen4_exp_profiles import _resolve
+from tests.test_unit_qwen4exp_batch_expert_down_forwarding import _step
+from tests.test_unit_qwen4exp_batch_runner import _fake_runner, _install_step_fakes
+
+PARENT = "selected_gemv_bf16_bf16_out"
+PACK8 = "selected_pack8_gemv_bf16_bf16_out"
+QUANTS = frozenset({"gguf_q5_k", "gguf_q6_k"})
+
+
+@pytest.mark.parametrize("quant", sorted(QUANTS))
+@pytest.mark.parametrize("overrides", [
+    {}, {"rows": 2}, {"in_features": 768}, {"out_features": 2560},
+    {"experts": 512}, {"published": frozenset()},
+])
+def test_selected_pack8_decode_scope(monkeypatch, quant, overrides):
+    registered = []
+    monkeypatch.setattr(runner, "is_registered", lambda key: registered.append(key) or True)
+    args = dict(backend="test", quant=quant, rows=1, in_features=512,
+                out_features=2048, experts=256, published=QUANTS)
+    assert runner._qwen4_exp_selected_down_decode_variant(**(args | overrides)) == (
+        PARENT if overrides else PACK8
+    )
+    assert bool(registered) is not bool(overrides)
+    monkeypatch.setattr(runner, "is_registered", lambda key: False)
+    assert runner._qwen4_exp_selected_down_decode_variant(**args) == PARENT
+
+
+def test_moe_graph_key_includes_pack8_choice():
+    keys = []
+    scratch = SimpleNamespace(closed=False, runtime=object(),
+                              output=SimpleNamespace(ptr=1), selected=object(), routing=object())
+    cache = SimpleNamespace(run=lambda key, **kwargs: keys.append(key))
+    for choice in (frozenset(), QUANTS, frozenset()):
+        runner.run_qwen4_exp_moe(0, {}, scratch=scratch, rows=1, hidden=2048,
+                                 ffn=512, experts=256, top_k=8, graph_cache=cache,
+                                 graph_key="layer", selected_down_decode_pack8=choice)
+    assert keys[0] == keys[2] and keys[0] != keys[1]
+
+
+def test_batch_owner_carries_choice_to_both_layers_and_keys_replay(monkeypatch):
+    _install_step_fakes(monkeypatch)
+    batch = _fake_runner(slots=1)
+    monkeypatch.setattr(batch_runner, "Qwen4ExpGGUFBatchRunner", lambda *a, **kw: batch)
+    generator = SimpleNamespace(
+        _resident=object(), backend="hip_gfx1151", selected_down_decode_pack8=QUANTS,
+        runner=SimpleNamespace(max_sequence_length=4096, runtime=object()),
+    )
+    assert make_qwen4_exp_ar_batch_runner(generator, state_slots=1) is batch
+    assert batch.selected_down_decode_pack8 == QUANTS
+    seen = {}
+
+    def recorder(name):
+        def layer(residual_ptr, weights, **kwargs):
+            seen[name] = kwargs["selected_down_decode_pack8"], kwargs["graph_key"]
+            return SimpleNamespace(ptr=residual_ptr + 0x10)
+        return layer
+
+    monkeypatch.setattr(batch_runner, "run_qwen4_exp_batch_gdn_layer", recorder("gdn"))
+    monkeypatch.setattr(batch_runner, "run_qwen4_exp_batch_qsa_layer", recorder("qsa"))
+    _step(batch, 1)
+    first = dict(seen)
+    assert first.keys() == {"gdn", "qsa"}
+    batch.selected_down_decode_pack8 = frozenset()
+    _step(batch, 1)
+    for name, (choice, key) in first.items():
+        assert choice == QUANTS and seen[name][0] == frozenset()
+        assert key is not None and seen[name][1] != key
+
+
+def test_qwen4_profile_publishes_to_existing_and_serving_runners():
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    for quant, expected in ((QWEN4_35B_A3B_QUANT, QUANTS), ("gguf_q4_k_m", frozenset())):
+        resolved = _resolve(ExecutionProfile.STRICT, quant=quant)
+        generator = SimpleNamespace(runner=SimpleNamespace())
+        resolved.binder(generator, resolved)
+        for owner in (generator, generator.runner, _inherit_lane_decisions(generator, SimpleNamespace())):
+            assert owner.selected_down_decode_pack8 == expected
+        rows = [r for r in resolved.manifest["selections"]
+                if r["scope"].startswith("qwen4exp_c1_routed_down_pack8_")]
+        assert {r["registry_quant"] for r in rows} == expected
+        assert all(r["selected_variant"] == PACK8 and r["strict_fallback_variant"] == PARENT for r in rows)

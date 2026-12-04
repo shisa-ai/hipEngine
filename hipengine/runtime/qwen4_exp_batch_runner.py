@@ -450,6 +450,7 @@ def run_qwen4_exp_batch_gdn_layer(
     *,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
     q4_pair_prefill: bool = False,
     q51_pair_prefill: bool = False,
@@ -579,6 +580,7 @@ def run_qwen4_exp_batch_gdn_layer(
             scratch,
             expert_grid_policy=expert_grid_policy,
             moe_decode_warp=moe_decode_warp,
+            selected_down_decode_pack8=selected_down_decode_pack8,
             q4_pair_prefill=q4_pair_prefill,
             q51_pair_prefill=q51_pair_prefill,
             q5k_row4_prefill=q5k_row4_prefill,
@@ -707,6 +709,7 @@ def _run_layer_ffn(
     *,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
     gr_wave_scale: bool = False,
     gr_dpp_reduction: bool = False,
@@ -800,6 +803,7 @@ def _run_layer_ffn(
         weights.moe,
         expert_grid_policy=expert_grid_policy,
         moe_decode_warp=moe_decode_warp,
+        selected_down_decode_pack8=selected_down_decode_pack8,
         routed_f16_enabled=routed_f16_enabled,
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
@@ -857,6 +861,7 @@ def run_qwen4_exp_batch_qsa_layer(
     *,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
     q4_pair_prefill: bool = False,
     q51_pair_prefill: bool = False,
@@ -994,6 +999,7 @@ def run_qwen4_exp_batch_qsa_layer(
             scratch,
             expert_grid_policy=expert_grid_policy,
             moe_decode_warp=moe_decode_warp,
+            selected_down_decode_pack8=selected_down_decode_pack8,
             q4_pair_prefill=q4_pair_prefill,
             q51_pair_prefill=q51_pair_prefill,
             q5k_row4_prefill=q5k_row4_prefill,
@@ -1113,6 +1119,7 @@ class Qwen4ExpGGUFBatchRunner:
     # Manifest-owned selection, included in the captured segment policy key.
     routed_f16_enabled: bool = False
     moe_decode_warp: frozenset[str] = frozenset()
+    selected_down_decode_pack8: frozenset[str] = frozenset()
     # The chain's non-expertgrid fallback rung: every plan publishes the out8
     # owner, and the output1 base is a diagnostic binding on one runner.
     q51_out8: bool = True
@@ -2172,6 +2179,7 @@ class Qwen4ExpGGUFBatchRunner:
             bool(self.q8_down_bundle_prefill),
             bool(self.q5k_row4_prefill),
             getattr(self, "moe_decode_warp", frozenset()),
+            self.selected_down_decode_pack8,
             # A named producer, not a rung: it selects the router-logit kernel
             # the captured segment bakes in, so the key carries the name itself
             # rather than a boolean collapse of it.
@@ -2438,6 +2446,7 @@ class Qwen4ExpGGUFBatchRunner:
                     gdn_binding,
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     routed_f16_enabled=self.routed_f16_enabled,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
@@ -2500,6 +2509,7 @@ class Qwen4ExpGGUFBatchRunner:
                     qsa_binding,
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     routed_f16_enabled=self.routed_f16_enabled,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,

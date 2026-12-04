@@ -7245,6 +7245,18 @@ def _qwen4_exp_selected_gemv_variant(quant_key: str) -> str:
     return "selected_gemv_bf16_bf16_out"
 
 
+def _qwen4_exp_selected_down_decode_variant(
+    *, backend: str, quant: str, rows: int, in_features: int,
+    out_features: int, experts: int, published: frozenset[str],
+) -> str:
+    """Keep each output's reduction order while sharing input reads across eight columns."""
+    if (rows, in_features, out_features, experts) == (1, 512, 2048, 256) and quant in published:
+        key = KernelKey(backend, "linear", quant, "selected_pack8_gemv_bf16_bf16_out")
+        if is_registered(key):
+            return key.variant
+    return _qwen4_exp_selected_gemv_variant(quant)
+
+
 def run_qwen4_exp_moe(
     mixed_ptr: int,
     weights: Mapping[str, GGUFDeviceWeight],
@@ -7255,6 +7267,7 @@ def run_qwen4_exp_moe(
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
     q5k_row4_prefill: bool = False,
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
     production_moe_prefill_enabled: bool | None = None,
@@ -7433,6 +7446,7 @@ def run_qwen4_exp_moe(
                 q4_pair_prefill=q4_pair_prefill,
                 q4_bundle_prefill=q4_bundle_prefill,
                 q5k_row4_prefill=q5k_row4_prefill,
+                selected_down_decode_pack8=selected_down_decode_pack8,
                 q4_dp4a_decode_enabled=q4_dp4a_enabled,
                 q4_dp4a_decode_layers=q4_dp4a_layers,
                 production_moe_prefill_enabled=production_moe_prefill_enabled,
@@ -7478,7 +7492,7 @@ def run_qwen4_exp_moe(
             )
 
         graph_cache.run(
-            (graph_key, moe_decode_warp),
+            (graph_key, moe_decode_warp, selected_down_decode_pack8),
             eager=eager,
             out_ptr=scratch.output.ptr,
             out_nbytes=rows * hidden * DType.BF16.itemsize,
@@ -7549,9 +7563,10 @@ def run_qwen4_exp_moe(
         out_features: int,
         *,
         selected_ptr: int | None = None,
+        variant: str | None = None,
     ) -> None:
         weight = weights[slot]
-        variant = _qwen4_exp_selected_gemv_variant(weight.spec.quant_key)
+        variant = variant or _qwen4_exp_selected_gemv_variant(weight.spec.quant_key)
         function = resolve(
             backend=backend,
             layer="linear",
@@ -8661,6 +8676,11 @@ def run_qwen4_exp_moe(
                 selected_projection(
                     "expert_down", scratch.expert_intermediate.ptr,
                     scratch.expert_down.ptr, compact, compact, ffn, hidden,
+                    variant=_qwen4_exp_selected_down_decode_variant(
+                        backend=backend, quant=down_weight.spec.quant_key, rows=rows,
+                        in_features=ffn, out_features=hidden, experts=experts,
+                        published=selected_down_decode_pack8,
+                    ),
                 )
             if rows == 1:
                 weighted_sum_out_bf16_f32w(
@@ -8739,6 +8759,7 @@ def run_qwen4_exp_dense_qsa_layer(
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
     q5k_row4_prefill: bool = False,
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
     production_moe_prefill_enabled: bool | None = None,
@@ -8906,6 +8927,7 @@ def run_qwen4_exp_dense_qsa_layer(
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
         q5k_row4_prefill=q5k_row4_prefill,
+        selected_down_decode_pack8=selected_down_decode_pack8,
         q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
         q4_dp4a_decode_layers=q4_dp4a_decode_layers,
         production_moe_prefill_enabled=production_moe_prefill_enabled,
@@ -9262,6 +9284,7 @@ def run_qwen4_exp_gdn_layer(
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
     q5k_row4_prefill: bool = False,
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
     production_moe_prefill_enabled: bool | None = None,
@@ -9558,6 +9581,7 @@ def run_qwen4_exp_gdn_layer(
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
         q5k_row4_prefill=q5k_row4_prefill,
+        selected_down_decode_pack8=selected_down_decode_pack8,
         q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
         q4_dp4a_decode_layers=q4_dp4a_decode_layers,
         production_moe_prefill_enabled=production_moe_prefill_enabled,
@@ -10697,6 +10721,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     q8_down_row4_prefill: bool = False
     # Q5_K token-major gate/up row4, published by the profile binder.
     q5k_row4_prefill: bool = False
+    selected_down_decode_pack8: frozenset[str] = frozenset()
     # Q8_0 down bundle selection, published by the profile binder for the row4
     # ladder's rows>=512 scope: True on a production plan, False on every plan
     # that keeps the row4 parent. The register sibling downstream replaces it in
@@ -12092,6 +12117,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     top_k=cfg.expert_used_count,
                     runtime=self.runtime,
                     q5k_row4_prefill=self.q5k_row4_prefill,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     moe_graph_cache=self.moe_graph_cache,
                     moe_graph_key=q4_dp4a_decode_graph_key(
                         "gdn", layer, q4_dp4a_decision),
@@ -12168,6 +12194,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     top_k=cfg.expert_used_count,
                     runtime=self.runtime,
                     q5k_row4_prefill=self.q5k_row4_prefill,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     moe_graph_cache=self.moe_graph_cache,
                     moe_graph_key=q4_dp4a_decode_graph_key(
                         "qsa", layer, q4_dp4a_decision),

@@ -576,6 +576,8 @@ def _strict_selections(*, recovery: bool = False) -> tuple[VariantSelection, ...
 
 _QWEN4_35B_EXACT_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-routes.json"
 _GROUPED_ROW4 = "selected_grouped_row4_gemv_bf16_bf16_out"
+_SELECTED_DOWN_DECODE_SCOPE = "qwen4exp_c1_routed_down_pack8"
+_SELECTED_DOWN_DECODE_PACK8 = "selected_pack8_gemv_bf16_bf16_out"
 _QSA_PREFILL_SCOPE = "prefill_h256_page256_sparse_rows_ge16"
 _QSA_PREFILL_PAGE256 = "strict_h256_page256_wave_rows_spans"
 _QWEN4_35B_QSA_PREFILL_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-prefill.json"
@@ -620,6 +622,11 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         _selection("linear", f"prefill_rows_ge64_exact_grouped_down_{quant}",
                    "selected_grouped_k512_reuse_gemv_bf16_bf16_out", _GROUPED_ROW4, quant,
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-expert-down-reuse.json")
+        for quant in ("gguf_q5_k", "gguf_q6_k")
+    ) + tuple(
+        _selection("linear", f"{_SELECTED_DOWN_DECODE_SCOPE}_{quant}", _SELECTED_DOWN_DECODE_PACK8,
+                   "selected_gemv_bf16_bf16_out", quant,
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-selected-down-decode.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
         _selection("gdn_recurrence_norm_gate", _QWEN4_GDN_NARROW_SCOPE, _GDN_NARROW_VARIANT,
@@ -1823,6 +1830,11 @@ def _bind(
     generator.q8_wmma_tiles = (64, 32)
     generator.forkb_grouped_down = forkb_grouped_down
     generator.q5k_row4_prefill = q5k_row4_prefill
+    generator.selected_down_decode_pack8 = frozenset(
+        row["registry_quant"] for row in resolved.manifest["selections"]
+        if row["scope"].startswith(_SELECTED_DOWN_DECODE_SCOPE + "_")
+        and row["selected_variant"] == _SELECTED_DOWN_DECODE_PACK8
+    )
     generator.q8_down_row4_prefill = q8_down_row4_prefill
     generator.q8_down_bundle_prefill = q8_down_bundle_prefill
     generator.q8_down_register = q8_down_register
@@ -1870,6 +1882,7 @@ def _bind(
         runner.q8_wmma_tiles = (64, 32)
         runner.forkb_grouped_down = forkb_grouped_down
         runner.q5k_row4_prefill = q5k_row4_prefill
+        runner.selected_down_decode_pack8 = generator.selected_down_decode_pack8
         runner.q8_down_row4_prefill = q8_down_row4_prefill
         runner.q8_down_bundle_prefill = q8_down_bundle_prefill
         runner.q8_down_register = q8_down_register
