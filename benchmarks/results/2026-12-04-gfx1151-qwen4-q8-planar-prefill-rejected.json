@@ -1,0 +1,817 @@
+{
+  "schema": 1,
+  "status": "rejected",
+  "hardware": "Radeon 8060S (gfx1151)",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "command": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_planar_prefill.py",
+  "script_sha256": "d7de91eca489cddc43974f878f69488324a0cb8960ef62327ffe575a02b7f556",
+  "latency_ratios_4k": [
+    1.0716365473266274,
+    1.0972397158298577,
+    1.1824153630861933,
+    1.1346985899434603,
+    0.9697055620243537,
+    1.137822216619709
+  ],
+  "narrow_shape_projected_savings_ms": 3.8589731852213305,
+  "narrow_shape_extra_resident_mib": 42.5,
+  "diagnostic": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "69b4a5b850622be7e8f656edecf9584e123549eb",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "0e8f139ee29e6ceda92a8cac6ea33cbfab68ea5330504855aaffd9aac087942d",
+    "probe_sha256": "1cd3076823adffe4f06192fbc7a97ae6e381201fedd401c2634c7108bbf45f35",
+    "samples": [
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 17825792,
+        "pack_ms": [
+          0.2820360064506531,
+          0.27769432465235394,
+          0.27686599890391034,
+          0.2773069938023885,
+          0.27698665857315063
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            4.0503997802734375,
+            4.128773371378581,
+            4.131071090698242,
+            4.131284713745117,
+            4.188672065734863,
+            4.133769353230794
+          ],
+          "planar": [
+            4.65241273244222,
+            4.599068959554036,
+            4.61710262298584,
+            4.606229146321614,
+            4.620469093322754,
+            4.594019254048665
+          ]
+        },
+        "medians_ms": {
+          "raw": 4.13117790222168,
+          "planar": 4.611665884653727
+        }
+      },
+      {
+        "rows": 1032,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 17825792,
+        "pack_ms": [
+          0.2820360064506531,
+          0.27769432465235394,
+          0.27686599890391034,
+          0.2773069938023885,
+          0.27698665857315063
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            8.368089040120443,
+            8.351857503255209,
+            8.330310185750326,
+            8.449440002441406,
+            8.779793421427408,
+            8.308575948079428
+          ],
+          "planar": [
+            9.261171340942383,
+            9.250985463460287,
+            9.306474685668945,
+            9.203374862670898,
+            9.360777537027994,
+            9.160908381144205
+          ]
+        },
+        "medians_ms": {
+          "raw": 8.359973271687826,
+          "planar": 9.256078402201336
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 17825792,
+        "pack_ms": [
+          0.2820360064506531,
+          0.27769432465235394,
+          0.27686599890391034,
+          0.2773069938023885,
+          0.27698665857315063
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            32.39458465576172,
+            32.96534983317057,
+            31.5427729288737,
+            31.402659098307293,
+            31.362263997395832,
+            30.374717712402344
+          ],
+          "planar": [
+            34.34165700276693,
+            34.19629923502604,
+            33.770606994628906,
+            33.68401845296224,
+            33.228057861328125,
+            32.995287577311196
+          ]
+        },
+        "medians_ms": {
+          "raw": 31.472716013590496,
+          "planar": 33.72731272379558
+        }
+      },
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "planar_bytes_per_matrix": 8912896,
+        "pack_ms": [
+          0.1489063302675883,
+          0.1452060043811798,
+          0.14212000370025635,
+          0.1428950031598409,
+          0.14333567023277283
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            2.024198373158773,
+            2.0369292894999185,
+            2.0627106030782065,
+            2.026963710784912,
+            2.0542680422465005,
+            2.0286736488342285
+          ],
+          "planar": [
+            2.3521340688069663,
+            2.2878799438476562,
+            2.3231730461120605,
+            2.288761615753174,
+            2.331308046976725,
+            2.288748264312744
+          ]
+        },
+        "medians_ms": {
+          "raw": 2.0328014691670733,
+          "planar": 2.305967330932617
+        }
+      },
+      {
+        "rows": 1032,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "planar_bytes_per_matrix": 8912896,
+        "pack_ms": [
+          0.1489063302675883,
+          0.1452060043811798,
+          0.14212000370025635,
+          0.1428950031598409,
+          0.14333567023277283
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            4.1167786916097,
+            4.164348284403483,
+            4.17953618367513,
+            4.176770846048991,
+            4.184184710184733,
+            4.149119059244792
+          ],
+          "planar": [
+            4.658024787902832,
+            4.622113863627116,
+            4.643139203389485,
+            4.617758750915527,
+            4.6495513916015625,
+            4.6092227300008135
+          ]
+        },
+        "medians_ms": {
+          "raw": 4.170559565226237,
+          "planar": 4.632626533508301
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "planar_bytes_per_matrix": 8912896,
+        "pack_ms": [
+          0.1489063302675883,
+          0.1452060043811798,
+          0.14212000370025635,
+          0.1428950031598409,
+          0.14333567023277283
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            16.558072408040363,
+            16.492507934570312,
+            16.47323226928711,
+            17.046614329020183,
+            16.630808512369793,
+            16.092731475830078
+          ],
+          "planar": [
+            18.256810506184895,
+            18.19277826944987,
+            18.179406483968098,
+            18.085002899169922,
+            18.02547836303711,
+            18.01461919148763
+          ]
+        },
+        "medians_ms": {
+          "raw": 16.525290171305336,
+          "planar": 18.132204691569008
+        }
+      },
+      {
+        "rows": 512,
+        "k": 4096,
+        "n": 2048,
+        "slots": [
+          "layers.0.ssm_out",
+          "layers.27.attn_output",
+          "layers.9.ssm_out"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 8912896,
+        "pack_ms": [
+          0.15832366545995077,
+          0.15287333726882935,
+          0.1485053300857544,
+          0.1458603342374166,
+          0.14386999607086182
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            1.326796293258667,
+            1.5402366320292156,
+            1.6136147181193035,
+            1.537765661875407,
+            1.606481393178304,
+            1.5342523256937664
+          ],
+          "planar": [
+            2.0198033650716147,
+            1.9485363960266113,
+            2.041644732157389,
+            1.9206306139628093,
+            2.0417113304138184,
+            1.9225409825642903
+          ]
+        },
+        "medians_ms": {
+          "raw": 1.5390011469523113,
+          "planar": 1.984169880549113
+        }
+      },
+      {
+        "rows": 1032,
+        "k": 4096,
+        "n": 2048,
+        "slots": [
+          "layers.0.ssm_out",
+          "layers.27.attn_output",
+          "layers.9.ssm_out"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 8912896,
+        "pack_ms": [
+          0.15832366545995077,
+          0.15287333726882935,
+          0.1485053300857544,
+          0.1458603342374166,
+          0.14386999607086182
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            3.2491769790649414,
+            3.260451634724935,
+            3.3733434677124023,
+            3.253451665242513,
+            3.364954630533854,
+            3.2570854822794595
+          ],
+          "planar": [
+            4.106626192728679,
+            3.9737370808919272,
+            4.090783437093099,
+            3.988297462463379,
+            4.078774134318034,
+            3.967351277669271
+          ]
+        },
+        "medians_ms": {
+          "raw": 3.2587685585021973,
+          "planar": 4.033535798390707
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 4096,
+        "n": 2048,
+        "slots": [
+          "layers.0.ssm_out",
+          "layers.27.attn_output",
+          "layers.9.ssm_out"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 8912896,
+        "pack_ms": [
+          0.15832366545995077,
+          0.15287333726882935,
+          0.1485053300857544,
+          0.1458603342374166,
+          0.14386999607086182
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            13.16750971476237,
+            13.153629302978516,
+            13.164357503255209,
+            12.959023793538412,
+            13.011923472086588,
+            12.82693608601888
+          ],
+          "planar": [
+            16.093772888183594,
+            15.483055114746094,
+            15.503546396891275,
+            15.402262369791666,
+            15.430797576904297,
+            15.455496470133463
+          ]
+        },
+        "medians_ms": {
+          "raw": 13.082776387532551,
+          "planar": 15.469275792439777
+        }
+      },
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 512,
+        "slots": [
+          "layers.0.shared_gate",
+          "layers.27.shared_gate",
+          "layers.9.shared_up"
+        ],
+        "native_matrices": 100,
+        "planar_bytes_per_matrix": 1114112,
+        "pack_ms": [
+          0.019476333012183506,
+          0.01939633364478747,
+          0.018287666141986847,
+          0.017793666571378708,
+          0.017659999430179596
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            0.19704999526341757,
+            0.20752267042795816,
+            0.21533767382303873,
+            0.238046665986379,
+            0.23927567402521768,
+            0.24713033437728882
+          ],
+          "planar": [
+            0.2209476629892985,
+            0.22133533159891763,
+            0.2472106615702311,
+            0.2585249940554301,
+            0.27001333236694336,
+            0.27256500720977783
+          ]
+        },
+        "medians_ms": {
+          "raw": 0.22669216990470886,
+          "planar": 0.2528678278128306
+        }
+      },
+      {
+        "rows": 1032,
+        "k": 2048,
+        "n": 512,
+        "slots": [
+          "layers.0.shared_gate",
+          "layers.27.shared_gate",
+          "layers.9.shared_up"
+        ],
+        "native_matrices": 100,
+        "planar_bytes_per_matrix": 1114112,
+        "pack_ms": [
+          0.019476333012183506,
+          0.01939633364478747,
+          0.018287666141986847,
+          0.017793666571378708,
+          0.017659999430179596
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            0.3880883455276489,
+            0.47546565532684326,
+            0.4933393398920695,
+            0.49651865164438885,
+            0.4929649829864502,
+            0.49080101648966473
+          ],
+          "planar": [
+            0.4440600077311198,
+            0.488356351852417,
+            0.5690410137176514,
+            0.5600643157958984,
+            0.5536123514175415,
+            0.5482289791107178
+          ]
+        },
+        "medians_ms": {
+          "raw": 0.4918829997380575,
+          "planar": 0.5509206652641296
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 512,
+        "slots": [
+          "layers.0.shared_gate",
+          "layers.27.shared_gate",
+          "layers.9.shared_up"
+        ],
+        "native_matrices": 100,
+        "planar_bytes_per_matrix": 1114112,
+        "pack_ms": [
+          0.019476333012183506,
+          0.01939633364478747,
+          0.018287666141986847,
+          0.017793666571378708,
+          0.017659999430179596
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            2.0647679964701333,
+            2.01833438873291,
+            2.030463695526123,
+            2.0224219957987466,
+            2.0344580014546714,
+            2.014099597930908
+          ],
+          "planar": [
+            2.3248693148295083,
+            2.290671984354655,
+            2.30662202835083,
+            2.29402494430542,
+            2.304778734842936,
+            2.2939316431681314
+          ]
+        },
+        "medians_ms": {
+          "raw": 2.0264428456624346,
+          "planar": 2.2994018395741778
+        }
+      },
+      {
+        "rows": 512,
+        "k": 512,
+        "n": 2048,
+        "slots": [
+          "layers.0.shared_down",
+          "layers.27.shared_down",
+          "layers.9.shared_down"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 1114112,
+        "pack_ms": [
+          0.019009000311295193,
+          0.019022333125273388,
+          0.01896899938583374,
+          0.019062332808971405,
+          0.019035667181015015
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            0.6146336793899536,
+            0.3537173271179199,
+            0.3741823434829712,
+            0.39778633912404376,
+            0.3943936824798584,
+            0.39650432268778485
+          ],
+          "planar": [
+            0.3172486623128255,
+            0.32479600111643475,
+            0.3814893166224162,
+            0.3878076473871867,
+            0.38778098424275714,
+            0.38913031419118244
+          ]
+        },
+        "medians_ms": {
+          "raw": 0.39544900258382165,
+          "planar": 0.38463515043258667
+        }
+      },
+      {
+        "rows": 1032,
+        "k": 512,
+        "n": 2048,
+        "slots": [
+          "layers.0.shared_down",
+          "layers.27.shared_down",
+          "layers.9.shared_down"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 1114112,
+        "pack_ms": [
+          0.019009000311295193,
+          0.019022333125273388,
+          0.01896899938583374,
+          0.019062332808971405,
+          0.019035667181015015
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            0.9676156838734945,
+            0.7901226679484049,
+            0.802078644434611,
+            0.7982446352640787,
+            0.8000746568044027,
+            0.8032006422678629
+          ],
+          "planar": [
+            0.6840837001800537,
+            0.7555109659830729,
+            0.7879853248596191,
+            0.7835373083750407,
+            0.7881323496500651,
+            0.7858616511027018
+          ]
+        },
+        "medians_ms": {
+          "raw": 0.8010766506195068,
+          "planar": 0.7846994797388712
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 512,
+        "n": 2048,
+        "slots": [
+          "layers.0.shared_down",
+          "layers.27.shared_down",
+          "layers.9.shared_down"
+        ],
+        "native_matrices": 40,
+        "planar_bytes_per_matrix": 1114112,
+        "pack_ms": [
+          0.019009000311295193,
+          0.019022333125273388,
+          0.01896899938583374,
+          0.019062332808971405,
+          0.019035667181015015
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            3.2489503224690757,
+            3.2149664560953775,
+            3.2021958033243814,
+            3.1669158935546875,
+            3.154786745707194,
+            3.1498708724975586
+          ],
+          "planar": [
+            3.2280845642089844,
+            3.1906007130940757,
+            3.0884888966878257,
+            3.0824912389119468,
+            3.087674140930176,
+            3.0806077321370444
+          ]
+        },
+        "medians_ms": {
+          "raw": 3.184555848439534,
+          "planar": 3.088081518809001
+        }
+      },
+      {
+        "rows": 512,
+        "k": 8192,
+        "n": 256,
+        "slots": [
+          "layers.0.hc_attn_down",
+          "layers.27.hc_attn_down",
+          "layers.9.hc_ffn_down"
+        ],
+        "native_matrices": 80,
+        "planar_bytes_per_matrix": 2228224,
+        "pack_ms": [
+          0.03099166601896286,
+          0.0308979998032252,
+          0.03087133417526881,
+          0.030817667643229168,
+          0.030844333271185558
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            0.34775932629903156,
+            0.43160998821258545,
+            0.44792068004608154,
+            0.4536509911219279,
+            0.450031320254008,
+            0.44625067710876465
+          ],
+          "planar": [
+            0.40994266668955487,
+            0.45303666591644287,
+            0.5147660175959269,
+            0.5158079862594604,
+            0.5131093263626099,
+            0.5123746792475382
+          ]
+        },
+        "medians_ms": {
+          "raw": 0.4470856785774231,
+          "planar": 0.512742002805074
+        }
+      },
+      {
+        "rows": 1032,
+        "k": 8192,
+        "n": 256,
+        "slots": [
+          "layers.0.hc_attn_down",
+          "layers.27.hc_attn_down",
+          "layers.9.hc_ffn_down"
+        ],
+        "native_matrices": 80,
+        "planar_bytes_per_matrix": 2228224,
+        "pack_ms": [
+          0.03099166601896286,
+          0.0308979998032252,
+          0.03087133417526881,
+          0.030817667643229168,
+          0.030844333271185558
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            0.8469093640645345,
+            0.9253896872202555,
+            0.9338456789652506,
+            0.9210216999053955,
+            0.9398303031921387,
+            0.9178956349690756
+          ],
+          "planar": [
+            1.0617926915486653,
+            1.0903393427530925,
+            1.0755916436513264,
+            1.0683516661326091,
+            1.091167688369751,
+            1.0759923458099365
+          ]
+        },
+        "medians_ms": {
+          "raw": 0.9232056935628254,
+          "planar": 1.0757919947306314
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 8192,
+        "n": 256,
+        "slots": [
+          "layers.0.hc_attn_down",
+          "layers.27.hc_attn_down",
+          "layers.9.hc_ffn_down"
+        ],
+        "native_matrices": 80,
+        "planar_bytes_per_matrix": 2228224,
+        "pack_ms": [
+          0.03099166601896286,
+          0.0308979998032252,
+          0.03087133417526881,
+          0.030817667643229168,
+          0.030844333271185558
+        ],
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            3.6204872131347656,
+            3.7306540807088218,
+            3.757624626159668,
+            3.7250035603841147,
+            3.7686052322387695,
+            3.7288777033487954
+          ],
+          "planar": [
+            4.300910631815593,
+            4.260808944702148,
+            4.249734878540039,
+            4.224727948506673,
+            4.237886110941569,
+            4.209512710571289
+          ]
+        },
+        "medians_ms": {
+          "raw": 3.7297658920288086,
+          "planar": 4.243810494740805
+        }
+      }
+    ]
+  }
+}
