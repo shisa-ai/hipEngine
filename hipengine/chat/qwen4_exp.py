@@ -13,12 +13,29 @@ def _raise_template_error(message):
     raise ValueError(str(message))
 
 
+# HuggingFace transformers extends Jinja with {% generation %} blocks. They mark
+# the assistant spans it counts as generated (return_assistant_tokens_mask) and
+# are transparent when the prompt is rendered, so each becomes a block that
+# renders its body. The whitespace-control markers move with the tag. Qwen4's
+# template carries one such block; the Flash-Next template has none.
+_GENERATION_TAG = re.compile(r"(\{%[-+]?)\s*(end)?generation\s*([-+]?%\})")
+
+
+def _jinja2_source(source):
+    return _GENERATION_TAG.sub(
+        lambda match: "{} {} {}".format(
+            match.group(1), "endif" if match.group(2) else "if true", match.group(3)
+        ),
+        source,
+    )
+
+
 @lru_cache(maxsize=8)
 def _compile_template(source):
     env = ImmutableSandboxedEnvironment(trim_blocks=True,lstrip_blocks=True)
     env.globals["raise_exception"] = _raise_template_error
     env.filters["tojson"] = lambda value,**kwargs: json.dumps(value,ensure_ascii=False,**kwargs)
-    return env.from_string(source)
+    return env.from_string(_jinja2_source(source))
 
 
 def render_qwen4_exp_chat(template, messages, *, tools=None, enable_thinking=False,
