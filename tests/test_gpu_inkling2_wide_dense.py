@@ -22,7 +22,8 @@ from hipengine.core.hip import get_hip_runtime
 from hipengine.core.rocblas import Rocblas
 from hipengine.kernels.backends import resolve_backend
 from hipengine.loading.inkling2_gguf import Inkling2GGUFWeights
-from hipengine.generation.inkling2_gguf import DENSE_WIDE, DENSE_WIDE_RESIDUAL
+from hipengine.generation.inkling2_gguf import DENSE_WIDE, DENSE_WIDE_RESIDUAL, DENSE_WIDE_RESIDUAL_W
+from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_dense_wide
 from hipengine.loading.inkling2_gguf_device import (
     Q,
     _WIDE_DENSE_MIN_ROWS,
@@ -35,7 +36,7 @@ from hipengine.loading.inkling2_gguf_device import (
 from tests.test_unit_inkling2_gguf import _file
 
 # The rows each tile starts at: 1,024 or more outputs, then fewer.
-STARTS = {DENSE_WIDE: (64, 384), DENSE_WIDE_RESIDUAL: (192, 512)}
+STARTS = {DENSE_WIDE: (64, 384), DENSE_WIDE_RESIDUAL: (192, 512), DENSE_WIDE_RESIDUAL_W: (192, 512)}
 
 
 def _backend():
@@ -65,7 +66,7 @@ def _route(owner, rows, outputs, inputs=256):
     return taken[0]
 
 
-@pytest.mark.parametrize("tile", [DENSE_WIDE, DENSE_WIDE_RESIDUAL])
+@pytest.mark.parametrize("tile", [DENSE_WIDE, DENSE_WIDE_RESIDUAL, DENSE_WIDE_RESIDUAL_W])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_prompt_rows_take_the_wide_tile_where_it_is_faster(legacy, tile):
     backend = _backend()
@@ -79,6 +80,8 @@ def test_prompt_rows_take_the_wide_tile_where_it_is_faster(legacy, tile):
         assert (_WIDE_DENSE_MIN_ROWS[DENSE_WIDE], _WIDE_DENSE_NARROW_MIN_ROWS[DENSE_WIDE]) == STARTS[DENSE_WIDE]
         assert (_WIDE_DENSE_MIN_ROWS[DENSE_WIDE_RESIDUAL],
                 _WIDE_DENSE_NARROW_MIN_ROWS[DENSE_WIDE_RESIDUAL]) == STARTS[DENSE_WIDE_RESIDUAL]
+        assert (_WIDE_DENSE_MIN_ROWS[DENSE_WIDE_RESIDUAL_W],
+                _WIDE_DENSE_NARROW_MIN_ROWS[DENSE_WIDE_RESIDUAL_W]) == STARTS[DENSE_WIDE_RESIDUAL_W]
         wide_outputs, narrow_outputs = _WIDE_DENSE_WIDE_OUTPUTS, _WIDE_DENSE_WIDE_OUTPUTS - 8
         for outputs, start in ((wide_outputs, STARTS[tile][0]), (narrow_outputs, STARTS[tile][1])):
             assert _route(wide, start, outputs) == "wide"
@@ -104,17 +107,22 @@ def _skip_unless_runnable() -> str:
     return model
 
 
-@pytest.mark.parametrize(("profile", "tile", "tolerance"),
-                         [("fast", DENSE_WIDE, 2e-3), ("production", DENSE_WIDE_RESIDUAL, 1e-4)])
-def test_the_model_weights_project_within_the_f16_envelope_of_the_exact_tile(profile, tile, tolerance):
+# The tile each profile selects, and the tile with one residual product that no profile selects:
+# it failed the production gate on the long-context KL median, so it is put in place by hand here.
+TILES = [("fast", DENSE_WIDE, DENSE_WIDE, 2e-3), ("production", DENSE_WIDE_RESIDUAL, DENSE_WIDE_RESIDUAL, 1e-4),
+         ("production", DENSE_WIDE_RESIDUAL_W, DENSE_WIDE_RESIDUAL, 1e-3)]
+
+
+@pytest.mark.parametrize(("profile", "tile", "selected", "tolerance"), TILES)
+def test_the_model_weights_project_within_the_f16_envelope_of_the_exact_tile(profile, tile, selected, tolerance):
     model = _skip_unless_runnable()
     with closing(LLM(model=model, backend="hip_gfx1100", execution_profile=profile, max_sequence_length=512,
                      prefix_cache="off", speculative_mtp_serving="off")) as llm:
         text = llm._get_text_generator().model
         projection = text.projection
         layer = text.mapping.layers[0]
-        assert projection.wide_dense == tile and projection._q8_wide is not None
-        wide_launch = projection._q8_wide
+        assert projection.wide_dense == selected and projection._q8_wide is not None
+        wide_launch = gguf_q8_0_dense_wide._WRAPPERS[tile]
         rng = np.random.default_rng(5)
         for name, rows, taken in (("attn_q.weight", 256, True), ("attn_output.weight", 256, True),
                                   ("attn_rel.weight", 512, True), ("attn_q.weight", 32, False),
@@ -132,6 +140,7 @@ def test_the_model_weights_project_within_the_f16_envelope_of_the_exact_tile(pro
                 # Below the rows the tile starts at, both owners run the exact kernel.
                 np.testing.assert_array_equal(wide, exact)
                 continue
-            # Of the RMS on these shapes: 2.9e-4 for the single-product tile, 7e-6 for the residual
-            # one, 1.1e-7 for the exact kernel.
+            # Of the RMS on these shapes: 2.9e-4 for the single-product tile, 2.1e-4 for the residual
+            # one with a single residual product, 7e-6 for the one with both, 1.1e-7 for the exact
+            # kernel.
             np.testing.assert_allclose(wide, exact, rtol=tolerance, atol=tolerance * np.abs(exact).max())

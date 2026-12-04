@@ -395,9 +395,14 @@ __device__ __noinline__ void wide_split_range_fallback(
 // into ``acc`` they cost three times the error (W7900, K2304 by N3072: 2.1e-5
 // against 7.1e-6 of the RMS, at the same time). ``As_lo`` and ``Bs_lo`` then
 // name the two residual tiles.
+// ``CROSS`` selects the two products with a residual that ``RESIDUAL`` issues:
+// bit 1 the weight residual by the activation high (``b`` times ``a_lo``), bit 2
+// the weight high by the activation residual (``b_lo`` times ``a``). A form with
+// one of them leaves the other operand's residual out of the product and out of
+// shared memory.
 template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL,
           int WMMA_REP = 1, bool SPLIT = false, bool PADDED = false,
-          bool GRMEAN = false, bool RESIDUAL = false>
+          bool GRMEAN = false, bool RESIDUAL = false, int CROSS = 3>
 __device__ __forceinline__ void wide_tile_gemm(
     const uint8_t* __restrict__ w_base,  // first weight row of this block
     const size_t wrow_bytes,
@@ -490,7 +495,7 @@ __device__ __forceinline__ void wide_tile_gemm(
             if (!(fabsf(p[e]) <= 65504.0f)) atomicExch(range_miss, 1);
             bst_lo[i][e] = wide_split_low(p[e], h[e]);
           }
-        } else if constexpr (RESIDUAL) {
+        } else if constexpr (RESIDUAL && (CROSS & 2)) {
 #pragma unroll
           for (int e = 0; e < 8; ++e) {
             bst_lo[i][e] = static_cast<half_t>(p[e] - static_cast<float>(h[e]));
@@ -500,7 +505,7 @@ __device__ __forceinline__ void wide_tile_gemm(
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
           h[e] = static_cast<half_t>(0.0f);
-          if constexpr (SPLIT || RESIDUAL) bst_lo[i][e] = static_cast<half_t>(0.0f);
+          if constexpr (SPLIT || (RESIDUAL && (CROSS & 2))) bst_lo[i][e] = static_cast<half_t>(0.0f);
         }
       }
       bst[i] = h;
@@ -519,7 +524,7 @@ __device__ __forceinline__ void wide_tile_gemm(
           wide_dq_q8_0_split_tile(a0[i], a1[i], a3[i], a4[i], a2[i],
                                 As + row * WIDE_LDS_STRIDE,
                                 As_lo + row * WIDE_LDS_STRIDE, range_miss);
-        } else if constexpr (RESIDUAL) {
+        } else if constexpr (RESIDUAL && (CROSS & 1)) {
           wide_dq_q8_0_residual_tile(a0[i], a1[i], a3[i], a4[i], a2[i],
                                      As + row * WIDE_LDS_STRIDE,
                                      As_lo + row * WIDE_LDS_STRIDE);
@@ -536,7 +541,7 @@ __device__ __forceinline__ void wide_tile_gemm(
       const int c = tid + i * WIDE_THREADS;
       const int off = (c & 7) * 8;
       *reinterpret_cast<half8_t*>(Bs + (c >> 3) * WIDE_LDS_STRIDE + off) = bst[i];
-      if constexpr (SPLIT || RESIDUAL) {
+      if constexpr (SPLIT || (RESIDUAL && (CROSS & 2))) {
         *reinterpret_cast<half8_t*>(Bs_lo + (c >> 3) * WIDE_LDS_STRIDE + off) = bst_lo[i];
       }
     }
@@ -582,7 +587,7 @@ __device__ __forceinline__ void wide_tile_gemm(
         const half8_t lo = *reinterpret_cast<const half8_t*>(p);
         const half8_t hi = *reinterpret_cast<const half8_t*>(p + 8);
         a[i] = __builtin_bit_cast(half16_t, (half8_t[2]){lo, hi});
-        if constexpr (SPLIT || RESIDUAL) {
+        if constexpr (SPLIT || (RESIDUAL && (CROSS & 1))) {
           const half_t* pl = As_lo + (wm * WTM + i * 16 + r) * WIDE_LDS_STRIDE + kk;
           const half8_t l0 = *reinterpret_cast<const half8_t*>(pl);
           const half8_t l1 = *reinterpret_cast<const half8_t*>(pl + 8);
@@ -596,7 +601,7 @@ __device__ __forceinline__ void wide_tile_gemm(
         const half8_t lo = *reinterpret_cast<const half8_t*>(p);
         const half8_t hi = *reinterpret_cast<const half8_t*>(p + 8);
         b[j] = __builtin_bit_cast(half16_t, (half8_t[2]){lo, hi});
-        if constexpr (SPLIT || RESIDUAL) {
+        if constexpr (SPLIT || (RESIDUAL && (CROSS & 2))) {
           const half_t* pl = Bs_lo + (wn * WTN + j * 16 + r) * WIDE_LDS_STRIDE + kk;
           const half8_t l0 = *reinterpret_cast<const half8_t*>(pl);
           const half8_t l1 = *reinterpret_cast<const half8_t*>(pl + 8);
@@ -636,8 +641,12 @@ __device__ __forceinline__ void wide_tile_gemm(
               acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b[j], a[i], acc[i][j]);
             }
             if constexpr (RESIDUAL) {
-              cross[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b[j], a_lo[i], cross[i][j]);
-              cross[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b_lo[j], a[i], cross[i][j]);
+              if constexpr (CROSS & 1) {
+                cross[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b[j], a_lo[i], cross[i][j]);
+              }
+              if constexpr (CROSS & 2) {
+                cross[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b_lo[j], a[i], cross[i][j]);
+              }
             }
           }
         }
@@ -797,19 +806,19 @@ bool wide_bounded_tiles() {
   return bounded[device] > 0;
 }
 
-template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL, bool RESIDUAL>
-__global__ void q8_0_dense_wide_residual_kernel(const x_t* __restrict__ x,
-                                                const uint8_t* __restrict__ qweight,
-                                                float* __restrict__ out, int rows,
-                                                int in_features, int out_features);
-
 template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL>
 __global__ void q8_0_dense_wide_residual_kernel(const x_t* __restrict__ x,
                                                 const uint8_t* __restrict__ qweight,
                                                 float* __restrict__ out, int rows,
                                                 int in_features, int out_features);
 
-template <typename x_t, int BM, int BN, int WTM, int WTN>
+template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL, int CROSS>
+__global__ void q8_0_dense_wide_residual_kernel(const x_t* __restrict__ x,
+                                                const uint8_t* __restrict__ qweight,
+                                                float* __restrict__ out, int rows,
+                                                int in_features, int out_features);
+
+template <typename x_t, int BM, int BN, int WTM, int WTN, int CROSS>
 int wide_launch_residual(const void* x,
                          const void* qweight,
                          void* out,
@@ -827,13 +836,13 @@ int wide_launch_residual(const void* x,
   const dim3 block(WIDE_THREADS);
   // The bounded form on gfx1100 and on partial tiles, as wide_launch chooses.
   if (wide_bounded_tiles() || (rows % BN) != 0 || (out_features % BM) != 0) {
-    hipLaunchKernelGGL((q8_0_dense_wide_residual_kernel<x_t, BM, BN, WTM, WTN, true>),
+    hipLaunchKernelGGL((q8_0_dense_wide_residual_kernel<x_t, BM, BN, WTM, WTN, true, CROSS>),
                        grid, block, 0, stream, static_cast<const x_t*>(x),
                        static_cast<const uint8_t*>(qweight), static_cast<float*>(out),
                        static_cast<int>(rows), static_cast<int>(in_features),
                        static_cast<int>(out_features));
   } else {
-    hipLaunchKernelGGL((q8_0_dense_wide_residual_kernel<x_t, BM, BN, WTM, WTN, false>),
+    hipLaunchKernelGGL((q8_0_dense_wide_residual_kernel<x_t, BM, BN, WTM, WTN, false, CROSS>),
                        grid, block, 0, stream, static_cast<const x_t*>(x),
                        static_cast<const uint8_t*>(qweight), static_cast<float*>(out),
                        static_cast<int>(rows), static_cast<int>(in_features),
@@ -869,7 +878,7 @@ q8_0_dense_wide_kernel(const x_t* __restrict__ x,
 // threefold under the Inkling production gate, and this form runs at 1.2 to 2.2
 // times its time and 2 to 3.5 times under the exact kernel's (W7900, K2304 by
 // N3072, 1,024 rows: 580 us against 274 and 2,046).
-template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL>
+template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL, int CROSS>
 __global__ void __launch_bounds__(WIDE_THREADS, 1)
 q8_0_dense_wide_residual_kernel(const x_t* __restrict__ x,
                                 const uint8_t* __restrict__ qweight,
@@ -879,13 +888,13 @@ q8_0_dense_wide_residual_kernel(const x_t* __restrict__ x,
                                 const int out_features) {
   __shared__ __align__(16) half_t As[BM * WIDE_LDS_STRIDE];
   __shared__ __align__(16) half_t Bs[BN * WIDE_LDS_STRIDE];
-  __shared__ __align__(16) half_t As_lo[BM * WIDE_LDS_STRIDE];
-  __shared__ __align__(16) half_t Bs_lo[BN * WIDE_LDS_STRIDE];
+  __shared__ __align__(16) half_t As_lo[(CROSS & 1) ? BM * WIDE_LDS_STRIDE : 1];
+  __shared__ __align__(16) half_t Bs_lo[(CROSS & 2) ? BN * WIDE_LDS_STRIDE : 1];
   const int m0 = blockIdx.x * BM;
   const int t0 = blockIdx.y * BN;
   const size_t wrow_bytes =
       static_cast<size_t>(in_features / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES;
-  wide_tile_gemm<x_t, BM, BN, WTM, WTN, TAIL, 1, false, false, false, true>(
+  wide_tile_gemm<x_t, BM, BN, WTM, WTN, TAIL, 1, false, false, false, true, CROSS>(
       qweight + static_cast<size_t>(m0) * wrow_bytes, wrow_bytes,
       out_features - m0, x, in_features, out, out_features, rows, t0, m0, As, Bs,
       As_lo, Bs_lo);
@@ -1353,17 +1362,23 @@ HIPENGINE_DENSE_WIDE_EXPORT_SPLIT(
 
 // The residual form takes two LDS tiles per operand, which the 64 x 128 layout
 // holds in 55,296 bytes; the wider layouts would not.
-#define DENSE_WIDE_EXPORT_RESIDUAL(name, x_t, BM, BN, WTM, WTN)      \
+#define DENSE_WIDE_EXPORT_RESIDUAL(name, x_t, BM, BN, WTM, WTN, CROSS)               \
   extern "C" int name(const void* x, const void* qweight, void* out,           \
                       int64_t rows, int64_t in_features, int64_t out_features, \
                       int64_t threads, hipStream_t stream) {                   \
     (void)threads;                                                             \
-    return wide_launch_residual<x_t, BM, BN, WTM, WTN>(                        \
+    return wide_launch_residual<x_t, BM, BN, WTM, WTN, CROSS>(                  \
         x, qweight, out, rows, in_features, out_features, stream);             \
   }
 
 DENSE_WIDE_EXPORT_RESIDUAL(
-    hipengine_gguf_q8_0_dense_wide64x128_residual_f32_f32_out, float, 64, 128, 32, 32)
+    hipengine_gguf_q8_0_dense_wide64x128_residual_f32_f32_out, float, 64, 128, 32, 32, 3)
+// One residual product each: the weight residual by the activation high, or the
+// weight high by the activation residual.
+DENSE_WIDE_EXPORT_RESIDUAL(
+    hipengine_gguf_q8_0_dense_wide64x128_residual_w_f32_f32_out, float, 64, 128, 32, 32, 1)
+DENSE_WIDE_EXPORT_RESIDUAL(
+    hipengine_gguf_q8_0_dense_wide64x128_residual_x_f32_f32_out, float, 64, 128, 32, 32, 2)
 
 // ``x_t`` selects the activation ABI. The f32 exports convert during staging;
 // the f16in exports consume an activation already converted by

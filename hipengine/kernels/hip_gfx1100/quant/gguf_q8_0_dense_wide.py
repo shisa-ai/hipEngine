@@ -346,6 +346,12 @@ _VARIANTS = {
     "dense_wide64x128_residual_f32_f32_out": (
         "hipengine_gguf_q8_0_dense_wide64x128_residual_f32_f32_out"
     ),
+    # The residual form with one of its two residual products: the weight
+    # residual by the activation high. 2.1e-4 of the RMS against 2.9e-4 for the
+    # single product and 7.1e-6 for both, at 0.68 of the three-product time.
+    "dense_wide64x128_residual_w_f32_f32_out": (
+        "hipengine_gguf_q8_0_dense_wide64x128_residual_w_f32_f32_out"
+    ),
     "dense_wide256_bf16in_f32_f32_out": (
         "hipengine_gguf_q8_0_dense_wide256_bf16in_f32_f32_out"
     ),

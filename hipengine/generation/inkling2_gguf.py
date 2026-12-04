@@ -81,6 +81,9 @@ def _prefill_loop_defaults(width):
 DENSE_EXACT = "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out"
 DENSE_WIDE = "dense_wide64x128_f32_f32_out"
 DENSE_WIDE_RESIDUAL = "dense_wide64x128_residual_f32_f32_out"
+# The residual tile with its weight-residual product only. Registered for measurement; no profile
+# selects it, by the gate row in worklog/entries/20261126T212150.244045Z-lhl-inkling2-mini-2005b0.md.
+DENSE_WIDE_RESIDUAL_W = "dense_wide64x128_residual_w_f32_f32_out"
 NARROW_F32_VARIANT = "narrow_f32_f32_out"
 
 

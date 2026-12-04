@@ -36,8 +36,10 @@ _Q8_DECODE_MIN_OUTPUTS = 1024
 # 64 rows: 69, 71 and 107, 256 rows: 188, 128 and 175. K2304 by N384, 256 rows: 89, 99 and 165;
 # 575 rows: 160, 109 and 129 (worklog/entries/20261126T172532.740394Z-lhl-inkling2-mini-3ddb67.md
 # and worklog/entries/20261126T175737.613472Z-lhl-inkling2-mini-652e29.md).
-_WIDE_DENSE_MIN_ROWS = {"dense_wide64x128_f32_f32_out": 64, "dense_wide64x128_residual_f32_f32_out": 192}
-_WIDE_DENSE_NARROW_MIN_ROWS = {"dense_wide64x128_f32_f32_out": 384, "dense_wide64x128_residual_f32_f32_out": 512}
+_WIDE_DENSE_MIN_ROWS = {"dense_wide64x128_f32_f32_out": 64, "dense_wide64x128_residual_f32_f32_out": 192,
+                        "dense_wide64x128_residual_w_f32_f32_out": 192}
+_WIDE_DENSE_NARROW_MIN_ROWS = {"dense_wide64x128_f32_f32_out": 384, "dense_wide64x128_residual_f32_f32_out": 512,
+                               "dense_wide64x128_residual_w_f32_f32_out": 512}
 _WIDE_DENSE_WIDE_OUTPUTS = 1024
 # The grouped WMMA expert projection runs from this many token rows. Below it the FP32 tiles are
 # as fast or faster: a block of 192 rows puts about twelve routes on each of 128 experts.
