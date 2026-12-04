@@ -227,7 +227,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 
 | Source | Purpose |
 | --- | --- |
-| `quant/gguf_k_gemv.hip` | Raw Q5_K, Q6_K, and Q8_0 projections, including `linear / selected_grouped_row4_gemv_bf16_bf16_out` for grouped Q5_K/Q6_K expert rows, `linear / selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out` for four-column K512 expert down on gfx1151, with ordered DPP wave reductions (falls back to the four-column shuffle kernel, then to the one-column reuse kernel), `linear / selected_pack8_gemv_bf16_bf16_out` for exact singleton Qwen4 Q5_K/Q6_K expert down, and `linear / vocab_pack8_gemv_f32_f32_out` for the exact single-row Q6_K vocabulary projection. |
+| `quant/gguf_k_gemv.hip` | Raw Q5_K, Q6_K, and Q8_0 projections, including `linear / selected_grouped_row4_gemv_bf16_bf16_out` for grouped Q5_K/Q6_K expert rows, `linear / selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out` for four-column K512 expert down on gfx1151, with ordered DPP wave reductions (falls back to the four-column shuffle kernel, then to the one-column reuse kernel), `linear / selected_pack8_gemv_bf16_bf16_out` for exact singleton Qwen4 Q5_K/Q6_K expert down, `linear / selected_k2048_dpp_decode_bf16_bf16_out` for exact Q5_K singleton gate/up on gfx1151, and `linear / vocab_pack8_gemv_f32_f32_out` for the exact single-row Q6_K vocabulary projection. |
 | `quant/gguf_q3_k_gemv.hip` | Raw Q3_K selected-expert projections. |
 | `quant/gguf_q4_k_gemv.hip` | Raw Q4_K projections, including FP32 selected slices, eight-column tiles, wave-per-column tiles with the same 128-lane reduction order, and paired, activation, and residual composites. |
 | `quant/gguf_q4_k_moe_ffn_fused.hip` | Fused Q4_K selected-expert feed-forward chain. |

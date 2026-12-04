@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: fixed-length Q5_K gate/up raised 4K/128 decode from 31.58 to 32.51–32.52 tok/s (+2.9%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q5k-gate-decode.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: specialized Q5_K rounding repair raised 4K/128 prefill from 420 to 424 tok/s (about +1%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q5k-repair-native.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: ordered reductions in grouped Q5_K/Q6_K expert down raised 4K/128 prefill from 382 to 420 tok/s (about +10%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-expert-down-dpp.json).

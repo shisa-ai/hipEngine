@@ -40,6 +40,44 @@ def f32(bits):
     return (np.asarray(bits, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
 
 
+@pytest.mark.skipif(not _hip_available(), reason="HIP unavailable")
+def test_fixed_k2048_gate_decode_matches_generic_and_cpu():
+    raw = make_weights(3, 512, 2048)
+    x = bf16(np.random.default_rng(917).normal(0, 0.2, (1, 2048)))
+    selected = np.array([2, 0, 1, 0, 2, 2, -1, 256], dtype=np.int64)
+    sentinel = np.full((8, 512), 0x7FC1, np.uint16)
+    rt = get_hip_runtime()
+    allocations = []
+
+    def upload(host):
+        device = malloc(host.nbytes, runtime=rt)
+        allocations.append(device)
+        copy_host_to_device(device, host_array_ptr(host), runtime=rt)
+        return device
+
+    try:
+        dx, ds, dw = map(upload, (x, selected, raw))
+        outputs = []
+        for launch in (gemv.gguf_q5_k_selected_gemv_bf16_bf16_out,
+                       gemv.gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out):
+            dy = upload(sentinel)
+            launch(dx.ptr, ds.ptr, dw.ptr, dy.ptr, 1, 8, 256, 2048, 512, runtime=rt)
+            result = np.empty_like(sentinel)
+            copy_device_to_host(host_array_ptr(result), dy, runtime=rt)
+            outputs.append(result)
+        np.testing.assert_array_equal(*outputs)
+        np.testing.assert_array_equal(outputs[1][6:], sentinel[6:])
+        decoded = [dequantize_gguf_data(w, GGMLQuantizationType.Q5_K) for w in raw]
+        want = np.stack([decoded[i].astype(np.float64) @ f32(x[0]) for i in selected[:6]])
+        got = f32(outputs[1][:6])
+        np.testing.assert_allclose(got, want, rtol=0.005, atol=0.005)
+        assert np.array_equal(got.argmax(-1), want.argmax(-1))
+    finally:
+        rt.device_synchronize()
+        for device in reversed(allocations):
+            free(device, runtime=rt)
+
+
 def test_grouped_row4_registry_keeps_strict_parent():
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
     from hipengine.kernels.registry import resolve

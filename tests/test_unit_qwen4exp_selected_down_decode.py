@@ -41,6 +41,21 @@ def test_selected_pack8_decode_scope(monkeypatch, quant, overrides):
     assert runner._qwen4_exp_selected_down_decode_variant(**args) == PARENT
 
 
+@pytest.mark.parametrize("overrides", [
+    {}, {"rows": 2}, {"selected_rows": 16}, {"in_features": 512},
+    {"out_features": 2048}, {"experts": 512}, {"quant": "gguf_q6_k"},
+])
+def test_q5k_gate_decode_geometry_and_fallback(monkeypatch, overrides):
+    monkeypatch.setattr(runner, "is_registered", lambda key: key.quant == "gguf_q5_k")
+    args = dict(backend="test", quant="gguf_q5_k", rows=1, selected_rows=8,
+                in_features=2048, out_features=512, experts=256)
+    assert runner._qwen4_exp_selected_gate_decode_variant(**(args | overrides)) == (
+        PARENT if overrides else "selected_k2048_dpp_decode_bf16_bf16_out"
+    )
+    monkeypatch.setattr(runner, "is_registered", lambda key: False)
+    assert runner._qwen4_exp_selected_gate_decode_variant(**args) == PARENT
+
+
 def test_moe_graph_key_includes_pack8_choice():
     keys = []
     scratch = SimpleNamespace(closed=False, runtime=object(),

@@ -32,6 +32,8 @@ The [exact Q6_K output head](results/2026-12-04-gfx1151-qwen4-q6-head.json) rais
 
 [Specialized Q5_K rounding repair](results/2026-12-04-gfx1151-qwen4-q5k-repair-native.json) raised matched 4K/128 prefill from **420 to 424 tok/s** on two prompts with identical greedy outputs. Decode remained around **31.6 tok/s**.
 
+[Fixed-length Q5_K gate/up](results/2026-12-04-gfx1151-qwen4-q5k-gate-decode.json) raised matched decode from **31.58 to 32.51–32.52 tok/s** on two 4K/128 prompts, with identical greedy outputs. Prefill stayed around **424 tok/s**.
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.

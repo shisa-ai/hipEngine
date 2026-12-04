@@ -7284,6 +7284,18 @@ def _qwen4_exp_selected_gemv_variant(quant_key: str) -> str:
     return "selected_gemv_bf16_bf16_out"
 
 
+def _qwen4_exp_selected_gate_decode_variant(
+    *, backend: str, quant: str, rows: int, selected_rows: int,
+    in_features: int, out_features: int, experts: int,
+) -> str:
+    """Use the exact fixed-K leaf for the supported singleton gate/up shape."""
+    variant = "selected_k2048_dpp_decode_bf16_bf16_out"
+    if ((rows, selected_rows, in_features, out_features, experts) == (1, 8, 2048, 512, 256)
+            and is_registered(KernelKey(backend, "linear", quant, variant))):
+        return variant
+    return _qwen4_exp_selected_gemv_variant(quant)
+
+
 def _qwen4_exp_selected_down_decode_variant(
     *, backend: str, quant: str, rows: int, in_features: int,
     out_features: int, experts: int, published: frozenset[str],
@@ -8646,14 +8658,16 @@ def run_qwen4_exp_moe(
                         stream=stream, runtime=active_runtime,
                     )
             else:
-                selected_projection(
-                    "expert_gate", scratch.hidden_bf16.ptr, scratch.expert_gate.ptr,
-                    rows, compact, hidden, ffn,
-                )
-                selected_projection(
-                    "expert_up", scratch.hidden_bf16.ptr, scratch.expert_up.ptr,
-                    rows, compact, hidden, ffn,
-                )
+                for slot, output in (("expert_gate", scratch.expert_gate),
+                                     ("expert_up", scratch.expert_up)):
+                    selected_projection(
+                        slot, scratch.hidden_bf16.ptr, output.ptr, rows, compact, hidden, ffn,
+                        variant=_qwen4_exp_selected_gate_decode_variant(
+                            backend=backend, quant=weights[slot].spec.quant_key,
+                            rows=rows, selected_rows=compact, in_features=hidden,
+                            out_features=ffn, experts=experts,
+                        ),
+                    )
         if not fused_silu and not use_dp4a:
             silu_mul_separate_out_bf16(
                 scratch.expert_gate.ptr,

@@ -793,6 +793,9 @@ gguf_q5_k_pair_wave32x2_swar_pair_fixed_meta_gemv_decode_bf16_f32_out = (
     )
 )
 gguf_q5_k_selected_gemv_bf16_bf16_out = _make_selected_wrapper("gguf_q5_k", _symbol("gguf_q5_k", "selected_gemv_bf16_bf16_out"))
+gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out = _make_selected_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", "selected_k2048_dpp_decode_bf16_bf16_out"),
+)
 gguf_q5_k_selected_silu_gemv_bf16_bf16_out = _make_selected_silu_wrapper(
     "gguf_q5_k", _symbol("gguf_q5_k", "selected_silu_gemv_bf16_bf16_out")
 )

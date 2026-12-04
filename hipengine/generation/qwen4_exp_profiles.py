@@ -630,6 +630,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-selected-down-decode.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
+        _selection("linear", "qwen4exp_c1_q5k_gate_up_k2048",
+                   "selected_k2048_dpp_decode_bf16_bf16_out", "selected_gemv_bf16_bf16_out",
+                   "gguf_q5_k", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q5k-gate-decode.json"),
         _selection("gdn_recurrence_norm_gate", _QWEN4_GDN_NARROW_SCOPE, _GDN_NARROW_VARIANT,
                    "qwen4exp_sigmoid_strict_prefill", "f32_state",
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-gdn-register.json"),

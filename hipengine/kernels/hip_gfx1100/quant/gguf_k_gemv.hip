@@ -1608,7 +1608,7 @@ __global__ void gguf_q6_k_prefill_out_coltile_rowbatch_dpp_wave_reduction_full_g
   }
 }
 
-template <typename scalar_t, typename out_t, int qtype>
+template <typename scalar_t, typename out_t, int qtype, bool fixed = false>
 __launch_bounds__(256, 2)
 __global__ void gguf_k_selected_prefill_out_kernel(
     const scalar_t* __restrict__ x,
@@ -1643,7 +1643,7 @@ __global__ void gguf_k_selected_prefill_out_kernel(
       x + static_cast<int64_t>(x_row) * in_features;
 
   float acc = 0.0f;
-  for (int k = threadIdx.x; k < in_features; k += blockDim.x) {
+  const auto accumulate = [&](int k) {
     const float xv = scalar_to_float<scalar_t>(x_row_ptr[k]);
     float wv;
     if constexpr (qtype == 8) {
@@ -1654,8 +1654,26 @@ __global__ void gguf_k_selected_prefill_out_kernel(
       wv = q6_k_weight(weight_row, k);
     }
     acc += xv * wv;
+  };
+  float total = 0.0f;
+  if constexpr (fixed) {
+    // The decode launcher fixes K2048 and 128 threads. Preserve each
+    // lane's accumulation, the lane-zero tree, and the serial wave sum.
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) accumulate(threadIdx.x + 128 * i);
+    float wave_acc[1][1] = {{acc}};
+    h7c_reduce_wave_accumulators_dpp<1, 1>(wave_acc);
+    __shared__ float wave_sums[4];
+    if ((threadIdx.x & 31) == 0) wave_sums[threadIdx.x >> 5] = wave_acc[0][0];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int wave = 0; wave < 4; ++wave) total += wave_sums[wave];
+    }
+  } else {
+    for (int k = threadIdx.x; k < in_features; k += blockDim.x) accumulate(k);
+    total = reduce_block_sum(acc);
   }
-  const float total = reduce_block_sum(acc);
   if (threadIdx.x == 0) {
     store_output<out_t>(out, static_cast<int64_t>(row) * out_features + out_col, total);
   }
@@ -5864,6 +5882,19 @@ extern "C" int hipengine_gguf_q8_0_head_fourrows_f32(
   const dim3 grid(out_features / 8, heads, tokens / 4);
   gguf_q8_0_head_fourrows_f32_kernel<<<grid, 128, 0, stream>>>(
       x, qweight, out, static_cast<int>(heads), static_cast<int>(in_features), static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out(
+    const uint16_t* x, const int64_t* selected, const uint8_t* qweight, uint16_t* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !selected || !qweight || !out || x_rows != 1 || rows != 8 ||
+      experts != 256 || in_features != 2048 || out_features != 512 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL((gguf_k_selected_prefill_out_kernel<uint16_t, uint16_t, 5, true>),
+      dim3(512, 8), dim3(128), 0, stream, x, selected, qweight, out, 1, 8, 256, 2048, 512);
   return static_cast<int>(hipGetLastError());
 }
 
