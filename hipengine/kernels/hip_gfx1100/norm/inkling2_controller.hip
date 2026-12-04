@@ -139,7 +139,7 @@ __global__ void inkling2_controller_blend_norm_direct(const float* x0, const flo
 
 // ---- the projections of one row, fused ----
 
-constexpr int kGateChannels = 128;   // output values per block of the forget and gain kernel
+constexpr int kGateChannels = 8;     // output values per block of the forget and gain kernel
 
 // Gate values of one row: gate[r] = w_down[r] . [rms(x) | rms(message)]. Block r of controller c forms the
 // two norms with the tree of controller_input_row, so the normalized pair is never written, and its dot
