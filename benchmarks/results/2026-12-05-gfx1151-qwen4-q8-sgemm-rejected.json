@@ -1,0 +1,696 @@
+{
+  "schema": 1,
+  "status": "rejected",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "Radeon 8060S (gfx1151)",
+  "reason": "FP32 rocBLAS is slower on all 12 measured configurations, even with the expanded weights already resident.",
+  "command": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_sgemm_screen.py",
+  "script_sha256": "32e0ec5b96850587c35aa2b83754136aaf0bfa6ff870644e882f4f0194f5d32b",
+  "protocol": "Six native shapes, 512 and 4096 rows, two resident matrices per shape, 7 interleaved HIP event samples per arm. Compare FP32 SGEMM with and without charging Q8 expansion against the selected strict kernel. Relative L2 is against the strict projection, not end-to-end quality.",
+  "ranges": {
+    "sgemm_expand_latency_ratio": [
+      1.2336605207200817,
+      3.1098665321343235
+    ],
+    "sgemm_resident_latency_ratio": [
+      1.1429076276503298,
+      2.833517050792744
+    ],
+    "relative_l2_max": 1.6732959693399607e-06
+  },
+  "screen": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "7b33db25ce3a9fe0cd5ca7e879dc88825b79a1a2",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "fb02cfd38b07e9da826b421009af53036c2db3171da31d42a35984bf361dd73c",
+    "probe_sha256": "2231e9b4ce6b4ceb7c946a2833a4313a72a0ec77db3e8a17122bd3541bfbad63",
+    "samples": [
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 8192,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "median_ms": {
+          "parent": 3.9066104888916016,
+          "sgemm_expand": 7.465828895568848,
+          "sgemm_resident": 6.8696699142456055
+        },
+        "timings_ms": {
+          "parent": [
+            4.075247287750244,
+            3.956744909286499,
+            3.9106974601745605,
+            3.9066104888916016,
+            3.893686056137085,
+            3.847679376602173,
+            3.832411527633667
+          ],
+          "sgemm_expand": [
+            7.676149845123291,
+            7.640077590942383,
+            7.149274826049805,
+            7.5814056396484375,
+            7.147952079772949,
+            7.464906692504883,
+            7.465828895568848
+          ],
+          "sgemm_resident": [
+            7.045967102050781,
+            6.786553859710693,
+            6.840896129608154,
+            7.313723087310791,
+            6.8696699142456055,
+            6.788498401641846,
+            7.155346393585205
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.attn_qkv",
+            "max_abs": 3.4570693969726562e-06,
+            "relative_l2": 8.138860607687093e-07,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.attn_q",
+            "max_abs": 4.5299530029296875e-06,
+            "relative_l2": 8.118216783259413e-07,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 4096,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "median_ms": {
+          "sgemm_resident": 3.863950490951538,
+          "sgemm_expand": 3.6042439937591553,
+          "parent": 1.835985541343689
+        },
+        "timings_ms": {
+          "sgemm_resident": [
+            3.9587490558624268,
+            4.238112926483154,
+            3.427952527999878,
+            3.868799924850464,
+            3.4677069187164307,
+            3.4493324756622314,
+            3.863950490951538
+          ],
+          "sgemm_expand": [
+            3.842621088027954,
+            3.9114999771118164,
+            3.6042439937591553,
+            3.5965490341186523,
+            3.5991134643554688,
+            4.005496025085449,
+            3.5840249061584473
+          ],
+          "parent": [
+            1.896223545074463,
+            1.835985541343689,
+            1.779078483581543,
+            2.0759356021881104,
+            1.7709829807281494,
+            1.8016610145568848,
+            2.129936933517456
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.attn_gate",
+            "max_abs": 4.172325134277344e-06,
+            "relative_l2": 8.145966035044694e-07,
+            "exact": false
+          },
+          {
+            "slot": "layers.26.attn_gate",
+            "max_abs": 3.933906555175781e-06,
+            "relative_l2": 8.153213002515258e-07,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 512,
+        "k": 4096,
+        "n": 2048,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "median_ms": {
+          "sgemm_resident": 3.5336315631866455,
+          "parent": 1.300560474395752,
+          "sgemm_expand": 4.044569492340088
+        },
+        "timings_ms": {
+          "sgemm_resident": [
+            3.3105320930480957,
+            3.925926923751831,
+            3.5336315631866455,
+            4.0077009201049805,
+            3.499647378921509,
+            3.46089506149292,
+            3.96584153175354
+          ],
+          "parent": [
+            1.3235135078430176,
+            1.2837690114974976,
+            1.300560474395752,
+            1.3131239414215088,
+            1.296854019165039,
+            1.295290470123291,
+            1.306210994720459
+          ],
+          "sgemm_expand": [
+            4.111595630645752,
+            3.682129383087158,
+            4.107668399810791,
+            3.718878984451294,
+            4.083463191986084,
+            3.675558090209961,
+            4.044569492340088
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.ssm_out",
+            "max_abs": 5.7220458984375e-06,
+            "relative_l2": 1.1152553724969039e-06,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.attn_output",
+            "max_abs": 1.0848045349121094e-05,
+            "relative_l2": 1.1336618399582221e-06,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 512,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "median_ms": {
+          "sgemm_expand": 0.463529497385025,
+          "sgemm_resident": 0.44842100143432617,
+          "parent": 0.21486300230026245
+        },
+        "timings_ms": {
+          "sgemm_expand": [
+            0.41744348406791687,
+            0.4192264974117279,
+            0.4675774872303009,
+            0.4658139944076538,
+            0.46859949827194214,
+            0.4561760127544403,
+            0.463529497385025
+          ],
+          "sgemm_resident": [
+            0.4040985107421875,
+            0.4142169952392578,
+            0.4334535002708435,
+            0.44842100143432617,
+            0.44864198565483093,
+            0.4504055082798004,
+            0.4523085057735443
+          ],
+          "parent": [
+            0.19717000424861908,
+            0.20253999531269073,
+            0.203962504863739,
+            0.21700699627399445,
+            0.2176084965467453,
+            0.21486300230026245,
+            0.21494349837303162
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.shared_gate",
+            "max_abs": 2.205371856689453e-06,
+            "relative_l2": 7.840699822736497e-07,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.shared_gate",
+            "max_abs": 2.2649765014648438e-06,
+            "relative_l2": 7.793464646965731e-07,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 512,
+        "k": 512,
+        "n": 2048,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "median_ms": {
+          "sgemm_resident": 0.4560754895210266,
+          "parent": 0.35228100419044495,
+          "sgemm_expand": 0.46966150403022766
+        },
+        "timings_ms": {
+          "sgemm_resident": [
+            0.8452460169792175,
+            0.4453760087490082,
+            0.4355374872684479,
+            0.44984400272369385,
+            0.4560754895210266,
+            0.45737800002098083,
+            0.46735700964927673
+          ],
+          "parent": [
+            0.33091551065444946,
+            0.3324640095233917,
+            0.3474319875240326,
+            0.35228100419044495,
+            0.3580720126628876,
+            0.361939013004303,
+            0.3653255105018616
+          ],
+          "sgemm_expand": [
+            0.42514801025390625,
+            0.4452354907989502,
+            0.4531305134296417,
+            0.4703429937362671,
+            0.4740295112133026,
+            0.46966150403022766,
+            0.48148348927497864
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.shared_down",
+            "max_abs": 1.1920928955078125e-06,
+            "relative_l2": 4.0800975398269657e-07,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.shared_down",
+            "max_abs": 1.5497207641601562e-06,
+            "relative_l2": 4.1157244368150714e-07,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 512,
+        "k": 8192,
+        "n": 256,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "median_ms": {
+          "parent": 0.3463900089263916,
+          "sgemm_expand": 0.9654514789581299,
+          "sgemm_resident": 0.9815019965171814
+        },
+        "timings_ms": {
+          "parent": [
+            0.3463900089263916,
+            0.3422420024871826,
+            0.35642901062965393,
+            0.3363510072231293,
+            0.34087949991226196,
+            0.3591339886188507,
+            0.35408449172973633
+          ],
+          "sgemm_expand": [
+            0.9393224716186523,
+            0.9654514789581299,
+            1.0029419660568237,
+            0.9591799974441528,
+            0.9628264904022217,
+            0.9701005220413208,
+            0.9887754917144775
+          ],
+          "sgemm_resident": [
+            0.9717234969139099,
+            0.9145560264587402,
+            1.0235810279846191,
+            0.9960290193557739,
+            0.9672755002975464,
+            1.0262655019760132,
+            0.9815019965171814
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.hc_attn_down",
+            "max_abs": 1.6689300537109375e-05,
+            "relative_l2": 1.581198489475355e-06,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.hc_attn_down",
+            "max_abs": 2.193450927734375e-05,
+            "relative_l2": 1.6732959693399607e-06,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 8192,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out",
+        "median_ms": {
+          "sgemm_expand": 52.23081588745117,
+          "sgemm_resident": 52.553035736083984,
+          "parent": 30.158794403076172
+        },
+        "timings_ms": {
+          "sgemm_expand": [
+            53.97629165649414,
+            54.22854232788086,
+            53.20540237426758,
+            52.23081588745117,
+            51.77117156982422,
+            51.645015716552734,
+            51.2025032043457
+          ],
+          "sgemm_resident": [
+            53.524940490722656,
+            53.41463088989258,
+            52.88041687011719,
+            52.47284698486328,
+            52.0037727355957,
+            52.553035736083984,
+            50.875633239746094
+          ],
+          "parent": [
+            31.382295608520508,
+            31.212976455688477,
+            30.75653648376465,
+            30.158794403076172,
+            29.66883659362793,
+            29.689895629882812,
+            29.619098663330078
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.attn_qkv",
+            "max_abs": 4.76837158203125e-06,
+            "relative_l2": 8.138496241372195e-07,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.attn_q",
+            "max_abs": 6.4373016357421875e-06,
+            "relative_l2": 8.117875722746248e-07,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 4096,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "median_ms": {
+          "sgemm_expand": 27.194353103637695,
+          "parent": 15.86033821105957,
+          "sgemm_resident": 26.880704879760742
+        },
+        "timings_ms": {
+          "sgemm_expand": [
+            27.020727157592773,
+            27.7086181640625,
+            27.550241470336914,
+            27.29974937438965,
+            27.194353103637695,
+            26.82870864868164,
+            26.64204216003418
+          ],
+          "parent": [
+            16.214679718017578,
+            16.997236251831055,
+            16.09861183166504,
+            15.86033821105957,
+            15.803356170654297,
+            15.61910629272461,
+            15.363546371459961
+          ],
+          "sgemm_resident": [
+            27.298664093017578,
+            26.969932556152344,
+            26.99761962890625,
+            26.879682540893555,
+            26.668691635131836,
+            26.880704879760742,
+            26.519838333129883
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.attn_gate",
+            "max_abs": 5.9604644775390625e-06,
+            "relative_l2": 8.13566828128387e-07,
+            "exact": false
+          },
+          {
+            "slot": "layers.26.attn_gate",
+            "max_abs": 3.4570693969726562e-06,
+            "relative_l2": 8.15778207652329e-07,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 4096,
+        "k": 4096,
+        "n": 2048,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "median_ms": {
+          "sgemm_resident": 27.480791091918945,
+          "sgemm_expand": 27.566911697387695,
+          "parent": 12.683351516723633
+        },
+        "timings_ms": {
+          "sgemm_resident": [
+            27.5634822845459,
+            27.997920989990234,
+            27.480791091918945,
+            27.70693588256836,
+            27.25703239440918,
+            27.30046272277832,
+            27.261388778686523
+          ],
+          "sgemm_expand": [
+            27.507312774658203,
+            27.723386764526367,
+            27.944561004638672,
+            27.41594886779785,
+            27.726852416992188,
+            27.566911697387695,
+            26.994680404663086
+          ],
+          "parent": [
+            12.828780174255371,
+            12.683351516723633,
+            12.577903747558594,
+            12.889849662780762,
+            12.375444412231445,
+            13.183985710144043,
+            11.954434394836426
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.ssm_out",
+            "max_abs": 6.079673767089844e-06,
+            "relative_l2": 1.1134226269859937e-06,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.attn_output",
+            "max_abs": 1.0728836059570312e-05,
+            "relative_l2": 1.1326942512823734e-06,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 512,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "median_ms": {
+          "sgemm_resident": 3.7130885124206543,
+          "parent": 1.7653529644012451,
+          "sgemm_expand": 3.438673496246338
+        },
+        "timings_ms": {
+          "sgemm_resident": [
+            3.6041533946990967,
+            3.4027204513549805,
+            3.7313830852508545,
+            3.7130885124206543,
+            3.72867751121521,
+            3.8130760192871094,
+            3.4248270988464355
+          ],
+          "parent": [
+            1.7443485260009766,
+            1.7724864482879639,
+            1.7653529644012451,
+            1.7718249559402466,
+            1.7631690502166748,
+            2.011995553970337,
+            1.7609449625015259
+          ],
+          "sgemm_expand": [
+            3.7291834354400635,
+            3.413806915283203,
+            3.445265531539917,
+            3.437711477279663,
+            3.45027494430542,
+            3.438673496246338,
+            3.4203989505767822
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.shared_gate",
+            "max_abs": 2.0265579223632812e-06,
+            "relative_l2": 7.845654295124405e-07,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.shared_gate",
+            "max_abs": 3.4570693969726562e-06,
+            "relative_l2": 7.814222726665321e-07,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 4096,
+        "k": 512,
+        "n": 2048,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+        "median_ms": {
+          "sgemm_expand": 3.622978925704956,
+          "parent": 2.9367713928222656,
+          "sgemm_resident": 3.3564584255218506
+        },
+        "timings_ms": {
+          "sgemm_expand": [
+            3.7495570182800293,
+            3.622978925704956,
+            3.627687454223633,
+            3.360687017440796,
+            3.3611273765563965,
+            3.623319387435913,
+            3.3627710342407227
+          ],
+          "parent": [
+            2.9352235794067383,
+            2.9288763999938965,
+            2.930619955062866,
+            2.9739809036254883,
+            2.945167064666748,
+            2.9367713928222656,
+            2.9467899799346924
+          ],
+          "sgemm_resident": [
+            3.6321115493774414,
+            3.3339715003967285,
+            3.332714557647705,
+            3.3564584255218506,
+            3.628349542617798,
+            3.6232190132141113,
+            3.3505280017852783
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.shared_down",
+            "max_abs": 1.8328428268432617e-06,
+            "relative_l2": 4.072528838605649e-07,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.shared_down",
+            "max_abs": 1.5497207641601562e-06,
+            "relative_l2": 4.1169090536641306e-07,
+            "exact": false
+          }
+        ]
+      },
+      {
+        "rows": 4096,
+        "k": 8192,
+        "n": 256,
+        "strict_variant": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "median_ms": {
+          "sgemm_expand": 7.584473133087158,
+          "sgemm_resident": 7.31290340423584,
+          "parent": 3.448331594467163
+        },
+        "timings_ms": {
+          "sgemm_expand": [
+            7.157251358032227,
+            7.835304260253906,
+            7.336207389831543,
+            7.701212406158447,
+            7.280923843383789,
+            7.645027160644531,
+            7.584473133087158
+          ],
+          "sgemm_resident": [
+            7.201314449310303,
+            7.856423854827881,
+            7.31290340423584,
+            7.274652004241943,
+            7.4493794441223145,
+            7.3677263259887695,
+            7.235097408294678
+          ],
+          "parent": [
+            3.475552558898926,
+            3.448331594467163,
+            3.4140069484710693,
+            3.7939200401306152,
+            3.3766565322875977,
+            3.7796530723571777,
+            3.402745485305786
+          ]
+        },
+        "errors": [
+          {
+            "slot": "layers.0.hc_attn_down",
+            "max_abs": 2.3365020751953125e-05,
+            "relative_l2": 1.5879189732004306e-06,
+            "exact": false
+          },
+          {
+            "slot": "layers.27.hc_attn_down",
+            "max_abs": 3.0994415283203125e-05,
+            "relative_l2": 1.6704660765753943e-06,
+            "exact": false
+          }
+        ]
+      }
+    ],
+    "rocblas": "5.6.0.8d1ae90e",
+    "scratch_bytes": 469762048
+  }
+}
