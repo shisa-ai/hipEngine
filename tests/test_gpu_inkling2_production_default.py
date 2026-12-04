@@ -168,3 +168,29 @@ def test_the_production_decode_runs_the_controllers_through_the_fused_projection
         assert not controllers.intersection(products)
     finally:
         llm.close()
+
+
+def test_the_production_decode_takes_the_ffn_residual_in_the_output_convolution(route_environment):
+    """Every visit of a decode step adds its FFN residual inside the output convolution's launch."""
+    model = _skip_unless_runnable()
+    llm = _open(model)
+    try:
+        if not _shipped(llm):
+            pytest.skip("the convolution with its residual is selected on gfx1100 and gfx1151")
+        model = llm._get_text_generator().model
+        factory = model.convolution_factory
+        launches = []
+
+        def counting():
+            convolution = factory()
+            fused = convolution.launch_residual
+            if fused is not None:
+                convolution.launch_residual = lambda *a, **k: (launches.append(1), fused(*a, **k))[1]
+            return convolution
+
+        model.convolution_factory = counting
+        assert len(_generate(llm, tokens=8)) == 8
+        # Forty-eight visits a token; the eager steps and the capture each launch once per visit.
+        assert len(launches) >= 2 * 48
+    finally:
+        llm.close()

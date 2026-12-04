@@ -81,6 +81,27 @@ def launch_short_conv_dynamic(history, x, fixed, dynamic, heads, dim, width, row
         raise HipError(status, "Inkling 2 projected dynamic convolution failed")
 
 
+@lru_cache(maxsize=2)
+def _residual_symbol(target_arch):
+    launch = _build(target_arch).hipengine_inkling2_short_conv_residual
+    launch.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p]
+    launch.restype = ctypes.c_int
+    return launch
+
+
+def launch_short_conv_residual(history, x, taps, residual, out, channels, width, scale, *, stream=None,
+                               target_arch=None):
+    """Convolve one row and add the residual that follows it: `out = residual + (x + conv) * scale`.
+
+    The bits of `launch_short_conv` followed by `launch_row_add`, in one launch. `out` may be `x` or
+    `residual`; the history is what the convolution alone leaves.
+    """
+    status = _residual_symbol(target_arch)(history, x, taps, residual, out, channels, width, scale,
+                                           capture_stream() if stream is None else stream)
+    if status != HIP_SUCCESS:
+        raise HipError(status, "Inkling 2 short convolution with its residual failed")
+
+
 @lru_cache(maxsize=4)
 def _serial_symbol(kind, target_arch):
     """The serial kernels, kept as the reference for tests and measurements."""
@@ -98,3 +119,4 @@ for _backend in ("hip_gfx1100", "hip_gfx1151"):
     register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "default"), launch_short_conv)
     register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "block"), launch_short_conv_block)
     register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "projected_dynamic"), launch_short_conv_dynamic)
+    register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "residual"), launch_short_conv_residual)

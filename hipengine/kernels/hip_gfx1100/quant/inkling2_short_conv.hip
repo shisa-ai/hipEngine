@@ -213,3 +213,37 @@ extern "C" int hipengine_inkling2_short_conv(float* history, const float* input,
                        history, input, taps, output, channels, width, scale);
     return hipGetLastError();
 }
+
+// One row with the residual add that follows the convolution: out = res + (input + conv) * scale.
+// The convolution is the text of `inkling2_short_conv` under the same options, so it contracts the
+// same way. The last line alone is kept from contracting: its add, scale and residual round one at
+// a time, as `inkling2_short_conv` and then `inkling2_row_add` round them, so the result is the two
+// kernels' bit for bit. On this toolchain the `__fadd_rn` and `__fmul_rn` intrinsics still contract
+// into one multiply-add, hence the pragma. `out` may be `input` or `res`: a channel is read before
+// it is written and never again.
+__global__ void inkling2_short_conv_residual(float* history, const float* input, const float* taps,
+                                             const float* residual, float* output, int channels, int width,
+                                             float scale) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    float* h = history + size_t(ch) * width;
+    const float* w = taps + size_t(ch) * width;
+    for (int i = width - 1; i > 0; --i) h[i] = h[i - 1];
+    h[0] = input[ch];
+    float sum = 0.0f;
+    for (int i = 0; i < width; ++i) sum += h[i] * w[i];
+    {
+#pragma clang fp contract(off)
+        output[ch] = residual[ch] + (input[ch] + sum) * scale;
+    }
+}
+
+extern "C" int hipengine_inkling2_short_conv_residual(float* history, const float* input, const float* taps,
+                                                      const float* residual, float* output, int channels,
+                                                      int width, float scale, hipStream_t stream) {
+    if (!history || !input || !taps || !residual || !output || channels <= 0 || width <= 0)
+        return hipErrorInvalidValue;
+    hipLaunchKernelGGL(inkling2_short_conv_residual, dim3((channels - 1) / 128 + 1), dim3(128), 0, stream,
+                       history, input, taps, residual, output, channels, width, scale);
+    return hipGetLastError();
+}

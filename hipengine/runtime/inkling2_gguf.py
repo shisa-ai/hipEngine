@@ -675,9 +675,17 @@ class Inkling2GGUFText(Inkling2TextReference):
                         at("attention"), (chain,), ((tensors[f"layers.{layer}.mlp_norm.weight"].name,
                                                      w.dense(f"layers.{layer}.mlp_norm.weight")),), eps,
                         [at("read")], [at("messages") + 3 * row], rows=rows, width=hidden)
-                transform = partial(session.convolution.apply_static, visit.state_slot, "mlp_sconv",
-                                    w.dense(f"layers.{layer}.mlp_sconv.weight")[:, 0, ::-1],
-                                    position=session.position)
+                taps = w.dense(f"layers.{layer}.mlp_sconv.weight")[:, 0, ::-1]
+                # One row: the output convolution takes the step's residual add in its launch and
+                # writes h itself; the input at `ptr` is left as it was.
+                convolution = session.convolution
+                conv_residual = (rows == 1 and getattr(convolution, "launch_residual", None) is not None)
+                if conv_residual:
+                    transform = partial(convolution.apply_static_residual, visit.state_slot, "mlp_sconv", taps,
+                                        residual=a, out=at("h"), position=session.position)
+                else:
+                    transform = partial(convolution.apply_static, visit.state_slot, "mlp_sconv", taps,
+                                        position=session.position)
                 if (rows == 1 and getattr(projection, "device_routes_supported", lambda v: False)(visit)):
                     logits_ptr, _ = projection.project_router_logits_ptr(
                         tensors[f"layers.{layer}.mlp.gate.weight"].name, rows, normalized)
@@ -699,7 +707,8 @@ class Inkling2GGUFText(Inkling2TextReference):
                     routed = self.feed_forward(visit, normed[0] if rows == 1 else normed,
                                                transform_output=transform)
                     projection.upload(at("m"), np.ascontiguousarray(routed, dtype=np.float32))
-                row_add(a, at("m"), at("h"), rows, hidden)
+                if not conv_residual:
+                    row_add(a, at("m"), at("h"), rows, hidden)
             if recording is not None:
                 recording["count"] = count
                 recording["base"] = base

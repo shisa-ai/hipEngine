@@ -47,11 +47,13 @@ class Inkling2DeviceConvolutionTaps:
 
 class Inkling2DeviceConvolution:
     def __init__(self, *, runtime, launch, channels, width, launch_block=None, launch_dynamic=None,
-                 tap_cache=None):
+                 launch_residual=None, tap_cache=None):
         if channels <= 0 or width <= 0:
             raise ValueError("Inkling 2 convolution geometry must be positive")
         self.rt, self.launch, self.launch_block = runtime, launch, launch_block
         self.launch_dynamic = launch_dynamic
+        # Convolves one row and adds the residual that follows it, into an output of its own.
+        self.launch_residual = launch_residual
         self.channels, self.width = channels, width
         self.histories = {}
         self._block_scratch = None
@@ -225,6 +227,23 @@ class Inkling2DeviceConvolution:
                             out=None if out is None else out.ptr)
         if out is not None:
             self._copy_back(ptr, out.ptr, rows * channels * 4)
+
+    def apply_static_residual(self, visit, name, taps, ptr, shape, *, residual, out, position=0, undo=None):
+        """Convolve one device row and add `residual` after it, into `out`, in one launch.
+
+        The bits of `apply_static` over `ptr` followed by the residual add. The row at `ptr` is
+        left as it was; the history is what the convolution alone leaves.
+        """
+        rows = 1 if len(shape) == 1 else (shape[0] if len(shape) == 2 else 0)
+        if rows != 1 or not all(shape):
+            raise ValueError("Inkling 2 short convolution with its residual takes one nonempty row")
+        if self.launch_residual is None:
+            raise RuntimeError("Inkling 2 short convolution with its residual kernel is unavailable")
+        channels = shape[-1]
+        history = self._history(visit, name, (channels,), taps)
+        self._snapshot(history, position, undo)
+        self.launch_residual(history.ptr, ptr, self._static_tap_ptr(visit, name, taps), residual, out,
+                             channels, self.width, self._scale(False))
 
     def apply_static(self, visit, name, taps, ptr, shape, *, position=0, undo=None):
         """Convolve a device buffer in place using immutable taps for this visit."""

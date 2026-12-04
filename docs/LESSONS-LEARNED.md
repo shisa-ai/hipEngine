@@ -1175,6 +1175,21 @@ it into speed rows unless the current path still needs it.
 
 ---
 
+### Floating-point contraction follows the source text, not the intrinsic name
+
+A kernel that must reproduce another kernel's arithmetic one operation at a time needs two things on
+the W7900 stack (HIP 7.2, clang 22): the same contraction state for the part it shares, and an
+explicit block for the part that must not contract. In a HIP kernel here `__fadd_rn` and `__fmul_rn`
+still contracted into one multiply-add, and a file-scope `#pragma clang fp contract(off)` also
+switched off contraction for a convolution sum the new kernel shared with the plain one, which gave
+1 to 2 ulps on a fifth of the channels. What held the bits: the shared loop under the same options,
+then a compound statement that opens with `#pragma clang fp contract(off)`; the pragma is accepted
+only at file scope or at the start of a compound statement. A bit-for-bit test needs a state in
+which contraction can show: over a zero history a short convolution sums one product and cannot
+tell the two apart. Source: `inkling2_short_conv_residual` in
+`hipengine/kernels/hip_gfx1100/quant/inkling2_short_conv.hip`; tests:
+`tests/test_gpu_inkling2_short_conv_residual.py`.
+
 ## Speculative Decode Lessons
 
 Speculative decoding needs three ledgers, not one:

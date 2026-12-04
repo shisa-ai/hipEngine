@@ -170,6 +170,11 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         conv = primitive("inkling2_short_conv", "default")
         conv_block = primitive("inkling2_short_conv", "block")
         conv_dynamic = primitive("inkling2_short_conv", "projected_dynamic")
+        # The FFN output convolution of a decode row with the step's residual add, where registered.
+        conv_residual = None
+        residual = KernelKey(backend, "inkling2_short_conv", INKLING2_MINI.default_quant, "residual")
+        if fast and is_registered(residual):
+            conv_residual = primitive("inkling2_short_conv", "residual")
         visits = sorted(m.plan.visits, key=lambda v: v.state_slot)
         channels = max(m.hidden_size, max(layer.kv_heads * layer.head_dim for layer in m.layers))
         with ExitStack() as owned:
@@ -194,7 +199,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
             owned.callback(tap_cache.close)
             model.convolution_factory = lambda: Inkling2DeviceConvolution(
                 runtime=runtime, launch=conv, launch_block=conv_block, launch_dynamic=conv_dynamic,
-                channels=channels, width=m.conv_taps, tap_cache=tap_cache)
+                launch_residual=conv_residual, channels=channels, width=m.conv_taps, tap_cache=tap_cache)
             self._owned = owned.pop_all()
 
     @property
