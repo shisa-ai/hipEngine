@@ -6748,7 +6748,13 @@ def q51_iu8_exact_enabled(owner: Any, enabled: bool | None):
 # scopes the fast plan declares.
 _ROUTED_F16_MIN_ROWS = {"gguf_q4_k": 2, "gguf_q5_k": 64}
 _ROUTED_F16_GATE_UP_QUANTS = frozenset({"gguf_q4_k", "gguf_q5_k"})
-_ROUTED_F16_DOWN_QUANTS = frozenset({"gguf_q5_1", "gguf_q8_0"})
+# (K alignment, largest macro tile): match the raw kernel ABI.
+_ROUTED_F16_DOWN_LAYOUTS = {
+    "gguf_q5_1": (64, 64),
+    "gguf_q8_0": (64, 64),
+    "gguf_q5_k": (256, 48),
+    "gguf_q6_k": (256, 64),
+}
 
 
 @contextlib.contextmanager
@@ -7565,14 +7571,16 @@ def run_qwen4_exp_moe(
     }
     # The down GEMM reads the grouped SwiGLU rows the paired gate/up writes,
     # so the two are selected together.
+    down_quant = weights["expert_down"].spec.quant_key
+    down_alignment, down_tile_max = _ROUTED_F16_DOWN_LAYOUTS.get(down_quant, (1, 0))
     routed_f16 = (
         routed_f16_enabled
         and len(gate_quants) == 1
         and gate_quants <= _ROUTED_F16_GATE_UP_QUANTS
         and rows >= _ROUTED_F16_MIN_ROWS[weights["expert_gate"].spec.quant_key]
         and hidden % 256 == 0
-        and weights["expert_down"].spec.quant_key in _ROUTED_F16_DOWN_QUANTS
-        and ffn % 64 == 0
+        and down_tile_max > 0
+        and ffn % down_alignment == 0
     )
     grouped_prefill = (
         routed_f16
@@ -8053,7 +8061,9 @@ def run_qwen4_exp_moe(
                 runtime=active_runtime,
             )
         if routed_f16:
-            down_tile_rows = _routed_f16_down_tile_rows(compact, experts)
+            down_tile_rows = min(
+                down_tile_max, _routed_f16_down_tile_rows(compact, experts)
+            )
             down_capacity = _routed_f16_tile_map(
                 scratch,
                 compact=compact,

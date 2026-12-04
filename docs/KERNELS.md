@@ -646,9 +646,9 @@ gfx1151, that read the **raw** GGUF expert tensors (no repacked copy):
 - `moe_linear/{gguf_q4_k,gguf_q5_k}/selected_routed_f16_dual_silu_wmma_prefill_bf16_bf16_out`
   (Q5_K also under `linear`): gate and up in one launch with the SwiGLU
   epilogue, macro tiles of 64 or 128 grouped rows.
-- `moe_linear/{gguf_q5_1,gguf_q8_0,gguf_q4_k,gguf_q5_k}/selected_routed_f16_wmma_prefill_bf16_bf16_out`
+- `moe_linear/{gguf_q5_1,gguf_q8_0,gguf_q4_k,gguf_q5_k,gguf_q6_k}/selected_routed_f16_wmma_prefill_bf16_bf16_out`
   (Q8_0 also under `linear`): one projection, macro tiles of 16, 48 or 64
-  grouped rows (16 or 48 for the K-quants).
+  grouped rows (16 or 48 for Q4_K and Q5_K).
 
 Each block stages two 32-element K blocks of packed codes for 128 output
 rows in LDS, decodes them to F16 in registers (`1024 + q` through a byte

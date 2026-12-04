@@ -633,6 +633,20 @@ CANDIDATES = {
                       "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"),
         count_registered_dispatch=True,
     ),
+    "qwen4_35b_routed_f16": CandidateSpec(
+        name="qwen4_35b_routed_f16",
+        classification="T1",
+        mechanism="Q4_K/Q5_K gate-up and Q5_K/Q6_K down routed F16 prefill",
+        environment={},
+        base_profile="strict",
+        scenario_id="qwen4-35b-routed-f16",
+        routed_f16_enabled=True,
+        candidate_key=("hip_gfx1151", "moe_linear", "gguf_q6_k",
+                       "selected_routed_f16_wmma_prefill_bf16_bf16_out"),
+        fallback_key=("hip_gfx1151", "linear", "gguf_q6_k",
+                      "selected_gemv_bf16_bf16_out"),
+        count_registered_dispatch=True,
+    ),
     "fast_composition": CandidateSpec(
         name="fast_composition",
         classification="T2",
@@ -1466,7 +1480,6 @@ def _make_generator(args: argparse.Namespace, profile: str, quant: str | None = 
     from hipengine.generation.qwen4_exp_profiles import (
         QWEN4_EXP_BACKEND,
         QWEN4_EXP_MODEL,
-        QWEN4_EXP_QUANTS,
     )
     from hipengine.loading.gguf import discover_gguf_files, load_gguf_index
     from hipengine.models import resolve_model
@@ -1477,7 +1490,7 @@ def _make_generator(args: argparse.Namespace, profile: str, quant: str | None = 
     resolved = resolve_runtime_profile(
         model=QWEN4_EXP_MODEL,
         backend=QWEN4_EXP_BACKEND,
-        quant=quant or QWEN4_EXP_QUANTS[1],
+        quant=quant or plugin.resolve_default_quant(index, model_path=str(args.model_root)),
         profile=requested,
     )
 
