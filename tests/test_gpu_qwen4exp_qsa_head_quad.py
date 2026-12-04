@@ -6,7 +6,7 @@ from tests.test_gpu_qwen4exp_qsa_h256_wave import qsa,hip_available
 def run_quad(f):
     qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_rows_f32(
         f.dq.ptr,f.dk.ptr,f.dv.ptr,f.ds.ptr,f.dc.ptr,f.output.ptr,f.spans,
-        rows=f.rows,selected_stride=f.stride,block_size=256,query_heads=24,
+        rows=f.rows,selected_stride=f.stride,block_size=256,query_heads=f.query_heads,
         kv_heads=2,head_dim=256,library=f.library,runtime=f.runtime)
     f.runtime.device_synchronize()
 
@@ -42,10 +42,11 @@ def test_poisoned_unused_cells(monkeypatch):
 
 @pytest.mark.skipif(not hip_available(),reason="HIP unavailable")
 @pytest.mark.parametrize("scale",[128,0.00001])
-def test_extreme_queries(scale):
+@pytest.mark.parametrize("query_heads",[16,24])
+def test_extreme_queries(scale, query_heads):
     import numpy as np
     from hipengine.core.memory import copy_host_to_device,host_array_ptr
-    f=pair.Fixture(2,257,page256=True)
+    f=pair.Fixture(2,257,page256=True,query_heads=query_heads)
     try:
         f.query*=np.float32(scale)
         copy_host_to_device(f.dq,host_array_ptr(f.query),runtime=f.runtime)

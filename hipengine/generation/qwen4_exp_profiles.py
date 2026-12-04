@@ -588,6 +588,8 @@ _SELECTED_DOWN_DECODE_SCOPE = "qwen4exp_c1_routed_down_pack8"
 _SELECTED_DOWN_DECODE_PACK8 = "selected_pack8_gemv_bf16_bf16_out"
 _QSA_PREFILL_SCOPE = "prefill_h256_page256_sparse_rows_ge16"
 _QSA_PREFILL_PAGE256 = "strict_h256_page256_wave_rows_spans"
+_QSA_PREFILL_QUAD16_SCOPE = "prefill_h256_page256_q16_kv2_quad"
+_QSA_PREFILL_QUAD = "strict_h256_head_quad_rows_spans"
 _QWEN4_35B_QSA_PREFILL_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-prefill.json"
 _QWEN4_35B_REPAIR_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-integer-prefill.json"
 _Q4K_REPAIR_SCOPE = "prefill_qwen4_q4k_gate_up_exact_repair"
@@ -640,6 +642,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-selected-down-decode.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
+        _selection("qsa_sparse_attention", _QSA_PREFILL_QUAD16_SCOPE,
+                   _QSA_PREFILL_QUAD, _QSA_PREFILL_PAGE256, "bf16_kv",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-quad16.json"),
         _selection("dense_gemv", _DENSE_BF16_K2048_ROWTILE8_SCOPE,
                    DENSE_BF16_K2048_ROWTILE8_VARIANT, "f32_hidden_f32_out", "bf16",
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-bf16-rowtile.json"),
@@ -1578,14 +1583,17 @@ def _bind(
     # switch. Same condition the retired switch published: the production
     # binder's lanes group four heads, and every plan that falls back to the
     # strict binder - Q4_K_M, strict and batch-invariant - keeps the parent.
-    # The dispatch-time selector still guards the leaf on the page256 wave
-    # variant and Hq24/Hkv2. Note this is the fallback selection, not the owner
+    # The dispatch selector guards the page256 variant and head geometry.
+    # On legacy production profiles this is the fallback selection, not the owner
     # that runs: the production profiles also bind
     # qsa_wmma_enabled=True, and the mixer launches the head-grouped
     # rows owner only when WMMA attention does not own the chunk. The resolved
     # manifest names that WMMA owner for the same scope, which is why this value
     # follows the binder rather than the manifest row.
     qsa_prefill_head_mode = "quad" if production else "parent"
+    if any(row["scope"] == _QSA_PREFILL_QUAD16_SCOPE and row["selected_variant"] == _QSA_PREFILL_QUAD
+           for row in resolved.manifest["selections"]):
+        qsa_prefill_head_mode = "quad16"
     # Scalar H256 sparse prefill; WMMA still owns eligible production chunks.
     qsa_h256_prefill_mode = "page256" if production or any(
         row["scope"] == _QSA_PREFILL_SCOPE and row["selected_variant"] == _QSA_PREFILL_PAGE256

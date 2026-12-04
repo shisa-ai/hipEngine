@@ -1017,6 +1017,8 @@ TG-3.531% explicitly retained. Dense/decode kernels unchanged;not a
 statistical all-case non-regression or CPU-recovery fix.
 Production: `2026-09-07-framework-qwen4exp-qsa-head-quad-production.json`.
 
+For Qwen4-35B-A3B strict prefill, the 16-query/2-KV-head page256 route uses `strict_h256_head_quad_rows_spans`, falling back to `strict_h256_page256_wave_rows_spans` when the grouped variant is unavailable.
+
 H256 QSA exposes the promoted ordered-v2 c1 decode rewrite
 `strict_ordered_three_pass_v2_spans` in the source lineage: warp-tree scores on an
 eight-token grid, an exact `fmaxf` block scan with pointwise `expf` and a prefetched

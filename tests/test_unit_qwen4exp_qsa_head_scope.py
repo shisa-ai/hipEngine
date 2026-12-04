@@ -110,6 +110,16 @@ def test_head_mode_falls_back_to_the_parent_when_unregistered(
     )
 
 
+@pytest.mark.parametrize("query_heads,kv_heads,expected", [
+    (16, 2, _QUAD), (24, 2, _PAGE256), (16, 4, _PAGE256), (12, 2, _PAGE256),
+])
+def test_quad16_scope(registered, query_heads, kv_heads, expected):
+    key = runner_module._qwen4_exp_qsa_prefill_head_key(
+        _page256_key(), query_heads=query_heads, kv_heads=kv_heads, mode="quad16"
+    )
+    assert key.variant == expected
+
+
 def test_runner_field_defaults_to_the_parent() -> None:
     runner = object.__new__(runner_module.Qwen4ExpGGUFResidentModelRunner)
     assert runner.qsa_prefill_head_mode == "parent"

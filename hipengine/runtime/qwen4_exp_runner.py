@@ -3049,10 +3049,11 @@ def _qwen4_exp_qsa_ordered_decode_leaf(
 def _qwen4_exp_qsa_prefill_head_key(
     key: KernelKey, *, query_heads: int, kv_heads: int, mode: str | None
 ) -> KernelKey:
+    expected_query_heads = 16 if mode == "quad16" else 24
     if (key.variant != "strict_h256_page256_wave_rows_spans"
-            or query_heads != 24 or kv_heads != 2):
+            or query_heads != expected_query_heads or kv_heads != 2):
         return key
-    variant = _QSA_HEAD_VARIANTS.get(str(mode))
+    variant = _QSA_HEAD_VARIANTS.get("quad" if mode == "quad16" else str(mode))
     if variant is None:
         return key
     candidate = KernelKey(key.backend, key.layer, key.quant, variant)
