@@ -59,17 +59,19 @@ def test_fixed_k2048_gate_decode_matches_generic_and_cpu():
         dx, ds, dw = map(upload, (x, selected, raw))
         outputs = []
         for launch in (gemv.gguf_q5_k_selected_gemv_bf16_bf16_out,
-                       gemv.gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out):
+                       gemv.gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out,
+                       gemv.gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out):
             dy = upload(sentinel)
             launch(dx.ptr, ds.ptr, dw.ptr, dy.ptr, 1, 8, 256, 2048, 512, runtime=rt)
             result = np.empty_like(sentinel)
             copy_device_to_host(host_array_ptr(result), dy, runtime=rt)
             outputs.append(result)
-        np.testing.assert_array_equal(*outputs)
-        np.testing.assert_array_equal(outputs[1][6:], sentinel[6:])
+        for actual in outputs[1:]:
+            np.testing.assert_array_equal(actual, outputs[0])
+            np.testing.assert_array_equal(actual[6:], sentinel[6:])
         decoded = [dequantize_gguf_data(w, GGMLQuantizationType.Q5_K) for w in raw]
         want = np.stack([decoded[i].astype(np.float64) @ f32(x[0]) for i in selected[:6]])
-        got = f32(outputs[1][:6])
+        got = f32(outputs[-1][:6])
         np.testing.assert_allclose(got, want, rtol=0.005, atol=0.005)
         assert np.array_equal(got.argmax(-1), want.argmax(-1))
     finally:

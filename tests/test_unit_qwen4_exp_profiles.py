@@ -868,6 +868,9 @@ def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
     q4_gate = rows['qwen4exp_c1_q4k_fused_gate_up_k2048', 'gguf_q4_k']
     assert q4_gate['selected_variant'] == 'selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out'
     assert q4_gate['strict_fallback_variant'] == 'selected_dual_silu_logical128_t64_gemv_bf16_bf16_out'
+    q5_gate = rows['qwen4exp_c1_q5k_gate_up_k2048', 'gguf_q5_k']
+    assert q5_gate['selected_variant'] == 'selected_k2048_block_t32_decode_bf16_bf16_out'
+    assert q5_gate['strict_fallback_variant'] == 'selected_k2048_dpp_decode_bf16_bf16_out'
     for quant in ('gguf_q5_k', 'gguf_q6_k'):
         row = rows[f'prefill_rows_ge64_exact_grouped_down_{quant}', quant]
         assert row['selected_variant'] == 'selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out'

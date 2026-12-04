@@ -4,41 +4,14 @@ Last updated: **2026-12-04 UTC**
 
 ## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
 
-[4K/128 diagnostic](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json), prefill/decode tok/s: original hipEngine strict **78.5/16.4**, llama.cpp HIP **1,273.7/41.6**.
+4K/128, single request, BF16 KV, tok/s.
 
-In a separate [4K/8 runner diagnostic](results/2026-12-04-gfx1151-qwen4-exact-routes.json), grouped experts and ordered sparse attention raised hipEngine from **77.5/15.8** to **113.8/27.1** with identical greedy outputs. The public API exercised the grouped expert kernels, but uses a separate decode path at this context length.
+| Engine | Prefill | Decode |
+| --- | ---: | ---: |
+| hipEngine | 428.2–428.4 | 37.94–38.28 |
+| llama.cpp HIP | 1,273.7 | 41.6 |
 
-[Exact sparse prefill](results/2026-12-04-gfx1151-qwen4-qsa-prefill.json) raised 4K prefill from **113.9 to 126.4 tok/s** across four prompt categories, with bit-identical logits at the prefill boundary and the next four decode steps. The [same-token HIP traces](results/2026-12-04-gfx1151-qwen4-peer-attribution.json) identify quantized projections as the largest remaining prefill gap.
-
-The [exact Q6_K output head](results/2026-12-04-gfx1151-qwen4-q6-head.json) raised runner decode from **26.45 to 29.20 tok/s** across four 512- and 1,024-token prompts with 24 decode steps and bit-identical logits.
-
-[Q5_K integer repair and Q8 wave scheduling](results/2026-12-04-gfx1151-qwen4-exact-integer-prefill.json) raised 4K runner prefill from **126.7 to 157.4 tok/s** across two prompts, with bit-identical logits through 16 decode steps. A separate single-request API check reduced 4K/17 whole-request time from **33.36 to 26.56 s**.
-
-[Register reuse for expert-down projections](results/2026-12-04-gfx1151-qwen4-expert-down-reuse.json) raised runner prefill from **159.2 to 206.5 tok/s** on a matched 4K prompt, with bit-identical logits through 12 decode steps.
-
-[Exact dense Q8 tiling and gated residual reduction](results/2026-12-04-gfx1151-qwen4-q8-schedule.json) raised matched 4K runner prefill from **207.6 to 239.5 tok/s**. Public 4K/17 request time fell from **20.60 to 17.91 s** with identical greedy output.
-
-[Register-state gated delta-net](results/2026-12-04-gfx1151-qwen4-gdn-register.json) raised matched 4K runner prefill from **239.3 to 283.9 tok/s**. Public 4K/17 request time fell from **17.88 to 15.17 s**, with identical greedy output.
-
-[Q4_K expert gate/up with rounding repair](results/2026-12-04-gfx1151-qwen4-q4-repair.json) raised matched 4K runner prefill from **283.9 to 340.9 tok/s**. Public 4K/17 request time fell from **15.11 to 12.80 s**, with identical greedy output.
-
-[Eight-column Q5_K/Q6_K expert down](results/2026-12-04-gfx1151-qwen4-selected-down-decode.json) raised matched 128-step decode from **30.00 to 31.91 tok/s** at 512 prompt tokens and **29.64 to 31.49 tok/s** at 4K, with bit-identical logits on four prompts. Same-shard llama.cpp HIP measured **43.78** and **41.64 tok/s** on the same two prompts in the [original comparison](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json).
-
-[Four-column grouped Q5_K/Q6_K expert down](results/2026-12-04-gfx1151-qwen4-expert-down-col4.json) raised matched 4K runner prefill from **342.9 to 375.7 tok/s** with bit-identical logits. Public 4K/17 request time fell from **12.75 to 11.61 s** with identical greedy output.
-
-[Rank-256 gated residual up](results/2026-12-04-gfx1151-qwen4-gr-k256.json) raised matched 4K/128 prefill from **374 to 382 tok/s** on two prompts with identical greedy outputs. Decode remained around **31.5 tok/s**.
-
-[Ordered wave reductions for grouped expert down](results/2026-12-04-gfx1151-qwen4-expert-down-dpp.json) raised matched 4K/128 prefill from **382 to 420 tok/s** on two prompts with identical greedy outputs. Decode remained around **31.6 tok/s**.
-
-[Specialized Q5_K rounding repair](results/2026-12-04-gfx1151-qwen4-q5k-repair-native.json) raised matched 4K/128 prefill from **420 to 424 tok/s** on two prompts with identical greedy outputs. Decode remained around **31.6 tok/s**.
-
-[Fixed-length Q5_K gate/up](results/2026-12-04-gfx1151-qwen4-q5k-gate-decode.json) raised matched decode from **31.58 to 32.51–32.52 tok/s** on two 4K/128 prompts, with identical greedy outputs. Prefill stayed around **424 tok/s**.
-
-[Fixed-shape dense Q8](results/2026-12-04-gfx1151-qwen4-q8-fixed.json) raised matched 4K/128 prefill from **424.6–424.9 to 427.8–428.3 tok/s** across two prompts. Decode stayed at **32.5 tok/s**, and all greedy outputs matched.
-
-[Grouped dense Q8 workgroups](results/2026-12-04-gfx1151-qwen4-q8-group4.json) raised matched 4K/128 prefill from **427.8–428.2 to 429.0–429.1 tok/s** across two prompts. Decode stayed at **32.5 tok/s**, and greedy output IDs matched exactly.
-
-[Single-wave Q4_K gate/up](results/2026-12-04-gfx1151-qwen4-q4k-gate-decode.json) raised matched 4K/128 decode from **32.44–32.45 to 35.16–35.31 tok/s** across two prompts. Prefill stayed around **428 tok/s**, and greedy output IDs matched exactly.
+[hipEngine](results/2026-12-04-gfx1151-qwen4-q5k-gate-block.json) · [llama.cpp](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json)
 
 ## Hy4 Flash Q4_K_M — ZBook
 

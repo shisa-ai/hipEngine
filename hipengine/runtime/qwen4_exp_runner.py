@@ -212,6 +212,7 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     invalidate_f16_mirror,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    Q5_GATE_DECODE_BLOCK_VARIANT,
     qwen4_exp_gr_down_pack8_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
 )
@@ -7290,10 +7291,10 @@ def _qwen4_exp_selected_gate_decode_variant(
     in_features: int, out_features: int, experts: int,
 ) -> str:
     """Use the exact fixed-K leaf for the supported singleton gate/up shape."""
-    variant = "selected_k2048_dpp_decode_bf16_bf16_out"
-    if ((rows, selected_rows, in_features, out_features, experts) == (1, 8, 2048, 512, 256)
-            and is_registered(KernelKey(backend, "linear", quant, variant))):
-        return variant
+    if (rows, selected_rows, in_features, out_features, experts) == (1, 8, 2048, 512, 256):
+        for variant in (Q5_GATE_DECODE_BLOCK_VARIANT, "selected_k2048_dpp_decode_bf16_bf16_out"):
+            if is_registered(KernelKey(backend, "linear", quant, variant)):
+                return variant
     return _qwen4_exp_selected_gemv_variant(quant)
 
 

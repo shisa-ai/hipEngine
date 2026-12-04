@@ -49,9 +49,12 @@ def test_q5k_gate_decode_geometry_and_fallback(monkeypatch, overrides):
     monkeypatch.setattr(runner, "is_registered", lambda key: key.quant == "gguf_q5_k")
     args = dict(backend="test", quant="gguf_q5_k", rows=1, selected_rows=8,
                 in_features=2048, out_features=512, experts=256)
+    fallback = "selected_k2048_dpp_decode_bf16_bf16_out"
     assert runner._qwen4_exp_selected_gate_decode_variant(**(args | overrides)) == (
-        PARENT if overrides else "selected_k2048_dpp_decode_bf16_bf16_out"
+        PARENT if overrides else "selected_k2048_block_t32_decode_bf16_bf16_out"
     )
+    monkeypatch.setattr(runner, "is_registered", lambda key: key.variant == fallback)
+    assert runner._qwen4_exp_selected_gate_decode_variant(**args) == fallback
     monkeypatch.setattr(runner, "is_registered", lambda key: False)
     assert runner._qwen4_exp_selected_gate_decode_variant(**args) == PARENT
 

@@ -1731,6 +1731,51 @@ __global__ void gguf_k_selected_prefill_out_kernel(
   }
 }
 
+// One wave owns each expert/output pair. Each lane holds the four logical
+// wave partials and visits its original K positions before ordered publication.
+__launch_bounds__(32, 4)
+__global__ void q5_gate_k2048_block_t32_decode_kernel(
+    const uint16_t* __restrict__ x, const int64_t* __restrict__ selected,
+    const uint8_t* __restrict__ w, uint16_t* __restrict__ y) {
+  const int64_t expert = selected[blockIdx.y];
+  if (expert < 0 || expert >= 256) return;
+  const int lane = threadIdx.x;
+  const int col = blockIdx.x;
+  const uint8_t* weights = w + (static_cast<int>(expert) * 512 + col) * 8 * Q5_K_BLOCK_BYTES;
+  float acc[1][4] = {};
+#pragma unroll 2
+  for (int b = 0; b < 8; ++b) {
+    const uint8_t* block = weights + b * Q5_K_BLOCK_BYTES;
+    const uint16_t* xb = x + b * QK_K;
+    const float d = fp16_bytes_to_float(block);
+    const float dm = fp16_bytes_to_float(block + 2);
+    const auto* scales = block + 4;
+    const unsigned high = block[16 + lane];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      // Both subblocks use the same packed byte and high-bit field.
+      const unsigned byte = block[48 + i * 32 + lane];
+      const int s0 = 2 * i;
+      const int s1 = s0 + 1;
+      const float q0 = (byte & 15u) | (((high >> s0) & 1u) << 4);
+      const float q1 = (byte >> 4) | (((high >> s1) & 1u) << 4);
+      const float w0 = d * static_cast<float>(q4_k_scale(scales, s0)) * q0
+          - dm * static_cast<float>(q4_k_min(scales, s0));
+      const float w1 = d * static_cast<float>(q4_k_scale(scales, s1)) * q1
+          - dm * static_cast<float>(q4_k_min(scales, s1));
+      acc[0][s0 & 3] += scalar_to_float<uint16_t>(xb[s0 * 32 + lane]) * w0;
+      acc[0][s1 & 3] += scalar_to_float<uint16_t>(xb[s1 * 32 + lane]) * w1;
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<1, 4>(acc);
+  if (lane == 0) {
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) total += acc[0][i];
+    store_output<uint16_t>(y, blockIdx.y * 512 + col, total);
+  }
+}
+
 // PF-1 fork (b) T0 candidate: grouped selected down prefill. One block serves
 // every selected lane of one (expert, out_col) pair. ROW_BATCH=1 retains the
 // original serial-lane owner; ROW_BATCH=4 reuses each decoded weight across
@@ -5947,6 +5992,20 @@ extern "C" int hipengine_gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out(
   }
   hipLaunchKernelGGL((gguf_k_selected_prefill_out_kernel<uint16_t, uint16_t, 5, true>),
       dim3(512, 8), dim3(128), 0, stream, x, selected, qweight, out, 1, 8, 256, 2048, 512);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out(
+    const uint16_t* x, const int64_t* selected, const uint8_t* qweight, uint16_t* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  // The selected-GEMV ABI still requests 128 logical threads.
+  if (!x || !selected || !qweight || !out || x_rows != 1 || rows != 8 ||
+      experts != 256 || in_features != 2048 || out_features != 512 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(q5_gate_k2048_block_t32_decode_kernel, dim3(512, 8),
+      dim3(32), 0, stream, x, selected, qweight, out);
   return static_cast<int>(hipGetLastError());
 }
 

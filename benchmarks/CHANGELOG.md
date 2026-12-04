@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q5_K gate/up raised matched 4K/128 decode from 35.18–35.33 to 37.94–38.28 tok/s (+7.4–8.8%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q5k-gate-block.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q4_K gate/up raised matched 4K/128 decode from 32.44–32.45 to 35.16–35.31 tok/s. [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q4k-gate-decode.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: grouping dense Q8 workgroups raised matched 4K/128 prefill from 427.8–428.2 to 429.0–429.1 tok/s. [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q8-group4.json).
