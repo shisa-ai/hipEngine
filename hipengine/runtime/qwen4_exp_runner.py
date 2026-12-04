@@ -112,6 +112,7 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     routed_f16_tile_capacity,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
+    Q4_GATE_DECODE_NATIVE_VARIANT,
     gguf_q4_k_quantize_bf16_q8_1,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_selected_prefill import (
@@ -7296,6 +7297,20 @@ def _qwen4_exp_selected_gate_decode_variant(
     return _qwen4_exp_selected_gemv_variant(quant)
 
 
+def _qwen4_exp_fused_gate_decode_key(
+    *, backend: str, gate_quant: str, up_quant: str, rows: int, selected_rows: int,
+    in_features: int, out_features: int, experts: int,
+) -> KernelKey | None:
+    if rows != 1 or gate_quant != up_quant:
+        return None
+    if (selected_rows, in_features, out_features, experts) == (8, 2048, 512, 256):
+        key = KernelKey(backend, "linear", gate_quant, Q4_GATE_DECODE_NATIVE_VARIANT)
+        if is_registered(key):
+            return key
+    key = KernelKey(backend, "linear", gate_quant, "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out")
+    return key if is_registered(key) else None
+
+
 def _qwen4_exp_selected_down_decode_variant(
     *, backend: str, quant: str, rows: int, in_features: int,
     out_features: int, experts: int, published: frozenset[str],
@@ -8507,11 +8522,10 @@ def run_qwen4_exp_moe(
             gate_weight.spec.quant_key,
             "selected_dual_gemv_bf16_bf16_out",
         )
-        fused_key = KernelKey(
-            backend,
-            "linear",
-            gate_weight.spec.quant_key,
-            "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out",
+        fused_key = _qwen4_exp_fused_gate_decode_key(
+            backend=backend, gate_quant=gate_weight.spec.quant_key,
+            up_quant=up_weight.spec.quant_key, rows=rows, selected_rows=compact,
+            in_features=hidden, out_features=ffn, experts=experts,
         )
         dp4a_key = _qwen4_exp_q4_dp4a_decode_key(
             backend, gate_weight.spec.quant_key)
@@ -8532,11 +8546,7 @@ def run_qwen4_exp_moe(
             enabled=q4_dp4a_enabled,
             layers=q4_dp4a_layers,
         ) and is_registered(dp4a_key)
-        fused_silu = bool(
-            rows == 1
-            and gate_weight.spec.quant_key == up_weight.spec.quant_key
-            and is_registered(fused_key)
-        )
+        fused_silu = fused_key is not None
         mapped_gate_up_ready = False
         if use_dp4a:
             gguf_q4_k_quantize_bf16_q8_1(
@@ -8573,7 +8583,7 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
-        elif fused_silu:
+        elif fused_key is not None:
             resolve(
                 backend=fused_key.backend,
                 layer=fused_key.layer,

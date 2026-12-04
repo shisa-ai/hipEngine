@@ -56,6 +56,27 @@ def test_q5k_gate_decode_geometry_and_fallback(monkeypatch, overrides):
     assert runner._qwen4_exp_selected_gate_decode_variant(**args) == PARENT
 
 
+@pytest.mark.parametrize("overrides", [
+    {}, {"rows": 2}, {"selected_rows": 16}, {"in_features": 1024},
+    {"out_features": 256}, {"experts": 128}, {"up_quant": "gguf_q5_k"},
+])
+def test_fused_q4_gate_decode_geometry_and_fallback(monkeypatch, overrides):
+    parent = "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out"
+    native = "selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out"
+    args = dict(backend="test", gate_quant="gguf_q4_k", up_quant="gguf_q4_k",
+                rows=1, selected_rows=8, in_features=2048, out_features=512, experts=256)
+    monkeypatch.setattr(runner, "is_registered", lambda key: key.quant == "gguf_q4_k")
+    wanted = parent if overrides else native
+    if overrides.keys() & {"rows", "up_quant"}:
+        wanted = None
+    key = runner._qwen4_exp_fused_gate_decode_key(**(args | overrides))
+    assert (key.variant if key is not None else None) == wanted
+    monkeypatch.setattr(runner, "is_registered", lambda key: key.variant == parent)
+    assert runner._qwen4_exp_fused_gate_decode_key(**args).variant == parent
+    monkeypatch.setattr(runner, "is_registered", lambda key: False)
+    assert runner._qwen4_exp_fused_gate_decode_key(**args) is None
+
+
 def test_moe_graph_key_includes_pack8_choice():
     keys = []
     scratch = SimpleNamespace(closed=False, runtime=object(),

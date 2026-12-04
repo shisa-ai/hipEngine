@@ -865,6 +865,9 @@ def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
     assert owner.runner.qsa_ordered_decode and owner.runner.qsa_ordered_decode_v2
     assert not owner.runner.routed_f16_enabled
     rows = {(row['scope'], row['registry_quant']): row for row in resolved.manifest['selections']}
+    q4_gate = rows['qwen4exp_c1_q4k_fused_gate_up_k2048', 'gguf_q4_k']
+    assert q4_gate['selected_variant'] == 'selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out'
+    assert q4_gate['strict_fallback_variant'] == 'selected_dual_silu_logical128_t64_gemv_bf16_bf16_out'
     for quant in ('gguf_q5_k', 'gguf_q6_k'):
         row = rows[f'prefill_rows_ge64_exact_grouped_down_{quant}', quant]
         assert row['selected_variant'] == 'selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out'

@@ -32,6 +32,7 @@ _SYMBOL_SELECTED_DUAL_BF16_BF16_OUT = "hipengine_gguf_q4_k_selected_dual_gemv_bf
 _SYMBOL_SELECTED_DUAL_SILU_BF16_BF16_OUT = (
     "hipengine_gguf_q4_k_selected_dual_silu_gemv_bf16_bf16_out"
 )
+Q4_GATE_DECODE_NATIVE_VARIANT = "selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out"
 _SYMBOL_SELECTED_DUAL_SILU_LOGICAL128_T64_BF16_BF16_OUT = (
     "hipengine_gguf_q4_k_selected_dual_silu_logical128_t64_gemv_bf16_bf16_out"
 )
@@ -1153,6 +1154,25 @@ def gguf_q4_k_selected_dual_silu_logical128_t64_gemv_bf16_bf16_out(
         x_rows, rows, num_experts, in_features, out_features, stream,
     )
     _check_launch(runtime, err)
+
+
+def gguf_q4_k_selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out(
+    x_ptr: int, selected_ptr: int, qweight_a_ptr: int, qweight_b_ptr: int, out_ptr: int,
+    x_rows: int, rows: int, num_experts: int, in_features: int, out_features: int,
+    *, stream: int = 0, library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Run exact fused Q4_K gate/up on one physical wave per output."""
+    if (x_rows, rows, num_experts, in_features, out_features) != (1, 8, 256, 2048, 512):
+        raise ValueError("fixed Q4_K gate/up requires one input, eight routes, E256/K2048/N512")
+    library = library or build_gguf_q4_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, f"hipengine_gguf_q4_k_{Q4_GATE_DECODE_NATIVE_VARIANT}")
+    fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 5 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    _check_launch(runtime, fn(
+        x_ptr, selected_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr,
+        x_rows, rows, num_experts, in_features, out_features, stream,
+    ))
 
 
 def gguf_q4_k_quantize_bf16_q8_1(

@@ -38,6 +38,8 @@ The [exact Q6_K output head](results/2026-12-04-gfx1151-qwen4-q6-head.json) rais
 
 [Grouped dense Q8 workgroups](results/2026-12-04-gfx1151-qwen4-q8-group4.json) raised matched 4K/128 prefill from **427.8–428.2 to 429.0–429.1 tok/s** across two prompts. Decode stayed at **32.5 tok/s**, and greedy output IDs matched exactly.
 
+[Single-wave Q4_K gate/up](results/2026-12-04-gfx1151-qwen4-q4k-gate-decode.json) raised matched 4K/128 decode from **32.44–32.45 to 35.16–35.31 tok/s** across two prompts. Prefill stayed around **428 tok/s**, and greedy output IDs matched exactly.
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.

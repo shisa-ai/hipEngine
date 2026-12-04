@@ -2013,6 +2013,8 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
     )
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
+        Q4_GATE_DECODE_NATIVE_VARIANT,
+        gguf_q4_k_selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out,
         gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out,
         gguf_q4_k_selected_wavecol_pairrows_routebranch_f32,
         gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out,
@@ -2064,6 +2066,11 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
                          "selected_k2048_dpp_decode_bf16_bf16_out")
     if replace or not is_registered(gate_key):
         register(gate_key, gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out, replace=replace)
+
+    fused_gate_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", Q4_GATE_DECODE_NATIVE_VARIANT)
+    if replace or not is_registered(fused_gate_key):
+        register(fused_gate_key, gguf_q4_k_selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out,
+                 replace=replace)
 
     from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
         Q5K_REPAIR_NATIVE_VARIANT,

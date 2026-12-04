@@ -20,6 +20,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q8_FIXED_PREFILL_VARIANT,
     Q8_GROUP4_PREFILL_VARIANT,
 )
+from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import Q4_GATE_DECODE_NATIVE_VARIANT
 from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
 from hipengine.loading.qwen4_exp_gguf import QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B
 
@@ -636,6 +637,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-selected-down-decode.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
+        _selection("linear", "qwen4exp_c1_q4k_fused_gate_up_k2048", Q4_GATE_DECODE_NATIVE_VARIANT,
+                   "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out", "gguf_q4_k",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q4k-gate-decode.json"),
         _selection("linear", "qwen4exp_c1_q5k_gate_up_k2048",
                    "selected_k2048_dpp_decode_bf16_bf16_out", "selected_gemv_bf16_bf16_out",
                    "gguf_q5_k", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q5k-gate-decode.json"),
