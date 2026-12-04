@@ -110,6 +110,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_embedding import (
     gguf_q4_k_embedding_bf16_out,
     gguf_q6_k_embedding_bf16_out,
     gguf_q8_0_embedding_bf16_out,
+    gguf_iq4_nl_embedding_bf16_out,
     plan_gguf_q6_k_embedding_build,
     register_gguf_q6_k_embedding_kernels,
 )
@@ -293,6 +294,7 @@ __all__ = [
     "gguf_q4_k_embedding_bf16_out",
     "gguf_q6_k_embedding_bf16_out",
     "gguf_q8_0_embedding_bf16_out",
+    "gguf_iq4_nl_embedding_bf16_out",
     "gguf_q6_k_gemv_bf16_bf16_out",
     "gguf_q6_k_mmq32_q8_1_d4s4_f32_bf16_bf16_out",
     "gguf_q6_k_mmq32_q8_1_d4s4_f32_bf16_f32_out",
