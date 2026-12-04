@@ -13,7 +13,7 @@ Last updated: **2026-12-04 UTC**
 
 Ranges are medians across four prompts with the same input IDs. Each engine reproduced its own greedy outputs, but the outputs differed between engines. [Paired workloads, timings, and protocol](results/2026-12-04-gfx1151-qwen4-peer-4k-refresh.json).
 
-A separate hipEngine-only A/B measured **463.2–463.4 prefill tok/s** on two 4K prompts, up from 460.5–460.7 tok/s with the same greedy outputs. [Paired Q5_K prefill timings](results/2026-12-04-gfx1151-qwen4-q5-token-pack.json).
+A separate hipEngine-only A/B measured **466.4–468.2 prefill tok/s** on two 4K prompts, up from 460.5–462.3 tok/s with the same greedy outputs. [Paired Q4_K prefill timings](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json).
 
 ## Hy4 Flash Q4_K_M — ZBook
 

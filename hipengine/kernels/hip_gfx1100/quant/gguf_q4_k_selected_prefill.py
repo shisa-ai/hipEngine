@@ -17,6 +17,7 @@ the HIP kernel only swaps the AWQ compact WMMA inner dequant loop for raw GGUF
 from __future__ import annotations
 
 import ctypes
+from hashlib import sha256
 import os
 from pathlib import Path
 
@@ -26,6 +27,8 @@ from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("gguf_q4_k_selected_prefill.hip")
 _OUTPUT_NAME = "gguf_q4_k_selected_prefill.so"
+_TOKEN_PACK_HEADER_TAG = sha256(_SOURCE.with_name("gguf_k_token_activation.h").read_bytes()).hexdigest()
+Q4K_RISK_TOKEN_PACKED_VARIANT = "selected_dual_wmma_iu8_risk_token_packed_bf16"
 _SYMBOL_GROUPED_ROW8_BF16 = (
     "hipengine_gguf_q4_k_selected_dual_grouped_rowbatch8_bf16_bf16_out"
 )
@@ -148,13 +151,14 @@ def q4_k_predecode_scale_min_sidemeta(raw: object) -> object:
 
 
 def _extra_flags() -> tuple[str, ...]:
+    flags = ("-mcumode", f"-DGGUF_K_TOKEN_PACK_HEADER_TAG={_TOKEN_PACK_HEADER_TAG}")
     value = os.environ.get(_ENV_LAUNCH_BOUNDS)
     if not value:
-        return ("-mcumode",)
+        return flags
     min_blocks = int(value)
     if min_blocks not in {1, 2, 4, 8}:
         raise ValueError(f"{_ENV_LAUNCH_BOUNDS} must be one of 1, 2, 4, 8")
-    return ("-mcumode", f"-DHIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS={min_blocks}")
+    return (*flags, f"-DHIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS={min_blocks}")
 
 
 def gguf_q4_k_selected_dual_grouped_rowbatch8_bf16_bf16_out(
@@ -735,6 +739,17 @@ def q4_iu8_narrow_index_admissible(
         (experts + 1) * 8,
         (padded // 16) * 8,
     ))
+
+
+def gguf_q4_k_selected_dual_wmma_iu8_risk_token_packed_bf16(
+    *args, workspace_ptr: int, sorted_lanes_ptr: int, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Use token-order BF16 input and 8 KiB of caller-owned scratch per token."""
+    _launch_wmma_iu8_risk(
+        3, *args, stream=stream, library=library, runtime=runtime,
+        token_pack=(workspace_ptr, sorted_lanes_ptr),
+    )
 
 
 def gguf_q4_k_selected_dual_wmma_iu8_risk_narrow_prefill_bf16_bf16_out(
@@ -1374,6 +1389,7 @@ def _launch_wmma_iu8_risk(
     runtime: HipRuntime | None,
     tile_rows: int = 16,
     narrow_index: bool = False,
+    token_pack: tuple[int, int] | None = None,
 ) -> None:
     if narrow_index and (
         planes != 3 or tile_rows != 16
@@ -1409,33 +1425,17 @@ def _launch_wmma_iu8_risk(
     library = library or build_gguf_q4_k_selected_prefill(load=True)
     runtime = runtime or get_hip_runtime()
     symbol = _SYMBOL_IU8_RISK_BF16
-    if narrow_index:
+    if token_pack is not None:
+        symbol = f"hipengine_gguf_q4_k_{Q4K_RISK_TOKEN_PACKED_VARIANT}"
+    elif narrow_index:
         symbol = "hipengine_gguf_q4_k_selected_dual_wmma_iu8_risk_narrow_prefill_bf16_bf16_out"
     elif planes == 2:
         symbol = "hipengine_gguf_q4_k_selected_dual_wmma_iu8_risk_p2_prefill_bf16_bf16_out"
     elif int(tile_rows) == 32:
         symbol = "hipengine_gguf_q4_k_selected_dual_wmma_iu8_risk_j32_prefill_bf16_bf16_out"
     fn = getattr(library, symbol)
-    fn.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_int64,
-        ctypes.c_float,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_void_p,
-    ]
+    fn.argtypes = ([ctypes.c_void_p] * 9 + [ctypes.c_int64, ctypes.c_float] +
+                   [ctypes.c_int64] * 6 + [ctypes.c_void_p] * (3 if token_pack else 1))
     fn.restype = ctypes.c_int
     err = fn(
         ctypes.c_void_p(x_ptr),
@@ -1456,6 +1456,7 @@ def _launch_wmma_iu8_risk(
         ctypes.c_int64(num_experts),
         ctypes.c_int64(wmma_total_rows),
         ctypes.c_void_p(stream),
+        *(ctypes.c_void_p(ptr) for ptr in (token_pack or ())),
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))

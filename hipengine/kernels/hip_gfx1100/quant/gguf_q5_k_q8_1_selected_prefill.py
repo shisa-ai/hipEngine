@@ -20,6 +20,7 @@ row-major concatenated output ``[compact_rows, a+b]``.
 from __future__ import annotations
 
 import ctypes
+from hashlib import sha256
 import os
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("gguf_q5_k_q8_1_selected_prefill.hip")
 _OUTPUT_NAME = "gguf_q5_k_q8_1_selected_prefill.so"
+_TOKEN_PACK_HEADER_TAG = sha256(_SOURCE.with_name("gguf_k_token_activation.h").read_bytes()).hexdigest()
 _SYMBOL_IU8_RISK_BF16 = (
     "hipengine_gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
 )
@@ -42,15 +44,16 @@ _Q5_K_BLOCK = 256
 
 
 def _extra_flags() -> tuple[str, ...]:
+    flags = ("-mcumode", f"-DGGUF_K_TOKEN_PACK_HEADER_TAG={_TOKEN_PACK_HEADER_TAG}")
     value = os.environ.get("HIPENGINE_GGUF_SELECTED_WMMA_LAUNCH_BOUNDS")
     if not value:
-        return ("-mcumode",)
+        return flags
     min_blocks = int(value)
     if min_blocks not in {1, 2, 4, 8}:
         raise ValueError(
             "HIPENGINE_GGUF_SELECTED_WMMA_LAUNCH_BOUNDS must be one of 1, 2, 4, 8"
         )
-    return ("-mcumode", f"-DHIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS={min_blocks}")
+    return (*flags, f"-DHIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS={min_blocks}")
 
 
 def plan_gguf_q5_k_q8_1_selected_prefill_build(

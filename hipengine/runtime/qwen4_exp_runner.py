@@ -116,6 +116,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     gguf_q4_k_quantize_bf16_q8_1,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_selected_prefill import (
+    Q4K_RISK_TOKEN_PACKED_VARIANT,
     gguf_q4_k_selected_dual_grouped_rowbatch8_bf16_bf16_out,
     gguf_q4_k_selected_dual_grouped_rowbatch8_out4_bf16_bf16_out,
     gguf_q4_k_selected_dual_grouped_rowbatch8_out4_expertgrid64_bf16_bf16_out,
@@ -6684,6 +6685,18 @@ def raw_prefill_policy(owner: Any, policy: RawPrefillPolicy | None):
                 target.raw_prefill_policy = previous
 
 
+def _qwen4_exp_q4k_prefill_key(
+    backend: str, *, rows: int, hidden: int, ffn: int, experts: int, top_k: int, planes: int,
+) -> KernelKey:
+    if planes == 3 and 2 <= rows <= 4096 and (hidden, ffn, experts, top_k) == (2048, 512, 256, 8):
+        key = KernelKey(backend, "moe_linear", "gguf_q4_k", Q4K_RISK_TOKEN_PACKED_VARIANT)
+        if is_registered(key):
+            return key
+    variant = ("selected_dual_wmma_iu8_risk_p2_prefill_bf16_bf16_out" if planes == 2 else
+               "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out")
+    return KernelKey(backend, "moe_linear", "gguf_q4_k", variant)
+
+
 def _qwen4_exp_q5k_prefill_key(
     backend: str, *, rows: int, hidden: int, ffn: int, experts: int, top_k: int,
 ) -> KernelKey:
@@ -7913,20 +7926,30 @@ def run_qwen4_exp_moe(
                     risk_count.ptr, 0, DType.INT32.itemsize, stream
                 )
                 risk_capacity = compact * 2 * ffn
-                iu8_gate_up_variant = (
-                    "selected_dual_wmma_iu8_risk_p2_prefill_bf16_bf16_out"
-                    if _qwen4_exp_q4_iu8_planes(q4_iu8_planes) == 2
-                    else "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out")
-                iu8_risk_gate_up = resolve(
-                    backend=backend, layer="moe_linear", quant="gguf_q4_k",
-                    variant=iu8_gate_up_variant,
+                risk_key = _qwen4_exp_q4k_prefill_key(
+                    backend, rows=rows, hidden=hidden, ffn=ffn, experts=experts, top_k=top_k,
+                    planes=_qwen4_exp_q4_iu8_planes(q4_iu8_planes),
                 )
+                iu8_risk_gate_up = resolve(
+                    backend=risk_key.backend, layer=risk_key.layer, quant=risk_key.quant,
+                    variant=risk_key.variant,
+                )
+                gate_input = scratch.expert_down.ptr
+                token_pack = {}
+                if risk_key.variant == Q4K_RISK_TOKEN_PACKED_VARIANT:
+                    # Combined output uses group_gate_up. The idle expert-up
+                    # buffer supplies exactly 8 KiB per source token.
+                    gate_input = scratch.hidden_bf16.ptr
+                    token_pack = {
+                        "workspace_ptr": scratch.expert_up.ptr,
+                        "sorted_lanes_ptr": scratch.group_sorted_lanes.ptr,
+                    }
                 sparse_exact_repair = resolve(
                     backend=backend, layer="moe_linear", quant="gguf_q4_k",
                     variant="selected_dual_sparse_exact_repair_bf16",
                 )
                 iu8_risk_gate_up(
-                    scratch.expert_down.ptr,
+                    gate_input,
                     scratch.group_expert_start.ptr,
                     scratch.group_wmma_expert_start.ptr,
                     scratch.group_tile_expert.ptr,
@@ -7945,6 +7968,7 @@ def run_qwen4_exp_moe(
                     static_tiles * 16,
                     stream=stream,
                     runtime=active_runtime,
+                    **token_pack,
                 )
                 sparse_exact_repair(
                     scratch.expert_down.ptr,

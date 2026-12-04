@@ -20,6 +20,7 @@
 #include <cfloat>
 #include <stdint.h>
 #include <type_traits>
+#include "gguf_k_token_activation.h"
 
 #ifndef HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS
 #define HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS 2
@@ -2077,11 +2078,13 @@ template <bool NARROW_INDEX>
 using q4_iu8_index_t = typename std::conditional<NARROW_INDEX, int, int64_t>::type;
 
 template <typename scalar_t, int ACT_PLANES = 3, int TILE_ROWS = 16,
-          bool NARROW_INDEX = false>
+          bool NARROW_INDEX = false, bool TOKEN_PACKED = false>
 __launch_bounds__(q4_k_iu8_warps<TILE_ROWS>() * 32,
                   TILE_ROWS == Q4_K_IU8_WARP_ROWS ? 2 : 1)
 __global__ void gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel(
     const scalar_t* __restrict__ x,
+    const KTokenActivation* __restrict__ packed,
+    const int64_t* __restrict__ sorted_lanes,
     const int64_t* __restrict__ expert_start_compact,
     const int64_t* __restrict__ expert_start_wmma,
     const int64_t* __restrict__ tile_expert,
@@ -2197,6 +2200,13 @@ __global__ void gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel(
       const index_t local_row = tile_row_in_expert + actrow;
       const bool row_valid = local_row < expert_count;
       const index_t compact_row = row_valid ? (compact_base + local_row) : 0;
+      if constexpr (TOKEN_PACKED) {
+        static_assert(ACT_PLANES == 3 && TILE_ROWS == 16);
+        stage_k_token_activation<TILE_ROWS, IU8_LDS_ROW_STRIDE>(
+            packed, sorted_lanes, row_valid, compact_row, in_features, blk, sub,
+            actrow, lds_row_atrisk, lds_q8a, lds_da, lds_sumq8a);
+        continue;
+      }
       const scalar_t* row_ptr =
           x + compact_row * in_features + blk * QK_K + sub * Q4_K_SUBBLOCK;
       float vals[32];
@@ -2701,7 +2711,7 @@ static bool q4_iu8_narrow_index_admissible(
 }
 
 template <typename scalar_t, int ACT_PLANES = 3, int TILE_ROWS = 16,
-          bool NARROW_INDEX = false>
+          bool NARROW_INDEX = false, bool TOKEN_PACKED = false>
 static int launch_selected_dual_wmma_iu8_risk(
     const scalar_t* x,
     const int64_t* expert_start_compact,
@@ -2720,7 +2730,8 @@ static int launch_selected_dual_wmma_iu8_risk(
     int64_t out_features_b,
     int64_t num_experts,
     int64_t wmma_total_rows,
-    hipStream_t stream) {
+    hipStream_t stream, KTokenActivation* packed = nullptr,
+    const int64_t* sorted_lanes = nullptr) {
   if constexpr (NARROW_INDEX) {
     static_assert(ACT_PLANES == 3 && TILE_ROWS == 16,
                   "narrow sibling is only qualified for the 3-plane16-row body");
@@ -2755,11 +2766,22 @@ static int launch_selected_dual_wmma_iu8_risk(
   const dim3 grid(
       static_cast<unsigned int>((out_features_total + 127) / 128),
       static_cast<unsigned int>(row_tiles));
+  if constexpr (TOKEN_PACKED) {
+    if (packed == nullptr || sorted_lanes == nullptr || compact_rows % 8 != 0 ||
+        compact_rows > 32768 || in_features != 2048 || out_features_a != 512 ||
+        out_features_b != 512 || num_experts != 256) {
+      return static_cast<int>(hipErrorInvalidValue);
+    }
+    const int count = static_cast<int>((compact_rows / 8) * (2048 / 32));
+    hipLaunchKernelGGL(gguf_k_pack_token_iu8, dim3((count + 127) / 128),
+                       dim3(128), 0, stream, x, packed, count);
+    if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+  }
   using index_t = q4_iu8_index_t<NARROW_INDEX>;
   hipLaunchKernelGGL(
-      (gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<scalar_t, ACT_PLANES, TILE_ROWS, NARROW_INDEX>),
+      (gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<scalar_t, ACT_PLANES, TILE_ROWS, NARROW_INDEX, TOKEN_PACKED>),
       grid, block, 0, stream,
-      x, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
+      x, packed, sorted_lanes, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
       qweight_b, out, risk_count, risk_indices,
       static_cast<index_t>(max_risks), risk_multiplier,
       static_cast<index_t>(compact_rows), static_cast<index_t>(in_features),
@@ -3354,6 +3376,21 @@ extern "C" int hipengine_gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16
       qweight_b, out, risk_count, risk_indices, max_risks, risk_multiplier,
       compact_rows, in_features, out_features_a, out_features_b, num_experts,
       wmma_total_rows, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_dual_wmma_iu8_risk_token_packed_bf16(
+    const uint16_t* x, const int64_t* expert_start_compact,
+    const int64_t* expert_start_wmma, const int64_t* tile_expert,
+    const uint8_t* qweight_a, const uint8_t* qweight_b, uint16_t* out,
+    int* risk_count, int* risk_indices, int64_t max_risks, float risk_multiplier,
+    int64_t compact_rows, int64_t in_features, int64_t out_features_a,
+    int64_t out_features_b, int64_t num_experts, int64_t wmma_total_rows,
+    hipStream_t stream, void* workspace, const int64_t* sorted_lanes) {
+  return launch_selected_dual_wmma_iu8_risk<uint16_t, 3, 16, false, true>(
+      x, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
+      qweight_b, out, risk_count, risk_indices, max_risks, risk_multiplier,
+      compact_rows, in_features, out_features_a, out_features_b, num_experts,
+      wmma_total_rows, stream, static_cast<KTokenActivation*>(workspace), sorted_lanes);
 }
 
 // Diagnostic checked-index sibling. No production selector points here.

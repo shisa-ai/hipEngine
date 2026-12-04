@@ -14,6 +14,7 @@
 #include <cfloat>
 #include <stdint.h>
 #include <type_traits>
+#include "gguf_k_token_activation.h"
 
 #ifndef HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS
 #define HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS 2
@@ -160,59 +161,11 @@ bool valid_selected_dual_common(
     int64_t tile_m,
     int64_t tile_n);
 
-// One record per 32 source features, before routing duplicates the row.
-struct alignas(16) Q5KTokenActivation {
-  int8_t q[3][32];
-  float scale[3];
-  int sum[3];
-  int at_risk;
-};
-static_assert(sizeof(Q5KTokenActivation) == 128);
-
-__global__ void gguf_q5_k_pack_token_iu8(
-    const uint16_t* __restrict__ x, Q5KTokenActivation* __restrict__ packed, int count) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count) return;
-  const uint16_t* row = x + i * 32;
-  Q5KTokenActivation record{};
-  float work[32];
-  float amax = 0.0f;
-#pragma unroll
-  for (int j = 0; j < 32; ++j) {
-    const float v = scalar_to_float(row[j]);
-    work[j] = v;
-    amax = fmaxf(amax, fabsf(v));
-    if (!isfinite(v)) record.at_risk = 1;
-  }
-  if (amax > 0.0f && amax < 0x1p-80f) record.at_risk = 1;
-#pragma unroll
-  for (int plane = 0; plane < 3; ++plane) {
-    float plane_max = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) plane_max = fmaxf(plane_max, fabsf(work[j]));
-    const float da = plane_max > 0.0f ? plane_max / 127.0f : 0.0f;
-    record.scale[plane] = da;
-    int qsum = 0;
-    if (da > 0.0f) {
-      const float inv = 1.0f / da;
-#pragma unroll
-      for (int j = 0; j < 32; ++j) {
-        const int q = max(-127, min(127, __float2int_rn(work[j] * inv)));
-        record.q[plane][j] = static_cast<int8_t>(q);
-        qsum += q;
-        work[j] = fmaf(-static_cast<float>(q), da, work[j]);
-      }
-    }
-    record.sum[plane] = qsum;
-  }
-  packed[i] = record;
-}
-
 template <typename scalar_t, bool token_packed>
 __launch_bounds__(128, 2)
 __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
     const scalar_t* __restrict__ x,
-    const Q5KTokenActivation* __restrict__ packed,
+    const KTokenActivation* __restrict__ packed,
     const int64_t* __restrict__ sorted_lanes,
     const int64_t* __restrict__ expert_start_compact,
     const int64_t* __restrict__ expert_start_wmma,
@@ -312,67 +265,55 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
       const bool row_valid = local_row < expert_count;
       const int64_t compact_row = row_valid ? (compact_base + local_row) : 0;
       if constexpr (token_packed) {
-        // Top-8 routing: sorted_lanes stores token * 8 + expert slot.
-        const auto* record = row_valid
-            ? packed + (sorted_lanes[compact_row] >> 3) * (in_features / 32) + blk * 8 + sub
-            : nullptr;
-        if (record && record->at_risk) atomicOr(lds_row_atrisk + actrow, 1);
-#pragma unroll
-        for (int plane = 0; plane < IU8_ACT_PLANES; ++plane) {
-          const int scale_index = plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub;
-          lds_da[scale_index] = record ? record->scale[plane] : 0.0f;
-          lds_sumq8a[scale_index] = record ? record->sum[plane] : 0;
-          int8_t* dst = lds_q8a + plane * 16 * IU8_LDS_ROW_STRIDE +
-                        actrow * IU8_LDS_ROW_STRIDE + sub * Q5_K_SUBBLOCK;
-          if (record) memcpy(dst, record->q[plane], 32);
-          else memset(dst, 0, 32);
-        }
+        stage_k_token_activation<16, IU8_LDS_ROW_STRIDE>(
+            packed, sorted_lanes, row_valid, compact_row, in_features, blk, sub,
+            actrow, lds_row_atrisk, lds_q8a, lds_da, lds_sumq8a);
       } else {
-      const scalar_t* row_ptr =
-          x + compact_row * in_features + blk * QK_K + sub * Q5_K_SUBBLOCK;
-      float vals[32];
-      float amax = 0.0f;
+        const scalar_t* row_ptr =
+            x + compact_row * in_features + blk * QK_K + sub * Q5_K_SUBBLOCK;
+        float vals[32];
+        float amax = 0.0f;
 #pragma unroll
-      for (int l = 0; l < 32; ++l) {
-        const float v = row_valid ? scalar_to_float(row_ptr[l]) : 0.0f;
-        vals[l] = v;
-        amax = fmaxf(amax, fabsf(v));
-        if (!isfinite(v)) {
+        for (int l = 0; l < 32; ++l) {
+          const float v = row_valid ? scalar_to_float(row_ptr[l]) : 0.0f;
+          vals[l] = v;
+          amax = fmaxf(amax, fabsf(v));
+          if (!isfinite(v)) {
+            lds_row_atrisk[actrow] = 1;
+          }
+        }
+        if (row_valid && amax > 0.0f && amax < IU8_ATRISK_AMAX_FLOOR) {
           lds_row_atrisk[actrow] = 1;
         }
-      }
-      if (row_valid && amax > 0.0f && amax < IU8_ATRISK_AMAX_FLOOR) {
-        lds_row_atrisk[actrow] = 1;
-      }
-      float work[32];
+        float work[32];
 #pragma unroll
-      for (int l = 0; l < 32; ++l) work[l] = vals[l];
+        for (int l = 0; l < 32; ++l) work[l] = vals[l];
 #pragma unroll
-      for (int plane = 0; plane < IU8_ACT_PLANES; ++plane) {
-        float plane_max = 0.0f;
+        for (int plane = 0; plane < IU8_ACT_PLANES; ++plane) {
+          float plane_max = 0.0f;
 #pragma unroll
-        for (int l = 0; l < 32; ++l) plane_max = fmaxf(plane_max, fabsf(work[l]));
-        const float da = plane_max > 0.0f ? plane_max / 127.0f : 0.0f;
-        lds_da[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = da;
-        int8_t* dst = lds_q8a + plane * 16 * IU8_LDS_ROW_STRIDE +
-                      actrow * IU8_LDS_ROW_STRIDE + sub * Q5_K_SUBBLOCK;
-        int qsum = 0;
-        if (da > 0.0f) {
-          const float inv = 1.0f / da;
+          for (int l = 0; l < 32; ++l) plane_max = fmaxf(plane_max, fabsf(work[l]));
+          const float da = plane_max > 0.0f ? plane_max / 127.0f : 0.0f;
+          lds_da[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = da;
+          int8_t* dst = lds_q8a + plane * 16 * IU8_LDS_ROW_STRIDE +
+                        actrow * IU8_LDS_ROW_STRIDE + sub * Q5_K_SUBBLOCK;
+          int qsum = 0;
+          if (da > 0.0f) {
+            const float inv = 1.0f / da;
 #pragma unroll
-          for (int l = 0; l < 32; ++l) {
-            int q = __float2int_rn(work[l] * inv);
-            q = max(-127, min(127, q));
-            dst[l] = static_cast<int8_t>(q);
-            qsum += q;
-            work[l] = fmaf(-static_cast<float>(q), da, work[l]);
+            for (int l = 0; l < 32; ++l) {
+              int q = __float2int_rn(work[l] * inv);
+              q = max(-127, min(127, q));
+              dst[l] = static_cast<int8_t>(q);
+              qsum += q;
+              work[l] = fmaf(-static_cast<float>(q), da, work[l]);
+            }
+          } else {
+#pragma unroll
+            for (int l = 0; l < 32; ++l) dst[l] = 0;
           }
-        } else {
-#pragma unroll
-          for (int l = 0; l < 32; ++l) dst[l] = 0;
+          lds_sumq8a[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = qsum;
         }
-        lds_sumq8a[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = qsum;
-      }
       }
     }
     __syncthreads();
@@ -704,7 +645,7 @@ static int launch_selected_dual_wmma_iu8_risk(
     int64_t num_experts,
     int64_t wmma_total_rows,
     hipStream_t stream,
-    Q5KTokenActivation* packed = nullptr,
+    KTokenActivation* packed = nullptr,
     const int64_t* sorted_lanes = nullptr) {
   if (!valid_selected_dual_common(
           x, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
@@ -739,7 +680,7 @@ static int launch_selected_dual_wmma_iu8_risk(
       return static_cast<int>(hipErrorInvalidValue);
     }
     const int count = static_cast<int>((compact_rows / 8) * (2048 / 32));
-    hipLaunchKernelGGL(gguf_q5_k_pack_token_iu8, dim3((count + 127) / 128),
+    hipLaunchKernelGGL(gguf_k_pack_token_iu8, dim3((count + 127) / 128),
                        block, 0, stream, x, packed, count);
     if (const auto status = hipGetLastError(); status != hipSuccess) return status;
   }
@@ -861,7 +802,7 @@ extern "C" int hipengine_gguf_q5_k_selected_dual_wmma_iu8_risk_token_packed_bf16
       static_cast<uint16_t*>(output), static_cast<int*>(risk_count),
       static_cast<int*>(risk_indices), max_risks, risk_multiplier,
       compact_rows, in_features, out_features_a, out_features_b, expert_stride,
-      num_experts, wmma_total_rows, stream, static_cast<Q5KTokenActivation*>(workspace),
+      num_experts, wmma_total_rows, stream, static_cast<KTokenActivation*>(workspace),
       static_cast<const int64_t*>(sorted_lanes));
 }
 
