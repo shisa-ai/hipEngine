@@ -5442,9 +5442,11 @@ def _qwen4_exp_k_grouped_down_key(
     if quant not in {"gguf_q5_k", "gguf_q6_k"}:
         return None
     if (in_features, out_features, experts) == (512, 2048, 256):
-        key = KernelKey(backend, "linear", quant, "selected_grouped_k512_reuse_gemv_bf16_bf16_out")
-        if is_registered(key):
-            return key
+        for variant in ("selected_grouped_k512_col4_gemv_bf16_bf16_out",
+                        "selected_grouped_k512_reuse_gemv_bf16_bf16_out"):
+            key = KernelKey(backend, "linear", quant, variant)
+            if is_registered(key):
+                return key
     key = KernelKey(backend, "linear", quant, "selected_grouped_row4_gemv_bf16_bf16_out")
     return key if is_registered(key) else None
 

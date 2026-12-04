@@ -635,6 +635,16 @@ gguf_q6_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out = _make_selected_groupe
 )
 
 
+gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", "selected_grouped_k512_col4_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", "selected_grouped_k512_col4_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+
+
 def gguf_q8_0_head_pairrows_f32(
     x_ptr: int, qweight_ptr: int, out_ptr: int, tokens: int, heads: int,
     in_features: int, out_features: int, *, stream: int = 0,

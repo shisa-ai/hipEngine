@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: four-column grouped Q5_K/Q6_K expert down raised matched 4K runner prefill from 342.9 to 375.7 tok/s (+9.6%), with bit-identical logits. [Timings and public dispatch](results/2026-12-04-gfx1151-qwen4-expert-down-col4.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-column Q5_K/Q6_K expert down raised matched 4K/128 decode from 29.64 to 31.49 tok/s (+6.2%), with bit-identical logits. [Timings and public dispatch](results/2026-12-04-gfx1151-qwen4-selected-down-decode.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: three-plane Q4_K gate/up with rounding repair raised matched 4K runner prefill from 283.9 to 340.9 tok/s (+20.1%), with bit-identical logits. [Timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q4-repair.json).

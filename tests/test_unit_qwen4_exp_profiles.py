@@ -867,8 +867,8 @@ def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
     rows = {(row['scope'], row['registry_quant']): row for row in resolved.manifest['selections']}
     for quant in ('gguf_q5_k', 'gguf_q6_k'):
         row = rows[f'prefill_rows_ge64_exact_grouped_down_{quant}', quant]
-        assert row['selected_variant'] == 'selected_grouped_k512_reuse_gemv_bf16_bf16_out'
-        assert row['strict_fallback_variant'] == 'selected_grouped_row4_gemv_bf16_bf16_out'
+        assert row['selected_variant'] == 'selected_grouped_k512_col4_gemv_bf16_bf16_out'
+        assert row['strict_fallback_variant'] == 'selected_grouped_k512_reuse_gemv_bf16_bf16_out'
     assert rows['qwen4exp_c1_h256_indexed_sparse_decode_v2', 'bf16_kv']['selected_variant'] == 'strict_ordered_three_pass_v2_spans'
 
 

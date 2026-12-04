@@ -2000,6 +2000,8 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     import_gfx1100_kernel_modules()
 
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
+        gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
         gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
     )
@@ -2032,6 +2034,15 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
          gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out),
     ):
         key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", variant)
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
+
+    for quant, launch in (
+        ("gguf_q5_k", gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out),
+        ("gguf_q6_k", gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out),
+    ):
+        key = KernelKey(_capability("BACKEND"), "linear", quant,
+                        "selected_grouped_k512_col4_gemv_bf16_bf16_out")
         if replace or not is_registered(key):
             register(key, launch, replace=replace)
 

@@ -24,6 +24,8 @@ The [exact Q6_K output head](results/2026-12-04-gfx1151-qwen4-q6-head.json) rais
 
 [Eight-column Q5_K/Q6_K expert down](results/2026-12-04-gfx1151-qwen4-selected-down-decode.json) raised matched 128-step decode from **30.00 to 31.91 tok/s** at 512 prompt tokens and **29.64 to 31.49 tok/s** at 4K, with bit-identical logits on four prompts. Same-shard llama.cpp HIP measured **43.78** and **41.64 tok/s** on the same two prompts in the [original comparison](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json).
 
+[Four-column grouped Q5_K/Q6_K expert down](results/2026-12-04-gfx1151-qwen4-expert-down-col4.json) raised matched 4K runner prefill from **342.9 to 375.7 tok/s** with bit-identical logits. Public 4K/17 request time fell from **12.75 to 11.61 s** with identical greedy output.
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.

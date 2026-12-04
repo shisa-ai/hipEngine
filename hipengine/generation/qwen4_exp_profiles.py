@@ -620,8 +620,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         for row in _strict_selections()
     ) + tuple(
         _selection("linear", f"prefill_rows_ge64_exact_grouped_down_{quant}",
-                   "selected_grouped_k512_reuse_gemv_bf16_bf16_out", _GROUPED_ROW4, quant,
-                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-expert-down-reuse.json")
+                   "selected_grouped_k512_col4_gemv_bf16_bf16_out",
+                   "selected_grouped_k512_reuse_gemv_bf16_bf16_out", quant,
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-expert-down-col4.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + tuple(
         _selection("linear", f"{_SELECTED_DOWN_DECODE_SCOPE}_{quant}", _SELECTED_DOWN_DECODE_PACK8,
