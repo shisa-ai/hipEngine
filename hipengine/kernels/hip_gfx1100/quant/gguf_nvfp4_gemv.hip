@@ -111,6 +111,58 @@ __global__ __launch_bounds__(wave * waves_per_block) void gguf_nvfp4_selected_sh
     }
 }
 
+// A wave accumulates both halves of one Inkling gate/up column, sharing the input loads.
+// Each dot follows the selected shared-input projection's lane and reduction order.
+__global__ __launch_bounds__(wave * waves_per_block) void gguf_nvfp4_selected_shared_situ_f32_kernel(
+        const float* x, const uint8_t* weights, float* out, const int32_t* ids, const float* scales,
+        int routes, int experts, int in_features, int width, int routes_per_input, float gate_cap, float up_cap) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * waves_per_block + threadIdx.x / wave;
+    if (index >= static_cast<size_t>(routes) * width) return;
+    const int lane = threadIdx.x % wave;
+    const int route = index / width;
+    const int column = index % width;
+    const int expert = ids[route];
+    if (expert < 0 || expert >= experts) {
+        if (lane == 0) out[index] = 0.0f;
+        return;
+    }
+
+    const int blocks = in_features / values_per_block;
+    const size_t stride = static_cast<size_t>(blocks) * bytes_per_block;
+    const uint8_t* gate_row = weights + (static_cast<size_t>(expert) * 2 * width + column) * stride;
+    const uint8_t* up_row = gate_row + width * stride;
+    const float* input = x + static_cast<size_t>(route / routes_per_input) * in_features;
+    const int group = lane / 8;
+    const int first = group * 16 + lane % 8;
+    float gate = 0.0f, up = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const float gate_scale = decode_scale(gate_row[group]);
+        const float up_scale = decode_scale(up_row[group]);
+        const unsigned gate_codes = gate_row[4 + lane], up_codes = up_row[4 + lane];
+        const float lo = input[first], hi = input[first + 8];
+        gate = fmaf(gate_scale * decode_fp4<true>(gate_codes & 15), lo, gate);
+        gate = fmaf(gate_scale * decode_fp4<true>(gate_codes >> 4), hi, gate);
+        up = fmaf(up_scale * decode_fp4<true>(up_codes & 15), lo, up);
+        up = fmaf(up_scale * decode_fp4<true>(up_codes >> 4), hi, up);
+        gate_row += bytes_per_block;
+        up_row += bytes_per_block;
+        input += values_per_block;
+    }
+    for (int shift = wave / 2; shift; shift /= 2) {
+        gate += __shfl_down(gate, shift, wave);
+        up += __shfl_down(up, shift, wave);
+    }
+    if (lane == 0) {
+        const float scale = scales ? scales[route] : 1.0f;
+        gate *= scale;
+        up *= scale;
+        // Same operation order as inkling2_split_activation, after outer scaling.
+        const float e = expf(-fabsf(gate));
+        const float sigmoid = (gate >= 0.0f ? 1.0f : e) / (1.0f + e);
+        out[index] = (gate_cap * tanhf(gate / gate_cap) * sigmoid) * (up_cap * tanhf(up / up_cap));
+    }
+}
+
 template<bool shared_input, int active_routes, int outputs>
 __device__ __forceinline__ void selected_tile_f32(
         const float* x, const uint8_t* weights, float* out, const int32_t* records, const float* scales,
@@ -299,6 +351,21 @@ extern "C" int hipengine_gguf_nvfp4_selected_shared_register_fp4_f32_f32_out(
         int routes, int experts, int in_features, int out_features, int routes_per_input, hipStream_t stream) {
     return launch_shared_selected<true>(x, weights, out, ids, scales, routes, experts, in_features, out_features,
                                         routes_per_input, stream);
+}
+
+extern "C" int hipengine_gguf_nvfp4_selected_shared_situ_f32_f32_out(
+        const float* x, const uint8_t* weights, float* out, const int32_t* ids, const float* scales,
+        int routes, int experts, int in_features, int width, int routes_per_input,
+        float gate_cap, float up_cap, hipStream_t stream) {
+    if (!x || !weights || !out || !ids || routes <= 0 || routes > 65535 || experts <= 0 || in_features <= 0 ||
+        in_features % values_per_block || width <= 0 || routes_per_input <= 0 || routes % routes_per_input ||
+        !(gate_cap > 0.0f) || !(up_cap > 0.0f)) return hipErrorInvalidValue;
+    const size_t blocks = (static_cast<size_t>(routes) * width + waves_per_block - 1) / waves_per_block;
+    if (blocks > INT32_MAX) return hipErrorInvalidValue;
+    hipLaunchKernelGGL(gguf_nvfp4_selected_shared_situ_f32_kernel, dim3(blocks), dim3(wave * waves_per_block), 0,
+                       stream, x, weights, out, ids, scales, routes, experts, in_features, width, routes_per_input,
+                       gate_cap, up_cap);
+    return hipGetLastError();
 }
 
 extern "C" int hipengine_gguf_nvfp4_selected_tile4_f32_f32_out(

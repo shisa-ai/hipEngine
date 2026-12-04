@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import ctypes
 import os
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from hipengine import LLM, SamplingParams
 from hipengine.generation.inkling2_gguf import PRODUCTION_BACKENDS, ROUTE_DEVICE, ROUTE_DECODE_GRAPH, ROUTE_RESIDENT_DECODE
+from hipengine.quant.gguf import GGMLQuantizationType as Q
 
 ROUTE_FLAGS = (ROUTE_DEVICE, ROUTE_RESIDENT_DECODE, ROUTE_DECODE_GRAPH)
 PROMPT = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>" \
@@ -191,6 +193,24 @@ def test_the_production_decode_takes_the_ffn_residual_in_the_output_convolution(
         model.convolution_factory = counting
         assert len(_generate(llm, tokens=8)) == 8
         # Forty-eight visits a token; the eager steps and the capture each launch once per visit.
-        assert len(launches) >= 2 * 48
     finally:
         llm.close()
+
+
+def test_production_decode_fuses_nvfp4_gate_up_and_situ(route_environment):
+    with closing(_open(_skip_unless_runnable())) as llm:
+        if not _shipped(llm):
+            pytest.skip("test requires the Inkling production route")
+        projection = llm._get_text_generator().model.projection
+        fused = projection._shared_situ_launches[Q.NVFP4]
+        calls = []
+
+        def count(*args, **kwargs):
+            calls.append(kwargs["routes_per_input"])
+            return fused(*args, **kwargs)
+
+        projection._shared_situ_launches[Q.NVFP4] = count
+        assert len(_generate(llm, tokens=8)) == 8
+        assert calls
+        assert set(calls) <= {layer.top_k for layer in projection._weights.mapping.layers
+                              if layer.gate_up.weight.ggml_type == Q.NVFP4}

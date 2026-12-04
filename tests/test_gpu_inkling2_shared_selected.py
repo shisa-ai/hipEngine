@@ -6,10 +6,15 @@ from contextlib import ExitStack
 import numpy as np
 import pytest
 
-from hipengine.core.hip import get_hip_runtime
+from hipengine.core.hip import HipError, HipMemcpyKind, get_hip_runtime
 from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
-from hipengine.kernels.hip_gfx1100.quant.gguf_nvfp4_gemv import _launch_selected, _launch_shared_selected
-from hipengine.kernels.hip_gfx1100.quant.inkling2_experts import launch_replicate_row
+from hipengine.kernels.cpu_reference.inkling2_mini import split_expert_activation
+from hipengine.kernels.hip_gfx1100.quant.gguf_nvfp4_gemv import (
+    _launch_selected,
+    _launch_shared_selected,
+    _launch_shared_situ,
+)
+from hipengine.kernels.hip_gfx1100.quant.inkling2_experts import launch_replicate_row, launch_split_expert_activation
 
 
 def _available():
@@ -88,13 +93,57 @@ def test_shared_input_selected_matches_the_selected_projection_over_replicated_r
         # Null scales are a factor of one; a route count that does not divide by the rows is refused.
         _launch_shared_selected(hp, wp, out, ip, 0, routes, experts, n, m, routes_per_input=routes // 2, **common)
         runtime.memcpy(unscaled.ctypes.data, out, unscaled.nbytes, Copy.DEVICE_TO_HOST)
-        from hipengine.core.hip import HipError
-
         with pytest.raises(HipError, match="shared-input selected projection failed"):
             _launch_shared_selected(hp, wp, out, ip, sp, routes, experts, n, m, routes_per_input=3, **common)
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
     np.testing.assert_allclose(actual, _reference(x, weights, ids, scales, experts, n, m), rtol=2e-5, atol=0.02)
     np.testing.assert_allclose(unscaled, _reference(x, weights, ids, None, experts, n, m), rtol=2e-5, atol=0.02)
+
+
+@pytest.mark.parametrize("n,width,group,scaled", [(2304, 1152, 8, True), (64, 13, 3, False), (192, 7, 2, True)])
+def test_shared_gate_up_situ_matches_the_two_kernels(n, width, group, scaled):
+    arch = _available()
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(702)
+    experts, routes = 4, 2 * group
+    weights = rng.integers(0, 256, (experts, 2 * width, n // 64, 36), dtype=np.uint8)
+    weights[..., :4] = rng.integers(0, 128, weights[..., :4].shape, dtype=np.uint8)
+    hidden = rng.standard_normal((2, n), dtype=np.float32)
+    ids = np.resize(np.array([0, 2, -1, 4, 2], np.int32), routes)
+    scales = rng.uniform(0.05, 1.5, routes).astype(np.float32)
+    caps = (7.0, 9.0)
+    expected = np.full((routes, width), np.nan, np.float32)
+    actual = expected.copy()
+    with ExitStack() as owned:
+        def upload(data):
+            ptr = runtime.malloc(data.nbytes)
+            owned.callback(runtime.free, ptr)
+            runtime.memcpy(ptr, data.ctypes.data, data.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            return ptr
+
+        wp, xp, ip = map(upload, (weights, hidden, ids))
+        sp = upload(scales) if scaled else 0
+        paired = upload(np.empty((routes, 2 * width), np.float32))
+        ref, out = map(upload, (expected, actual))
+        args = (ip, sp, routes, experts, n)
+        common = dict(target_arch=arch, routes_per_input=group)
+        _launch_shared_selected(xp, wp, paired, *args, 2 * width, **common, register_fp4=True)
+        launch_split_expert_activation(paired, ref, routes, width, *caps, target_arch=arch)
+        _launch_shared_situ(xp, wp, out, *args, width, *caps, **common)
+        for host, ptr in ((expected, ref), (actual, out)):
+            runtime.memcpy(host.ctypes.data, ptr, host.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        with pytest.raises(HipError, match="SITU projection failed"):
+            _launch_shared_situ(xp, wp, out, *args, width, 0.0, caps[1], **common)
+    assert np.isfinite(actual).all()
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    if width < 32:
+        valid = (0 <= ids) & (ids < experts)
+        x = hidden[np.arange(routes) // group][valid]
+        gate, up = np.split(_reference(x, weights, ids[valid], scales[valid] if scaled else None,
+                                       experts, n, 2 * width), 2, axis=-1)
+        ref = np.zeros_like(actual)
+        ref[valid] = split_expert_activation(gate, up, *caps)
+        np.testing.assert_allclose(actual, ref, rtol=2e-5, atol=2e-4)
 
 
 def test_replicated_rows_equal_the_source_row():

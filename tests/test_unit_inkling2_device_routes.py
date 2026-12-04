@@ -72,6 +72,7 @@ def _routed_projection():
     projection._selected_launches = {Q.NVFP4: lambda *args: calls.append(("selected", *args))}
     projection._shared_selected_launches = {
         Q.NVFP4: lambda *args, **kwargs: calls.append(("shared", *args, kwargs["routes_per_input"]))}
+    projection._shared_situ_launches = {}
     projection._replicate = lambda *args: calls.append(("replicate", *args))
     projection._activation = lambda *args: calls.append(("activation", *args))
     projection._mix = lambda *args, **kwargs: calls.append(("mix", *args, kwargs))
@@ -100,6 +101,27 @@ def test_device_route_experts_use_the_selected_f32_kernels_with_the_route_scales
         ("mix", 0xA000, 0x4000, 0x9000, 8, 2304, {"tokens": 1}),
     ]
     assert projection.device_routes_supported(_visit()) is True
+
+
+def test_single_row_fuses_gate_up_and_activation_but_multiple_rows_keep_the_chain():
+    from hipengine.quant.gguf import GGMLQuantizationType as Q
+
+    projection, calls, copies = _routed_projection()
+    projection._shared_situ_launches = {
+        Q.NVFP4: lambda *args, **kw: calls.append(("situ", *args, kw["routes_per_input"]))}
+    route = {"ids": 0x3000, "mix": 0x4000, "gate_scales": 0x5000, "down_scales": 0x6000,
+             "top_k": 8, "experts": 128, "routes": 8}
+    projection.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route=route)
+    active = 0xA000 + 8 * 2304 * 4
+    assert copies == []
+    assert calls == [
+        ("situ", 0x7000, 0x1000, active, 0x3000, 0x5000, 8, 128, 2304, 1152, 8.0, 8.0, 8),
+        ("selected", active, 0x2000, 0xA000, 0x3000, 0x6000, 8, 128, 1152, 2304),
+        ("mix", 0xA000, 0x4000, 0x9000, 8, 2304, {"tokens": 1}),
+    ]
+    calls.clear()
+    projection.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route={**route, "routes": 16})
+    assert [call[0] for call in calls] == ["shared", "activation", "selected", "mix"]
 
 
 def test_device_route_experts_replicate_the_row_in_one_launch_without_a_shared_projection():

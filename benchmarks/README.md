@@ -1,6 +1,24 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-11-12 UTC**
+Last updated: **2026-12-04 UTC**
+
+## Inkling 2 Mini decode — Radeon Pro W7900
+
+Mainline `UD-Q4_K_M` on **epyc / Radeon Pro W7900** (`gfx1100`), default
+`production` profile, FP32 KV, one greedy stream, and 128 output tokens.
+The comparison alternated the unfused and fused builds in both orders, with
+five measured requests and one warmup per prompt length in each run.
+
+| Prompt tokens | Separate gate/up and SITU (tok/s) | Fused gate/up and SITU (tok/s) | Change |
+| ---: | ---: | ---: | ---: |
+| 47 | 44.63 | 46.72 | +4.7% |
+| 575 | 38.24 | 39.92 | +4.4% |
+| 2,057 | 33.61 | 35.02 | +4.2% |
+
+Rates are means of the two run medians per build. The generated IDs match in all
+runs, and the production quality gate passes. The steady short-prompt trace
+shows 1,450 → 1,406 launches per decode step.
+[Commands, measurements, and correctness checks](results/2026-12-04-w7900-inkling2-mini-nvfp4-situ.json).
 
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
