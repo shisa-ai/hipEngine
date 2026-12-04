@@ -389,4 +389,11 @@ def test_live_qwen4_35b_a3b_artifact_validates_from_disk() -> None:
     assert model_map.config.geometry == QWEN4_35B_A3B
     assert len(model_map.tensor_refs) == 1_022
     assert len({ref.source.name for ref in model_map.tensor_refs}) == 882
-    assert model_map.layer(0).tensor("attn_qkv").tensor.data_offset % 256 == 0
+    # On disk, the gate range begins exactly where the qkv range ends.
+    qkv = model_map.layer(0).tensor("attn_qkv")
+    gate = model_map.layer(0).tensor("attn_gate")
+    row_bytes = qkv.tensor.byte_shape[1]
+    assert qkv.source is gate.source
+    assert qkv.tensor.data_offset == qkv.source.data_offset
+    assert gate.tensor.data_offset - qkv.tensor.data_offset == qkv.row_count * row_bytes
+    assert (gate.row_start, qkv.row_count, row_bytes) == (8192, 8192, 2176)
