@@ -8,10 +8,10 @@ Last updated: **2026-12-04 UTC**
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| hipEngine public API | 460.1–461.4 | 41.79–41.95 |
-| llama.cpp HIP | 1,273.7 | 41.6 |
+| hipEngine public API | 459.2–459.9 | 41.70–41.78 |
+| llama.cpp HIP | 1,254.9–1,286.0 | 41.55–41.64 |
 
-[hipEngine public API timings and GPU trace](results/2026-12-04-gfx1151-qwen4-gr-down-fused.json) · [llama.cpp](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json)
+Ranges are medians across four prompts with the same input IDs. Each engine reproduced its own greedy outputs, but the outputs differed between engines. [Paired workloads, timings, and protocol](results/2026-12-04-gfx1151-qwen4-peer-4k-refresh.json).
 
 ## Hy4 Flash Q4_K_M — ZBook
 
