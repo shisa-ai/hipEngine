@@ -1,3 +1,5 @@
+- **2026-12-04** — First Qwen4-35B-A3B `UD-Q4_K_XL` diagnostic on the Radeon 8060S desktop: at 4K, hipEngine strict measured 78.5 prefill / 16.4 decode tok/s vs. llama.cpp HIP at 1,273.7 / 41.6 on the same weights and prompt IDs. [Both passes and output checks](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json).
+
 - **2026-11-28** — Staging each wide dense projection's inputs once raised Hy4 prefill from 112–114 to 120–123 tok/s on the ZBook p512 suite. The matched speed ratio rose 7.3%; all 680 teacher-forced rows were bit-identical to the previous build. [Both runs and GPU timings](results/2026-11-28-gfx1151-hy4-staged-dense.json).
 
 - **2026-11-28** — With grouped experts, 512-row Hy4 prefill chunks raised throughput from 105–110 to 112–114 tok/s on the ZBook p512 suite. The speed ratio against llama.cpp rose from 0.437 to 0.460 on both runs; peak GTT use rose by 0.64 GiB. [Timings and accuracy](results/2026-11-28-gfx1151-hy4-chunk512-p512.json).

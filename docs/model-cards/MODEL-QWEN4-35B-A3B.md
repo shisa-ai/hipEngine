@@ -67,8 +67,7 @@ engine pairing rather than of the Qwen4 support. The remaining gap is not
 diagnosed. For three chat-formatted prompts (effort low, high, off), the greedy
 continuation text is the same in both engines up to the end-of-turn token.
 
-Timing from these runs is not a benchmark: after kernel compilation, a
-64-token request took a median of 2.48 s including prefill.
+The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3b-ud-q4_k_xl--radeon-8060s-desktop) measures the strict path against llama.cpp HIP on the same shards. The timings are diagnostic; the runs did not establish cross-engine output equivalence.
 
 ## Open gaps
 
@@ -77,4 +76,4 @@ Timing from these runs is not a benchmark: after kernel compilation, a
   is unaffected and an explicit speculative request fails by name.
 - Vision: the mmproj was not exercised.
 - `hip_gfx1100`: not exercised.
-- No benchmark rows and no production plan.
+- No production plan for Qwen4's tensor layout.

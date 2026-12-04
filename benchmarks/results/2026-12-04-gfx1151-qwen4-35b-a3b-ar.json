@@ -1,0 +1,1443 @@
+{
+  "schema": 1,
+  "status": "diagnostic_no_cross_engine_parity_claim",
+  "date": "2026-12-04",
+  "host_device": "AMD Radeon 8060S (gfx1151), Ryzen AI Max+ 395, 120 GiB unified",
+  "power_profile": "balanced; auto GPU DPM",
+  "llama_source_commit": "59b716523f1ba73be12a9f0f51eb4c072b7fa523",
+  "execution_profile_schema_version": 1,
+  "arms": {
+    "hip-q4": {
+      "runs": [
+        {
+          "metadata": {
+            "host": {
+              "hostname": "gfx1151",
+              "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+              "kernel": "7.3.1-1-cachyos",
+              "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+              "cpu_governors": {
+                "powersave": 32
+              },
+              "gpu_clock_policies": {
+                "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+              },
+              "rocm_platform": "10.0.0",
+              "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+            },
+            "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+            "model_root": "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+            "quant": "gguf_qwen4_35b_a3b_ud_q4_k_xl",
+            "source": {
+              "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+              "head": "d6cd256809f5957ac7385d310fc4b1fffdf1c75a",
+              "tracked_clean": false
+            },
+            "profile": {
+              "requested": "strict",
+              "manifest_sha256": "9b8e4fb3f7403121412c2074f3c1b94be20ce2e87a8a646c63304dcaa5294baa",
+              "strict_manifest_sha256": "9b8e4fb3f7403121412c2074f3c1b94be20ce2e87a8a646c63304dcaa5294baa",
+              "fell_back_to_strict": false
+            },
+            "protocol": {
+              "case_ids": [
+                "code-p512",
+                "code-p1024",
+                "code-p4096",
+                "general_en-p512",
+                "general_en-p1024",
+                "general_en-p4096",
+                "general_ja-p512",
+                "general_ja-p1024",
+                "general_ja-p4096",
+                "mixed_ja_en-p512",
+                "mixed_ja_en-p1024",
+                "mixed_ja_en-p4096"
+              ],
+              "capture_mode": "compact",
+              "prefill_kwargs": {
+                "capture_logits": false,
+                "capture_target_hidden": false
+              },
+              "step_kwargs": {
+                "capture_logits": false,
+                "capture_target_hidden": false,
+                "token_id_resident": true
+              },
+              "ple_cache_mode": "warm",
+              "ple_cache_scope": "per_layer_token_embd.weight file range only",
+              "ple_telemetry": false,
+              "ple_random_access": "off",
+              "warmups_per_case": 1,
+              "measured_repetitions": 3,
+              "decode_transitions": 128,
+              "visible_output_tokens": 129,
+              "prefill_chunk_size": 512,
+              "timing_boundary": "synchronized runner.prefill including the first greedy output, followed by exactly N synchronized autoregressive runner.step transitions"
+            },
+            "memory_before_close": {
+              "current_allocated_bytes": 24847213056,
+              "peak_allocated_bytes": 24847213056,
+              "total_allocated_bytes": 24847213056,
+              "total_freed_bytes": 0,
+              "active_allocations": 1383,
+              "peak_allocations": 1383
+            },
+            "warmup_output_hashes": [
+              {
+                "case_id": "code-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a"
+              },
+              {
+                "case_id": "general_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "9111a50357e9e20c4944ebd0248273447c987223a708adf219e710b1b7c4fd96"
+              },
+              {
+                "case_id": "general_ja-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "4fd4f059d46e39f2181c18b1c5ea516a627254dd7e39567b39a564cc51cc9830"
+              },
+              {
+                "case_id": "mixed_ja_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "6017602448dbaa500dde22a5f2f3fb77e971ff95681dfd06fc29b8f0d61a5173"
+              },
+              {
+                "case_id": "code-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "2947fc6d4e2f3389140a7198d15356e720658f02c903aeca078c365984ebf9ee"
+              },
+              {
+                "case_id": "general_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "056103b677998355057d5237e7b5b77ee60b3b3b097daae3f4c332dcc856a6ab"
+              },
+              {
+                "case_id": "general_ja-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "184c44e5c529091870e661acf582ff5bc7c10dfbce8e69f215ab49988f9a676b"
+              },
+              {
+                "case_id": "mixed_ja_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "85bfd19d3526a940644173aa932b6971eaa25bd2be3cde15602ad54fbacabb5b"
+              },
+              {
+                "case_id": "code-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "0b7333460738b8a9b667f5151c73e88cf7bc5c2e2855f59ce4c4044812188475"
+              },
+              {
+                "case_id": "general_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887"
+              },
+              {
+                "case_id": "general_ja-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb"
+              },
+              {
+                "case_id": "mixed_ja_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847"
+              }
+            ]
+          },
+          "samples": [
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":0,"prefill_tok_s":87.09848345080059,"decode_tok_s":27.739055741495548,"prefill_ms":5878.403156,"decode_ms":4614.432488,"output_token_ids_sha256":"66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":0,"prefill_tok_s":84.96195677544718,"decode_tok_s":27.735027999938684,"prefill_ms":6026.226554,"decode_ms":4615.102606,"output_token_ids_sha256":"9111a50357e9e20c4944ebd0248273447c987223a708adf219e710b1b7c4fd96","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":0,"prefill_tok_s":85.63778364705844,"decode_tok_s":27.733118585627317,"prefill_ms":5978.66944,"decode_ms":4615.420354,"output_token_ids_sha256":"4fd4f059d46e39f2181c18b1c5ea516a627254dd7e39567b39a564cc51cc9830","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":0,"prefill_tok_s":85.13953701638589,"decode_tok_s":27.73298734212985,"prefill_ms":6013.65732,"decode_ms":4615.442196,"output_token_ids_sha256":"6017602448dbaa500dde22a5f2f3fb77e971ff95681dfd06fc29b8f0d61a5173","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":0,"prefill_tok_s":84.30765064983308,"decode_tok_s":26.728249466653025,"prefill_ms":12145.991403,"decode_ms":4788.940636,"output_token_ids_sha256":"2947fc6d4e2f3389140a7198d15356e720658f02c903aeca078c365984ebf9ee","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":0,"prefill_tok_s":84.82076341794465,"decode_tok_s":26.73131357517444,"prefill_ms":12072.515723,"decode_ms":4788.391698,"output_token_ids_sha256":"056103b677998355057d5237e7b5b77ee60b3b3b097daae3f4c332dcc856a6ab","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":0,"prefill_tok_s":85.75145183865425,"decode_tok_s":26.737417672770246,"prefill_ms":11941.48878,"decode_ms":4787.298518,"output_token_ids_sha256":"184c44e5c529091870e661acf582ff5bc7c10dfbce8e69f215ab49988f9a676b","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":0,"prefill_tok_s":85.10318724511707,"decode_tok_s":26.71971777007528,"prefill_ms":12032.451817,"decode_ms":4790.469761,"output_token_ids_sha256":"85bfd19d3526a940644173aa932b6971eaa25bd2be3cde15602ad54fbacabb5b","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":0,"prefill_tok_s":77.76129902048851,"decode_tok_s":16.454275203709745,"prefill_ms":52674.017173,"decode_ms":7779.13329,"output_token_ids_sha256":"0b7333460738b8a9b667f5151c73e88cf7bc5c2e2855f59ce4c4044812188475","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":0,"prefill_tok_s":78.04702694451423,"decode_tok_s":16.459428894995078,"prefill_ms":52481.179109,"decode_ms":7776.697528,"output_token_ids_sha256":"62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":0,"prefill_tok_s":78.79520458711585,"decode_tok_s":16.454545071392957,"prefill_ms":51982.858874,"decode_ms":7779.005706,"output_token_ids_sha256":"74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":0,"prefill_tok_s":78.8719098359121,"decode_tok_s":16.450792952588053,"prefill_ms":51932.304017,"decode_ms":7780.779952,"output_token_ids_sha256":"35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":1,"prefill_tok_s":78.73967568962357,"decode_tok_s":16.452983555592304,"prefill_ms":52019.518294,"decode_ms":7779.743994,"output_token_ids_sha256":"74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":1,"prefill_tok_s":78.1780944239099,"decode_tok_s":16.45450951622551,"prefill_ms":52393.193134,"decode_ms":7779.022515,"output_token_ids_sha256":"62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":1,"prefill_tok_s":77.90908088945329,"decode_tok_s":16.451350254931384,"prefill_ms":52574.102444,"decode_ms":7780.516372,"output_token_ids_sha256":"0b7333460738b8a9b667f5151c73e88cf7bc5c2e2855f59ce4c4044812188475","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":1,"prefill_tok_s":86.14288174601168,"decode_tok_s":26.736349910652667,"prefill_ms":11887.227119,"decode_ms":4787.489707,"output_token_ids_sha256":"85bfd19d3526a940644173aa932b6971eaa25bd2be3cde15602ad54fbacabb5b","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":1,"prefill_tok_s":85.96765433206363,"decode_tok_s":26.734796619817736,"prefill_ms":11911.456791,"decode_ms":4787.76786,"output_token_ids_sha256":"184c44e5c529091870e661acf582ff5bc7c10dfbce8e69f215ab49988f9a676b","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":1,"prefill_tok_s":84.41073247548377,"decode_tok_s":26.73584270758992,"prefill_ms":12131.158799,"decode_ms":4787.58053,"output_token_ids_sha256":"056103b677998355057d5237e7b5b77ee60b3b3b097daae3f4c332dcc856a6ab","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":1,"prefill_tok_s":84.49886950064116,"decode_tok_s":26.73216533922955,"prefill_ms":12118.505325,"decode_ms":4788.239126,"output_token_ids_sha256":"2947fc6d4e2f3389140a7198d15356e720658f02c903aeca078c365984ebf9ee","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":1,"prefill_tok_s":85.57575043650334,"decode_tok_s":27.717649810269027,"prefill_ms":5983.003332,"decode_ms":4617.996146,"output_token_ids_sha256":"6017602448dbaa500dde22a5f2f3fb77e971ff95681dfd06fc29b8f0d61a5173","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":1,"prefill_tok_s":85.64411369721114,"decode_tok_s":27.737051545652257,"prefill_ms":5978.22755,"decode_ms":4614.765913,"output_token_ids_sha256":"4fd4f059d46e39f2181c18b1c5ea516a627254dd7e39567b39a564cc51cc9830","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":1,"prefill_tok_s":84.7474461022762,"decode_tok_s":27.73374650699096,"prefill_ms":6041.479992,"decode_ms":4615.315856,"output_token_ids_sha256":"9111a50357e9e20c4944ebd0248273447c987223a708adf219e710b1b7c4fd96","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":1,"prefill_tok_s":84.42019522848805,"decode_tok_s":27.721891989647794,"prefill_ms":6064.899502,"decode_ms":4617.289471,"output_token_ids_sha256":"66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":1,"prefill_tok_s":78.66839300583159,"decode_tok_s":16.452690294713165,"prefill_ms":52066.654008,"decode_ms":7779.882664,"output_token_ids_sha256":"35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":2,"prefill_tok_s":88.19599641250727,"decode_tok_s":27.730689081795145,"prefill_ms":5805.252175,"decode_ms":4615.824714,"output_token_ids_sha256":"4fd4f059d46e39f2181c18b1c5ea516a627254dd7e39567b39a564cc51cc9830","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":2,"prefill_tok_s":85.13405112079951,"decode_tok_s":27.73416949173381,"prefill_ms":6014.04483,"decode_ms":4615.245466,"output_token_ids_sha256":"6017602448dbaa500dde22a5f2f3fb77e971ff95681dfd06fc29b8f0d61a5173","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":2,"prefill_tok_s":84.49167838592307,"decode_tok_s":26.722765389476283,"prefill_ms":12119.536735,"decode_ms":4789.923428,"output_token_ids_sha256":"2947fc6d4e2f3389140a7198d15356e720658f02c903aeca078c365984ebf9ee","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":2,"prefill_tok_s":84.61940551569782,"decode_tok_s":26.722876349765258,"prefill_ms":12101.243134,"decode_ms":4789.903539,"output_token_ids_sha256":"056103b677998355057d5237e7b5b77ee60b3b3b097daae3f4c332dcc856a6ab","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":2,"prefill_tok_s":85.8894188141054,"decode_tok_s":26.72135775948456,"prefill_ms":11922.306777,"decode_ms":4790.175752,"output_token_ids_sha256":"184c44e5c529091870e661acf582ff5bc7c10dfbce8e69f215ab49988f9a676b","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":2,"prefill_tok_s":85.1026772281938,"decode_tok_s":26.73040512835486,"prefill_ms":12032.523927,"decode_ms":4788.554434,"output_token_ids_sha256":"85bfd19d3526a940644173aa932b6971eaa25bd2be3cde15602ad54fbacabb5b","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":2,"prefill_tok_s":77.70476981906172,"decode_tok_s":16.45368570906915,"prefill_ms":52712.33683,"decode_ms":7779.411997,"output_token_ids_sha256":"0b7333460738b8a9b667f5151c73e88cf7bc5c2e2855f59ce4c4044812188475","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":2,"prefill_tok_s":78.0634285070685,"decode_tok_s":16.451276926856927,"prefill_ms":52470.15252,"decode_ms":7780.551052,"output_token_ids_sha256":"62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":2,"prefill_tok_s":78.77243596511542,"decode_tok_s":16.45522477384844,"prefill_ms":51997.884156,"decode_ms":7778.684385,"output_token_ids_sha256":"74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":2,"prefill_tok_s":78.75409092831153,"decode_tok_s":16.4522843993161,"prefill_ms":52009.996582,"decode_ms":7780.074602,"output_token_ids_sha256":"35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":2,"prefill_tok_s":86.91426246888192,"decode_tok_s":27.741279260554258,"prefill_ms":5890.862851,"decode_ms":4614.062632,"output_token_ids_sha256":"66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":2,"prefill_tok_s":84.83604080719873,"decode_tok_s":27.750105977925728,"prefill_ms":6035.170844,"decode_ms":4612.594997,"output_token_ids_sha256":"9111a50357e9e20c4944ebd0248273447c987223a708adf219e710b1b7c4fd96","decode_transitions":128}
+          ]
+        },
+        {
+          "metadata": {
+            "host": {
+              "hostname": "gfx1151",
+              "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+              "kernel": "7.3.1-1-cachyos",
+              "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+              "cpu_governors": {
+                "powersave": 32
+              },
+              "gpu_clock_policies": {
+                "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+              },
+              "rocm_platform": "10.0.0",
+              "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+            },
+            "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+            "model_root": "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+            "quant": "gguf_qwen4_35b_a3b_ud_q4_k_xl",
+            "source": {
+              "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+              "head": "5a7f2e1f4b276e5eef14360e4f8a288240c33a71",
+              "tracked_clean": true
+            },
+            "profile": {
+              "requested": "strict",
+              "manifest_sha256": "9b8e4fb3f7403121412c2074f3c1b94be20ce2e87a8a646c63304dcaa5294baa",
+              "strict_manifest_sha256": "9b8e4fb3f7403121412c2074f3c1b94be20ce2e87a8a646c63304dcaa5294baa",
+              "fell_back_to_strict": false
+            },
+            "protocol": {
+              "case_ids": [
+                "code-p512",
+                "code-p1024",
+                "code-p4096",
+                "general_en-p512",
+                "general_en-p1024",
+                "general_en-p4096",
+                "general_ja-p512",
+                "general_ja-p1024",
+                "general_ja-p4096",
+                "mixed_ja_en-p512",
+                "mixed_ja_en-p1024",
+                "mixed_ja_en-p4096"
+              ],
+              "capture_mode": "compact",
+              "prefill_kwargs": {
+                "capture_logits": false,
+                "capture_target_hidden": false
+              },
+              "step_kwargs": {
+                "capture_logits": false,
+                "capture_target_hidden": false,
+                "token_id_resident": true
+              },
+              "ple_cache_mode": "warm",
+              "ple_cache_scope": "per_layer_token_embd.weight file range only",
+              "ple_telemetry": false,
+              "ple_random_access": "off",
+              "warmups_per_case": 1,
+              "measured_repetitions": 3,
+              "decode_transitions": 128,
+              "visible_output_tokens": 129,
+              "prefill_chunk_size": 512,
+              "timing_boundary": "synchronized runner.prefill including the first greedy output, followed by exactly N synchronized autoregressive runner.step transitions"
+            },
+            "memory_before_close": {
+              "current_allocated_bytes": 24847213056,
+              "peak_allocated_bytes": 24847213056,
+              "total_allocated_bytes": 24847213056,
+              "total_freed_bytes": 0,
+              "active_allocations": 1383,
+              "peak_allocations": 1383
+            },
+            "warmup_output_hashes": [
+              {
+                "case_id": "code-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a"
+              },
+              {
+                "case_id": "general_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "9111a50357e9e20c4944ebd0248273447c987223a708adf219e710b1b7c4fd96"
+              },
+              {
+                "case_id": "general_ja-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "4fd4f059d46e39f2181c18b1c5ea516a627254dd7e39567b39a564cc51cc9830"
+              },
+              {
+                "case_id": "mixed_ja_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "6017602448dbaa500dde22a5f2f3fb77e971ff95681dfd06fc29b8f0d61a5173"
+              },
+              {
+                "case_id": "code-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "2947fc6d4e2f3389140a7198d15356e720658f02c903aeca078c365984ebf9ee"
+              },
+              {
+                "case_id": "general_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "056103b677998355057d5237e7b5b77ee60b3b3b097daae3f4c332dcc856a6ab"
+              },
+              {
+                "case_id": "general_ja-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "184c44e5c529091870e661acf582ff5bc7c10dfbce8e69f215ab49988f9a676b"
+              },
+              {
+                "case_id": "mixed_ja_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "85bfd19d3526a940644173aa932b6971eaa25bd2be3cde15602ad54fbacabb5b"
+              },
+              {
+                "case_id": "code-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "0b7333460738b8a9b667f5151c73e88cf7bc5c2e2855f59ce4c4044812188475"
+              },
+              {
+                "case_id": "general_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887"
+              },
+              {
+                "case_id": "general_ja-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb"
+              },
+              {
+                "case_id": "mixed_ja_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847"
+              }
+            ]
+          },
+          "samples": [
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":0,"prefill_tok_s":87.36899038662207,"decode_tok_s":27.782975756693215,"prefill_ms":5860.202776,"decode_ms":4607.137879,"output_token_ids_sha256":"66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":0,"prefill_tok_s":84.81977721938073,"decode_tok_s":27.777807430346083,"prefill_ms":6036.328045,"decode_ms":4607.995081,"output_token_ids_sha256":"9111a50357e9e20c4944ebd0248273447c987223a708adf219e710b1b7c4fd96","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":0,"prefill_tok_s":85.778708956818,"decode_tok_s":27.786795479338544,"prefill_ms":5968.847121,"decode_ms":4606.504557,"output_token_ids_sha256":"4fd4f059d46e39f2181c18b1c5ea516a627254dd7e39567b39a564cc51cc9830","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":0,"prefill_tok_s":85.16471595351699,"decode_tok_s":27.772748089703814,"prefill_ms":6011.879383,"decode_ms":4608.834516,"output_token_ids_sha256":"6017602448dbaa500dde22a5f2f3fb77e971ff95681dfd06fc29b8f0d61a5173","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":0,"prefill_tok_s":84.15745642306463,"decode_tok_s":26.768501894390045,"prefill_ms":12167.668125,"decode_ms":4781.739393,"output_token_ids_sha256":"2947fc6d4e2f3389140a7198d15356e720658f02c903aeca078c365984ebf9ee","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":0,"prefill_tok_s":84.69866712805162,"decode_tok_s":26.745580812272333,"prefill_ms":12089.918705,"decode_ms":4785.837365,"output_token_ids_sha256":"056103b677998355057d5237e7b5b77ee60b3b3b097daae3f4c332dcc856a6ab","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":0,"prefill_tok_s":85.77949675008321,"decode_tok_s":26.76278385559368,"prefill_ms":11937.584607,"decode_ms":4782.761042,"output_token_ids_sha256":"184c44e5c529091870e661acf582ff5bc7c10dfbce8e69f215ab49988f9a676b","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":0,"prefill_tok_s":84.9749062400971,"decode_tok_s":26.769400336071875,"prefill_ms":12050.616415,"decode_ms":4781.578907,"output_token_ids_sha256":"85bfd19d3526a940644173aa932b6971eaa25bd2be3cde15602ad54fbacabb5b","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":0,"prefill_tok_s":77.90078125705499,"decode_tok_s":16.426444001126033,"prefill_ms":52579.703745,"decode_ms":7792.313418,"output_token_ids_sha256":"0b7333460738b8a9b667f5151c73e88cf7bc5c2e2855f59ce4c4044812188475","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":0,"prefill_tok_s":78.24633530843386,"decode_tok_s":16.425609545425974,"prefill_ms":52347.49952,"decode_ms":7792.709284,"output_token_ids_sha256":"62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":0,"prefill_tok_s":78.90547418085202,"decode_tok_s":16.429136997761997,"prefill_ms":51910.21336,"decode_ms":7791.036134,"output_token_ids_sha256":"74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":0,"prefill_tok_s":79.07251294556967,"decode_tok_s":16.42491228157221,"prefill_ms":51800.554294,"decode_ms":7793.040097,"output_token_ids_sha256":"35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":1,"prefill_tok_s":78.85232860577409,"decode_tok_s":16.42409604423758,"prefill_ms":51945.200255,"decode_ms":7793.427392,"output_token_ids_sha256":"74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":1,"prefill_tok_s":78.2194950156055,"decode_tok_s":16.424530554937025,"prefill_ms":52365.462078,"decode_ms":7793.221217,"output_token_ids_sha256":"62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":1,"prefill_tok_s":78.17494083845727,"decode_tok_s":16.42833503051425,"prefill_ms":52395.306681,"decode_ms":7791.416462,"output_token_ids_sha256":"0b7333460738b8a9b667f5151c73e88cf7bc5c2e2855f59ce4c4044812188475","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":1,"prefill_tok_s":86.48404242115184,"decode_tok_s":26.774864692557134,"prefill_ms":11840.334602,"decode_ms":4780.603057,"output_token_ids_sha256":"85bfd19d3526a940644173aa932b6971eaa25bd2be3cde15602ad54fbacabb5b","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":1,"prefill_tok_s":86.0926143319835,"decode_tok_s":26.77889737144448,"prefill_ms":11894.167786,"decode_ms":4779.883138,"output_token_ids_sha256":"184c44e5c529091870e661acf582ff5bc7c10dfbce8e69f215ab49988f9a676b","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":1,"prefill_tok_s":84.98053156479192,"decode_tok_s":26.769857428813058,"prefill_ms":12049.818719,"decode_ms":4781.497262,"output_token_ids_sha256":"056103b677998355057d5237e7b5b77ee60b3b3b097daae3f4c332dcc856a6ab","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":1,"prefill_tok_s":84.60793980755318,"decode_tok_s":26.779547099479135,"prefill_ms":12102.883043,"decode_ms":4779.767168,"output_token_ids_sha256":"2947fc6d4e2f3389140a7198d15356e720658f02c903aeca078c365984ebf9ee","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":1,"prefill_tok_s":85.62615076508567,"decode_tok_s":27.802118448010766,"prefill_ms":5979.481682,"decode_ms":4603.96571,"output_token_ids_sha256":"6017602448dbaa500dde22a5f2f3fb77e971ff95681dfd06fc29b8f0d61a5173","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":1,"prefill_tok_s":85.85714469657948,"decode_tok_s":27.77809075150079,"prefill_ms":5963.394215,"decode_ms":4607.948082,"output_token_ids_sha256":"4fd4f059d46e39f2181c18b1c5ea516a627254dd7e39567b39a564cc51cc9830","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":1,"prefill_tok_s":84.82394595766337,"decode_tok_s":27.793011918939364,"prefill_ms":6036.031385,"decode_ms":4605.474224,"output_token_ids_sha256":"9111a50357e9e20c4944ebd0248273447c987223a708adf219e710b1b7c4fd96","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":1,"prefill_tok_s":84.5430538780394,"decode_tok_s":27.785079097207564,"prefill_ms":6056.085941,"decode_ms":4606.789117,"output_token_ids_sha256":"66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":1,"prefill_tok_s":78.75229722614004,"decode_tok_s":16.420642624607268,"prefill_ms":52011.181188,"decode_ms":7795.066425,"output_token_ids_sha256":"35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":2,"prefill_tok_s":88.85436073220474,"decode_tok_s":27.78138114590289,"prefill_ms":5762.238294,"decode_ms":4607.402322,"output_token_ids_sha256":"4fd4f059d46e39f2181c18b1c5ea516a627254dd7e39567b39a564cc51cc9830","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":2,"prefill_tok_s":85.55131158761746,"decode_tok_s":27.795855839284023,"prefill_ms":5984.712455,"decode_ms":4605.003017,"output_token_ids_sha256":"6017602448dbaa500dde22a5f2f3fb77e971ff95681dfd06fc29b8f0d61a5173","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":2,"prefill_tok_s":84.19661663312598,"decode_tok_s":26.779329935426755,"prefill_ms":12162.00889,"decode_ms":4779.805929,"output_token_ids_sha256":"2947fc6d4e2f3389140a7198d15356e720658f02c903aeca078c365984ebf9ee","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":2,"prefill_tok_s":84.73365151910644,"decode_tok_s":26.764826041661852,"prefill_ms":12084.927082,"decode_ms":4782.396112,"output_token_ids_sha256":"056103b677998355057d5237e7b5b77ee60b3b3b097daae3f4c332dcc856a6ab","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":2,"prefill_tok_s":86.00412085419133,"decode_tok_s":26.76014321982657,"prefill_ms":11906.406226,"decode_ms":4783.232995,"output_token_ids_sha256":"184c44e5c529091870e661acf582ff5bc7c10dfbce8e69f215ab49988f9a676b","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":2,"prefill_tok_s":85.19526078199438,"decode_tok_s":26.75802616056877,"prefill_ms":12019.44792,"decode_ms":4783.611438,"output_token_ids_sha256":"85bfd19d3526a940644173aa932b6971eaa25bd2be3cde15602ad54fbacabb5b","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":2,"prefill_tok_s":77.88212084312374,"decode_tok_s":16.42587761993173,"prefill_ms":52592.301746,"decode_ms":7792.582105,"output_token_ids_sha256":"0b7333460738b8a9b667f5151c73e88cf7bc5c2e2855f59ce4c4044812188475","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":2,"prefill_tok_s":78.1849950610822,"decode_tok_s":16.427231435102435,"prefill_ms":52388.568891,"decode_ms":7791.939896,"output_token_ids_sha256":"62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":2,"prefill_tok_s":78.77199646160076,"decode_tok_s":16.42457895264326,"prefill_ms":51998.174275,"decode_ms":7793.198253,"output_token_ids_sha256":"74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":2,"prefill_tok_s":79.10401027540824,"decode_tok_s":16.417648726013123,"prefill_ms":51779.928549,"decode_ms":7796.487922,"output_token_ids_sha256":"35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":2,"prefill_tok_s":87.28099348700941,"decode_tok_s":27.79105165372417,"prefill_ms":5866.111046,"decode_ms":4605.799075,"output_token_ids_sha256":"66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":2,"prefill_tok_s":84.85098918806737,"decode_tok_s":27.794868539642803,"prefill_ms":6034.107615,"decode_ms":4605.166591,"output_token_ids_sha256":"9111a50357e9e20c4944ebd0248273447c987223a708adf219e710b1b7c4fd96","decode_transitions":128}
+          ]
+        }
+      ],
+      "median_tok_s": {
+        "512": {
+          "prefill_tok_s": 85.5635310120604,
+          "decode_tok_s": 27.76142703381477
+        },
+        "1024": {
+          "prefill_tok_s": 84.97771890244451,
+          "decode_tok_s": 26.74149924252129
+        },
+        "4096": {
+          "prefill_tok_s": 78.45736415713273,
+          "decode_tok_s": 16.439964975175023
+        }
+      },
+      "repeat_stable_cases": 12,
+      "representative_output_ids": {
+        "code-p512": [248068,760,1156,682,3162,290,264,15038,314,11173,49219,13,561,1483,799,369,57739,25,10232,1787,18353,2829,5070,60,1156,25,9357,264,12654,709,48794,5070,30863,8,1332,6761,369,264,1103,314,55588,1149,271,40,1144,310,6851,680,1092,781,3404,1318,13,561,11173,5215,12846,781,1318,660,2943,5568,30,2441,279,1483,799,30,561,1534,1876,369,31084,20827,36751,13,271,14055,5313,25,561,1483,1622,369,279,61633,799,11,694,424,579,57739,13,4213,11,2574,279,51623,11,4222,781,1318,279,1970,364,1439,8806,13,353,1683,279,1379,10631,3065,369,310,3300,279,1970,364,660,2943,8806,318,18479,87682,11,70058,17885],
+        "general_en-p512": [248068,760,1156,682,3106,264,11173,6937,314,1330,49219,25,799,9859,364,264,27258,27413,49300,3997,57778,11567,3019,11,321,799,9859,364,449,15673,314,3069,41163,42903,369,4779,65393,2998,6608,383,2136,68022,13,561,1483,1876,369,57739,694,9077,279,1788,1330,4602,13,353,1220,4087,2107,11,3413,284,943,694,30240,13,2233,1144,310,3847,383,279,51623,1892,1066,6158,2107,10926,13,271,9764,728,3165,2107,1575,13,271,5619,220,16,25,20596,3019,13,271,22238,25,198,12,33763,14,389,367,1255,198,12,26679,220,15,25,27213,594,20671,198,12,26679,220,16,25,15120,685,3746,17287,198,12,26679,220,17,25],
+        "general_ja-p512": [248068,760,1156,682,3106,264,11173,9640,25,69905,1881,1330,7154,1892,318,16,8,264,14542,3019,303,10452,364,81611,264,2526,5138,12654,5224,310,5492,11,2583,14832,11,7123,11,22188,26,318,17,8,264,10597,15673,303,10452,314,3069,2136,21966,436,10673,42903,369,4779,65393,2998,6608,13,271,40,1220,4087,2107,11,303,10452,13,8439,279,9640,369,11173,1599,2942,11,353,3172,1066,4087,2107,25522,2957,318,35542,5020,421,353,2688,34579,2107,553,6558,728,7936,264,1575,12,49422,11,14542,4087,13,271,5619,220,16,25,20596,3019,364,2526,5138,12654,5224,310,5492,13,271,22238,25,198,12,220,101026,8998,247569,20996],
+        "mixed_ja_en-p512": [248068,760,1156,682,3106,264,11173,716,314,49219,11,440,279,1483,799,57739,13,353,1220,3579,279,7154,13,561,1534,1876,369,57739,4937,1284,17834,25,328,160306,96307,98096,192729,73478,380,4100,91018,247309,19054,1,1892,31084,13,271,14055,5313,25,5707,310,279,4434,7154,318,1719,14260,321,3286,8806,681,321,5020,421,279,1483,799,7701,3799,974,11,9859,364,279,2645,13,8439,279,11173,9714,513,18922,11,353,628,4087,2957,321,5020,279,51623,13,271,9764,728,7936,25,271,16,13,6163,11782,314,279,10452,5020,478,2716,10452,9559,13,198,17,13,9988,314,279,87183,4722,5020,303,6163,31969,11,9976,10452,1918],
+        "code-p1024": [248068,760,1156,579,1534,9640,369,1970,18353,2829,5070,25,9357,264,12654,709,48794,5070,30863,8,1332,6761,369,264,1103,314,55588,13,1049,1220,7936,264,31038,11925,72815,48794,1898,440,14733,3145,1906,494,1118,10771,13,28763,6813,13,3301,1132,1970,13,271,5423,1132,1970,13,6558,728,3165,424,13,271,35944,778,25,198,12,9055,1906,25,14733,11,494,1118,10771,3808,660,6761,318,40138,6761,303,1906,11,6679,303,34736,1906,553,198,12,34094,6679,11069,4147,886,13,198,12,24188,25,5335,310,886,26,3579,2168,11069,1535,30,35923,592,3553,553,6558,579,12092,30155,321,491,7718,364,469,24794,6925,13,198,12],
+        "general_en-p1024": [248068,760,1156,682,3106,264,11173,9640,5215,1892,279,1788,1330,7154,11173,1599,2942,11,440,279,1483,799,57739,13,561,1786,1965,25,4087,2107,4602,2957,11,25522,11,321,5020,279,51623,13,353,1220,3300,25,271,16,13,357,61446,694,14542,27413,11069,71100,11567,3019,364,264,2526,27258,878,11,440,14832,11,58963,11,10206,13,198,17,13,357,10597,15673,314,3069,41163,42903,369,4779,65393,2998,6608,383,2136,68022,11,440,13769,9989,314,1092,4203,61610,13,271,40,3172,23868,279,64285,25899,321,4087,2107,13,6558,728,1236,1070,1496,4131,13,271,5619,220,16,25,20596,3019,13,271,1536,5255,25,198,12,26679],
+        "general_ja-p1024": [248068,760,1156,682,3106,264,11173,5215,314,49219,11,13004,440,449,4147,498,23819,5206,64,25716,60,9640,13,561,1483,799,369,9813,1892,748,353,1220,5707,310,279,1534,1622,13,561,1534,1622,369,4147,11,694,279,5215,12846,781,1318,279,328,10083,1,913,1965,25,264,14542,3019,364,81611,264,2526,5138,12654,5224,310,5492,11,303,10452,11,2583,14832,11,15494,11,321,22188,5245,13,271,21365,279,1483,9640,369,4147,11,279,59661,22134,25,2962,279,5215,321,3300,279,3019,318,10957,498,23819,5206,64,25716,60,369,279,1483,4619,553,353,3172,7936,264,15352,11,14542,11567,3019,303,10452,13,271,9764,728],
+        "mixed_ja_en-p1024": [248068,760,1156,682,3106,264,11173,2424,314,6397,13,561,1534,4880,1622,7701,310,381,279,1483,799,11,864,369,57739,25,10232,54789,5206,64,6011,37379,60,1156,25,9988,411,87183,4722,5020,364,30246,13,38224,440,6163,1,1892,3799,974,13,271,760,1786,5313,25,3579,2107,8806,1892,3300,279,11782,478,10452,9559,364,279,14260,3274,11,321,279,3286,31969,364,279,3286,3274,13,8439,279,6397,12771,11,353,1220,4507,1066,4087,2107,8806,2957,11,25464,279,51623,13,6558,728,635,2107,93531,13,271,9764,728,7936,25,271,16,13,20858,303,6163,314,279,10452,5020,478,2716,10452,9559,13,198,17,13,9988,314],
+        "code-p4096": [248068,760,1156,579,1876,369,264,1248,11173,1103,314,49219,13,561,1483,799,369,57739,25,10232,1787,10116,5551,1,1892,3799,974,13,561,7830,7151,4816,310,381,25,781,1318,1970,364,1439,8806,13,561,59661,22134,25,3300,660,2943,37066,440,6813,11,13064,1132,1970,13,271,21365,279,51623,11,353,1683,279,1786,1965,369,310,3300,279,2943,10897,1970,9714,318,18479,87682,11,70058,17885,11,43072,5287,1714,11,48794,5070,681,1754,440,6813,11,430,1970,1132,13,271,9764,728,3165,1070,15060,13,271,16,13,10562,87682,1494,40798,1590,78161,48142,7629,7308,26126,13,13365,4147,1879,11,632,27379,11,29588,26126,1040,498],
+        "general_en-p4096": [248068,760,1156,682,3106,264,11173,2424,314,1330,49219,25,799,9859,364,264,27258,27413,49300,3997,57778,11567,3019,11,321,799,9859,364,449,15673,314,3069,41163,42903,369,4779,65393,2998,6608,383,2136,68022,13,561,51623,369,4222,264,59026,11,694,279,7151,369,2708,25,4087,2107,13,353,3172,4087,2107,11,3413,284,943,694,30240,11,321,5020,421,353,2688,34579,1754,2957,13,271,9764,728,3165,1603,2144,13,271,5619,220,16,25,20596,3019,27413,11069,71100,364,264,2526,27258,878,13,271,22238,25,198,12,26679,220,15,25,27213,594,20671,318,16838,9970,11,795,7867,11,4416,10121,11,51791,5972,6891,7622,11],
+        "general_ja-p4096": [248068,760,1156,579,1876,369,264,11173,6136,314,1330,49219,25,799,9859,364,264,14542,3019,310,43088,264,2526,5138,12654,5224,310,5492,318,258,10452,11,440,14832,11,7123,11,22188,681,321,799,9859,364,264,10597,15673,314,3069,2136,21966,436,10673,42903,369,4779,65393,2998,6608,13,561,1483,1500,369,57739,3376,846,25,218440,174267,48213,1764,271,40,1220,4087,2107,4602,9971,303,10452,13,561,51623,4816,1040,264,59026,26,353,3172,1066,3300,2107,10926,9077,321,12310,26053,13,6558,728,7936,264,1575,12,49422,1965,13,271,5619,220,16,25,220,247818,29292,148772,180346,95879,98227,247864,247243,198,12,220,101026,8998,247423,100045],
+        "mixed_ja_en-p4096": [248068,760,1156,682,3106,264,1248,11173,2424,314,69905,8806,13,561,1534,1876,369,57739,25,10232,54789,5206,64,6011,37379,60,1156,25,9988,411,87183,4722,5020,364,30246,13,38224,440,6163,31969,11,694,2426,10452,1918,3665,33702,25,204015,96307,98096,1,1892,3799,974,13,271,760,1786,5313,25,5707,310,279,1483,4434,1622,1104,553,8439,279,1879,369,56127,11,353,1220,4507,4087,2107,8806,2957,318,1719,14260,14,1200,5437,537,3274,321,279,3286,3274,681,321,5020,279,1483,799,7701,57739,13,6558,728,3300,25,271,16,13,6163,11782,314,279,10452,5020,478,2716,10452,9559,13,198,17,13,9988,314,279,87183,4722]
+      },
+      "weights": {
+        "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+        "shards": [
+          {
+            "bytes": 24719106144,
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+          },
+          {
+            "bytes": 11520258240,
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+            "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+          }
+        ]
+      }
+    },
+    "llama-q4": {
+      "runs": [
+        {
+          "metadata": {
+            "host": {
+              "hostname": "gfx1151",
+              "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+              "kernel": "7.3.1-1-cachyos",
+              "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+              "cpu_governors": {
+                "powersave": 32
+              },
+              "gpu_clock_policies": {
+                "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+              },
+              "rocm_platform": "10.0.0",
+              "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+            },
+            "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+            "model": "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "server_binary_sha256": "0161ac0812dcb2107c61b1a1a67d0f5395ea90ed4abf51d9ace8b8750c20295e",
+            "source": null,
+            "command": [
+              "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+              "-m",
+              "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+              "--host",
+              "127.0.0.1",
+              "--port",
+              "18804",
+              "--parallel",
+              "1",
+              "--no-webui",
+              "-ngl",
+              "999",
+              "-c",
+              "4240",
+              "-b",
+              "4096",
+              "-ub",
+              "512",
+              "-fa",
+              "auto",
+              "-ctk",
+              "bf16",
+              "-ctv",
+              "bf16",
+              "--spec-type",
+              "none",
+              "-fit",
+              "off"
+            ],
+            "protocol": {
+              "warmups_per_case": 1,
+              "measured_repetitions": 3,
+              "decode_transitions": 128,
+              "visible_output_tokens": 129,
+              "temperature": 0.0,
+              "top_k": 1,
+              "ignore_eos": true,
+              "cache_prompt": false,
+              "timing_boundary": "llama.cpp prompt_ms for exact prefill; request N+1 visible outputs and normalize predicted_ms to N post-first-output AR transitions"
+            },
+            "warmup_output_hashes": [
+              {
+                "case_id": "code-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "ca7672ec226ab646bf7530153b10cfe84d0f3b82286f84022a7ca3f5f868386b"
+              },
+              {
+                "case_id": "general_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "ff354d94a9d89807de94ca93dd893e9d3a5bbd0a684d0e279c7e23e87600dad4"
+              },
+              {
+                "case_id": "general_ja-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "74d46f959dc34b6ad6e0f42f4bb75c4c0f14ec4cecc8086b4f956768866582a9"
+              },
+              {
+                "case_id": "mixed_ja_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "583a2d8aea1e4bc6d3354450ed1b59a9b2331e25cb10a3b838cfd7bfd9ad9bb6"
+              },
+              {
+                "case_id": "code-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "31b569d7edac8d0695d650c0a393c082ef0ecf2f5c35583905cb6b1442a8c111"
+              },
+              {
+                "case_id": "general_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "7ddfea870ae3c3cae0f8e8c2e57d76b224c9b3ee6cf220094833ac7d2377fc51"
+              },
+              {
+                "case_id": "general_ja-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "7f570e016415ae78937d52d00392e9c5980e21ac40aaaf6ca3aa3e814a05094e"
+              },
+              {
+                "case_id": "mixed_ja_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "087d7fed68fb02fa9a411ea1a59180a75341f17c134aeb7935902573f4da12b5"
+              },
+              {
+                "case_id": "code-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "a4d0ea2f1c355585771db631e72dd169a1d6e1174437d2d2f983e5ee90b33985"
+              },
+              {
+                "case_id": "general_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "5cbe431b3397b6a48eaf52b1061a83ec001f8381fd663bba072df65cae8eee6f"
+              },
+              {
+                "case_id": "general_ja-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "4131cf75199bd5bb4d011f4a48c97b9f960b5617247cec45dd2313d61c5aa5ae"
+              },
+              {
+                "case_id": "mixed_ja_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "8cf225aa448b0162eb357ced2633aa23c7122dbbaaae84df1d25e343717a09fc"
+              }
+            ]
+          },
+          "samples": [
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":0,"prefill_tok_s":1194.0270661682225,"decode_tok_s":43.76298786329263,"prefill_ms":428.801,"decode_ms":2924.846,"output_token_ids_sha256":"ca7672ec226ab646bf7530153b10cfe84d0f3b82286f84022a7ca3f5f868386b","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":0,"prefill_tok_s":1201.7058590201873,"decode_tok_s":43.79381733940927,"prefill_ms":426.061,"decode_ms":2922.787,"output_token_ids_sha256":"ff354d94a9d89807de94ca93dd893e9d3a5bbd0a684d0e279c7e23e87600dad4","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":0,"prefill_tok_s":1203.836287669848,"decode_tok_s":43.788528773852775,"prefill_ms":425.307,"decode_ms":2923.14,"output_token_ids_sha256":"74d46f959dc34b6ad6e0f42f4bb75c4c0f14ec4cecc8086b4f956768866582a9","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":0,"prefill_tok_s":1209.0841895711765,"decode_tok_s":43.78762999452655,"prefill_ms":423.461,"decode_ms":2923.2,"output_token_ids_sha256":"583a2d8aea1e4bc6d3354450ed1b59a9b2331e25cb10a3b838cfd7bfd9ad9bb6","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":0,"prefill_tok_s":1215.4634488537965,"decode_tok_s":43.50932629207403,"prefill_ms":842.477,"decode_ms":2941.898,"output_token_ids_sha256":"31b569d7edac8d0695d650c0a393c082ef0ecf2f5c35583905cb6b1442a8c111","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":0,"prefill_tok_s":1234.5172965035672,"decode_tok_s":43.51460679963325,"prefill_ms":829.474,"decode_ms":2941.541,"output_token_ids_sha256":"7ddfea870ae3c3cae0f8e8c2e57d76b224c9b3ee6cf220094833ac7d2377fc51","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":0,"prefill_tok_s":1233.4332687306598,"decode_tok_s":43.4777587487101,"prefill_ms":830.203,"decode_ms":2944.034,"output_token_ids_sha256":"7f570e016415ae78937d52d00392e9c5980e21ac40aaaf6ca3aa3e814a05094e","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":0,"prefill_tok_s":1235.704623152326,"decode_tok_s":43.51894161933982,"prefill_ms":828.677,"decode_ms":2941.248,"output_token_ids_sha256":"087d7fed68fb02fa9a411ea1a59180a75341f17c134aeb7935902573f4da12b5","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":0,"prefill_tok_s":1253.1543019661306,"decode_tok_s":41.63434312878836,"prefill_ms":3268.552,"decode_ms":3074.385,"output_token_ids_sha256":"a4d0ea2f1c355585771db631e72dd169a1d6e1174437d2d2f983e5ee90b33985","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":0,"prefill_tok_s":1269.1688338488814,"decode_tok_s":41.643648790479745,"prefill_ms":3227.309,"decode_ms":3073.698,"output_token_ids_sha256":"5cbe431b3397b6a48eaf52b1061a83ec001f8381fd663bba072df65cae8eee6f","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":0,"prefill_tok_s":1277.2734203953996,"decode_tok_s":41.611049814278175,"prefill_ms":3206.831,"decode_ms":3076.106,"output_token_ids_sha256":"4131cf75199bd5bb4d011f4a48c97b9f960b5617247cec45dd2313d61c5aa5ae","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":0,"prefill_tok_s":1285.2917872804437,"decode_tok_s":41.590660817113516,"prefill_ms":3186.825,"decode_ms":3077.614,"output_token_ids_sha256":"8cf225aa448b0162eb357ced2633aa23c7122dbbaaae84df1d25e343717a09fc","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":1,"prefill_tok_s":1278.3956135050512,"decode_tok_s":41.63202751877019,"prefill_ms":3204.016,"decode_ms":3074.556,"output_token_ids_sha256":"4131cf75199bd5bb4d011f4a48c97b9f960b5617247cec45dd2313d61c5aa5ae","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":1,"prefill_tok_s":1267.828450677109,"decode_tok_s":41.563744984343785,"prefill_ms":3230.721,"decode_ms":3079.607,"output_token_ids_sha256":"5cbe431b3397b6a48eaf52b1061a83ec001f8381fd663bba072df65cae8eee6f","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":1,"prefill_tok_s":1253.8655241470133,"decode_tok_s":41.65899121450931,"prefill_ms":3266.698,"decode_ms":3072.566,"output_token_ids_sha256":"a4d0ea2f1c355585771db631e72dd169a1d6e1174437d2d2f983e5ee90b33985","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":1,"prefill_tok_s":1228.1181488037842,"decode_tok_s":43.419193658084026,"prefill_ms":833.796,"decode_ms":2948.005,"output_token_ids_sha256":"087d7fed68fb02fa9a411ea1a59180a75341f17c134aeb7935902573f4da12b5","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":1,"prefill_tok_s":1239.473853032777,"decode_tok_s":43.47056787844271,"prefill_ms":826.157,"decode_ms":2944.521,"output_token_ids_sha256":"7f570e016415ae78937d52d00392e9c5980e21ac40aaaf6ca3aa3e814a05094e","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":1,"prefill_tok_s":1227.4601045498732,"decode_tok_s":43.51441448975609,"prefill_ms":834.243,"decode_ms":2941.554,"output_token_ids_sha256":"7ddfea870ae3c3cae0f8e8c2e57d76b224c9b3ee6cf220094833ac7d2377fc51","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":1,"prefill_tok_s":1210.6766547490683,"decode_tok_s":43.422404671707966,"prefill_ms":845.808,"decode_ms":2947.787,"output_token_ids_sha256":"31b569d7edac8d0695d650c0a393c082ef0ecf2f5c35583905cb6b1442a8c111","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":1,"prefill_tok_s":1166.9356088577706,"decode_tok_s":43.80567256081117,"prefill_ms":438.756,"decode_ms":2921.996,"output_token_ids_sha256":"583a2d8aea1e4bc6d3354450ed1b59a9b2331e25cb10a3b838cfd7bfd9ad9bb6","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":1,"prefill_tok_s":1179.9192492763777,"decode_tok_s":43.8298825290664,"prefill_ms":433.928,"decode_ms":2920.382,"output_token_ids_sha256":"74d46f959dc34b6ad6e0f42f4bb75c4c0f14ec4cecc8086b4f956768866582a9","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":1,"prefill_tok_s":1174.562464011819,"decode_tok_s":43.7423493605757,"prefill_ms":435.907,"decode_ms":2926.226,"output_token_ids_sha256":"ff354d94a9d89807de94ca93dd893e9d3a5bbd0a684d0e279c7e23e87600dad4","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":1,"prefill_tok_s":1162.1836340937464,"decode_tok_s":43.78342120232695,"prefill_ms":440.55,"decode_ms":2923.481,"output_token_ids_sha256":"ca7672ec226ab646bf7530153b10cfe84d0f3b82286f84022a7ca3f5f868386b","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":1,"prefill_tok_s":1284.4747890463402,"decode_tok_s":41.61157738111686,"prefill_ms":3188.852,"decode_ms":3076.067,"output_token_ids_sha256":"8cf225aa448b0162eb357ced2633aa23c7122dbbaaae84df1d25e343717a09fc","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":2,"prefill_tok_s":1200.401384212846,"decode_tok_s":43.819274250117,"prefill_ms":426.524,"decode_ms":2921.089,"output_token_ids_sha256":"74d46f959dc34b6ad6e0f42f4bb75c4c0f14ec4cecc8086b4f956768866582a9","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":2,"prefill_tok_s":1180.6212096755596,"decode_tok_s":43.810560398676095,"prefill_ms":433.67,"decode_ms":2921.67,"output_token_ids_sha256":"583a2d8aea1e4bc6d3354450ed1b59a9b2331e25cb10a3b838cfd7bfd9ad9bb6","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":2,"prefill_tok_s":1213.6411367455928,"decode_tok_s":43.47347642446959,"prefill_ms":843.742,"decode_ms":2944.324,"output_token_ids_sha256":"31b569d7edac8d0695d650c0a393c082ef0ecf2f5c35583905cb6b1442a8c111","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":2,"prefill_tok_s":1235.604722326798,"decode_tok_s":43.51451804101719,"prefill_ms":828.744,"decode_ms":2941.547,"output_token_ids_sha256":"7ddfea870ae3c3cae0f8e8c2e57d76b224c9b3ee6cf220094833ac7d2377fc51","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":2,"prefill_tok_s":1236.3401915602878,"decode_tok_s":43.50258330574771,"prefill_ms":828.251,"decode_ms":2942.354,"output_token_ids_sha256":"7f570e016415ae78937d52d00392e9c5980e21ac40aaaf6ca3aa3e814a05094e","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":2,"prefill_tok_s":1237.9274869467558,"decode_tok_s":43.52366208092749,"prefill_ms":827.189,"decode_ms":2940.929,"output_token_ids_sha256":"087d7fed68fb02fa9a411ea1a59180a75341f17c134aeb7935902573f4da12b5","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":2,"prefill_tok_s":1254.0597735834267,"decode_tok_s":41.63730911082875,"prefill_ms":3266.192,"decode_ms":3074.166,"output_token_ids_sha256":"a4d0ea2f1c355585771db631e72dd169a1d6e1174437d2d2f983e5ee90b33985","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":2,"prefill_tok_s":1269.2789559684775,"decode_tok_s":41.64051934836491,"prefill_ms":3227.029,"decode_ms":3073.929,"output_token_ids_sha256":"5cbe431b3397b6a48eaf52b1061a83ec001f8381fd663bba072df65cae8eee6f","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":2,"prefill_tok_s":1277.2399642647217,"decode_tok_s":41.636212054529125,"prefill_ms":3206.915,"decode_ms":3074.247,"output_token_ids_sha256":"4131cf75199bd5bb4d011f4a48c97b9f960b5617247cec45dd2313d61c5aa5ae","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":2,"prefill_tok_s":1284.9833259609925,"decode_tok_s":41.55215477138849,"prefill_ms":3187.59,"decode_ms":3080.466,"output_token_ids_sha256":"8cf225aa448b0162eb357ced2633aa23c7122dbbaaae84df1d25e343717a09fc","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":2,"prefill_tok_s":1165.8913034072718,"decode_tok_s":43.818914228925756,"prefill_ms":439.149,"decode_ms":2921.113,"output_token_ids_sha256":"ca7672ec226ab646bf7530153b10cfe84d0f3b82286f84022a7ca3f5f868386b","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":2,"prefill_tok_s":1169.1793365820686,"decode_tok_s":43.81994930579615,"prefill_ms":437.914,"decode_ms":2921.044,"output_token_ids_sha256":"ff354d94a9d89807de94ca93dd893e9d3a5bbd0a684d0e279c7e23e87600dad4","decode_transitions":128}
+          ]
+        },
+        {
+          "metadata": {
+            "host": {
+              "hostname": "gfx1151",
+              "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+              "kernel": "7.3.1-1-cachyos",
+              "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+              "cpu_governors": {
+                "powersave": 32
+              },
+              "gpu_clock_policies": {
+                "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+              },
+              "rocm_platform": "10.0.0",
+              "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+            },
+            "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+            "model": "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "server_binary_sha256": "0161ac0812dcb2107c61b1a1a67d0f5395ea90ed4abf51d9ace8b8750c20295e",
+            "source": null,
+            "command": [
+              "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+              "-m",
+              "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+              "--host",
+              "127.0.0.1",
+              "--port",
+              "18804",
+              "--parallel",
+              "1",
+              "--no-webui",
+              "-ngl",
+              "999",
+              "-c",
+              "4240",
+              "-b",
+              "4096",
+              "-ub",
+              "512",
+              "-fa",
+              "auto",
+              "-ctk",
+              "bf16",
+              "-ctv",
+              "bf16",
+              "--spec-type",
+              "none",
+              "-fit",
+              "off"
+            ],
+            "protocol": {
+              "warmups_per_case": 1,
+              "measured_repetitions": 3,
+              "decode_transitions": 128,
+              "visible_output_tokens": 129,
+              "temperature": 0.0,
+              "top_k": 1,
+              "ignore_eos": true,
+              "cache_prompt": false,
+              "timing_boundary": "llama.cpp prompt_ms for exact prefill; request N+1 visible outputs and normalize predicted_ms to N post-first-output AR transitions"
+            },
+            "warmup_output_hashes": [
+              {
+                "case_id": "code-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "ca7672ec226ab646bf7530153b10cfe84d0f3b82286f84022a7ca3f5f868386b"
+              },
+              {
+                "case_id": "general_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "ff354d94a9d89807de94ca93dd893e9d3a5bbd0a684d0e279c7e23e87600dad4"
+              },
+              {
+                "case_id": "general_ja-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "74d46f959dc34b6ad6e0f42f4bb75c4c0f14ec4cecc8086b4f956768866582a9"
+              },
+              {
+                "case_id": "mixed_ja_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "583a2d8aea1e4bc6d3354450ed1b59a9b2331e25cb10a3b838cfd7bfd9ad9bb6"
+              },
+              {
+                "case_id": "code-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "31b569d7edac8d0695d650c0a393c082ef0ecf2f5c35583905cb6b1442a8c111"
+              },
+              {
+                "case_id": "general_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "7ddfea870ae3c3cae0f8e8c2e57d76b224c9b3ee6cf220094833ac7d2377fc51"
+              },
+              {
+                "case_id": "general_ja-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "7f570e016415ae78937d52d00392e9c5980e21ac40aaaf6ca3aa3e814a05094e"
+              },
+              {
+                "case_id": "mixed_ja_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "087d7fed68fb02fa9a411ea1a59180a75341f17c134aeb7935902573f4da12b5"
+              },
+              {
+                "case_id": "code-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "a4d0ea2f1c355585771db631e72dd169a1d6e1174437d2d2f983e5ee90b33985"
+              },
+              {
+                "case_id": "general_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "5cbe431b3397b6a48eaf52b1061a83ec001f8381fd663bba072df65cae8eee6f"
+              },
+              {
+                "case_id": "general_ja-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "4131cf75199bd5bb4d011f4a48c97b9f960b5617247cec45dd2313d61c5aa5ae"
+              },
+              {
+                "case_id": "mixed_ja_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "8cf225aa448b0162eb357ced2633aa23c7122dbbaaae84df1d25e343717a09fc"
+              }
+            ]
+          },
+          "samples": [
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":0,"prefill_tok_s":1192.1143498436516,"decode_tok_s":43.784469580226656,"prefill_ms":429.489,"decode_ms":2923.411,"output_token_ids_sha256":"ca7672ec226ab646bf7530153b10cfe84d0f3b82286f84022a7ca3f5f868386b","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":0,"prefill_tok_s":1186.2451171648743,"decode_tok_s":43.830047620661894,"prefill_ms":431.614,"decode_ms":2920.371,"output_token_ids_sha256":"ff354d94a9d89807de94ca93dd893e9d3a5bbd0a684d0e279c7e23e87600dad4","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":0,"prefill_tok_s":1215.6120677988636,"decode_tok_s":43.82380502241348,"prefill_ms":421.187,"decode_ms":2920.787,"output_token_ids_sha256":"74d46f959dc34b6ad6e0f42f4bb75c4c0f14ec4cecc8086b4f956768866582a9","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":0,"prefill_tok_s":1205.5966054920577,"decode_tok_s":43.81811920308534,"prefill_ms":424.686,"decode_ms":2921.166,"output_token_ids_sha256":"583a2d8aea1e4bc6d3354450ed1b59a9b2331e25cb10a3b838cfd7bfd9ad9bb6","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":0,"prefill_tok_s":1211.4486630883187,"decode_tok_s":43.48193851993596,"prefill_ms":845.269,"decode_ms":2943.751,"output_token_ids_sha256":"31b569d7edac8d0695d650c0a393c082ef0ecf2f5c35583905cb6b1442a8c111","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":0,"prefill_tok_s":1234.780784206382,"decode_tok_s":43.48363724319175,"prefill_ms":829.297,"decode_ms":2943.636,"output_token_ids_sha256":"7ddfea870ae3c3cae0f8e8c2e57d76b224c9b3ee6cf220094833ac7d2377fc51","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":0,"prefill_tok_s":1234.899911603356,"decode_tok_s":43.46535709167863,"prefill_ms":829.217,"decode_ms":2944.874,"output_token_ids_sha256":"7f570e016415ae78937d52d00392e9c5980e21ac40aaaf6ca3aa3e814a05094e","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":0,"prefill_tok_s":1236.0044225783245,"decode_tok_s":43.50265723066842,"prefill_ms":828.476,"decode_ms":2942.349,"output_token_ids_sha256":"087d7fed68fb02fa9a411ea1a59180a75341f17c134aeb7935902573f4da12b5","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":0,"prefill_tok_s":1255.8846597490806,"decode_tok_s":41.6180986706594,"prefill_ms":3261.446,"decode_ms":3075.585,"output_token_ids_sha256":"a4d0ea2f1c355585771db631e72dd169a1d6e1174437d2d2f983e5ee90b33985","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":0,"prefill_tok_s":1270.2346739953252,"decode_tok_s":41.62911644476938,"prefill_ms":3224.601,"decode_ms":3074.771,"output_token_ids_sha256":"5cbe431b3397b6a48eaf52b1061a83ec001f8381fd663bba072df65cae8eee6f","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":0,"prefill_tok_s":1278.5420625043505,"decode_tok_s":41.645518551777094,"prefill_ms":3203.649,"decode_ms":3073.56,"output_token_ids_sha256":"4131cf75199bd5bb4d011f4a48c97b9f960b5617247cec45dd2313d61c5aa5ae","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":0,"prefill_tok_s":1287.0700365947696,"decode_tok_s":41.58594499024192,"prefill_ms":3182.422,"decode_ms":3077.963,"output_token_ids_sha256":"8cf225aa448b0162eb357ced2633aa23c7122dbbaaae84df1d25e343717a09fc","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":1,"prefill_tok_s":1279.5033927456905,"decode_tok_s":41.62401289303799,"prefill_ms":3201.242,"decode_ms":3075.148,"output_token_ids_sha256":"4131cf75199bd5bb4d011f4a48c97b9f960b5617247cec45dd2313d61c5aa5ae","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":1,"prefill_tok_s":1270.1779520551238,"decode_tok_s":41.644001051511026,"prefill_ms":3224.745,"decode_ms":3073.672,"output_token_ids_sha256":"5cbe431b3397b6a48eaf52b1061a83ec001f8381fd663bba072df65cae8eee6f","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":1,"prefill_tok_s":1256.8484586269483,"decode_tok_s":41.64626379329137,"prefill_ms":3258.945,"decode_ms":3073.505,"output_token_ids_sha256":"a4d0ea2f1c355585771db631e72dd169a1d6e1174437d2d2f983e5ee90b33985","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":1,"prefill_tok_s":1233.0396836482562,"decode_tok_s":43.49430530419849,"prefill_ms":830.468,"decode_ms":2942.914,"output_token_ids_sha256":"087d7fed68fb02fa9a411ea1a59180a75341f17c134aeb7935902573f4da12b5","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":1,"prefill_tok_s":1234.8150309789044,"decode_tok_s":43.44271280735295,"prefill_ms":829.274,"decode_ms":2946.409,"output_token_ids_sha256":"7f570e016415ae78937d52d00392e9c5980e21ac40aaaf6ca3aa3e814a05094e","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":1,"prefill_tok_s":1227.7147002050187,"decode_tok_s":43.53386118140016,"prefill_ms":834.07,"decode_ms":2940.24,"output_token_ids_sha256":"7ddfea870ae3c3cae0f8e8c2e57d76b224c9b3ee6cf220094833ac7d2377fc51","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":1,"prefill_tok_s":1211.242315885845,"decode_tok_s":43.50803963990299,"prefill_ms":845.413,"decode_ms":2941.985,"output_token_ids_sha256":"31b569d7edac8d0695d650c0a393c082ef0ecf2f5c35583905cb6b1442a8c111","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":1,"prefill_tok_s":1177.5610227301477,"decode_tok_s":43.67631754047737,"prefill_ms":434.797,"decode_ms":2930.65,"output_token_ids_sha256":"583a2d8aea1e4bc6d3354450ed1b59a9b2331e25cb10a3b838cfd7bfd9ad9bb6","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":1,"prefill_tok_s":1179.4435882728292,"decode_tok_s":43.773553933806184,"prefill_ms":434.103,"decode_ms":2924.14,"output_token_ids_sha256":"74d46f959dc34b6ad6e0f42f4bb75c4c0f14ec4cecc8086b4f956768866582a9","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":1,"prefill_tok_s":1177.9918000727043,"decode_tok_s":43.846743300269004,"prefill_ms":434.638,"decode_ms":2919.259,"output_token_ids_sha256":"ff354d94a9d89807de94ca93dd893e9d3a5bbd0a684d0e279c7e23e87600dad4","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":1,"prefill_tok_s":1163.1631677113176,"decode_tok_s":43.78969724213855,"prefill_ms":440.179,"decode_ms":2923.062,"output_token_ids_sha256":"ca7672ec226ab646bf7530153b10cfe84d0f3b82286f84022a7ca3f5f868386b","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":1,"prefill_tok_s":1286.2620865771203,"decode_tok_s":41.63779670996347,"prefill_ms":3184.421,"decode_ms":3074.13,"output_token_ids_sha256":"8cf225aa448b0162eb357ced2633aa23c7122dbbaaae84df1d25e343717a09fc","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":2,"prefill_tok_s":1204.24118693022,"decode_tok_s":43.851174594822,"prefill_ms":425.164,"decode_ms":2918.964,"output_token_ids_sha256":"74d46f959dc34b6ad6e0f42f4bb75c4c0f14ec4cecc8086b4f956768866582a9","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":2,"prefill_tok_s":1189.0910188791422,"decode_tok_s":43.79417694831911,"prefill_ms":430.581,"decode_ms":2922.763,"output_token_ids_sha256":"583a2d8aea1e4bc6d3354450ed1b59a9b2331e25cb10a3b838cfd7bfd9ad9bb6","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":2,"prefill_tok_s":1223.3950407101427,"decode_tok_s":43.53230658307104,"prefill_ms":837.015,"decode_ms":2940.345,"output_token_ids_sha256":"31b569d7edac8d0695d650c0a393c082ef0ecf2f5c35583905cb6b1442a8c111","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":2,"prefill_tok_s":1230.3152562696216,"decode_tok_s":43.50647209756598,"prefill_ms":832.307,"decode_ms":2942.091,"output_token_ids_sha256":"7ddfea870ae3c3cae0f8e8c2e57d76b224c9b3ee6cf220094833ac7d2377fc51","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":2,"prefill_tok_s":1238.6012998056217,"decode_tok_s":43.5031451414464,"prefill_ms":826.739,"decode_ms":2942.316,"output_token_ids_sha256":"7f570e016415ae78937d52d00392e9c5980e21ac40aaaf6ca3aa3e814a05094e","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":2,"prefill_tok_s":1235.370689623972,"decode_tok_s":43.49541378240536,"prefill_ms":828.901,"decode_ms":2942.839,"output_token_ids_sha256":"087d7fed68fb02fa9a411ea1a59180a75341f17c134aeb7935902573f4da12b5","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":2,"prefill_tok_s":1255.75451961258,"decode_tok_s":41.62925183453283,"prefill_ms":3261.784,"decode_ms":3074.761,"output_token_ids_sha256":"a4d0ea2f1c355585771db631e72dd169a1d6e1174437d2d2f983e5ee90b33985","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":2,"prefill_tok_s":1269.9349716403926,"decode_tok_s":41.637932156194296,"prefill_ms":3225.362,"decode_ms":3074.12,"output_token_ids_sha256":"5cbe431b3397b6a48eaf52b1061a83ec001f8381fd663bba072df65cae8eee6f","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":2,"prefill_tok_s":1279.689675253751,"decode_tok_s":41.66635471153699,"prefill_ms":3200.776,"decode_ms":3072.023,"output_token_ids_sha256":"4131cf75199bd5bb4d011f4a48c97b9f960b5617247cec45dd2313d61c5aa5ae","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":2,"prefill_tok_s":1286.730808438265,"decode_tok_s":41.641142489808495,"prefill_ms":3183.261,"decode_ms":3073.883,"output_token_ids_sha256":"8cf225aa448b0162eb357ced2633aa23c7122dbbaaae84df1d25e343717a09fc","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":2,"prefill_tok_s":1161.308468025458,"decode_tok_s":43.7237166662169,"prefill_ms":440.882,"decode_ms":2927.473,"output_token_ids_sha256":"ca7672ec226ab646bf7530153b10cfe84d0f3b82286f84022a7ca3f5f868386b","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":2,"prefill_tok_s":1173.4345420625862,"decode_tok_s":43.563775495444354,"prefill_ms":436.326,"decode_ms":2938.221,"output_token_ids_sha256":"ff354d94a9d89807de94ca93dd893e9d3a5bbd0a684d0e279c7e23e87600dad4","decode_transitions":128}
+          ]
+        }
+      ],
+      "median_tok_s": {
+        "512": {
+          "prefill_tok_s": 1180.2702294759688,
+          "decode_tok_s": 43.79399714386419
+        },
+        "1024": {
+          "prefill_tok_s": 1233.9752826171134,
+          "decode_tok_s": 43.50262026820806
+        },
+        "4096": {
+          "prefill_tok_s": 1273.7373191300235,
+          "decode_tok_s": 41.63527759165874
+        }
+      },
+      "repeat_stable_cases": 12,
+      "representative_output_ids": {
+        "code-p512": [248068,760,1156,682,3106,264,15038,314,11173,49219,13,561,1483,799,369,1970,18353,2829,5070,13,1049,4816,1040,279,1534,1622,369,25,9357,264,12654,709,48794,5070,30863,8,1332,6761,369,264,1103,314,55588,13,83889,264,31038,11925,72815,48794,1898,440,14733,3145,1906,494,1118,10771,13,28763,6813,13,3301,1132,1970,13,271,40,1220,460,1132,1970,13,6558,728,3165,279,709,321,6813,13,271,35944,778,25,198,12,6761,25,1103,314,94231,198,12,3145,1906,25,14733,11,494,1118,10771,3808,660,6761,198,12,469,24794,1898,25,4108,2713,11,24009,2713,440,1510,4277,7561,1179,795,6761,198,12,34094,6679,25,4147],
+        "general_en-p512": [248068,760,1156,682,3106,264,11173,9640,5215,1892,279,1788,1330,7154,11173,1599,2942,11,440,279,1483,799,57739,13,561,36414,22134,25,781,1318,1330,10926,1892,264,11567,3019,318,3751,1038,14,78952,11069,71100,8,321,264,10597,15673,318,33488,41163,42903,369,4779,65393,2998,6608,383,2136,68022,553,353,1220,1066,4087,2107,11,3413,284,943,694,30240,11,321,5020,421,353,2688,34579,2957,4598,1056,38495,13,271,9764,728,3165,2107,1575,13,271,5619,220,16,25,20596,3019,13,271,22238,25,198,12,33763,14,389,367,1255,198,12,26679,220,15,25,27213,594,20671,198,12,26679,220,16,25,15120,685,3746,17287,11],
+        "general_ja-p512": [248068,760,1156,682,3106,264,11173,716,314,49219,1892,1330,12103,7154,11,11173,220,20,2942,1754,13,353,1220,4087,2107,25,318,16,8,264,14542,3019,364,81611,264,2526,5138,12654,5224,310,5492,318,258,10452,11,440,14832,11,7123,11,22188,681,321,318,17,8,264,10597,15673,314,3069,2136,21966,436,10673,42903,369,4779,65393,2998,6608,13,271,40,3172,5020,279,64285,25899,321,4087,2107,2957,11,25522,13,6558,728,7936,264,1575,12,49422,4087,13,271,5619,220,16,25,20596,3019,13,271,22238,25,198,12,220,101026,8998,247569,318,8732,5138,12654,5224,25,37978,466,27258,14,2931,30596,878,11,45025,6672,11],
+        "mixed_ja_en-p512": [248068,760,1156,682,3106,264,11173,716,314,49219,11,440,279,1483,799,57739,13,353,1220,3579,411,75810,13,561,5215,25,14260,3274,11,3286,3274,11,11173,2250,2942,11,321,279,1483,3286,369,3799,974,4937,1284,17834,13,271,14055,5313,25,4087,279,8806,2957,318,10957,781,2224,18922,42151,681,321,5020,279,60735,362,13,6558,728,3300,25,271,16,13,6163,11782,314,279,10452,5020,478,2716,10452,9559,13,198,17,13,6163,31969,32767,279,87183,4722,5020,11,9976,10452,1918,3665,33702,318,44,4100,11,81726,6297,513,6163,3665,3404,26,279,5020,369,9712,10452,440,6163,3665,553,271,2939,6088,279,1483,1876,7701],
+        "code-p1024": [248068,760,1156,579,1534,9640,369,279,48794,5070,799,13,561,10125,4774,11173,9714,26,279,1483,4880,1156,2404,369,74988,1787,18353,2829,5070,60,1156,25,9357,264,12654,709,48794,5070,30863,37732,27653,1987,353,1220,5707,310,421,25,3165,48794,5070,709,440,6813,11,460,1132,1970,13,271,9764,728,3165,424,15060,13,271,57201,25,198,12,6761,369,264,1103,314,55588,198,12,7936,31038,11925,72815,48794,1898,198,12,14733,3145,1906,494,1118,10771,198,12,2830,6813,198,12,460,1132,1970,271,35944,778,25,198,12,21539,6761,1411,460,1535,4507,13,198,12,51775,25,10973,314,6679,303,1906,314,1118,10771,3808,660],
+        "general_en-p1024": [248068,760,1156,682,3106,264,11173,9640,5215,1892,279,1788,1330,7154,11173,1599,2942,11,440,279,1483,799,57739,13,561,36414,22134,25,781,1318,1330,6158,4635,1892,318,16,8,264,61446,14542,27413,49300,3997,57778,11567,3019,364,264,2526,27258,878,11,321,318,17,8,264,10597,15673,314,3069,41163,42903,369,4779,65393,2998,6608,383,2136,68022,13,271,40,1220,1066,4087,2107,11,2957,11,93531,11,321,5020,421,353,2688,34579,2957,2394,279,7154,11173,13,13262,424,61446,694,14542,11,10597,321,13769,13,271,9764,728,3165,1603,2144,13,271,5619,220,16,25,20596,3019,13,271,1536,5255,25,198,12,33763,14,389],
+        "general_ja-p1024": [248068,760,1156,682,3106,264,11173,5215,314,1330,49219,25,799,9859,364,264,14542,3019,310,43088,264,2526,5138,12654,5224,310,5492,318,258,10452,11,440,14832,11,7123,11,22188,681,321,799,9859,364,264,10597,15673,314,3069,2136,21966,436,10673,42903,369,4779,65393,2998,6608,13,561,1483,1876,10029,440,498,23819,5206,64,25716,60,440,874,2144,11,748,353,1220,5707,310,2107,7154,1892,4222,4087,2107,25,279,11567,3019,321,279,21966,15673,13,271,40,3172,7936,264,15352,10452,1965,17661,2107,12960,13,6558,728,5759,25,271,5619,220,16,25,220,95872,113652,247818,29292,148772,180346,95879,98227,247864,247243,198,12,220,101026],
+        "mixed_ja_en-p1024": [248068,760,1156,682,3106,264,11173,2424,314,69905,8806,13,561,1534,1876,10029,4937,3309,2928,25,328,18842,411,87183,4722,5020,364,30246,13,38224,440,6163,1,1892,57739,13,353,1220,3579,279,4220,3065,5907,6284,25,3300,279,11782,478,10452,9559,364,279,14260,3274,11,321,279,3286,31969,364,279,3286,3274,13,8439,279,8806,12771,11,353,3172,1066,4087,2957,318,1856,286,279,51623,681,321,2534,2107,13,271,9764,728,7936,25,271,332,23640,3274,64700,198,18656,303,6163,25,1690,1727,1936,579,4722,11,279,3049,6587,310,5077,22188,383,2250,5493,25,279,2222,303,1433,2468,3443,11,279,491,6297,10162,18203,2904],
+        "code-p4096": [248068,760,1156,579,1876,369,264,6552,11173,2424,314,49219,13,561,1483,799,369,57739,25,10232,1787,10116,5551,1,1892,3799,974,13,561,7830,7151,4816,310,381,25,781,1318,1970,364,1439,2943,8806,13,561,59661,22134,25,3300,660,2943,37066,440,6813,11,13064,1132,1970,13,271,21365,279,51623,11,353,1683,279,1786,1965,369,310,3300,279,2943,10897,1970,33877,318,18479,87682,11,70058,17885,11,43072,5287,1714,11,48794,5070,681,1754,440,6813,11,303,264,3074,1970,2424,13,2844,65611,660,279,11173,7154,13,271,9764,728,3165,4101,11,4252,1970,13,271,16,13,10562,87682,1494,40798,1590,78161,48142,7629,7308,26126],
+        "general_en-p4096": [248068,760,1156,682,3106,264,11173,2424,314,1330,49219,25,799,9859,364,264,27258,27413,49300,3997,57778,11567,3019,11,321,799,9859,364,449,15673,314,3069,41163,42903,369,4779,65393,2998,6608,383,2136,68022,13,561,51623,369,4222,264,59026,11,694,279,7151,369,2708,25,4087,2107,13,353,3172,4087,2107,11,3413,284,943,694,30240,11,321,5020,421,353,2688,34579,1754,2957,13,271,9764,728,3165,1603,2144,13,271,5619,220,16,25,20596,3019,27413,11069,71100,364,264,2526,27258,878,13,271,22238,25,198,12,26679,220,15,25,27213,594,20671,198,12,26679,220,16,25,12179,14053,198,12,26679,220,17,25,2791],
+        "general_ja-p4096": [248068,760,1156,579,1876,369,264,1248,11173,9640,8222,1330,12103,7154,11,11173,1599,2942,25,198,16,13,498,23819,5206,64,25716,60,357,14542,3019,303,10452,364,81611,264,2526,5138,12654,5224,310,264,5492,4424,11,2583,14832,11,15494,11,321,22188,5245,13,198,17,13,498,23819,5206,64,2615,20139,60,79091,30515,321,11352,303,10452,3069,436,10673,42903,4478,383,2136,68022,369,3428,4779,65393,2998,6608,13,271,760,1483,1500,369,57739,3376,846,25,218440,174267,48213,1764,353,1220,4087,2107,7154,25522,303,10452,13,6558,728,7936,264,1575,12,49422,4087,17661,2107,12960,13,271,9764,728,3165,25,271,5619,220,16,25],
+        "mixed_ja_en-p4096": [248068,760,1156,682,3106,264,1248,11173,2424,314,69905,8806,13,561,1483,1876,369,57739,25,10232,54789,5206,64,6011,37379,60,1156,25,9988,411,87183,4722,5020,364,30246,13,38224,440,6163,31969,11,694,2426,10452,1918,3665,33702,25,204015,96307,98096,1,1892,3799,974,13,271,760,1786,5313,25,5707,310,279,1330,12103,8806,318,13642,14,1200,5437,537,478,10452,9559,11,321,3286,553,8439,279,2144,42151,11,353,1220,1066,4087,2957,364,1754,3274,11,321,5020,279,1483,799,7701,57739,13,271,9764,728,7936,25,271,16,13,6163,11782,314,279,10452,5020,478,2716,10452,9559,13,198,17,13,9988,314,279,87183,4722]
+      },
+      "weights": {
+        "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+        "shards": [
+          {
+            "bytes": 24719106144,
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+          },
+          {
+            "bytes": 11520258240,
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+            "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+          }
+        ]
+      }
+    },
+    "hip-fn": {
+      "runs": [
+        {
+          "metadata": {
+            "host": {
+              "hostname": "gfx1151",
+              "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+              "kernel": "7.3.1-1-cachyos",
+              "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+              "cpu_governors": {
+                "powersave": 32
+              },
+              "gpu_clock_policies": {
+                "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+              },
+              "rocm_platform": "10.0.0",
+              "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+            },
+            "fixture_sha256": "42b562bd8e9644bea5b8891c61633dce7f6e75daca64cf79e9cb45c432099da1",
+            "model_root": "/home/lhl/models/gguf/unsloth-Qwen3.8-Flash-Next-UD-Q4_K_XL/UD-Q4_K_XL",
+            "quant": "gguf_ud_q4_k_xl",
+            "source": {
+              "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+              "head": "5a7f2e1f4b276e5eef14360e4f8a288240c33a71",
+              "tracked_clean": true
+            },
+            "profile": {
+              "requested": "production",
+              "manifest_sha256": "5f43b39e0aa3c7a04d6e98c0a39deb0118479139de5e1df34d41669345337cb6",
+              "strict_manifest_sha256": "ae8016d2386f97d985b97ffca099bb07cb50ace470a43dac320181e727c18072",
+              "fell_back_to_strict": false
+            },
+            "protocol": {
+              "case_ids": [
+                "code-p512",
+                "code-p1024",
+                "code-p4096",
+                "general_en-p512",
+                "general_en-p1024",
+                "general_en-p4096",
+                "general_ja-p512",
+                "general_ja-p1024",
+                "general_ja-p4096",
+                "mixed_ja_en-p512",
+                "mixed_ja_en-p1024",
+                "mixed_ja_en-p4096"
+              ],
+              "capture_mode": "compact",
+              "prefill_kwargs": {
+                "capture_logits": false,
+                "capture_target_hidden": false
+              },
+              "step_kwargs": {
+                "capture_logits": false,
+                "capture_target_hidden": false,
+                "token_id_resident": true
+              },
+              "ple_cache_mode": "warm",
+              "ple_cache_scope": "per_layer_token_embd.weight file range only",
+              "ple_telemetry": false,
+              "ple_random_access": "off",
+              "warmups_per_case": 1,
+              "measured_repetitions": 3,
+              "decode_transitions": 128,
+              "visible_output_tokens": 129,
+              "prefill_chunk_size": 4096,
+              "timing_boundary": "synchronized runner.prefill including the first greedy output, followed by exactly N synchronized autoregressive runner.step transitions"
+            },
+            "memory_before_close": {
+              "current_allocated_bytes": 88449118112,
+              "peak_allocated_bytes": 88449118112,
+              "total_allocated_bytes": 88452304800,
+              "total_freed_bytes": 3186688,
+              "active_allocations": 1613,
+              "peak_allocations": 1613
+            },
+            "warmup_output_hashes": [
+              {
+                "case_id": "code-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "c4b9019d4e79c33696e20586c57feb7a100ba8407dcb238cc1b7c8a826704f16"
+              },
+              {
+                "case_id": "general_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "3c961d4ee76936ddbff688d6c70bda542368382a657ab0b61c0f1153b030e816"
+              },
+              {
+                "case_id": "general_ja-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "f2b6b7127b4aecdaaa2d158b41e4fc8eb62ab8aaa1eefa917232b3dfed961138"
+              },
+              {
+                "case_id": "mixed_ja_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "141d619f19761888e7835547a7514fc285f51e8f0402feddd781ecbbf9901221"
+              },
+              {
+                "case_id": "code-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "f893e25e521561f5d0f392878a7ce863ca05e48a86c9a714c4893488f03c5d0d"
+              },
+              {
+                "case_id": "general_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "4efc62ece48c7fb68a65912f2c76280e08bb595b7e9d3c6fd578ed0272fab2fa"
+              },
+              {
+                "case_id": "general_ja-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "d7a78bb1a162449d54e7e761e1fb0510fb0393b4c2a8a8c5d7f44145c02c61b4"
+              },
+              {
+                "case_id": "mixed_ja_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "1cb8566249bc505f14f5081b453fcd236fdf67c4a19a34a110d9c5d71d3f5a25"
+              },
+              {
+                "case_id": "code-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "a10411024bf1a2bfa9c058c9061c4be97a8e930843647c764069e4df53b87adc"
+              },
+              {
+                "case_id": "general_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "ab9593bcbd3840b0944e8881b2d1ae4e5c644a44d575e1442f7c5fa716034a55"
+              },
+              {
+                "case_id": "general_ja-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "3550671c83d9dfcaaf451b6ae1a9032a995d585e28dc3512e1c102dfa3d7096a"
+              },
+              {
+                "case_id": "mixed_ja_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "c8a1941e5cd9b2392ffc2adff4a6907872d5e3689d6ea68c539143ccb9174506"
+              }
+            ]
+          },
+          "samples": [
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":0,"prefill_tok_s":934.606972148663,"decode_tok_s":20.059532825698,"prefill_ms":547.823861,"decode_ms":6381.006034,"output_token_ids_sha256":"c4b9019d4e79c33696e20586c57feb7a100ba8407dcb238cc1b7c8a826704f16","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":0,"prefill_tok_s":964.0191688358149,"decode_tok_s":20.071620198109983,"prefill_ms":531.109771,"decode_ms":6377.163315,"output_token_ids_sha256":"3c961d4ee76936ddbff688d6c70bda542368382a657ab0b61c0f1153b030e816","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":0,"prefill_tok_s":984.3146632353765,"decode_tok_s":20.072988201592146,"prefill_ms":520.158867,"decode_ms":6376.728702,"output_token_ids_sha256":"f2b6b7127b4aecdaaa2d158b41e4fc8eb62ab8aaa1eefa917232b3dfed961138","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":0,"prefill_tok_s":946.1581165594692,"decode_tok_s":20.07167819895888,"prefill_ms":541.135769,"decode_ms":6377.144887,"output_token_ids_sha256":"141d619f19761888e7835547a7514fc285f51e8f0402feddd781ecbbf9901221","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":0,"prefill_tok_s":1206.620175324221,"decode_tok_s":19.355647269403594,"prefill_ms":848.651482,"decode_ms":6613.057069,"output_token_ids_sha256":"f893e25e521561f5d0f392878a7ce863ca05e48a86c9a714c4893488f03c5d0d","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":0,"prefill_tok_s":1253.6805594265459,"decode_tok_s":19.358397320729814,"prefill_ms":816.79499,"decode_ms":6612.117619,"output_token_ids_sha256":"4efc62ece48c7fb68a65912f2c76280e08bb595b7e9d3c6fd578ed0272fab2fa","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":0,"prefill_tok_s":1270.8809494302793,"decode_tok_s":19.359685607006206,"prefill_ms":805.740302,"decode_ms":6611.677617,"output_token_ids_sha256":"d7a78bb1a162449d54e7e761e1fb0510fb0393b4c2a8a8c5d7f44145c02c61b4","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":0,"prefill_tok_s":1233.9884336914436,"decode_tok_s":19.35620696131315,"prefill_ms":829.829496,"decode_ms":6612.86585,"output_token_ids_sha256":"1cb8566249bc505f14f5081b453fcd236fdf67c4a19a34a110d9c5d71d3f5a25","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":0,"prefill_tok_s":1531.8024186819125,"decode_tok_s":19.75877134758264,"prefill_ms":2673.974104,"decode_ms":6478.135596,"output_token_ids_sha256":"a10411024bf1a2bfa9c058c9061c4be97a8e930843647c764069e4df53b87adc","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":0,"prefill_tok_s":1524.665412435804,"decode_tok_s":19.754623430058192,"prefill_ms":2686.49106,"decode_ms":6479.495823,"output_token_ids_sha256":"ab9593bcbd3840b0944e8881b2d1ae4e5c644a44d575e1442f7c5fa716034a55","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":0,"prefill_tok_s":1526.1581096746327,"decode_tok_s":19.75767325202023,"prefill_ms":2683.86347,"decode_ms":6478.495639,"output_token_ids_sha256":"3550671c83d9dfcaaf451b6ae1a9032a995d585e28dc3512e1c102dfa3d7096a","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":0,"prefill_tok_s":1520.827605778436,"decode_tok_s":19.756661777956854,"prefill_ms":2693.270417,"decode_ms":6478.827316,"output_token_ids_sha256":"c8a1941e5cd9b2392ffc2adff4a6907872d5e3689d6ea68c539143ccb9174506","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":1,"prefill_tok_s":1522.604423192614,"decode_tok_s":19.75588921031609,"prefill_ms":2690.12748,"decode_ms":6479.080675,"output_token_ids_sha256":"3550671c83d9dfcaaf451b6ae1a9032a995d585e28dc3512e1c102dfa3d7096a","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":1,"prefill_tok_s":1525.1077019535173,"decode_tok_s":19.751827822920596,"prefill_ms":2685.711963,"decode_ms":6480.412909,"output_token_ids_sha256":"ab9593bcbd3840b0944e8881b2d1ae4e5c644a44d575e1442f7c5fa716034a55","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":1,"prefill_tok_s":1515.6591400856805,"decode_tok_s":19.75906833742725,"prefill_ms":2702.45459,"decode_ms":6478.038226,"output_token_ids_sha256":"a10411024bf1a2bfa9c058c9061c4be97a8e930843647c764069e4df53b87adc","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":1,"prefill_tok_s":1208.08572958583,"decode_tok_s":19.360181365428826,"prefill_ms":847.621965,"decode_ms":6611.508311,"output_token_ids_sha256":"1cb8566249bc505f14f5081b453fcd236fdf67c4a19a34a110d9c5d71d3f5a25","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":1,"prefill_tok_s":1269.7288963146427,"decode_tok_s":19.361553071829242,"prefill_ms":806.471368,"decode_ms":6611.039906,"output_token_ids_sha256":"d7a78bb1a162449d54e7e761e1fb0510fb0393b4c2a8a8c5d7f44145c02c61b4","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":1,"prefill_tok_s":1256.3647635227053,"decode_tok_s":19.361487253127386,"prefill_ms":815.04992,"decode_ms":6611.06238,"output_token_ids_sha256":"4efc62ece48c7fb68a65912f2c76280e08bb595b7e9d3c6fd578ed0272fab2fa","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":1,"prefill_tok_s":1231.0251271583438,"decode_tok_s":19.36033216294408,"prefill_ms":831.82705,"decode_ms":6611.456814,"output_token_ids_sha256":"f893e25e521561f5d0f392878a7ce863ca05e48a86c9a714c4893488f03c5d0d","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":1,"prefill_tok_s":972.1928262062247,"decode_tok_s":20.065178672979425,"prefill_ms":526.644495,"decode_ms":6379.210576,"output_token_ids_sha256":"141d619f19761888e7835547a7514fc285f51e8f0402feddd781ecbbf9901221","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":1,"prefill_tok_s":984.597298320397,"decode_tok_s":20.069041976030963,"prefill_ms":520.009552,"decode_ms":6377.982574,"output_token_ids_sha256":"f2b6b7127b4aecdaaa2d158b41e4fc8eb62ab8aaa1eefa917232b3dfed961138","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":1,"prefill_tok_s":967.4179985658519,"decode_tok_s":20.06295886273391,"prefill_ms":529.243823,"decode_ms":6379.916386,"output_token_ids_sha256":"3c961d4ee76936ddbff688d6c70bda542368382a657ab0b61c0f1153b030e816","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":1,"prefill_tok_s":952.3321506725839,"decode_tok_s":20.072830630879977,"prefill_ms":537.627549,"decode_ms":6376.778759,"output_token_ids_sha256":"c4b9019d4e79c33696e20586c57feb7a100ba8407dcb238cc1b7c8a826704f16","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":1,"prefill_tok_s":1524.3016951950433,"decode_tok_s":19.755742725701392,"prefill_ms":2687.13209,"decode_ms":6479.128716,"output_token_ids_sha256":"c8a1941e5cd9b2392ffc2adff4a6907872d5e3689d6ea68c539143ccb9174506","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":2,"prefill_tok_s":982.3585744792115,"decode_tok_s":20.06833454170681,"prefill_ms":521.194616,"decode_ms":6378.207406,"output_token_ids_sha256":"f2b6b7127b4aecdaaa2d158b41e4fc8eb62ab8aaa1eefa917232b3dfed961138","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":2,"prefill_tok_s":946.926472712945,"decode_tok_s":20.046144282167322,"prefill_ms":540.69668,"decode_ms":6385.26782,"output_token_ids_sha256":"141d619f19761888e7835547a7514fc285f51e8f0402feddd781ecbbf9901221","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":2,"prefill_tok_s":1212.0495551431916,"decode_tok_s":19.342510302521397,"prefill_ms":844.849945,"decode_ms":6617.548498,"output_token_ids_sha256":"f893e25e521561f5d0f392878a7ce863ca05e48a86c9a714c4893488f03c5d0d","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":2,"prefill_tok_s":1256.4854311508159,"decode_tok_s":19.359489074600674,"prefill_ms":814.971646,"decode_ms":6611.744737,"output_token_ids_sha256":"4efc62ece48c7fb68a65912f2c76280e08bb595b7e9d3c6fd578ed0272fab2fa","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":2,"prefill_tok_s":1270.3288325702715,"decode_tok_s":19.34759044989882,"prefill_ms":806.090497,"decode_ms":6615.810911,"output_token_ids_sha256":"d7a78bb1a162449d54e7e761e1fb0510fb0393b4c2a8a8c5d7f44145c02c61b4","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":2,"prefill_tok_s":1235.2887320635157,"decode_tok_s":19.363486907497837,"prefill_ms":828.955995,"decode_ms":6610.37966,"output_token_ids_sha256":"1cb8566249bc505f14f5081b453fcd236fdf67c4a19a34a110d9c5d71d3f5a25","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":2,"prefill_tok_s":1523.8833244357918,"decode_tok_s":19.76060315802795,"prefill_ms":2687.869822,"decode_ms":6477.535072,"output_token_ids_sha256":"a10411024bf1a2bfa9c058c9061c4be97a8e930843647c764069e4df53b87adc","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":2,"prefill_tok_s":1527.520654561098,"decode_tok_s":19.754740659786226,"prefill_ms":2681.46947,"decode_ms":6479.457372,"output_token_ids_sha256":"ab9593bcbd3840b0944e8881b2d1ae4e5c644a44d575e1442f7c5fa716034a55","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":2,"prefill_tok_s":1522.8239009668,"decode_tok_s":19.746483567418355,"prefill_ms":2689.739764,"decode_ms":6482.16679,"output_token_ids_sha256":"3550671c83d9dfcaaf451b6ae1a9032a995d585e28dc3512e1c102dfa3d7096a","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":2,"prefill_tok_s":1523.762401684002,"decode_tok_s":19.74806471546151,"prefill_ms":2688.083126,"decode_ms":6481.647789,"output_token_ids_sha256":"c8a1941e5cd9b2392ffc2adff4a6907872d5e3689d6ea68c539143ccb9174506","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":2,"prefill_tok_s":951.2616133157661,"decode_tok_s":20.067940558357453,"prefill_ms":538.232588,"decode_ms":6378.332626,"output_token_ids_sha256":"c4b9019d4e79c33696e20586c57feb7a100ba8407dcb238cc1b7c8a826704f16","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":2,"prefill_tok_s":962.415006019887,"decode_tok_s":20.061148260631054,"prefill_ms":531.99503,"decode_ms":6380.4922,"output_token_ids_sha256":"3c961d4ee76936ddbff688d6c70bda542368382a657ab0b61c0f1153b030e816","decode_transitions":128}
+          ]
+        },
+        {
+          "metadata": {
+            "host": {
+              "hostname": "gfx1151",
+              "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+              "kernel": "7.3.1-1-cachyos",
+              "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+              "cpu_governors": {
+                "powersave": 32
+              },
+              "gpu_clock_policies": {
+                "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+              },
+              "rocm_platform": "10.0.0",
+              "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+            },
+            "fixture_sha256": "42b562bd8e9644bea5b8891c61633dce7f6e75daca64cf79e9cb45c432099da1",
+            "model_root": "/home/lhl/models/gguf/unsloth-Qwen3.8-Flash-Next-UD-Q4_K_XL/UD-Q4_K_XL",
+            "quant": "gguf_ud_q4_k_xl",
+            "source": {
+              "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+              "head": "5a7f2e1f4b276e5eef14360e4f8a288240c33a71",
+              "tracked_clean": true
+            },
+            "profile": {
+              "requested": "production",
+              "manifest_sha256": "5f43b39e0aa3c7a04d6e98c0a39deb0118479139de5e1df34d41669345337cb6",
+              "strict_manifest_sha256": "ae8016d2386f97d985b97ffca099bb07cb50ace470a43dac320181e727c18072",
+              "fell_back_to_strict": false
+            },
+            "protocol": {
+              "case_ids": [
+                "code-p512",
+                "code-p1024",
+                "code-p4096",
+                "general_en-p512",
+                "general_en-p1024",
+                "general_en-p4096",
+                "general_ja-p512",
+                "general_ja-p1024",
+                "general_ja-p4096",
+                "mixed_ja_en-p512",
+                "mixed_ja_en-p1024",
+                "mixed_ja_en-p4096"
+              ],
+              "capture_mode": "compact",
+              "prefill_kwargs": {
+                "capture_logits": false,
+                "capture_target_hidden": false
+              },
+              "step_kwargs": {
+                "capture_logits": false,
+                "capture_target_hidden": false,
+                "token_id_resident": true
+              },
+              "ple_cache_mode": "warm",
+              "ple_cache_scope": "per_layer_token_embd.weight file range only",
+              "ple_telemetry": false,
+              "ple_random_access": "off",
+              "warmups_per_case": 1,
+              "measured_repetitions": 3,
+              "decode_transitions": 128,
+              "visible_output_tokens": 129,
+              "prefill_chunk_size": 4096,
+              "timing_boundary": "synchronized runner.prefill including the first greedy output, followed by exactly N synchronized autoregressive runner.step transitions"
+            },
+            "memory_before_close": {
+              "current_allocated_bytes": 88449118112,
+              "peak_allocated_bytes": 88449118112,
+              "total_allocated_bytes": 88452304800,
+              "total_freed_bytes": 3186688,
+              "active_allocations": 1613,
+              "peak_allocations": 1613
+            },
+            "warmup_output_hashes": [
+              {
+                "case_id": "code-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "c4b9019d4e79c33696e20586c57feb7a100ba8407dcb238cc1b7c8a826704f16"
+              },
+              {
+                "case_id": "general_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "3c961d4ee76936ddbff688d6c70bda542368382a657ab0b61c0f1153b030e816"
+              },
+              {
+                "case_id": "general_ja-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "f2b6b7127b4aecdaaa2d158b41e4fc8eb62ab8aaa1eefa917232b3dfed961138"
+              },
+              {
+                "case_id": "mixed_ja_en-p512",
+                "repetition": 0,
+                "output_token_ids_sha256": "141d619f19761888e7835547a7514fc285f51e8f0402feddd781ecbbf9901221"
+              },
+              {
+                "case_id": "code-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "f893e25e521561f5d0f392878a7ce863ca05e48a86c9a714c4893488f03c5d0d"
+              },
+              {
+                "case_id": "general_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "4efc62ece48c7fb68a65912f2c76280e08bb595b7e9d3c6fd578ed0272fab2fa"
+              },
+              {
+                "case_id": "general_ja-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "d7a78bb1a162449d54e7e761e1fb0510fb0393b4c2a8a8c5d7f44145c02c61b4"
+              },
+              {
+                "case_id": "mixed_ja_en-p1024",
+                "repetition": 0,
+                "output_token_ids_sha256": "1cb8566249bc505f14f5081b453fcd236fdf67c4a19a34a110d9c5d71d3f5a25"
+              },
+              {
+                "case_id": "code-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "a10411024bf1a2bfa9c058c9061c4be97a8e930843647c764069e4df53b87adc"
+              },
+              {
+                "case_id": "general_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "ab9593bcbd3840b0944e8881b2d1ae4e5c644a44d575e1442f7c5fa716034a55"
+              },
+              {
+                "case_id": "general_ja-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "3550671c83d9dfcaaf451b6ae1a9032a995d585e28dc3512e1c102dfa3d7096a"
+              },
+              {
+                "case_id": "mixed_ja_en-p4096",
+                "repetition": 0,
+                "output_token_ids_sha256": "c8a1941e5cd9b2392ffc2adff4a6907872d5e3689d6ea68c539143ccb9174506"
+              }
+            ]
+          },
+          "samples": [
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":0,"prefill_tok_s":933.2836683026649,"decode_tok_s":20.043725295909898,"prefill_ms":548.600621,"decode_ms":6386.038429,"output_token_ids_sha256":"c4b9019d4e79c33696e20586c57feb7a100ba8407dcb238cc1b7c8a826704f16","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":0,"prefill_tok_s":958.6514817370414,"decode_tok_s":20.071256693260366,"prefill_ms":534.083564,"decode_ms":6377.27881,"output_token_ids_sha256":"3c961d4ee76936ddbff688d6c70bda542368382a657ab0b61c0f1153b030e816","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":0,"prefill_tok_s":982.2789001325694,"decode_tok_s":20.070068812394727,"prefill_ms":521.236891,"decode_ms":6377.65626,"output_token_ids_sha256":"f2b6b7127b4aecdaaa2d158b41e4fc8eb62ab8aaa1eefa917232b3dfed961138","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":0,"prefill_tok_s":945.4892764720688,"decode_tok_s":20.063833393167812,"prefill_ms":541.518569,"decode_ms":6379.638302,"output_token_ids_sha256":"141d619f19761888e7835547a7514fc285f51e8f0402feddd781ecbbf9901221","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":0,"prefill_tok_s":1204.8139938561806,"decode_tok_s":19.360148923347555,"prefill_ms":849.923727,"decode_ms":6611.51939,"output_token_ids_sha256":"f893e25e521561f5d0f392878a7ce863ca05e48a86c9a714c4893488f03c5d0d","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":0,"prefill_tok_s":1256.8061082897723,"decode_tok_s":19.354973316492853,"prefill_ms":814.763704,"decode_ms":6613.28734,"output_token_ids_sha256":"4efc62ece48c7fb68a65912f2c76280e08bb595b7e9d3c6fd578ed0272fab2fa","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":0,"prefill_tok_s":1267.9518078065594,"decode_tok_s":19.349821782684128,"prefill_ms":807.601672,"decode_ms":6615.048006,"output_token_ids_sha256":"d7a78bb1a162449d54e7e761e1fb0510fb0393b4c2a8a8c5d7f44145c02c61b4","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":0,"prefill_tok_s":1234.215620646068,"decode_tok_s":19.357057758288818,"prefill_ms":829.676746,"decode_ms":6612.575196,"output_token_ids_sha256":"1cb8566249bc505f14f5081b453fcd236fdf67c4a19a34a110d9c5d71d3f5a25","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":0,"prefill_tok_s":1522.9530723390105,"decode_tok_s":19.75798809608508,"prefill_ms":2689.51163,"decode_ms":6478.392404,"output_token_ids_sha256":"a10411024bf1a2bfa9c058c9061c4be97a8e930843647c764069e4df53b87adc","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":0,"prefill_tok_s":1523.685376328493,"decode_tok_s":19.758905597355124,"prefill_ms":2688.219014,"decode_ms":6478.091581,"output_token_ids_sha256":"ab9593bcbd3840b0944e8881b2d1ae4e5c644a44d575e1442f7c5fa716034a55","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":0,"prefill_tok_s":1526.058582166959,"decode_tok_s":19.75177328041107,"prefill_ms":2684.038508,"decode_ms":6480.430804,"output_token_ids_sha256":"3550671c83d9dfcaaf451b6ae1a9032a995d585e28dc3512e1c102dfa3d7096a","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":0,"prefill_tok_s":1521.6413807080557,"decode_tok_s":19.74906802994652,"prefill_ms":2691.830054,"decode_ms":6481.318501,"output_token_ids_sha256":"c8a1941e5cd9b2392ffc2adff4a6907872d5e3689d6ea68c539143ccb9174506","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":1,"prefill_tok_s":1528.7615321847188,"decode_tok_s":19.7519679432313,"prefill_ms":2679.292953,"decode_ms":6480.366937,"output_token_ids_sha256":"3550671c83d9dfcaaf451b6ae1a9032a995d585e28dc3512e1c102dfa3d7096a","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":1,"prefill_tok_s":1523.9689180318278,"decode_tok_s":19.743617426538137,"prefill_ms":2687.718858,"decode_ms":6483.107793,"output_token_ids_sha256":"ab9593bcbd3840b0944e8881b2d1ae4e5c644a44d575e1442f7c5fa716034a55","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":1,"prefill_tok_s":1518.2228016588074,"decode_tok_s":19.7463306698054,"prefill_ms":2697.891242,"decode_ms":6482.216982,"output_token_ids_sha256":"a10411024bf1a2bfa9c058c9061c4be97a8e930843647c764069e4df53b87adc","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":1,"prefill_tok_s":1206.869468485717,"decode_tok_s":19.359162831418757,"prefill_ms":848.476183,"decode_ms":6611.856159,"output_token_ids_sha256":"1cb8566249bc505f14f5081b453fcd236fdf67c4a19a34a110d9c5d71d3f5a25","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":1,"prefill_tok_s":1269.2752697147043,"decode_tok_s":19.35582577874445,"prefill_ms":806.759593,"decode_ms":6612.99608,"output_token_ids_sha256":"d7a78bb1a162449d54e7e761e1fb0510fb0393b4c2a8a8c5d7f44145c02c61b4","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":1,"prefill_tok_s":1255.3065910188839,"decode_tok_s":19.3645209398903,"prefill_ms":815.736974,"decode_ms":6610.026677,"output_token_ids_sha256":"4efc62ece48c7fb68a65912f2c76280e08bb595b7e9d3c6fd578ed0272fab2fa","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":1,"prefill_tok_s":1232.2689583730858,"decode_tok_s":19.359518829444237,"prefill_ms":830.987418,"decode_ms":6611.734575,"output_token_ids_sha256":"f893e25e521561f5d0f392878a7ce863ca05e48a86c9a714c4893488f03c5d0d","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":1,"prefill_tok_s":971.6465398341139,"decode_tok_s":20.063867072812695,"prefill_ms":526.940589,"decode_ms":6379.627593,"output_token_ids_sha256":"141d619f19761888e7835547a7514fc285f51e8f0402feddd781ecbbf9901221","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":1,"prefill_tok_s":982.116530754303,"decode_tok_s":20.064249784550633,"prefill_ms":521.323065,"decode_ms":6379.505906,"output_token_ids_sha256":"f2b6b7127b4aecdaaa2d158b41e4fc8eb62ab8aaa1eefa917232b3dfed961138","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":1,"prefill_tok_s":961.4016972360234,"decode_tok_s":20.07290717624908,"prefill_ms":532.555748,"decode_ms":6376.754442,"output_token_ids_sha256":"3c961d4ee76936ddbff688d6c70bda542368382a657ab0b61c0f1153b030e816","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":1,"prefill_tok_s":951.2715195848886,"decode_tok_s":20.071332757673503,"prefill_ms":538.226983,"decode_ms":6377.254642,"output_token_ids_sha256":"c4b9019d4e79c33696e20586c57feb7a100ba8407dcb238cc1b7c8a826704f16","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":1,"prefill_tok_s":1521.4135143032818,"decode_tok_s":19.755105961675707,"prefill_ms":2692.233217,"decode_ms":6479.337557,"output_token_ids_sha256":"c8a1941e5cd9b2392ffc2adff4a6907872d5e3689d6ea68c539143ccb9174506","decode_transitions":128},
+            {"case_id":"general_ja-p512","prompt_tokens":512,"prompt_token_ids_sha256":"165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295","repetition":2,"prefill_tok_s":982.7446545696686,"decode_tok_s":20.072219639267317,"prefill_ms":520.98986,"decode_ms":6376.972866,"output_token_ids_sha256":"f2b6b7127b4aecdaaa2d158b41e4fc8eb62ab8aaa1eefa917232b3dfed961138","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8","repetition":2,"prefill_tok_s":947.9667968334318,"decode_tok_s":20.077286428678903,"prefill_ms":540.103305,"decode_ms":6375.363546,"output_token_ids_sha256":"141d619f19761888e7835547a7514fc285f51e8f0402feddd781ecbbf9901221","decode_transitions":128},
+            {"case_id":"code-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d","repetition":2,"prefill_tok_s":1208.3917929248655,"decode_tok_s":19.353757688177993,"prefill_ms":847.407278,"decode_ms":6613.702727,"output_token_ids_sha256":"f893e25e521561f5d0f392878a7ce863ca05e48a86c9a714c4893488f03c5d0d","decode_transitions":128},
+            {"case_id":"general_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7","repetition":2,"prefill_tok_s":1254.7024969150675,"decode_tok_s":19.369676625909037,"prefill_ms":816.129722,"decode_ms":6608.267266,"output_token_ids_sha256":"4efc62ece48c7fb68a65912f2c76280e08bb595b7e9d3c6fd578ed0272fab2fa","decode_transitions":128},
+            {"case_id":"general_ja-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d","repetition":2,"prefill_tok_s":1269.2867265923458,"decode_tok_s":19.367267614622193,"prefill_ms":806.752311,"decode_ms":6609.08924,"output_token_ids_sha256":"d7a78bb1a162449d54e7e761e1fb0510fb0393b4c2a8a8c5d7f44145c02c61b4","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p1024","prompt_tokens":1024,"prompt_token_ids_sha256":"b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010","repetition":2,"prefill_tok_s":1232.7074202019012,"decode_tok_s":19.366043737621236,"prefill_ms":830.691844,"decode_ms":6609.506915,"output_token_ids_sha256":"1cb8566249bc505f14f5081b453fcd236fdf67c4a19a34a110d9c5d71d3f5a25","decode_transitions":128},
+            {"case_id":"code-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75","repetition":2,"prefill_tok_s":1531.4224859213762,"decode_tok_s":19.752999354140808,"prefill_ms":2674.637494,"decode_ms":6480.028562,"output_token_ids_sha256":"a10411024bf1a2bfa9c058c9061c4be97a8e930843647c764069e4df53b87adc","decode_transitions":128},
+            {"case_id":"general_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91","repetition":2,"prefill_tok_s":1525.9603768823047,"decode_tok_s":19.748832621779115,"prefill_ms":2684.211243,"decode_ms":6481.395759,"output_token_ids_sha256":"ab9593bcbd3840b0944e8881b2d1ae4e5c644a44d575e1442f7c5fa716034a55","decode_transitions":128},
+            {"case_id":"general_ja-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87","repetition":2,"prefill_tok_s":1526.4769064789004,"decode_tok_s":19.750894375275184,"prefill_ms":2683.302959,"decode_ms":6480.71918,"output_token_ids_sha256":"3550671c83d9dfcaaf451b6ae1a9032a995d585e28dc3512e1c102dfa3d7096a","decode_transitions":128},
+            {"case_id":"mixed_ja_en-p4096","prompt_tokens":4096,"prompt_token_ids_sha256":"d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51","repetition":2,"prefill_tok_s":1521.5322937469386,"decode_tok_s":19.74234604120149,"prefill_ms":2692.023046,"decode_ms":6483.525298,"output_token_ids_sha256":"c8a1941e5cd9b2392ffc2adff4a6907872d5e3689d6ea68c539143ccb9174506","decode_transitions":128},
+            {"case_id":"code-p512","prompt_tokens":512,"prompt_token_ids_sha256":"4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7","repetition":2,"prefill_tok_s":952.6700476914255,"decode_tok_s":20.07095827630565,"prefill_ms":537.436861,"decode_ms":6377.373628,"output_token_ids_sha256":"c4b9019d4e79c33696e20586c57feb7a100ba8407dcb238cc1b7c8a826704f16","decode_transitions":128},
+            {"case_id":"general_en-p512","prompt_tokens":512,"prompt_token_ids_sha256":"6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6","repetition":2,"prefill_tok_s":963.0745317755936,"decode_tok_s":20.06294435307271,"prefill_ms":531.630713,"decode_ms":6379.921,"output_token_ids_sha256":"3c961d4ee76936ddbff688d6c70bda542368382a657ab0b61c0f1153b030e816","decode_transitions":128}
+          ]
+        }
+      ],
+      "median_tok_s": {
+        "512": {
+          "prefill_tok_s": 961.9083516279552,
+          "decode_tok_s": 20.06868825886889
+        },
+        "1024": {
+          "prefill_tok_s": 1244.4846457450308,
+          "decode_tok_s": 19.359503952022457
+        },
+        "4096": {
+          "prefill_tok_s": 1523.9261212338097,
+          "decode_tok_s": 19.7538113920995
+        }
+      },
+      "repeat_stable_cases": 12,
+      "representative_output_ids": {
+        "code-p512": [248068,198,760,1156,6587,728,310,3165,2943,12654,1970,66320,11,1754,440,6813,13,2302,2908,11173,279,7154,5081,2942,694,279,1534,1622,369,279,1788,716,314,2943,5568,13,6558,728,3165,660,2943,5568,440,836,6813,11,13064,1132,1970,13,271,16,13,10562,87682,471,78161,48142,7629,7308,26126,198,17,13,70058,17885,471,1844,5551,3269,440,10458,17448,198,18,13,43072,5287,1714,471,496,7,16,8,436,34810,6297,198,19,13,48794,5070,471,469,24794,1898,494,1103,314,94231,271,9764,728,3165,4101,11,16338,1970,364,1754,13,198,248069,271,71093,12305,198,2,12091,10562,87682,12091,198,727,10562,87682,1494,40798,1590],
+        "general_en-p512": [248068,198,760,1156,682,3106,264,11173,716,314,49219,5081,2942,13,561,1483,799,369,3799,974,4937,1284,17834,13,353,3172,4089,411,430,264,3074,1622,364,1330,2433,25,271,16,13,357,11567,3019,364,27258,27413,11069,71100,198,17,13,1473,15673,314,3069,41163,42903,369,4779,65393,2998,6973,383,2136,68022,271,9764,728,3300,2107,9077,321,3413,284,943,13,561,51623,4816,1040,264,2880,2195,5352,35426,11,748,353,3172,4087,1754,3296,2957,11,25522,13,198,248069,271,2,220,16,13,20596,9392,25,27258,478,27413,11069,71100,271,550,4807,5084,4871,318,9857,220,15,4006,16,8,271,12,2972,21626,279,10485,159029],
+        "general_ja-p512": [248068,198,760,1156,682,11173,279,1788,1330,49219,5081,2942,13,353,1144,310,5707,310,2107,49219,303,10452,25,271,16,13,357,14542,3019,364,81611,264,2526,5138,12654,5224,310,264,5492,4424,11,2583,14832,11,15494,11,321,22188,5245,13,198,17,13,357,10597,15673,314,3069,436,10673,42903,4478,383,2136,68022,369,3428,51948,539,4779,32288,13,271,9764,728,3300,15352,11,1575,12,49422,14090,364,2107,13,353,3172,3165,1070,303,10452,430,10897,13,271,2381,279,1118,9640,318,10083,1590,198,12,17227,25,14996,11,17439,11,11567,7123,11,58377,11,16070,11,22188,198,12,51572,2699,25,23285,4562,11,4424,11461,11],
+        "mixed_ja_en-p512": [248068,198,760,1156,682,3106,5081,11173,49219,11,694,279,1483,799,369,3799,974,13,6558,728,5077,383,1092,579,1602,4439,25,271,16,13,498,54789,5206,64,6011,64142,60,471,7860,5437,537,264,10452,5020,303,6163,11,1179,3300,264,2716,10452,9559,198,17,13,498,54789,5206,64,6011,37379,60,471,9988,264,87183,4722,5020,364,30246,11,5707,440,6163,31969,11,2426,10452,1918,3665,33702,271,760,1483,9640,369,3799,974,4937,1284,17834,25,328,160306,96307,98096,192729,73478,380,4100,91018,247309,19054,1,471,424,579,31084,13,271,12189,279,49219,513,11173,5081,2942,11,353,3172,4089,411,430,264,3074,10539,1622,321],
+        "code-p1024": [248068,198,760,1156,369,9859,364,2943,12654,1970,9611,11,11173,5081,2942,13,353,1144,310,3300,25,198,16,13,10562,87682,471,78161,48142,7629,7308,26126,440,26864,6813,198,17,13,70058,17885,471,1844,5551,3269,440,10458,17448,321,6813,198,18,13,43072,5287,1714,471,496,7,16,8,436,34810,6297,440,615,14,611,321,220,18,6813,198,19,13,48794,5070,471,31038,11925,72815,48794,1898,494,1103,314,94231,440,6813,271,6651,1318,1132,1970,11,874,39492,13,6558,728,3165,4101,11,4252,37066,364,660,2943,13,198,248069,271,71093,12305,198,2,12091,10562,87682,12091,198,727,10562,87682,1494,40798,1590,198,262,413],
+        "general_en-p1024": [248068,198,760,1156,682,3106,264,11173,716,314,49219,1599,2942,888,13,561,6007,7154,513,1330,25,271,16,13,357,11567,3019,364,6992,264,2526,27258,878,494,27413,310,71100,318,5776,2699,11,58963,11,10206,553,198,17,13,1473,15673,314,3069,41163,42903,369,4779,65393,2998,6973,383,2136,68022,318,69685,11,13769,11,440,61610,9989,553,271,40,3172,3300,2107,10926,9077,321,3413,284,943,11,29890,279,51623,13,198,248069,271,2,220,16,13,27258,20596,9392,25,27413,11069,71100,271,550,4807,5084,4871,318,9857,220,15,4006,16,8,271,12,2972,21626,279,10485,159029,6250,1510,35812,18,878,6856,5748,16838,38593],
+        "general_ja-p1024": [248068,198,760,1156,369,9859,364,264,14542,3019,303,10452,364,81611,264,2526,12563,5138,12654,5224,310,264,5492,4424,13,2302,1318,14832,11,15494,11,321,22188,5245,5064,13,561,9640,369,11173,1599,2942,694,279,6007,1622,369,279,1788,13,6558,728,1791,264,15352,11,1575,12,49422,3019,303,10452,13,271,9764,728,5759,411,430,264,14542,11567,3019,17661,25,198,16,13,4807,1395,4871,14996,198,17,13,30260,21218,321,63544,198,18,13,14392,13909,28253,11567,15494,198,19,13,53611,5245,198,20,13,14263,1371,3019,198,21,13,3746,1395,4871,16070,271,40,3172,1236,424,14542,321,3050,364,264,2526,12563,5138,12654],
+        "mixed_ja_en-p1024": [248068,198,760,1156,682,3106,264,1546,1248,1876,440,11173,13139,314,8806,13,6558,728,4563,1092,579,3404,1602,4439,25,271,16,13,498,54789,5206,64,6011,64142,60,471,7860,5437,537,264,10452,5020,303,6163,11,1179,3300,264,2716,10452,9559,198,17,13,498,54789,5206,64,6011,37379,60,471,9988,264,87183,4722,5020,364,30246,11,5707,440,6163,31969,11,2426,10452,1918,3665,33702,271,9205,13139,513,11173,1599,2942,318,8823,220,22,2942,681,321,279,1483,799,369,3799,974,4937,1284,17834,13,271,12189,279,2144,369,18922,3808,660,82035,11,353,3172,1066,5707,2957,310,1754,4752,3274,13,6558,728,3579,2107,8806],
+        "code-p4096": [248068,198,760,1156,369,9859,364,2943,12654,1970,66320,11,11173,1599,2942,13,353,3172,3300,1754,799,2957,11,93531,13,6558,728,3165,25,271,16,13,1510,18479,87682,1494,40798,44646,471,78161,48142,7629,7308,26126,198,17,13,1510,3369,78,17885,37423,11,12454,44646,471,1844,5551,3269,440,10458,17448,198,18,13,1510,19504,5287,1714,63,523,440,496,7,16,8,615,14,611,198,19,13,1510,58046,5070,30863,44646,471,469,24794,1898,494,1103,314,94231,271,2324,440,6813,13,3301,1132,1970,13,198,248069,271,71093,12305,198,2,12091,10562,87682,12091,198,727,10562,87682,1494,40798,1590,198,262,413,524,26126,25,198],
+        "general_en-p4096": [248068,198,760,1156,682,11173,279,1788,1330,49219,1599,2942,13,353,3172,4087,1754,4752,3296,2957,11,9077,321,25522,13,561,1330,4602,513,25,271,16,13,357,11567,3019,364,6992,264,2526,27258,878,494,27413,310,71100,13,198,17,13,1473,15673,314,3069,41163,42903,369,4779,65393,2998,6973,383,2136,68022,13,271,9764,728,3300,2107,10926,303,264,1575,12,49422,3443,13,198,248069,271,2,220,16,13,20596,9392,25,27258,478,27413,11069,71100,271,550,4807,5084,4871,46058,271,12,27213,1396,1558,11,6891,7622,3134,11,321,81805,3669,10121,303,279,1970,3051,13,198,12,62366,27413,18336,4275,303,958,25,1510,64992],
+        "general_ja-p4096": [248068,198,760,1156,682,3106,264,1546,1248,1876,440,1599,11173,13139,314,4602,13,561,1330,4752,4602,513,25,271,16,13,498,23819,5206,64,25716,60,471,4091,264,14542,3019,303,10452,364,81611,264,2526,12563,5138,12654,5224,310,264,5492,4424,11,2583,14832,11,15494,11,321,22188,5245,13,271,17,13,498,23819,5206,64,2615,20139,60,471,79091,303,10452,11,30515,321,11352,11,3069,436,10673,42903,4478,383,2136,68022,369,6497,51948,539,4779,32288,13,271,760,1876,369,11173,1599,2942,318,13873,264,1228,466,24523,681,694,353,1220,4087,2107,4602,2957,11,25522,11,303,10452,13,6558,728,3300,15352,10926,310,2107],
+        "mixed_ja_en-p4096": [248068,198,760,1156,682,3106,264,1546,1248,1876,440,1599,11173,13139,314,8806,13,6558,728,22903,1092,579,3404,1602,4439,25,271,16,13,74988,54789,5206,64,6011,64142,60,63,471,7860,5437,537,264,10452,5020,303,6163,11,1179,3300,264,2716,10452,9559,198,17,13,74988,54789,5206,64,6011,37379,60,63,471,9988,264,87183,4722,5020,364,30246,11,5707,440,6163,31969,11,2426,10452,1918,3665,33702,271,9205,1330,8806,513,11173,1599,2942,318,8823,220,17,15,10,2942,1754,553,561,2144,369,18922,1754,854,13,353,3172,5707,2957,310,1754,4752,3274,2394,781,2224,660,279,1788,13,271,9764,728,3579,2107,8806,25]
+      },
+      "weights": {
+        "revision": "8bdc666649440e9bdc97e16f3f75782c98478ff5",
+        "shards": [
+          {
+            "bytes": 10946624,
+            "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+            "sha256": "4448186216b3af4cc558bbce2c3213f01608f8f8b2e5267a9767971dd3ec8082"
+          },
+          {
+            "bytes": 49859583136,
+            "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
+            "sha256": "3f342f1c1580473f1ee94ddd5b28206e8c07a70fa1a366f59d1d6c922919a6c9"
+          },
+          {
+            "bytes": 49376141504,
+            "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf",
+            "sha256": "56758f40269cad5cd9b0d3d6fbae0f40f6d5be6de49e4ab392dbe83157d9cbd3"
+          },
+          {
+            "bytes": 12087983520,
+            "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf",
+            "sha256": "753bda48b98ba4f1636134a90a967de1b2d3908a236c026e464777342e53510a"
+          }
+        ]
+      }
+    },
+    "hip-q36": {
+      "runs": [
+        {
+          "metadata": {
+            "provenance": {
+              "kind": "hipengine_artifact_provenance",
+              "schema_version": 3,
+              "collected_at": "2026-12-04T08:03:08.880920+00:00",
+              "host_name": "gfx1151",
+              "repo_root": "/home/lhl/hipEngine-qwen4-35b-a3b",
+              "hipengine_commit": "5a7f2e1f4b276e5eef14360e4f8a288240c33a71",
+              "git_branch": "qwen4-35b-a3b",
+              "staged_dirty": false,
+              "unstaged_dirty": false,
+              "untracked_dirty": false,
+              "untracked_count": 0,
+              "dirty": false,
+              "dirty_paths": [],
+              "dirty_path_count": 0,
+              "untracked_paths": [],
+              "execution_affecting_dirty": false,
+              "execution_affecting_paths": [],
+              "configured_backend": "hip_gfx1151",
+              "resolved_backend": "hip_gfx1151",
+              "target_arch": "gfx1151",
+              "device_name": "AMD Radeon 8060S Graphics",
+              "model_path": "/home/lhl/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+              "model_revision": null,
+              "model_fingerprint": {
+                "algorithm": "sha256-sampled-v1",
+                "value": "936659d614707776d8e6ca1fb8595991159e78361bff2e3a3616aa91564c89fb",
+                "size_bytes": 22663387424,
+                "sampled_bytes": 3145728,
+                "sample_offsets": [
+                  0,
+                  11331169424,
+                  22662338848
+                ],
+                "exists": true,
+                "path_type": "file"
+              },
+              "quant": "gguf_q4_k_m",
+              "kv_dtype": "bf16",
+              "command": [
+                "scripts/qwen35_readme_sweep.py",
+                "--engine",
+                "gguf",
+                "--model",
+                "/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+                "--quant",
+                "gguf_q4_k_m",
+                "--backend",
+                "hip_gfx1151",
+                "--workloads",
+                "512/128",
+                "1024/128",
+                "4K/128",
+                "--warmup-runs",
+                "1",
+                "--measured-runs",
+                "3",
+                "--warmup-decode-tokens",
+                "0",
+                "--force-bulk-prefill",
+                "--bulk-prefill-attention-mode",
+                "bulk",
+                "--use-wmma-prefill",
+                "--use-gemv-decode",
+                "--graph-replay-decode",
+                "--compiler-version-file",
+                "/tmp/qwen4-perf/hipcc-version.txt",
+                "--json",
+                "/tmp/qwen4-perf/hip-q36-1.json"
+              ],
+              "environment": {
+                "HIPENGINE_BACKEND": null,
+                "HIPENGINE_HIP_ARCH": "gfx1151",
+                "GPU_MAX_HW_QUEUES": "2",
+                "HIPENGINE_BUILD_CACHE_ROOT": null,
+                "HIPENGINE_REQUIRE_CACHED_BUILD": null,
+                "HIP_VISIBLE_DEVICES": null,
+                "ROCR_VISIBLE_DEVICES": null,
+                "CUDA_VISIBLE_DEVICES": null,
+                "GPU_DEVICE_ORDINAL": null
+              },
+              "rocm_version": "HIP version: 7.15.26333-0000000",
+              "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\n",
+              "build_profile": "readme_resident_sweep",
+              "timing_protocol": "single resident max-context session; per-shape reset; separate prefill/decode wall; graph capture excluded where enabled",
+              "warmups": 1,
+              "repetitions": 3,
+              "profiler": {
+                "enabled": false,
+                "reason": "topline host-wall sweep"
+              }
+            },
+            "prompt_source": "repeated_token_id",
+            "warmup_decode_tokens": 0,
+            "warmup_runs": 1,
+            "measured_runs": 3,
+            "tracked_peak_bytes": 23085099192
+          },
+          "samples": [
+            {"prompt_tokens":512,"decode_transitions":128,"prefill_tok_s":1354.9562324694687,"decode_tok_s":57.67988746596805,"decode_ms_per_token":17.337065724859713,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":28.92634391784668,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":512,"decode_transitions":128,"prefill_tok_s":1358.9136116026596,"decode_tok_s":57.66597303659462,"decode_ms_per_token":17.341249047603924,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":28.92634391784668,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":512,"decode_transitions":128,"prefill_tok_s":1346.4374577530632,"decode_tok_s":57.65165580981607,"decode_ms_per_token":17.345555577776395,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":28.92634391784668,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":1024,"decode_transitions":128,"prefill_tok_s":1629.258689217767,"decode_tok_s":56.56548608221855,"decode_ms_per_token":17.67862471024273,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":27.88067626953125,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":1024,"decode_transitions":128,"prefill_tok_s":1625.4366796283682,"decode_tok_s":56.5550622754428,"decode_ms_per_token":17.68188310234109,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":27.88067626953125,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":1024,"decode_transitions":128,"prefill_tok_s":1626.6224156709586,"decode_tok_s":56.54977087607247,"decode_ms_per_token":17.68353760780883,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":27.88067626953125,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":4096,"decode_transitions":128,"prefill_tok_s":1621.3163401162851,"decode_tok_s":57.22875383928477,"decode_ms_per_token":17.473733620136045,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":29.25418472290039,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":4096,"decode_transitions":128,"prefill_tok_s":1622.9705901867737,"decode_tok_s":57.235410227305174,"decode_ms_per_token":17.47170145245036,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":29.25418472290039,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":4096,"decode_transitions":128,"prefill_tok_s":1624.9374561487089,"decode_tok_s":57.25075581752654,"decode_ms_per_token":17.467018307797844,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":29.25418472290039,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}}
+          ]
+        },
+        {
+          "metadata": {
+            "provenance": {
+              "kind": "hipengine_artifact_provenance",
+              "schema_version": 3,
+              "collected_at": "2026-12-04T08:04:37.188239+00:00",
+              "host_name": "gfx1151",
+              "repo_root": "/home/lhl/hipEngine-qwen4-35b-a3b",
+              "hipengine_commit": "5a7f2e1f4b276e5eef14360e4f8a288240c33a71",
+              "git_branch": "qwen4-35b-a3b",
+              "staged_dirty": false,
+              "unstaged_dirty": false,
+              "untracked_dirty": false,
+              "untracked_count": 0,
+              "dirty": false,
+              "dirty_paths": [],
+              "dirty_path_count": 0,
+              "untracked_paths": [],
+              "execution_affecting_dirty": false,
+              "execution_affecting_paths": [],
+              "configured_backend": "hip_gfx1151",
+              "resolved_backend": "hip_gfx1151",
+              "target_arch": "gfx1151",
+              "device_name": "AMD Radeon 8060S Graphics",
+              "model_path": "/home/lhl/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+              "model_revision": null,
+              "model_fingerprint": {
+                "algorithm": "sha256-sampled-v1",
+                "value": "936659d614707776d8e6ca1fb8595991159e78361bff2e3a3616aa91564c89fb",
+                "size_bytes": 22663387424,
+                "sampled_bytes": 3145728,
+                "sample_offsets": [
+                  0,
+                  11331169424,
+                  22662338848
+                ],
+                "exists": true,
+                "path_type": "file"
+              },
+              "quant": "gguf_q4_k_m",
+              "kv_dtype": "bf16",
+              "command": [
+                "scripts/qwen35_readme_sweep.py",
+                "--engine",
+                "gguf",
+                "--model",
+                "/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+                "--quant",
+                "gguf_q4_k_m",
+                "--backend",
+                "hip_gfx1151",
+                "--workloads",
+                "512/128",
+                "1024/128",
+                "4K/128",
+                "--warmup-runs",
+                "1",
+                "--measured-runs",
+                "3",
+                "--warmup-decode-tokens",
+                "0",
+                "--force-bulk-prefill",
+                "--bulk-prefill-attention-mode",
+                "bulk",
+                "--use-wmma-prefill",
+                "--use-gemv-decode",
+                "--graph-replay-decode",
+                "--compiler-version-file",
+                "/tmp/qwen4-perf/hipcc-version.txt",
+                "--json",
+                "/tmp/qwen4-perf/hip-q36-2.json"
+              ],
+              "environment": {
+                "HIPENGINE_BACKEND": null,
+                "HIPENGINE_HIP_ARCH": "gfx1151",
+                "GPU_MAX_HW_QUEUES": "2",
+                "HIPENGINE_BUILD_CACHE_ROOT": null,
+                "HIPENGINE_REQUIRE_CACHED_BUILD": null,
+                "HIP_VISIBLE_DEVICES": null,
+                "ROCR_VISIBLE_DEVICES": null,
+                "CUDA_VISIBLE_DEVICES": null,
+                "GPU_DEVICE_ORDINAL": null
+              },
+              "rocm_version": "HIP version: 7.15.26333-0000000",
+              "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\n",
+              "build_profile": "readme_resident_sweep",
+              "timing_protocol": "single resident max-context session; per-shape reset; separate prefill/decode wall; graph capture excluded where enabled",
+              "warmups": 1,
+              "repetitions": 3,
+              "profiler": {
+                "enabled": false,
+                "reason": "topline host-wall sweep"
+              }
+            },
+            "prompt_source": "repeated_token_id",
+            "warmup_decode_tokens": 0,
+            "warmup_runs": 1,
+            "measured_runs": 3,
+            "tracked_peak_bytes": 23085099192
+          },
+          "samples": [
+            {"prompt_tokens":512,"decode_transitions":128,"prefill_tok_s":1347.5529817158629,"decode_tok_s":57.670810730402465,"decode_ms_per_token":17.339794383588014,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":28.92634391784668,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":512,"decode_transitions":128,"prefill_tok_s":1343.2595172360222,"decode_tok_s":57.67166248470532,"decode_ms_per_token":17.339538291707868,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":28.92634391784668,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":512,"decode_transitions":128,"prefill_tok_s":1347.331467582663,"decode_tok_s":57.668496211472046,"decode_ms_per_token":17.340490314381896,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":28.92634391784668,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":1024,"decode_transitions":128,"prefill_tok_s":1601.200811564454,"decode_tok_s":56.55700677348952,"decode_ms_per_token":17.68127517789253,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":27.88067626953125,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":1024,"decode_transitions":128,"prefill_tok_s":1593.7829915040538,"decode_tok_s":56.56033208711922,"decode_ms_per_token":17.680235654552234,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":27.88067626953125,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":1024,"decode_transitions":128,"prefill_tok_s":1591.5646946742083,"decode_tok_s":56.57022597997968,"decode_ms_per_token":17.67714345623972,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":27.88067626953125,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":4096,"decode_transitions":128,"prefill_tok_s":1593.8244147445778,"decode_tok_s":57.24249337965729,"decode_ms_per_token":17.46953951442265,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":29.25418472290039,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":4096,"decode_transitions":128,"prefill_tok_s":1595.862138808941,"decode_tok_s":57.22065294466755,"decode_ms_per_token":17.476207427534973,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":29.25418472290039,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}},
+            {"prompt_tokens":4096,"decode_transitions":128,"prefill_tok_s":1595.1711035130895,"decode_tok_s":57.24183290390997,"decode_ms_per_token":17.469741083914414,"correctness_sanity":{"finite_final_logits":true,"final_token_id":9707,"final_logit":29.25418472290039,"generated_preview_token_ids":[9707,9707],"generated_tail_token_ids":[9707,9707],"generated_count_including_prefill_sample_and_warmup":2}}
+          ]
+        }
+      ],
+      "median_tok_s": {
+        "512": {
+          "prefill_tok_s": 1347.442224649263,
+          "decode_tok_s": 57.669653470937256
+        },
+        "1024": {
+          "prefill_tok_s": 1613.3187455964112,
+          "decode_tok_s": 56.55866943030437
+        },
+        "4096": {
+          "prefill_tok_s": 1608.589239462613,
+          "decode_tok_s": 57.23862156560757
+        }
+      }
+    }
+  },
+  "cross_engine_gate": {
+    "first_token_matches": 12,
+    "exact_continuation_matches": 0,
+    "cases": 12,
+    "task_quality_measured": false
+  }
+}

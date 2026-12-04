@@ -1,25 +1,21 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-11-28 UTC**
+Last updated: **2026-12-04 UTC**
+
+## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
+
+[4K/128 diagnostic](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json), prefill/decode tok/s: hipEngine strict **78.5/16.4**, llama.cpp HIP **1,273.7/41.6**.
 
 ## Hy4 Flash Q4_K_M — ZBook
 
-Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
-FP32 latent KV and no speculation in hipEngine.
-
-At 512 input tokens, ROCm llama.cpp had **2.03× the prefill throughput** and
-hipEngine had **1.23× the decode throughput** (geometric means across four
-prompts). Both engines used the same shards and token IDs. Each request timed
-32 decode transitions. All 24 greedy continuations in two three-repeat runs
-matched llama.cpp. That comparison did not measure task quality.
+Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
 | hipEngine | 120.16–122.58 | 13.64–13.66 |
 | llama.cpp (ROCm) | 243.78–248.51 | 10.99–11.17 |
 
-[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json)
-· [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
+[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json) · [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
