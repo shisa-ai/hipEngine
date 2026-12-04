@@ -5,6 +5,35 @@ from hipengine.runtime import gguf_linear as linear
 from scripts.qwen4exp_halo_box_campaign_ab import _apply_mode
 
 
+@pytest.mark.parametrize(('rows', 'k', 'n', 'expected'), [
+    (512, 2048, 8192, 8),
+    (772, 4096, 2048, 4),
+    (773, 4096, 2048, 0),
+    (504, 2048, 512, 0),
+    (4096, 8192, 256, 8),
+    (4096, 2048, 10240, 0),
+    (4104, 2048, 8192, 0),
+])
+def test_owned_qwen4_checked_dense_q8_schedule(monkeypatch, rows, k, n, expected):
+    wave = linear.GGUFLinearDispatch(KernelKey(
+        'hip_gfx1151', 'linear', 'gguf_q8_0',
+        'coltile8_rowbatch4_wave_scale_f32_f32_out',
+    ), 'raw')
+    parent = 'coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out'
+    checked = f'coltile8_rowbatch{expected}_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out'
+    shape = dict(rows=rows, in_features=k, out_features=n)
+    monkeypatch.setattr(linear, 'is_registered', lambda key: True)
+    dispatch = linear._raw_k_coltile_pipelined_dispatch
+    assert dispatch(wave, **shape).key.variant == parent
+    with linear.raw_k_prefill_variant_session('coltile8_wave_scale_checked'):
+        assert dispatch(wave, **shape).key.variant == (checked if expected else parent)
+        with linear.q8_dpp_reduction_session(False):
+            assert dispatch(wave, **shape).key.variant == parent.replace('_dpp', '')
+        monkeypatch.setattr(linear, 'is_registered', lambda key: 'checked_full_rows' not in key.variant)
+        assert dispatch(wave, **shape).key.variant == parent
+    assert dispatch(wave, **shape).key.variant == parent
+
+
 def test_wave_route_is_registry_checked_and_preserves_other_variants(monkeypatch):
     base = linear.GGUFLinearDispatch(
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "coltile8_rowbatch4_f32_f32_out"), "raw"

@@ -29,6 +29,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import register_dense_gemv_kernels
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     gguf_q8_0_dual_gemv_bf16_bf16_out,
+    q8_0_coltile_checked_int32_admissible,
     q8_0_coltile_dpp_checked_full_rows_qualified,
     register_gguf_k_gemv_kernels,
 )
@@ -1140,7 +1141,7 @@ def _wide_f16_consumer_key(
                                          out_features=out_features)
     dispatch = _raw_k_prefill_rowbatch_dispatch(dispatch, rows=rows, in_features=in_features,
         out_features=out_features, row_batch=raw_k_prefill_rowbatch(),
-        variant="coltile8" if raw_k_prefill_variant() == "coltile8_wave_scale" else raw_k_prefill_variant())
+        variant=_raw_k_base_geometry(raw_k_prefill_variant()))
     dispatch = _q8_dense_wide_dispatch(dispatch, rows=rows, in_features=in_features,
                                         out_features=out_features, weight=weight)
     dispatch = _raw_k_staged_f32_dispatch(dispatch, weight=weight)
@@ -1314,12 +1315,24 @@ _RAW_K_PREFILL_VARIANTS = frozenset(
         "coltile",
         "coltile8",
         "coltile8_wave_scale",
+        "coltile8_wave_scale_checked",
         "coltile8x8",
         "coltile16",
         "coltile16x4",
         "coltile32",
     }
 )
+_RAW_K_WAVE_SCALE_VARIANTS = frozenset({"coltile8_wave_scale", "coltile8_wave_scale_checked"})
+_QWEN4_CHECKED_Q8_SHAPES = frozenset({
+    (2048, 8192), (2048, 4096), (4096, 2048),
+    (2048, 512), (512, 2048), (8192, 256),
+})
+
+
+def _raw_k_base_geometry(variant: str) -> str:
+    return "coltile8" if variant in _RAW_K_WAVE_SCALE_VARIANTS else variant
+
+
 # Default None means no execution owner selected a slab yet; owners that
 # explicitly disable row reuse set 0 and keep it.
 _raw_k_prefill_rowbatch: ContextVar[int | None] = ContextVar(
@@ -4443,7 +4456,15 @@ def _raw_k_coltile_pipelined_dispatch(
     if _q8_dpp_reduction_raw() != "0":
         # The DPP family flag governs both DPP leaves: the checked full-rows
         # sibling is a narrowing of the plain DPP leaf, not a separate family.
-        if q8_0_coltile_dpp_checked_full_rows_qualified(rows, in_features, out_features):
+        if (raw_k_prefill_variant() == "coltile8_wave_scale_checked"
+                and 512 <= rows <= 4096
+                and (in_features, out_features) in _QWEN4_CHECKED_Q8_SHAPES):
+            for batch in (8, 4):
+                if q8_0_coltile_checked_int32_admissible(rows, in_features, out_features, 8, batch):
+                    preferred.append(
+                        f"coltile8_rowbatch{batch}_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
+                    )
+        elif q8_0_coltile_dpp_checked_full_rows_qualified(rows, in_features, out_features):
             preferred.append(
                 "coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
             )
@@ -5958,10 +5979,10 @@ def _launch_gguf_linear_impl(
             in_features=in_features,
             out_features=out_features,
             row_batch=raw_k_rowbatch,
-            variant="coltile8" if raw_k_variant == "coltile8_wave_scale" else raw_k_variant,
+            variant=_raw_k_base_geometry(raw_k_variant),
         )
         dispatch = _raw_k_wave_scale_dispatch(
-            dispatch, enabled=raw_k_variant == "coltile8_wave_scale")
+            dispatch, enabled=raw_k_variant in _RAW_K_WAVE_SCALE_VARIANTS)
         dispatch = _q8_dense_wide_dispatch(
             dispatch,
             rows=rows,
