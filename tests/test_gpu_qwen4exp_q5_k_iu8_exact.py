@@ -65,6 +65,71 @@ def test_registry_resolves_q5_k_iu8_variants() -> None:
     ) is row4_parent
 
 
+def test_native_sparse_repair_registry_keeps_generic_fallback():
+    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+
+    register_gfx1151_kernels(replace=True)
+    keys = dict(backend="hip_gfx1151", layer="moe_linear", quant="gguf_q5_k")
+    assert resolve(**keys, variant="selected_dual_sparse_exact_repair_bf16") is sparse_repair
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+        gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16 as native_repair,
+    )
+    from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q5k_repair_key
+
+    native = "selected_dual_sparse_exact_repair_k2048_dpp_bf16"
+    assert resolve(**keys, variant=native) is native_repair
+    shape = dict(compact=32768, hidden=2048, ffn=512, experts=256)
+    assert _qwen4_exp_q5k_repair_key("hip_gfx1151", **shape).variant == native
+    for override in ({"compact": 32769}, {"hidden": 2560}, {"ffn": 640}, {"experts": 512}):
+        assert _qwen4_exp_q5k_repair_key("hip_gfx1151", **(shape | override)).variant == (
+            "selected_dual_sparse_exact_repair_bf16"
+        )
+    assert _qwen4_exp_q5k_repair_key("hip_gfx1100", **shape).variant == (
+        "selected_dual_sparse_exact_repair_bf16"
+    )
+
+
+@pytest.mark.skipif(not hip_available(), reason="HIP runtime is not available")
+def test_native_sparse_repair_matches_generic_and_cpu():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+        gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16 as native_repair,
+    )
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+
+    rt = get_hip_runtime()
+    allocs = _Allocs()
+    rng = np.random.default_rng(135)
+    x = (rng.normal(0, 0.2, (3, 2048)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+    gate = make_q5_k_weight(512, 2048)
+    up = np.ascontiguousarray(gate[::-1])
+    # Only experts 0 and 2 have rows. Later bank entries are never read.
+    starts = np.r_[0, 2, 2, np.full(254, 3)].astype(np.int64)
+    risks = np.array([0, 511, 512, 2047, 2048, 3071, -1, 3072], np.int32)
+    sentinel = np.full((3, 1024), 0x7FC1, np.uint16)
+    try:
+        dx, ds, da, db, dc, di = [allocs.upload(v, rt) for v in (
+            x, starts, np.stack([gate, up, gate]), np.stack([up, gate, up]),
+            np.array([risks.size], np.int32), risks,
+        )]
+        outputs = []
+        for repair in (sparse_repair, native_repair):
+            dy = allocs.upload(sentinel, rt)
+            repair(dx.ptr, ds.ptr, da.ptr, db.ptr, dy.ptr, dc.ptr, di.ptr,
+                   risks.size, 3, 2048, 512, 512, 256, grid_blocks=1, runtime=rt)
+            outputs.append(allocs.download(dy, sentinel.shape, np.uint16, rt))
+        np.testing.assert_array_equal(*outputs)
+        mask = sentinel.copy().reshape(-1)
+        mask[risks[:-2]] = 0
+        np.testing.assert_array_equal(outputs[1].reshape(-1)[mask != 0], mask[mask != 0])
+        f32 = lambda bits: (np.asarray(bits, np.uint16).astype(np.uint32) << 16).view(np.float32)
+        decoded = [dequantize_gguf_data(w, GGMLQuantizationType.Q5_K) for w in (gate, up)]
+        expected = [decoded[col // 512][col % 512].astype(np.float64) @ f32(x[row])
+                    for row, col in (divmod(i, 1024) for i in risks[:-2])]
+        np.testing.assert_allclose(f32(outputs[1].reshape(-1)[risks[:-2]]), expected, rtol=0.005, atol=0.005)
+    finally:
+        allocs.free()
+
+
 class _Fixture:
     pass
 

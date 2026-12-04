@@ -2051,6 +2051,15 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
             if replace or not is_registered(key):
                 register(key, launch, replace=replace)
 
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+        Q5K_REPAIR_NATIVE_VARIANT,
+        gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16,
+    )
+
+    repair_key = KernelKey(_capability("BACKEND"), "moe_linear", "gguf_q5_k", Q5K_REPAIR_NATIVE_VARIANT)
+    if replace or not is_registered(repair_key):
+        register(repair_key, gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16, replace=replace)
+
     pair_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32")
     if replace or not is_registered(pair_key):
         register(pair_key, gguf_q4_k_selected_wavecol_pairrows_routebranch_f32, replace=replace)

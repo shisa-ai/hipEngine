@@ -35,6 +35,7 @@ _SYMBOL_IU8_RISK_BF16 = (
 _SYMBOL_SPARSE_EXACT_REPAIR_BF16 = (
     "hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_bf16"
 )
+Q5K_REPAIR_NATIVE_VARIANT = "selected_dual_sparse_exact_repair_k2048_dpp_bf16"
 _Q5_K_BLOCK = 256
 
 
@@ -226,6 +227,7 @@ def _launch_sparse_exact_repair(
     *,
     expert_stride: int = 0,
     grid_blocks: int = 1024,
+    symbol: str = _SYMBOL_SPARSE_EXACT_REPAIR_BF16,
     stream: int,
     library: ctypes.CDLL | None,
     runtime: HipRuntime | None,
@@ -247,7 +249,7 @@ def _launch_sparse_exact_repair(
         raise ValueError("max_risks must be non-negative and grid_blocks positive")
     library = library or build_gguf_q5_k_q8_1_selected_prefill(load=True)
     runtime = runtime or get_hip_runtime()
-    fn = getattr(library, _SYMBOL_SPARSE_EXACT_REPAIR_BF16)
+    fn = getattr(library, symbol)
     fn.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int64] * 8 + [ctypes.c_void_p]
     fn.restype = ctypes.c_int
     err = fn(
@@ -365,6 +367,18 @@ def gguf_q5_k_selected_dual_sparse_exact_repair_bf16(
         stream=stream,
         library=library,
         runtime=runtime,
+    )
+
+
+def gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16(
+    *args, expert_stride: int = 0, grid_blocks: int = 1024, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None, **kwargs,
+) -> None:
+    """Repair the native 2048×512 pair without changing the reduction order."""
+    _launch_sparse_exact_repair(
+        *args, symbol=f"hipengine_gguf_q5_k_{Q5K_REPAIR_NATIVE_VARIANT}",
+        expert_stride=expert_stride, grid_blocks=grid_blocks,
+        stream=stream, library=library, runtime=runtime, **kwargs,
     )
 
 

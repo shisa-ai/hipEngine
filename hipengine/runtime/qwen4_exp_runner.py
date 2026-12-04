@@ -6663,6 +6663,20 @@ def raw_prefill_policy(owner: Any, policy: RawPrefillPolicy | None):
                 target.raw_prefill_policy = previous
 
 
+def _qwen4_exp_q5k_repair_key(
+    backend: str, *, compact: int, hidden: int, ffn: int, experts: int,
+) -> KernelKey:
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+        Q5K_REPAIR_NATIVE_VARIANT,
+    )
+
+    if 0 < compact <= 32768 and (hidden, ffn, experts) == (2048, 512, 256):
+        key = KernelKey(backend, "moe_linear", "gguf_q5_k", Q5K_REPAIR_NATIVE_VARIANT)
+        if is_registered(key):
+            return key
+    return KernelKey(backend, "moe_linear", "gguf_q5_k", "selected_dual_sparse_exact_repair_bf16")
+
+
 def _qwen4_exp_q5_k_iu8_risk_multiplier(multiplier: float | None = None) -> float:
     """Kahan-bound multiplier for the exact Q5_K iu8 risk criterion.
 
@@ -8053,9 +8067,12 @@ def run_qwen4_exp_moe(
                 backend=backend, layer="moe_linear", quant="gguf_q5_k",
                 variant="selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out",
             )
+            repair_key = _qwen4_exp_q5k_repair_key(
+                backend, compact=compact, hidden=hidden, ffn=ffn, experts=experts,
+            )
             sparse_repair = resolve(
-                backend=backend, layer="moe_linear", quant="gguf_q5_k",
-                variant="selected_dual_sparse_exact_repair_bf16",
+                backend=repair_key.backend, layer=repair_key.layer, quant=repair_key.quant,
+                variant=repair_key.variant,
             )
             i8_risk_gate_up(
                 scratch.expert_down.ptr,

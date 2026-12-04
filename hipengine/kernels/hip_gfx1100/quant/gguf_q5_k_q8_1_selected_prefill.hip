@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <cfloat>
 #include <stdint.h>
+#include <type_traits>
 
 #ifndef HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS
 #define HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS 2
@@ -446,6 +447,31 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
   }
 }
 
+template <int Ctrl>
+__device__ inline float repair_dpp_move(float value) {
+  union { float f; int i; } bits;
+  bits.f = value;
+  bits.i = __builtin_amdgcn_mov_dpp(bits.i, Ctrl, 0xf, 0xf, true);
+  return bits.f;
+}
+
+// Keep the published lane-zero order of the 16/8/4/2/1 shuffle tree.
+__device__ inline float repair_dpp_wave_sum(float value) {
+  union { float f; uint32_t u; } bits;
+  bits.f = value;
+  bits.u = __builtin_amdgcn_permlanex16(
+      bits.u, bits.u, 0x76543210U, 0xFEDCBA98U, false, false);
+  value += bits.f;
+  value += repair_dpp_move<0x108>(value);
+  value += repair_dpp_move<0x104>(value);
+  value += repair_dpp_move<0x102>(value);
+  float result;
+  asm volatile(
+      "v_add_f32_dpp %0, %1, %1 row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+      : "=v"(result) : "v"(value));
+  return result;
+}
+
 // Sparse exact repair for the Q5_K iu8-WMMA selected dual gate/up prefill.
 //
 // For each queued at-risk output index (compact_row * out_features_total +
@@ -455,6 +481,7 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
 // per-element fp32 dequant product x[k] * q5_k_weight(k), then the
 // reduce_block_sum order (shuffle tree per warp, serial wave-0..3 sum by
 // thread 0) and the bf16 publication.
+template <bool native>
 __launch_bounds__(128, 2)
 __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
     const uint16_t* __restrict__ input,
@@ -472,54 +499,53 @@ __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
     int64_t expert_stride,
     int64_t num_experts) {
   __shared__ float wave_sums[4];
-  const int64_t out_features_total = out_features_a + out_features_b;
-  const int count = static_cast<int>(
-      max(static_cast<int64_t>(*risk_count), static_cast<int64_t>(0)));
-  const int bounded = static_cast<int>(
-      min(static_cast<int64_t>(count), max_risks));
-  const int blocks_per_row = static_cast<int>(in_features / QK_K);
-  const int64_t row_bytes =
-      static_cast<int64_t>(blocks_per_row) * Q5_K_BLOCK_BYTES;
+  using index_t = typename std::conditional<native, int, int64_t>::type;
+  const index_t out_a = native ? 512 : out_features_a;
+  const index_t out_b = native ? 512 : out_features_b;
+  const index_t out_features_total = out_a + out_b;
+  const index_t rows = static_cast<index_t>(compact_rows);
+  const index_t features = native ? 2048 : in_features;
+  const int count = max(*risk_count, 0);
+  const int bounded = static_cast<int>(min(static_cast<index_t>(count),
+                                           static_cast<index_t>(max_risks)));
+  const index_t row_bytes = (features / QK_K) * Q5_K_BLOCK_BYTES;
   for (int slot = static_cast<int>(blockIdx.x); slot < bounded;
        slot += static_cast<int>(gridDim.x)) {
-    const int64_t idx = risk_indices[slot];
-    if (idx < 0 || idx >= compact_rows * out_features_total) continue;
-    const int64_t compact_row = idx / out_features_total;
-    const int64_t global_col = idx - compact_row * out_features_total;
+    const index_t idx = risk_indices[slot];
+    if (idx < 0 || idx >= rows * out_features_total) continue;
+    const index_t compact_row = idx / out_features_total;
+    const index_t global_col = idx % out_features_total;
     if (global_col >= out_features_total) continue;
     // Locate the owning expert with a binary search over group starts.
-    int64_t lo = 0;
-    int64_t hi = num_experts;  // first start greater than compact_row
+    index_t lo = 0;
+    index_t hi = native ? 256 : num_experts;  // first start greater than compact_row
     while (lo < hi) {
-      const int64_t mid = (lo + hi) >> 1;
+      const index_t mid = (lo + hi) >> 1;
       if (expert_start[mid] <= compact_row) {
         lo = mid + 1;
       } else {
         hi = mid;
       }
     }
-    const int64_t expert = lo - 1;
-    if (expert < 0 || expert >= num_experts) continue;
+    const index_t expert = lo - 1;
+    if (expert < 0 || (!native && expert >= num_experts)) continue;
     if (compact_row < expert_start[expert] ||
         compact_row >= expert_start[expert + 1]) {
       continue;
     }
-    const bool use_b = global_col >= out_features_a;
-    const int64_t local_col =
-        use_b ? (global_col - out_features_a) : global_col;
-    const int64_t local_out_features = use_b ? out_features_b : out_features_a;
-    if (local_col >= local_out_features) continue;
-    const int64_t expert_stride_eff =
-        expert_stride > 0 ? expert_stride : local_out_features;
-    const uint8_t* __restrict__ weight_row =
-        (use_b ? qweight_b : qweight_a) +
-        expert * (expert_stride_eff * row_bytes) + local_col * row_bytes;
-    const uint16_t* x_row = input + compact_row * in_features;
+    const bool use_b = global_col >= out_a;
+    const index_t local_col = native ? (global_col & 511) : (use_b ? global_col - out_a : global_col);
+    const index_t local_out_features = use_b ? out_b : out_a;
+    if (!native && local_col >= local_out_features) continue;
+    const index_t expert_stride_eff = native ? 512 : (expert_stride > 0 ? expert_stride : local_out_features);
+    const uint8_t* __restrict__ weight_row = (use_b ? qweight_b : qweight_a) +
+        (expert * expert_stride_eff + local_col) * row_bytes;
+    const uint16_t* x_row = input + compact_row * features;
 
-    // Parent arithmetic: strided per-thread k, fp32 element product.
+    // Both variants retain the same per-thread FP32 product sequence.
     float acc = 0.0f;
-    for (int k = static_cast<int>(threadIdx.x); k < static_cast<int>(in_features);
-         k += static_cast<int>(blockDim.x)) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const auto accumulate = [&](int k) {
       const int block_idx = k / QK_K;
       const int within = k - block_idx * QK_K;
       const int subblock = within >> 5;
@@ -535,10 +561,17 @@ __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
           dmin * static_cast<float>(gguf_q5_k_min(scales, subblock));
       const float xv = bf16_bits_to_float(x_row[k]);
       acc += xv * wv;
-    }
+    };
+    if constexpr (native) {
+#pragma unroll 4
+      for (int i = 0; i < 16; ++i) accumulate(tid + 128 * i);
+      acc = repair_dpp_wave_sum(acc);
+    } else {
+      for (int k = tid; k < static_cast<int>(in_features); k += static_cast<int>(blockDim.x)) {
+        accumulate(k);
+      }
 #pragma unroll
-    for (int delta = 16; delta > 0; delta >>= 1) {
-      acc += __shfl_down(acc, delta);
+      for (int delta = 16; delta > 0; delta >>= 1) acc += __shfl_down(acc, delta);
     }
     if ((threadIdx.x & 31) == 0) {
       wave_sums[threadIdx.x >> 5] = acc;
@@ -550,8 +583,7 @@ __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
       for (int wave = 0; wave < 4; ++wave) {
         total += wave_sums[wave];
       }
-      out[compact_row * out_features_total + global_col] =
-          float_to_bf16_bits(total);
+      out[idx] = float_to_bf16_bits(total);
     }
     __syncthreads();
   }
@@ -640,6 +672,7 @@ static int launch_selected_dual_wmma_iu8_risk(
   return static_cast<int>(hipGetLastError());
 }
 
+template <bool native = false>
 static int launch_selected_dual_sparse_exact_repair_bf16(
     const uint16_t* input,
     const int64_t* expert_start,
@@ -665,7 +698,7 @@ static int launch_selected_dual_sparse_exact_repair_bf16(
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(
-      (gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel),
+      (gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel<native>),
       dim3(static_cast<unsigned int>(grid_blocks)), dim3(128), 0, stream,
       input, expert_start, qweight_a, qweight_b, out, risk_count,
       risk_indices, max_risks, compact_rows, in_features, out_features_a,
@@ -750,4 +783,24 @@ extern "C" int hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_bf16(
       num_experts,
       grid_blocks,
       stream);
+}
+
+extern "C" int hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16(
+    const void* input, const void* expert_start, const void* gate, const void* up,
+    void* output, const void* risk_count, const void* risk_indices,
+    int64_t max_risks, int64_t compact_rows, int64_t in_features,
+    int64_t out_features_a, int64_t out_features_b, int64_t expert_stride,
+    int64_t num_experts, int64_t grid_blocks, hipStream_t stream) {
+  if (compact_rows <= 0 || compact_rows > 32768 || in_features != 2048 ||
+      out_features_a != 512 || out_features_b != 512 || expert_stride != 0 ||
+      num_experts != 256 || max_risks < 0 || max_risks > compact_rows * 1024 ||
+      grid_blocks <= 0 || grid_blocks > INT32_MAX - 32768 * 1024) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  return launch_selected_dual_sparse_exact_repair_bf16<true>(
+      static_cast<const uint16_t*>(input), static_cast<const int64_t*>(expert_start),
+      static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+      static_cast<uint16_t*>(output), static_cast<const int*>(risk_count),
+      static_cast<const int*>(risk_indices), max_risks, compact_rows, in_features,
+      out_features_a, out_features_b, expert_stride, num_experts, grid_blocks, stream);
 }
