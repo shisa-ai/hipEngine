@@ -878,6 +878,22 @@ def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
     assert rows['qwen4exp_c1_h256_indexed_sparse_decode_v2', 'bf16_kv']['selected_variant'] == 'strict_ordered_three_pass_v2_spans'
 
 
+def test_qwen4_35b_strict_binds_bf16_rowtile_to_runner_and_clone():
+    from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    generator = SimpleNamespace(runner=SimpleNamespace())
+    resolved.binder(generator, resolved)
+    clone = _inherit_lane_decisions(generator, SimpleNamespace())
+    variant = "k2048_rowtile8_f32_hidden_f32_out"
+    for runner in (generator.runner, clone):
+        assert dict(runner.dense_f16_gemm_variants) == {"bf16": variant}
+    row = _selection_map(resolved)[("dense_gemv", "prefill_rows_512_4096_k2048_dense_bf16")]
+    assert row["strict_fallback_variant"] == "f32_hidden_f32_out"
+
+
 def test_qwen4_35b_strict_binds_page256_sparse_prefill_to_all_runners():
     from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
 

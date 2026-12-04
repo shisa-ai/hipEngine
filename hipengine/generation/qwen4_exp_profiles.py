@@ -16,6 +16,7 @@ from hipengine.execution_profiles import (
     registered_runtime_profile_keys,
     resolve_runtime_profile,
 )
+from hipengine.kernels.hip_gfx1100.linear.dense_gemv import DENSE_BF16_K2048_ROWTILE8_VARIANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q8_FIXED_PREFILL_VARIANT,
@@ -264,6 +265,7 @@ _DENSE_WIDE_TAIL_EVIDENCE = (
 
 
 _DENSE_F16_GEMM_SCOPE = "prefill_rows_ge64_n_ge16_k_multiple32_dense_projection"
+_DENSE_BF16_K2048_ROWTILE8_SCOPE = "prefill_rows_512_4096_k2048_dense_bf16"
 
 
 def _dense_f16_gemm_selections(*, production: bool) -> tuple[VariantSelection, ...]:
@@ -638,6 +640,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-selected-down-decode.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
+        _selection("dense_gemv", _DENSE_BF16_K2048_ROWTILE8_SCOPE,
+                   DENSE_BF16_K2048_ROWTILE8_VARIANT, "f32_hidden_f32_out", "bf16",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-bf16-rowtile.json"),
         _selection("linear", "qwen4exp_c1_q4k_fused_gate_up_k2048", Q4_GATE_DECODE_NATIVE_VARIANT,
                    "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out", "gguf_q4_k",
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q4k-gate-decode.json"),
@@ -1760,7 +1765,8 @@ def _bind(
     generator.dense_f16_gemm_variants = tuple(
         (row["registry_quant"], row["selected_variant"])
         for row in resolved.manifest["selections"]
-        if row["scope"].startswith(_DENSE_F16_GEMM_SCOPE + "_")
+        if (row["scope"].startswith(_DENSE_F16_GEMM_SCOPE + "_")
+            or row["scope"] == _DENSE_BF16_K2048_ROWTILE8_SCOPE)
     )
     generator.dense_f16_pair_enabled = dp2_pair_enabled
     generator.dense_mmq_token64_enabled = dense_mmq_token64_enabled

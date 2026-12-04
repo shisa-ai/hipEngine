@@ -1999,6 +1999,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
 
     import_gfx1100_kernel_modules()
 
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+        DENSE_BF16_K2048_ROWTILE8_VARIANT,
+        dense_gemv_bf16w_k2048_rowtile8,
+    )
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
         gguf_q5_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
         gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
@@ -2030,6 +2034,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
             key = KernelKey(_capability("BACKEND"), layer, quant, TILE256_VARIANT)
             if replace or not is_registered(key):
                 register(key, launch, replace=replace)
+
+    dense_rowtile_key = KernelKey(_capability("BACKEND"), "dense_gemv", "bf16", DENSE_BF16_K2048_ROWTILE8_VARIANT)
+    if replace or not is_registered(dense_rowtile_key):
+        register(dense_rowtile_key, dense_gemv_bf16w_k2048_rowtile8, replace=replace)
 
     from hipengine.kernels.hip_gfx1151.hy4_routed_sum import hy4_routed_sum
     from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import mtp_mul_f32

@@ -23,6 +23,25 @@ def test_projection_scope_and_shape(monkeypatch, quant, rows, cols, k, selected)
     assert resolve() == dispatch
 
 
+@pytest.mark.parametrize("rows,cols,k,selected", [
+    (511, 128, 2048, False), (512, 128, 2048, True), (1033, 512, 2048, True),
+    (4096, 8192, 2048, True), (4097, 2048, 2048, False),
+    (512, 256, 2048, False), (512, 512, 1024, False),
+])
+def test_exact_bf16_prefill_scope(monkeypatch, rows, cols, k, selected):
+    variant = "k2048_rowtile8_f32_hidden_f32_out"
+    parent = linear.GGUFLinearDispatch(KernelKey("hip_gfx1151", "dense_gemv", "bf16", PARENT), "dense_bf16")
+    def select():
+        return linear._dense_f16_gemm_dispatch(parent, rows=rows, in_features=k, out_features=cols)
+    monkeypatch.setattr(linear, "is_registered", lambda key: key.variant == variant)
+    assert select() == parent
+    with linear.dense_f16_gemm_session((("bf16", variant),)):
+        assert select().key.variant == (variant if selected else PARENT)
+        assert linear._dense_f16_gemm_dispatch(parent, rows=rows, in_features=k, out_features=cols, threads=128) == parent
+        monkeypatch.setattr(linear, "is_registered", lambda key: False)
+        assert select() == parent
+
+
 def test_scope_restores_after_exception():
     with pytest.raises(RuntimeError), linear.dense_f16_gemm_session((("bf16", WMMA),)):
         raise RuntimeError("test")

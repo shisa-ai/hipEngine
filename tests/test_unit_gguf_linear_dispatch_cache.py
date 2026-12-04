@@ -83,6 +83,34 @@ def test_dense_f16_manifest_scope_partitions_the_cache(monkeypatch):
         gl.clear_gguf_linear_dispatch_cache()
 
 
+def test_exact_dense_rowtile_respects_threads_after_cache_warmup():
+    from hipengine.loading.qwen35_gguf_materialize import LAYOUT_DENSE_BF16
+
+    gl.clear_gguf_linear_dispatch_cache()
+    weight = _fake_weight(layout=LAYOUT_DENSE_BF16, quant_key="bf16")
+    parent, tile = "f32_hidden_f32_out", "k2048_rowtile8_f32_hidden_f32_out"
+    keys = [KernelKey("hip_gfx1151", "dense_gemv", "bf16", v) for v in (parent, tile)]
+    saved = {key: _KERNELS.get(key) for key in keys}
+    fired = []
+    for key in keys:
+        register(key, lambda *a, _v=key.variant, **kw: fired.append(_v), replace=True)
+    try:
+        with gl.dense_f16_gemm_session((("bf16", tile),)):
+            for threads in (0, 128, 256, 64, 0):
+                launch_gguf_linear(weight, x_ptr=1, out_ptr=2, rows=512,
+                                   in_features=2048, out_features=128, threads=threads,
+                                   activation_dtype="f32", output_dtype="f32",
+                                   backend="hip_gfx1151", runtime="rt")
+        assert fired == [tile, parent, tile, parent, tile]
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                _KERNELS.pop(key, None)
+            else:
+                register(key, value, replace=True)
+        gl.clear_gguf_linear_dispatch_cache()
+
+
 def test_dispatch_cache_memoizes_and_invalidates_on_registry_change(monkeypatch) -> None:
     gl.clear_gguf_linear_dispatch_cache()
     calls = {"n": 0}

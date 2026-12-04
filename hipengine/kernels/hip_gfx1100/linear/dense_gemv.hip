@@ -533,6 +533,45 @@ __global__ void dense_gemv_f32_bf16w_f32_out_kernel(
   }
 }
 
+// Reuse each BF16 weight across eight prompt rows. The four logical
+// partitions per lane preserve the parent's 256-thread K2048 reduction.
+__launch_bounds__(64, 4)
+__global__ void dense_gemv_bf16w_k2048_rowtile8_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ weight,
+    float* __restrict__ out, int n, int rows) {
+  constexpr int K = 2048;
+  const int tid = threadIdx.x;
+  const int col = blockIdx.x;
+  const int row = blockIdx.y * 8;
+  float acc[8][4] = {};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int k = (i * 64 + tid) * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float w = bf16_bits_to_float(weight[col * K + k + j]);
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        if (row + r < rows) acc[r][i] = fmaf(x[(row + r) * K + k + j], w, acc[r][i]);
+      }
+    }
+  }
+  __shared__ float partial[8][64];
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    partial[r][tid] = (acc[r][0] + acc[r][2]) + (acc[r][1] + acc[r][3]);
+  }
+  __syncthreads();
+  if (tid >= 32) return;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    float sum = partial[r][tid] + partial[r][tid + 32];
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) sum += __shfl_down(sum, s, 32);
+    if (tid == 0 && row + r < rows) out[(row + r) * n + col] = sum;
+  }
+}
+
 // Same-input dense-F32 pair for Qwen3.6 linear-attention alpha/beta. Each
 // output block preserves the scalar kernel's 256-way FMA and reduction tree;
 // combining the two independent grids changes only launch ownership.
@@ -1649,6 +1688,21 @@ extern "C" int hipengine_dense_gemv_f32_bf16w_f32_out(
       rows,
       in_features,
       out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dense_gemv_bf16w_k2048_rowtile8(
+    const float* x, const uint16_t* weight, float* out,
+    int64_t rows, int64_t in_features, int64_t out_features,
+    int64_t threads, hipStream_t stream) {
+  if (!x || !weight || !out || rows < 512 || rows > 4096 || in_features != 2048 ||
+      (out_features != 128 && out_features != 512 && out_features != 2048 && out_features != 8192) ||
+      threads != 256) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(dense_gemv_bf16w_k2048_rowtile8_kernel,
+      dim3(out_features, (rows + 7) / 8), dim3(64), 0, stream,
+      x, weight, out, static_cast<int>(out_features), static_cast<int>(rows));
   return static_cast<int>(hipGetLastError());
 }
 

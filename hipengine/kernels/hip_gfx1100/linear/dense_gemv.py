@@ -58,6 +58,8 @@ _SYMBOL_BF16_VIRTUAL256_ROWTILE_OUT = "hipengine_dense_gemv_virtual256_rowtile_o
 _SYMBOL_BF16_ROWTILE_OUT = "hipengine_dense_gemv_rowtile_out_bf16"
 _SYMBOL_BF16_F32W_BF16_OUT = "hipengine_dense_gemv_bf16_f32w_bf16_out"
 _SYMBOL_F32_BF16W_F32_OUT = "hipengine_dense_gemv_f32_bf16w_f32_out"
+DENSE_BF16_K2048_ROWTILE8_VARIANT = "k2048_rowtile8_f32_hidden_f32_out"
+_SYMBOL_BF16_K2048_ROWTILE8 = "hipengine_dense_gemv_bf16w_k2048_rowtile8"
 _SYMBOL_BF16_F32W_PAIR_BF16_OUT = "hipengine_dense_pair_gemv_bf16_f32w_bf16_out"
 _SYMBOL_BF16_F32W_PAIR_ROWTILE2_BF16_OUT = (
     "hipengine_dense_pair_gemv_bf16_f32w_bf16_out_rowtile2"
@@ -373,6 +375,32 @@ def dense_gemv_f32_bf16w_f32_out(
     err = fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
+
+
+def dense_bf16_k2048_rowtile8_admissible(rows: int, in_features: int, out_features: int) -> bool:
+    return 512 <= rows <= 4096 and in_features == 2048 and out_features in (128, 512, 2048, 8192)
+
+
+def dense_gemv_bf16w_k2048_rowtile8(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Run the exact two-wave tile with the parent's logical 256 threads."""
+    if not dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features) or threads != 256:
+        raise ValueError("unsupported BF16 K2048 rowtile8 geometry")
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(library, _SYMBOL_BF16_K2048_ROWTILE8, _ARGTYPES_DENSE_GEMV_SINGLE, ctypes.c_int)
+    runtime.check(int(fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)))
 
 
 def dense_gemv_bf16_f32w_bf16_out(

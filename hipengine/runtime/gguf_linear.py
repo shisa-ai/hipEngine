@@ -26,7 +26,11 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import lookup_f16_mirror
 from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
     register_dense_f16_gemm_kernels,
 )
-from hipengine.kernels.hip_gfx1100.linear.dense_gemv import register_dense_gemv_kernels
+from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+    DENSE_BF16_K2048_ROWTILE8_VARIANT,
+    dense_bf16_k2048_rowtile8_admissible,
+    register_dense_gemv_kernels,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q8_FIXED_PREFILL_VARIANT,
     Q8_GROUP4_PREFILL_VARIANT,
@@ -3216,32 +3220,24 @@ def _dense_f16_gemm_dispatch(
     rows: int,
     in_features: int,
     out_features: int,
+    threads: int | None = None,
 ) -> GGUFLinearDispatch:
-    """Route multi-row FP32 projections over uncompressed weights to F16 WMMA.
-
-    Selected by the owning runner's manifest. The scalar FP32 GEMV owner
-    stays the dispatch for every other profile, for decode-shaped rows, and
-    for K extents the WMMA stage cannot tile.
-    """
-
-    if (
-        dict(_dense_f16_gemm_variants.get()).get(dispatch.key.quant) != _DENSE_F16_GEMM_VARIANT
-        or dispatch.abi != "dense_bf16"
-        or dispatch.key.layer != "dense_gemv"
-        or dispatch.key.variant != "f32_hidden_f32_out"
-        or rows < _DENSE_F16_GEMM_MIN_ROWS
-        or out_features < _DENSE_F16_GEMM_MIN_OUT_FEATURES
-        or in_features <= 0
-        or in_features % 32
-    ):
+    """Route FP32 projections over dense weights per the owning manifest."""
+    if (dispatch.abi != "dense_bf16" or dispatch.key.layer != "dense_gemv"
+            or dispatch.key.variant != "f32_hidden_f32_out"):
         return dispatch
-    key = KernelKey(
-        dispatch.key.backend,
-        dispatch.key.layer,
-        dispatch.key.quant,
-        _DENSE_F16_GEMM_VARIANT,
-    )
-    if not is_registered(key):
+    variant = dict(_dense_f16_gemm_variants.get()).get(dispatch.key.quant)
+    if variant == DENSE_BF16_K2048_ROWTILE8_VARIANT:
+        if threads not in (None, 0, 256) or not dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features):
+            return dispatch
+    elif variant == _DENSE_F16_GEMM_VARIANT:
+        if (rows < _DENSE_F16_GEMM_MIN_ROWS or out_features < _DENSE_F16_GEMM_MIN_OUT_FEATURES
+                or in_features <= 0 or in_features % 32):
+            return dispatch
+    else:
+        return dispatch
+    key = KernelKey(dispatch.key.backend, dispatch.key.layer, dispatch.key.quant, variant)
+    if variant == _DENSE_F16_GEMM_VARIANT and not is_registered(key):
         _ensure_linear_kernel_registered(key)
     if not is_registered(key):
         return dispatch
@@ -5820,6 +5816,7 @@ def _launch_gguf_linear_impl(
         has_raw_weight_sidecar,
         f16w_sidecar,
         _dense_f16_gemm_variants.get(),
+        threads not in (None, 0, 256),
     )
     cached = _DISPATCH_RESOLVE_CACHE.get(cache_key)
     if cached is None:
@@ -5931,6 +5928,7 @@ def _launch_gguf_linear_impl(
             rows=rows,
             in_features=in_features,
             out_features=out_features,
+            threads=threads,
         )
         dispatch = _dense_bf16_wmma_dispatch(
             dispatch,
