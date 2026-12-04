@@ -1,0 +1,866 @@
+{
+  "schema": 1,
+  "status": "retained",
+  "reason": "Remove one unchanged slot-vector upload per step. The two public decode medians improved slightly; samples overlap for the English prompt.",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "Radeon 8060S (gfx1151)",
+  "commands": {
+    "public_ab": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -u /tmp/qwen4-opt/ple_slot_public_ab.py",
+    "copy_attribution": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -u /tmp/qwen4-opt/qwen4_public_copy_sites.py"
+  },
+  "public_ab": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "768ab12543d159a04a41b13cd9c198e907001085",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "baseline": "768ab12543d159a04a41b13cd9c198e907001085",
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "rows": [
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.5726958885788918,
+          "prefill_wall_ms": 8798.796358052641,
+          "decode_wall_ms": 3230.678964871913,
+          "request_wall_ms": 12033.048018813133,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "prefill_tok_s": 465.5182178698054,
+        "decode_tok_s": 39.62015458415405
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9730708338320255,
+          "prefill_wall_ms": 8985.161880031228,
+          "decode_wall_ms": 3165.2915831655264,
+          "request_wall_ms": 12153.426534030586,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "prefill_tok_s": 455.8626827974038,
+        "decode_tok_s": 40.438612569143
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8489469550549984,
+          "prefill_wall_ms": 8991.553048137575,
+          "decode_wall_ms": 3210.356384050101,
+          "request_wall_ms": 12204.758379142731,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "prefill_tok_s": 455.538657011917,
+        "decode_tok_s": 39.870962811461624
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9540052637457848,
+          "prefill_wall_ms": 8978.903835639358,
+          "decode_wall_ms": 3196.559315081686,
+          "request_wall_ms": 12178.41715598479,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "prefill_tok_s": 456.1804063144126,
+        "decode_tok_s": 40.04305485466302
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.893660683184862,
+          "prefill_wall_ms": 8978.731104172766,
+          "decode_wall_ms": 3172.38801298663,
+          "request_wall_ms": 12154.012777842581,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "prefill_tok_s": 456.1891822438506,
+        "decode_tok_s": 40.3481539698213
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9159332625567913,
+          "prefill_wall_ms": 8960.701124742627,
+          "decode_wall_ms": 3161.806348245591,
+          "request_wall_ms": 12125.423406250775,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "prefill_tok_s": 457.1070882712481,
+        "decode_tok_s": 40.48318774203995
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8181690722703934,
+          "prefill_wall_ms": 8962.400595657527,
+          "decode_wall_ms": 3125.054294243455,
+          "request_wall_ms": 12090.273058973253,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "prefill_tok_s": 457.0204105789021,
+        "decode_tok_s": 40.959288366856214
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7088536880910397,
+          "prefill_wall_ms": 8948.422122281045,
+          "decode_wall_ms": 3150.8293887600303,
+          "request_wall_ms": 12101.960364729166,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "prefill_tok_s": 457.7343294748245,
+        "decode_tok_s": 40.62422435712167
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6641199365258217,
+          "prefill_wall_ms": 8968.121960293502,
+          "decode_wall_ms": 3176.5533490106463,
+          "request_wall_ms": 12147.339429240674,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "prefill_tok_s": 456.728846701138,
+        "decode_tok_s": 40.295246431125186
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9488946311175823,
+          "prefill_wall_ms": 8951.087158173323,
+          "decode_wall_ms": 3119.7459627874196,
+          "request_wall_ms": 12073.78201559186,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "prefill_tok_s": 457.5980467646216,
+        "decode_tok_s": 41.0289816949182
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6622870936989784,
+          "prefill_wall_ms": 8967.801473103464,
+          "decode_wall_ms": 3133.4798680618405,
+          "request_wall_ms": 12103.943628259003,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "prefill_tok_s": 456.74516906789955,
+        "decode_tok_s": 40.84915346182587
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.002566285431385,
+          "prefill_wall_ms": 8961.324329022318,
+          "decode_wall_ms": 3157.7846040017903,
+          "request_wall_ms": 12122.11149930954,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "prefill_tok_s": 457.0752993209514,
+        "decode_tok_s": 40.53474699882584
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7725338004529476,
+          "prefill_wall_ms": 8966.819215100259,
+          "decode_wall_ms": 3178.8605311885476,
+          "request_wall_ms": 12148.45228008926,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "prefill_tok_s": 456.79520259561764,
+        "decode_tok_s": 40.26600058233506
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9758447781205177,
+          "prefill_wall_ms": 8966.430960223079,
+          "decode_wall_ms": 3131.728212814778,
+          "request_wall_ms": 12101.135017815977,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "prefill_tok_s": 456.8149822566742,
+        "decode_tok_s": 40.872001432383044
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8895330615341663,
+          "prefill_wall_ms": 8952.326339669526,
+          "decode_wall_ms": 3129.966033156961,
+          "request_wall_ms": 12085.181905888021,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "prefill_tok_s": 457.5347060182352,
+        "decode_tok_s": 40.89501248385626
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.3390866592526436,
+          "prefill_wall_ms": 8950.313956011087,
+          "decode_wall_ms": 3156.2892883084714,
+          "request_wall_ms": 12109.94233097881,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "prefill_tok_s": 457.63757786944456,
+        "decode_tok_s": 40.5539506388523
+      },
+      {
+        "case": "code-p512",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.4254019372165203,
+          "prefill_wall_ms": 1174.7688362374902,
+          "decode_wall_ms": 3308.470535092056,
+          "request_wall_ms": 4485.6647732667625,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "prefill_tok_s": 435.83042400053466,
+        "decode_tok_s": 38.688571846821205
+      },
+      {
+        "case": "code-p512",
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.133704721927643,
+          "prefill_wall_ms": 1164.7026631981134,
+          "decode_wall_ms": 3304.5553541742265,
+          "request_wall_ms": 4471.391722094268,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "prefill_tok_s": 439.59717460773925,
+        "decode_tok_s": 38.73440940800516
+      }
+    ],
+    "manifest": "8853be35be81a99016965db047da9dea907bc4a71eaa081b45aba93d1bdf7ce0"
+  },
+  "summary": {
+    "general_en-p4096": {
+      "parent": {
+        "prefill_tok_s": 456.1891822438506,
+        "decode_tok_s": 40.3481539698213
+      },
+      "default": {
+        "prefill_tok_s": 457.0204105789021,
+        "decode_tok_s": 40.48318774203995
+      },
+      "decode_gain_pct": 0.3346715002615852,
+      "timed": true
+    },
+    "mixed_ja_en-p4096": {
+      "parent": {
+        "prefill_tok_s": 457.0752993209514,
+        "decode_tok_s": 40.53474699882584
+      },
+      "default": {
+        "prefill_tok_s": 456.8149822566742,
+        "decode_tok_s": 40.872001432383044
+      },
+      "decode_gain_pct": 0.8320131702486577,
+      "timed": true
+    },
+    "code-p512": {
+      "parent": {
+        "prefill_tok_s": 435.83042400053466,
+        "decode_tok_s": 38.688571846821205
+      },
+      "default": {
+        "prefill_tok_s": 439.59717460773925,
+        "decode_tok_s": 38.73440940800516
+      },
+      "decode_gain_pct": 0.11847829732625215,
+      "timed": false
+    }
+  },
+  "copies": {
+    "parent": [
+      {
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "768ab12543d159a04a41b13cd9c198e907001085",
+          "tracked_clean": true
+        },
+        "warm": false,
+        "steps": 128,
+        "sites": [
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 8,
+            "calls": 256
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 16384,
+            "calls": 180
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 8192,
+            "calls": 128
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 240,
+            "calls": 128
+          },
+          {
+            "path": "qwen4_exp_batch_runner.py",
+            "function": "_execute_step",
+            "line": 2668,
+            "kind": 2,
+            "bytes_each": 4,
+            "calls": 128
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 128,
+            "calls": 120
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 32768,
+            "calls": 80
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 16,
+            "calls": 80
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 16384,
+            "calls": 40
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 2048,
+            "calls": 40
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 512,
+            "calls": 20
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 8192,
+            "calls": 20
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 68,
+            "calls": 10
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 993280,
+            "calls": 2
+          }
+        ]
+      },
+      {
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "768ab12543d159a04a41b13cd9c198e907001085",
+          "tracked_clean": true
+        },
+        "warm": true,
+        "steps": 128,
+        "sites": [
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 8,
+            "calls": 256
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 8192,
+            "calls": 128
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 240,
+            "calls": 128
+          },
+          {
+            "path": "qwen4_exp_batch_runner.py",
+            "function": "_execute_step",
+            "line": 2668,
+            "kind": 2,
+            "bytes_each": 4,
+            "calls": 128
+          }
+        ]
+      }
+    ],
+    "candidate": [
+      {
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "768ab12543d159a04a41b13cd9c198e907001085",
+          "tracked_clean": false
+        },
+        "warm": false,
+        "steps": 128,
+        "sites": [
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 16384,
+            "calls": 180
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 8,
+            "calls": 128
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 8192,
+            "calls": 128
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 240,
+            "calls": 128
+          },
+          {
+            "path": "qwen4_exp_batch_runner.py",
+            "function": "_execute_step",
+            "line": 2668,
+            "kind": 2,
+            "bytes_each": 4,
+            "calls": 128
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 128,
+            "calls": 120
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 32768,
+            "calls": 80
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 16,
+            "calls": 80
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 16384,
+            "calls": 40
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 2048,
+            "calls": 40
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 512,
+            "calls": 20
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 8192,
+            "calls": 20
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 68,
+            "calls": 10
+          },
+          {
+            "path": "moe_graph.py",
+            "function": "_snapshot",
+            "line": 251,
+            "kind": 2,
+            "bytes_each": 993280,
+            "calls": 2
+          }
+        ]
+      },
+      {
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "768ab12543d159a04a41b13cd9c198e907001085",
+          "tracked_clean": false
+        },
+        "warm": true,
+        "steps": 128,
+        "sites": [
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 8,
+            "calls": 128
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 8192,
+            "calls": 128
+          },
+          {
+            "path": "memory.py",
+            "function": "copy_host_array_to_device",
+            "line": 203,
+            "kind": 1,
+            "bytes_each": 240,
+            "calls": 128
+          },
+          {
+            "path": "qwen4_exp_batch_runner.py",
+            "function": "_execute_step",
+            "line": 2668,
+            "kind": 2,
+            "bytes_each": 4,
+            "calls": 128
+          }
+        ]
+      }
+    ]
+  },
+  "notes": [
+    "One uncached public API request, strict profile, BF16 KV and no speculation. The 512 case is a correctness control. Copy counts are from Python instrumentation, not timing runs."
+  ]
+}

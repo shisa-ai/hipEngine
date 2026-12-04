@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing the per-layer embedding slot map removed one synchronous upload per decode step. Paired public 4K/128 medians moved from 40.35–40.53 to 40.48–40.87 tok/s, with identical output IDs and overlapping samples on one prompt. [Timings and copy counts](results/2026-12-04-gfx1151-qwen4-ple-slot.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing device buffers for all-sparse attention raised public 4K/128 decode from 39.55–39.63 to 40.49–40.51 tok/s (+2.2–2.4%) with the same greedy outputs. [Paired timings and copy trace](results/2026-12-04-gfx1151-qwen4-qsa-copyfree.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: tiling the ordered sparse-attention value pass raised paired public 4K/128 decode from 38.89–39.14 to 39.97–40.10 tok/s (+2.4–2.8%) with the same greedy outputs. [A/B timings and default dispatch trace](results/2026-12-04-gfx1151-qwen4-qsa-value-tile.json).

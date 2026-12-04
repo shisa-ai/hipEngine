@@ -135,6 +135,8 @@ class Qwen4ExpBatchPleState:
     # Buffers still owned, in allocation order; ``close`` frees the last entry
     # first and drops it only after its free returns, so a retry cannot double-free.
     _pending_free: list[DeviceBuffer] = field(default_factory=list)
+    # A failed copy can leave the device prefix partially overwritten.
+    _indices_valid: bool = field(default=False, init=False)
 
     # -- construction -----------------------------------------------------
 
@@ -199,7 +201,7 @@ class Qwen4ExpBatchPleState:
                     f"cleanup after the failed allocation also failed: {cleanup_error!r}"
                 )
             raise
-        return cls(
+        state = cls(
             history=history,
             indices=indices,
             indices_host=indices_host,
@@ -211,6 +213,8 @@ class Qwen4ExpBatchPleState:
             runtime=active_runtime,
             _pending_free=list(buffers),
         )
+        state._indices_valid = True
+        return state
 
     # -- geometry ---------------------------------------------------------
 
@@ -268,17 +272,26 @@ class Qwen4ExpBatchPleState:
         indices = qwen4_exp_ple_indexed_state_indices(
             slots, rows=len(slots), state_slots=self.state_slots
         )
-        try:
-            copy_host_array_to_device(
-                self.indices,
-                indices,
-                indices.nbytes,
-                runtime=self.runtime,
-            )
-        except BaseException:
-            self.active = None
-            raise
-        self.indices_host[: indices.size] = indices
+        if not self._indices_valid or not np.array_equal(
+            self.indices_host[: indices.size], indices
+        ):
+            try:
+                copy_host_array_to_device(
+                    self.indices,
+                    indices,
+                    indices.nbytes,
+                    runtime=self.runtime,
+                )
+            except BaseException:
+                self._indices_valid = False
+                self.active = None
+                raise
+            # After a failed upload, a shorter successful upload does not
+            # establish the contents of the rest of the device vector.
+            if not self._indices_valid:
+                self.indices_host.fill(-1)
+            self.indices_host[: indices.size] = indices
+            self._indices_valid = True
         active = Qwen4ExpBatchPleActiveRows(
             rows=len(slots),
             slot_ids=tuple(slots),
