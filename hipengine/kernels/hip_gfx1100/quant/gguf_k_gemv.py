@@ -2027,6 +2027,28 @@ def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows
     )
 
 
+Q8_FIXED_PREFILL_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out"
+
+
+def q8_0_fixed_prefill_admissible(rows: int, k: int, n: int) -> bool:
+    return 512 <= rows <= 4096 and rows % 8 == 0 and k in (512, 4096) and n == 2048
+
+
+def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Use the checked eight-row parent arithmetic without K-tail checks."""
+    if not q8_0_fixed_prefill_admissible(rows, in_features, out_features) or threads != 128:
+        raise ValueError("fixed Q8 requires K=512 or 4096, N=2048, complete 8-row tiles in 512–4096 rows and 128 threads")
+    _launch(
+        "gguf_q8_0", _symbol("gguf_q8_0", f"gemv_{Q8_FIXED_PREFILL_VARIANT}"),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
 gguf_q8_0_iu8_wmma_prefill_f32_f32_t = _make_wrapper(
     "gguf_q8_0",
     "hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32_t",

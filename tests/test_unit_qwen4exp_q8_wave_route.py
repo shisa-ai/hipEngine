@@ -34,6 +34,42 @@ def test_owned_qwen4_checked_dense_q8_schedule(monkeypatch, rows, k, n, expected
     assert dispatch(wave, **shape).key.variant == parent
 
 
+@pytest.mark.parametrize(('rows', 'k', 'n', 'fixed'), [
+    (512, 512, 2048, True),
+    (1032, 4096, 2048, True),
+    (4096, 4096, 2048, True),
+    (504, 512, 2048, False),
+    (1036, 4096, 2048, False),
+    (4096, 2048, 8192, False),
+    (4104, 4096, 2048, False),
+    (1, 4096, 2048, False),
+])
+def test_owned_qwen4_fixed_dense_q8_schedule(monkeypatch, rows, k, n, fixed):
+    wave = linear.GGUFLinearDispatch(KernelKey(
+        'hip_gfx1151', 'linear', 'gguf_q8_0',
+        'coltile8_rowbatch4_wave_scale_f32_f32_out',
+    ), 'raw')
+    shape = dict(rows=rows, in_features=k, out_features=n)
+    dispatch = linear._raw_k_coltile_pipelined_dispatch
+    variant = 'coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out'
+    monkeypatch.setattr(linear, 'is_registered', lambda key: True)
+    assert dispatch(wave, **shape).key.variant != variant
+    with linear.raw_k_prefill_variant_session('coltile8_wave_scale_checked'):
+        assert dispatch(wave, **shape).key.variant != variant
+    with linear.raw_k_prefill_variant_session('coltile8_wave_scale_fixed'):
+        chosen = dispatch(wave, **shape).key.variant
+        assert (chosen == variant) == fixed
+        if fixed:
+            monkeypatch.setattr(linear, 'is_registered', lambda key: key.variant != variant)
+            assert dispatch(wave, **shape).key.variant == (
+                'coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out'
+            )
+        with linear.q8_dpp_reduction_session(False):
+            assert dispatch(wave, **shape).key.variant == (
+                'coltile8_rowbatch4_wave_scale_pipelined_f32_f32_out'
+            )
+
+
 def test_wave_route_is_registry_checked_and_preserves_other_variants(monkeypatch):
     base = linear.GGUFLinearDispatch(
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "coltile8_rowbatch4_f32_f32_out"), "raw"

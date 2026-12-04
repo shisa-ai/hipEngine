@@ -901,7 +901,7 @@ def test_qwen4_35b_strict_binds_exact_integer_and_wave_scale_prefill(monkeypatch
     clone = _inherit_lane_decisions(generator, SimpleNamespace())
     for owner in (generator, generator.runner, clone):
         assert owner.q5k_iu8_exact_enabled and owner.q8_wave_scale_prefill
-        assert owner.raw_prefill_policy.variant == "coltile8_wave_scale_checked"
+        assert owner.raw_prefill_policy.variant == "coltile8_wave_scale_fixed"
         assert owner.gr_dpp_reduction
         assert owner.q5k_row4_prefill  # rollback keeps the exact row4 parent
         assert not owner.routed_f16_enabled
@@ -918,6 +918,9 @@ def test_qwen4_35b_strict_binds_exact_integer_and_wave_scale_prefill(monkeypatch
     )
     assert rows["linear+gr_gated_mean", "qwen4exp_rows_gt256_gr_up"]["selected_variant"] == (
         "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
+    )
+    assert rows["linear", "prefill_qwen4_35b_dense_q8_k512_or_k4096_n2048"]["selected_variant"] == (
+        "coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out"
     )
     neighbor = _resolve(ExecutionProfile.STRICT, quant="gguf_q4_k_m")
     other = SimpleNamespace(runner=SimpleNamespace())

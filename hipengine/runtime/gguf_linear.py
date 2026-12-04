@@ -28,9 +28,11 @@ from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
 )
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import register_dense_gemv_kernels
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    Q8_FIXED_PREFILL_VARIANT,
     gguf_q8_0_dual_gemv_bf16_bf16_out,
     q8_0_coltile_checked_int32_admissible,
     q8_0_coltile_dpp_checked_full_rows_qualified,
+    q8_0_fixed_prefill_admissible,
     register_gguf_k_gemv_kernels,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
@@ -1316,13 +1318,15 @@ _RAW_K_PREFILL_VARIANTS = frozenset(
         "coltile8",
         "coltile8_wave_scale",
         "coltile8_wave_scale_checked",
+        "coltile8_wave_scale_fixed",
         "coltile8x8",
         "coltile16",
         "coltile16x4",
         "coltile32",
     }
 )
-_RAW_K_WAVE_SCALE_VARIANTS = frozenset({"coltile8_wave_scale", "coltile8_wave_scale_checked"})
+_RAW_K_CHECKED_VARIANTS = frozenset({"coltile8_wave_scale_checked", "coltile8_wave_scale_fixed"})
+_RAW_K_WAVE_SCALE_VARIANTS = _RAW_K_CHECKED_VARIANTS | {"coltile8_wave_scale"}
 _QWEN4_CHECKED_Q8_SHAPES = frozenset({
     (2048, 8192), (2048, 4096), (4096, 2048),
     (2048, 512), (512, 2048), (8192, 256),
@@ -4446,19 +4450,21 @@ def _raw_k_coltile_pipelined_dispatch(
     Every other shape keeps the plain DPP leaf, which stays the owner of decode
     rows, prefill tails and all unqualified Q8_0 dense geometry.
 
-    All rewrites are ``is_registered``-guarded, so the chain degrades in order:
-    checked full-rows -> DPP -> pipelined -> wave-scale parent -> unscaled exact
-    parent.
+    The Qwen4-35B fixed policy first tries the fixed-K/N eight-row leaf on
+    its supported shapes. All rewrites are ``is_registered``-guarded: fixed
+    -> checked full-rows -> DPP -> pipelined -> wave-scale -> unscaled.
     """
     if dispatch.abi != "raw" or dispatch.key.variant != "coltile8_rowbatch4_wave_scale_f32_f32_out":
         return dispatch
     preferred: list[str] = []
     if _q8_dpp_reduction_raw() != "0":
-        # The DPP family flag governs both DPP leaves: the checked full-rows
-        # sibling is a narrowing of the plain DPP leaf, not a separate family.
-        if (raw_k_prefill_variant() == "coltile8_wave_scale_checked"
-                and 512 <= rows <= 4096
+        # The owner can disable the whole DPP family, including checked tiles.
+        policy = raw_k_prefill_variant()
+        if (policy in _RAW_K_CHECKED_VARIANTS and 512 <= rows <= 4096
                 and (in_features, out_features) in _QWEN4_CHECKED_Q8_SHAPES):
+            if (policy == "coltile8_wave_scale_fixed"
+                    and q8_0_fixed_prefill_admissible(rows, in_features, out_features)):
+                preferred.append(Q8_FIXED_PREFILL_VARIANT)
             for batch in (8, 4):
                 if q8_0_coltile_checked_int32_admissible(rows, in_features, out_features, 8, batch):
                     preferred.append(

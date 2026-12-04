@@ -811,22 +811,24 @@ template <
     int COL_TILE,
     int ROW_BATCH, bool WAVE_SCALE = false,
     bool DPP_REDUCTION = false, typename index_t = int64_t,
-    bool FULL_ROWS = false>
+    bool FULL_ROWS = false, int K = 0, int N = 0, int PAIR_UNROLL = 1>
 __launch_bounds__(128, 2)
 __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
     const scalar_t* __restrict__ x,
     const uint8_t* __restrict__ qweight,
     out_t* __restrict__ out,
     int rows,
-    int in_features,
-    int out_features) {
+    int runtime_k,
+    int runtime_n) {
+  const int in_features = K ? K : runtime_k;
+  const int out_features = N ? N : runtime_n;
   static_assert(
       COL_TILE * ROW_BATCH == 32 || COL_TILE * ROW_BATCH == 64,
       "exact coltile screens require 32 or 64 accumulators");
   const int out_col_base = static_cast<int>(blockIdx.x) * COL_TILE;
   const int row_base = static_cast<int>(blockIdx.y) * ROW_BATCH;
   const int tid = threadIdx.x;
-  // ``FULL_ROWS`` admits only complete four-row groups inside complete bounds,
+  // ``FULL_ROWS`` admits only complete row groups inside complete bounds,
   // so the column tile and the row batch are both whole and the generic
   // out-of-range early return is provably dead.
   if constexpr (!FULL_ROWS) {
@@ -862,47 +864,76 @@ __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
   float wb[COL_TILE];
   float xb[ROW_BATCH];
 
-  const int stride = static_cast<int>(blockDim.x);
-  int k = tid;
-  bool have_a = k < in_features;
-  if (have_a) {
-    gguf_k_coltile_load_stage<scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE,
-                              index_t, FULL_ROWS>(
-        wa, xa, weight_rows, x, row_ok, row_base, in_features, k);
-  }
-  while (have_a) {
-    const int k_b = k + stride;
-    const bool have_b = k_b < in_features;
-    if (have_b) {
-      gguf_k_coltile_load_stage<
-          scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE, index_t, FULL_ROWS>(
-          wb, xb, weight_rows, x, row_ok, row_base, in_features, k_b);
-    }
+  if constexpr (K != 0) {
+    // Complete 128-lane pairs allow unconditional loads without changing
+    // the ascending per-lane order of the FMA operations.
+    constexpr int stride = 128;
+    static_assert(FULL_ROWS && K % (2 * stride) == 0);
+    const auto load = [&](auto& w, auto& v, int k) {
+      gguf_k_coltile_load_stage<scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE,
+                                index_t, FULL_ROWS>(w, v, weight_rows, x, row_ok, row_base, K, k);
+    };
+    const auto accumulate = [&](const auto& w, const auto& v) {
 #pragma unroll
-    for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+      for (int r = 0; r < ROW_BATCH; ++r) {
 #pragma unroll
-      for (int col = 0; col < COL_TILE; ++col) {
-        acc[row_idx][col] = fmaf(xa[row_idx], wa[col], acc[row_idx][col]);
+        for (int c = 0; c < COL_TILE; ++c) acc[r][c] = fmaf(v[r], w[c], acc[r][c]);
       }
+    };
+    load(wa, xa, tid);
+#pragma unroll PAIR_UNROLL
+    for (int pair = 0; pair < K / (2 * stride) - 1; ++pair) {
+      load(wb, xb, tid + (2 * pair + 1) * stride);
+      accumulate(wa, xa);
+      load(wa, xa, tid + (2 * pair + 2) * stride);
+      accumulate(wb, xb);
     }
-    if (!have_b) break;
+    load(wb, xb, tid + K - stride);
+    accumulate(wa, xa);
+    accumulate(wb, xb);
+  } else {
+    const int stride = static_cast<int>(blockDim.x);
+    int k = tid;
+    bool have_a = k < in_features;
+    if (have_a) {
+      gguf_k_coltile_load_stage<scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE,
+                                index_t, FULL_ROWS>(
+          wa, xa, weight_rows, x, row_ok, row_base, in_features, k);
+    }
+    while (have_a) {
+      const int k_b = k + stride;
+      const bool have_b = k_b < in_features;
+      if (have_b) {
+        gguf_k_coltile_load_stage<
+            scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE, index_t, FULL_ROWS>(
+            wb, xb, weight_rows, x, row_ok, row_base, in_features, k_b);
+      }
+#pragma unroll
+      for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+#pragma unroll
+        for (int col = 0; col < COL_TILE; ++col) {
+          acc[row_idx][col] = fmaf(xa[row_idx], wa[col], acc[row_idx][col]);
+        }
+      }
+      if (!have_b) break;
 
-    const int k_a = k_b + stride;
-    const bool have_a_next = k_a < in_features;
-    if (have_a_next) {
-      gguf_k_coltile_load_stage<
-          scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE, index_t, FULL_ROWS>(
-          wa, xa, weight_rows, x, row_ok, row_base, in_features, k_a);
-    }
-#pragma unroll
-    for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
-#pragma unroll
-      for (int col = 0; col < COL_TILE; ++col) {
-        acc[row_idx][col] = fmaf(xb[row_idx], wb[col], acc[row_idx][col]);
+      const int k_a = k_b + stride;
+      const bool have_a_next = k_a < in_features;
+      if (have_a_next) {
+        gguf_k_coltile_load_stage<
+            scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE, index_t, FULL_ROWS>(
+            wa, xa, weight_rows, x, row_ok, row_base, in_features, k_a);
       }
+#pragma unroll
+      for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+#pragma unroll
+        for (int col = 0; col < COL_TILE; ++col) {
+          acc[row_idx][col] = fmaf(xb[row_idx], wb[col], acc[row_idx][col]);
+        }
+      }
+      k = k_a;
+      have_a = have_a_next;
     }
-    k = k_a;
-    have_a = have_a_next;
   }
 
   // The reduction is the largest single opcode class in this kernel: the five
@@ -6222,6 +6253,27 @@ extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_
   return launch_gguf_k_gemv_coltile_rowbatch_pipelined_out<
       float, float, 8, 8, 8, true, true, int, true>(
       x, qweight, out, rows, in_features, out_features, threads, stream);
+}
+
+extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out(
+    const float* x, const uint8_t* qweight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !qweight || !out || rows < 512 || rows > 4096 || rows % 8 ||
+      out_features != 2048 || (in_features != 512 && in_features != 4096) || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  // Every supported shape fits int32 byte/element indexing and complete tiles.
+  const dim3 grid(2048 / 8, static_cast<unsigned int>(rows / 8));
+  if (in_features == 512) {
+    hipLaunchKernelGGL((gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<
+        float, float, 8, 8, 8, true, true, int, true, 512, 2048, 1>),
+        grid, dim3(128), 0, stream, x, qweight, out, rows, in_features, out_features);
+  } else {
+    hipLaunchKernelGGL((gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<
+        float, float, 8, 8, 8, true, true, int, true, 4096, 2048, 2>),
+        grid, dim3(128), 0, stream, x, qweight, out, rows, in_features, out_features);
+  }
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch4_pipelined_f32_f32_out(
