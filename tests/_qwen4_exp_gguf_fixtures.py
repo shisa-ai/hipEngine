@@ -258,3 +258,27 @@ def _qwen4_infos(
         tensor_data_offset=0,
     )
     return head, data
+
+
+class _FakeGGUFReader:
+    """The one method the materializer uses of a GGUF reader, over in-memory arrays."""
+
+    def __init__(self, arrays: dict[str, object]) -> None:
+        self.arrays = arrays
+        self.reads: list[str] = []
+
+    def tensor_data(self, name: str):
+        self.reads.append(name)
+        return self.arrays[name]
+
+
+def _q8_0_rows(rows: int, width: int) -> object:
+    """Q8_0 storage whose every value in row ``r`` dequantizes to ``r + 1``."""
+
+    import numpy as np
+
+    block = np.ones((rows, width // 32, 34), dtype=np.uint8)
+    # Each 32-value block is its fp16 scale, little-endian, then 32 int8 values.
+    scale_bytes = np.arange(1, rows + 1, dtype=np.float16).view(np.uint8).reshape(rows, 1, 2)
+    block[:, :, :2] = scale_bytes
+    return np.ascontiguousarray(block).reshape(rows, width // 32 * 34)

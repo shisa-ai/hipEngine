@@ -34,6 +34,10 @@ from hipengine.quant.gguf import dequantization_supported, dequantize_gguf_data
 
 LAYOUT_RAW_GGUF = "raw_gguf"
 LAYOUT_PLE_SPARSE_MMAP = "ple_sparse_mmap"
+#: Slots whose kernels read F32 weights.
+_F32_PRESENTED_SLOTS = frozenset(
+    {"ssm_alpha", "ssm_beta", "hc_attn_inject", "hc_ffn_inject", "ple_conv1d"}
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,10 @@ class Qwen4ExpGGUFWeightSpec:
     allocation_names: tuple[str, ...]
     device_resident: bool
     device_nbytes: int
+    #: The device buffer is the tensor dequantized to F32 on the host. The
+    #: kernels that read these slots take F32 weights; Flash-Next stores them
+    #: F32, Qwen4 stores Q8_0 row ranges and an F16 convolution.
+    dequantize_to_f32: bool = False
 
     @property
     def source(self) -> GGUFTensorInfo:
@@ -121,7 +129,19 @@ def plan_qwen4_exp_residency(
         raise ValueError("staging capacities must be positive")
 
     def device_spec(slot_path: str, ref: Qwen4ExpGGUFTensorRef) -> Qwen4ExpGGUFWeightSpec:
-        quant_key, layout = _qwen4_exp_runtime_layout(ref.tensor)
+        tensor = ref.tensor
+        dequantize = tensor.ggml_type_name != "F32" and slot_path.rsplit(".", 1)[-1] in _F32_PRESENTED_SLOTS
+        if dequantize:
+            if not dequantization_supported(tensor.ggml_type):
+                raise ValueError(
+                    f"{slot_path} ({tensor.name}) has no CPU dequantizer for "
+                    f"{tensor.ggml_type_name}"
+                )
+            quant_key, layout = "f32", LAYOUT_DENSE_F32
+            device_nbytes = int(tensor.n_elements) * 4
+        else:
+            quant_key, layout = _qwen4_exp_runtime_layout(tensor)
+            device_nbytes = int(tensor.nbytes)
         return Qwen4ExpGGUFWeightSpec(
             slot_path=slot_path,
             source_ref=ref,
@@ -129,7 +149,8 @@ def plan_qwen4_exp_residency(
             layout=layout,
             allocation_names=("raw",),
             device_resident=True,
-            device_nbytes=int(ref.tensor.nbytes),
+            device_nbytes=device_nbytes,
+            dequantize_to_f32=dequantize,
         )
 
     roots = {
@@ -427,24 +448,41 @@ def _qwen4_exp_runtime_layout(tensor: GGUFTensorInfo) -> tuple[str, str]:
     return f"gguf_{tensor.ggml_type_name.lower()}", LAYOUT_RAW_GGUF
 
 
+def qwen4_exp_host_payload(
+    spec: Qwen4ExpGGUFWeightSpec,
+    reader: Any,
+) -> tuple[Any, DType, str]:
+    """Return the host array stored for one slot and the dtype it is stored as.
+
+    A row range reads only its own rows of the merged on-disk tensor. A slot
+    presented as F32 is dequantized here, on the host, before the upload.
+    """
+
+    ref = spec.source_ref
+    raw = reader.tensor_data(ref.source.name)
+    if ref.row_count is not None:
+        raw = raw[ref.row_start : ref.row_start + ref.row_count]
+    if spec.dequantize_to_f32:
+        return dequantize_gguf_data(raw, ref.tensor.ggml_type), DType.FP32, "F32"
+    if spec.source.ggml_type_name == "F32":
+        return raw, DType.FP32, "F32"
+    if spec.source.ggml_type_name == "F16":
+        return raw, DType.FP16, "F16"
+    if spec.source.ggml_type_name == "BF16":
+        return raw, DType.BF16, "BF16"
+    return raw, DType.INT8, "I8"
+
+
 def materialize_qwen4_exp_raw_weight(
     spec: Qwen4ExpGGUFWeightSpec,
     reader: Any,
     *,
     runtime: HipRuntime | None = None,
 ) -> DeviceTensorAllocation:
-    raw = reader.tensor_data(spec.source.name)
-    if spec.source.ggml_type_name == "F32":
-        dtype, source_dtype = DType.FP32, "F32"
-    elif spec.source.ggml_type_name == "F16":
-        dtype, source_dtype = DType.FP16, "F16"
-    elif spec.source.ggml_type_name == "BF16":
-        dtype, source_dtype = DType.BF16, "BF16"
-    else:
-        dtype, source_dtype = DType.INT8, "I8"
+    array, dtype, source_dtype = qwen4_exp_host_payload(spec, reader)
     return load_host_array_to_device_as_dtype(
         spec.source.name,
-        raw,
+        array,
         dtype,
         source_dtype=source_dtype,
         runtime=runtime,
@@ -905,4 +943,5 @@ __all__ = [
     "materialize_qwen4_exp_weights",
     "plan_qwen4_exp_memory_admission",
     "plan_qwen4_exp_residency",
+    "qwen4_exp_host_payload",
 ]
