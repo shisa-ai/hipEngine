@@ -150,6 +150,8 @@ def test_grouped_row4_registry_keeps_strict_parent():
     (27, 1, 8, 512, 17, False),
     (27, 1, 8, 512, 20, False),
     (27, 1, 8, 512, 20, True),
+    (29, 1, 8, 512, 24, False),
+    (29, 1, 8, 512, 24, True),
     (8203, 1, 8, 512, 20, True),
     (64, 10, 512, 2560, 640, False),
 ])
@@ -221,7 +223,10 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
                 np.testing.assert_array_equal(download(output), expected)
         if resident_reuse is not None and n % 4 == 0:
             sentinel = np.full_like(got, 0x7FC1)
-            for tile in ("col4", "col4_dpp"):
+            tiles = ("col4", "col4_dpp")
+            if quant == "q6_k" and n % 8 == 0:
+                tiles += ("col8_dpp",)
+            for tile in tiles:
                 launch = getattr(gemv, f"gguf_{quant}_selected_grouped_k512_{tile}_gemv_bf16_bf16_out")
                 copy_host_to_device(output, host_array_ptr(sentinel), runtime=runtime)
                 launch(

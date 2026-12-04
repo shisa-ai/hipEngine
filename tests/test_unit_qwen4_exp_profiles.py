@@ -871,10 +871,12 @@ def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
     q5_gate = rows['qwen4exp_c1_q5k_gate_up_k2048', 'gguf_q5_k']
     assert q5_gate['selected_variant'] == 'selected_k2048_block_t32_decode_bf16_bf16_out'
     assert q5_gate['strict_fallback_variant'] == 'selected_k2048_dpp_decode_bf16_bf16_out'
-    for quant in ('gguf_q5_k', 'gguf_q6_k'):
-        row = rows[f'prefill_rows_ge64_exact_grouped_down_{quant}', quant]
-        assert row['selected_variant'] == 'selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out'
-        assert row['strict_fallback_variant'] == 'selected_grouped_k512_col4_gemv_bf16_bf16_out'
+    q5_down = rows['prefill_rows_ge64_exact_grouped_down_gguf_q5_k', 'gguf_q5_k']
+    assert q5_down['selected_variant'] == 'selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out'
+    assert q5_down['strict_fallback_variant'] == 'selected_grouped_k512_col4_gemv_bf16_bf16_out'
+    q6_down = rows['prefill_rows_ge64_exact_grouped_down_gguf_q6_k', 'gguf_q6_k']
+    assert q6_down['selected_variant'] == 'selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out'
+    assert q6_down['strict_fallback_variant'] == 'selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out'
     assert rows['qwen4exp_c1_h256_indexed_sparse_decode_v2', 'bf16_kv']['selected_variant'] == 'strict_ordered_three_pass_v2_spans'
 
 

@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-column Q6_K expert down raised paired public 4K/128 prefill from 456.9–458.0 to 460.4–460.5 tok/s (+0.5–0.8%), with identical greedy outputs and decode medians within 0.4%. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-q6-down-col8.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: an ordered wave reduction in the gated-residual up projection raised paired public 4K/128 decode from 41.01–41.14 to 41.39–41.51 tok/s (+0.9% on both prompts), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-gr-up-only-decode.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing the per-layer embedding slot map removed one synchronous upload per decode step. Paired public 4K/128 medians moved from 40.35–40.53 to 40.48–40.87 tok/s, with identical output IDs and overlapping samples on one prompt. [Timings and copy counts](results/2026-12-04-gfx1151-qwen4-ple-slot.json).

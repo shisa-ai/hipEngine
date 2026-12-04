@@ -64,7 +64,7 @@ def test_grouped_k_down_needs_a_current_map_and_supported_shape(monkeypatch, ove
     ({"rows": 63}, None),
 ])
 def test_k512_down_reuse_checks_geometry_and_falls_back(monkeypatch, shape, expected):
-    monkeypatch.setattr(module, "is_registered", lambda key: True)
+    monkeypatch.setattr(module, "is_registered", lambda key: "col8" not in key.variant)
     args = dict(backend="fake", quant="gguf_q6_k", rows=259, in_features=512,
                 out_features=2048, experts=256, map_ready=True, published=True)
     key = module._qwen4_exp_k_grouped_down_key(**(args | shape))
@@ -73,7 +73,7 @@ def test_k512_down_reuse_checks_geometry_and_falls_back(monkeypatch, shape, expe
     assert module._qwen4_exp_k_grouped_down_key(**args).variant == (
         "selected_grouped_k512_col4_gemv_bf16_bf16_out"
     )
-    monkeypatch.setattr(module, "is_registered", lambda key: "col4" not in key.variant)
+    monkeypatch.setattr(module, "is_registered", lambda key: not any(tile in key.variant for tile in ("col4", "col8")))
     assert module._qwen4_exp_k_grouped_down_key(**args).variant == (
         "selected_grouped_k512_reuse_gemv_bf16_bf16_out"
     )
@@ -81,6 +81,19 @@ def test_k512_down_reuse_checks_geometry_and_falls_back(monkeypatch, shape, expe
     assert module._qwen4_exp_k_grouped_down_key(**args).variant == (
         "selected_grouped_row4_gemv_bf16_bf16_out"
     )
+
+
+def test_grouped_down_prefers_registered_col8_and_keeps_col4_fallback(monkeypatch):
+    col8 = "selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out"
+    col4 = "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"
+    keys = {("gguf_q6_k", col8), ("gguf_q6_k", col4), ("gguf_q5_k", col4)}
+    monkeypatch.setattr(module, "is_registered", lambda key: (key.quant, key.variant) in keys)
+    args = dict(backend="fake", rows=777, in_features=512, out_features=2048,
+                experts=256, map_ready=True, published=True)
+    assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q6_k", **args).variant == col8
+    assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q5_k", **args).variant == col4
+    keys.remove(("gguf_q6_k", col8))
+    assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q6_k", **args).variant == col4
 
 
 def test_nested_scopes_restore_each_owner_after_failure():

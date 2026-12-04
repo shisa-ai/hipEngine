@@ -215,6 +215,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
     GR_UP_K256_DPP_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
+    Q6_GROUPED_K512_COL8_DPP_VARIANT,
     qwen4_exp_gr_down_pack8_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
 )
@@ -5457,7 +5458,8 @@ def _qwen4_exp_k_grouped_down_key(
     if quant not in {"gguf_q5_k", "gguf_q6_k"}:
         return None
     if (in_features, out_features, experts) == (512, 2048, 256):
-        for variant in ("selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out",
+        for variant in (Q6_GROUPED_K512_COL8_DPP_VARIANT,
+                        "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out",
                         "selected_grouped_k512_col4_gemv_bf16_bf16_out",
                         "selected_grouped_k512_reuse_gemv_bf16_bf16_out"):
             key = KernelKey(backend, "linear", quant, variant)

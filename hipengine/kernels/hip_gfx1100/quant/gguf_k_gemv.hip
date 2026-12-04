@@ -6208,7 +6208,10 @@ static int launch_gguf_k_selected_grouped_k512_reuse(
       out_features % cols != 0 || threads != 128) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  if (rows >= 8192) {
+  // Keep the eight-column tile at four rows (32 accumulators per lane).
+  if constexpr (cols == 8) {
+    launch_k512_reuse<qtype, 4, cols, dpp>(x, starts, map, weights, output, rows, experts, out_features, stream);
+  } else if (rows >= 8192) {
     launch_k512_reuse<qtype, 8, cols, dpp>(x, starts, map, weights, output, rows, experts, out_features, stream);
   } else {
     launch_k512_reuse<qtype, 4, cols, dpp>(x, starts, map, weights, output, rows, experts, out_features, stream);
@@ -6233,6 +6236,7 @@ DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, col4_dpp, 4, true)
 DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, reuse, 1, false)
 DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col4, 4, false)
 DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col4_dpp, 4, true)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col8_dpp, 8, true)
 #undef DEFINE_SELECTED_GROUPED_K512_REUSE
 
 // PF-1 fork (b) T0 candidate: grouped selected down (Q8_0 only). Consumes the

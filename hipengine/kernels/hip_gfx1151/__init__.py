@@ -2009,6 +2009,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         DOWN_K512_DECODE_BLOCK_VARIANT,
         GR_UP_K256_DPP_VARIANT,
         Q5_GATE_DECODE_BLOCK_VARIANT,
+        Q6_GROUPED_K512_COL8_DPP_VARIANT,
         qwen4_exp_gr_up_mean_k256_dpp_decode,
         gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out,
         gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out,
@@ -2016,6 +2017,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out,
         gguf_q6_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
         gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
+        gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out,
         Q8_FIXED_PREFILL_VARIANT,
         Q8_GROUP4_PREFILL_VARIANT,
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
@@ -2080,6 +2082,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
                             f"selected_grouped_k512_{tile}_gemv_bf16_bf16_out")
             if replace or not is_registered(key):
                 register(key, launch, replace=replace)
+
+    col8_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q6_k", Q6_GROUPED_K512_COL8_DPP_VARIANT)
+    if replace or not is_registered(col8_key):
+        register(col8_key, gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out, replace=replace)
 
     for quant, launch in (
         ("gguf_q5_k", gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out),
