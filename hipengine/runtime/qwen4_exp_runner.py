@@ -6684,6 +6684,21 @@ def raw_prefill_policy(owner: Any, policy: RawPrefillPolicy | None):
                 target.raw_prefill_policy = previous
 
 
+def _qwen4_exp_q5k_prefill_key(
+    backend: str, *, rows: int, hidden: int, ffn: int, experts: int, top_k: int,
+) -> KernelKey:
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+        Q5K_RISK_CHECKED_VARIANT,
+        Q5K_RISK_TOKEN_PACKED_VARIANT,
+    )
+
+    if 2 <= rows <= 4096 and (hidden, ffn, experts, top_k) == (2048, 512, 256, 8):
+        key = KernelKey(backend, "moe_linear", "gguf_q5_k", Q5K_RISK_TOKEN_PACKED_VARIANT)
+        if is_registered(key):
+            return key
+    return KernelKey(backend, "moe_linear", "gguf_q5_k", Q5K_RISK_CHECKED_VARIANT)
+
+
 def _qwen4_exp_q5k_repair_key(
     backend: str, *, compact: int, hidden: int, ffn: int, experts: int,
 ) -> KernelKey:
@@ -8114,10 +8129,26 @@ def run_qwen4_exp_moe(
                 risk_count.ptr, 0, DType.INT32.itemsize, stream
             )
             risk_capacity = compact * 2 * ffn
-            i8_risk_gate_up = resolve(
-                backend=backend, layer="moe_linear", quant="gguf_q5_k",
-                variant="selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out",
+            from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+                Q5K_RISK_TOKEN_PACKED_VARIANT,
             )
+            risk_key = _qwen4_exp_q5k_prefill_key(
+                backend, rows=rows, hidden=hidden, ffn=ffn, experts=experts, top_k=top_k,
+            )
+            i8_risk_gate_up = resolve(
+                backend=risk_key.backend, layer=risk_key.layer, quant=risk_key.quant,
+                variant=risk_key.variant,
+            )
+            gate_input = scratch.expert_down.ptr
+            token_pack = {}
+            if risk_key.variant == Q5K_RISK_TOKEN_PACKED_VARIANT:
+                # Combined gate/up publishes to group_gate_up; expert_up is
+                # idle here and provides exactly 8 KiB per source token.
+                gate_input = scratch.hidden_bf16.ptr
+                token_pack = {
+                    "workspace_ptr": scratch.expert_up.ptr,
+                    "sorted_lanes_ptr": scratch.group_sorted_lanes.ptr,
+                }
             repair_key = _qwen4_exp_q5k_repair_key(
                 backend, compact=compact, hidden=hidden, ffn=ffn, experts=experts,
             )
@@ -8126,7 +8157,7 @@ def run_qwen4_exp_moe(
                 variant=repair_key.variant,
             )
             i8_risk_gate_up(
-                scratch.expert_down.ptr,
+                gate_input,
                 scratch.group_expert_start.ptr,
                 scratch.group_wmma_expert_start.ptr,
                 scratch.group_tile_expert.ptr,
@@ -8145,6 +8176,7 @@ def run_qwen4_exp_moe(
                 wmma_total_rows,
                 stream=stream,
                 runtime=active_runtime,
+                **token_pack,
             )
             sparse_repair(
                 scratch.expert_down.ptr,

@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing Q5_K activation packing raised paired public 4K/128 prefill from 460.5–460.7 to 463.2–463.4 tok/s (+0.59–0.60%) with identical greedy outputs and no extra allocation. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-q5-token-pack.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: on four matched 4K/128 prompts, hipEngine decode medians led llama.cpp HIP by 0.2–0.4%; llama.cpp prefill was 2.73–2.80× faster. Each engine repeated its own greedy outputs; none matched across engines. [Same-host refresh](results/2026-12-04-gfx1151-qwen4-peer-4k-refresh.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: tiling the fused gated-residual down projection raised paired public 4K/128 decode from 41.24–41.29 to 41.79–41.95 tok/s (+1.3–1.6%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-gr-down-fused.json).

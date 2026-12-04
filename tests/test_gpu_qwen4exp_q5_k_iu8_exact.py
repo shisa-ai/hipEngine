@@ -65,6 +65,20 @@ def test_registry_resolves_q5_k_iu8_variants() -> None:
     ) is row4_parent
 
 
+def test_token_packed_dispatch_keeps_checked_fallback():
+    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+    from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q5k_prefill_key
+
+    register_gfx1151_kernels(replace=True)
+    shape = dict(rows=777, hidden=2048, ffn=512, experts=256, top_k=8)
+    packed = "selected_dual_wmma_iu8_risk_token_packed_bf16"
+    checked = "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+    assert _qwen4_exp_q5k_prefill_key("hip_gfx1151", **shape).variant == packed
+    for override in ({"rows": 1}, {"hidden": 2560}, {"top_k": 4}, {"ffn": 640}, {"experts": 512}):
+        assert _qwen4_exp_q5k_prefill_key("hip_gfx1151", **(shape | override)).variant == checked
+    assert _qwen4_exp_q5k_prefill_key("hip_gfx1100", **shape).variant == checked
+
+
 def test_native_sparse_repair_registry_keeps_generic_fallback():
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
 
@@ -214,7 +228,7 @@ class _Allocs:
             free(device)
 
 
-def _run_candidate(fixture, runtime, library, *, risk_multiplier, allocs):
+def _run_candidate(fixture, runtime, library, *, risk_multiplier, allocs, tokens=None, lanes=None):
     dx = allocs.upload(fixture.x_host, runtime)
     d_start = allocs.upload(fixture.expert_start_compact, runtime)
     d_wmma = allocs.upload(fixture.expert_start_wmma, runtime)
@@ -228,12 +242,26 @@ def _run_candidate(fixture, runtime, library, *, risk_multiplier, allocs):
     d_risk_indices = allocs.alloc(capacity, np.int32, runtime)
     zero = np.zeros(1, dtype=np.int32)
     copy_host_to_device(d_risk_count, host_array_ptr(zero), runtime=runtime)
-    iu8_risk(
-        dx.ptr, d_start.ptr, d_wmma.ptr, d_tile.ptr, d_qa.ptr, d_qb.ptr,
+    launch = iu8_risk
+    source = dx
+    pack_args = {}
+    if tokens is not None:
+        from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+            gguf_q5_k_selected_dual_wmma_iu8_risk_token_packed_bf16,
+        )
+
+        launch = gguf_q5_k_selected_dual_wmma_iu8_risk_token_packed_bf16
+        source = allocs.upload(tokens, runtime)
+        pack_args = dict(
+            workspace_ptr=allocs.alloc(len(tokens) * 8192, np.uint8, runtime).ptr,
+            sorted_lanes_ptr=allocs.upload(lanes, runtime).ptr,
+        )
+    launch(
+        source.ptr, d_start.ptr, d_wmma.ptr, d_tile.ptr, d_qa.ptr, d_qb.ptr,
         d_out.ptr, d_risk_count.ptr, d_risk_indices.ptr, capacity,
         risk_multiplier, fixture.compact_rows, fixture.in_features,
         fixture.out_features_a, fixture.out_features_b, fixture.num_experts,
-        fixture.wmma_total_rows, library=library, runtime=runtime,
+        fixture.wmma_total_rows, library=library, runtime=runtime, **pack_args,
     )
     sparse_repair(
         dx.ptr, d_start.ptr, d_qa.ptr, d_qb.ptr, d_out.ptr,
@@ -268,6 +296,39 @@ def _run_parent(fixture, runtime, library, allocs):
             allocs.download(d_out, (fixture.compact_rows, out_features), np.uint16, runtime)
         )
     return np.concatenate(outs, axis=1)
+
+
+@pytest.mark.skipif(not hip_available(), reason="HIP runtime is not available")
+def test_token_packed_risk_and_repair_match_checked_and_row4():
+    from hipengine.kernels.backends import selected_device_arches
+
+    if "gfx1151" not in selected_device_arches():
+        pytest.skip("native token-pack variant targets gfx1151")
+    runtime = get_hip_runtime()
+    library = build_gguf_q5_k_q8_1_selected_prefill(load=True)
+    counts = [5] * 4 + [0] + [3] * 4
+    # The full registry shape has 256 experts; unused weights are never read.
+    fixture = _build_fixture(counts=counts, in_features=2048, out_features_a=512, out_features_b=512)
+    fixture.num_experts = 256
+    fixture.expert_start_compact = np.pad(fixture.expert_start_compact, (0, 256 - len(counts)), mode="edge")
+    fixture.expert_start_wmma = np.pad(fixture.expert_start_wmma, (0, 256 - len(counts)), mode="edge")
+    rng = np.random.default_rng(227)
+    tokens = (rng.normal(0, 0.2, (4, 2048)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+    tokens[0, :32] = 0x1000  # finite and tiny, explicitly queued for all columns
+    tokens[1, 36] = 0x7F80  # nonfinite source, propagated by sparse repair
+    lanes = rng.permutation(32).astype(np.int64)
+    fixture.x_host = tokens[lanes >> 3].copy()
+    allocs = _Allocs()
+    try:
+        checked, checked_risks = _run_candidate(fixture, runtime, library, risk_multiplier=16, allocs=allocs)
+        packed, packed_risks = _run_candidate(fixture, runtime, library, risk_multiplier=16, allocs=allocs,
+                                               tokens=tokens, lanes=lanes)
+        strict = _run_parent(fixture, runtime, library, allocs)
+    finally:
+        allocs.free()
+    np.testing.assert_array_equal(packed, checked)
+    np.testing.assert_array_equal(packed, strict)
+    assert packed_risks == checked_risks >= 16 * 1024
 
 
 _FIXTURE_CASES = [

@@ -25,6 +25,9 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q8_GROUP4_PREFILL_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import Q4_GATE_DECODE_NATIVE_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+    Q5K_RISK_TOKEN_PACKED_VARIANT,
+)
 from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
 from hipengine.loading.qwen4_exp_gguf import QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B
 
@@ -676,6 +679,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    "gguf_q4_k", evidence=_QWEN4_35B_Q4_REPAIR_EVIDENCE),
         _selection("moe_linear", _Q5K_REPAIR_SCOPE, _Q5K_IU8, _GROUPED_ROW4,
                    "gguf_q5_k", evidence=_QWEN4_35B_REPAIR_EVIDENCE),
+        _selection("moe_linear", _Q5K_REPAIR_SCOPE + "_token_packed_2048_512_top8",
+                   Q5K_RISK_TOKEN_PACKED_VARIANT, _Q5K_IU8, "gguf_q5_k",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q5-token-pack.json"),
         _selection("moe_linear", _Q5K_REPAIR_SCOPE + "_epilogue",
                    "selected_dual_sparse_exact_repair_k2048_dpp_bf16",
                    "selected_dual_sparse_exact_repair_bf16", "gguf_q5_k",

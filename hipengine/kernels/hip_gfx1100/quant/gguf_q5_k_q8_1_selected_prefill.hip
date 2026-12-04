@@ -160,10 +160,60 @@ bool valid_selected_dual_common(
     int64_t tile_m,
     int64_t tile_n);
 
-template <typename scalar_t>
+// One record per 32 source features, before routing duplicates the row.
+struct alignas(16) Q5KTokenActivation {
+  int8_t q[3][32];
+  float scale[3];
+  int sum[3];
+  int at_risk;
+};
+static_assert(sizeof(Q5KTokenActivation) == 128);
+
+__global__ void gguf_q5_k_pack_token_iu8(
+    const uint16_t* __restrict__ x, Q5KTokenActivation* __restrict__ packed, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const uint16_t* row = x + i * 32;
+  Q5KTokenActivation record{};
+  float work[32];
+  float amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    const float v = scalar_to_float(row[j]);
+    work[j] = v;
+    amax = fmaxf(amax, fabsf(v));
+    if (!isfinite(v)) record.at_risk = 1;
+  }
+  if (amax > 0.0f && amax < 0x1p-80f) record.at_risk = 1;
+#pragma unroll
+  for (int plane = 0; plane < 3; ++plane) {
+    float plane_max = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) plane_max = fmaxf(plane_max, fabsf(work[j]));
+    const float da = plane_max > 0.0f ? plane_max / 127.0f : 0.0f;
+    record.scale[plane] = da;
+    int qsum = 0;
+    if (da > 0.0f) {
+      const float inv = 1.0f / da;
+#pragma unroll
+      for (int j = 0; j < 32; ++j) {
+        const int q = max(-127, min(127, __float2int_rn(work[j] * inv)));
+        record.q[plane][j] = static_cast<int8_t>(q);
+        qsum += q;
+        work[j] = fmaf(-static_cast<float>(q), da, work[j]);
+      }
+    }
+    record.sum[plane] = qsum;
+  }
+  packed[i] = record;
+}
+
+template <typename scalar_t, bool token_packed>
 __launch_bounds__(128, 2)
 __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
     const scalar_t* __restrict__ x,
+    const Q5KTokenActivation* __restrict__ packed,
+    const int64_t* __restrict__ sorted_lanes,
     const int64_t* __restrict__ expert_start_compact,
     const int64_t* __restrict__ expert_start_wmma,
     const int64_t* __restrict__ tile_expert,
@@ -261,6 +311,23 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
       const int64_t local_row = tile_row_in_expert + actrow;
       const bool row_valid = local_row < expert_count;
       const int64_t compact_row = row_valid ? (compact_base + local_row) : 0;
+      if constexpr (token_packed) {
+        // Top-8 routing: sorted_lanes stores token * 8 + expert slot.
+        const auto* record = row_valid
+            ? packed + (sorted_lanes[compact_row] >> 3) * (in_features / 32) + blk * 8 + sub
+            : nullptr;
+        if (record && record->at_risk) atomicOr(lds_row_atrisk + actrow, 1);
+#pragma unroll
+        for (int plane = 0; plane < IU8_ACT_PLANES; ++plane) {
+          const int scale_index = plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub;
+          lds_da[scale_index] = record ? record->scale[plane] : 0.0f;
+          lds_sumq8a[scale_index] = record ? record->sum[plane] : 0;
+          int8_t* dst = lds_q8a + plane * 16 * IU8_LDS_ROW_STRIDE +
+                        actrow * IU8_LDS_ROW_STRIDE + sub * Q5_K_SUBBLOCK;
+          if (record) memcpy(dst, record->q[plane], 32);
+          else memset(dst, 0, 32);
+        }
+      } else {
       const scalar_t* row_ptr =
           x + compact_row * in_features + blk * QK_K + sub * Q5_K_SUBBLOCK;
       float vals[32];
@@ -305,6 +372,7 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
           for (int l = 0; l < 32; ++l) dst[l] = 0;
         }
         lds_sumq8a[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = qsum;
+      }
       }
     }
     __syncthreads();
@@ -615,7 +683,7 @@ bool valid_selected_dual_common(
       wmma_total_rows >= 0 && (wmma_total_rows % 16) == 0;
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool token_packed = false>
 static int launch_selected_dual_wmma_iu8_risk(
     const scalar_t* x,
     const int64_t* expert_start_compact,
@@ -635,7 +703,9 @@ static int launch_selected_dual_wmma_iu8_risk(
     int64_t expert_stride,
     int64_t num_experts,
     int64_t wmma_total_rows,
-    hipStream_t stream) {
+    hipStream_t stream,
+    Q5KTokenActivation* packed = nullptr,
+    const int64_t* sorted_lanes = nullptr) {
   if (!valid_selected_dual_common(
           x, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
           qweight_b, out, compact_rows, in_features, out_features_a,
@@ -662,10 +732,21 @@ static int launch_selected_dual_wmma_iu8_risk(
   const dim3 grid(
       static_cast<unsigned int>((out_features_total + 127) / 128),
       static_cast<unsigned int>(row_tiles));
+  if constexpr (token_packed) {
+    if (packed == nullptr || sorted_lanes == nullptr || compact_rows % 8 != 0 ||
+        compact_rows > 32768 || in_features != 2048 || out_features_a != 512 ||
+        out_features_b != 512 || num_experts != 256 || expert_stride != 0) {
+      return static_cast<int>(hipErrorInvalidValue);
+    }
+    const int count = static_cast<int>((compact_rows / 8) * (2048 / 32));
+    hipLaunchKernelGGL(gguf_q5_k_pack_token_iu8, dim3((count + 127) / 128),
+                       block, 0, stream, x, packed, count);
+    if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+  }
   hipLaunchKernelGGL(
-      (gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<scalar_t>),
+      (gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<scalar_t, token_packed>),
       grid, block, 0, stream,
-      x, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
+      x, packed, sorted_lanes, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
       qweight_b, out, risk_count, risk_indices, max_risks, risk_multiplier,
       compact_rows, in_features, out_features_a, out_features_b, expert_stride,
       num_experts, wmma_total_rows);
@@ -747,6 +828,41 @@ extern "C" int hipengine_gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16
       num_experts,
       wmma_total_rows,
       stream);
+}
+
+extern "C" int hipengine_gguf_q5_k_selected_dual_wmma_iu8_risk_token_packed_bf16(
+    const void* input,
+    const void* expert_start_compact,
+    const void* expert_start_wmma,
+    const void* tile_expert,
+    const void* qweight_a,
+    const void* qweight_b,
+    void* output,
+    void* risk_count,
+    void* risk_indices,
+    int64_t max_risks,
+    float risk_multiplier,
+    int64_t compact_rows,
+    int64_t in_features,
+    int64_t out_features_a,
+    int64_t out_features_b,
+    int64_t expert_stride,
+    int64_t num_experts,
+    int64_t wmma_total_rows,
+    hipStream_t stream,
+    void* workspace,
+    const void* sorted_lanes) {
+  return launch_selected_dual_wmma_iu8_risk<uint16_t, true>(
+      static_cast<const uint16_t*>(input),
+      static_cast<const int64_t*>(expert_start_compact),
+      static_cast<const int64_t*>(expert_start_wmma),
+      static_cast<const int64_t*>(tile_expert),
+      static_cast<const uint8_t*>(qweight_a), static_cast<const uint8_t*>(qweight_b),
+      static_cast<uint16_t*>(output), static_cast<int*>(risk_count),
+      static_cast<int*>(risk_indices), max_risks, risk_multiplier,
+      compact_rows, in_features, out_features_a, out_features_b, expert_stride,
+      num_experts, wmma_total_rows, stream, static_cast<Q5KTokenActivation*>(workspace),
+      static_cast<const int64_t*>(sorted_lanes));
 }
 
 extern "C" int hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_bf16(

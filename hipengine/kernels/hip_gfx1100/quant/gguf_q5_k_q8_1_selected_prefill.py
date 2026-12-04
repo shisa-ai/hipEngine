@@ -35,6 +35,8 @@ _SYMBOL_IU8_RISK_BF16 = (
 _SYMBOL_SPARSE_EXACT_REPAIR_BF16 = (
     "hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_bf16"
 )
+Q5K_RISK_CHECKED_VARIANT = "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+Q5K_RISK_TOKEN_PACKED_VARIANT = "selected_dual_wmma_iu8_risk_token_packed_bf16"
 Q5K_REPAIR_NATIVE_VARIANT = "selected_dual_sparse_exact_repair_k2048_dpp_bf16"
 _Q5_K_BLOCK = 256
 
@@ -143,6 +145,7 @@ def _launch_wmma_iu8_risk(
     stream: int,
     library: ctypes.CDLL | None,
     runtime: HipRuntime | None,
+    token_pack: tuple[int, int] | None = None,
 ) -> None:
     _check_common(
         compact_rows,
@@ -162,7 +165,9 @@ def _launch_wmma_iu8_risk(
         raise ValueError("risk_multiplier must be non-negative")
     library = library or build_gguf_q5_k_q8_1_selected_prefill(load=True)
     runtime = runtime or get_hip_runtime()
-    fn = getattr(library, _SYMBOL_IU8_RISK_BF16)
+    symbol = (_SYMBOL_IU8_RISK_BF16 if token_pack is None else
+              f"hipengine_gguf_q5_k_{Q5K_RISK_TOKEN_PACKED_VARIANT}")
+    fn = getattr(library, symbol)
     fn.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -183,7 +188,7 @@ def _launch_wmma_iu8_risk(
         ctypes.c_int64,
         ctypes.c_int64,
         ctypes.c_void_p,
-    ]
+    ] + ([ctypes.c_void_p, ctypes.c_void_p] if token_pack is not None else [])
     fn.restype = ctypes.c_int
     err = fn(
         ctypes.c_void_p(x_ptr),
@@ -205,6 +210,7 @@ def _launch_wmma_iu8_risk(
         ctypes.c_int64(num_experts),
         ctypes.c_int64(wmma_total_rows),
         ctypes.c_void_p(stream),
+        *(ctypes.c_void_p(ptr) for ptr in (token_pack or ())),
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
@@ -325,6 +331,22 @@ def gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out(
     )
 
 
+def gguf_q5_k_selected_dual_wmma_iu8_risk_token_packed_bf16(
+    *args, workspace_ptr: int, sorted_lanes_ptr: int, expert_stride: int = 0,
+    stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Use token-order BF16 input and 8 KiB workspace per token for top-8 routing.
+
+    The workspace and sorted lane map are owned by the caller and must stay
+    live on the stream through the risk-collecting projection.
+    """
+    _launch_wmma_iu8_risk(
+        *args, expert_stride=expert_stride, stream=stream, library=library,
+        runtime=runtime, token_pack=(workspace_ptr, sorted_lanes_ptr),
+    )
+
+
 def gguf_q5_k_selected_dual_sparse_exact_repair_bf16(
     input_ptr: int,
     expert_start_ptr: int,
@@ -397,7 +419,7 @@ def register_gguf_q5_k_q8_1_selected_prefill_kernels(*, replace: bool = True) ->
             "hip_gfx1100",
             "moe_linear",
             "gguf_q5_k",
-            "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out",
+            Q5K_RISK_CHECKED_VARIANT,
         ),
         gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out,
         replace=replace,
