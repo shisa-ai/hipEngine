@@ -1,0 +1,374 @@
+{
+  "host": {
+    "hostname": "gfx1151",
+    "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+    "kernel": "7.3.1-1-cachyos",
+    "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+    "cpu_governors": {
+      "powersave": 32
+    },
+    "gpu_clock_policies": {
+      "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.0.0",
+    "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+  },
+  "source": {
+    "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+    "head": "bc721b36f3873dabdcf077cc3e1757d4941564f8",
+    "tracked_clean": true
+  },
+  "manifest": "f29432f925fe263636208bb5da8495d857d03b834a4e6f43bf63737377b99acb",
+  "probe_sha256": "a446b7c3338e21f177ae49c2737913331a7a49a801337e1b871e5e8eac29b3e1",
+  "samples": [
+    {
+      "rows": 512,
+      "matrices": [
+        "layers.0.hc_attn_up",
+        "layers.20.hc_attn_up",
+        "layers.32.hc_ffn_up",
+        "layers.9.hc_ffn_up"
+      ],
+      "parity_matrices": [
+        "layers.0.hc_attn_up",
+        "layers.32.hc_ffn_up"
+      ],
+      "arms": {
+        "parent": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 1.4596582651138306,
+          "times_ms": [
+            1.3355557918548584,
+            1.470428466796875,
+            1.455991268157959,
+            1.494834303855896,
+            1.4596582651138306,
+            1.5279865264892578,
+            1.4479262828826904
+          ]
+        },
+        "r4c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 2.5383317470550537,
+          "times_ms": [
+            2.5520079135894775,
+            2.536017656326294,
+            2.5383317470550537,
+            2.5409767627716064,
+            2.5345346927642822,
+            2.630625009536743,
+            2.5174527168273926
+          ]
+        },
+        "r4c2": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 2.147519111633301,
+          "times_ms": [
+            2.147519111633301,
+            2.1694698333740234,
+            2.140645742416382,
+            2.161965847015381,
+            2.1254072189331055,
+            2.3038017749786377,
+            2.1233232021331787
+          ]
+        },
+        "r8c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 2.1370694637298584,
+          "times_ms": [
+            2.1370694637298584,
+            2.1335325241088867,
+            2.1428799629211426,
+            2.1260383129119873,
+            2.2322278022766113,
+            2.21182918548584,
+            2.1228325366973877
+          ]
+        },
+        "r8c2": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 1.999861717224121,
+          "times_ms": [
+            2.005733013153076,
+            1.989532232284546,
+            1.999861717224121,
+            1.982919692993164,
+            1.9905842542648315,
+            2.1247458457946777,
+            2.002656936645508
+          ]
+        },
+        "r16c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 2.116941213607788,
+          "times_ms": [
+            2.1226325035095215,
+            2.106431722640991,
+            2.132761001586914,
+            2.103996992111206,
+            2.131007432937622,
+            2.092245101928711,
+            2.116941213607788
+          ]
+        },
+        "r4c2_shfl": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 3.182110071182251,
+          "times_ms": [
+            3.182110071182251,
+            3.2062346935272217,
+            3.1855556964874268,
+            3.1762585639953613,
+            3.1727418899536133,
+            3.186908483505249,
+            3.1668710708618164
+          ]
+        }
+      }
+    },
+    {
+      "rows": 1040,
+      "matrices": [
+        "layers.0.hc_attn_up",
+        "layers.20.hc_attn_up",
+        "layers.32.hc_ffn_up",
+        "layers.9.hc_ffn_up"
+      ],
+      "parity_matrices": [
+        "layers.0.hc_attn_up",
+        "layers.32.hc_ffn_up"
+      ],
+      "arms": {
+        "parent": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 3.013012409210205,
+          "times_ms": [
+            3.0965797901153564,
+            3.017911434173584,
+            2.9993770122528076,
+            3.0087342262268066,
+            2.9797298908233643,
+            3.1944258213043213,
+            3.013012409210205
+          ]
+        },
+        "r4c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 5.168336868286133,
+          "times_ms": [
+            5.168336868286133,
+            5.142527103424072,
+            5.1316070556640625,
+            5.101439952850342,
+            5.289312839508057,
+            5.37694787979126,
+            5.187141418457031
+          ]
+        },
+        "r4c2": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 4.397109031677246,
+          "times_ms": [
+            4.4033613204956055,
+            4.39262056350708,
+            4.3615617752075195,
+            4.347596168518066,
+            4.601302623748779,
+            4.577467918395996,
+            4.397109031677246
+          ]
+        },
+        "r8c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 4.390255928039551,
+          "times_ms": [
+            4.407519340515137,
+            4.3768310546875,
+            4.390255928039551,
+            4.310797214508057,
+            4.592074871063232,
+            4.362795352935791,
+            4.403650760650635
+          ]
+        },
+        "r8c2": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 4.029469013214111,
+          "times_ms": [
+            4.067279815673828,
+            4.029469013214111,
+            4.021364212036133,
+            3.964938163757324,
+            4.0041117668151855,
+            4.238121032714844,
+            4.060657978057861
+          ]
+        },
+        "r16c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 4.341134071350098,
+          "times_ms": [
+            4.35073184967041,
+            4.325965404510498,
+            4.341134071350098,
+            4.2750701904296875,
+            4.2799787521362305,
+            4.375789165496826,
+            4.363175392150879
+          ]
+        },
+        "r4c2_shfl": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 6.434310436248779,
+          "times_ms": [
+            6.434310436248779,
+            6.463625431060791,
+            6.422338008880615,
+            6.393033027648926,
+            6.397702217102051,
+            6.596184253692627,
+            6.540139198303223
+          ]
+        }
+      }
+    },
+    {
+      "rows": 4096,
+      "matrices": [
+        "layers.0.hc_attn_up",
+        "layers.20.hc_attn_up",
+        "layers.32.hc_ffn_up",
+        "layers.9.hc_ffn_up"
+      ],
+      "parity_matrices": [
+        "layers.0.hc_attn_up",
+        "layers.32.hc_ffn_up"
+      ],
+      "arms": {
+        "parent": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 11.196369171142578,
+          "times_ms": [
+            12.062431335449219,
+            11.76131534576416,
+            11.092671394348145,
+            11.117417335510254,
+            11.083953857421875,
+            11.196369171142578,
+            11.30907917022705
+          ]
+        },
+        "r4c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 19.156137466430664,
+          "times_ms": [
+            20.268285751342773,
+            20.181852340698242,
+            19.069456100463867,
+            19.098590850830078,
+            19.199068069458008,
+            19.137157440185547,
+            19.156137466430664
+          ]
+        },
+        "r4c2": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 16.13897705078125,
+          "times_ms": [
+            17.24239730834961,
+            16.687326431274414,
+            16.432388305664062,
+            16.025785446166992,
+            16.03077507019043,
+            16.13897705078125,
+            16.111326217651367
+          ]
+        },
+        "r8c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 16.288307189941406,
+          "times_ms": [
+            17.261863708496094,
+            16.804975509643555,
+            16.47657012939453,
+            16.145870208740234,
+            16.183551788330078,
+            16.19654655456543,
+            16.288307189941406
+          ]
+        },
+        "r8c2": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 15.06478214263916,
+          "times_ms": [
+            15.828495025634766,
+            15.444564819335938,
+            15.06478214263916,
+            14.737818717956543,
+            15.669978141784668,
+            14.799505233764648,
+            14.825002670288086
+          ]
+        },
+        "r16c1": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 16.166669845581055,
+          "times_ms": [
+            17.036592483520508,
+            16.741046905517578,
+            16.27368927001953,
+            16.056814193725586,
+            16.110715866088867,
+            16.12115478515625,
+            16.166669845581055
+          ]
+        },
+        "r4c2_shfl": {
+          "mismatch_gate": 0,
+          "mismatch_mix": 0,
+          "median_ms": 23.917129516601562,
+          "times_ms": [
+            25.02768325805664,
+            24.918678283691406,
+            23.95941925048828,
+            23.736812591552734,
+            23.735769271850586,
+            23.79236602783203,
+            23.917129516601562
+          ]
+        }
+      }
+    }
+  ],
+  "schema": 1,
+  "status": "rejected",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "Radeon 8060S (gfx1151)",
+  "command": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/gr_branch_wave_screen.py",
+  "decision": "Every branch-owned arm loses at every measured row count, despite bit-identical gate and mixed outputs.",
+  "scripts": {
+    "gr_branch_wave_screen.py": "e07267a3d443681b0d2df0a3aa54282d4e70cb8f62c5bd3bbde6b86a360ef9cb",
+    "gr_branch_wave.inc": "cb5c820a6fbb9704e45fa0a5dae10cb545d984b5ace025e1de08e8d06d02a830"
+  }
+}
