@@ -1835,7 +1835,7 @@ __global__ void gguf_k_selected_grouped_row4_bf16_kernel(
 
 // K512 down projection: keep the four weights owned by each thread across
 // row groups and batch the wave publications without changing either sum order.
-template <int qtype, int tile_rows, bool mapped, int cols = 1>
+template <int qtype, int tile_rows, bool mapped, int cols = 1, bool dpp = false>
 __launch_bounds__(128, 4)
 __global__ void gguf_k_selected_grouped_k512_reuse_kernel(
     const uint16_t* __restrict__ x,
@@ -1878,12 +1878,16 @@ __global__ void gguf_k_selected_grouped_k512_reuse_kernel(
         }
       }
     }
+    // Only lane zero is published; the DPP tree preserves its sum order.
+    if constexpr (dpp) h7c_reduce_wave_accumulators_dpp<tile_rows, cols>(acc);
 #pragma unroll
     for (int r = 0; r < tile_rows; ++r) {
 #pragma unroll
       for (int c = 0; c < cols; ++c) {
+        if constexpr (!dpp) {
 #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) acc[r][c] += __shfl_down(acc[r][c], offset);
+          for (int offset = 16; offset > 0; offset >>= 1) acc[r][c] += __shfl_down(acc[r][c], offset);
+        }
         if ((tid & 31) == 0) sums[r][c][tid >> 5] = acc[r][c];
       }
     }
@@ -5907,22 +5911,22 @@ DEFINE_SELECTED_GROUPED_ROW4(q5_k, 5)
 DEFINE_SELECTED_GROUPED_ROW4(q6_k, 6)
 #undef DEFINE_SELECTED_GROUPED_ROW4
 
-template <int qtype, int tile_rows, int cols>
+template <int qtype, int tile_rows, int cols, bool dpp>
 static void launch_k512_reuse(
     const uint16_t* x, const int64_t* starts, const int64_t* map,
     const uint8_t* weights, uint16_t* output, int rows, int experts,
     int out_features, hipStream_t stream) {
   const dim3 grid(out_features / cols, experts);
   if (map) {
-    gguf_k_selected_grouped_k512_reuse_kernel<qtype, tile_rows, true, cols><<<grid, 128, 0, stream>>>(
+    gguf_k_selected_grouped_k512_reuse_kernel<qtype, tile_rows, true, cols, dpp><<<grid, 128, 0, stream>>>(
         x, starts, map, weights, output, rows, out_features);
   } else {
-    gguf_k_selected_grouped_k512_reuse_kernel<qtype, tile_rows, false, cols><<<grid, 128, 0, stream>>>(
+    gguf_k_selected_grouped_k512_reuse_kernel<qtype, tile_rows, false, cols, dpp><<<grid, 128, 0, stream>>>(
         x, starts, map, weights, output, rows, out_features);
   }
 }
 
-template <int qtype, int cols>
+template <int qtype, int cols, bool dpp>
 static int launch_gguf_k_selected_grouped_k512_reuse(
     const uint16_t* x, const int64_t* starts, const int64_t* map,
     const uint8_t* weights, uint16_t* output, int64_t x_rows, int64_t rows,
@@ -5935,28 +5939,30 @@ static int launch_gguf_k_selected_grouped_k512_reuse(
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (rows >= 8192) {
-    launch_k512_reuse<qtype, 8, cols>(x, starts, map, weights, output, rows, experts, out_features, stream);
+    launch_k512_reuse<qtype, 8, cols, dpp>(x, starts, map, weights, output, rows, experts, out_features, stream);
   } else {
-    launch_k512_reuse<qtype, 4, cols>(x, starts, map, weights, output, rows, experts, out_features, stream);
+    launch_k512_reuse<qtype, 4, cols, dpp>(x, starts, map, weights, output, rows, experts, out_features, stream);
   }
   return static_cast<int>(hipGetLastError());
 }
 
-#define DEFINE_SELECTED_GROUPED_K512_REUSE(QUANT, QTYPE, TILE, COLS)              \
+#define DEFINE_SELECTED_GROUPED_K512_REUSE(QUANT, QTYPE, TILE, COLS, DPP)              \
 extern "C" int hipengine_gguf_##QUANT##_selected_grouped_k512_##TILE##_gemv_bf16_bf16_out( \
     const uint16_t* x, const int64_t* expert_start, const int64_t* lane_to_row,    \
     const uint8_t* weights, uint16_t* output,                                    \
     int64_t x_rows, int64_t rows, int64_t experts, int64_t in_features,          \
     int64_t out_features, int64_t threads, hipStream_t stream) {                 \
-  return launch_gguf_k_selected_grouped_k512_reuse<QTYPE, COLS>(                  \
+  return launch_gguf_k_selected_grouped_k512_reuse<QTYPE, COLS, DPP>(                  \
       x, expert_start, lane_to_row, weights, output, x_rows, rows, experts,      \
       in_features, out_features, threads, stream);                              \
 }
 
-DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, reuse, 1)
-DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, col4, 4)
-DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, reuse, 1)
-DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col4, 4)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, reuse, 1, false)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, col4, 4, false)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, col4_dpp, 4, true)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, reuse, 1, false)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col4, 4, false)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col4_dpp, 4, true)
 #undef DEFINE_SELECTED_GROUPED_K512_REUSE
 
 // PF-1 fork (b) T0 candidate: grouped selected down (Q8_0 only). Consumes the

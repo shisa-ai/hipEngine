@@ -57,7 +57,7 @@ def test_grouped_k_down_needs_a_current_map_and_supported_shape(monkeypatch, ove
 
 
 @pytest.mark.parametrize("shape,expected", [
-    ({}, "selected_grouped_k512_col4_gemv_bf16_bf16_out"),
+    ({}, "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"),
     ({"in_features": 768}, "selected_grouped_row4_gemv_bf16_bf16_out"),
     ({"out_features": 2560}, "selected_grouped_row4_gemv_bf16_bf16_out"),
     ({"experts": 512}, "selected_grouped_row4_gemv_bf16_bf16_out"),
@@ -69,6 +69,10 @@ def test_k512_down_reuse_checks_geometry_and_falls_back(monkeypatch, shape, expe
                 out_features=2048, experts=256, map_ready=True, published=True)
     key = module._qwen4_exp_k_grouped_down_key(**(args | shape))
     assert (key.variant if key else None) == expected
+    monkeypatch.setattr(module, "is_registered", lambda key: "dpp" not in key.variant)
+    assert module._qwen4_exp_k_grouped_down_key(**args).variant == (
+        "selected_grouped_k512_col4_gemv_bf16_bf16_out"
+    )
     monkeypatch.setattr(module, "is_registered", lambda key: "col4" not in key.variant)
     assert module._qwen4_exp_k_grouped_down_key(**args).variant == (
         "selected_grouped_k512_reuse_gemv_bf16_bf16_out"

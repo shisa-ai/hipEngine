@@ -28,6 +28,8 @@ The [exact Q6_K output head](results/2026-12-04-gfx1151-qwen4-q6-head.json) rais
 
 [Rank-256 gated residual up](results/2026-12-04-gfx1151-qwen4-gr-k256.json) raised matched 4K/128 prefill from **374 to 382 tok/s** on two prompts with identical greedy outputs. Decode remained around **31.5 tok/s**.
 
+[Ordered wave reductions for grouped expert down](results/2026-12-04-gfx1151-qwen4-expert-down-dpp.json) raised matched 4K/128 prefill from **382 to 420 tok/s** on two prompts with identical greedy outputs. Decode remained around **31.6 tok/s**.
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.

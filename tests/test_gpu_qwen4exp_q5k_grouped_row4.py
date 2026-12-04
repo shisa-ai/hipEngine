@@ -65,6 +65,7 @@ def test_grouped_row4_registry_keeps_strict_parent():
     (27, 1, 8, 512, 17, False),
     (27, 1, 8, 512, 20, False),
     (27, 1, 8, 512, 20, True),
+    (8203, 1, 8, 512, 20, True),
     (64, 10, 512, 2560, 640, False),
 ])
 def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, quant):
@@ -135,13 +136,14 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
                 np.testing.assert_array_equal(download(output), expected)
         if resident_reuse is not None and n % 4 == 0:
             sentinel = np.full_like(got, 0x7FC1)
-            col4 = getattr(gemv, f"gguf_{quant}_selected_grouped_k512_col4_gemv_bf16_bf16_out")
-            copy_host_to_device(output, host_array_ptr(sentinel), runtime=runtime)
-            col4(
-                dx.ptr, dp.ptr, None if sorted_rows else dm.ptr, dw.ptr, output.ptr,
-                x_rows, rows, experts, k, n, library=library, runtime=runtime,
-            )
-            np.testing.assert_array_equal(download(output), expected)
+            for tile in ("col4", "col4_dpp"):
+                launch = getattr(gemv, f"gguf_{quant}_selected_grouped_k512_{tile}_gemv_bf16_bf16_out")
+                copy_host_to_device(output, host_array_ptr(sentinel), runtime=runtime)
+                launch(
+                    dx.ptr, dp.ptr, None if sorted_rows else dm.ptr, dw.ptr, output.ptr,
+                    x_rows, rows, experts, k, n, library=library, runtime=runtime,
+                )
+                np.testing.assert_array_equal(download(output), expected)
         # Check all columns of a small row sample against independent GGUF math.
         oracles = []
         for row in range(min(rows, 3)):
