@@ -26,7 +26,7 @@ from hipengine.kernels.hip_gfx1100.quant import inkling2_short_conv  # noqa: F40
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.gguf import GGUFReader
 from hipengine.loading.inkling2_gguf import Inkling2GGUFWeights
-from hipengine.loading.inkling2_gguf_device import Inkling2GGUFDeviceProjections
+from hipengine.loading.inkling2_gguf_device import CONTROLLER_PROJECT_VARIANT, Inkling2GGUFDeviceProjections
 from hipengine.models.inkling2_mini import INKLING2_GGUF, INKLING2_MINI
 from hipengine.runtime.inkling2_device_attention import Inkling2DeviceAttention
 from hipengine.runtime.inkling2_device_convolution import Inkling2DeviceConvolution, Inkling2DeviceConvolutionTaps
@@ -96,6 +96,13 @@ def _wide_dense_variant(fast, production):
 def _narrow_f32_variant(fast):
     """The F32 projections of few outputs keep rocBLAS under `strict` and take the narrow FP32 kernel otherwise."""
     return NARROW_F32_VARIANT if fast else None
+
+
+# The loop controllers of a decode row: their input norms and three projections in two launches. The
+# sums follow the kernels' trees where the unfused chain follows rocBLAS's, so `strict` keeps the chain.
+def _controller_project_variant(fast):
+    """A decode row's loop controllers keep the unfused projections under `strict` and take the fused ones otherwise."""
+    return CONTROLLER_PROJECT_VARIANT if fast else None
 
 
 class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
@@ -171,7 +178,8 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
             projection = owned.enter_context(Inkling2GGUFDeviceProjections(
                 weights, runtime=runtime, blas=blas, backend=backend, fast_experts=fast, fast_controllers=fast,
                 device_routes=_device_routes_requested(production), q8_dot_experts=reduced,
-                wide_dense=_wide_dense_variant(fast, production), narrow_f32=_narrow_f32_variant(fast)))
+                wide_dense=_wide_dense_variant(fast, production), narrow_f32=_narrow_f32_variant(fast),
+                controller_project=_controller_project_variant(fast)))
             model = self.model = Inkling2GGUFText(weights, projection=projection)
             model.resident_decode = _resident_decode_requested(production)
             model.decode_graph = _decode_graph_requested(production)

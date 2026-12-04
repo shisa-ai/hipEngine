@@ -48,6 +48,7 @@ def _routes(llm) -> dict[str, bool]:
         "decode_graph": bool(model.decode_graph),
         "q8_dot_experts": projection._q8_dot is not None,
         "wide_dense": projection.wide_dense,
+        "controller_project": projection.controller_project,
     }
 
 
@@ -79,6 +80,7 @@ def test_omitted_profile_runs_the_production_plan(route_environment):
         assert routes == {
             "device_routes": shipped, "resident_decode": shipped, "decode_graph": shipped, "q8_dot_experts": False,
             "wide_dense": "dense_wide64x128_residual_f32_f32_out" if shipped else None,
+            "controller_project": "project_direct" if shipped else None,
         }
         if shipped:
             # The plan names the resident single-token graph and keeps F32 experts on every path.
@@ -136,9 +138,33 @@ def test_strict_stays_the_reference(route_environment):
         assert llm.resolved_execution_profile == "strict" and not llm.execution_profile_fell_back_to_strict
         assert _routes(llm) == {
             "device_routes": False, "resident_decode": False, "decode_graph": False, "q8_dot_experts": False,
-            "wide_dense": None,
+            "wide_dense": None, "controller_project": None,
         }
         assert llm.execution_profile_manifest["graph_policy"] == "eager"
         assert len(_generate(llm)) == 16
+    finally:
+        llm.close()
+
+
+def test_the_production_decode_runs_the_controllers_through_the_fused_projections(route_environment):
+    """The selected launch is the one the decode steps take: no controller matrix reaches the GEMV."""
+    model = _skip_unless_runnable()
+    llm = _open(model)
+    try:
+        if not _shipped(llm):
+            pytest.skip("the fused controller projections are selected on gfx1100 and gfx1151")
+        projection = llm._get_text_generator().model.projection
+        fused, gemv = projection._controller_project, projection._blas.sgemv_rowmajor_nt
+        assert fused is not None
+        launches, products = [], []
+        projection._controller_project = lambda *a, **k: (launches.append(1), fused(*a, **k))[1]
+        projection._blas.sgemv_rowmajor_nt = lambda *a, **k: (products.append(a[1]), gemv(*a, **k))[1]
+        assert len(_generate(llm, tokens=8)) == 8
+        # A decode token merges three controllers and one, over twelve visits of two passes.
+        assert len(launches) >= 2 * 24
+        # The controller matrices are the file's `loop_*_ctrl_{down,forget,gain}` tensors.
+        controllers = {matrix[0].ptr for (name, _, _), matrix in projection._matrices.items() if "_ctrl_" in name}
+        assert controllers, "the prompt did not upload the controller matrices"
+        assert not controllers.intersection(products)
     finally:
         llm.close()

@@ -137,6 +137,76 @@ __global__ void inkling2_controller_blend_norm_direct(const float* x0, const flo
                          out + size_t(blockIdx.x) * width, width, eps);
 }
 
+// ---- the projections of one row, fused ----
+
+constexpr int kGateChannels = 128;   // output values per block of the forget and gain kernel
+
+// Gate values of one row: gate[r] = w_down[r] . [rms(x) | rms(message)]. Block r of controller c forms the
+// two norms with the tree of controller_input_row, so the normalized pair is never written, and its dot
+// products with the two halves of the row. The products are those of the separate projections over the
+// stored pair; the sums follow this block's tree, not the matrix-vector product's.
+__global__ void inkling2_controller_gate(const float* x0, const float* x1, const float* x2, const float* m0,
+                                         const float* m1, const float* m2, const float* d0, const float* d1,
+                                         const float* d2, float* gate, int width, int rank, int count,
+                                         float eps) {
+    const int c = blockIdx.x / rank;
+    const int r = blockIdx.x - c * rank;
+    const float* x = c == 0 ? x0 : c == 1 ? x1 : x2;
+    const float* m = c == 0 ? m0 : c == 1 ? m1 : m2;
+    const float* w = (c == 0 ? d0 : c == 1 ? d1 : d2) + size_t(r) * 2 * width;
+    __shared__ float shared[2][kWaves];
+    float sum_x = 0.0f, sum_m = 0.0f;
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        sum_x += x[j] * x[j];
+        sum_m += m[j] * m[j];
+    }
+    block_sums(sum_x, sum_m, shared);
+    const float root_x = sqrtf(sum_x / width + eps);
+    const float root_m = sqrtf(sum_m / width + eps);
+    float dot_x = 0.0f, dot_m = 0.0f;
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        dot_x += w[j] * (x[j] / root_x);
+        dot_m += w[width + j] * (m[j] / root_m);
+    }
+    block_sums(dot_x, dot_m, shared);
+    if (threadIdx.x == 0) gate[size_t(c) * rank + r] = dot_x + dot_m;
+}
+
+// Forget and gain of one row: forget[j] = w_forget[j] . gate and gain[j] = w_gain[j] . gate. One wave per
+// output value, the same tree for both sums.
+__global__ void inkling2_controller_gates(const float* f0, const float* f1, const float* f2, const float* g0,
+                                          const float* g1, const float* g2, const float* gate, float* forget,
+                                          float* gain, int width, int rank, int count) {
+    const int blocks = (width + kGateChannels - 1) / kGateChannels;
+    const int c = blockIdx.x / blocks;
+    const int base = (blockIdx.x - c * blocks) * kGateChannels;
+    const float* wf = c == 0 ? f0 : c == 1 ? f1 : f2;
+    const float* wg = c == 0 ? g0 : c == 1 ? g1 : g2;
+    const float* g = gate + size_t(c) * rank;
+    const int waves = blockDim.x / warpSize;
+    const int wave = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % warpSize;
+    const int end = min(base + kGateChannels, width);
+    for (int j = base + wave; j < end; j += waves) {
+        const float* fr = wf + size_t(j) * rank;
+        const float* gr = wg + size_t(j) * rank;
+        float f = 0.0f, a = 0.0f;
+        for (int k = lane; k < rank; k += warpSize) {
+            const float v = g[k];
+            f += fr[k] * v;
+            a += gr[k] * v;
+        }
+        for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+            f += __shfl_down(f, offset);
+            a += __shfl_down(a, offset);
+        }
+        if (lane == 0) {
+            forget[size_t(c) * width + j] = f;
+            gain[size_t(c) * width + j] = a;
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" int hipengine_inkling2_controller_input(const float* x, const float* message, float* out,
@@ -178,5 +248,24 @@ extern "C" int hipengine_inkling2_controller_blend_norm_direct(
         return hipErrorInvalidValue;
     hipLaunchKernelGGL(inkling2_controller_blend_norm_direct, dim3(rows * count), dim3(kThreads), 0, stream, x0, x1,
                        x2, m0, m1, m2, forget, gain, w0, w1, w2, out, rows, width, count, eps);
+    return hipGetLastError();
+}
+
+// One row of up to three controllers: every gate value, then every forget and gain value, in two launches.
+extern "C" int hipengine_inkling2_controller_project_direct(
+        const float* x0, const float* x1, const float* x2, const float* m0, const float* m1, const float* m2,
+        const float* d0, const float* d1, const float* d2, const float* f0, const float* f1, const float* f2,
+        const float* g0, const float* g1, const float* g2, float* gate, float* forget, float* gain,
+        int count, int width, int rank, float eps, hipStream_t stream) {
+    if (!x0 || !m0 || !d0 || !f0 || !g0 || !gate || !forget || !gain || count <= 0 || count > 3 || width <= 0
+            || rank <= 0 || (count > 1 && (!x1 || !m1 || !d1 || !f1 || !g1))
+            || (count > 2 && (!x2 || !m2 || !d2 || !f2 || !g2)))
+        return hipErrorInvalidValue;
+    hipLaunchKernelGGL(inkling2_controller_gate, dim3(count * rank), dim3(kThreads), 0, stream, x0, x1, x2, m0, m1,
+                       m2, d0, d1, d2, gate, width, rank, count, eps);
+    hipError_t status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    hipLaunchKernelGGL(inkling2_controller_gates, dim3(count * ((width + kGateChannels - 1) / kGateChannels)),
+                       dim3(kThreads), 0, stream, f0, f1, f2, g0, g1, g2, gate, forget, gain, width, rank, count);
     return hipGetLastError();
 }

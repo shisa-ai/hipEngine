@@ -52,13 +52,16 @@ _WMMA_GROUP_ROWS = 64
 # a time is the faster of the two for 64 and 128 outputs (two rows: 31 us against 114 for the kernel
 # with its weights hot in L2), and the kernel for 24 and 32 (three rows: 38 against 29 us).
 _NARROW_F32_MIN_ROWS = {24: 2, 32: 2, 64: 9, 128: 9}
+# The fused projections of a decode row's loop controllers.
+CONTROLLER_PROJECT_VARIANT = "project_direct"
 
 
 class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
     """Share dense transfer scratch; upload physical expert banks only once."""
 
     def __init__(self, weights, *, runtime, blas, backend, fast_experts=False, fast_controllers=False,
-                 device_routes=False, q8_dot_experts=None, wide_dense=None, narrow_f32=None):
+                 device_routes=False, q8_dot_experts=None, wide_dense=None, narrow_f32=None,
+                 controller_project=None):
         super().__init__(weights, runtime=runtime, blas=blas)
         load_backend_kernel_package(backend)
         if q8_dot_experts is None:
@@ -199,6 +202,18 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                 self._controller_direct = tuple(partial(resolve(backend=key.backend, layer=key.layer,
                                                                  quant=key.quant, variant=key.variant),
                                                         target_arch=self._target_arch) for key in direct)
+        # `controller_project` names the fused projections of a decode row's controllers: the input norms
+        # and the down, forget and gain products of up to three controllers in two launches. The unfused
+        # chain above stays for the other row counts and for the profiles that do not select it.
+        self.controller_project = controller_project
+        self._controller_project = None
+        if controller_project not in (None, CONTROLLER_PROJECT_VARIANT):
+            raise ValueError(f"unknown Inkling controller projection: {controller_project}")
+        project = KernelKey(backend, "inkling2_controller", "inkling2_mixed", controller_project or CONTROLLER_PROJECT_VARIANT)
+        if controller_project and is_registered(project):
+            self._controller_project = partial(resolve(backend=project.backend, layer=project.layer,
+                                                       quant=project.quant, variant=project.variant),
+                                               target_arch=self._target_arch)
         self._prepare_clip = self._prepare_rms = self._prepare_group = None
         if fast_controllers:
             for variant, name in (("clip", "_prepare_clip"), ("rms", "_prepare_rms"),
@@ -369,7 +384,9 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         """The controller chain over input, message and weight rows that stay where they are.
 
         `scratch` holds the down inputs, the forget and gain rows; `out` the blended rows and, after
-        them, the gate values. Same kernels as `_controller_kernels` over unpacked rows.
+        them, the gate values. Same kernels as `_controller_kernels` over unpacked rows. One row takes
+        the fused projections where they are selected: then `scratch` opens with the gate values in
+        place of the down inputs, which no projection reads.
         """
         rows, hidden_size = plans[0][0].shape
         count = len(plans)
@@ -378,12 +395,21 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         down_inputs, forgets, gains = scratch, scratch + 2 * gate, scratch + 3 * gate
         mids = out + gate
         form, blend = self._controller_direct
-        form(inputs, messages, down_inputs, rows, hidden_size, count, eps)
-        for i, (_, _, first, tails) in enumerate(plans):
-            mid = mids + i * rows * first[1][0] * item
-            self._launch_projection(down_inputs + i * 2 * rows * hidden_size * item, mid, rows, 2, first, None)
-            self._launch_projection(mid, forgets + i * rows * hidden_size * item, rows, 2, tails[0], None)
-            self._launch_projection(mid, gains + i * rows * hidden_size * item, rows, 2, tails[1], None)
+        project = getattr(self, "_controller_project", None)
+        rank = plans[0][2][1][0]
+        # `packed` is False for a plain F32 matrix, the quantization kind otherwise.
+        if (rows == 1 and project is not None
+                and all(not plan[2][2] and plan[2][1][0] == rank for plan in plans)):
+            project(inputs, messages, [plan[2][0].ptr for plan in plans], [plan[3][0][0].ptr for plan in plans],
+                    [plan[3][1][0].ptr for plan in plans], down_inputs, forgets, gains, count, hidden_size, rank,
+                    eps)
+        else:
+            form(inputs, messages, down_inputs, rows, hidden_size, count, eps)
+            for i, (_, _, first, tails) in enumerate(plans):
+                mid = mids + i * rows * first[1][0] * item
+                self._launch_projection(down_inputs + i * 2 * rows * hidden_size * item, mid, rows, 2, first, None)
+                self._launch_projection(mid, forgets + i * rows * hidden_size * item, rows, 2, tails[0], None)
+                self._launch_projection(mid, gains + i * rows * hidden_size * item, rows, 2, tails[1], None)
         blend(inputs, messages, forgets, gains, weights, out, rows, hidden_size, count, eps)
 
     @contextmanager
