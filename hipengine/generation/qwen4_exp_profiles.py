@@ -578,6 +578,11 @@ _GROUPED_ROW4 = "selected_grouped_row4_gemv_bf16_bf16_out"
 _QSA_PREFILL_SCOPE = "prefill_h256_page256_sparse_rows_ge16"
 _QSA_PREFILL_PAGE256 = "strict_h256_page256_wave_rows_spans"
 _QWEN4_35B_QSA_PREFILL_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-prefill.json"
+_QWEN4_35B_REPAIR_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-integer-prefill.json"
+_Q5K_REPAIR_SCOPE = "prefill_rows_ge2_q5k_gate_up_exact_repair"
+_Q5K_IU8 = "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+_Q8_RAW_PREFILL_SCOPE = "prefill_policy_qwen4exp_raw_q8_shapes"
+_Q8_WAVE_SCALE = "coltile8_rowbatch4_wave_scale_f32_f32_out"
 _ORDERED_SCOPE = "qwen4exp_c1_h256_indexed_sparse_decode"
 _ORDERED_V1 = "strict_ordered_three_pass_spans"
 _ORDERED_V2 = "strict_ordered_three_pass_v2_spans"
@@ -589,11 +594,15 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         _ORDERED_SCOPE: _ORDERED_V1,
         _ORDERED_SCOPE + "_v2": _ORDERED_V2,
         _QSA_PREFILL_SCOPE: _QSA_PREFILL_PAGE256,
+        _Q8_RAW_PREFILL_SCOPE: _Q8_WAVE_SCALE,
+    }
+    evidence_by_scope = {
+        _QSA_PREFILL_SCOPE: _QWEN4_35B_QSA_PREFILL_EVIDENCE,
+        _Q8_RAW_PREFILL_SCOPE: _QWEN4_35B_REPAIR_EVIDENCE,
     }
     return tuple(
         replace(row, selected_variant=replacements[row.scope], evidence_artifact=(
-            _QWEN4_35B_QSA_PREFILL_EVIDENCE if row.scope == _QSA_PREFILL_SCOPE
-            else _QWEN4_35B_EXACT_EVIDENCE
+            evidence_by_scope.get(row.scope, _QWEN4_35B_EXACT_EVIDENCE)
         ))
         if row.scope in replacements else row
         for row in _strict_selections()
@@ -603,6 +612,11 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    evidence=_QWEN4_35B_EXACT_EVIDENCE)
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
+        _selection("moe_linear", _Q5K_REPAIR_SCOPE, _Q5K_IU8, _GROUPED_ROW4,
+                   "gguf_q5_k", evidence=_QWEN4_35B_REPAIR_EVIDENCE),
+        _selection("moe_linear", _Q5K_REPAIR_SCOPE + "_epilogue",
+                   "selected_dual_sparse_exact_repair_bf16", _GROUPED_ROW4,
+                   "gguf_q5_k", evidence=_QWEN4_35B_REPAIR_EVIDENCE),
         _selection("linear", "qwen4exp_single_row_vocab_projection",
                    "vocab_pack8_gemv_f32_f32_out", "gemv_f32_f32_out", "gguf_q6_k",
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q6-head.json"),
@@ -1769,7 +1783,10 @@ def _bind(
     generator.raw_prefill_policy = RawPrefillPolicy()
     generator.expert_grid_policy = ExpertGridPolicy()
     generator.q8_dpp_reduction_enabled = True
-    generator.q8_wave_scale_prefill = production
+    generator.q8_wave_scale_prefill = production or any(
+        row["scope"] == _Q8_RAW_PREFILL_SCOPE and row["selected_variant"] == _Q8_WAVE_SCALE
+        for row in resolved.manifest["selections"]
+    )
     generator.gr_wave_scale = production
     # The compact F16 Q4_K dual gate/up tile pair: every plan publishes 16/16,
     # which is what the retired process keys were pinned to. ``None`` on either
@@ -1825,7 +1842,7 @@ def _bind(
         runner.raw_prefill_policy = generator.raw_prefill_policy
         runner.expert_grid_policy = generator.expert_grid_policy
         runner.q8_dpp_reduction_enabled = generator.q8_dpp_reduction_enabled
-        runner.q8_wave_scale_prefill = production
+        runner.q8_wave_scale_prefill = generator.q8_wave_scale_prefill
         runner.gr_wave_scale = production
         runner.q4_tile_m = 16
         runner.q4_tile_n = 16
@@ -1847,7 +1864,10 @@ def _bind(
     _publish_q4_prefill(generator, production=production, quant=resolved.manifest.get('quant'))
     _publish_q4_iu8(generator, production)
     _publish_q51_iu8(generator, production)
-    _publish_q5k_iu8(generator, production)
+    _publish_q5k_iu8(generator, production or any(
+        row["scope"] == _Q5K_REPAIR_SCOPE and row["selected_variant"] == _Q5K_IU8
+        for row in resolved.manifest["selections"]
+    ))
     _publish_gr_iu8(generator, production=production, quant=resolved.manifest.get('quant'))
     _publish_selected_q8_down(generator, production=production, quant=resolved.manifest.get('quant'))
     _publish_flash_prefill(generator, production=production, quant=resolved.manifest.get('quant'))

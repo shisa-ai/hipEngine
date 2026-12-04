@@ -889,6 +889,34 @@ def test_qwen4_35b_strict_binds_page256_sparse_prefill_to_all_runners():
     assert row["strict_fallback_variant"] == "strict_rows_spans"
 
 
+def test_qwen4_35b_strict_binds_exact_integer_and_wave_scale_prefill(monkeypatch):
+    from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    monkeypatch.setenv("HIPENGINE_QWEN4_EXP_Q5_K_IU8_EXACT", "0")
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    generator = SimpleNamespace(runner=SimpleNamespace())
+    resolved.binder(generator, resolved)
+    clone = _inherit_lane_decisions(generator, SimpleNamespace())
+    for owner in (generator, generator.runner, clone):
+        assert owner.q5k_iu8_exact_enabled and owner.q8_wave_scale_prefill
+        assert owner.q5k_row4_prefill  # rollback keeps the exact row4 parent
+        assert not owner.routed_f16_enabled
+    assert os.environ["HIPENGINE_QWEN4_EXP_Q5_K_IU8_EXACT"] == "0"
+    rows = _selection_map(resolved)
+    assert rows["moe_linear", "prefill_rows_ge2_q5k_gate_up_exact_repair"]["selected_variant"] == (
+        "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+    )
+    assert rows["linear", "prefill_policy_qwen4exp_raw_q8_shapes"]["selected_variant"] == (
+        "coltile8_rowbatch4_wave_scale_f32_f32_out"
+    )
+    neighbor = _resolve(ExecutionProfile.STRICT, quant="gguf_q4_k_m")
+    other = SimpleNamespace(runner=SimpleNamespace())
+    neighbor.binder(other, neighbor)
+    assert not other.runner.q5k_iu8_exact_enabled and not other.runner.q8_wave_scale_prefill
+
+
 def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant():
     from hipengine.runtime.qwen4_exp_runner import qwen4_exp_lm_head_variant
 

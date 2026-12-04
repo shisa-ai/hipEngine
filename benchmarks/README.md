@@ -12,6 +12,8 @@ In a separate [4K/8 runner diagnostic](results/2026-12-04-gfx1151-qwen4-exact-ro
 
 The [exact Q6_K output head](results/2026-12-04-gfx1151-qwen4-q6-head.json) raised runner decode from **26.45 to 29.20 tok/s** across four 512- and 1,024-token prompts with 24 decode steps and bit-identical logits.
 
+[Q5_K integer repair and Q8 wave scheduling](results/2026-12-04-gfx1151-qwen4-exact-integer-prefill.json) raised 4K runner prefill from **126.7 to 157.4 tok/s** across two prompts, with bit-identical logits through 16 decode steps. A separate single-request API check reduced 4K/17 whole-request time from **33.36 to 26.56 s**.
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.

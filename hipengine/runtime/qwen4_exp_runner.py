@@ -7583,10 +7583,12 @@ def run_qwen4_exp_moe(
         exact_grouped_all=q4_exact_grouped_all,
         exact_grouped_down=exact_grouped_down,
     )
-    # #15 Q5_K bundle KL-shaving variant: default-off exact iu8-risk+repair
-    # selected Q5_K gate/up route (the layer-2 Q5_K layer).
+    # Exact integer WMMA plus sparse repair only owns the raw Q5_K pair.
+    # Enabling it must not change grouping for other gate/up quants.
     q5_k_iu8_exact = (
         _qwen4_exp_q5k_iu8_exact_enabled(q5k_iu8_exact_enabled)
+        and weights["expert_gate"].spec.quant_key == "gguf_q5_k"
+        and weights["expert_up"].spec.quant_key == "gguf_q5_k"
         and rows >= 2
         and hidden % 256 == 0
         and ffn % 128 == 0
@@ -7974,11 +7976,7 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
-        elif (
-            weights["expert_gate"].spec.quant_key == "gguf_q5_k"
-            and weights["expert_up"].spec.quant_key == "gguf_q5_k"
-            and q5_k_iu8_exact
-        ):
+        elif q5_k_iu8_exact:
             # #15 Q5_K KL-shaving variant: exact iu8-risk+repair gate/up for
             # the Q5_K layer(s), mirroring the Q4_K production route. The
             # 3-plane activation quantization, Kahan-bounded risk collection

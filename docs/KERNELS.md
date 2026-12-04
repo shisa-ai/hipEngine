@@ -261,7 +261,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_q4_k_q8_1_selected_prefill.hip` | Q8_1 activation packing and integer Q4_K/Q6_K projections. |
 | `quant/gguf_q4_k_qmicro_dp4a_grouped.hip` | Grouped qmicro Q4_K projections using packed integer dot products. |
 | `quant/gguf_q5_1_mmq_selected_prefill.hip` | Integer Q5_1 selected-expert prefill projections. |
-| `quant/gguf_q5_k_q8_1_selected_prefill.hip` | Integer Q5_K selected-expert prefill projections. |
+| `quant/gguf_q5_k_q8_1_selected_prefill.hip` | Integer Q5_K selected-expert gate/up prefill, with sparse strict-order repair of rounding-risk outputs. The Qwen4-35B-A3B strict plan selects this pair on eligible multi-row calls. |
 | `quant/gguf_q8_0_mmq_prefill.hip` | Integer Q8_0 prefill projections and weight packing. |
 | `quant/gguf_q8_0_dp4a_gemv.hip` | Q8_0 projections using packed integer dot products. |
 | `quant/gguf_q5_k_f32_rocblas_prefill.hip` | Expand quantized weights to FP32 for prefill consumers. |
