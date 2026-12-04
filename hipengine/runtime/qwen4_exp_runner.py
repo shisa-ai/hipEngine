@@ -212,6 +212,7 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     invalidate_f16_mirror,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    DOWN_K512_DECODE_BLOCK_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
     qwen4_exp_gr_down_pack8_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
@@ -7314,11 +7315,15 @@ def _qwen4_exp_fused_gate_decode_key(
 
 
 def _qwen4_exp_selected_down_decode_variant(
-    *, backend: str, quant: str, rows: int, in_features: int,
+    *, backend: str, quant: str, rows: int, selected_rows: int, in_features: int,
     out_features: int, experts: int, published: frozenset[str],
 ) -> str:
-    """Keep each output's reduction order while sharing input reads across eight columns."""
+    """Select the exact singleton down projection for this geometry."""
     if (rows, in_features, out_features, experts) == (1, 512, 2048, 256) and quant in published:
+        if selected_rows == 8:
+            key = KernelKey(backend, "linear", quant, DOWN_K512_DECODE_BLOCK_VARIANT)
+            if is_registered(key):
+                return key.variant
         key = KernelKey(backend, "linear", quant, "selected_pack8_gemv_bf16_bf16_out")
         if is_registered(key):
             return key.variant
@@ -8746,8 +8751,8 @@ def run_qwen4_exp_moe(
                     scratch.expert_down.ptr, compact, compact, ffn, hidden,
                     variant=_qwen4_exp_selected_down_decode_variant(
                         backend=backend, quant=down_weight.spec.quant_key, rows=rows,
-                        in_features=ffn, out_features=hidden, experts=experts,
-                        published=selected_down_decode_pack8,
+                        selected_rows=compact, in_features=ffn, out_features=hidden,
+                        experts=experts, published=selected_down_decode_pack8,
                     ),
                 )
             if rows == 1:

@@ -2006,7 +2006,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
         gguf_q5_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
         gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
+        DOWN_K512_DECODE_BLOCK_VARIANT,
         Q5_GATE_DECODE_BLOCK_VARIANT,
+        gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out,
+        gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out,
         gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out,
         gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out,
         gguf_q6_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
@@ -2071,6 +2074,14 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
                             f"selected_grouped_k512_{tile}_gemv_bf16_bf16_out")
             if replace or not is_registered(key):
                 register(key, launch, replace=replace)
+
+    for quant, launch in (
+        ("gguf_q5_k", gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out),
+        ("gguf_q6_k", gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out),
+    ):
+        key = KernelKey(_capability("BACKEND"), "linear", quant, DOWN_K512_DECODE_BLOCK_VARIANT)
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
 
     gate_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q5_k",
                          "selected_k2048_dpp_decode_bf16_bf16_out")

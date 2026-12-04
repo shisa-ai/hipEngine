@@ -2,6 +2,7 @@
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing BF16 projection weights across eight prompt rows raised matched 4K prefill from 427.7–428.1 to 432.1–432.9 tok/s (+0.9–1.2%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-bf16-rowtile.json).
 
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q5_K/Q6_K expert down raised matched 4K/128 decode from 37.88–38.30 to 39.40–39.47 tok/s (+3.1–4.0%), with unchanged greedy outputs. [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-down-k512-block.json).
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q5_K gate/up raised matched 4K/128 decode from 35.18–35.33 to 37.94–38.28 tok/s (+7.4–8.8%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q5k-gate-block.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q4_K gate/up raised matched 4K/128 decode from 32.44–32.45 to 35.16–35.31 tok/s. [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q4k-gate-decode.json).

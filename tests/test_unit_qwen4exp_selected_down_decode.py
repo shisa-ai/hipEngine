@@ -20,23 +20,25 @@ from tests.test_unit_qwen4exp_batch_runner import _fake_runner, _install_step_fa
 
 PARENT = "selected_gemv_bf16_bf16_out"
 PACK8 = "selected_pack8_gemv_bf16_bf16_out"
+BLOCK = "selected_k512_block_t32_decode_bf16_bf16_out"
 QUANTS = frozenset({"gguf_q5_k", "gguf_q6_k"})
 
 
 @pytest.mark.parametrize("quant", sorted(QUANTS))
 @pytest.mark.parametrize("overrides", [
-    {}, {"rows": 2}, {"in_features": 768}, {"out_features": 2560},
+    {}, {"rows": 2}, {"selected_rows": 4}, {"in_features": 768}, {"out_features": 2560},
     {"experts": 512}, {"published": frozenset()},
 ])
 def test_selected_pack8_decode_scope(monkeypatch, quant, overrides):
     registered = []
     monkeypatch.setattr(runner, "is_registered", lambda key: registered.append(key) or True)
-    args = dict(backend="test", quant=quant, rows=1, in_features=512,
-                out_features=2048, experts=256, published=QUANTS)
-    assert runner._qwen4_exp_selected_down_decode_variant(**(args | overrides)) == (
-        PARENT if overrides else PACK8
-    )
-    assert bool(registered) is not bool(overrides)
+    args = dict(backend="test", quant=quant, rows=1, selected_rows=8,
+                in_features=512, out_features=2048, experts=256, published=QUANTS)
+    expected = PACK8 if "selected_rows" in overrides else PARENT if overrides else BLOCK
+    assert runner._qwen4_exp_selected_down_decode_variant(**(args | overrides)) == expected
+    assert bool(registered) == (expected != PARENT)
+    monkeypatch.setattr(runner, "is_registered", lambda key: key.variant == PACK8)
+    assert runner._qwen4_exp_selected_down_decode_variant(**args) == PACK8
     monkeypatch.setattr(runner, "is_registered", lambda key: False)
     assert runner._qwen4_exp_selected_down_decode_variant(**args) == PARENT
 
@@ -134,4 +136,4 @@ def test_qwen4_profile_publishes_to_existing_and_serving_runners():
         rows = [r for r in resolved.manifest["selections"]
                 if r["scope"].startswith("qwen4exp_c1_routed_down_pack8_")]
         assert {r["registry_quant"] for r in rows} == expected
-        assert all(r["selected_variant"] == PACK8 and r["strict_fallback_variant"] == PARENT for r in rows)
+        assert all(r["selected_variant"] == BLOCK and r["strict_fallback_variant"] == PACK8 for r in rows)

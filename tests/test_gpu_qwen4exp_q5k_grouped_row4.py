@@ -80,6 +80,51 @@ def test_fixed_k2048_gate_decode_matches_generic_and_cpu():
             free(device, runtime=rt)
 
 
+@pytest.mark.skipif(not _hip_available(), reason="HIP unavailable")
+@pytest.mark.parametrize("q", [5, 6])
+def test_fixed_k512_down_decode_matches_pack8_and_cpu(q):
+    k, n = 512, 2048
+    if q == 5:
+        raw = make_weights(2, n, k)
+    else:
+        raw = make_q6_k_weight(2 * n, k).reshape(2, n, -1)
+    x = bf16(np.random.default_rng(512).normal(0, 0.2, (8, k)))
+    selected = np.array([1, 0, 0, 1, 0, 1, -1, 256], dtype=np.int64)
+    sentinel = np.full((8, n), 0x7FC1, np.uint16)
+    rt = get_hip_runtime()
+    library = gemv.build_gguf_k_gemv(load=True)
+    allocations = []
+
+    def upload(host):
+        device = malloc(host.nbytes, runtime=rt)
+        allocations.append(device)
+        copy_host_to_device(device, host_array_ptr(host), runtime=rt)
+        return device
+
+    try:
+        dx, ds, dw = map(upload, (x, selected, raw))
+        outputs = []
+        for variant in ("selected_pack8_gemv_bf16_bf16_out", gemv.DOWN_K512_DECODE_BLOCK_VARIANT):
+            launch = getattr(gemv, f"gguf_q{q}_k_{variant}")
+            dy = upload(sentinel)
+            launch(dx.ptr, ds.ptr, dw.ptr, dy.ptr, 8, 8, 256, k, n, library=library, runtime=rt)
+            output = np.empty_like(sentinel)
+            copy_device_to_host(host_array_ptr(output), dy, runtime=rt)
+            outputs.append(output)
+        np.testing.assert_array_equal(outputs[1], outputs[0])
+        np.testing.assert_array_equal(outputs[1][6:], sentinel[6:])
+        qtype = GGMLQuantizationType.Q5_K if q == 5 else GGMLQuantizationType.Q6_K
+        weights = [dequantize_gguf_data(matrix, qtype).astype(np.float64) for matrix in raw]
+        expected = np.stack([weights[expert] @ f32(x[i]) for i, expert in enumerate(selected[:6])])
+        actual = f32(outputs[1][:6])
+        np.testing.assert_allclose(actual, expected, rtol=0.005, atol=0.005)
+        np.testing.assert_array_equal(actual.argmax(axis=-1), expected.argmax(axis=-1))
+    finally:
+        rt.device_synchronize()
+        for device in reversed(allocations):
+            free(device, runtime=rt)
+
+
 def test_grouped_row4_registry_keeps_strict_parent():
     from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
     from hipengine.kernels.registry import resolve

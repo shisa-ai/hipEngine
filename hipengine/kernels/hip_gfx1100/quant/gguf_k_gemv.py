@@ -796,6 +796,13 @@ gguf_q5_k_selected_gemv_bf16_bf16_out = _make_selected_wrapper("gguf_q5_k", _sym
 gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out = _make_selected_wrapper(
     "gguf_q5_k", _symbol("gguf_q5_k", "selected_k2048_dpp_decode_bf16_bf16_out"),
 )
+DOWN_K512_DECODE_BLOCK_VARIANT = "selected_k512_block_t32_decode_bf16_bf16_out"
+gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out = _make_selected_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", DOWN_K512_DECODE_BLOCK_VARIANT),
+)
+gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out = _make_selected_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", DOWN_K512_DECODE_BLOCK_VARIANT),
+)
 Q5_GATE_DECODE_BLOCK_VARIANT = "selected_k2048_block_t32_decode_bf16_bf16_out"
 gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out = _make_selected_wrapper(
     "gguf_q5_k", _symbol("gguf_q5_k", Q5_GATE_DECODE_BLOCK_VARIANT),

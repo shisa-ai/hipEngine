@@ -8,10 +8,10 @@ Last updated: **2026-12-04 UTC**
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| hipEngine | 455.6 | 38.42–38.58 |
+| hipEngine | 455.9–456.8 | 39.40–39.47 |
 | llama.cpp HIP | 1,273.7 | 41.6 |
 
-[hipEngine](results/2026-12-04-gfx1151-qwen4-qsa-quad16.json) · [llama.cpp](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json)
+[hipEngine](results/2026-12-04-gfx1151-qwen4-down-k512-block.json) · [llama.cpp](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json)
 
 ## Hy4 Flash Q4_K_M — ZBook
 

@@ -18,6 +18,7 @@ from hipengine.execution_profiles import (
 )
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import DENSE_BF16_K2048_ROWTILE8_VARIANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    DOWN_K512_DECODE_BLOCK_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q8_FIXED_PREFILL_VARIANT,
     Q8_GROUP4_PREFILL_VARIANT,
@@ -637,9 +638,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-expert-down-dpp.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + tuple(
-        _selection("linear", f"{_SELECTED_DOWN_DECODE_SCOPE}_{quant}", _SELECTED_DOWN_DECODE_PACK8,
-                   "selected_gemv_bf16_bf16_out", quant,
-                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-selected-down-decode.json")
+        _selection("linear", f"{_SELECTED_DOWN_DECODE_SCOPE}_{quant}", DOWN_K512_DECODE_BLOCK_VARIANT,
+                   _SELECTED_DOWN_DECODE_PACK8, quant,
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-down-k512-block.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
         _selection("qsa_sparse_attention", _QSA_PREFILL_QUAD16_SCOPE,
@@ -1879,7 +1880,7 @@ def _bind(
     generator.selected_down_decode_pack8 = frozenset(
         row["registry_quant"] for row in resolved.manifest["selections"]
         if row["scope"].startswith(_SELECTED_DOWN_DECODE_SCOPE + "_")
-        and row["selected_variant"] == _SELECTED_DOWN_DECODE_PACK8
+        and row["selected_variant"] in (_SELECTED_DOWN_DECODE_PACK8, DOWN_K512_DECODE_BLOCK_VARIANT)
     )
     generator.q8_down_row4_prefill = q8_down_row4_prefill
     generator.q8_down_bundle_prefill = q8_down_bundle_prefill
