@@ -20,6 +20,8 @@ The [exact Q6_K output head](results/2026-12-04-gfx1151-qwen4-q6-head.json) rais
 
 [Register-state gated delta-net](results/2026-12-04-gfx1151-qwen4-gdn-register.json) raised matched 4K runner prefill from **239.3 to 283.9 tok/s**. Public 4K/17 request time fell from **17.88 to 15.17 s**, with identical greedy output.
 
+[Q4_K expert gate/up with rounding repair](results/2026-12-04-gfx1151-qwen4-q4-repair.json) raised matched 4K runner prefill from **283.9 to 340.9 tok/s**. Public 4K/17 request time fell from **15.11 to 12.80 s**, with identical greedy output.
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.

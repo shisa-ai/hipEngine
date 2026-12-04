@@ -580,6 +580,10 @@ _QSA_PREFILL_SCOPE = "prefill_h256_page256_sparse_rows_ge16"
 _QSA_PREFILL_PAGE256 = "strict_h256_page256_wave_rows_spans"
 _QWEN4_35B_QSA_PREFILL_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-prefill.json"
 _QWEN4_35B_REPAIR_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-integer-prefill.json"
+_Q4K_REPAIR_SCOPE = "prefill_qwen4_q4k_gate_up_exact_repair"
+_Q4K_IU8 = "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+_Q4K_REPAIR_FALLBACK = "selected_dual_grouped_rowbatch8_out4_expertgrid64_bf16_bf16_out"
+_QWEN4_35B_Q4_REPAIR_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-q4-repair.json"
 _Q5K_REPAIR_SCOPE = "prefill_rows_ge2_q5k_gate_up_exact_repair"
 _Q5K_IU8 = "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
 _Q8_RAW_PREFILL_SCOPE = "prefill_policy_qwen4exp_raw_q8_shapes"
@@ -624,6 +628,11 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         _selection("linear", _Q8_CHECKED_SCOPE, _Q8_CHECKED_VARIANT,
                    "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out", "gguf_q8_0",
                    evidence=_QWEN4_35B_Q8_SCHEDULE_EVIDENCE),
+        _selection("moe_linear", _Q4K_REPAIR_SCOPE, _Q4K_IU8, _Q4K_REPAIR_FALLBACK,
+                   "gguf_q4_k", evidence=_QWEN4_35B_Q4_REPAIR_EVIDENCE),
+        _selection("moe_linear", _Q4K_REPAIR_SCOPE + "_epilogue",
+                   "selected_dual_sparse_exact_repair_bf16", _Q4K_REPAIR_FALLBACK,
+                   "gguf_q4_k", evidence=_QWEN4_35B_Q4_REPAIR_EVIDENCE),
         _selection("moe_linear", _Q5K_REPAIR_SCOPE, _Q5K_IU8, _GROUPED_ROW4,
                    "gguf_q5_k", evidence=_QWEN4_35B_REPAIR_EVIDENCE),
         _selection("moe_linear", _Q5K_REPAIR_SCOPE + "_epilogue",
@@ -1242,24 +1251,26 @@ def _gdn_colwarps_prefill_enabled(
     return True
 
 
-def _publish_q4_planes(generator: Any) -> None:
-    """Capture the existing process-selected plane count for this binding."""
+def _publish_q4_planes(generator: Any, *, fixed: int | None = None) -> None:
+    """Publish the qualified plane count, or keep the historical binding."""
     from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q4_iu8_planes
-    planes = _qwen4_exp_q4_iu8_planes(
-        os.environ.get('HIPENGINE_QWEN4_EXP_Q4_IU8_PLANES', '3'))
+    env = 'HIPENGINE_QWEN4_EXP_Q4_IU8_PLANES'
+    if fixed is not None:
+        _record_owner_transport(generator, env, str(fixed))
+    planes = _qwen4_exp_q4_iu8_planes(fixed if fixed is not None else os.environ.get(env, '3'))
     generator.q4_iu8_planes = planes
     runner = getattr(generator, 'runner', None)
     if runner is not None:
         runner.q4_iu8_planes = planes
 
 
-def _publish_q4_risk_mult(generator: Any) -> None:
-    """Publish the existing 1.0 multiplier for both profile binders."""
-    _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_Q4_IU8_RISK_MULT', '1.0')
-    generator.q4_iu8_risk_mult = 1.0
+def _publish_q4_risk_mult(generator: Any, multiplier: float = 1.0) -> None:
+    """Publish the repair multiplier without changing ambient input."""
+    _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_Q4_IU8_RISK_MULT', str(multiplier))
+    generator.q4_iu8_risk_mult = multiplier
     runner = getattr(generator, 'runner', None)
     if runner is not None:
-        runner.q4_iu8_risk_mult = 1.0
+        runner.q4_iu8_risk_mult = multiplier
 
 
 def _publish_q4_layers(generator: Any, *, production: bool) -> None:
@@ -1868,11 +1879,15 @@ def _bind(
             generator, False, q4_dp4a_decode_layers)
         _publish_production_moe_prefill(generator, False)
         _publish_q8_mmq_prefill(generator, False)
-    _publish_q4_planes(generator)
-    _publish_q4_risk_mult(generator)
+    qwen4_q4_repair = any(
+        row["scope"] == _Q4K_REPAIR_SCOPE and row["selected_variant"] == _Q4K_IU8
+        for row in resolved.manifest["selections"]
+    )
+    _publish_q4_planes(generator, fixed=3 if qwen4_q4_repair else None)
+    _publish_q4_risk_mult(generator, 4.0 if qwen4_q4_repair else 1.0)
     _publish_q4_layers(generator, production=production)
     _publish_q4_prefill(generator, production=production, quant=resolved.manifest.get('quant'))
-    _publish_q4_iu8(generator, production)
+    _publish_q4_iu8(generator, production or qwen4_q4_repair)
     _publish_q51_iu8(generator, production)
     _publish_q5k_iu8(generator, production or any(
         row["scope"] == _Q5K_REPAIR_SCOPE and row["selected_variant"] == _Q5K_IU8

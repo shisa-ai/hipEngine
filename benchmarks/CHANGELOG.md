@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: three-plane Q4_K gate/up with rounding repair raised matched 4K runner prefill from 283.9 to 340.9 tok/s (+20.1%), with bit-identical logits. [Timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q4-repair.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: register-state gated delta-net raised matched 4K runner prefill from 239.3 to 283.9 tok/s (+18.7%), with bit-identical logits through 12 decode steps. [Timings, parity, and dispatch evidence](results/2026-12-04-gfx1151-qwen4-gdn-register.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exact dense Q8 tiling and gated residual reduction raised 4K runner prefill from 207.6 to 239.5 tok/s (+15.4%). [Matched runner, API and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q8-schedule.json).
