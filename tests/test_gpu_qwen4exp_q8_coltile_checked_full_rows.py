@@ -261,6 +261,38 @@ def test_fixed_q8_rejects_incomplete_or_unsupported_shapes(rows, k, n):
             1, 2, 3, rows, k, n, runtime=object())
 
 
+@pytest.mark.parametrize('rows', [2048, 3104, 3080, 3088, 3096, 4096])
+def test_group4_q8_matches_checked_tile_and_cpu(rows):
+    runtime = get_hip_runtime()
+    k, n = 2048, 8192
+    x, raw = _make_operands(rows, k, n, seed=641, kind='mixed_scale')
+    allocations = []
+    try:
+        actual = _run(q8.gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out,
+                      x, raw, rows, k, n, runtime, allocations)
+        parent = _run(q8.gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
+                      x, raw, rows, k, n, runtime, allocations)
+        np.testing.assert_array_equal(actual.view('u4'), parent.view('u4'))
+        sample = np.linspace(0, rows - 1, 17, dtype=int)
+        expected = x[sample] @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
+        actual = actual[sample]
+        p, q = expected.astype(np.float64), actual.astype(np.float64)
+        p -= np.logaddexp.reduce(p, axis=1, keepdims=True)
+        q -= np.logaddexp.reduce(q, axis=1, keepdims=True)
+        assert np.max(np.sum(np.exp(p) * (p - q), axis=1)) <= 0.05
+        assert np.mean(expected.argmax(-1) == actual.argmax(-1)) >= 0.9
+    finally:
+        for ptr in reversed(allocations):
+            free(ptr, runtime=runtime)
+
+
+@pytest.mark.parametrize('rows,k,n', [(2040, 2048, 8192), (3092, 2048, 8192), (4096, 2048, 4096), (4104, 2048, 8192)])
+def test_group4_q8_rejects_out_of_scope_shapes(rows, k, n):
+    with pytest.raises(ValueError, match='grouped Q8'):
+        q8.gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out(
+            1, 2, 3, rows, k, n, runtime=object())
+
+
 def test_sibling_is_bit_exact_to_the_wave_scale_grandparent() -> None:
     runtime = get_hip_runtime()
     rows, k, n = 512, 2560, 6144

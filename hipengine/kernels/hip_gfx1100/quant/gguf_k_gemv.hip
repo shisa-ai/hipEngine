@@ -811,7 +811,8 @@ template <
     int COL_TILE,
     int ROW_BATCH, bool WAVE_SCALE = false,
     bool DPP_REDUCTION = false, typename index_t = int64_t,
-    bool FULL_ROWS = false, int K = 0, int N = 0, int PAIR_UNROLL = 1>
+    bool FULL_ROWS = false, int K = 0, int N = 0, int PAIR_UNROLL = 1,
+    bool GROUP4 = false>
 __launch_bounds__(128, 2)
 __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
     const scalar_t* __restrict__ x,
@@ -825,8 +826,28 @@ __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
   static_assert(
       COL_TILE * ROW_BATCH == 32 || COL_TILE * ROW_BATCH == 64,
       "exact coltile screens require 32 or 64 accumulators");
-  const int out_col_base = static_cast<int>(blockIdx.x) * COL_TILE;
-  const int row_base = static_cast<int>(blockIdx.y) * ROW_BATCH;
+  unsigned col_tile = blockIdx.x;
+  unsigned row_tile = blockIdx.y;
+  if constexpr (GROUP4) {
+    // Four adjacent row tiles share one column tile's weights. The last
+    // band uses its actual height so every output tile is visited once.
+    static_assert(FULL_ROWS && COL_TILE == 8 && ROW_BATCH == 8);
+    constexpr unsigned col_tiles = 8192 / COL_TILE;
+    constexpr unsigned band_tiles = 4 * col_tiles;
+    const unsigned id = blockIdx.x + blockIdx.y * col_tiles;
+    const unsigned first = (id / band_tiles) * 4;
+    const unsigned within = id % band_tiles;
+    const unsigned remaining = rows / ROW_BATCH - first;
+    if (remaining >= 4) {
+      col_tile = within / 4;
+      row_tile = first + within % 4;
+    } else {
+      col_tile = within / remaining;
+      row_tile = first + within % remaining;
+    }
+  }
+  const int out_col_base = static_cast<int>(col_tile) * COL_TILE;
+  const int row_base = static_cast<int>(row_tile) * ROW_BATCH;
   const int tid = threadIdx.x;
   // ``FULL_ROWS`` admits only complete row groups inside complete bounds,
   // so the column tile and the row batch are both whole and the generic
@@ -6273,6 +6294,20 @@ extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_
         float, float, 8, 8, 8, true, true, int, true, 4096, 2048, 2>),
         grid, dim3(128), 0, stream, x, qweight, out, rows, in_features, out_features);
   }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out(
+    const float* x, const uint8_t* qweight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !qweight || !out || rows < 2048 || rows > 4096 || rows % 8 ||
+      in_features != 2048 || out_features != 8192 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(8192 / 8, static_cast<unsigned int>(rows / 8));
+  hipLaunchKernelGGL((gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<
+      float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, true>),
+      grid, dim3(128), 0, stream, x, qweight, out, rows, in_features, out_features);
   return static_cast<int>(hipGetLastError());
 }
 

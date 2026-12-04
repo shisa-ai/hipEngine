@@ -29,10 +29,12 @@ from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import register_dense_gemv_kernels
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q8_FIXED_PREFILL_VARIANT,
+    Q8_GROUP4_PREFILL_VARIANT,
     gguf_q8_0_dual_gemv_bf16_bf16_out,
     q8_0_coltile_checked_int32_admissible,
     q8_0_coltile_dpp_checked_full_rows_qualified,
     q8_0_fixed_prefill_admissible,
+    q8_0_group4_prefill_admissible,
     register_gguf_k_gemv_kernels,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
@@ -1319,13 +1321,15 @@ _RAW_K_PREFILL_VARIANTS = frozenset(
         "coltile8_wave_scale",
         "coltile8_wave_scale_checked",
         "coltile8_wave_scale_fixed",
+        "coltile8_wave_scale_fixed_group4",
         "coltile8x8",
         "coltile16",
         "coltile16x4",
         "coltile32",
     }
 )
-_RAW_K_CHECKED_VARIANTS = frozenset({"coltile8_wave_scale_checked", "coltile8_wave_scale_fixed"})
+_RAW_K_FIXED_VARIANTS = frozenset({"coltile8_wave_scale_fixed", "coltile8_wave_scale_fixed_group4"})
+_RAW_K_CHECKED_VARIANTS = _RAW_K_FIXED_VARIANTS | {"coltile8_wave_scale_checked"}
 _RAW_K_WAVE_SCALE_VARIANTS = _RAW_K_CHECKED_VARIANTS | {"coltile8_wave_scale"}
 _QWEN4_CHECKED_Q8_SHAPES = frozenset({
     (2048, 8192), (2048, 4096), (4096, 2048),
@@ -4450,9 +4454,9 @@ def _raw_k_coltile_pipelined_dispatch(
     Every other shape keeps the plain DPP leaf, which stays the owner of decode
     rows, prefill tails and all unqualified Q8_0 dense geometry.
 
-    The Qwen4-35B fixed policy first tries the fixed-K/N eight-row leaf on
-    its supported shapes. All rewrites are ``is_registered``-guarded: fixed
-    -> checked full-rows -> DPP -> pipelined -> wave-scale -> unscaled.
+    The Qwen4-35B policy tries the fixed-K/N or grouped-order eight-row leaf
+    on their respective supported shapes, then the same checked full-row
+    fallback. All rewrites are ``is_registered``-guarded.
     """
     if dispatch.abi != "raw" or dispatch.key.variant != "coltile8_rowbatch4_wave_scale_f32_f32_out":
         return dispatch
@@ -4462,7 +4466,10 @@ def _raw_k_coltile_pipelined_dispatch(
         policy = raw_k_prefill_variant()
         if (policy in _RAW_K_CHECKED_VARIANTS and 512 <= rows <= 4096
                 and (in_features, out_features) in _QWEN4_CHECKED_Q8_SHAPES):
-            if (policy == "coltile8_wave_scale_fixed"
+            if (policy == "coltile8_wave_scale_fixed_group4"
+                    and q8_0_group4_prefill_admissible(rows, in_features, out_features)):
+                preferred.append(Q8_GROUP4_PREFILL_VARIANT)
+            if (policy in _RAW_K_FIXED_VARIANTS
                     and q8_0_fixed_prefill_admissible(rows, in_features, out_features)):
                 preferred.append(Q8_FIXED_PREFILL_VARIANT)
             for batch in (8, 4):

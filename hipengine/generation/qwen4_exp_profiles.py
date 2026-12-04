@@ -16,7 +16,10 @@ from hipengine.execution_profiles import (
     registered_runtime_profile_keys,
     resolve_runtime_profile,
 )
-from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import Q8_FIXED_PREFILL_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    Q8_FIXED_PREFILL_VARIANT,
+    Q8_GROUP4_PREFILL_VARIANT,
+)
 from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
 from hipengine.loading.qwen4_exp_gguf import QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B
 
@@ -593,6 +596,7 @@ _Q8_RAW_PREFILL_SCOPE = "prefill_policy_qwen4exp_raw_q8_shapes"
 _Q8_WAVE_SCALE = "coltile8_rowbatch4_wave_scale_f32_f32_out"
 _Q8_CHECKED_SCOPE = "prefill_qwen4_35b_dense_q8_complete_tiles"
 _Q8_FIXED_SCOPE = "prefill_qwen4_35b_dense_q8_k512_or_k4096_n2048"
+_Q8_GROUP4_SCOPE = "prefill_qwen4_35b_large_dense_q8_k2048_n8192"
 _Q8_CHECKED_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
 _QWEN4_35B_Q8_SCHEDULE_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-q8-schedule.json"
 _ORDERED_SCOPE = "qwen4exp_c1_h256_indexed_sparse_decode"
@@ -643,6 +647,8 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    evidence=_QWEN4_35B_Q8_SCHEDULE_EVIDENCE),
         _selection("linear", _Q8_FIXED_SCOPE, Q8_FIXED_PREFILL_VARIANT, _Q8_CHECKED_VARIANT,
                    "gguf_q8_0", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q8-fixed.json"),
+        _selection("linear", _Q8_GROUP4_SCOPE, Q8_GROUP4_PREFILL_VARIANT, _Q8_CHECKED_VARIANT,
+                   "gguf_q8_0", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q8-group4.json"),
         _selection("moe_linear", _Q4K_REPAIR_SCOPE, _Q4K_IU8, _Q4K_REPAIR_FALLBACK,
                    "gguf_q4_k", evidence=_QWEN4_35B_Q4_REPAIR_EVIDENCE),
         _selection("moe_linear", _Q4K_REPAIR_SCOPE + "_epilogue",
@@ -1819,10 +1825,15 @@ def _bind(
         row["scope"] == _Q8_FIXED_SCOPE and row["selected_variant"] == Q8_FIXED_PREFILL_VARIANT
         for row in resolved.manifest["selections"]
     )
+    group4_q8 = any(
+        row["scope"] == _Q8_GROUP4_SCOPE and row["selected_variant"] == Q8_GROUP4_PREFILL_VARIANT
+        for row in resolved.manifest["selections"]
+    )
     if checked_q8:
-        generator.raw_prefill_policy = RawPrefillPolicy(
-            variant="coltile8_wave_scale_fixed" if fixed_q8 else "coltile8_wave_scale_checked"
-        )
+        variant = "coltile8_wave_scale_checked"
+        if fixed_q8:
+            variant = "coltile8_wave_scale_fixed_group4" if group4_q8 else "coltile8_wave_scale_fixed"
+        generator.raw_prefill_policy = RawPrefillPolicy(variant=variant)
     else:
         generator.raw_prefill_policy = RawPrefillPolicy()
     generator.expert_grid_policy = ExpertGridPolicy()

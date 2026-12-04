@@ -2049,6 +2049,28 @@ def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out
     )
 
 
+Q8_GROUP4_PREFILL_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out"
+
+
+def q8_0_group4_prefill_admissible(rows: int, k: int, n: int) -> bool:
+    return 2048 <= rows <= 4096 and rows % 8 == 0 and k == 2048 and n == 8192
+
+
+def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Group workgroups over four row tiles without changing their arithmetic."""
+    if not q8_0_group4_prefill_admissible(rows, in_features, out_features) or threads != 128:
+        raise ValueError("grouped Q8 requires K=2048, N=8192, complete 8-row tiles in 2048–4096 rows and 128 threads")
+    _launch(
+        "gguf_q8_0", _symbol("gguf_q8_0", f"gemv_{Q8_GROUP4_PREFILL_VARIANT}"),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
 gguf_q8_0_iu8_wmma_prefill_f32_f32_t = _make_wrapper(
     "gguf_q8_0",
     "hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32_t",
