@@ -5430,13 +5430,17 @@ def _qwen4_exp_q51_fold128_key(
 
 def _qwen4_exp_k_grouped_down_key(
     *, backend: str, quant: str, rows: int, in_features: int,
-    map_ready: bool, published: bool,
+    out_features: int, experts: int, map_ready: bool, published: bool,
 ) -> KernelKey | None:
     """Reuse a live expert map for exact Q5_K/Q6_K down projection."""
     if not published or not map_ready or rows < 64 or in_features % 256:
         return None
     if quant not in {"gguf_q5_k", "gguf_q6_k"}:
         return None
+    if (in_features, out_features, experts) == (512, 2048, 256):
+        key = KernelKey(backend, "linear", quant, "selected_grouped_k512_reuse_gemv_bf16_bf16_out")
+        if is_registered(key):
+            return key
     key = KernelKey(backend, "linear", quant, "selected_grouped_row4_gemv_bf16_bf16_out")
     return key if is_registered(key) else None
 
@@ -8387,7 +8391,7 @@ def run_qwen4_exp_moe(
                 )
         elif (grouped_down_key := _qwen4_exp_k_grouped_down_key(
             backend=backend, quant=down_quant, rows=rows, in_features=ffn,
-            map_ready=True, published=q5k_row4_prefill,
+            out_features=hidden, experts=experts, map_ready=True, published=q5k_row4_prefill,
         )) is not None:
             resolve(
                 backend=grouped_down_key.backend, layer=grouped_down_key.layer,
@@ -8634,7 +8638,8 @@ def run_qwen4_exp_moe(
         else:
             mapped_key = _qwen4_exp_k_grouped_down_key(
                 backend=backend, quant=down_weight.spec.quant_key, rows=rows,
-                in_features=ffn, map_ready=mapped_gate_up_ready, published=q5k_row4_prefill,
+                in_features=ffn, out_features=hidden, experts=experts,
+                map_ready=mapped_gate_up_ready, published=q5k_row4_prefill,
             ) or _qwen4_exp_mapped_down_key(
                 backend=backend,quant=down_weight.spec.quant_key,rows=rows,
                 map_ready=mapped_gate_up_ready,published=q8_mapped_down)

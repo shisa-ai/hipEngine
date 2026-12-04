@@ -625,6 +625,16 @@ gguf_q5_k_selected_grouped_row4_gemv_bf16_bf16_out = _make_selected_grouped_wrap
 gguf_q6_k_selected_grouped_row4_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
     "gguf_q6_k", _symbol("gguf_q6_k", "selected_grouped_row4_gemv_bf16_bf16_out")
 )
+gguf_q5_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", "selected_grouped_k512_reuse_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+gguf_q6_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", "selected_grouped_k512_reuse_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+
+
 def gguf_q8_0_head_pairrows_f32(
     x_ptr: int, qweight_ptr: int, out_ptr: int, tokens: int, heads: int,
     in_features: int, out_features: int, *, stream: int = 0,
@@ -2052,6 +2062,7 @@ _WRAPPERS = {
         "wave32x2_swar_pair_fixed_meta_gemv_decode_bf16_bf16_out": gguf_q5_k_wave32x2_swar_pair_fixed_meta_gemv_decode_bf16_bf16_out,
         "selected_gemv_bf16_bf16_out": gguf_q5_k_selected_gemv_bf16_bf16_out,
         "selected_grouped_row4_gemv_bf16_bf16_out": gguf_q5_k_selected_grouped_row4_gemv_bf16_bf16_out,
+        "selected_grouped_k512_reuse_gemv_bf16_bf16_out": gguf_q5_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out,
         "selected_silu_gemv_bf16_bf16_out": gguf_q5_k_selected_silu_gemv_bf16_bf16_out,
         "selected_pack8_gemv_bf16_bf16_out": gguf_q5_k_selected_pack8_gemv_bf16_bf16_out,
         "selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out": gguf_q5_k_selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out,
@@ -2088,6 +2099,7 @@ _WRAPPERS = {
         "standalone_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out": gguf_q6_k_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out,
         "selected_gemv_bf16_bf16_out": gguf_q6_k_selected_gemv_bf16_bf16_out,
         "selected_grouped_row4_gemv_bf16_bf16_out": gguf_q6_k_selected_grouped_row4_gemv_bf16_bf16_out,
+        "selected_grouped_k512_reuse_gemv_bf16_bf16_out": gguf_q6_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out,
         "selected_silu_gemv_bf16_bf16_out": gguf_q6_k_selected_silu_gemv_bf16_bf16_out,
         "selected_pack8_gemv_bf16_bf16_out": gguf_q6_k_selected_pack8_gemv_bf16_bf16_out,
         "selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out": gguf_q6_k_selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out,

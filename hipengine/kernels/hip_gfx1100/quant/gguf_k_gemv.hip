@@ -1812,6 +1812,64 @@ __global__ void gguf_k_selected_grouped_row4_bf16_kernel(
   }
 }
 
+// K512 down projection: keep the four weights owned by each thread across
+// row groups and batch the wave publications without changing either sum order.
+template <int qtype, int tile_rows, bool mapped>
+__launch_bounds__(128, 4)
+__global__ void gguf_k_selected_grouped_k512_reuse_kernel(
+    const uint16_t* __restrict__ x,
+    const int64_t* __restrict__ expert_start,
+    const int64_t* __restrict__ lane_to_row,
+    const uint8_t* __restrict__ weights,
+    uint16_t* __restrict__ output, int rows, int out_features) {
+  const int col = blockIdx.x;
+  const int expert = blockIdx.y;
+  const int begin = static_cast<int>(expert_start[expert]);
+  const int end = static_cast<int>(expert_start[expert + 1]);
+  if (begin < 0 || begin >= end || end > rows) return;
+  const int tid = threadIdx.x;
+  constexpr int k = 512;
+  constexpr int bytes = 2 * (qtype == 6 ? Q6_K_BLOCK_BYTES : Q5_K_BLOCK_BYTES);
+  const uint8_t* w = weights + (static_cast<int64_t>(expert) * out_features + col) * bytes;
+  float val[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int at = tid + 128 * i;
+    val[i] = qtype == 6 ? q6_k_weight(w, at) : q5_k_weight(w, at);
+  }
+  __shared__ float sums[tile_rows][4];
+  for (int base = begin; base < end; base += tile_rows) {
+    float acc[tile_rows] = {};
+#pragma unroll
+    for (int r = 0; r < tile_rows; ++r) {
+      const int row = base + r < end
+          ? (mapped ? static_cast<int>(lane_to_row[base + r]) : base + r) : -1;
+      if (row >= 0 && row < rows) {
+        const uint16_t* src = x + static_cast<int64_t>(row) * k + tid;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[r] += scalar_to_float<uint16_t>(src[128 * i]) * val[i];
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < tile_rows; ++r) {
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) acc[r] += __shfl_down(acc[r], offset);
+      if ((tid & 31) == 0) sums[r][tid >> 5] = acc[r];
+    }
+    __syncthreads();
+    if (tid < tile_rows && base + tid < end) {
+      const int row = mapped ? static_cast<int>(lane_to_row[base + tid]) : base + tid;
+      if (row >= 0 && row < rows) {
+        float total = 0.0f;
+#pragma unroll
+        for (int wave = 0; wave < 4; ++wave) total += sums[tid][wave];
+        store_output<uint16_t>(output, static_cast<int64_t>(row) * out_features + col, total);
+      }
+    }
+    __syncthreads();
+  }
+}
+
 template <typename scalar_t, typename out_t, int qtype>
 __launch_bounds__(256, 2)
 __global__ void gguf_k_selected_silu_prefill_out_kernel(
@@ -5814,6 +5872,55 @@ extern "C" int hipengine_gguf_##QUANT##_selected_grouped_row4_gemv_bf16_bf16_out
 DEFINE_SELECTED_GROUPED_ROW4(q5_k, 5)
 DEFINE_SELECTED_GROUPED_ROW4(q6_k, 6)
 #undef DEFINE_SELECTED_GROUPED_ROW4
+
+template <int qtype, int tile_rows>
+static void launch_k512_reuse(
+    const uint16_t* x, const int64_t* starts, const int64_t* map,
+    const uint8_t* weights, uint16_t* output, int rows, int experts,
+    int out_features, hipStream_t stream) {
+  const dim3 grid(out_features, experts);
+  if (map) {
+    gguf_k_selected_grouped_k512_reuse_kernel<qtype, tile_rows, true><<<grid, 128, 0, stream>>>(
+        x, starts, map, weights, output, rows, out_features);
+  } else {
+    gguf_k_selected_grouped_k512_reuse_kernel<qtype, tile_rows, false><<<grid, 128, 0, stream>>>(
+        x, starts, map, weights, output, rows, out_features);
+  }
+}
+
+template <int qtype>
+static int launch_gguf_k_selected_grouped_k512_reuse(
+    const uint16_t* x, const int64_t* starts, const int64_t* map,
+    const uint8_t* weights, uint16_t* output, int64_t x_rows, int64_t rows,
+    int64_t experts, int64_t in_features, int64_t out_features, int64_t threads,
+    hipStream_t stream) {
+  if (!x || !starts || !weights || !output || rows <= 0 || rows != x_rows ||
+      rows > INT32_MAX - 8 || experts <= 0 || experts > 65535 ||
+      in_features != 512 || out_features <= 0 || out_features > INT32_MAX || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (rows >= 8192) {
+    launch_k512_reuse<qtype, 8>(x, starts, map, weights, output, rows, experts, out_features, stream);
+  } else {
+    launch_k512_reuse<qtype, 4>(x, starts, map, weights, output, rows, experts, out_features, stream);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+#define DEFINE_SELECTED_GROUPED_K512_REUSE(QUANT, QTYPE)                         \
+extern "C" int hipengine_gguf_##QUANT##_selected_grouped_k512_reuse_gemv_bf16_bf16_out( \
+    const uint16_t* x, const int64_t* expert_start, const int64_t* lane_to_row,    \
+    const uint8_t* weights, uint16_t* output,                                    \
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t in_features,          \
+    int64_t out_features, int64_t threads, hipStream_t stream) {                 \
+  return launch_gguf_k_selected_grouped_k512_reuse<QTYPE>(                        \
+      x, expert_start, lane_to_row, weights, output, x_rows, rows, experts,      \
+      in_features, out_features, threads, stream);                              \
+}
+
+DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6)
+#undef DEFINE_SELECTED_GROUPED_K512_REUSE
 
 // PF-1 fork (b) T0 candidate: grouped selected down (Q8_0 only). Consumes the
 // per-expert group map (exclusive expert_start[num_experts+1] prefix plus the

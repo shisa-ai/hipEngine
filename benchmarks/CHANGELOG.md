@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: Q5_K/Q6_K expert-down weight reuse raised 4K runner prefill from 159.2 to 206.5 tok/s (+29.7%), with bit-identical logits through 12 decode steps. [Matched runner, API and dispatch evidence](results/2026-12-04-gfx1151-qwen4-expert-down-reuse.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exact Q5_K integer repair and Q8 wave scheduling raised 4K runner prefill from 126.7 to 157.4 tok/s (+24.2%), with bit-identical logits through 16 decode steps. [Matched runner, API and dispatch evidence](results/2026-12-04-gfx1151-qwen4-exact-integer-prefill.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-column FP32 Q6_K output projection raised short-context runner decode from 26.45 to 29.20 tok/s (+10.4%), with bit-identical logits. [Matched timings and public dispatch](results/2026-12-04-gfx1151-qwen4-q6-head.json).

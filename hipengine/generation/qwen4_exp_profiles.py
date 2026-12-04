@@ -607,9 +607,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         if row.scope in replacements else row
         for row in _strict_selections()
     ) + tuple(
-        _selection("linear", f"prefill_rows_ge64_exact_grouped_down_{quant}", _GROUPED_ROW4,
-                   "selected_gemv_bf16_bf16_out", quant,
-                   evidence=_QWEN4_35B_EXACT_EVIDENCE)
+        _selection("linear", f"prefill_rows_ge64_exact_grouped_down_{quant}",
+                   "selected_grouped_k512_reuse_gemv_bf16_bf16_out", _GROUPED_ROW4, quant,
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-expert-down-reuse.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
         _selection("moe_linear", _Q5K_REPAIR_SCOPE, _Q5K_IU8, _GROUPED_ROW4,

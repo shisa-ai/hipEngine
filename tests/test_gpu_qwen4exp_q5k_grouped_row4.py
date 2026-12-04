@@ -62,6 +62,7 @@ def test_grouped_row4_registry_keeps_strict_parent():
     (1, 10, 16, 256, 7, False),
     (9, 3, 8, 512, 17, False),
     (27, 1, 8, 512, 17, True),
+    (27, 1, 8, 512, 17, False),
     (64, 10, 512, 2560, 640, False),
 ])
 def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, quant):
@@ -79,6 +80,12 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
     order = np.argsort(selected, kind="stable").astype(np.int64)
     starts = np.concatenate(([0], np.cumsum(np.bincount(selected, minlength=experts)))).astype(np.int64)
     x = bf16(rng.normal(0, 0.2, (x_rows, k)))
+    if k == 512 and threads == 128 and x_rows == rows:
+        resident_reuse = getattr(
+            gemv, f"gguf_{quant}_selected_grouped_k512_reuse_gemv_bf16_bf16_out"
+        )
+    else:
+        resident_reuse = None
     if quant == "q6_k":
         base = make_q6_k_weight(n, k)
         raw = np.stack([np.roll(base, e, axis=0) for e in range(experts)])
@@ -116,6 +123,14 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
             )
             got = download(output)
             np.testing.assert_array_equal(got, expected)
+        if resident_reuse is not None:
+            for _ in range(2):
+                copy_host_to_device(output, host_array_ptr(np.full_like(got, 0x7FC1)), runtime=runtime)
+                resident_reuse(
+                    dx.ptr, dp.ptr, None if sorted_rows else dm.ptr, dw.ptr, output.ptr,
+                    x_rows, rows, experts, k, n, library=library, runtime=runtime,
+                )
+                np.testing.assert_array_equal(download(output), expected)
         # Check all columns of a small row sample against independent GGUF math.
         oracles = []
         for row in range(min(rows, 3)):
