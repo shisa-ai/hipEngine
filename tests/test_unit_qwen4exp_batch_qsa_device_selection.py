@@ -424,6 +424,12 @@ def test_all_sparse_rows_attend_from_the_index_owners_device_buffers(
     assert all(nbytes != payload for _, nbytes, _ in step_copies), (
         "the all-sparse step must not move a selection-sized payload"
     )
+    assert not step_copies, "all-sparse selection reuses the prepared query and attention positions"
+    (score_args, _) = recorder.all("qwen4_exp_qsa_score_f32")[0]
+    (topk_args, _) = recorder.one("qwen4_exp_qsa_topk_expand_rows_f32_i64")
+    assert score_args[0] == fixture.scratch.index_query.ptr
+    assert topk_args[1] == fixture.state.active.position.ptr
+    assert fixture.index.active.positions.tolist() == [SPARSE_POSITION + i for i in range(3)]
     # The staging mirrors are untouched, so a later dense step still restores.
     assert np.array_equal(fixture.selection.counts_host, counts_before)
     assert np.array_equal(fixture.selection.positions_host, positions_before)
@@ -569,6 +575,5 @@ def test_all_sparse_failure_propagates_and_dispatches_no_attention(
     # transactional: the step owner rolls the state back through its own token.
     assert len(recorder.all("qwen35_write_paged_kv_f32_batch_spans")) == 1
     assert len(recorder.all("qwen4_exp_qsa_scatter_index_key_device_position_f32")) == 2
-    # The owner was never restored to the full row set, because the failure
-    # escaped before the restore; recovery is the caller's rollback.
+    # The all-sparse path never installs a subset; recovery is still the caller's rollback.
     assert fixture.index.active.slot_ids == (0, 1)

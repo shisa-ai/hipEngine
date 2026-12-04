@@ -602,6 +602,26 @@ class Qwen4ExpBatchQsaIndexState:
 
         return self.publish(self.validate_rows(slot_ids), packed=packed)
 
+    def reuse_attention_positions_after_append(self) -> None:
+        """Refresh selection metadata for the full row set without a device copy."""
+        active = self._require_active()
+        attention = self.attention.active
+        if attention is None or active.slot_ids != attention.slot_ids:
+            raise RuntimeError("QSA index must match the full attention row set")
+        cursors = self.cursor_host[active.slots]
+        positions = cursors - 1
+        if not np.array_equal(positions, self.attention.position_host[:active.rows]):
+            raise RuntimeError("QSA index query positions do not match the appended attention rows")
+        # The append used this same device vector to write each new index key.
+        self.active = Qwen4ExpBatchQsaIndexActiveRows(
+            rows=active.rows,
+            slot_ids=active.slot_ids,
+            slots=active.slots,
+            positions=positions,
+            blocks=cursors // self.compression_ratio,
+            positions_device=attention.position,
+        )
+
     def partition_rows(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Split active rows into ``(dense, sparse)`` row-index groups.
 

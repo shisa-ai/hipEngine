@@ -464,8 +464,9 @@ def run_qwen4_exp_batch_qsa_mixed_token_mixer(
     ``selected_counts`` already hold one selection per row in this step's row
     order, at the owner's own ``output_stride``. Those device buffers go straight
     to the attention kernel -- the same device-resident selection the c1 owner
-    hands its kernel -- and no selection metadata is copied to or from the host.
-    A mixed or dense-only row set keeps the host-staged path unchanged, because
+    hands its kernel. Selection reads the existing device query and attention
+    position buffers directly, with no intervening copy. A mixed or dense-only
+    row set keeps the host-staged path unchanged, because
     only a sparse row has a device selection to reuse and the staging buffer is
     what carries a dense row's all-visible selection.
 
@@ -775,42 +776,36 @@ def run_qwen4_exp_batch_qsa_attention(
             stream=stream,
             runtime=active_runtime,
         )
-        # ``select_active`` scores the sparse group only, so it is published as
-        # its own row set; the full set is restored before returning. It indexes
-        # its query rows by that group's own order, so each sparse row's prepared
-        # query is gathered into it first.
-        query_bytes = index_heads * index_dim * 4
-        for subset_row, row in enumerate(sparse_rows):
-            active_runtime.memcpy(
-                selection.query_row_ptr(subset_row),
-                scratch.index_query.ptr + row * query_bytes,
-                query_bytes,
-                MemcpyKind.DEVICE_TO_DEVICE,
-            )
-        subset_slots = [slot_ids[row] for row in sparse_rows]
-        index_state.prepare(subset_slots)
-        if sparse_rows == tuple(range(count)):
-            # Every row is sparse, so the sparse group *is* the row set: the
-            # owner's own buffers already hold one selection per row in this
-            # step's row order, at the owner's own stride. Handing them to the
-            # attention kernel is what the c1 owner does, and it keeps the whole
-            # selection on device instead of staging it through host memory.
+        if len(sparse_rows) == count:
+            # The sparse group already matches the query and attention row order.
+            # Reuse their device buffers instead of copying or republishing rows.
+            index_state.reuse_attention_positions_after_append()
             device_selection = index_state.select_active_device(
-                selection.queries.ptr,
+                scratch.index_query.ptr,
                 key_norm_weight_ptr=weights.index_k_norm_weight_ptr,
                 rotary_dim=index_rotary_dim,
                 theta=theta,
                 eps=eps,
                 stream=stream,
             )
-            if device_selection.slot_ids != tuple(subset_slots):
+            if device_selection.slot_ids != slot_ids:
                 raise RuntimeError(
                     "QSA device selection covers slots "
                     f"{list(device_selection.slot_ids)} for the prepared sparse "
-                    f"group {subset_slots}; the selection cannot be attributed "
+                    f"group {slot_ids}; the selection cannot be attributed "
                     "to these rows"
                 )
         else:
+            # Mixed rows need compact queries and positions in sparse-subset order.
+            query_bytes = index_heads * index_dim * 4
+            for subset_row, row in enumerate(sparse_rows):
+                active_runtime.memcpy(
+                    selection.query_row_ptr(subset_row),
+                    scratch.index_query.ptr + row * query_bytes,
+                    query_bytes,
+                    MemcpyKind.DEVICE_TO_DEVICE,
+                )
+            index_state.prepare([slot_ids[row] for row in sparse_rows])
             device_selection = None
             sparse_counts, sparse_positions = index_state.select_active(
                 selection.queries.ptr,
@@ -820,7 +815,7 @@ def run_qwen4_exp_batch_qsa_attention(
                 eps=eps,
                 stream=stream,
             )
-        index_state.prepare(slot_ids)
+            index_state.prepare(slot_ids)
     else:
         device_selection = None
     if device_selection is None:
