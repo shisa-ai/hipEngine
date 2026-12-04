@@ -575,6 +575,9 @@ def _strict_selections(*, recovery: bool = False) -> tuple[VariantSelection, ...
 
 _QWEN4_35B_EXACT_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-routes.json"
 _GROUPED_ROW4 = "selected_grouped_row4_gemv_bf16_bf16_out"
+_QSA_PREFILL_SCOPE = "prefill_h256_page256_sparse_rows_ge16"
+_QSA_PREFILL_PAGE256 = "strict_h256_page256_wave_rows_spans"
+_QWEN4_35B_QSA_PREFILL_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-prefill.json"
 _ORDERED_SCOPE = "qwen4exp_c1_h256_indexed_sparse_decode"
 _ORDERED_V1 = "strict_ordered_three_pass_spans"
 _ORDERED_V2 = "strict_ordered_three_pass_v2_spans"
@@ -585,10 +588,13 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         "ungrouped_prefill_rows_ge64_q5k_gate_up": _GROUPED_ROW4,
         _ORDERED_SCOPE: _ORDERED_V1,
         _ORDERED_SCOPE + "_v2": _ORDERED_V2,
+        _QSA_PREFILL_SCOPE: _QSA_PREFILL_PAGE256,
     }
     return tuple(
-        replace(row, selected_variant=replacements[row.scope],
-                evidence_artifact=_QWEN4_35B_EXACT_EVIDENCE)
+        replace(row, selected_variant=replacements[row.scope], evidence_artifact=(
+            _QWEN4_35B_QSA_PREFILL_EVIDENCE if row.scope == _QSA_PREFILL_SCOPE
+            else _QWEN4_35B_EXACT_EVIDENCE
+        ))
         if row.scope in replacements else row
         for row in _strict_selections()
     ) + tuple(
@@ -1507,8 +1513,11 @@ def _bind(
     # manifest names that WMMA owner for the same scope, which is why this value
     # follows the binder rather than the manifest row.
     qsa_prefill_head_mode = "quad" if production else "parent"
-    # Scalar H256 sparse-prefill fallback; WMMA still owns eligible chunks.
-    qsa_h256_prefill_mode = "page256" if production else "parent"
+    # Scalar H256 sparse prefill; WMMA still owns eligible production chunks.
+    qsa_h256_prefill_mode = "page256" if production or any(
+        row["scope"] == _QSA_PREFILL_SCOPE and row["selected_variant"] == _QSA_PREFILL_PAGE256
+        for row in resolved.manifest["selections"]
+    ) else "parent"
     # QSA ordered sparse decode prerequisite, published as request-local state
     # on the owning runner rather than a process-wide switch. It is the route
     # selector for the c1 H256 indexed sparse decode scope: the dispatch-time

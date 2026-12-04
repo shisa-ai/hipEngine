@@ -41,9 +41,10 @@ memory.
 
 ## Arithmetic
 
-The default is strict. It uses exact grouped Q5_K/Q6_K expert projections
-for eligible prefill chunks and ordered sparse attention in request-owned
-single-sequence decode. The shared serving batch has its own attention path.
+The default is strict. It uses exact grouped Q5_K/Q6_K expert projections,
+exact sparse attention on eligible 256-token pages in prefill, and ordered
+sparse attention in request-owned single-sequence decode. The shared serving
+batch has its own decode attention path.
 Naming `production`, `batch_invariant`, or `fast` resolves to strict and reports
 `fell_back_to_strict`. The routed F16 production candidate failed the numerical
 gate.

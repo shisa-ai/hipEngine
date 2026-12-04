@@ -872,6 +872,23 @@ def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
     assert rows['qwen4exp_c1_h256_indexed_sparse_decode_v2', 'bf16_kv']['selected_variant'] == 'strict_ordered_three_pass_v2_spans'
 
 
+def test_qwen4_35b_strict_binds_page256_sparse_prefill_to_all_runners():
+    from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    generator = SimpleNamespace(runner=SimpleNamespace())
+    resolved.binder(generator, resolved)
+    assert generator.runner.qsa_h256_prefill_mode == "page256"
+    assert _inherit_lane_decisions(generator, SimpleNamespace()).qsa_h256_prefill_mode == "page256"
+    assert generator.qsa_prefill_head_mode == "parent"
+    assert not generator.qsa_wmma_enabled
+    row = _selection_map(resolved)[("qsa_sparse_attention", "prefill_h256_page256_sparse_rows_ge16")]
+    assert row["selected_variant"] == "strict_h256_page256_wave_rows_spans"
+    assert row["strict_fallback_variant"] == "strict_rows_spans"
+
+
 def test_binder_reports_a_pre_binder_value_it_discards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

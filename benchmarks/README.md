@@ -8,6 +8,8 @@ Last updated: **2026-12-04 UTC**
 
 In a separate [4K/8 runner diagnostic](results/2026-12-04-gfx1151-qwen4-exact-routes.json), grouped experts and ordered sparse attention raised hipEngine from **77.5/15.8** to **113.8/27.1** with identical greedy outputs. The public API exercised the grouped expert kernels, but uses a separate decode path at this context length.
 
+[Exact sparse prefill](results/2026-12-04-gfx1151-qwen4-qsa-prefill.json) raised 4K prefill from **113.9 to 126.4 tok/s** across four prompt categories, with bit-identical logits at the prefill boundary and the next four decode steps.
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.
