@@ -573,6 +573,32 @@ def _strict_selections(*, recovery: bool = False) -> tuple[VariantSelection, ...
     return selections
 
 
+_QWEN4_35B_EXACT_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-routes.json"
+_GROUPED_ROW4 = "selected_grouped_row4_gemv_bf16_bf16_out"
+_ORDERED_SCOPE = "qwen4exp_c1_h256_indexed_sparse_decode"
+_ORDERED_V1 = "strict_ordered_three_pass_spans"
+_ORDERED_V2 = "strict_ordered_three_pass_v2_spans"
+
+
+def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
+    replacements = {
+        "ungrouped_prefill_rows_ge64_q5k_gate_up": _GROUPED_ROW4,
+        _ORDERED_SCOPE: _ORDERED_V1,
+        _ORDERED_SCOPE + "_v2": _ORDERED_V2,
+    }
+    return tuple(
+        replace(row, selected_variant=replacements[row.scope],
+                evidence_artifact=_QWEN4_35B_EXACT_EVIDENCE)
+        if row.scope in replacements else row
+        for row in _strict_selections()
+    ) + tuple(
+        _selection("linear", f"prefill_rows_ge64_exact_grouped_down_{quant}", _GROUPED_ROW4,
+                   "selected_gemv_bf16_bf16_out", quant,
+                   evidence=_QWEN4_35B_EXACT_EVIDENCE)
+        for quant in ("gguf_q5_k", "gguf_q6_k")
+    )
+
+
 def _recovery_gdn_scopes(
     selections: tuple[VariantSelection, ...], *, variant: str,
     evidence: str | None,
@@ -1487,10 +1513,12 @@ def _bind(
     # on the owning runner rather than a process-wide switch. It is the route
     # selector for the c1 H256 indexed sparse decode scope: the dispatch-time
     # selector still guards it on head_dim 256, and the ordered-v2 leaf below it
-    # keeps its own decision. The binder publishes what the retired switch
-    # bound - on for every production plan, off for the strict binder that every
-    # plan falling back to it runs.
-    qsa_ordered_decode = bool(production)
+    # keeps its own decision. The Qwen4-35B strict plan also names the ordered
+    # route after a bit-exact comparison with its single-pass fallback.
+    qsa_ordered_decode = any(
+        row["scope"] == _ORDERED_SCOPE and row["selected_variant"] == _ORDERED_V1
+        for row in resolved.manifest["selections"]
+    )
     # QSA ordered-v2 sparse decode, published as request-local state on the
     # owning runner rather than a process-wide switch. It is the c1 H256
     # indexed sparse decode leaf of the ordered route: the ordered prerequisite
@@ -1498,10 +1526,10 @@ def _bind(
     # runs, the fused coefficients+values sibling stays a separate diagnostic,
     # and the dispatch-time selector still guards the leaf on head_dim 256 and a
     # selection of 1..4096 positions with the registered v1 parent as fallback.
-    # The binder publishes what the retired switch bound - on for every
-    # production plan, the v1 parent on the strict binder that every plan
-    # falling back to it runs.
-    qsa_ordered_decode_v2 = bool(production)
+    qsa_ordered_decode_v2 = any(
+        row["scope"] == _ORDERED_SCOPE + "_v2" and row["selected_variant"] == _ORDERED_V2
+        for row in resolved.manifest["selections"]
+    )
     # Q5_1 down M1 sibling of the expertgrid64 exact grouped down owner,
     # published as request-local state on the owning runner rather than a
     # process-wide switch. It is the parent rung of the pair2/fold ladder that
@@ -1572,7 +1600,11 @@ def _bind(
     q8_down_row4_prefill = bool(production)
     # Token-major Q5_K gate/up row4 retains its row/registry guards and the
     # grouped-chain preemptors; only its selection moves off process state.
-    q5k_row4_prefill = bool(production)
+    q5k_row4_prefill = production or any(
+        row["scope"] == "ungrouped_prefill_rows_ge64_q5k_gate_up"
+        and row["selected_variant"] == _GROUPED_ROW4
+        for row in resolved.manifest["selections"]
+    )
     # Q8_0 down bundle sibling of the row4 expert-down owner, published as
     # request-local state on the owning runner rather than a process-wide
     # switch. The row4 rung it replaces publishes alongside it. The dispatch-time
@@ -1915,7 +1947,9 @@ def _wanted_keys() -> set[RuntimeProfileKey]:
         for quant in QWEN4_EXP_QUANTS
         for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION)
     } | {_key(quant, ExecutionProfile.FAST) for quant in FAST_QUANTS} | {
-        _key(quant, ExecutionProfile.STRICT) for quant in QWEN4_35B_A3B_STRICT_ONLY_QUANTS
+        _key(quant, profile)
+        for quant in QWEN4_35B_A3B_STRICT_ONLY_QUANTS
+        for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION)
     }
 
 
@@ -2008,23 +2042,26 @@ def register_qwen4_exp_gfx1151_profiles(
                 ),
             ),
         )
-    # No production plan is registered for these layouts: their production
-    # routes are not certified, and inheriting the plans above (qualified on
-    # other tensor types and shapes) would run them unmeasured. An omitted
-    # profile keeps the migration path; naming another profile resolves to
-    # this strict plan with ``fell_back_to_strict=True``.
+    # Record the observed production failure so an omitted profile selects
+    # the Qwen4 strict manifest rather than bypassing the binder entirely.
     for quant in QWEN4_35B_A3B_STRICT_ONLY_QUANTS:
+        strict_plan = RuntimeProfilePlan(
+            selections=_qwen4_35b_strict_selections(),
+            kv_policy="paged_bf16_qsa_index_f32",
+            graph_policy="request_owned_exact_moe_graph_c1",
+            binder=_strict_binder,
+        )
         register_runtime_profile_plan(
-            model=QWEN4_EXP_MODEL,
-            backend=QWEN4_EXP_BACKEND,
-            quant=quant,
-            profile=ExecutionProfile.STRICT,
-            plan=RuntimeProfilePlan(
-                selections=_strict_selections(recovery=False),
-                kv_policy="paged_bf16_qsa_index_f32",
-                graph_policy="request_owned_exact_moe_graph_c1",
-                binder=_strict_binder,
-            ),
+            model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant,
+            profile=ExecutionProfile.STRICT, plan=strict_plan,
+        )
+        register_runtime_profile_plan(
+            model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant,
+            profile=ExecutionProfile.PRODUCTION,
+            plan=replace(strict_plan, qualification_failure=(
+                "Routed F16 expert prefill failed the numerical envelope: "
+                "benchmarks/results/2026-12-04-gfx1151-qwen4-routed-f16-rejected.json"
+            )),
         )
     for quant in FAST_QUANTS:
         register_runtime_profile_plan(

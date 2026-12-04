@@ -1,4 +1,4 @@
-"""T0 Q5_K grouped row4: parent bits, independent dequant oracle, row ownership."""
+"""Exact Q5_K/Q6_K grouped row4: parent bits and row ownership."""
 from __future__ import annotations
 
 import ctypes
@@ -12,6 +12,7 @@ from hipengine.core.memory import (
 )
 from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv as gemv
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from tests._gguf_synthetic_weights import make_q6_k_weight
 
 
 def _hip_available():
@@ -55,6 +56,7 @@ def test_grouped_row4_registry_keeps_strict_parent():
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP unavailable")
+@pytest.mark.parametrize("quant", ["q5_k", "q6_k"])
 @pytest.mark.parametrize("threads", [64,128,256])
 @pytest.mark.parametrize("x_rows,topk,experts,k,n,sorted_rows", [
     (1, 10, 16, 256, 7, False),
@@ -62,8 +64,12 @@ def test_grouped_row4_registry_keeps_strict_parent():
     (27, 1, 8, 512, 17, True),
     (64, 10, 512, 2560, 640, False),
 ])
-def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads):
-    candidate = gemv.gguf_q5_k_selected_grouped_row4_gemv_bf16_bf16_out
+def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, quant):
+    if quant == "q6_k" and k > 512:
+        pytest.skip("Q6_K down uses K=512")
+    candidate = getattr(gemv, f"gguf_{quant}_selected_grouped_row4_gemv_bf16_bf16_out")
+    parent_fn = getattr(gemv, f"gguf_{quant}_selected_gemv_bf16_bf16_out")
+    qtype = GGMLQuantizationType[quant.upper()]
     rows = x_rows * topk
     rng = np.random.default_rng(403)
     selected = rng.integers(0, experts - 1, rows, dtype=np.int64)
@@ -73,7 +79,11 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads):
     order = np.argsort(selected, kind="stable").astype(np.int64)
     starts = np.concatenate(([0], np.cumsum(np.bincount(selected, minlength=experts)))).astype(np.int64)
     x = bf16(rng.normal(0, 0.2, (x_rows, k)))
-    raw = make_weights(experts, n, k)
+    if quant == "q6_k":
+        base = make_q6_k_weight(n, k)
+        raw = np.stack([np.roll(base, e, axis=0) for e in range(experts)])
+    else:
+        raw = make_weights(experts, n, k)
     runtime = get_hip_runtime()
     library = gemv.build_gguf_k_gemv(load=True)
     allocations = []
@@ -94,7 +104,7 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads):
         dx, dw, ds, dp, dm = map(upload, (x, raw, selected, starts, order))
         parent = upload(np.full((rows, n), 0x7FC1, np.uint16))
         output = upload(np.full((rows, n), 0x7FC1, np.uint16))
-        gemv.gguf_q5_k_selected_gemv_bf16_bf16_out(
+        parent_fn(
             dx.ptr, ds.ptr, dw.ptr, parent.ptr, x_rows, rows, experts, k, n,
             library=library, runtime=runtime, threads=threads,
         )
@@ -109,7 +119,7 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads):
         # Check all columns of a small row sample against independent GGUF math.
         oracles = []
         for row in range(min(rows, 3)):
-            weights = dequantize_gguf_data(raw[selected[row]], GGMLQuantizationType.Q5_K)
+            weights = dequantize_gguf_data(raw[selected[row]], qtype)
             oracle = weights.astype(np.float64) @ f32(x[row // topk]).astype(np.float64)
             np.testing.assert_allclose(f32(got[row]), oracle, rtol=0.008, atol=0.005)
             oracles.append(oracle)

@@ -65,8 +65,8 @@ def _assert_qwen4_layout_selects_strict_arithmetic():
         llm._model_plugin = QWEN4_EXP_GGUF
         return llm
 
-    # No certified production plan: an omitted profile keeps the migration path.
-    assert engine().resolved_execution_profile is None
+    # The recorded production failure selects the strict profile by default.
+    assert engine().resolved_execution_profile == "strict"
     strict = engine(execution_profile="strict")
     assert strict.resolved_execution_profile == "strict"
     assert strict.execution_profile_fell_back_to_strict is False
@@ -83,6 +83,8 @@ def _assert_qwen4_layout_selects_strict_arithmetic():
         assert fell_back.resolved_execution_profile == named
         assert fell_back.execution_profile_fell_back_to_strict is True
         assert selected(fell_back) == selected(strict)
+        if named == "production":
+            assert "routed-f16-rejected.json" in fell_back.execution_profile_qualification_failure
 
     # Flash-Next's UD layout keeps its certified production default.
     flash_next = LLM("/renamed/model.gguf", backend="hip_gfx1151", quant="gguf_ud_q4_k_xl")

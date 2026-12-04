@@ -34,6 +34,28 @@ def test_missing_either_registration_keeps_the_parent(monkeypatch):
         weights, rows=131, backend="fake", published=True)
 
 
+@pytest.mark.parametrize("overrides,expected", [
+    ({}, "gguf_q5_k"),
+    ({"quant": "gguf_q6_k"}, "gguf_q6_k"),
+    ({"quant": "gguf_q8_0"}, None),
+    ({"rows": 63}, None),
+    ({"in_features": 640}, None),
+    ({"map_ready": False}, None),
+    ({"published": False}, None),
+])
+def test_grouped_k_down_needs_a_current_map_and_supported_shape(monkeypatch, overrides, expected):
+    monkeypatch.setattr(module, "is_registered", lambda key: True)
+    args = dict(backend="fake", quant="gguf_q5_k", rows=64, in_features=512,
+                map_ready=True, published=True)
+    args.update(overrides)
+    key = module._qwen4_exp_k_grouped_down_key(**args)
+    assert (None if key is None else key.quant) == expected
+    if key is not None:
+        assert key.variant == "selected_grouped_row4_gemv_bf16_bf16_out"
+        monkeypatch.setattr(module, "is_registered", lambda key: False)
+        assert module._qwen4_exp_k_grouped_down_key(**args) is None
+
+
 def test_nested_scopes_restore_each_owner_after_failure():
     owner = SimpleNamespace(q5k_row4_prefill=True)
     neighbor = SimpleNamespace(q5k_row4_prefill=False)

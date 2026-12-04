@@ -23,6 +23,7 @@ from hipengine.generation.qwen4_exp_profiles import (
     QWEN4_EXP_BACKEND,
     QWEN4_EXP_MODEL,
     QWEN4_EXP_QUANTS,
+    QWEN4_35B_A3B_QUANT,
     profile_ignored_overrides,
     qwen4_exp_gfx1151_profiles_registered,
     register_qwen4_exp_gfx1151_profiles,
@@ -852,6 +853,23 @@ def test_qwen4_exp_profiles_cover_both_registered_quant_names() -> None:
         for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION):
             resolved = _resolve(profile, quant=quant)
             assert resolved.manifest["quant"] == quant
+
+
+def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    owner = SimpleNamespace(runner=SimpleNamespace())
+    resolved.binder(owner, resolved)
+    assert owner.runner.q5k_row4_prefill
+    assert owner.runner.qsa_ordered_decode and owner.runner.qsa_ordered_decode_v2
+    assert not owner.runner.routed_f16_enabled
+    rows = {(row['scope'], row['registry_quant']): row for row in resolved.manifest['selections']}
+    for quant in ('gguf_q5_k', 'gguf_q6_k'):
+        row = rows[f'prefill_rows_ge64_exact_grouped_down_{quant}', quant]
+        assert row['selected_variant'] == 'selected_grouped_row4_gemv_bf16_bf16_out'
+        assert row['strict_fallback_variant'] == 'selected_gemv_bf16_bf16_out'
+    assert rows['qwen4exp_c1_h256_indexed_sparse_decode_v2', 'bf16_kv']['selected_variant'] == 'strict_ordered_three_pass_v2_spans'
 
 
 def test_binder_reports_a_pre_binder_value_it_discards(

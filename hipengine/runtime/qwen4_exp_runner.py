@@ -5415,6 +5415,19 @@ def _qwen4_exp_q51_fold128_key(
     return candidate if is_registered(candidate) else key
 
 
+def _qwen4_exp_k_grouped_down_key(
+    *, backend: str, quant: str, rows: int, in_features: int,
+    map_ready: bool, published: bool,
+) -> KernelKey | None:
+    """Reuse a live expert map for exact Q5_K/Q6_K down projection."""
+    if not published or not map_ready or rows < 64 or in_features % 256:
+        return None
+    if quant not in {"gguf_q5_k", "gguf_q6_k"}:
+        return None
+    key = KernelKey(backend, "linear", quant, "selected_grouped_row4_gemv_bf16_bf16_out")
+    return key if is_registered(key) else None
+
+
 def _qwen4_exp_mapped_down_key(*, backend: str, quant: str, rows: int,
                               map_ready: bool, published: bool = False) -> KernelKey | None:
     """Select the token-major mapped Q8_0 expert-down owner for this call.
@@ -8361,6 +8374,19 @@ def run_qwen4_exp_moe(
                     hidden,
                     selected_ptr=scratch.group_sorted_experts.ptr,
                 )
+        elif (grouped_down_key := _qwen4_exp_k_grouped_down_key(
+            backend=backend, quant=down_quant, rows=rows, in_features=ffn,
+            map_ready=True, published=q5k_row4_prefill,
+        )) is not None:
+            resolve(
+                backend=grouped_down_key.backend, layer=grouped_down_key.layer,
+                quant=grouped_down_key.quant, variant=grouped_down_key.variant,
+            )(
+                scratch.expert_intermediate.ptr, scratch.group_expert_start.ptr,
+                None, weights["expert_down"].allocation("raw").tensor.ptr,
+                scratch.expert_down.ptr, compact, compact, experts, ffn, hidden,
+                stream=stream, runtime=active_runtime,
+            )
         else:
             selected_projection(
                 "expert_down",
@@ -8595,7 +8621,10 @@ def run_qwen4_exp_moe(
                 runtime=active_runtime,
             )
         else:
-            mapped_key = _qwen4_exp_mapped_down_key(
+            mapped_key = _qwen4_exp_k_grouped_down_key(
+                backend=backend, quant=down_weight.spec.quant_key, rows=rows,
+                in_features=ffn, map_ready=mapped_gate_up_ready, published=q5k_row4_prefill,
+            ) or _qwen4_exp_mapped_down_key(
                 backend=backend,quant=down_weight.spec.quant_key,rows=rows,
                 map_ready=mapped_gate_up_ready,published=q8_mapped_down)
             if mapped_key is not None:

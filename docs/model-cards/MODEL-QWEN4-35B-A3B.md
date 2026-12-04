@@ -41,10 +41,12 @@ memory.
 
 ## Arithmetic
 
-Only a strict plan is registered for this layout. An omitted profile runs the
-same strict arithmetic, and naming `production`, `batch_invariant`, or `fast`
-resolves to strict with `fell_back_to_strict` reported true. No production plan
-is certified for Qwen4's tensor types and shapes.
+The default is strict. It uses exact grouped Q5_K/Q6_K expert projections
+for eligible prefill chunks and ordered sparse attention in request-owned
+single-sequence decode. The shared serving batch has its own attention path.
+Naming `production`, `batch_invariant`, or `fast` resolves to strict and reports
+`fell_back_to_strict`. The routed F16 production candidate failed the numerical
+gate.
 
 Passing `quant="gguf_ud_q4_k_xl"` (the Qwen3.8-Flash-Next layout) for a Qwen4
 file is refused: that plan was certified on another geometry's shapes.

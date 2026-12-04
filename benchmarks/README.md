@@ -4,7 +4,9 @@ Last updated: **2026-12-04 UTC**
 
 ## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
 
-[4K/128 diagnostic](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json), prefill/decode tok/s: hipEngine strict **78.5/16.4**, llama.cpp HIP **1,273.7/41.6**.
+[4K/128 diagnostic](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json), prefill/decode tok/s: original hipEngine strict **78.5/16.4**, llama.cpp HIP **1,273.7/41.6**.
+
+In a separate [4K/8 runner diagnostic](results/2026-12-04-gfx1151-qwen4-exact-routes.json), grouped experts and ordered sparse attention raised hipEngine from **77.5/15.8** to **113.8/27.1** with identical greedy outputs. The public API exercised the grouped expert kernels, but uses a separate decode path at this context length.
 
 ## Hy4 Flash Q4_K_M — ZBook
 

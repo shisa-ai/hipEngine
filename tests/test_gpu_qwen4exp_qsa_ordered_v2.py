@@ -26,12 +26,13 @@ def hip_available():
 class OrderedV2Fixture:
     """c1 decode fixture for the ordered parent and its v2 rewrite."""
 
-    def __init__(self, selected, edge=False, query_scale=1.0, capacity=4352):
+    def __init__(self, selected, edge=False, query_scale=1.0, capacity=4352, query_heads=24):
         self.selected_count = selected
+        self.query_heads = query_heads
         self.runtime = get_hip_runtime()
         self.allocations = []
         rng = np.random.default_rng(506)
-        self.query = (rng.normal(0, 0.4, (1, 24, 256)) * query_scale).astype(np.float32)
+        self.query = (rng.normal(0, 0.4, (1, query_heads, 256)) * query_scale).astype(np.float32)
         self.key = float_array_to_bf16_bits(
             rng.normal(0, 0.4, (capacity, 2, 256)).astype(np.float32))
         self.value = float_array_to_bf16_bits(
@@ -60,8 +61,8 @@ class OrderedV2Fixture:
             max_live_count=capacity, storage_dtype=DType.BF16)
         self.parent_out = self.upload(np.full(self.query.shape, 23.0, np.float32))
         self.candidate_out = self.upload(np.full(self.query.shape, 23.0, np.float32))
-        self.scores = self.upload(np.zeros((24, selected), np.float32))
-        self.coefficients = self.upload(np.zeros((2, 24, selected), np.float32))
+        self.scores = self.upload(np.zeros((query_heads, selected), np.float32))
+        self.coefficients = self.upload(np.zeros((2, query_heads, selected), np.float32))
         self.library = qsa.build_qwen4_exp_qsa(load=True)
 
     def upload(self, values):
@@ -79,8 +80,18 @@ class OrderedV2Fixture:
         fn(self.dq.ptr, self.dk.ptr, self.dv.ptr, self.ds.ptr,
            self.scores.ptr, self.coefficients.ptr, target.ptr, self.spans,
            selected_count=self.selected_count, block_size=256,
-           query_heads=24, kv_heads=2, head_dim=256,
+           query_heads=self.query_heads, kv_heads=2, head_dim=256,
            library=self.library, runtime=self.runtime)
+        self.runtime.device_synchronize()
+
+    def run_strict(self):
+        qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_f32(
+            self.dq.ptr, self.dk.ptr, self.dv.ptr, self.ds.ptr,
+            self.parent_out.ptr, self.spans,
+            selected_count=self.selected_count, block_size=256,
+            query_heads=self.query_heads, kv_heads=2, head_dim=256,
+            library=self.library, runtime=self.runtime,
+        )
         self.runtime.device_synchronize()
 
     def download(self, candidate):
@@ -110,6 +121,24 @@ def test_ordered_v2_matches_parent_bitwise(selected, edge, query_scale):
         parent = fixture.download(False)
         candidate = fixture.download(True)
         assert np.array_equal(parent.view(np.uint32), candidate.view(np.uint32))
+    finally:
+        fixture.close()
+
+
+@pytest.mark.skipif(not hip_available(), reason="HIP unavailable")
+@pytest.mark.parametrize("selected,edge,query_scale", [
+    (33, True, 1.0), (2051, False, 1.0), (2051, True, 40.0),
+    (3000, False, 1e-3), (4096, False, 1.0),
+])
+def test_qwen4_ordered_v2_matches_single_pass_strict(selected, edge, query_scale):
+    fixture = OrderedV2Fixture(selected, edge=edge, query_scale=query_scale, query_heads=16)
+    try:
+        fixture.run_strict()
+        fixture.run(True)
+        np.testing.assert_array_equal(
+            fixture.download(True).view(np.uint32),
+            fixture.download(False).view(np.uint32),
+        )
     finally:
         fixture.close()
 
