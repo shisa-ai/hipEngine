@@ -113,6 +113,25 @@ class ResolvedRuntimeProfile:
 
         selected_factory = self.factory or base_factory
         generator = selected_factory(**factory_kwargs)
+        try:
+            self._bind_generator(generator)
+        except BaseException as error:
+            # The factory has already materialized the resident weights and the
+            # device state. A failed bind must release them, or the next load in
+            # this process starts from a leaked engine.
+            close = getattr(generator, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as close_error:
+                    error.add_note(
+                        "generator close after the failed bind also failed: "
+                        f"{close_error!r}"
+                    )
+            raise
+        return generator
+
+    def _bind_generator(self, generator: Any) -> None:
         if self.binder is not None:
             self.binder(generator, self)
         for name, value in (
@@ -132,7 +151,6 @@ class ResolvedRuntimeProfile:
                 raise TypeError(
                     "profile-aware generator must accept immutable profile metadata"
                 ) from exc
-        return generator
 
 
 class DuplicateRuntimeProfilePlanError(ValueError):

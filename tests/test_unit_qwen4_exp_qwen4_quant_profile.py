@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from hipengine import LLM
 from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL, QWEN4_EXP_GGUF
 
@@ -113,3 +115,29 @@ def test_every_declared_geometry_has_a_recognized_ud_layout() -> None:
     from hipengine.loading.qwen4_exp_gguf import QWEN4_EXP_GEOMETRIES
 
     assert tuple(geometry.name for geometry in QWEN4_EXP_GEOMETRIES) == QWEN4_EXP_GGUF.declared_geometries
+
+
+def test_a_plan_cannot_bind_to_another_geometrys_artifact() -> None:
+    from hipengine.generation import qwen4_exp_profiles as profiles
+
+    def generator(geometry):
+        config = SimpleNamespace(geometry=geometry)
+        return SimpleNamespace(_resident=SimpleNamespace(plan=SimpleNamespace(config=config)))
+
+    flash_next_plan = SimpleNamespace(manifest={"quant": "gguf_ud_q4_k_xl"})
+    qwen4_plan = SimpleNamespace(manifest={"quant": QWEN4_35B_A3B_UD_Q4_K_XL})
+
+    # Each layout binds to its own geometry.
+    profiles._check_layout_geometry(generator("qwen3_8_flash_next"), flash_next_plan)
+    profiles._check_layout_geometry(generator("qwen4_35b_a3b"), qwen4_plan)
+
+    # An explicit quant is not checked against the artifact, so the plan is.
+    with pytest.raises(ValueError, match=r"this artifact is 'qwen4_35b_a3b'.*quant='gguf_qwen4_35b_a3b_ud_q4_k_xl'"):
+        profiles._check_layout_geometry(generator("qwen4_35b_a3b"), flash_next_plan)
+    with pytest.raises(ValueError, match="this artifact is 'qwen3_8_flash_next'.*quant='gguf_ud_q4_k_xl'"):
+        profiles._check_layout_geometry(generator("qwen3_8_flash_next"), qwen4_plan)
+
+    # A generator built on a caller's runner carries no artifact, and a quant
+    # that names no declared layout is not geometry-checked.
+    profiles._check_layout_geometry(SimpleNamespace(_resident=None), flash_next_plan)
+    profiles._check_layout_geometry(generator("qwen4_35b_a3b"), SimpleNamespace(manifest={"quant": "bf16"}))

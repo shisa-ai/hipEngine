@@ -17,6 +17,7 @@ from hipengine.execution_profiles import (
     resolve_runtime_profile,
 )
 from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
+from hipengine.loading.qwen4_exp_gguf import QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B
 
 QWEN4_EXP_MODEL = "qwen4_exp_gguf"
 QWEN4_EXP_BACKEND = "hip_gfx1151"
@@ -1352,12 +1353,47 @@ def _publish_q4_dp4a_decode(
         runner.q4_dp4a_decode_enabled, runner.q4_dp4a_decode_layers = pair
 
 
+#: The geometry each artifact quant's storage layout belongs to. A plan is
+#: certified on that geometry's shapes and tensor types.
+_LAYOUT_GEOMETRIES = {
+    "gguf_q4_k_m": QWEN3_8_FLASH_NEXT,
+    "gguf_ud_q4_k_xl": QWEN3_8_FLASH_NEXT,
+    QWEN4_35B_A3B_QUANT: QWEN4_35B_A3B,
+}
+_LAYOUT_QUANT_SUGGESTION = {
+    QWEN3_8_FLASH_NEXT: "gguf_ud_q4_k_xl",
+    QWEN4_35B_A3B: QWEN4_35B_A3B_QUANT,
+}
+
+
+def _check_layout_geometry(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
+    """Refuse a plan that belongs to another geometry's storage layout.
+
+    An explicit quant is not checked against the artifact's tensor inventory, so
+    naming the Flash-Next layout for a Qwen4 file would otherwise bind routes
+    certified on other shapes. Omitting the quant resolves it from the header.
+    """
+
+    quant = str(resolved.manifest.get("quant"))
+    layout_geometry = _LAYOUT_GEOMETRIES.get(quant)
+    config = getattr(getattr(getattr(generator, "_resident", None), "plan", None), "config", None)
+    artifact_geometry = getattr(config, "geometry", None)
+    if layout_geometry is None or not artifact_geometry or artifact_geometry == layout_geometry:
+        return
+    raise ValueError(
+        f"quant {quant!r} is the {layout_geometry} storage layout, but this artifact is "
+        f"{artifact_geometry!r}: pass quant={_LAYOUT_QUANT_SUGGESTION.get(artifact_geometry, '<its layout>')!r} "
+        "or omit quant so it resolves from the artifact"
+    )
+
+
 def _bind(
     generator: Any,
     resolved: ResolvedRuntimeProfile,
     *,
     production: bool,
 ) -> None:
+    _check_layout_geometry(generator, resolved)
     generator._profile_ignored_overrides = {}
     if getattr(generator, 'runner', None) is not None:
         generator.runner._profile_ignored_overrides = {}
