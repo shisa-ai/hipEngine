@@ -1,0 +1,440 @@
+{
+  "schema": 1,
+  "status": "rejected",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "Radeon 8060S (gfx1151)",
+  "commands": {
+    "diagnostic": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q5_prequant_model.py"
+  },
+  "reason": "Compact-row expansion uses 256 MiB scratch, with at most 0.4% 4K latency savings and a slower single measured 777-token pair.",
+  "summary_median_ms": {
+    "code-p512": {
+      "parent": 1147.282213,
+      "prequant": 1137.015735
+    },
+    "general_ja-p1024": {
+      "parent": 2140.830236,
+      "prequant": 2165.015258
+    },
+    "general_en-p4096": {
+      "parent": 8907.705713,
+      "prequant": 8871.762353
+    },
+    "mixed_ja_en-p4096": {
+      "parent": 8890.774227,
+      "prequant": 8869.531605
+    }
+  },
+  "diagnostic": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "d282834de19d81fbeaf9dc348d2c40f9d989e115",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "probe_sha256": "f2f928e1e57cae975522235c903de17b3239f659b64bb1278895f4d5f001416f",
+    "manifest": "fb02cfd38b07e9da826b421009af53036c2db3171da31d42a35984bf361dd73c",
+    "steps": 8,
+    "rows": [
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 1162.411419,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215",
+        "state_sha256": "d0bad04aeb8e24cdb20a3a85ebbcd9c94c9b71a065535cd04bd759fd11bff6f0"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "prequant",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 1133.975449,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215",
+        "state_sha256": "d0bad04aeb8e24cdb20a3a85ebbcd9c94c9b71a065535cd04bd759fd11bff6f0"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "prequant",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 1137.015735,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215",
+        "state_sha256": "d0bad04aeb8e24cdb20a3a85ebbcd9c94c9b71a065535cd04bd759fd11bff6f0"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 1147.282213,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215",
+        "state_sha256": "d0bad04aeb8e24cdb20a3a85ebbcd9c94c9b71a065535cd04bd759fd11bff6f0"
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 2090.653404,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3045a1a535088703765a0cd2819ceb74324b6838b52ee8c56bce91d946ee703e",
+        "state_sha256": "cb72d413ea302e1dcf0e2b0b611a63304a4dfebc5f5724411d57a96138e12896"
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "arm": "prequant",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 2094.315567,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3045a1a535088703765a0cd2819ceb74324b6838b52ee8c56bce91d946ee703e",
+        "state_sha256": "cb72d413ea302e1dcf0e2b0b611a63304a4dfebc5f5724411d57a96138e12896"
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "arm": "prequant",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 2165.015258,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3045a1a535088703765a0cd2819ceb74324b6838b52ee8c56bce91d946ee703e",
+        "state_sha256": "cb72d413ea302e1dcf0e2b0b611a63304a4dfebc5f5724411d57a96138e12896"
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 2140.830236,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3045a1a535088703765a0cd2819ceb74324b6838b52ee8c56bce91d946ee703e",
+        "state_sha256": "cb72d413ea302e1dcf0e2b0b611a63304a4dfebc5f5724411d57a96138e12896"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 8934.496432,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "ae3b5da89a569e203596a0843eade959924f26c83c5590d1fbbb9b3b95b582ef",
+        "state_sha256": "c469d3bc21181ebe96e71dba5fdc7336a82ebae97db2d7d7105924902d369c75"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "arm": "prequant",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 8910.525993,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "ae3b5da89a569e203596a0843eade959924f26c83c5590d1fbbb9b3b95b582ef",
+        "state_sha256": "c469d3bc21181ebe96e71dba5fdc7336a82ebae97db2d7d7105924902d369c75"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "arm": "prequant",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 8893.571313,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "ae3b5da89a569e203596a0843eade959924f26c83c5590d1fbbb9b3b95b582ef",
+        "state_sha256": "c469d3bc21181ebe96e71dba5fdc7336a82ebae97db2d7d7105924902d369c75"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 8920.166589,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "ae3b5da89a569e203596a0843eade959924f26c83c5590d1fbbb9b3b95b582ef",
+        "state_sha256": "c469d3bc21181ebe96e71dba5fdc7336a82ebae97db2d7d7105924902d369c75"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 8907.705713,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "ae3b5da89a569e203596a0843eade959924f26c83c5590d1fbbb9b3b95b582ef",
+        "state_sha256": "c469d3bc21181ebe96e71dba5fdc7336a82ebae97db2d7d7105924902d369c75"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "arm": "prequant",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 8871.762353,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "ae3b5da89a569e203596a0843eade959924f26c83c5590d1fbbb9b3b95b582ef",
+        "state_sha256": "c469d3bc21181ebe96e71dba5fdc7336a82ebae97db2d7d7105924902d369c75"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "arm": "prequant",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 8867.674443,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "ae3b5da89a569e203596a0843eade959924f26c83c5590d1fbbb9b3b95b582ef",
+        "state_sha256": "c469d3bc21181ebe96e71dba5fdc7336a82ebae97db2d7d7105924902d369c75"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 8892.46915,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "ae3b5da89a569e203596a0843eade959924f26c83c5590d1fbbb9b3b95b582ef",
+        "state_sha256": "c469d3bc21181ebe96e71dba5fdc7336a82ebae97db2d7d7105924902d369c75"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 8894.047764,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31",
+        "state_sha256": "5acb9721237242a7d275991d0b5d3dd7b98915d407c4d1ef153da4aa935aa80d"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "prequant",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 8865.107871,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31",
+        "state_sha256": "5acb9721237242a7d275991d0b5d3dd7b98915d407c4d1ef153da4aa935aa80d"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "prequant",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 8869.531605,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31",
+        "state_sha256": "5acb9721237242a7d275991d0b5d3dd7b98915d407c4d1ef153da4aa935aa80d"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 8889.100385,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31",
+        "state_sha256": "5acb9721237242a7d275991d0b5d3dd7b98915d407c4d1ef153da4aa935aa80d"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 8900.588408,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31",
+        "state_sha256": "5acb9721237242a7d275991d0b5d3dd7b98915d407c4d1ef153da4aa935aa80d"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "prequant",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 8874.22473,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31",
+        "state_sha256": "5acb9721237242a7d275991d0b5d3dd7b98915d407c4d1ef153da4aa935aa80d"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "prequant",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 8867.35009,
+        "calls": {
+          "prequant": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31",
+        "state_sha256": "5acb9721237242a7d275991d0b5d3dd7b98915d407c4d1ef153da4aa935aa80d"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 8890.774227,
+        "calls": {
+          "parent": 16
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31",
+        "state_sha256": "5acb9721237242a7d275991d0b5d3dd7b98915d407c4d1ef153da4aa935aa80d"
+      }
+    ],
+    "workspace_bytes": 268435456
+  }
+}
