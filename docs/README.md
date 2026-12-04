@@ -66,7 +66,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | --- | --- | --- |
 | [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 51 |
 | [`campaigns/`](campaigns/) | Bounded model/hardware campaigns. Mostly closed; kept as evidence. | 79 |
-| [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 12 |
+| [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 13 |
 | [`archive/`](archive/) | Superseded documents, closed proposals, and frozen history. | 25 |
 <!-- END GENERATED: sections -->
 
