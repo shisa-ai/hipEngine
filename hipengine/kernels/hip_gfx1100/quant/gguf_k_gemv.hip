@@ -2455,6 +2455,57 @@ __global__ void qwen4_exp_gr_up_mean_pack8_decode_kernel(
   }
 }
 
+// One singleton workgroup produces two hidden columns across four branches.
+// Keep the parent's logical waves and their serial publication order; DPP
+// uses the same in-wave 16, 8, 4, 2, 1 addition tree.
+__global__ __launch_bounds__(128, 2) void qwen4_exp_gr_up_mean_k256_dpp_decode_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    const float* __restrict__ normalized, float* __restrict__ output) {
+  constexpr int K = 256;
+  constexpr int N = 2048;
+  constexpr int row_bytes = K / 32 * 34;
+  const int col = blockIdx.x * 2;
+  float acc[1][8] = {};
+#pragma unroll
+  for (int base = 0; base < K; base += 128) {
+    const int k = base + threadIdx.x;
+    const float v = x[k];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        acc[0][2 * b + c] += v * q8_0_weight(weight + (b * N + col + c) * row_bytes, k);
+      }
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<1, 8>(acc);
+  const int tid = threadIdx.x;
+  __shared__ float wave[4][8];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wave[tid / 32][i] = acc[0][i];
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float total[8] = {};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) total[i] += wave[w][i];
+    }
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      float v = 0.0f;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float gate = 1.0f / (1.0f + expf(-total[2 * b + c]));
+        v += normalized[b * N + col + c] * gate;
+      }
+      output[col + c] = v / 4.0f;
+    }
+  }
+}
+
 // Decode-only raw-Q6 projection pair. One flattened output-pack range covers
 // equal-width K/V and Laguna layer-47's unequal query/gate without idle blocks;
 // every workgroup preserves the established pack8 singleton's K traversal,
@@ -6942,6 +6993,17 @@ extern "C" int hipengine_qwen4_exp_gr_down_pack8_decode(
       static_cast<float*>(inject_out), static_cast<int>(width),
       static_cast<int>(low_rank), silu_scale);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode(
+    const float* low_rank_in, const uint8_t* weight, const float* normalized,
+    float* mixed, int64_t rows, int64_t branches, int64_t hidden,
+    int64_t low_rank, hipStream_t stream) {
+  if (!low_rank_in || !weight || !normalized || !mixed || rows != 1 ||
+      branches != 4 || hidden != 2048 || low_rank != 256) return hipErrorInvalidValue;
+  qwen4_exp_gr_up_mean_k256_dpp_decode_kernel<<<1024, 128, 0, stream>>>(
+      low_rank_in, weight, normalized, mixed);
+  return hipGetLastError();
 }
 
 // Decode-shaped hyper-connection read, last launch: mixed[rows, hidden].

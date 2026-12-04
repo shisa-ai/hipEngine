@@ -1831,6 +1831,27 @@ def qwen4_exp_gr_down_pack8_decode(
     ))
 
 
+GR_UP_K256_DPP_VARIANT = "gr_up_mean_k256_dpp_decode"
+
+
+def qwen4_exp_gr_up_mean_k256_dpp_decode(
+    low_rank_ptr: int, up_q8_ptr: int, normalized_ptr: int, mixed_ptr: int,
+    rows: int, branches: int, hidden: int, low_rank: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Exact rank-256 singleton GR up with an ordered wave reduction."""
+    if (rows, branches, hidden, low_rank) != (1, 4, 2048, 256):
+        raise ValueError("tiled GR up requires one row, four branches, hidden 2048 and rank 256")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode",
+                    [_VOID] * 4 + [_I64] * 4 + [_VOID])
+    _check_launch(runtime, fn(
+        low_rank_ptr, up_q8_ptr, normalized_ptr, mixed_ptr, rows, branches,
+        hidden, low_rank, stream,
+    ))
+
+
 def qwen4_exp_gr_up_mean_pack8_decode(
     low_rank_ptr: int,
     up_q8_ptr: int,

@@ -213,6 +213,7 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
+    GR_UP_K256_DPP_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
     qwen4_exp_gr_down_pack8_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
@@ -3924,7 +3925,13 @@ def run_qwen4_exp_gr_read(
             stream=stream,
             runtime=active_runtime,
         )
-        qwen4_exp_gr_up_mean_pack8_decode(
+        up = qwen4_exp_gr_up_mean_pack8_decode
+        if (rows, branches, hidden, low_rank) == (1, 4, 2048, 256):
+            key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
+                            GR_UP_K256_DPP_VARIANT)
+            if is_registered(key):
+                up = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+        up(
             scratch.low_rank.ptr,
             up_weight.allocation("raw").tensor.ptr,
             scratch.normalized.ptr,

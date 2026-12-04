@@ -8,10 +8,10 @@ Last updated: **2026-12-04 UTC**
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| hipEngine public API | 456.8–457.0 | 40.48–40.87 |
+| hipEngine public API | 457.1–458.5 | 41.39–41.51 |
 | llama.cpp HIP | 1,273.7 | 41.6 |
 
-[hipEngine public API timings and copy counts](results/2026-12-04-gfx1151-qwen4-ple-slot.json) · [llama.cpp](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json)
+[hipEngine public API timings and GPU trace](results/2026-12-04-gfx1151-qwen4-gr-up-only-decode.json) · [llama.cpp](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json)
 
 ## Hy4 Flash Q4_K_M — ZBook
 

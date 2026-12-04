@@ -2007,7 +2007,9 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q5_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
         gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
         DOWN_K512_DECODE_BLOCK_VARIANT,
+        GR_UP_K256_DPP_VARIANT,
         Q5_GATE_DECODE_BLOCK_VARIANT,
+        qwen4_exp_gr_up_mean_k256_dpp_decode,
         gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out,
         gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out,
         gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out,
@@ -2062,6 +2064,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", variant)
         if replace or not is_registered(key):
             register(key, launch, replace=replace)
+
+    key = KernelKey(_capability("BACKEND"), "gr_decode", "gguf_q8_0", GR_UP_K256_DPP_VARIANT)
+    if replace or not is_registered(key):
+        register(key, qwen4_exp_gr_up_mean_k256_dpp_decode, replace=replace)
 
     for quant, shuffle, dpp in (
         ("gguf_q5_k", gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
