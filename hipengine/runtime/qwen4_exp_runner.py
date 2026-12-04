@@ -213,6 +213,7 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
+    GR_DOWN_K256_COL2_DPP_VARIANT,
     GR_UP_K256_DPP_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
@@ -3913,7 +3914,14 @@ def run_qwen4_exp_gr_read(
             residual_ptr, norm_weight_ptr, scratch.normalized.ptr, rows, branches,
             hidden, eps, stream=stream, runtime=active_runtime,
         )
-        qwen4_exp_gr_down_pack8_decode(
+        singleton_k256 = (rows, branches, hidden, low_rank) == (1, 4, 2048, 256)
+        down = qwen4_exp_gr_down_pack8_decode
+        if singleton_k256:
+            key = KernelKey(str(down_weight.backend), "gr_decode", down_weight.spec.quant_key,
+                            GR_DOWN_K256_COL2_DPP_VARIANT)
+            if is_registered(key):
+                down = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+        down(
             scratch.normalized.ptr,
             down_weight.allocation("raw").tensor.ptr,
             0 if inject_weight is None else inject_weight.allocation("raw").tensor.ptr,
@@ -3927,7 +3935,7 @@ def run_qwen4_exp_gr_read(
             runtime=active_runtime,
         )
         up = qwen4_exp_gr_up_mean_pack8_decode
-        if (rows, branches, hidden, low_rank) == (1, 4, 2048, 256):
+        if singleton_k256:
             key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
                             GR_UP_K256_DPP_VARIANT)
             if is_registered(key):

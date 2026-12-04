@@ -2455,6 +2455,84 @@ __global__ void qwen4_exp_gr_up_mean_pack8_decode_kernel(
   }
 }
 
+// Singleton rank-256 GR down and inject in one launch. Each physical lane
+// owns two logical lanes so both outputs keep the pack8 parent's FMA order.
+__global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    const float* __restrict__ inject_weight, float* __restrict__ low_rank_out,
+    float* __restrict__ inject_out) {
+  constexpr int K = 8192;
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x;
+  if (blockIdx.x == 128) {
+    __shared__ float partial[4][256];
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const int logical = tid + group * 128;
+      float acc[4] = {};
+      if (inject_weight) {
+        for (int base = logical * 8; base < K; base += 2048) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const float v = x[base + j];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+              acc[b] = fmaf(v, inject_weight[b * K + base + j], acc[b]);
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int b = 0; b < 4; ++b) partial[b][logical] = acc[b];
+    }
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+      if (tid < stride) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) partial[b][tid] += partial[b][tid + stride];
+      }
+      __syncthreads();
+    }
+    if (tid < 4) inject_out[tid] = partial[tid][0];
+    return;
+  }
+  const int col = blockIdx.x * 2;
+  const auto* w = weight + col * row_bytes;
+  float acc[2][2] = {};
+  for (int base = 0; base < K; base += 256) {
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const int k = base + group * 128 + tid;
+      const float v = x[k];
+#pragma unroll
+      for (int c = 0; c < 2; ++c) acc[group][c] += v * q8_0_weight(w + c * row_bytes, k);
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<2, 2>(acc);
+  __shared__ float wave[8][2];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) wave[group * 4 + tid / 32][c] = acc[group][c];
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float total[2] = {};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) total[c] += wave[i][c];
+    }
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const float v = total[c] * 0.25f;
+      low_rank_out[col + c] = v / (1.0f + expf(-v));
+    }
+  }
+}
+
 // One singleton workgroup produces two hidden columns across four branches.
 // Keep the parent's logical waves and their serial publication order; DPP
 // uses the same in-wave 16, 8, 4, 2, 1 addition tree.
@@ -6997,6 +7075,17 @@ extern "C" int hipengine_qwen4_exp_gr_down_pack8_decode(
       static_cast<float*>(inject_out), static_cast<int>(width),
       static_cast<int>(low_rank), silu_scale);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode(
+    const float* normalized, const uint8_t* weight, const float* inject_weight,
+    float* low_rank_out, float* inject_out, int64_t rows, int64_t width,
+    int64_t low_rank, float scale, hipStream_t stream) {
+  if (!normalized || !weight || !low_rank_out || !inject_out || rows != 1 ||
+      width != 8192 || low_rank != 256 || scale != 0.25f) return hipErrorInvalidValue;
+  qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<129, 128, 0, stream>>>(
+      normalized, weight, inject_weight, low_rank_out, inject_out);
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode(

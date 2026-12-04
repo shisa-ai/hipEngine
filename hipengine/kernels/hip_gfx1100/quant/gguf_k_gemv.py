@@ -1838,7 +1838,27 @@ def qwen4_exp_gr_down_pack8_decode(
     ))
 
 
+GR_DOWN_K256_COL2_DPP_VARIANT = "gr_down_k256_col2_dpp_decode"
 GR_UP_K256_DPP_VARIANT = "gr_up_mean_k256_dpp_decode"
+
+
+def qwen4_exp_gr_down_k256_col2_dpp_decode(
+    normalized_ptr: int, down_q8_ptr: int, inject_weight_ptr: int,
+    low_rank_ptr: int, inject_ptr: int, rows: int, width: int, low_rank: int,
+    silu_scale: float, *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Exact singleton rank-256 GR down and inject, with two output columns per block."""
+    if (rows, width, low_rank, silu_scale) != (1, 8192, 256, 0.25):
+        raise ValueError("tiled GR down requires one row, width 8192, rank 256 and scale 0.25")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode",
+                    [_VOID] * 5 + [_I64] * 3 + [_F32, _VOID])
+    _check_launch(runtime, fn(
+        normalized_ptr, down_q8_ptr, inject_weight_ptr or None, low_rank_ptr,
+        inject_ptr, rows, width, low_rank, float(silu_scale), stream,
+    ))
 
 
 def qwen4_exp_gr_up_mean_k256_dpp_decode(
