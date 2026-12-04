@@ -1098,8 +1098,10 @@ GDN registers `qwen4exp_sigmoid_wave_norm_narrow_prefill` as the gfx1151
 UD production serial owner at Hk16/Hv48/D128, 2–4096 rows. It preserves FP32
 recurrence and reduction association, with int32 element indexing checked in
 Python and the int64 host ABI. Wide-index remains outside the bound and for
-explicit plan rollback; strict primitives stay registered. Strict and Q4_K_M
-production do not select the narrow leaf. The UD manifests name disjoint
+explicit plan rollback; strict primitives stay registered. The Qwen4-35B-A3B
+strict plan selects the same leaf for Hk16/Hv32/D128 at 2–4096 rows, with the
+strict serial kernel as fallback. Flash-Next strict and Q4_K_M production do
+not select the narrow leaf. The Flash-Next UD manifests name disjoint
 bounded/outside serial scopes rather than inactive peer/tiled layer scopes.
 On host `55ea6c509d0b49eea8de7094a1023668`, synthetic complete-operation
 speedup is 1.0443x/1.0419x/1.0424x at 512/1024/4096; scratch 36→28B,

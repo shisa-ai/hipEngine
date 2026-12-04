@@ -174,7 +174,7 @@ def test_rollback_registration_is_fixed_and_matching_requests_repeat():
     (4096,16,48,128,NARROW), (4097,16,48,128,WIDE),
     (2**31,16,48,128,WIDE), (1,16,48,128,WIDE),
     (0,16,48,128,WIDE), (512,8,48,128,WIDE),
-    (512,16,32,128,WIDE), (512,16,48,64,WIDE),
+    (512,16,32,128,NARROW), (4097,16,32,128,WIDE), (512,16,48,64,WIDE),
 ])
 def test_runtime_shape_boundary(rows,hk,hv,d,expected,monkeypatch):
     monkeypatch.setattr(runner, "is_registered", lambda key: True)

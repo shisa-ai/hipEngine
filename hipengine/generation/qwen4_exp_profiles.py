@@ -218,6 +218,7 @@ def _selected_router_producer_variant(*, recovery: bool = False) -> str:
 _GDN_WIDE_VARIANT = "qwen4exp_sigmoid_wave_norm_prefill"
 _GDN_NARROW_VARIANT = "qwen4exp_sigmoid_wave_norm_narrow_prefill"
 _GDN_NARROW_SCOPE = "prefill_rows_2_4096_serial_gdn_hk16_hv48_d128"
+_QWEN4_GDN_NARROW_SCOPE = "prefill_rows_2_4096_serial_gdn_hk16_hv32_d128"
 # The tile-16 GDN prefill leaf is request-local generator/runner state
 # (``gdn_tile16_variant``), published from the plan's own tiled-GDN selection.
 # ``None`` keeps the directly imported tile-16 parent, which is what the strict
@@ -617,6 +618,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-expert-down-reuse.json")
         for quant in ("gguf_q5_k", "gguf_q6_k")
     ) + (
+        _selection("gdn_recurrence_norm_gate", _QWEN4_GDN_NARROW_SCOPE, _GDN_NARROW_VARIANT,
+                   "qwen4exp_sigmoid_strict_prefill", "f32_state",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-gdn-register.json"),
         _selection("linear", _Q8_CHECKED_SCOPE, _Q8_CHECKED_VARIANT,
                    "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out", "gguf_q8_0",
                    evidence=_QWEN4_35B_Q8_SCHEDULE_EVIDENCE),
@@ -1671,22 +1675,14 @@ def _bind(
     # False.
     q8_mapped_down = bool(production)
     # GDN serial-prefill owner, published as request-local state on the owning
-    # runner rather than a process-wide switch. The production binder publishes
-    # the manifest row the plan already declares for the checked-index scope -
-    # the narrow leaf on the UD lane, the wide leaf on a rolled-back or
-    # non-recovered plan - and the strict binder (which every plan that falls
-    # back to it runs) keeps the register parent. The dispatch-time selector
-    # still guards the narrow leaf on its Hk16/Hv48/D128 2..4096-row bounds and
-    # on the registry carrying it.
-    gdn_prefill_variant = (
-        next(
-            (row["selected_variant"] for row in resolved.manifest["selections"]
-             if row["layer"] == "gdn_recurrence_norm_gate"
-             and row["scope"] == _GDN_NARROW_SCOPE),
-            _GDN_WIDE_VARIANT,
-        )
-        if production
-        else None
+    # runner rather than a process-wide switch. Qwen4 declares its own
+    # 32-value-head scope; Flash-Next keeps the existing production fallback.
+    gdn_prefill_variant = next(
+        (row["selected_variant"] for row in resolved.manifest["selections"]
+         if row["layer"] == "gdn_recurrence_norm_gate"
+         and (row["scope"] == _QWEN4_GDN_NARROW_SCOPE
+              or (production and row["scope"] == _GDN_NARROW_SCOPE))),
+        _GDN_WIDE_VARIANT if production else None,
     )
     # The router-logit producer is the plan's own decision, published as
     # request-local runner state rather than the retired
@@ -1753,7 +1749,7 @@ def _bind(
     generator.gdn_prefill_variant = gdn_prefill_variant
     _record_owner_transport(generator, _ROUTER_VARIANT_ENV, router_producer_variant)
     generator.router_producer_variant = router_producer_variant
-    generator.gdn_register_prefill = production
+    generator.gdn_register_prefill = production or gdn_prefill_variant == _GDN_NARROW_VARIANT
     generator.gdn_peer_prefill_layers = gdn_peer_prefill_layers
     generator.q51_down_m1 = q51_down_m1
     generator.q51_pair_prefill = production
@@ -1836,7 +1832,7 @@ def _bind(
         runner.gdn_decode_rowsplit = generator.gdn_decode_rowsplit
         runner.gdn_prefill_variant = gdn_prefill_variant
         runner.router_producer_variant = router_producer_variant
-        runner.gdn_register_prefill = production
+        runner.gdn_register_prefill = generator.gdn_register_prefill
         runner.gdn_peer_prefill_layers = gdn_peer_prefill_layers
         runner.q51_down_m1 = q51_down_m1
         runner.q51_pair_prefill = production

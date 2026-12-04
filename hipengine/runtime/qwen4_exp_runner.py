@@ -550,16 +550,20 @@ def gdn_register_prefill(runner: Any, enabled: bool):
 
 def qwen4_exp_gdn_register_prefill_selected(
     *, backend: str, rows: int, num_k_heads: int, num_v_heads: int, head_dim: int,
-    published: bool = False,
+    published: bool = False, variant: str | None = None,
 ) -> bool:
-    return (
-        rows >= 2 and (num_k_heads, num_v_heads, head_dim) == (16, 48, 128)
-        and published
-        and is_registered(KernelKey(
-            backend, "gdn_recurrence_norm_gate", "f32_state",
-            "qwen4exp_sigmoid_register_prefill",
-        ))
-    )
+    if not published or rows < 2:
+        return False
+    geometry = (num_k_heads, num_v_heads, head_dim)
+    if geometry == (16, 32, 128):
+        if rows > 4096 or variant != GDN_PREFILL_NARROW_VARIANT:
+            return False
+        required = GDN_PREFILL_NARROW_VARIANT
+    elif geometry == (16, 48, 128):
+        required = GDN_PREFILL_PARENT_VARIANT
+    else:
+        return False
+    return is_registered(KernelKey(backend, "gdn_recurrence_norm_gate", "f32_state", required))
 
 
 def qwen4_exp_gdn_tile16_prefill_selected(
@@ -5246,7 +5250,7 @@ def _qwen4_exp_gdn_prefill_key(
     if variant not in (GDN_PREFILL_WIDE_VARIANT, GDN_PREFILL_NARROW_VARIANT):
         return key
     if (variant == GDN_PREFILL_NARROW_VARIANT and 2 <= rows <= 4096
-            and (num_k_heads, num_v_heads, head_dim) == (16, 48, 128)):
+            and num_k_heads == 16 and num_v_heads in (32, 48) and head_dim == 128):
         narrow = KernelKey(key.backend, key.layer, key.quant,
                            GDN_PREFILL_NARROW_VARIANT)
         if is_registered(narrow):
@@ -10073,7 +10077,7 @@ def run_qwen4_exp_gdn_token_mixer(
             serial_prefill = qwen4_exp_gdn_prefill_f32
             backend = str(weights["attn_qkv"].backend)
             if qwen4_exp_gdn_register_prefill_selected(
-                published=gdn_register_prefill,
+                published=gdn_register_prefill, variant=prefill_variant,
                 backend=backend, rows=rows, num_k_heads=num_k_heads,
                 num_v_heads=num_v_heads, head_dim=head_dim,
             ):
