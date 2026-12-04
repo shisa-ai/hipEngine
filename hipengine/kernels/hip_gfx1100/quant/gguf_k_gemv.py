@@ -770,6 +770,9 @@ gguf_q6_k_gemv_fp16_fp16_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "
 gguf_q6_k_gemv_bf16_f32_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "gemv_bf16_f32_out"))
 gguf_q6_k_gemv_bf16_fp16_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "gemv_bf16_fp16_out"))
 gguf_q6_k_gemv_bf16_bf16_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "gemv_bf16_bf16_out"))
+gguf_q6_k_vocab_pack8_gemv_f32_f32_out = _make_pack8_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", "pack8_gemv_f32_f32_out")
+)
 gguf_q6_k_pack8_gemv_bf16_f32_out = _make_pack8_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "pack8_gemv_bf16_f32_out"))
 gguf_q6_k_pack8_gemv_bf16_bf16_out = _make_pack8_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "pack8_gemv_bf16_bf16_out"))
 gguf_q6_k_pair_pack8_gemv_decode_bf16_f32_out = _make_unequal_dual_pack8_wrapper(
@@ -2079,6 +2082,7 @@ _WRAPPERS = {
         "gemv_bf16_f32_out": gguf_q6_k_gemv_bf16_f32_out,
         "gemv_bf16_fp16_out": gguf_q6_k_gemv_bf16_fp16_out,
         "gemv_bf16_bf16_out": gguf_q6_k_gemv_bf16_bf16_out,
+        "vocab_pack8_gemv_f32_f32_out": gguf_q6_k_vocab_pack8_gemv_f32_f32_out,
         "pack8_gemv_bf16_f32_out": gguf_q6_k_pack8_gemv_bf16_f32_out,
         "pack8_gemv_bf16_bf16_out": gguf_q6_k_pack8_gemv_bf16_bf16_out,
         "standalone_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out": gguf_q6_k_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out,
@@ -2213,6 +2217,7 @@ __all__ = [
     "gguf_q6_k_gemv_dpp_wave_reduction_full_group_compute_coltile2_rowbatch16_bf16_f32_out",
     "gguf_q6_k_gemv_dpp_wave_reduction_full_group_compute_coltile4_rowbatch8_bf16_bf16_out",
     "gguf_q6_k_pair_pack8_gemv_decode_bf16_f32_out",
+    "gguf_q6_k_vocab_pack8_gemv_f32_f32_out",
     "gguf_q6_k_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out",
     "gguf_q6_k_selected_gemv_bf16_bf16_out",
     "gguf_q6_k_selected_grouped_row4_gemv_bf16_bf16_out",

@@ -10,6 +10,8 @@ In a separate [4K/8 runner diagnostic](results/2026-12-04-gfx1151-qwen4-exact-ro
 
 [Exact sparse prefill](results/2026-12-04-gfx1151-qwen4-qsa-prefill.json) raised 4K prefill from **113.9 to 126.4 tok/s** across four prompt categories, with bit-identical logits at the prefill boundary and the next four decode steps. The [same-token HIP traces](results/2026-12-04-gfx1151-qwen4-peer-attribution.json) identify quantized projections as the largest remaining prefill gap.
 
+The [exact Q6_K output head](results/2026-12-04-gfx1151-qwen4-q6-head.json) raised runner decode from **26.45 to 29.20 tok/s** across four 512- and 1,024-token prompts with 24 decode steps and bit-identical logits.
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.

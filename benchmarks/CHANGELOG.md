@@ -1,3 +1,5 @@
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-column FP32 Q6_K output projection raised short-context runner decode from 26.45 to 29.20 tok/s (+10.4%), with bit-identical logits. [Matched timings and public dispatch](results/2026-12-04-gfx1151-qwen4-q6-head.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exact page256 sparse attention raised 4K prefill from 113.9 to 126.4 tok/s (+11.0%) across four categories. [Matched timings and public dispatch trace](results/2026-12-04-gfx1151-qwen4-qsa-prefill.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exact grouped experts and ordered sparse decode raised 4K/8 runner throughput from 77.5/15.8 to 113.8/27.1 prefill/decode tok/s (+46.7%/+72.2%) in a short matched diagnostic. [Timings, parity, and dispatch traces](results/2026-12-04-gfx1151-qwen4-exact-routes.json).

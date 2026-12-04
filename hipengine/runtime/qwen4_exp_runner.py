@@ -232,11 +232,24 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_prefill import (
     wmma_tile_policy,
 )
 from hipengine.kvcache import KVLiveSpans
-from hipengine.loading.qwen4_exp_materialize import Qwen4ExpResidentWeights
+from hipengine.loading.qwen4_exp_materialize import LAYOUT_RAW_GGUF, Qwen4ExpResidentWeights
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_scratch import qwen4_exp_wide_f16_activation_nbytes
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.moe_graph import MoeGraphCache
+
+
+def qwen4_exp_lm_head_variant(
+    weight: GGUFDeviceWeight, rows: int, in_features: int, out_features: int,
+) -> str | None:
+    """Use the registered eight-column leaf at the single-row vocabulary shape."""
+    if (rows, in_features, out_features) != (1, 2048, 248320):
+        return None
+    if weight.spec.layout != LAYOUT_RAW_GGUF:
+        return None
+    variant = "vocab_pack8_gemv_f32_f32_out"
+    key = KernelKey(weight.backend, "linear", weight.spec.quant_key, variant)
+    return variant if is_registered(key) else None
 
 
 def _launch_qwen4_exp_dense_pair(
@@ -11820,6 +11833,17 @@ class Qwen4ExpGGUFResidentModelRunner:
 
         return MappingProxyType(dict(self._ple_hash_states))
 
+    def _launch_single_row_head(self, hidden_ptr: int) -> None:
+        cfg = self.config
+        weight = self.resident.weight("root.lm_head")
+        launch_gguf_linear(
+            weight, hidden_ptr, self.logits_buffer.ptr, 1, cfg.hidden_size, cfg.vocab_size,
+            activation_dtype=GGUF_ACTIVATION_F32,
+            output_dtype=GGUF_OUTPUT_F32,
+            registered_variant=qwen4_exp_lm_head_variant(weight, 1, cfg.hidden_size, cfg.vocab_size),
+            runtime=self.runtime,
+        )
+
     def _finish_lm_head(
         self,
         *,
@@ -12220,17 +12244,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             rows=1, branches=cfg.residual_branch_count, hidden=cfg.hidden_size,
             low_rank=cfg.residual_low_rank, runtime=self.runtime,
         )
-        launch_gguf_linear(
-            self.resident.weight("root.lm_head"),
-            head_read.mixed.ptr,
-            self.logits_buffer.ptr,
-            1,
-            cfg.hidden_size,
-            cfg.vocab_size,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            runtime=self.runtime,
-        )
+        self._launch_single_row_head(head_read.mixed.ptr)
         result = self._finish_lm_head(
             capture_logits=capture_logits,
             hidden_seeds=hidden_seeds,
@@ -12782,17 +12796,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             low_rank=cfg.residual_low_rank,
             runtime=self.runtime,
         )
-        launch_gguf_linear(
-            self.resident.weight("root.lm_head"),
-            head_read.mixed.ptr,
-            self.logits_buffer.ptr,
-            1,
-            cfg.hidden_size,
-            cfg.vocab_size,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            runtime=self.runtime,
-        )
+        self._launch_single_row_head(head_read.mixed.ptr)
         return self._finish_lm_head(
             capture_logits=capture_logits,
             hidden_seeds=(

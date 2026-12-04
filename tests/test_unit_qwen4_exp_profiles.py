@@ -889,6 +889,28 @@ def test_qwen4_35b_strict_binds_page256_sparse_prefill_to_all_runners():
     assert row["strict_fallback_variant"] == "strict_rows_spans"
 
 
+def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant():
+    from hipengine.runtime.qwen4_exp_runner import qwen4_exp_lm_head_variant
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    row = _selection_map(resolved)[("linear", "qwen4exp_single_row_vocab_projection")]
+    weight = SimpleNamespace(backend="hip_gfx1151", spec=SimpleNamespace(
+        layout="raw_gguf", quant_key="gguf_q6_k",
+    ))
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["selected_variant"]
+    assert row["strict_fallback_variant"] == "gemv_f32_f32_out"
+    assert qwen4_exp_lm_head_variant(weight, 2, 2048, 248320) is None
+    assert qwen4_exp_lm_head_variant(weight, 1, 2560, 248320) is None
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248319) is None
+    weight.spec.layout = "dense_bf16"
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) is None
+    weight.spec.layout = "raw_gguf"
+    weight.backend = "unregistered_backend"
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) is None
+
+
 def test_binder_reports_a_pre_binder_value_it_discards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

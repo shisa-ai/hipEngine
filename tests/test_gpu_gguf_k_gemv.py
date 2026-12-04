@@ -32,7 +32,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     gguf_q8_0_gemv_coltile32_rowbatch1_f32_f32_out,
     plan_gguf_k_gemv_build,
 )
-from hipengine.kernels.registry import resolve
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 
 QK_K = 256
@@ -243,6 +243,41 @@ def test_gguf_k_gemv_registry_and_build_plan() -> None:
 
     dry_run = build_gguf_k_gemv(dry_run=True, compiler_version="test-compiler")
     assert dry_run.output_path == artifact.output_path
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("in_features,out_features", [(256, 8), (2048, 264)])
+def test_q6_k_vocab_pack8_matches_scalar_f32(in_features, out_features):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import (
+        copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc,
+    )
+
+    key = KernelKey("hip_gfx1100", "linear", "gguf_q6_k", "vocab_pack8_gemv_f32_f32_out")
+    assert is_registered(key)
+    candidate = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+    rng = np.random.default_rng(714)
+    x = rng.normal(size=(1, in_features)).astype(np.float32)
+    weight = make_q6_k_weight(out_features, in_features)
+    host = np.empty((2, out_features), dtype=np.float32)
+    rt = get_hip_runtime()
+    buffers = []
+    try:
+        for size in (x.nbytes, weight.nbytes, host[0].nbytes):
+            buffers.append(malloc(size, runtime=rt))
+        dx, dw, dy = buffers
+        copy_host_array_to_device(dx, x, runtime=rt)
+        copy_host_array_to_device(dw, weight, runtime=rt)
+        for fn, dst in zip((gguf_q6_k_gemv_f32_f32_out, candidate), host, strict=True):
+            fn(dx.ptr, dw.ptr, dy.ptr, 1, in_features, out_features, runtime=rt)
+            copy_device_to_host(host_array_ptr(dst), dy, runtime=rt)
+    finally:
+        for b in reversed(buffers):
+            free(b, runtime=rt)
+    np.testing.assert_array_equal(host[0].view(np.uint32), host[1].view(np.uint32))
+    # The CPU reference accumulates in a different order; the GPU parent
+    # above is the bitwise oracle, including for near-zero dot products.
+    np.testing.assert_allclose(host[1:2], gguf_q6_k_gemv(x, weight), rtol=1e-5, atol=1e-4)
 
 
 def test_gguf_k_wrapper_validates_kernel_contract() -> None:

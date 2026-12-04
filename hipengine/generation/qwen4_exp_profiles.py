@@ -602,6 +602,10 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    "selected_gemv_bf16_bf16_out", quant,
                    evidence=_QWEN4_35B_EXACT_EVIDENCE)
         for quant in ("gguf_q5_k", "gguf_q6_k")
+    ) + (
+        _selection("linear", "qwen4exp_single_row_vocab_projection",
+                   "vocab_pack8_gemv_f32_f32_out", "gemv_f32_f32_out", "gguf_q6_k",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q6-head.json"),
     )
 
 

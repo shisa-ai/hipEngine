@@ -137,6 +137,7 @@ from hipengine.runtime.qwen4_exp_runner import (
     bind_qwen4_exp_qsa_layer,
     qwen4_exp_gr_write_bf16_bf16,
     qwen4_exp_gr_write_bf16_f32,
+    qwen4_exp_lm_head_variant,
     run_qwen4_exp_gr_read,
     run_qwen4_exp_moe,
     resolve_q8_selected_down,
@@ -2593,6 +2594,7 @@ class Qwen4ExpGGUFBatchRunner:
                 cfg.vocab_size,
                 activation_dtype=GGUF_ACTIVATION_F32,
                 output_dtype=GGUF_OUTPUT_F32,
+                registered_variant=qwen4_exp_lm_head_variant(lm_head, rows, cfg.hidden_size, cfg.vocab_size),
                 stream=segment_stream,
                 runtime=self.runtime,
             )
