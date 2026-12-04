@@ -15,10 +15,19 @@ from hipengine.speculative.serving import (
 
 _MTP_BACKENDS = (("hip_gfx1151", "gfx1151"),)
 
+# Artifact quant keys. Each names one storage layout the execution-profile
+# plans are registered for; a header is matched to one by its tensor inventory.
+QWEN4_EXP_UD_Q4_K_XL = "gguf_ud_q4_k_xl"
+QWEN4_35B_A3B_UD_Q4_K_XL = "gguf_qwen4_35b_a3b_ud_q4_k_xl"
+
 
 @dataclass(frozen=True)
 class Qwen4ExpGGUFModel:
-    """Frozen architecture contract for the Qwen3.8-Flash-Next text target."""
+    """Frozen architecture contract for the Qwen3.8-Flash-Next text target.
+
+    Qwen4-35B-A3B shares the architecture at a second declared geometry; see
+    ``declared_geometries``.
+    """
 
     name: str = "qwen4_exp_gguf"
     architectures: tuple[str, ...] = ("qwen4exp",)
@@ -28,7 +37,13 @@ class Qwen4ExpGGUFModel:
     hidden_size: int = 2560
     residual_branch_count: int = 4
     residual_width: int = 10240
-    native_context_length: int = 262144
+    #: The largest native context among the declared geometries. An artifact's
+    #: own header decides its context; this only bounds it.
+    native_context_length: int = 1048576
+    #: The geometries ``hipengine.loading.qwen4_exp_gguf`` declares for this
+    #: architecture. The dimension fields above describe the first; an
+    #: artifact's own header is the runtime source for every dimension.
+    declared_geometries: tuple[str, ...] = ("qwen3_8_flash_next", "qwen4_35b_a3b")
     qsa_dense_equivalent_max_tokens: int = 2051
     ple_device_resident: bool = False
     vision_supported: bool = True
@@ -121,10 +136,11 @@ class Qwen4ExpGGUFModel:
     def resolve_default_quant(self, weight_index, *, model_path: str) -> str:
         """Identify a known storage layout, never infer it from a vendor filename.
 
-        The UD artifact also declares MOSTLY_Q4_K_M and can have a metadata-only
-        first shard. Scan the complete runtime file set without reading weights.
-        This fingerprint identifies representation, not weight identity or quality.
-        Unrecognized layouts require an explicit quant rather than a guessed plan.
+        The Unsloth UD artifacts also declare MOSTLY_Q4_K_M and can have a
+        metadata-only first shard. Scan the complete runtime file set without
+        reading weights. This fingerprint identifies representation, not weight
+        identity or quality. Unrecognized layouts require an explicit quant
+        rather than a guessed plan.
         """
         import hashlib
         import json
@@ -140,10 +156,15 @@ class Qwen4ExpGGUFModel:
         digest = hashlib.sha256(
             json.dumps(sorted(rows), separators=(",", ":")).encode()
         ).hexdigest()
-        # All 1,224 tensor names/types/shapes of the supported Unsloth UD layout.
-        # Fixture: tests/fixtures/qwen4exp_ud_q4_k_xl_inventory.json.
+        # Tensor names/types/shapes of the supported Unsloth UD layouts.
+        # Fixtures: tests/fixtures/qwen4exp_ud_q4_k_xl_inventory.json (all
+        # 1,224 of Qwen3.8-Flash-Next) and
+        # tests/fixtures/qwen4_35b_a3b_ud_q4_k_xl_inventory.json (all 912 of
+        # Qwen4-35B-A3B, merged tensors and its in-file MTP block included).
         if digest == "9e8483de46161c4cf75b9805c6a072b7c12fa98e12c0598be37323916eb6cacf":
-            return "gguf_ud_q4_k_xl"
+            return QWEN4_EXP_UD_Q4_K_XL
+        if digest == "95b54202f8707f541fae21c1935949729f20cd9b6e2f74bd2042269c0358c818":
+            return QWEN4_35B_A3B_UD_Q4_K_XL
         raise ValueError(
             "Unrecognized qwen4exp GGUF storage layout " + digest
             + "; pass an explicit quant after checking the artifact and execution-profile qualification"
@@ -262,4 +283,4 @@ class Qwen4ExpGGUFModel:
 QWEN4_EXP_GGUF = register_model(Qwen4ExpGGUFModel())
 
 
-__all__ = ["QWEN4_EXP_GGUF", "Qwen4ExpGGUFModel"]
+__all__ = ["QWEN4_35B_A3B_UD_Q4_K_XL", "QWEN4_EXP_UD_Q4_K_XL", "QWEN4_EXP_GGUF", "Qwen4ExpGGUFModel"]

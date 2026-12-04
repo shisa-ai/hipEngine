@@ -16,10 +16,15 @@ from hipengine.execution_profiles import (
     registered_runtime_profile_keys,
     resolve_runtime_profile,
 )
+from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
 
 QWEN4_EXP_MODEL = "qwen4_exp_gguf"
 QWEN4_EXP_BACKEND = "hip_gfx1151"
 QWEN4_EXP_QUANTS = ("gguf_q4_k_m", "gguf_ud_q4_k_xl")
+#: Qwen4-35B-A3B's UD-Q4_K_XL storage layout: strict only until a production
+#: route is certified on its own tensor types and shapes.
+QWEN4_35B_A3B_QUANT = QWEN4_35B_A3B_UD_Q4_K_XL
+QWEN4_35B_A3B_STRICT_ONLY_QUANTS = (QWEN4_35B_A3B_QUANT,)
 PRODUCTION_MOE_PREFILL_ENV = "HIPENGINE_QWEN4_EXP_PRODUCTION_MOE_PREFILL"
 Q8_MMQ_PREFILL_ENV = "HIPENGINE_QWEN4_EXP_Q8_MMQ_PREFILL"
 Q8_WMMA_LAYERS_ENV = "HIPENGINE_QWEN4_EXP_Q8_WMMA_LAYERS"
@@ -1873,7 +1878,9 @@ def _wanted_keys() -> set[RuntimeProfileKey]:
         _key(quant, profile)
         for quant in QWEN4_EXP_QUANTS
         for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION)
-    } | {_key(quant, ExecutionProfile.FAST) for quant in FAST_QUANTS}
+    } | {_key(quant, ExecutionProfile.FAST) for quant in FAST_QUANTS} | {
+        _key(quant, ExecutionProfile.STRICT) for quant in QWEN4_35B_A3B_STRICT_ONLY_QUANTS
+    }
 
 
 def _key(quant: str, profile: ExecutionProfile) -> RuntimeProfileKey:
@@ -1965,6 +1972,24 @@ def register_qwen4_exp_gfx1151_profiles(
                 ),
             ),
         )
+    # No production plan is registered for these layouts: their production
+    # routes are not certified, and inheriting the plans above (qualified on
+    # other tensor types and shapes) would run them unmeasured. An omitted
+    # profile keeps the migration path; naming another profile resolves to
+    # this strict plan with ``fell_back_to_strict=True``.
+    for quant in QWEN4_35B_A3B_STRICT_ONLY_QUANTS:
+        register_runtime_profile_plan(
+            model=QWEN4_EXP_MODEL,
+            backend=QWEN4_EXP_BACKEND,
+            quant=quant,
+            profile=ExecutionProfile.STRICT,
+            plan=RuntimeProfilePlan(
+                selections=_strict_selections(recovery=False),
+                kv_policy="paged_bf16_qsa_index_f32",
+                graph_policy="request_owned_exact_moe_graph_c1",
+                binder=_strict_binder,
+            ),
+        )
     for quant in FAST_QUANTS:
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
@@ -1999,6 +2024,8 @@ __all__ = [
     "QWEN4_EXP_BACKEND",
     "QWEN4_EXP_MODEL",
     "QWEN4_EXP_QUANTS",
+    "QWEN4_35B_A3B_QUANT",
+    "QWEN4_35B_A3B_STRICT_ONLY_QUANTS",
     "qwen4_exp_gfx1151_profiles_registered",
     "register_qwen4_exp_gfx1151_profiles",
 ]

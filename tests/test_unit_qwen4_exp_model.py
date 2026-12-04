@@ -28,7 +28,10 @@ def test_qwen4_exp_model_plugin_freezes_layer_and_state_geometry() -> None:
     assert plugin.residual_branch_count == 4
     assert plugin.residual_width == 10240
     assert plugin.qsa_dense_equivalent_max_tokens == 2051
-    assert plugin.native_context_length == 262144
+    # The largest native context among the declared geometries; an artifact's
+    # header decides its own and this only bounds it.
+    assert plugin.native_context_length == 1_048_576
+    assert plugin.declared_geometries == ("qwen3_8_flash_next", "qwen4_35b_a3b")
     assert "blk.{layer}.ssm_a" in plugin.weight_name_templates
     assert "blk.{layer}.ssm_dt.bias" in plugin.weight_name_templates
     assert "blk.{layer}.ssm_a.weight" not in plugin.weight_name_templates
