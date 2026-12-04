@@ -114,6 +114,13 @@ llama.cpp-oracle-available, likely cheapest: Qwen3-Embedding-8B / bge-m3 (encode
   representative next-turn requests actually hit useful cached state; then measure whether those hits reduce total turn latency. That is the
   missing bridge between the current kernel/MTP campaign and a credible coding-agent performance claim.
 
+### Inkling 2 Mini GGUF
+
+Leads from llama.cpp, one at a time:
+
+- [ ] **Inkling DFlash2 draft acceptance.** [llama.cpp#33049](https://github.com/ggml-org/llama.cpp/pull/33049) was closed unmerged on 2026-11-26 in favor of [#33073](https://github.com/ggml-org/llama.cpp/pull/33073) ("DFlash2: support Inkling-2-Mini DFlash2", merged the same day, `55d482814bb3`). Without the fix the draft accepted about 5 of 5,615 proposals; with it the reporter measured 51 to 158 tok/s on code and 51.2 to 85.7 on prose. What the Inkling draft needs from the target: (1) borrowed token embeddings are RMS-normalized with the target's `embed_norm` weight before the draft's first layer; (2) `target_layer_ids` count loop *visits* and end at the final-norm output (48 for Inkling Mini), not at layer index + 1; (3) the selector softcap is applied *after* the correction is added, selected by the GGUF key `selector_softcap_after_correction`; (4) the selector indexes the unpadded vocabulary. **To do:** check `hipengine/loading/dflash.py` and `hipengine/speculative/dflash2_*` against all four. A grep already shows `capture_depths = layer + 1` and a `[0, num_target_layers)` bound on `target_layer_ids`, and no softcap-order or embedding-norm option. Draft: `incoai/Inkling-2-Mini-DFlash2`.
+- [ ] **Fuse the small per-token chains.** [llama.cpp#33060](https://github.com/ggml-org/llama.cpp/pull/33060) (CUDA, merged 2026-11-26) fuses the short conv, depth mix, loop controller, L2 clip and situ chains and takes decode from 5,745 to 2,584 launches a token (+28 to +31% on tg128). hipEngine's decode already runs the depth mix, the L2 clip and the short conv as one launch each; the loop controller still sends its three projections per controller through rocBLAS, and the FFN conv's residual add and the expert situ activation are separate launches. Work them in [the campaign's step 4](docs/campaigns/INKLING2-MINI-GGUF-EXECUTION.md#4-capture-the-whole-token-then-fuse-to-the-measured-budget).
+
 ### New Models
 
 **Concretely:** one consolidated table of every model we've landed on, ordered by how much new code hipEngine needs, with repo, license, type, size, and the specific work each requires.
