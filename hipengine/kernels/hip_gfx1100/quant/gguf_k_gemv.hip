@@ -6160,7 +6160,58 @@ __global__ __launch_bounds__(Threads, 2) void gguf_q8_0_pack8_fixed_dpp_decode_k
   }
 }
 
+// The two K128 steps within each Q6_K block share the super-scale.
+// Preserve the parent lane's increasing K order and ordered wave sum.
+__global__ __launch_bounds__(128, 2) void q6_k_vocab_pack8_k2048_pair_dpp_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y) {
+  constexpr int K = 2048, Blocks = K / QK_K, Cols = 8;
+  constexpr int RowBytes = Blocks * Q6_K_BLOCK_BYTES;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int c0 = blockIdx.x * Cols;
+  const auto* base = w + c0 * RowBytes;
+  float acc[1][Cols] = {};
+#pragma unroll 1
+  for (int b = 0; b < Blocks; ++b) {
+    const float x0 = x[b * QK_K + tid], x1 = x[b * QK_K + tid + 128];
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+      const auto* block = base + c * RowBytes + b * Q6_K_BLOCK_BYTES;
+      const float d = fp16_bytes_to_float(block + 208);
+      const auto* scales = reinterpret_cast<const int8_t*>(block + 192);
+      const int q0 = q6_k_quant_from_block(block, tid);
+      const int q1 = q6_k_quant_from_block(block, tid + 128);
+      acc[0][c] += x0 * (d * static_cast<float>(static_cast<int>(scales[tid >> 4]) * q0));
+      acc[0][c] += x1 * (d * static_cast<float>(static_cast<int>(scales[(tid >> 4) + 8]) * q1));
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<1, Cols>(acc);
+  __shared__ float sums[4][Cols];
+  if (lane == 0) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) sums[wave][c] = acc[0][c];
+  }
+  __syncthreads();
+  if (tid < Cols) {
+    float total = 0.0f;
+#pragma unroll
+    for (int wave_idx = 0; wave_idx < 4; ++wave_idx) total += sums[wave_idx][tid];
+    y[c0 + tid] = total;
+  }
+}
+
 }  // namespace
+
+extern "C" int hipengine_gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out(
+    const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,
+    int64_t n, int64_t threads, hipStream_t stream) {
+  if (!x || !w || !y || rows != 1 || k != 2048 || n <= 0 || n % 8 ||
+      n > INT32_MAX / (8 * Q6_K_BLOCK_BYTES) || threads != 128) {
+    return hipErrorInvalidValue;
+  }
+  hipLaunchKernelGGL(q6_k_vocab_pack8_k2048_pair_dpp_kernel, dim3(n / 8), dim3(128),
+                     0, stream, x, w, y);
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out(
     const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,

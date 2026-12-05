@@ -333,6 +333,7 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "dense_gemv", "bf16", "k2048_rowtile8_f32_hidden_f32_out"),
         KernelKey("hip_gfx1151", "dense_gemv", "bf16", "k2048_rowtile8_col2_f32_hidden_f32_out"),
         KernelKey("hip_gfx1151", "elementwise", "fp32", "mul"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q6_k", "vocab_pack8_k2048_pair_dpp_f32_f32_out"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_pairrows_f32"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_fourrows_f32"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "pack8_gemv_fixed_dpp_f32_f32_out"),

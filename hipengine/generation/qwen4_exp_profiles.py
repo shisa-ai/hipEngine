@@ -26,6 +26,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
+    Q6_VOCAB_FIXED_DECODE_VARIANT,
     Q8_BLOCK_STAGE_PREFILL_VARIANT,
     Q8_FIXED_PREFILL_VARIANT,
     Q8_GROUP4_PREFILL_VARIANT,
@@ -711,8 +712,8 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    "selected_dual_sparse_exact_repair_bf16", "gguf_q5_k",
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q5k-repair-native.json"),
         _selection("linear", "qwen4exp_single_row_vocab_projection",
-                   "vocab_pack8_gemv_f32_f32_out", "gemv_f32_f32_out", "gguf_q6_k",
-                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q6-head.json"),
+                   Q6_VOCAB_FIXED_DECODE_VARIANT, "vocab_pack8_gemv_f32_f32_out", "gguf_q6_k",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q6-head-fixed.json"),
     )
 
 

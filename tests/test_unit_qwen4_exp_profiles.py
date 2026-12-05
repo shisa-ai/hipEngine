@@ -978,7 +978,11 @@ def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant():
         layout="raw_gguf", quant_key="gguf_q6_k",
     ))
     assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["selected_variant"]
-    assert row["strict_fallback_variant"] == "gemv_f32_f32_out"
+    assert row["selected_variant"] == "vocab_pack8_k2048_pair_dpp_f32_f32_out"
+    assert row["strict_fallback_variant"] == "vocab_pack8_gemv_f32_f32_out"
+    weight.backend = "hip_gfx1100"
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["strict_fallback_variant"]
+    weight.backend = "hip_gfx1151"
     assert qwen4_exp_lm_head_variant(weight, 2, 2048, 248320) is None
     assert qwen4_exp_lm_head_variant(weight, 1, 2560, 248320) is None
     assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248319) is None

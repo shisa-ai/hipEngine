@@ -221,6 +221,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
+    Q6_VOCAB_FIXED_DECODE_VARIANT,
     qwen4_exp_gr_down_pack8_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
 )
@@ -257,9 +258,10 @@ def qwen4_exp_lm_head_variant(
         return None
     if weight.spec.layout != LAYOUT_RAW_GGUF:
         return None
-    variant = "vocab_pack8_gemv_f32_f32_out"
-    key = KernelKey(weight.backend, "linear", weight.spec.quant_key, variant)
-    return variant if is_registered(key) else None
+    for variant in (Q6_VOCAB_FIXED_DECODE_VARIANT, "vocab_pack8_gemv_f32_f32_out"):
+        if is_registered(KernelKey(weight.backend, "linear", weight.spec.quant_key, variant)):
+            return variant
+    return None
 
 
 def _launch_qwen4_exp_dense_pair(

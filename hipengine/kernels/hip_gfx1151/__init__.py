@@ -2026,8 +2026,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
         gguf_q6_k_selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out,
         gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out,
+        Q6_VOCAB_FIXED_DECODE_VARIANT,
         Q8_BLOCK_STAGE_PREFILL_VARIANT,
         Q8_FIXED_DECODE_VARIANT,
+        gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out,
         Q8_FIXED_PREFILL_VARIANT,
         Q8_GROUP4_PREFILL_VARIANT,
         gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out,
@@ -2068,6 +2070,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     mul_key = KernelKey(_capability("BACKEND"), "elementwise", "fp32", "mul")
     if replace or not is_registered(mul_key):
         register(mul_key, mtp_mul_f32, replace=replace)
+
+    q6_vocab_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q6_k", Q6_VOCAB_FIXED_DECODE_VARIANT)
+    if replace or not is_registered(q6_vocab_key):
+        register(q6_vocab_key, gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out, replace=replace)
 
     for variant, launch in (
         ("head_pairrows_f32", gguf_q8_0_head_pairrows_f32),
