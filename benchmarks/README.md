@@ -28,7 +28,7 @@ Loading BF16 activations before accumulation cut the 24 traced Q6_K expert-down 
 
 Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-a75567092.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
 
-A separate warm trace on two of those prompts measured 43.83–43.86 tok/s unprofiled for Qwen4 versus 54.89–54.92 for Qwen3.6. With profiling enabled, GPU kernels accounted for 60–64% of the decode time difference. The rest had no traced kernel or copy activity; the trace cannot assign it solely to CPU overhead. Qwen4 dispatched 150,779 kernels versus 80,320 for Qwen3.6 over the same 128-transition window. [Warm phase traces and kernel breakdown](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
+Separate warm traces on two of those prompts attributed 403–404 ms of the 599–607 ms decode gap to extra GPU kernel activity. Qwen4 issued 146,969 GPU dispatches and 10,287 host graph launches, versus 80,320 and 128 for Qwen3.6. The traces show where host calls overlap gaps in GPU activity, not what caused those gaps. [GPU and HIP runtime traces](results/2026-12-05-gfx1151-qwen4-qwen36-decode-api.json) · [Earlier phase breakdown](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
 
 ## Hy4 Flash Q4_K_M — ZBook
 
