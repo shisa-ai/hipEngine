@@ -1,0 +1,1209 @@
+{
+  "schema": 1,
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "AMD Radeon 8060S (gfx1151)",
+  "model_path": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+  "weights": {
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "shards": [
+      {
+        "bytes": 24719106144,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+      },
+      {
+        "bytes": 11520258240,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "execution_profile": "strict",
+  "commands": {
+    "resident": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_lds_layout_screen.py",
+    "pilot": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_lds_scale_model.py",
+    "public": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_lds_scale_public.py",
+    "trace": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; trace=/tmp/qwen4-opt/q8-lds-scale-public-trace; hipcc --version > \"$trace/compiler.txt\"; export HIPENGINE_COMPILER_VERSION_FILE=\"$trace/compiler.txt\" HIPENGINE_REQUIRE_CACHED_BUILD=1; rocprofv3 --kernel-trace --output-format csv -d \"$trace/$arm\" -- \"$GPY\" -u /tmp/qwen4-opt/q8_lds_scale_public.py general_en-p4096 \"$trace/$arm/phases.json\" --trace; add --parent when arm=parent",
+    "gpu_tests": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -m pytest -q -o addopts='' tests/test_gpu_qwen4exp_q8_coltile_checked_full_rows.py -k block_stage"
+  },
+  "source_diff_sha256": "e16a14583f981dcb1633e5afc184acb69352ff60d5b21f64146b80acc1bcb27f",
+  "measured_kernel_sha256": "d4e3e2d05c04c86ec1201b85cb305c19b3249b822b071bb20bb99980392880ed",
+  "script_sha256": {
+    "q8_lds_layout.inc": "c54fd2737478593db08778dcb15190b724e34ebcf034fc98c3260beb2ce4a646",
+    "q8_lds_layout_screen.py": "34ac10900d8a8e2e5cda15b7cf4c8bb16f799348e705c9c6cd98c537474a9d3f",
+    "q8_lds_scale_model.py": "3eef8b5d88d9656b06e7c57f56ab063a41c9479e3fea0a078d9169ec562ca9e2",
+    "q8_lds_scale_public.py": "3be214a5154b47bb53ca2695efc54b342530f4308667fe0b2188b2d91f7e9905",
+    "qwen4_public_phase_trace.py": "695fcc31a9266c2a5161e2b56dd8c08e1a90dde902e62470c2d4197a81fc153f"
+  },
+  "resident": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "fadf5e3963ccf8e2d70509bd8822a2c5b6b81203",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "b59a3eef96f82e400a06f998b72ef7ac9ba77c575c15f35ff4320da0c267c335",
+    "probe_sha256": "820ffe449cd1ad7454e5841343beeab9a6a0e2e0ed9818b408d0c6df1dcfd90f",
+    "samples": [
+      {
+        "rows": 1056,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "parent": [
+            8.33624267578125,
+            8.228745778401693,
+            8.207386016845703,
+            8.184944152832031,
+            8.145870844523111,
+            8.145697275797525,
+            8.095616658528646,
+            8.087775548299154
+          ],
+          "scale": [
+            8.100610733032227,
+            8.096070607503256,
+            8.098087946573893,
+            8.023239771525065,
+            7.937733332316081,
+            7.955018997192383,
+            7.946630477905273,
+            7.855753580729167
+          ],
+          "code8": [
+            9.640195846557617,
+            9.70297876993815,
+            9.716337203979492,
+            9.553285598754883,
+            9.562274932861328,
+            9.488296508789062,
+            9.452188491821289,
+            9.41976801554362
+          ],
+          "code16": [
+            8.82912508646647,
+            8.983415603637695,
+            8.789825439453125,
+            8.852209091186523,
+            8.739170710245768,
+            8.750445048014322,
+            8.68677838643392,
+            9.164462407430014
+          ]
+        },
+        "medians_ms": {
+          "parent": 8.16540749867757,
+          "scale": 7.989129384358724,
+          "code8": 9.557780265808105,
+          "code16": 8.809475262959797
+        }
+      },
+      {
+        "rows": 2048,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "parent": [
+            15.958065032958984,
+            16.295096079508465,
+            15.701302846272787,
+            15.619134267171225,
+            15.37228520711263,
+            15.297691345214844,
+            15.005383809407553,
+            14.8429323832194
+          ],
+          "scale": [
+            15.722490946451822,
+            15.645183563232422,
+            15.353116353352865,
+            15.307563781738281,
+            15.084571838378906,
+            14.744400024414062,
+            14.711098988850912,
+            14.507715861002604
+          ],
+          "code8": [
+            18.662952423095703,
+            18.49276606241862,
+            18.561856587727863,
+            18.25711186726888,
+            18.12216567993164,
+            17.91293207804362,
+            17.555047353108723,
+            18.07359441121419
+          ],
+          "code16": [
+            17.123823801676433,
+            17.02475865681966,
+            16.894073486328125,
+            16.832237243652344,
+            16.645968119303387,
+            16.411421457926433,
+            16.102589925130207,
+            15.991994222005209
+          ]
+        },
+        "medians_ms": {
+          "parent": 15.495709737141928,
+          "scale": 15.196067810058594,
+          "code8": 18.189638773600258,
+          "code16": 16.739102681477867
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "parent": [
+            31.720720926920574,
+            30.480275472005207,
+            29.93482716878255,
+            29.655250549316406,
+            29.648701985677082,
+            29.608240763346355,
+            30.531453450520832,
+            29.583445231119793
+          ],
+          "scale": [
+            30.88477071126302,
+            31.292826334635418,
+            29.19591013590495,
+            29.057164510091145,
+            28.98088836669922,
+            28.9706548055013,
+            29.05651092529297,
+            29.05262502034505
+          ],
+          "code8": [
+            36.61045837402344,
+            36.26042938232422,
+            35.74002583821615,
+            35.348490397135414,
+            34.719268798828125,
+            34.71276601155599,
+            34.7206064860026,
+            34.64502461751302
+          ],
+          "code16": [
+            33.45818328857422,
+            33.01654052734375,
+            32.35423278808594,
+            31.88311004638672,
+            31.82117970784505,
+            31.89967091878255,
+            32.26213836669922,
+            31.916302998860676
+          ]
+        },
+        "medians_ms": {
+          "parent": 29.795038859049477,
+          "scale": 29.056837717692055,
+          "code8": 35.03454844156901,
+          "code16": 32.089220682779946
+        }
+      },
+      {
+        "rows": 1056,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "parent": [
+            4.069917360941569,
+            4.106943766276042,
+            4.118194580078125,
+            4.1179806391398115,
+            4.1808319091796875,
+            4.1269575754801435,
+            4.11015256245931,
+            4.125461260477702
+          ],
+          "scale": [
+            4.067702929178874,
+            4.050026575724284,
+            4.074192047119141,
+            4.044322649637858,
+            4.121120134989421,
+            3.9787727991739907,
+            4.039834340413411,
+            3.9678188959757485
+          ],
+          "code8": [
+            4.873705546061198,
+            4.873598734537761,
+            4.844490687052409,
+            4.841952641805013,
+            5.124990781148274,
+            4.795785903930664,
+            4.802171389261882,
+            4.76047960917155
+          ],
+          "code16": [
+            4.387500127156575,
+            4.4199873606363935,
+            4.403663635253906,
+            4.472606341044108,
+            4.56798521677653,
+            4.44221560160319,
+            4.4320634206136065,
+            4.423433939615886
+          ]
+        },
+        "medians_ms": {
+          "parent": 4.118087609608969,
+          "scale": 4.047174612681071,
+          "code8": 4.843221664428711,
+          "code16": 4.427748680114746
+        }
+      },
+      {
+        "rows": 2048,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "parent": [
+            8.008655548095703,
+            7.977022806803386,
+            7.95172119140625,
+            7.914411544799805,
+            8.181078592936197,
+            8.027236938476562,
+            7.846310933430989,
+            7.859107971191406
+          ],
+          "scale": [
+            7.8765106201171875,
+            7.844627380371094,
+            7.844587326049805,
+            7.796991348266602,
+            8.168261210123697,
+            7.658063888549805,
+            7.76002820332845,
+            7.607168197631836
+          ],
+          "code8": [
+            9.331644694010416,
+            9.354900995890299,
+            9.31466547648112,
+            9.270155588785807,
+            9.257427851359049,
+            9.226006189982096,
+            9.176740010579428,
+            9.155728022257486
+          ],
+          "code16": [
+            8.552836100260416,
+            8.550578435262045,
+            8.5318234761556,
+            8.575091044108072,
+            8.48520278930664,
+            8.502314885457357,
+            8.440051396687826,
+            8.411010106404623
+          ]
+        },
+        "medians_ms": {
+          "parent": 7.964371999104818,
+          "scale": 7.820789337158203,
+          "code8": 9.263791720072428,
+          "code16": 8.517069180806478
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "parent": [
+            15.915772755940756,
+            15.81734848022461,
+            15.7057253519694,
+            15.614794413248697,
+            16.122521718343098,
+            15.31341552734375,
+            14.941357930501303,
+            14.87710444132487
+          ],
+          "scale": [
+            15.69821802775065,
+            15.611602783203125,
+            15.380968729654947,
+            15.281743367513021,
+            15.216206868489584,
+            14.692918141682943,
+            14.684369405110678,
+            14.49191411336263
+          ],
+          "code8": [
+            18.558785756429035,
+            18.525042215983074,
+            18.40899912516276,
+            18.224051157633465,
+            18.13103739420573,
+            17.87866973876953,
+            17.485238393147785,
+            17.38543701171875
+          ],
+          "code16": [
+            17.067347208658855,
+            17.0105463663737,
+            16.874720255533855,
+            16.8108393351237,
+            16.63454818725586,
+            16.415069580078125,
+            16.03000005086263,
+            16.00202814737956
+          ]
+        },
+        "medians_ms": {
+          "parent": 15.660259882609049,
+          "scale": 15.248975118001303,
+          "code8": 18.177544275919598,
+          "code16": 16.72269376118978
+        }
+      }
+    ]
+  },
+  "teacher_pilot": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "fadf5e3963ccf8e2d70509bd8822a2c5b6b81203",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "b59a3eef96f82e400a06f998b72ef7ac9ba77c575c15f35ff4320da0c267c335",
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "probe_sha256": "820ffe449cd1ad7454e5841343beeab9a6a0e2e0ed9818b408d0c6df1dcfd90f",
+    "forced_steps": 8,
+    "rows": [
+      {
+        "case": "code-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "b577a7746d481fad3d6bef5631622c94422feaf6518974debb538b8f3ed0c4a5",
+        "arm": "parent",
+        "prefill_ms": 2166.735585,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "85683e7772e4e3fe4ef8b9e0ce00ae528fd5c680ea770eeab54a1186925deae1"
+      },
+      {
+        "case": "code-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "b577a7746d481fad3d6bef5631622c94422feaf6518974debb538b8f3ed0c4a5",
+        "arm": "scale",
+        "prefill_ms": 2138.867352,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "85683e7772e4e3fe4ef8b9e0ce00ae528fd5c680ea770eeab54a1186925deae1"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 2048,
+        "prompt_sha256": "4acd77e1cd8f4340b8c993d0f29e332c407eceda3044abfa29c3f1f2eaa6f631",
+        "arm": "scale",
+        "prefill_ms": 4188.185665,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "376a4771281df8033dcc814bf268d7aff48778a5ccebe4cabf39d8392d9753b6"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 2048,
+        "prompt_sha256": "4acd77e1cd8f4340b8c993d0f29e332c407eceda3044abfa29c3f1f2eaa6f631",
+        "arm": "parent",
+        "prefill_ms": 4282.765279,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "376a4771281df8033dcc814bf268d7aff48778a5ccebe4cabf39d8392d9753b6"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "parent",
+        "prefill_ms": 8529.604028,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "scale",
+        "prefill_ms": 8530.016567,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "scale",
+        "prefill_ms": 8539.506329,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "prefill_ms": 8560.776728,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      }
+    ]
+  },
+  "public_ab": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "fadf5e3963ccf8e2d70509bd8822a2c5b6b81203",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "parent_library_sha256": "3b7ae1d739dd8f92fe9c9deb587871999ece0b10ab1f1a615ce5654ac61be2fc",
+    "rows": [
+      {
+        "case": "general_ja-p4096",
+        "arm": "parent",
+        "warmup": true,
+        "repetition": 0,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9299892485141754,
+          "prefill_wall_ms": 8422.708723694086,
+          "decode_wall_ms": 3088.9930110424757,
+          "request_wall_ms": 11514.631723985076,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 486.304362927506,
+        "decode_tok_s": 41.43745212191415
+      },
+      {
+        "case": "general_ja-p4096",
+        "arm": "default",
+        "warmup": true,
+        "repetition": 1,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7524959295988083,
+          "prefill_wall_ms": 8500.854204874486,
+          "decode_wall_ms": 2984.501513186842,
+          "request_wall_ms": 11488.108213990927,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 481.8339311890924,
+        "decode_tok_s": 42.88823424429159
+      },
+      {
+        "case": "general_ja-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 2,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9345969669520855,
+          "prefill_wall_ms": 8483.585712965578,
+          "decode_wall_ms": 2980.1738909445703,
+          "request_wall_ms": 11466.6942008771,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 482.8147128566201,
+        "decode_tok_s": 42.95051385724013
+      },
+      {
+        "case": "general_ja-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 3,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.845429815351963,
+          "prefill_wall_ms": 8528.714079875499,
+          "decode_wall_ms": 2980.6139450520277,
+          "request_wall_ms": 11512.173454742879,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 480.2599737356646,
+        "decode_tok_s": 42.94417269720105
+      },
+      {
+        "case": "general_ja-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 4,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.1405137851834297,
+          "prefill_wall_ms": 8529.090699274093,
+          "decode_wall_ms": 2979.6912018209696,
+          "request_wall_ms": 11511.922414880246,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 480.23876687682645,
+        "decode_tok_s": 42.95747153992862
+      },
+      {
+        "case": "general_ja-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 5,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7918503619730473,
+          "prefill_wall_ms": 8488.23791090399,
+          "decode_wall_ms": 3005.5500101298094,
+          "request_wall_ms": 11496.579771395773,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 482.55009378781415,
+        "decode_tok_s": 42.5878789468127
+      },
+      {
+        "case": "general_ja-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 6,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.768374979496002,
+          "prefill_wall_ms": 8486.527361907065,
+          "decode_wall_ms": 2995.6806250847876,
+          "request_wall_ms": 11484.976361971349,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 482.6473568429714,
+        "decode_tok_s": 42.72818635210059
+      },
+      {
+        "case": "general_ja-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 7,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9341569170355797,
+          "prefill_wall_ms": 8520.054092165083,
+          "decode_wall_ms": 2979.2344169691205,
+          "request_wall_ms": 11502.222666051239,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 480.748121513292,
+        "decode_tok_s": 42.96405790391576
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "default",
+        "warmup": true,
+        "repetition": 0,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.937803976237774,
+          "prefill_wall_ms": 8498.510748147964,
+          "decode_wall_ms": 2982.4408516287804,
+          "request_wall_ms": 11483.889403752983,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 481.96679646402987,
+        "decode_tok_s": 42.917867065191324
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "warmup": true,
+        "repetition": 1,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9728892259299755,
+          "prefill_wall_ms": 8537.239469587803,
+          "decode_wall_ms": 2981.4813174307346,
+          "request_wall_ms": 11521.693676244467,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 479.78038036664844,
+        "decode_tok_s": 42.93167938087329
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 2,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7775028720498085,
+          "prefill_wall_ms": 8540.819535031915,
+          "decode_wall_ms": 2981.8452657200396,
+          "request_wall_ms": 11525.442303624004,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 479.5792702561411,
+        "decode_tok_s": 42.9264393667628
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 3,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8403508476912975,
+          "prefill_wall_ms": 8501.355296000838,
+          "decode_wall_ms": 2984.793194103986,
+          "request_wall_ms": 11488.988840952516,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 481.80553069306706,
+        "decode_tok_s": 42.884043106519044
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 4,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8105140663683414,
+          "prefill_wall_ms": 8507.607494015247,
+          "decode_wall_ms": 2980.968421790749,
+          "request_wall_ms": 11491.386429872364,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 481.45145422862635,
+        "decode_tok_s": 42.93906606468072
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 5,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.717169001698494,
+          "prefill_wall_ms": 8541.194332297891,
+          "decode_wall_ms": 2979.830099735409,
+          "request_wall_ms": 11523.741601034999,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 479.55822577543756,
+        "decode_tok_s": 42.95546917636869
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 6,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7555711567401886,
+          "prefill_wall_ms": 8529.157453682274,
+          "decode_wall_ms": 2979.7961809672415,
+          "request_wall_ms": 11511.709205806255,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 480.23500823421233,
+        "decode_tok_s": 42.955958134845055
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 7,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.03960544988513,
+          "prefill_wall_ms": 8509.946258738637,
+          "decode_wall_ms": 2981.5418920479715,
+          "request_wall_ms": 11494.527756236494,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "prefill_tok_s": 481.3191382723395,
+        "decode_tok_s": 42.93080715766128
+      }
+    ],
+    "manifest": "b59a3eef96f82e400a06f998b72ef7ac9ba77c575c15f35ff4320da0c267c335"
+  },
+  "public_summary": {
+    "general_ja-p4096": {
+      "parent": {
+        "prefill_tok_s": 480.2599737356646,
+        "decode_tok_s": 42.95747153992862
+      },
+      "default": {
+        "prefill_tok_s": 482.6473568429714,
+        "decode_tok_s": 42.72818635210059
+      },
+      "prefill_tok_s_delta_pct": 0.49710224417345295,
+      "decode_tok_s_delta_pct": -0.5337492631867446,
+      "paired_prefill_wall_ratios": [
+        0.9947086551985127,
+        0.9952101824437651,
+        0.9960649627460877
+      ]
+    },
+    "mixed_ja_en-p4096": {
+      "parent": {
+        "prefill_tok_s": 479.5792702561411,
+        "decode_tok_s": 42.95546917636869
+      },
+      "default": {
+        "prefill_tok_s": 481.45145422862635,
+        "decode_tok_s": 42.93080715766128
+      },
+      "prefill_tok_s_delta_pct": 0.3903805040374797,
+      "decode_tok_s_delta_pct": -0.05741298880045376,
+      "paired_prefill_wall_ratios": [
+        0.9953793381455719,
+        0.9960676648983809,
+        0.9977475858491341
+      ]
+    }
+  },
+  "trace": {
+    "parent": {
+      "request": {
+        "case": "general_en-p4096",
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "fadf5e3963ccf8e2d70509bd8822a2c5b6b81203",
+          "tracked_clean": false
+        },
+        "manifest": "b59a3eef96f82e400a06f998b72ef7ac9ba77c575c15f35ff4320da0c267c335",
+        "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.0758632346987724,
+          "prefill_wall_ms": 8690.433789975941,
+          "decode_wall_ms": 3223.90865907073,
+          "request_wall_ms": 11917.41831228137,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2649324626819915,
+            2649333317253705
+          ],
+          "decode": [
+            2649333317253705,
+            2649336541162364
+          ]
+        }
+      },
+      "csv_sha256": "ff8823a82d23fb6a426555594698388b25e1e2bfa6567d39bc599bab8832c992",
+      "kernel_ms": 1743.27136,
+      "shapes": {
+        "4096": {
+          "calls": 30,
+          "median_us": 15820.169,
+          "total_ms": 477.868897
+        },
+        "8192": {
+          "calls": 40,
+          "median_us": 31516.7875,
+          "total_ms": 1265.402463
+        }
+      }
+    },
+    "default": {
+      "request": {
+        "case": "general_en-p4096",
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "fadf5e3963ccf8e2d70509bd8822a2c5b6b81203",
+          "tracked_clean": false
+        },
+        "manifest": "b59a3eef96f82e400a06f998b72ef7ac9ba77c575c15f35ff4320da0c267c335",
+        "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 4.19549411162734,
+          "prefill_wall_ms": 8662.876137066633,
+          "decode_wall_ms": 3225.1033606007695,
+          "request_wall_ms": 11892.17499177903,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2649309155822724,
+            2649317818698861
+          ],
+          "decode": [
+            2649317818698861,
+            2649321043802222
+          ]
+        }
+      },
+      "csv_sha256": "c2ac5b3b652e4524181d07a753c9b4d18b70662c4c171625e7f970dbed23df84",
+      "kernel_ms": 1714.892268,
+      "shapes": {
+        "4096": {
+          "calls": 30,
+          "median_us": 15615.906,
+          "total_ms": 469.018861
+        },
+        "8192": {
+          "calls": 40,
+          "median_us": 31069.2275,
+          "total_ms": 1245.873407
+        }
+      }
+    }
+  },
+  "notes": [
+    "Single uncached request with BF16 KV, no speculation. Public timing has one warmup per arm and case, then three measured 4K/128 samples per arm.",
+    "Both arms use the same stage4 wrapper; the parent arm overrides only the shared library at that call. The backend registry keys and profile manifest are unchanged.",
+    "llama.cpp and Qwen3.6 were not rerun for this experiment."
+  ]
+}

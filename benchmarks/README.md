@@ -15,6 +15,8 @@ Ranges are per-prompt medians for four matched prompts. llama.cpp prefilled 2.61
 
 In a later hipEngine-only comparison, fixed-size Q8 projections raised public decode medians from 41.67 to 42.89 tok/s on English and from 41.64 to 42.91 tok/s on a mixed Japanese/English rerun. The initial mixed-language bracket was slower (41.69 to 41.34 tok/s); all six pairs in the rerun favored the new kernel. Greedy outputs matched. [Paired timings and matched GPU traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-decode.json).
 
+Sharing converted Q8 scales raised public 4K/128 prefill from 479.6–480.3 to 481.5–482.6 tok/s on two prompts. All six timed pairs favored the new kernel, with identical greedy output. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q8-shared-scale.json).
+
 The separate Qwen3.6-35B-A3B UD-Q4_K_M run measured 1,603.9 prefill and 57.21 decode tok/s at 4K/128. That run used repeated input tokens and a different timing harness; it is a shape-only reference.
 
 After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
