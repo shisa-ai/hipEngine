@@ -1,6 +1,6 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-12-04 UTC**
+Last updated: **2026-12-05 UTC**
 
 ## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
 
@@ -13,7 +13,7 @@ Last updated: **2026-12-04 UTC**
 
 Ranges are medians across four prompts with the same input IDs. Each engine reproduced its own greedy outputs, but the outputs differed between engines. [Paired workloads, timings, and protocol](results/2026-12-04-gfx1151-qwen4-peer-4k-refresh.json).
 
-A separate hipEngine-only A/B measured **466.4–468.2 prefill tok/s** on two 4K prompts, up from 460.5–462.3 tok/s with the same greedy outputs. [Paired Q4_K prefill timings](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json).
+After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
 
 ## Hy4 Flash Q4_K_M — ZBook
 

@@ -233,6 +233,7 @@ def _selected_router_producer_variant(*, recovery: bool = False) -> str:
 _GDN_WIDE_VARIANT = "qwen4exp_sigmoid_wave_norm_prefill"
 _GDN_NARROW_VARIANT = "qwen4exp_sigmoid_wave_norm_narrow_prefill"
 _GDN_NARROW_SCOPE = "prefill_rows_2_4096_serial_gdn_hk16_hv48_d128"
+_GDN_PRESCALE_VARIANT = "qwen4exp_sigmoid_prescale_prefill"
 _QWEN4_GDN_NARROW_SCOPE = "prefill_rows_2_4096_serial_gdn_hk16_hv32_d128"
 # The tile-16 GDN prefill leaf is request-local generator/runner state
 # (``gdn_tile16_variant``), published from the plan's own tiled-GDN selection.
@@ -665,9 +666,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         _selection("linear", "qwen4exp_c1_q5k_gate_up_k2048",
                    Q5_GATE_DECODE_BLOCK_VARIANT, "selected_k2048_dpp_decode_bf16_bf16_out",
                    "gguf_q5_k", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q5k-gate-block.json"),
-        _selection("gdn_recurrence_norm_gate", _QWEN4_GDN_NARROW_SCOPE, _GDN_NARROW_VARIANT,
-                   "qwen4exp_sigmoid_strict_prefill", "f32_state",
-                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-gdn-register.json"),
+        _selection("gdn_recurrence_norm_gate", _QWEN4_GDN_NARROW_SCOPE, _GDN_PRESCALE_VARIANT,
+                   _GDN_NARROW_VARIANT, "f32_state",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-gdn-prescale.json"),
         _selection("linear", _Q8_CHECKED_SCOPE, _Q8_CHECKED_VARIANT,
                    "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out", "gguf_q8_0",
                    evidence=_QWEN4_35B_Q8_SCHEDULE_EVIDENCE),
@@ -1818,7 +1819,9 @@ def _bind(
     generator.gdn_prefill_variant = gdn_prefill_variant
     _record_owner_transport(generator, _ROUTER_VARIANT_ENV, router_producer_variant)
     generator.router_producer_variant = router_producer_variant
-    generator.gdn_register_prefill = production or gdn_prefill_variant == _GDN_NARROW_VARIANT
+    generator.gdn_register_prefill = production or gdn_prefill_variant in (
+        _GDN_NARROW_VARIANT, _GDN_PRESCALE_VARIANT,
+    )
     generator.gdn_peer_prefill_layers = gdn_peer_prefill_layers
     generator.q51_down_m1 = q51_down_m1
     generator.q51_pair_prefill = production

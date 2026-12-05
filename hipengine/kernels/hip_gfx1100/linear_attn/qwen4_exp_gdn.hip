@@ -221,7 +221,7 @@ __device__ inline void exact_norm128_wave_tail(float* values) {
 }
 
 template <bool REGISTER_STATE = false, bool WAVE_NORM = false,
-          bool NARROW_INDEX = false>
+          bool NARROW_INDEX = false, bool PRESCALE = false>
 __global__ void __launch_bounds__(REGISTER_STATE ? 128 : 1024)
 qwen4_exp_gdn_prefill_f32_kernel(
     const float* __restrict__ conv,
@@ -300,6 +300,13 @@ qwen4_exp_gdn_prefill_f32_kernel(
     const float q_scale = rsqrtf(reductions[0] + 1.0e-6f)
         * rsqrtf(static_cast<float>(head_k_dim));
     const float k_scale = rsqrtf(norm_reductions[0] + 1.0e-6f);
+    if constexpr (PRESCALE) {
+      static_assert(REGISTER_STATE && WAVE_NORM);
+      // Round each FP32 product once before reusing it across value columns.
+      query[value_index] *= q_scale;
+      key[value_index] *= k_scale;
+      __syncthreads();
+    }
     const float beta = sigmoid_f32(beta_logits[token * num_v_heads + v_head]);
     const float decay = expf(
         a[v_head] * softplus_f32(alpha[token * num_v_heads + v_head] + dt_bias[v_head]));
@@ -309,15 +316,15 @@ qwen4_exp_gdn_prefill_f32_kernel(
       if constexpr (REGISTER_STATE) {
 #pragma unroll
         for (int column = 0; column < 128; ++column)
-          memory += key[column] * k_scale * saved_state[column] * decay;
+          memory += (PRESCALE ? key[column] : key[column] * k_scale) * saved_state[column] * decay;
         const float delta = (conv_row[v_offset + value_index] - memory) * beta;
 #pragma unroll
         for (int column = 0; column < 128; ++column) {
-          float next = saved_state[column] * decay + key[column] * k_scale * delta;
+          float next = saved_state[column] * decay + (PRESCALE ? key[column] : key[column] * k_scale) * delta;
           // Preserve the parent's FP32 state-store boundary before Q accumulation.
           asm volatile("" : "+v"(next));
           saved_state[column] = next;
-          core_value += query[column] * q_scale * next;
+          core_value += (PRESCALE ? query[column] : query[column] * q_scale) * next;
         }
       } else {
         for (index_t column = 0; column < head_k_dim; ++column) {
@@ -1678,7 +1685,7 @@ extern "C" int hipengine_qwen4_exp_gdn_prefill_f32(
 }
 
 
-template <bool WAVE_NORM, bool NARROW_INDEX = false>
+template <bool WAVE_NORM, bool NARROW_INDEX = false, bool PRESCALE = false>
 int launch_register_gdn(
     const void* conv, const void* output_gate, const void* alpha,
     const void* beta_logits, const void* dt_bias, const void* a,
@@ -1699,7 +1706,11 @@ int launch_register_gdn(
     if (tokens > INT32_MAX / qkv_width)
       return static_cast<int>(hipErrorInvalidValue);
   }
-  hipLaunchKernelGGL((qwen4_exp_gdn_prefill_f32_kernel<true, WAVE_NORM, NARROW_INDEX>),
+  if constexpr (PRESCALE) {
+    if (tokens < 2 || tokens > 4096 || num_k_heads != 16 || num_v_heads != 32)
+      return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL((qwen4_exp_gdn_prefill_f32_kernel<true, WAVE_NORM, NARROW_INDEX, PRESCALE>),
       dim3(static_cast<uint32_t>(num_v_heads)), dim3(128), 640 * sizeof(float), stream,
       static_cast<const float*>(conv), static_cast<const float*>(output_gate),
       static_cast<const float*>(alpha), static_cast<const float*>(beta_logits),
@@ -1724,6 +1735,13 @@ extern "C" int hipengine_qwen4_exp_gdn_wave_norm_narrow_prefill_f32(
     int64_t t, int64_t hk, int64_t hv, int64_t dk, int64_t dv, hipStream_t s) {
   return launch_register_gdn<true, true>(c, gate, alpha, beta, dt, a, norm,
                                          state, out, t, hk, hv, dk, dv, s);
+}
+extern "C" int hipengine_qwen4_exp_gdn_prescale_prefill_f32(
+    const void* c, const void* gate, const void* alpha, const void* beta,
+    const void* dt, const void* a, const void* norm, void* state, void* out,
+    int64_t t, int64_t hk, int64_t hv, int64_t dk, int64_t dv, hipStream_t s) {
+  return launch_register_gdn<true, true, true>(c, gate, alpha, beta, dt, a, norm,
+                                              state, out, t, hk, hv, dk, dv, s);
 }
 #undef REGISTER_GDN_ENTRY
 

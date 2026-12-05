@@ -20,7 +20,8 @@ def hip_available():
 
 
 class Fixture:
-    def __init__(self, tokens):
+    def __init__(self, tokens, value_heads=48):
+        self.value_heads = value_heads
         self.runtime = get_hip_runtime()
         self.allocations = []
         self.tokens = tokens
@@ -29,25 +30,25 @@ class Fixture:
         self.k = rng.normal(0, 0.05, (tokens, 16, 128)).astype(np.float32)
         self.q[:, 0] = 0
         self.k[:, 0] = 0
-        self.v = rng.normal(0, 0.05, (tokens, 48, 128)).astype(np.float32)
+        self.v = rng.normal(0, 0.05, (tokens, value_heads, 128)).astype(np.float32)
         conv = np.concatenate(
             (self.q.reshape(tokens, -1), self.k.reshape(tokens, -1), self.v.reshape(tokens, -1)),
             axis=1,
         )
-        self.gate = rng.normal(0, 0.5, (tokens, 48, 128)).astype(np.float32)
-        self.alpha = rng.normal(-0.2, 0.1, (tokens, 48)).astype(np.float32)
-        self.beta = rng.normal(0, 0.2, (tokens, 48)).astype(np.float32)
-        self.dt = rng.normal(-1, 0.1, 48).astype(np.float32)
-        self.a = -np.exp(rng.normal(-0.5, 0.1, 48)).astype(np.float32)
+        self.gate = rng.normal(0, 0.5, (tokens, value_heads, 128)).astype(np.float32)
+        self.alpha = rng.normal(-0.2, 0.1, (tokens, value_heads)).astype(np.float32)
+        self.beta = rng.normal(0, 0.2, (tokens, value_heads)).astype(np.float32)
+        self.dt = rng.normal(-1, 0.1, value_heads).astype(np.float32)
+        self.a = -np.exp(rng.normal(-0.5, 0.1, value_heads)).astype(np.float32)
         self.norm = rng.normal(1, 0.05, 128).astype(np.float32)
-        self.state = rng.normal(0, 0.01, (48, 128, 128)).astype(np.float32)
+        self.state = rng.normal(0, 0.01, (value_heads, 128, 128)).astype(np.float32)
         self.inputs = [
             _upload(x, self.runtime, self.allocations)
             for x in (conv, self.gate, self.alpha, self.beta, self.dt, self.a, self.norm)
         ]
         self.states = [_upload(self.state, self.runtime, self.allocations) for _ in range(2)]
         self.outputs = [
-            _alloc((tokens, 48, 128), np.float32, self.runtime, self.allocations) for _ in range(2)
+            _alloc((tokens, value_heads, 128), np.float32, self.runtime, self.allocations) for _ in range(2)
         ]
         self.library = gdn.build_qwen4_exp_gdn(load=True)
 
@@ -57,15 +58,16 @@ class Fixture:
         fn = fn or (gdn.qwen4_exp_gdn_register_prefill_f32 if candidate else gdn.qwen4_exp_gdn_prefill_f32)
         for lo, hi in [(0, self.tokens)] if split is None else [(0, split), (split, self.tokens)]:
             ptrs = [x.ptr for x in self.inputs]
-            for i, width in enumerate((10240, 6144, 48, 48)):
+            hv = self.value_heads
+            for i, width in enumerate(((32 + hv) * 128, hv * 128, hv, hv)):
                 ptrs[i] += lo * width * 4
             fn(
                 *ptrs,
                 self.states[idx].ptr,
-                self.outputs[idx].ptr + lo * 6144 * 4,
+                self.outputs[idx].ptr + lo * hv * 128 * 4,
                 hi - lo,
                 16,
-                48,
+                hv,
                 128,
                 128,
                 library=self.library,
@@ -76,7 +78,7 @@ class Fixture:
     def result(self, candidate):
         i = int(candidate)
         return (
-            _download(self.outputs[i], (self.tokens, 48, 128), np.float32, self.runtime),
+            _download(self.outputs[i], (self.tokens, self.value_heads, 128), np.float32, self.runtime),
             _download(self.states[i], self.state.shape, np.float32, self.runtime),
         )
 
@@ -127,6 +129,32 @@ def test_register_gdn_exact(tokens):
             kl = np.sum(np.exp(lp) * (lp - lq), axis=-1)
             assert float(kl.max()) <= 0.05
             assert np.mean(logits.argmax(-1) == reference.argmax(-1)) >= 0.90
+    finally:
+        f.close()
+
+
+@pytest.mark.skipif(not hip_available(), reason="HIP unavailable")
+@pytest.mark.parametrize("tokens", [2, 17, 777, 4096])
+def test_prescaled_gdn_matches_narrow_prefill_and_split(tokens):
+    f = Fixture(tokens, value_heads=32)
+    try:
+        f.run(False, fn=gdn.qwen4_exp_gdn_wave_norm_narrow_prefill_f32)
+        expected = f.result(False)
+        for split in (None, 7) if tokens > 8 else (None,):
+            f.run(True, split=split, fn=gdn.qwen4_exp_gdn_prescale_prefill_f32)
+            for actual, reference in zip(f.result(True), expected, strict=True):
+                np.testing.assert_array_equal(actual.view(np.uint32), reference.view(np.uint32))
+        if tokens == 17:
+            mapping = np.arange(32) % 16
+            q, k = f.q[:, mapping].copy(), f.k[:, mapping].copy()
+            q /= np.sqrt(np.sum(q*q, axis=-1, keepdims=True) + np.float32(1e-6))
+            q /= np.sqrt(np.float32(128))
+            k /= np.sqrt(np.sum(k*k, axis=-1, keepdims=True) + np.float32(1e-6))
+            beta = 1 / (1 + np.exp(-f.beta))
+            decay = np.exp(f.a * np.log1p(np.exp(f.alpha + f.dt)))
+            core, state = gdn_prefill_recurrent_segments(q, k, f.v, beta, decay, f.state[None], [0, tokens], [0])
+            np.testing.assert_allclose(expected[0], sigmoid_gated_rmsnorm(core, f.norm, f.gate), rtol=5e-5, atol=5e-5)
+            np.testing.assert_allclose(expected[1], state[0], rtol=5e-5, atol=5e-5)
     finally:
         f.close()
 

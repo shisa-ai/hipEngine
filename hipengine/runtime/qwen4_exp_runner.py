@@ -563,8 +563,15 @@ def qwen4_exp_gdn_register_prefill_selected(
         return False
     geometry = (num_k_heads, num_v_heads, head_dim)
     if geometry == (16, 32, 128):
-        if rows > 4096 or variant != GDN_PREFILL_NARROW_VARIANT:
+        if rows > 4096 or variant not in (GDN_PREFILL_NARROW_VARIANT, GDN_PREFILL_PRESCALE_VARIANT):
             return False
+        if variant == GDN_PREFILL_PRESCALE_VARIANT:
+            key = KernelKey(backend, "gdn_recurrence_norm_gate", "f32_state", variant)
+            return is_registered(_qwen4_exp_gdn_prefill_key(
+                KernelKey(backend, key.layer, key.quant, GDN_PREFILL_PARENT_VARIANT),
+                rows=rows, num_k_heads=num_k_heads, num_v_heads=num_v_heads,
+                head_dim=head_dim, variant=variant,
+            ))
         required = GDN_PREFILL_NARROW_VARIANT
     elif geometry == (16, 48, 128):
         required = GDN_PREFILL_PARENT_VARIANT
@@ -4306,6 +4313,7 @@ def _qwen4_exp_q51_register_cache_key(
 GDN_PREFILL_PARENT_VARIANT = "qwen4exp_sigmoid_register_prefill"
 GDN_PREFILL_WIDE_VARIANT = "qwen4exp_sigmoid_wave_norm_prefill"
 GDN_PREFILL_NARROW_VARIANT = "qwen4exp_sigmoid_wave_norm_narrow_prefill"
+GDN_PREFILL_PRESCALE_VARIANT = "qwen4exp_sigmoid_prescale_prefill"
 _GDN_PREFILL_UNSET = object()
 
 
@@ -5272,6 +5280,12 @@ def _qwen4_exp_gdn_prefill_key(
     if key.variant != GDN_PREFILL_PARENT_VARIANT:
         return key
     variant = str(variant or "")
+    if variant == GDN_PREFILL_PRESCALE_VARIANT:
+        if 2 <= rows <= 4096 and (num_k_heads, num_v_heads, head_dim) == (16, 32, 128):
+            prescale = KernelKey(key.backend, key.layer, key.quant, variant)
+            if is_registered(prescale):
+                return prescale
+        variant = GDN_PREFILL_NARROW_VARIANT
     if variant not in (GDN_PREFILL_WIDE_VARIANT, GDN_PREFILL_NARROW_VARIANT):
         return key
     if (variant == GDN_PREFILL_NARROW_VARIANT and 2 <= rows <= 4096

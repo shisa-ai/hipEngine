@@ -383,6 +383,10 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         ),
         KernelKey(
             "hip_gfx1151", "gdn_recurrence_norm_gate", "f32_state",
+            "qwen4exp_sigmoid_prescale_prefill",
+        ),
+        KernelKey(
+            "hip_gfx1151", "gdn_recurrence_norm_gate", "f32_state",
             "qwen4exp_gdn_rowsplit_prefill",
         ),
         KernelKey(

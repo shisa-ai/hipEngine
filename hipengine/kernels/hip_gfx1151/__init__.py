@@ -2206,6 +2206,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
         qwen4_exp_gdn_decode_rowsplit_f32,
         qwen4_exp_gdn_prefill_rowsplit_f32,
+        qwen4_exp_gdn_prescale_prefill_f32,
         qwen4_exp_gdn_prefill_tiled16_dpp_f32,
         qwen4_exp_gdn_prefill_tiled16_multi_f32,
     )
@@ -2225,6 +2226,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     ):
         if replace or not is_registered(warp_key):
             register(warp_key, warp_fn, replace=replace)
+    prescale_key = KernelKey(_capability("BACKEND"), "gdn_recurrence_norm_gate", "f32_state",
+                             "qwen4exp_sigmoid_prescale_prefill")
+    if replace or not is_registered(prescale_key):
+        register(prescale_key, qwen4_exp_gdn_prescale_prefill_f32, replace=replace)
     rowsplit_key = KernelKey(
         _capability("BACKEND"), "gdn_recurrence_norm_gate", "f32_state",
         "qwen4exp_gdn_rowsplit_prefill",

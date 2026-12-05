@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing normalized query and key values raised paired public 4K/128 prefill from 467.1–468.1 to 469.1–470.2 tok/s (+0.43–0.44%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
+
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing Q4_K activation packing raised paired public 4K/128 prefill from 460.5–462.3 to 466.4–468.2 tok/s (+1.29–1.30%), with identical greedy outputs and no extra allocation. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json).
 
 - **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing Q5_K activation packing raised paired public 4K/128 prefill from 460.5–460.7 to 463.2–463.4 tok/s (+0.59–0.60%) with identical greedy outputs and no extra allocation. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-q5-token-pack.json).

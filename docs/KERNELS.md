@@ -279,7 +279,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | --- | --- |
 | `fused/qwen4_exp_gr.hip` | Gated branch reads, writes, and mixing. |
 | `fused/qwen4_exp_ple.hip` | Positional-embedding gating, convolution, and addition. |
-| `linear_attn/qwen4_exp_gdn.hip` | Gated delta recurrence with sigmoid output gating. |
+| `linear_attn/qwen4_exp_gdn.hip` | Gated delta recurrence with sigmoid output gating; on gfx1151 the D128, 16-key/32-value-head prefill variant reuses normalized queries and keys, with the ordered narrow kernel as fallback. |
 | `attention/qwen4_exp_qsa.hip` | Sparse-attention rotary transforms, block pooling/scoring/selection, and attention. |
 | `attention/qwen4_exp_qsa_flash.hip` | Flash-style dense prefill attention. |
 | `quant/qwen4_exp_q5_1.hip` | Raw Q5_1 selected-expert projections; `selected_pack8_chunk8_gemv` is the pack8 production sibling (eight-input runs per thread, one wave per pack). |

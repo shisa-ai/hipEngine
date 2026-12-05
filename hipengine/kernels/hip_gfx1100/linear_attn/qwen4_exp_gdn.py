@@ -883,6 +883,7 @@ def qwen4_exp_gdn_prefill_f32(
     _register_state: bool = False,
     _wave_norm: bool = False,
     _narrow_index: bool = False,
+    _prescale: bool = False,
 ) -> None:
     """Run exact serial-order FP32-state Qwen4Exp recurrence for token rows."""
 
@@ -903,7 +904,8 @@ def qwen4_exp_gdn_prefill_f32(
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(
         library,
-        ("hipengine_qwen4_exp_gdn_wave_norm_narrow_prefill_f32" if _narrow_index else
+        ("hipengine_qwen4_exp_gdn_prescale_prefill_f32" if _prescale else
+         "hipengine_qwen4_exp_gdn_wave_norm_narrow_prefill_f32" if _narrow_index else
          "hipengine_qwen4_exp_gdn_wave_norm_prefill_f32" if _wave_norm else
          "hipengine_qwen4_exp_gdn_register_prefill_f32" if _register_state
          else "hipengine_qwen4_exp_gdn_prefill_f32"),
@@ -1001,6 +1003,14 @@ def qwen4_exp_gdn_wave_norm_narrow_prefill_f32(*args, **kwargs):
 
     qwen4_exp_gdn_prefill_f32(
         *args, **kwargs, _register_state=True, _wave_norm=True, _narrow_index=True
+    )
+
+
+def qwen4_exp_gdn_prescale_prefill_f32(*args, **kwargs):
+    """Reuse normalized Q/K across value columns on the 16/32/128 route."""
+    qwen4_exp_gdn_prefill_f32(
+        *args, **kwargs, _register_state=True, _wave_norm=True,
+        _narrow_index=True, _prescale=True,
     )
 
 
