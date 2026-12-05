@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: after the Q8 changes, hipEngine led llama.cpp HIP decode by 2.95–3.19% across all four matched 4K/128 prompts, reversing its earlier 0.02–0.74% deficit. llama.cpp remained 2.61–2.67× faster at prefill. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-post-q8.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing converted Q8 scales raised public 4K/128 prefill from 479.6–480.3 to 481.5–482.6 tok/s (+0.39–0.50%) with identical greedy outputs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q8-shared-scale.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: fixed-size Q8 projections raised 4K/128 public decode from 41.67 to 42.89 tok/s (+2.91%) on English and from 41.64 to 42.91 tok/s (+3.06%) on the mixed-language rerun, with identical outputs. [Initial brackets, rerun, and GPU traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-decode.json).
