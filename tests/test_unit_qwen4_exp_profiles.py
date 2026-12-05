@@ -875,8 +875,8 @@ def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
     assert q5_down['selected_variant'] == 'selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out'
     assert q5_down['strict_fallback_variant'] == 'selected_grouped_k512_col4_gemv_bf16_bf16_out'
     q6_down = rows['prefill_rows_ge64_exact_grouped_down_gguf_q6_k', 'gguf_q6_k']
-    assert q6_down['selected_variant'] == 'selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out'
-    assert q6_down['strict_fallback_variant'] == 'selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out'
+    assert q6_down['selected_variant'] == 'selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out'
+    assert q6_down['strict_fallback_variant'] == 'selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out'
     assert rows['qwen4exp_c1_h256_indexed_sparse_decode_v2', 'bf16_kv']['selected_variant'] == 'strict_ordered_three_pass_v2_spans'
 
 

@@ -225,7 +225,7 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
             sentinel = np.full_like(got, 0x7FC1)
             tiles = ("col4", "col4_dpp")
             if quant == "q6_k" and n % 8 == 0:
-                tiles += ("col8_dpp",)
+                tiles += ("col8_dpp", "col8_dpp_coalesced")
             for tile in tiles:
                 launch = getattr(gemv, f"gguf_{quant}_selected_grouped_k512_{tile}_gemv_bf16_bf16_out")
                 copy_host_to_device(output, host_array_ptr(sentinel), runtime=runtime)

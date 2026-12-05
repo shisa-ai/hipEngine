@@ -20,6 +20,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import DENSE_BF16_K2048_ROW
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
+    Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
     Q8_BLOCK_STAGE_PREFILL_VARIANT,
     Q8_FIXED_PREFILL_VARIANT,
@@ -647,9 +648,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    "selected_grouped_k512_col4_gemv_bf16_bf16_out", "gguf_q5_k",
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-expert-down-dpp.json"),
         _selection("linear", "prefill_rows_ge64_exact_grouped_down_gguf_q6_k",
-                   Q6_GROUPED_K512_COL8_DPP_VARIANT,
-                   "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out", "gguf_q6_k",
-                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q6-down-col8.json"),
+                   Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
+                   Q6_GROUPED_K512_COL8_DPP_VARIANT, "gguf_q6_k",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q6-down-coalesced.json"),
     ) + tuple(
         _selection("linear", f"{_SELECTED_DOWN_DECODE_SCOPE}_{quant}", DOWN_K512_DECODE_BLOCK_VARIANT,
                    _SELECTED_DOWN_DECODE_PACK8, quant,

@@ -86,10 +86,13 @@ def test_k512_down_reuse_checks_geometry_and_falls_back(monkeypatch, shape, expe
 def test_grouped_down_prefers_registered_col8_and_keeps_col4_fallback(monkeypatch):
     col8 = "selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out"
     col4 = "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"
-    keys = {("gguf_q6_k", col8), ("gguf_q6_k", col4), ("gguf_q5_k", col4)}
+    coalesced = "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    keys = {("gguf_q6_k", coalesced), ("gguf_q6_k", col8), ("gguf_q6_k", col4), ("gguf_q5_k", col4)}
     monkeypatch.setattr(module, "is_registered", lambda key: (key.quant, key.variant) in keys)
     args = dict(backend="fake", rows=777, in_features=512, out_features=2048,
                 experts=256, map_ready=True, published=True)
+    assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q6_k", **args).variant == coalesced
+    keys.remove(("gguf_q6_k", coalesced))
     assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q6_k", **args).variant == col8
     assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q5_k", **args).variant == col4
     keys.remove(("gguf_q6_k", col8))
