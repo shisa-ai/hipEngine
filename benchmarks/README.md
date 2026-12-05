@@ -17,6 +17,8 @@ In a later hipEngine-only test, scalar row bases for Q8 activation loads raised 
 
 Batching two Q8 activation load steps raised public 4K prefill from 517.78–518.39 to 518.53–519.01 tok/s in a separate A/B. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
 
+Specializing complete four-row tiles in Q6_K expert down raised public 4K prefill from 524.93–525.47 to 526.28–526.47 tok/s on English and mixed-language prompts. All six paired prefill times improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q6-full-tile.json).
+
 Distributing gated-residual input loads across the wave cut the 80 affected 4K prefill dispatches from 895.55 to 886.01 ms. Public throughput was effectively unchanged in the paired runs, and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-input.json).
 
 Loading eight aligned BF16 weights at a time raised public 4K prefill from 515.94–519.19 to 522.32–524.30 tok/s on code and Japanese prompts. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-bf16-vec.json).

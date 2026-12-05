@@ -152,6 +152,7 @@ def test_grouped_row4_registry_keeps_strict_parent():
     (27, 1, 8, 512, 20, True),
     (29, 1, 8, 512, 24, False),
     (29, 1, 8, 512, 24, True),
+    (39, 1, 8, 512, 24, True),
     (8203, 1, 8, 512, 20, True),
     (64, 10, 512, 2560, 640, False),
 ])
@@ -165,6 +166,9 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
     rng = np.random.default_rng(403)
     selected = rng.integers(0, experts - 1, rows, dtype=np.int64)
     selected[:min(rows, 5)] = 0
+    if x_rows == 39:
+        # Exercise empty buckets, each tail size, and multiple complete tiles.
+        selected = np.repeat(np.arange(experts, dtype=np.int64), [0, 1, 2, 3, 4, 5, 8, 16])
     if sorted_rows:
         selected.sort()
     order = np.argsort(selected, kind="stable").astype(np.int64)

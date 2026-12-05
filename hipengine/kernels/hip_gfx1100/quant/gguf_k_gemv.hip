@@ -2208,17 +2208,40 @@ __global__ void gguf_k_selected_grouped_k512_reuse_kernel(
   for (int base = begin; base < end; base += tile_rows) {
     auto& sums = buffers[buffer];
     float acc[tile_rows][cols] = {};
-#pragma unroll
-    for (int r = 0; r < tile_rows; ++r) {
-      const int row = base + r < end
-          ? (mapped ? static_cast<int>(lane_to_row[base + r]) : base + r) : -1;
-      if (row >= 0 && row < rows) {
+    if constexpr (qtype == 6 && tile_rows == 4 && cols == 8 && coalesced && !mapped) {
+      const auto accumulate_row = [&](int r, int row) {
         const uint16_t* src = x + static_cast<int64_t>(row) * k + tid;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const float act = scalar_to_float<uint16_t>(src[128 * i]);
 #pragma unroll
           for (int c = 0; c < cols; ++c) acc[r][c] += act * val[c][i];
+        }
+      };
+      // The validated bucket bounds cover all four rows in a complete tile.
+      if (end - base >= tile_rows) {
+#pragma unroll
+        for (int r = 0; r < tile_rows; ++r) accumulate_row(r, base + r);
+      } else {
+        const int remaining = end - base;
+#pragma unroll
+        for (int r = 0; r < tile_rows; ++r) {
+          if (r < remaining) accumulate_row(r, base + r);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < tile_rows; ++r) {
+        const int row = base + r < end
+            ? (mapped ? static_cast<int>(lane_to_row[base + r]) : base + r) : -1;
+        if (row >= 0 && row < rows) {
+          const uint16_t* src = x + static_cast<int64_t>(row) * k + tid;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float act = scalar_to_float<uint16_t>(src[128 * i]);
+#pragma unroll
+            for (int c = 0; c < cols; ++c) acc[r][c] += act * val[c][i];
+          }
         }
       }
     }
