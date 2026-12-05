@@ -342,6 +342,7 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
       }
     }
     uint32_t high[8]{};
+    uint32_t low[2][4]{};
     if constexpr (word_packed_weights) {
       static_assert(Q5_K_BLOCK_BYTES % 4 == 0 && Q5_K_QH_OFFSET % 4 == 0 &&
                     Q5_K_QS_OFFSET % 4 == 0);
@@ -357,14 +358,19 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
       iu8_int32x4 packed_fragments[2]{};
       if constexpr (word_packed_weights) {
         if (wcol_valid) {
-          const uint8_t* qs = block_ptr + Q5_K_QS_OFFSET + (sub >> 1) * 32;
+          // Adjacent subblocks use opposite nibbles of the same 32 bytes.
+          if ((sub & 1) == 0) {
+            const uint8_t* qs = block_ptr + Q5_K_QS_OFFSET + (sub >> 1) * 32;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+              __builtin_memcpy(low[half], __builtin_assume_aligned(qs + half * 16, 4), sizeof(low[half]));
+            }
+          }
 #pragma unroll
           for (int half = 0; half < 2; ++half) {
-            uint32_t low[4];
-            __builtin_memcpy(low, __builtin_assume_aligned(qs + half * 16, 4), sizeof(low));
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-              const uint32_t lo = (low[i] >> ((sub & 1) * 4)) & 0x0f0f0f0fu;
+              const uint32_t lo = (low[half][i] >> ((sub & 1) * 4)) & 0x0f0f0f0fu;
               const uint32_t hi = ((high[half * 4 + i] >> sub) & 0x01010101u) << 4;
               packed_fragments[half][i] = lo | hi;
             }
