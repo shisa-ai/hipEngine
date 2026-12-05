@@ -2305,11 +2305,18 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
             rowsplit_decode_key, qwen4_exp_gdn_decode_rowsplit_f32, replace=replace
         )
     from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+        QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
         QSA_ORDERED_C1_VARIANT,
         QSA_ORDERED_DENSE_C1_VARIANT,
         qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32,
+        qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32,
         qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32,
     )
+    quad_single_exp_key = KernelKey(
+        _capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
+    )
+    if replace or not is_registered(quad_single_exp_key):
+        register(quad_single_exp_key, qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32, replace=replace)
     ordered_c1_key = KernelKey(_capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT)
     if replace or not is_registered(ordered_c1_key):
         register(ordered_c1_key, qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32, replace=replace)

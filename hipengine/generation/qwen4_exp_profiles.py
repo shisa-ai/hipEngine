@@ -16,6 +16,7 @@ from hipengine.execution_profiles import (
     registered_runtime_profile_keys,
     resolve_runtime_profile,
 )
+from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import QSA_HEAD_QUAD_SINGLE_EXP_VARIANT
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
     DENSE_BF16_K2048_ROWTILE8_VARIANT,
@@ -676,6 +677,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         _selection("qsa_sparse_attention", _QSA_PREFILL_QUAD16_SCOPE,
                    _QSA_PREFILL_QUAD, _QSA_PREFILL_PAGE256, "bf16_kv",
                    evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-quad16.json"),
+        _selection("qsa_sparse_attention", "prefill_h256_page256_q16_kv2_quad_stride2051_rows_ge1024",
+                   QSA_HEAD_QUAD_SINGLE_EXP_VARIANT, _QSA_PREFILL_QUAD, "bf16_kv",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-qsa-single-exp.json"),
         _selection("dense_gemv", _DENSE_BF16_K2048_ROWTILE8_SCOPE,
                    DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT, DENSE_BF16_K2048_ROWTILE8_VARIANT, "bf16",
                    evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-bf16-coltile.json"),

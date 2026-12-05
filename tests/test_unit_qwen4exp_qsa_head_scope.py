@@ -120,6 +120,23 @@ def test_quad16_scope(registered, query_heads, kv_heads, expected):
     assert key.variant == expected
 
 
+@pytest.mark.parametrize("rows,stride,registered_leaf,expected", [
+    (1023, 2051, True, _QUAD),
+    (1024, 2051, True, runner_module.QSA_HEAD_QUAD_SINGLE_EXP_VARIANT),
+    (1701, 2051, True, runner_module.QSA_HEAD_QUAD_SINGLE_EXP_VARIANT),
+    (1701, 2048, True, _QUAD),
+    (1701, 2051, False, _QUAD),
+])
+def test_quad16_long_scope(monkeypatch, rows, stride, registered_leaf, expected):
+    monkeypatch.setattr(runner_module, "is_registered", lambda key: (
+        registered_leaf or key.variant != runner_module.QSA_HEAD_QUAD_SINGLE_EXP_VARIANT
+    ))
+    key = runner_module._qwen4_exp_qsa_prefill_head_key(
+        _page256_key(), query_heads=16, kv_heads=2, mode="quad16", rows=rows, selected_stride=stride
+    )
+    assert key.variant == expected
+
+
 def test_runner_field_defaults_to_the_parent() -> None:
     runner = object.__new__(runner_module.Qwen4ExpGGUFResidentModelRunner)
     assert runner.qsa_prefill_head_mode == "parent"

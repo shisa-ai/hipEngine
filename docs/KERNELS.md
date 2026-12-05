@@ -1038,7 +1038,7 @@ TG-3.531% explicitly retained. Dense/decode kernels unchanged;not a
 statistical all-case non-regression or CPU-recovery fix.
 Production: `2026-09-07-framework-qwen4exp-qsa-head-quad-production.json`.
 
-For Qwen4-35B-A3B strict prefill, the 16-query/2-KV-head page256 route uses `strict_h256_head_quad_rows_spans`, falling back to `strict_h256_page256_wave_rows_spans` when the grouped variant is unavailable.
+For Qwen4-35B-A3B strict prefill, the 16-query/2-KV-head page256 route uses `strict_h256_head_quad_rows_spans`, falling back to `strict_h256_page256_wave_rows_spans` when the grouped variant is unavailable. On gfx1151, `strict_h256_head_quad_single_exp_rows_spans` replaces the four-head kernel for sparse chunks of at least 1,024 rows with selection stride 2,051. It preserves the ordered online softmax and uses the original scale calculation for nonfinite scores.
 
 H256 QSA exposes the promoted ordered-v2 c1 decode rewrite
 `strict_ordered_three_pass_v2_spans` in the source lineage: warp-tree scores on an

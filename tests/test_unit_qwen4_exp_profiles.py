@@ -921,6 +921,9 @@ def test_qwen4_35b_strict_binds_page256_sparse_prefill_to_all_runners():
     grouped = rows[("qsa_sparse_attention", "prefill_h256_page256_q16_kv2_quad")]
     assert grouped["selected_variant"] == "strict_h256_head_quad_rows_spans"
     assert grouped["strict_fallback_variant"] == base["selected_variant"]
+    long_quad = rows[("qsa_sparse_attention", "prefill_h256_page256_q16_kv2_quad_stride2051_rows_ge1024")]
+    assert long_quad["selected_variant"] == "strict_h256_head_quad_single_exp_rows_spans"
+    assert long_quad["strict_fallback_variant"] == grouped["selected_variant"]
 
 
 def test_qwen4_35b_strict_binds_exact_integer_and_wave_scale_prefill(monkeypatch):

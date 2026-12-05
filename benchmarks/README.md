@@ -17,6 +17,8 @@ In an earlier hipEngine-only test, scalar row bases for Q8 activation loads rais
 
 Batching two Q8 activation load steps raised public 4K prefill from 517.78–518.39 to 518.53–519.01 tok/s in a separate A/B. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
 
+Using one exponential per finite-score softmax update cut the ten long sparse-attention dispatches from 329.22 to 308.14 ms in a public 4K prefill trace. In a separate paired run, code prefill rose from 525.78 to 527.52 tok/s, Japanese prefill was flat, and greedy outputs matched. [Timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-single-exp.json).
+
 Column-first scheduling cut the 40 fixed K512 Q8 dispatches from 126.08 to 125.74 ms in a public 4K prefill trace. Paired public throughput was effectively unchanged, and greedy outputs matched. [Timings and traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-fma.json).
 
 Pairing independent rows in the aligned Q8 projection raised public 4K prefill from 526.22–527.00 to 528.68–528.94 tok/s on two prompts. All six paired prefill times improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-fma.json).

@@ -15,6 +15,7 @@ from hipengine.kvcache import KVLiveSpans
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_qsa.hip")
 _OUTPUT_NAME = "qwen4_exp_qsa.so"
+QSA_HEAD_QUAD_SINGLE_EXP_VARIANT = "strict_h256_head_quad_single_exp_rows_spans"
 QSA_ORDERED_C1_VARIANT = "strict_h256_ordered_c1_device_count_spans"
 QSA_ORDERED_DENSE_C1_VARIANT = "strict_h256_ordered_dense_c1_live_count_spans"
 QSA_ORDERED_C1_MAX_STRIDE = 4096
@@ -816,6 +817,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
     _page256: bool = False,
     _head_pair: bool = False,
     _head_quad: bool = False,
+    _single_exp: bool = False,
 ) -> None:
     """Exact H256 parent reduction mapped to eight coordinates per wave lane."""
     if spans.spans_mode != "uniform" or spans.storage_dtype != DType.BF16:
@@ -832,12 +834,16 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
         raise ValueError("head pair requires page256 and even GQA ratio")
     if _head_quad and (block_size !=256 or (query_heads//kv_heads)%4):
         raise ValueError("head quad requires page256 and GQA ratio divisible by4")
+    if _single_exp and (rows < 1024 or selected_stride != 2051 or query_heads != 16 or kv_heads != 2):
+        raise ValueError("single-exp head quad requires at least 1024 rows, stride 2051, and 16 query/2 KV heads")
     if spans.live_counts.numel != rows or spans.base_offsets.numel % rows:
         raise ValueError("row QSA spans must provide one table and live count per row")
     library = library or build_qwen4_exp_qsa(load=True)
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(
         library, (
+            "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32"
+            if _single_exp else
             "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_rows_f32"
             if _head_quad else
             "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32"
@@ -866,6 +872,11 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32(*args, **k
 def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_rows_f32(*args, **kwargs) -> None:
     qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
         *args, **kwargs, _page256=True, _head_quad=True)
+
+
+def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32(*args, **kwargs) -> None:
+    qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
+        *args, **kwargs, _page256=True, _head_quad=True, _single_exp=True)
 
 
 def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(

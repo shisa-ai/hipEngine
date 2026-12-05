@@ -49,6 +49,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
     qwen35_write_paged_kv_f32_spans,
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+    QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
     qwen4_exp_qsa_gate_context_f32,
     qwen4_exp_qsa_gate_context_strided_f32,
     qwen4_exp_qsa_norm_rope_f32,
@@ -3067,7 +3068,8 @@ def _qwen4_exp_qsa_ordered_decode_leaf(
 
 
 def _qwen4_exp_qsa_prefill_head_key(
-    key: KernelKey, *, query_heads: int, kv_heads: int, mode: str | None
+    key: KernelKey, *, query_heads: int, kv_heads: int, mode: str | None,
+    rows: int = 0, selected_stride: int = 0,
 ) -> KernelKey:
     expected_query_heads = 16 if mode == "quad16" else 24
     if (key.variant != "strict_h256_page256_wave_rows_spans"
@@ -3076,6 +3078,11 @@ def _qwen4_exp_qsa_prefill_head_key(
     variant = _QSA_HEAD_VARIANTS.get("quad" if mode == "quad16" else str(mode))
     if variant is None:
         return key
+    # The original quad schedule is faster for short sparse chunks.
+    if mode == "quad16" and rows >= 1024 and selected_stride == 2051:
+        long_quad = KernelKey(key.backend, key.layer, key.quant, QSA_HEAD_QUAD_SINGLE_EXP_VARIANT)
+        if is_registered(long_quad):
+            return long_quad
     candidate = KernelKey(key.backend, key.layer, key.quant, variant)
     return candidate if is_registered(candidate) else key
 
@@ -3641,7 +3648,8 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             sparse_key=_qwen4_exp_qsa_prefill_head_key(
                 KernelKey(backend,"qsa_sparse_attention","bf16_kv",
                           qwen4_exp_qsa_h256_wave_prefill_variant(h256_mode)),
-                query_heads=query_heads,kv_heads=kv_heads,mode=head_mode)
+                query_heads=query_heads, kv_heads=kv_heads, mode=head_mode,
+                rows=sparse_rows, selected_stride=metadata.selection_capacity)
             sparse_attention_rows = resolve(
                 backend=sparse_key.backend,layer=sparse_key.layer,
                 quant=sparse_key.quant,variant=sparse_key.variant)

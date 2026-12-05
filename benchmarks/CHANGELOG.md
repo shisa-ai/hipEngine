@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: one-exponential softmax cut ten long sparse-attention dispatches from 329.22 to 308.14 ms (−6.40%) in a public 4K/128 trace. Code prefill rose from 525.78 to 527.52 tok/s, Japanese prefill was flat, and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-single-exp.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: column-first scheduling cut 40 fixed K512 Q8 prefill dispatches from 126.08 to 125.74 ms (−0.27%) in a public 4K/128 trace. Paired public throughput was effectively unchanged, and greedy outputs matched. [Timings and traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-fma.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: pairing independent Q8 rows cut 70 traced prefill calls from 1,544.50 to 1,504.32 ms (−2.60%). Public 4K prefill rose from 526.22–527.00 to 528.68–528.94 tok/s (+0.32–0.52%) on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-fma.json).

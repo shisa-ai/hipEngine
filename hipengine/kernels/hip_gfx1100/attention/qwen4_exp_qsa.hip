@@ -880,7 +880,7 @@ __global__ void qsa_sparse_attention_paged_bf16_rows_f32_kernel(
 }
 
 // Eight coordinates per lane reproduce the 256-thread parent tree exactly.
-template <bool PAGE256, int HEADS = 1>
+template <bool PAGE256, int HEADS = 1, bool SINGLE_EXP = false>
 __global__ __launch_bounds__(32) void qsa_sparse_attention_h256_wave_rows_f32_kernel(
     const float* __restrict__ query,
     const uint16_t* __restrict__ key_cache,
@@ -945,8 +945,21 @@ __global__ __launch_bounds__(32) void qsa_sparse_attention_h256_wave_rows_f32_ke
     }
     score = __shfl(score, 0) * scale;
     const float next_maximum = fmaxf(maximum[h], score);
-    const float old_scale = isinf(maximum[h]) ? 0.0f : expf(maximum[h] - next_maximum);
-    const float score_scale = expf(score - next_maximum);
+    float old_scale, score_scale;
+    if (SINGLE_EXP && isfinite(score) && isfinite(maximum[h])) {
+      // For finite scores one difference is zero. Keep both scale operands
+      // and the original arithmetic for nonfinite inputs.
+      if (score >= maximum[h]) {
+        old_scale = expf(maximum[h] - next_maximum);
+        score_scale = 1.0f;
+      } else {
+        old_scale = 1.0f;
+        score_scale = expf(score - next_maximum);
+      }
+    } else {
+      old_scale = isinf(maximum[h]) ? 0.0f : expf(maximum[h] - next_maximum);
+      score_scale = expf(score - next_maximum);
+    }
     maximum[h] = next_maximum;
     denominator[h] = denominator[h] * old_scale + score_scale;
 #pragma unroll
@@ -2180,7 +2193,7 @@ extern "C" int hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_row
   return static_cast<int>(hipGetLastError());
 }
 
-template <int HEADS>
+template <int HEADS, bool SINGLE_EXP = false>
 int launch_qsa_page256_heads(
     const void* query, const void* key_cache, const void* value_cache,
     const void* selected_positions, const void* selected_counts,
@@ -2195,7 +2208,11 @@ int launch_qsa_page256_heads(
       (query_heads/kv_heads)%HEADS) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  hipLaunchKernelGGL((qsa_sparse_attention_h256_wave_rows_f32_kernel<true,HEADS>),
+  if constexpr (SINGLE_EXP) {
+    if (rows < 1024 || selected_stride != 2051 || query_heads != 16 || kv_heads != 2)
+      return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL((qsa_sparse_attention_h256_wave_rows_f32_kernel<true, HEADS, SINGLE_EXP>),
       dim3(static_cast<uint32_t>(query_heads/HEADS), static_cast<uint32_t>(rows)),
       dim3(32), 0, stream,
       static_cast<const float*>(query), static_cast<const uint16_t*>(key_cache),
@@ -2217,6 +2234,14 @@ QSA_HEADS_ENTRY(hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_page256
 QSA_HEADS_ENTRY(hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32,2)
 QSA_HEADS_ENTRY(hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_rows_f32,4)
 #undef QSA_HEADS_ENTRY
+
+extern "C" int hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32(
+    const void* q, const void* k, const void* v, const void* pos, const void* counts,
+    const void* tables, void* out, int64_t rows, int64_t stride, int64_t block,
+    int64_t table_len, int64_t qh, int64_t kh, int64_t dim, float scale, hipStream_t s) {
+  return launch_qsa_page256_heads<4, true>(q, k, v, pos, counts, tables, out,
+      rows, stride, block, table_len, qh, kh, dim, scale, s);
+}
 
 __global__ void qsa_sparse_attention_paged_bf16_ordered_rows_scores_f32_kernel(
     const float* __restrict__ query,
