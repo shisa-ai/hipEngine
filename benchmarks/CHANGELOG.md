@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: distributed gated-residual input loads cut the 80 affected public 4K prefill dispatches from 895.55 to 886.01 ms (−1.07%). Paired public throughput was effectively unchanged and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-input.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-weight BF16 loads cut 22 prefill dispatches from 293.21 to 218.70 ms (−25.41%) in a public 4K/128 trace. In a separate A/B, prefill rose from 515.94–519.19 to 522.32–524.30 tok/s (+0.98–1.24%) on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-bf16-vec.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: pairing Q8 activation loads cut 70 prefill launches from 1,563.47 to 1,537.81 ms (−1.64%) in a public 4K/128 trace. Prefill rose from 517.78–518.39 to 518.53–519.01 tok/s on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).

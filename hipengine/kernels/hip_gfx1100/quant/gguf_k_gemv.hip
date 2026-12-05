@@ -1525,12 +1525,18 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
       const float g1 = __shfl(sigmoid_gate, branch_zero_lane + 2, 32);
       const float g2 = __shfl(sigmoid_gate, branch_zero_lane + 4, 32);
       const float g3 = __shfl(sigmoid_gate, branch_zero_lane + 6, 32);
+      // Load one normalized input per lane and keep the ordered FMA fold
+      // on the branch-zero lanes.
+      const float in = normalized[base + b * 2048];
+      const float in1 = __shfl(in, branch_zero_lane + 2, 32);
+      const float in2 = __shfl(in, branch_zero_lane + 4, 32);
+      const float in3 = __shfl(in, branch_zero_lane + 6, 32);
       if (b == 0) {
         float value = 0.0f;
-        value += normalized[base] * sigmoid_gate;
-        value += normalized[base + 2048] * g1;
-        value += normalized[base + 4096] * g2;
-        value += normalized[base + 6144] * g3;
+        value += in * sigmoid_gate;
+        value += in1 * g1;
+        value += in2 * g2;
+        value += in3 * g3;
         mixed[row * 2048 + hidden_base + c] = value / static_cast<float>(BRANCHES);
       }
     }

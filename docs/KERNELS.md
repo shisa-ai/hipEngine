@@ -957,7 +957,7 @@ primitive (DPP) operations. The wave-scale fused parent, unscaled fused
 parent and projection/sigmoid/mean primitive chain remain available. The
 `wave_scale_dpp_k256_full_rows_f32_exact` sibling specializes the existing
 DPP route for rank 256, hidden width 2048 and complete groups of four rows
-from 260 through 4096. On gfx1151, `wave_scale_dpp_k256_full_rows_parallel_f32_exact` computes the gates in one wave, exchanges them with lane shuffles, and sums the gated values in branch order. The serial rank-256 kernel remains the fallback; partial groups use the generic DPP kernel.
+from 260 through 4096. On gfx1151, `wave_scale_dpp_k256_full_rows_parallel_f32_exact` computes the gates in one wave, exchanges gates and normalized inputs with lane shuffles, and sums the gated values in branch order. The serial rank-256 kernel remains the fallback; partial groups use the generic DPP kernel.
 
 The resolved profile publishes `gr_dpp_reduction` on its execution owners;
 `gr_dpp_reduction(owner, True)` selects the sibling diagnostically, only
