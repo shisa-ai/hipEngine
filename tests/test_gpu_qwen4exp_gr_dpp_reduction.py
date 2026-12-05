@@ -45,13 +45,16 @@ def test_registry_preserves_parent_and_resolves_dpp():
     (1, 32, 6), (7, 96, 18), (17, 160, 64), (37, 320, 2560),
     (257, 320, 2560), (511, 320, 2560), (1023, 320, 2560),
     (1024, 320, 2560), (4096, 320, 2560),
-    (260, 256, 2048), (777, 256, 2048), (4096, 256, 2048),
+    (260, 256, 2048), (777, 256, 2048), (1044, 256, 2048), (4096, 256, 2048),
 ])
 def test_dpp_gate_and_mixed_match_parent_bits(rows, k, h):
     candidate = getattr(q8, DPP)  # RED: absent before implementation.
     rng = np.random.default_rng(20261005)
     x = rng.normal(0, 0.2, (rows, k)).astype(np.float32)
     normalized = rng.normal(0, 0.2, (rows, 4, h)).astype(np.float32)
+    if (rows, k, h) == (1044, 256, 2048):
+        # Distinguish the branch partners in every wave-local eight-lane group.
+        normalized *= np.array([1, -1, 32, -32], dtype=np.float32)[None, :, None]
     raw = rng.integers(0, 256, (4 * h, k // 32, 34), dtype=np.uint8)
     scales = rng.uniform(0.0001, 0.003, raw.shape[:2]).astype(np.float16)
     raw[..., :2] = scales.view(np.uint8).reshape(*raw.shape[:2], 2)

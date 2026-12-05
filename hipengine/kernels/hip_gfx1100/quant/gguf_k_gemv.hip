@@ -1450,31 +1450,32 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
   if constexpr (PARALLEL_GATE) {
     static_assert(FULL_K == 256 && ROW_BATCH == 4 && WRITE_GATE && DPP_REDUCTION);
     constexpr int outputs = ROW_BATCH * BRANCHES * HIDDEN_TILE;
-    __shared__ float gates[outputs];
-    // One wave evaluates all gates. The final fold keeps the branch order.
+    static_assert(outputs == 32 && BRANCHES == 4 && HIDDEN_TILE == 2);
     if (tid < outputs) {
       const int r = tid / (BRANCHES * HIDDEN_TILE);
       const int b = (tid / HIDDEN_TILE) % BRANCHES;
       const int c = tid % HIDDEN_TILE;
+      const int row = row_base + r;
       float total = 0.0f;
 #pragma unroll
       for (int w = 0; w < 4; ++w) total += wave_sums[w][r][b][c];
       const float sigmoid_gate = 1.0f / (1.0f + expf(-total));
-      gates[tid] = sigmoid_gate;
-      gate[((row_base + r) * BRANCHES + b) * 2048 + hidden_base + c] = sigmoid_gate;
-    }
-    __syncthreads();
-    if (tid < ROW_BATCH * HIDDEN_TILE) {
-      const int r = tid / HIDDEN_TILE, c = tid % HIDDEN_TILE;
-      const int row = row_base + r;
-      float value = 0.0f;
-#pragma unroll
-      for (int b = 0; b < BRANCHES; ++b) {
-        const int slot = (r * BRANCHES + b) * HIDDEN_TILE + c;
-        const int index = (row * BRANCHES + b) * 2048 + hidden_base + c;
-        value += normalized[index] * gates[slot];
+      const int base = (row * BRANCHES) * 2048 + hidden_base + c;
+      gate[base + b * 2048] = sigmoid_gate;
+      // Each group of eight lanes owns one row. Keep the whole wave active
+      // for the exchange, then let the two branch-zero lanes fold in order.
+      const int branch_zero_lane = tid & ~6;
+      const float g1 = __shfl(sigmoid_gate, branch_zero_lane + 2, 32);
+      const float g2 = __shfl(sigmoid_gate, branch_zero_lane + 4, 32);
+      const float g3 = __shfl(sigmoid_gate, branch_zero_lane + 6, 32);
+      if (b == 0) {
+        float value = 0.0f;
+        value += normalized[base] * sigmoid_gate;
+        value += normalized[base + 2048] * g1;
+        value += normalized[base + 4096] * g2;
+        value += normalized[base + 6144] * g3;
+        mixed[row * 2048 + hidden_base + c] = value / static_cast<float>(BRANCHES);
       }
-      mixed[row * 2048 + hidden_base + c] = value / static_cast<float>(BRANCHES);
     }
   } else if (tid < ROW_BATCH * HIDDEN_TILE) {
     const int row_idx = tid / HIDDEN_TILE;
