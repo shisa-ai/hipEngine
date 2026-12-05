@@ -209,14 +209,15 @@ __global__ void qwen4_exp_gdn_prefill_sigmoid_gate_f32_kernel(
   }
 }
 
+__device__ __forceinline__ void exact_norm128_wave_reduce(int t, float* values) {
+  float sum = (values[t] + values[t+64]) + (values[t+32] + values[t+96]);
+  for (int stride = 16; stride > 0; stride >>= 1)
+    sum += __shfl_down(sum, stride, 32);
+  if (t == 0) values[0] = sum;
+}
+
 __device__ inline void exact_norm128_wave_tail(float* values) {
-  if (threadIdx.x < 32) {
-    const int t = threadIdx.x;
-    float sum = (values[t] + values[t+64]) + (values[t+32] + values[t+96]);
-    for (int stride = 16; stride > 0; stride >>= 1)
-      sum += __shfl_down(sum, stride, 32);
-    if (t == 0) values[0] = sum;
-  }
+  if (threadIdx.x < 32) exact_norm128_wave_reduce(threadIdx.x, values);
   __syncthreads();
 }
 
@@ -285,7 +286,12 @@ qwen4_exp_gdn_prefill_f32_kernel(
     reductions[threadIdx.x] = q_sumsq;
     norm_reductions[threadIdx.x] = k_sumsq;
     __syncthreads();
-    if constexpr (WAVE_NORM) {
+    if constexpr (PRESCALE) {
+      // Each wave reduces a disjoint array; publish both with one barrier.
+      const int t = threadIdx.x;
+      if (t < 64) exact_norm128_wave_reduce(t & 31, t < 32 ? reductions : norm_reductions);
+      __syncthreads();
+    } else if constexpr (WAVE_NORM) {
       exact_norm128_wave_tail(reductions);
       exact_norm128_wave_tail(norm_reductions);
     } else {

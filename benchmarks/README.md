@@ -15,6 +15,8 @@ Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.73�
 
 In a later hipEngine-only 4K comparison, aligned Q8 staging raised prefill from 500.92–501.43 to 503.47–503.52 tok/s across two prompts, with identical greedy outputs. All six timed pairs improved; six additional Japanese prefill pairs also improved. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-aligned-codes.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
+Sharing one barrier for recurrent query and key normalization cut recurrent kernel time 2.18%; public 4K prefill throughput was effectively flat on two prompts. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-joint-norm.json).
+
 ### Qwen4 vs. Qwen3.6 public streaming
 
 | Model and quantization | Time to first token (s) | Streaming decode (tok/s) |

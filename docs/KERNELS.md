@@ -764,6 +764,8 @@ tile fetched while the current one multiplies, coalesced row stores,
 serves K extents that are not a multiple of 64. F16-activation entry points
 skip the conversion when an image is declared.
 
+For Hk16/Hv32/D128 bulk prefill, the gfx1151 `qwen4exp_sigmoid_prescale_prefill` variant uses separate waves to reduce query and key normalization and publishes both sums at one barrier. The narrow wave-norm variant remains its strict fallback.
+
 ## Qwen4Exp row-split GDN prefill recurrence
 
 `linear_attn/qwen4_exp_gdn.hip`

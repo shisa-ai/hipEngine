@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: publishing Q and K normalization together reduced recurrent kernel time from 624.51 to 610.91 ms (−2.18%) across 30 launches in a public 4K/128 trace. Public prefill throughput was effectively flat on two prompts, with identical greedy outputs. [Timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-joint-norm.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: staging aligned Q8 codes raised public 4K/128 prefill from 500.92–501.43 to 503.47–503.52 tok/s (+0.42–0.51%). All 12 timed prefill pairs, including the Japanese repeat, improved with identical greedy output. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-aligned-codes.json).
 
 - **2026-12-05** — Radeon 8060S desktop: on two warm public 4K/128 prompts, Qwen4-35B-A3B `UD-Q4_K_XL` decoded at 43.83–43.86 tok/s versus 54.89–54.92 for Qwen3.6-35B-A3B `UD-Q4_K_M`. GPU kernels accounted for 60–64% of the profiled decode wall-time gap. [Phase traces](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
