@@ -1041,7 +1041,7 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
   }
   __syncthreads();
   float acc[Rows][Cols] = {};
-  const auto load = [&](int ki, float (&weights)[Cols], float (&input)[Rows]) {
+  const auto load_weights = [&](int ki, float (&weights)[Cols]) {
     const int block = __builtin_amdgcn_readfirstlane(ki / Q8_0_BLOCK);
 #pragma unroll
     for (int c = 0; c < Cols; ++c) {
@@ -1049,24 +1049,35 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
       weights[c] = scales[c][block] * static_cast<float>(
           reinterpret_cast<const int8_t*>(q)[ki & (Q8_0_BLOCK - 1)]);
     }
+  };
 #if defined(__gfx1151__)
-    static_assert(Rows == 8 && K == 2048);
-    // Each wave reads the same eight rows. Reuse one lane-local byte
-    // offset with scalar row bases instead of forming eight vector addresses.
-    // Wait for the loads before making their destination registers visible to LLVM.
+  const auto load_pair = [&](int ki, float (&a)[Rows], float (&b)[Rows]) {
+    static_assert(Rows == 8 && K == 2048 && sizeof(float) == 4);
+    // Read both K steps with one wait before exposing the destination
+    // registers to the compiler. The second step is 128 floats ahead.
     asm volatile(
-        "global_load_b32 %0, %8, %9\n\t"
-        "global_load_b32 %1, %8, %10\n\t"
-        "global_load_b32 %2, %8, %11\n\t"
-        "global_load_b32 %3, %8, %12\n\t"
-        "global_load_b32 %4, %8, %13\n\t"
-        "global_load_b32 %5, %8, %14\n\t"
-        "global_load_b32 %6, %8, %15\n\t"
-        "global_load_b32 %7, %8, %16\n\t"
+        "global_load_b32 %0, %16, %17\n\t"
+        "global_load_b32 %1, %16, %18\n\t"
+        "global_load_b32 %2, %16, %19\n\t"
+        "global_load_b32 %3, %16, %20\n\t"
+        "global_load_b32 %4, %16, %21\n\t"
+        "global_load_b32 %5, %16, %22\n\t"
+        "global_load_b32 %6, %16, %23\n\t"
+        "global_load_b32 %7, %16, %24\n\t"
+        "global_load_b32 %8, %16, %17 offset:512\n\t"
+        "global_load_b32 %9, %16, %18 offset:512\n\t"
+        "global_load_b32 %10, %16, %19 offset:512\n\t"
+        "global_load_b32 %11, %16, %20 offset:512\n\t"
+        "global_load_b32 %12, %16, %21 offset:512\n\t"
+        "global_load_b32 %13, %16, %22 offset:512\n\t"
+        "global_load_b32 %14, %16, %23 offset:512\n\t"
+        "global_load_b32 %15, %16, %24 offset:512\n\t"
         "s_waitcnt vmcnt(0)"
-        : "=&v"(input[0]), "=&v"(input[1]), "=&v"(input[2]), "=&v"(input[3]),
-          "=&v"(input[4]), "=&v"(input[5]), "=&v"(input[6]), "=&v"(input[7])
-        : "v"(ki * static_cast<int>(sizeof(float))),
+        : "=&v"(a[0]), "=&v"(a[1]), "=&v"(a[2]), "=&v"(a[3]),
+          "=&v"(a[4]), "=&v"(a[5]), "=&v"(a[6]), "=&v"(a[7]),
+          "=&v"(b[0]), "=&v"(b[1]), "=&v"(b[2]), "=&v"(b[3]),
+          "=&v"(b[4]), "=&v"(b[5]), "=&v"(b[6]), "=&v"(b[7])
+        : "v"(ki * 4),
           "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 0) * K)),
           "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 1) * K)),
           "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 2) * K)),
@@ -1076,11 +1087,14 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
           "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 6) * K)),
           "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 7) * K))
         : "memory");
+  };
 #else
+  const auto load = [&](int ki, float (&weights)[Cols], float (&input)[Rows]) {
+    load_weights(ki, weights);
 #pragma unroll
     for (int r = 0; r < Rows; ++r) input[r] = x[(row0 + r) * K + ki];
-#endif
   };
+#endif
   const auto update = [&](const float (&weights)[Cols], const float (&input)[Rows]) {
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
@@ -1089,6 +1103,16 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
     }
   };
   float wa[Cols], wb[Cols], xa[Rows], xb[Rows];
+#if defined(__gfx1151__)
+#pragma unroll 1
+  for (int ki = worker; ki < K; ki += 256) {
+    load_pair(ki, xa, xb);
+    load_weights(ki, wa);
+    update(wa, xa);
+    load_weights(ki + 128, wb);
+    update(wb, xb);
+  }
+#else
   load(worker, wa, xa);
 #pragma unroll 1
   for (int ki = worker; ki < K - 256; ki += 256) {
@@ -1100,6 +1124,7 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
   load(K - 128 + worker, wb, xb);
   update(wa, xa);
   update(wb, xb);
+#endif
   h7c_reduce_wave_accumulators_dpp<Rows, Cols>(acc);
   if ((worker & 31) == 0) {
 #pragma unroll

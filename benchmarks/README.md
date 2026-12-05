@@ -13,15 +13,9 @@ Last updated: **2026-12-05 UTC**
 
 Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.65–4.83% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.47–2.53× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-d379dc48c.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
-In a later hipEngine-only 4K comparison, aligned Q8 staging raised prefill from 500.92–501.43 to 503.47–503.52 tok/s across two prompts, with identical greedy outputs. All six timed pairs improved; six additional Japanese prefill pairs also improved. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-aligned-codes.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
+In a later hipEngine-only test, scalar row bases for Q8 activation loads raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
-Loading Q8 activations with scalar row bases raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json).
-
-Sharing one barrier for recurrent query and key normalization cut recurrent kernel time 2.18%. Removing the final per-token barrier cut it another 1.75% in a separate trace. Neither change produced a clear public 4K throughput gain. [Query/key timings](results/2026-12-05-gfx1151-qwen4-gdn-joint-norm.json) · [Final-barrier timings](results/2026-12-05-gfx1151-qwen4-gdn-rms-slot.json).
-
-The exact 256-expert router raised public 4K prefill from 502.88–502.92 to 506.12–506.59 tok/s on two prompts, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-router-fixed.json).
-
-Exchanging gated-residual values within one wave raised public 4K prefill from 506.53–507.56 to 507.85–508.89 tok/s on two prompts. All six timed pairs improved with identical greedy outputs; decode medians differed by less than 0.04%. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-gate.json).
+Batching two Q8 activation load steps raised public 4K prefill from 517.78–518.39 to 518.53–519.01 tok/s in a separate A/B. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
 
 On 512–768-token prompts with 128 decode transitions, two-head dense attention cut prefill median latency by 0.16–0.71% across three prompts with identical greedy outputs. The 4K request keeps the existing route. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-dense-head-pair.json).
 

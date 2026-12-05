@@ -39,6 +39,14 @@ Each row compares the two hipEngine attention paths on the same prompt and 128 d
 
 Reusing the device KV live count removed one synchronous upload per dense decode transition. In a separate public A/B, median decode rose from 46.63 to 46.77 tok/s at 512 prompt tokens and from 46.20 to 46.55 tok/s at 777. Greedy outputs matched. [Paired timings and copy counts](results/2026-12-05-gfx1151-qwen4-qsa-dense-live-count.json).
 
+Aligned Q8 staging raised public 4K prefill from 500.92–501.43 to 503.47–503.52 tok/s across two prompts with identical greedy outputs. All six timed pairs improved, as did six additional Japanese pairs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-aligned-codes.json).
+
+Sharing one barrier for recurrent query and key normalization cut recurrent kernel time 2.18%. Removing the final per-token barrier cut it another 1.75% in a separate trace. Neither change produced a clear public 4K throughput gain. [Query/key timings](results/2026-12-05-gfx1151-qwen4-gdn-joint-norm.json) · [Final-barrier timings](results/2026-12-05-gfx1151-qwen4-gdn-rms-slot.json).
+
+The exact 256-expert router raised public 4K prefill from 502.88–502.92 to 506.12–506.59 tok/s on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-router-fixed.json).
+
+Exchanging gated-residual values within one wave raised public 4K prefill from 506.53–507.56 to 507.85–508.89 tok/s on two prompts. All six timed pairs improved with identical greedy outputs; decode medians differed by less than 0.04%. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-gate.json).
+
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
 A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),

@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: pairing Q8 activation loads cut 70 prefill launches from 1,563.47 to 1,537.81 ms (−1.64%) in a public 4K/128 trace. Prefill rose from 517.78–518.39 to 518.53–519.01 tok/s on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: scalar row bases for Q8 activation loads raised public 4K/128 prefill from 508.66–509.16 to 517.22–517.33 tok/s (+1.60–1.68%). All six paired prefill and full-request times improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: removing the final per-token barrier cut the 30 recurrent launches from 613.86 to 603.10 ms (−1.75%) in a public 4K/128 trace. Public prefill throughput was effectively flat on two prompts, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-rms-slot.json).
