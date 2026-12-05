@@ -31,6 +31,22 @@ def test_ordered_c1_preserves_batch_and_storage_fallbacks(monkeypatch, rows, spa
     assert (key is not None) is expected
 
 
+@pytest.mark.parametrize("rows,dense,stride,expected", [
+    (1, True, 2051, True),
+    (2, True, 2051, False),
+    (1, False, 2051, False),
+    (1, True, 4097, False),
+])
+def test_ordered_c1_accepts_staged_dense_selection(monkeypatch, rows, dense, stride, expected):
+    monkeypatch.setattr(qsa, "is_registered", lambda key: True)
+    key = qsa._ordered_c1_key(
+        backend="hip_gfx1151", rows=rows, device_selection=False, dense_selection=dense,
+        selected_stride=stride, head_dim=256, block_size=256, query_heads=16,
+        kv_heads=2, workspace_bytes=16 * stride * 12,
+    )
+    assert (key is not None) is expected
+
+
 @pytest.mark.parametrize("changed", [
     {"head_dim": 128}, {"block_size": 128}, {"query_heads": 6},
     {"kv_heads": 0}, {"query_heads": 0}, {"query_heads": 5},

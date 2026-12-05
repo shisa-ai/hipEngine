@@ -1035,9 +1035,9 @@ accounting; canonical A/B 72 trajectories exact, p4096 weighted TG+14.705%
 `2026-09-08-framework-qwen4exp-qsa-ordered-v2-kernels.json`.
 
 On gfx1151, H256 QSA batch decode uses `strict_h256_ordered_c1_device_count_spans`
-for one sparse row with device selection, page256, 16 query heads and two KV heads.
-The three passes read the selection count from the device and use runner-owned
-workspace. The value pass uses two 128-column blocks per query head.
+for one dense row with staged positions or one sparse row with device selection,
+using page256, 16 query heads, and two KV heads. The three passes read the
+selection count from the device and use runner-owned workspace. The value pass uses two 128-column blocks per query head.
 Other batch rows use `strict_h256_head_pair_rows_spans` for page256
 with an even GQA ratio, or `strict_rows_spans` for other shapes.
 Two adjacent query heads share each K/V

@@ -840,6 +840,8 @@ def run_qwen4_exp_batch_qsa_attention(
     workspace = selection.ordered_c1_workspace
     ordered_key = _ordered_c1_key(
         backend=selection.ordered_c1_backend, rows=count, device_selection=device_selection is not None,
+        # The staging pass publishes the exact dense arange and live count.
+        dense_selection=not sparse_rows,
         selected_stride=selected_stride, head_dim=head_dim, block_size=attention_state.block_size,
         query_heads=query_heads, kv_heads=kv_heads,
         workspace_bytes=0 if workspace is None else workspace.nbytes,
@@ -1385,8 +1387,10 @@ def _is_finite_positive(value: object, name: str) -> bool:
 def _ordered_c1_key(
     *, backend: str | None, rows: int, device_selection: bool, selected_stride: int,
     head_dim: int, block_size: int, query_heads: int, kv_heads: int, workspace_bytes: int,
+    dense_selection: bool = False,
 ) -> KernelKey | None:
-    if (backend is None or not device_selection or (rows, head_dim, block_size, query_heads, kv_heads)
+    if (backend is None or not (device_selection or dense_selection)
+            or (rows, head_dim, block_size, query_heads, kv_heads)
             != (1, 256, 256, 16, 2) or not 1 <= selected_stride <= QSA_ORDERED_C1_MAX_STRIDE
             or workspace_bytes < query_heads * selected_stride * 12):
         return None

@@ -146,6 +146,7 @@ def test_ordered_c1_manifest_binds_registered_path_and_head_pair_fallback(profil
     role = "qsa_rows_attention_ordered_c1"
     entry = _entry(built, role)
     assert entry["registry_key"]["variant"] == QSA_ORDERED_C1_VARIANT
+    assert entry["scope"] == "batch_decode_width_one_dense_or_device_selection"
     assert entry["strict_fallback"]["registry_key"]["variant"] == "strict_h256_head_pair_rows_spans"
     assert _validate(built, profile_manifest)["valid"]
 

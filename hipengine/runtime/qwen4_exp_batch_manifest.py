@@ -654,7 +654,7 @@ def build_qwen4_exp_batch_variant_manifest(
         entries.append(_registry_entry(
             "qsa_rows_attention_ordered_c1",
             KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT),
-            scope="batch_decode_width_one_device_selection",
+            scope="batch_decode_width_one_dense_or_device_selection",
             fallback_key=KernelKey(backend, "qsa_sparse_attention", "bf16_kv", attention_variant),
         ))
 
@@ -1414,7 +1414,7 @@ def validate_batch_variant_manifest(
         fallback_key = KernelKey(backend, "qsa_sparse_attention", "bf16_kv", fallback_variant)
         if (geometry != expected_geometry or ordered_c1["binding"] != "registry"
                 or ordered_c1["registry_key"] != _key_payload(expected_key)
-                or ordered_c1["scope"] != "batch_decode_width_one_device_selection"
+                or ordered_c1["scope"] != "batch_decode_width_one_dense_or_device_selection"
                 or (ordered_c1["strict_fallback"] or {}).get("registry_key") != _key_payload(fallback_key)):
             reasons.append("qsa_ordered_c1_capability_contract_mismatch")
 

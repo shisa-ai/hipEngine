@@ -15,6 +15,14 @@ Ranges are medians across four prompts with the same input IDs. Each engine repr
 
 After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
 
+| Prompt tokens | Decode before (tok/s) | Decode after (tok/s) |
+| ---: | ---: | ---: |
+| 512 | 39.23 | 43.14 |
+| 777 | 36.93 | 43.58 |
+| 1,840 | 29.06 | 42.68 |
+
+Each row compares the two hipEngine attention paths on the same prompt and 128 decode transitions, with identical greedy outputs. [Short-context timings and GPU trace](results/2026-12-05-gfx1151-qwen4-qsa-dense-c1.json).
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.
