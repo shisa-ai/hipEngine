@@ -6274,6 +6274,29 @@ __global__ __launch_bounds__(Threads, 2) void gguf_q8_0_pack8_fixed_dpp_decode_k
     }
   }
   h7c_reduce_wave_accumulators_dpp<1, Cols>(acc);
+#if defined(__gfx1151__)
+  // Narrow projections benefit from one publisher per output. Preserve the
+  // order of the wave sums, and use consecutive sums for the eight-wave tile.
+  if constexpr (K == 512 || Threads == 256) {
+    __shared__ float partials[Waves * Cols];
+    const auto slot = [](int g, int c) {
+      if constexpr (Threads == 256) return c * Waves + g;
+      else return g * Cols + c;
+    };
+    if (lane == 0) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) partials[slot(wave, c)] = acc[0][c];
+    }
+    __syncthreads();
+    if (tid < Cols) {
+      float v = 0.0f;
+#pragma unroll
+      for (int g = 0; g < Waves; ++g) v += partials[slot(g, tid)];
+      y[col + tid] = v;
+    }
+    return;
+  }
+#endif
   __shared__ float sums[Waves][Cols];
   if (lane == 0) {
 #pragma unroll

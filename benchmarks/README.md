@@ -13,11 +13,11 @@ Last updated: **2026-12-05 UTC**
 
 Ranges are per-prompt medians for four matched prompts. hipEngine decoded 5.04–5.22% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.30–2.35× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-a75567092.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
-Pairing the recurrent alpha and beta projections raised median public 4K prefill from 543.63–546.22 to 547.14–549.15 tok/s on code and English prompts. All six prefill and full-request pairs improved with identical greedy outputs. The English GPU trace halved the coefficient projection dispatches in both prefill and decode; the median public decode gain was 0.15–0.33%. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json).
-
-Loading BF16 activations before accumulation cut the 24 traced Q6_K expert-down calls from 579.29 to 574.52 ms (−0.82%) on English. Public 4K/128 prefill was effectively unchanged on code and English, and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q6-actsched.json).
+Paired 4K/128 results with identical greedy outputs: [fused recurrent projections](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json) raised prefill by 0.54–0.65%; [earlier Q6_K loads](results/2026-12-05-gfx1151-qwen4-q6-actsched.json) cut expert-down GPU time by 0.82%, with prefill throughput effectively unchanged.
 
 Packing decode inputs cut host-to-device copies from three to one per transition. In the public 4K/128 A/B, median decode rose from 43.73 to 43.92 tok/s on English and was effectively flat on code. Greedy outputs matched. [Paired timings and copy census](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json).
+
+Parallel writeback cut the traced time for two narrow Q8 decode projections from 126.74 to 124.78 ms. Median public 4K/128 decode rose by 0.06–0.24% on English and code, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-decode-publish.json).
 
 [Earlier kernel A/B results](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
