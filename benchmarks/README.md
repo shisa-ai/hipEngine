@@ -8,10 +8,10 @@ Last updated: **2026-12-05 UTC**
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| hipEngine public API | 480.8–481.8 | 42.83–42.90 |
-| llama.cpp HIP | 1,253.8–1,285.9 | 41.57–41.61 |
+| hipEngine public API | 499.1–500.0 | 43.59–43.66 |
+| llama.cpp HIP | 1,256.9–1,288.5 | 41.62–41.63 |
 
-Ranges are per-prompt medians for four matched prompts. hipEngine decoded 2.95–3.19% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.61–2.67× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-post-q8.json) · [Earlier timings and GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
+Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.73–4.90% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.52–2.58× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-post-repair-head.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
 In the hipEngine-only comparisons leading up to this run, fixed-size Q8 projections raised public decode medians from 41.67 to 42.89 tok/s on English and from 41.64 to 42.91 tok/s on a mixed Japanese/English rerun. The initial mixed-language bracket was slower (41.69 to 41.34 tok/s); all six pairs in the rerun favored the new kernel. Greedy outputs matched. [Paired timings and matched GPU traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-decode.json).
 
