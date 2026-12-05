@@ -8,14 +8,16 @@ Last updated: **2026-12-05 UTC**
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| hipEngine public API | 459.2–459.9 | 41.70–41.78 |
-| llama.cpp HIP | 1,254.9–1,286.0 | 41.55–41.64 |
+| hipEngine public API | 479.0–480.3 | 41.28–41.60 |
+| llama.cpp HIP | 1,252.3–1,286.1 | 41.55–41.61 |
 
-Ranges are medians across four prompts with the same input IDs. Each engine reproduced its own greedy outputs, but the outputs differed between engines. [Paired workloads, timings, and protocol](results/2026-12-04-gfx1151-qwen4-peer-4k-refresh.json).
+Ranges are per-prompt medians for four matched prompts. llama.cpp prefilled 2.61–2.68× faster; hipEngine decode medians were 0.02–0.74% lower, with overlapping samples on three prompts. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings and GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
+
+The separate Qwen3.6-35B-A3B UD-Q4_K_M run measured 1,603.9 prefill and 57.21 decode tok/s at 4K/128. That run used repeated input tokens and a different timing harness; it is a shape-only reference.
 
 After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
 
-The latest [hipEngine-only public API comparison](results/2026-12-05-gfx1151-qwen4-bf16-coltile.json) measured **478.8–479.9 prefill tok/s** on two 4K prompts, up from 474.0–474.7 after sharing BF16 projection inputs across two output columns. Greedy outputs matched. This run did not refresh the llama.cpp comparison.
+The [two-column BF16 public API comparison](results/2026-12-05-gfx1151-qwen4-bf16-coltile.json) measured **478.8–479.9 prefill tok/s** on two 4K prompts, up from 474.0–474.7 after sharing BF16 projection inputs across two output columns. Greedy outputs matched. This run did not refresh the llama.cpp comparison.
 
 | Prompt tokens | Decode before (tok/s) | Decode after (tok/s) |
 | ---: | ---: | ---: |

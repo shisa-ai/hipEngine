@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: same-host 4K/128 refresh measured 479.0–480.3 prefill tok/s on hipEngine, up 4.27–4.44% from the prior matched run. llama.cpp HIP remained 2.61–2.68× faster at prefill; its decode medians led by less than 1% on every prompt. [Matched timings and GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: two-column BF16 projections raised public 4K/128 prefill from 474.0–474.7 to 478.8–479.9 tok/s (+1.01–1.10%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-bf16-coltile.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: parallel sigmoid gates raised public 4K/128 prefill from 471.7–472.7 to 474.3–475.5 tok/s (+0.54–0.59%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-gr-parallel-gate.json).
