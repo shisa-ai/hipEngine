@@ -685,6 +685,13 @@ gguf_q6_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out = _make_selected_gro
 )
 
 
+Q5_GROUPED_K512_PINGPONG_VARIANT = "selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out"
+gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", Q5_GROUPED_K512_PINGPONG_VARIANT),
+    required_geometry=(512, 128),
+)
+
+
 Q6_GROUPED_K512_COL8_DPP_VARIANT = "selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out"
 gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
     "gguf_q6_k", _symbol("gguf_q6_k", Q6_GROUPED_K512_COL8_DPP_VARIANT),

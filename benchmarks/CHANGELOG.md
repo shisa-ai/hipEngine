@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: alternating shared-memory buffers in Q5_K expert down raised public 4K/128 prefill from 498.2–499.7 to 499.6–501.0 tok/s (+0.25–0.27%) on two prompts with identical greedy outputs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-down-pingpong.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: after the expert repair and vocabulary projection changes, hipEngine 4K/128 medians rose 3.77–3.88% in prefill and 1.65–1.90% in decode versus its previous four-prompt run. hipEngine decoded 4.73–4.90% faster than llama.cpp; llama.cpp prefilled 2.52–2.58× faster. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-post-repair-head.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: removing one synchronous upload per dense decode transition raised median decode 46.63→46.77 tok/s at 512 prompt tokens (+0.31%) and 46.20→46.55 tok/s at 777 (+0.76%). [Timings and copy counts](results/2026-12-05-gfx1151-qwen4-qsa-dense-live-count.json).

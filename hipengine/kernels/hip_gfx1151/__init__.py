@@ -2007,7 +2007,9 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     )
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
         gguf_q5_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
+        gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out,
         gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
+        Q5_GROUPED_K512_PINGPONG_VARIANT,
         DOWN_K512_DECODE_BLOCK_VARIANT,
         GR_DOWN_K256_COL2_DPP_VARIANT,
         GR_UP_K256_DPP_VARIANT,
@@ -2117,6 +2119,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
                             f"selected_grouped_k512_{tile}_gemv_bf16_bf16_out")
             if replace or not is_registered(key):
                 register(key, launch, replace=replace)
+
+    q5_pingpong = KernelKey(_capability("BACKEND"), "linear", "gguf_q5_k", Q5_GROUPED_K512_PINGPONG_VARIANT)
+    if replace or not is_registered(q5_pingpong):
+        register(q5_pingpong, gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out, replace=replace)
 
     for variant, launch in (
         (Q6_GROUPED_K512_COL8_DPP_VARIANT, gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out),

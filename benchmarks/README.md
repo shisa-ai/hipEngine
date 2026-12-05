@@ -21,6 +21,8 @@ Single-wave Q5_K repair raised public 4K/128 prefill from 481.0–481.5 to 495.2
 
 Single-wave Q4_K repair raised public 4K/128 prefill from 496.0–496.8 to 500.2–500.3 tok/s (+0.68–0.87%) on two prompts, with identical greedy outputs in all six timed pairs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q4-wave32-repair.json).
 
+Alternating shared-memory buffers in Q5_K expert down raised public 4K/128 prefill from 498.2–499.7 to 499.6–501.0 tok/s (+0.25–0.27%) across two prompts, with identical greedy outputs. Five of six timed pairs improved. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-down-pingpong.json).
+
 Specializing the Q6_K vocabulary projection raised public 4K/128 decode from 42.85–42.88 to 43.54–43.56 tok/s (+1.54–1.64%) on two prompts, with identical greedy outputs and prefill within 0.07%. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q6-head-fixed.json).
 
 ### Qwen4 vs. Qwen3.6 public streaming

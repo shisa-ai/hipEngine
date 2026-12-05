@@ -219,6 +219,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     GR_UP_K256_DPP_VARIANT,
     GR_UP_K256_PARALLEL_PREFILL_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
+    Q5_GROUPED_K512_PINGPONG_VARIANT,
     Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
     Q6_VOCAB_FIXED_DECODE_VARIANT,
@@ -5479,6 +5480,7 @@ def _qwen4_exp_q51_fold128_key(
 def _qwen4_exp_k_grouped_down_key(
     *, backend: str, quant: str, rows: int, in_features: int,
     out_features: int, experts: int, map_ready: bool, published: bool,
+    sorted_top_k: int | None = None,
 ) -> KernelKey | None:
     """Reuse a live expert map for exact Q5_K/Q6_K down projection."""
     if not published or not map_ready or rows < 64 or in_features % 256:
@@ -5486,6 +5488,10 @@ def _qwen4_exp_k_grouped_down_key(
     if quant not in {"gguf_q5_k", "gguf_q6_k"}:
         return None
     if (in_features, out_features, experts) == (512, 2048, 256):
+        if sorted_top_k is not None and rows * sorted_top_k >= 8192:
+            key = KernelKey(backend, "linear", quant, Q5_GROUPED_K512_PINGPONG_VARIANT)
+            if is_registered(key):
+                return key
         for variant in (Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
                         Q6_GROUPED_K512_COL8_DPP_VARIANT,
                         "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out",
@@ -8594,6 +8600,7 @@ def run_qwen4_exp_moe(
         elif (grouped_down_key := _qwen4_exp_k_grouped_down_key(
             backend=backend, quant=down_quant, rows=rows, in_features=ffn,
             out_features=hidden, experts=experts, map_ready=True, published=q5k_row4_prefill,
+            sorted_top_k=top_k,
         )) is not None:
             resolve(
                 backend=grouped_down_key.backend, layer=grouped_down_key.layer,

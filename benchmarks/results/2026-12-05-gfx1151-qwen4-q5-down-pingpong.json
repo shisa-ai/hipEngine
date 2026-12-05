@@ -1,0 +1,785 @@
+{
+  "schema": 1,
+  "status": "completed",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "Radeon 8060S desktop (gfx1151)",
+  "protocol": "Public API single uncached request, strict profile, BF16 KV, 4096 input tokens and 128 decode transitions. Control uses the previous Q5_K registered leaf; candidate uses the default selector.",
+  "commands": {
+    "public": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/qwen4_q5_pingpong_registered.py",
+    "trace": "HIPENGINE_COMPILER_VERSION_FILE=\"$dir/compiler.txt\" HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace --output-format csv -d \"$dir/$arm\" -- \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/qwen4_q5_pingpong_registered.py \"$arm\" \"$dir/$arm/phase.json\""
+  },
+  "public": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "0a1cf79ee197d947a90d277417ef99fd3e752b48",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "kernel_sha256": "991984b306954bd238696573ac0f90e5bc5ac691c58b7a55018328cdd08e8ac2",
+    "rows": [
+      {
+        "case": "general_en-p4096",
+        "arm": "stock",
+        "visit": 0,
+        "warmup": true,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.1014508567750454,
+          "prefill_wall_ms": 8059.860044158995,
+          "decode_wall_ms": 3071.4940316975117,
+          "request_wall_ms": 11134.455526713282,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659538795830518,
+            2659546855690562
+          ],
+          "decode": [
+            2659546855690562,
+            2659549927184594
+          ]
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "pingpong",
+        "visit": 1,
+        "warmup": true,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.762245014309883,
+          "prefill_wall_ms": 8135.349985677749,
+          "decode_wall_ms": 2940.4548392631114,
+          "request_wall_ms": 11078.56706995517,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659549938127301,
+            2659558073477287
+          ],
+          "decode": [
+            2659558073477287,
+            2659561013932126
+          ]
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "pingpong",
+        "visit": 2,
+        "warmup": false,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6507950387895107,
+          "prefill_wall_ms": 8198.682643007487,
+          "decode_wall_ms": 2957.3059608228505,
+          "request_wall_ms": 11158.639398869127,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659561024947369,
+            2659569223630012
+          ],
+          "decode": [
+            2659569223630012,
+            2659572180935973
+          ]
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "stock",
+        "visit": 3,
+        "warmup": false,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8781122528016567,
+          "prefill_wall_ms": 8221.409992780536,
+          "decode_wall_ms": 2969.3938861601055,
+          "request_wall_ms": 11193.681991193444,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659572193222152,
+            2659580414632145
+          ],
+          "decode": [
+            2659580414632145,
+            2659583384026031
+          ]
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "stock",
+        "visit": 4,
+        "warmup": false,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.866238821297884,
+          "prefill_wall_ms": 8220.838380046189,
+          "decode_wall_ms": 2943.9561939798295,
+          "request_wall_ms": 11167.660812847316,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659583395478243,
+            2659591616316623
+          ],
+          "decode": [
+            2659591616316623,
+            2659594560272817
+          ]
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "pingpong",
+        "visit": 5,
+        "warmup": false,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8854249976575375,
+          "prefill_wall_ms": 8201.920305844396,
+          "decode_wall_ms": 2956.636920105666,
+          "request_wall_ms": 11161.44265094772,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659594570810112,
+            2659602772730418
+          ],
+          "decode": [
+            2659602772730418,
+            2659605729367338
+          ]
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "pingpong",
+        "visit": 6,
+        "warmup": false,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.869395073503256,
+          "prefill_wall_ms": 8194.133592769504,
+          "decode_wall_ms": 2973.997640889138,
+          "request_wall_ms": 11171.000628732145,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659605740220988,
+            2659613934354581
+          ],
+          "decode": [
+            2659613934354581,
+            2659616908352222
+          ]
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "stock",
+        "visit": 7,
+        "warmup": false,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7143042534589767,
+          "prefill_wall_ms": 8188.972460106015,
+          "decode_wall_ms": 2937.2198185883462,
+          "request_wall_ms": 11128.90658294782,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659616920066927,
+            2659625109039387
+          ],
+          "decode": [
+            2659625109039387,
+            2659628046259206
+          ]
+        }
+      },
+      {
+        "case": "code-p4096",
+        "arm": "pingpong",
+        "visit": 0,
+        "warmup": true,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6245061308145523,
+          "prefill_wall_ms": 8193.164892029017,
+          "decode_wall_ms": 2939.5434600301087,
+          "request_wall_ms": 11135.33285818994,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659628057617262,
+            2659636250782154
+          ],
+          "decode": [
+            2659636250782154,
+            2659639190325614
+          ]
+        }
+      },
+      {
+        "case": "code-p4096",
+        "arm": "stock",
+        "visit": 1,
+        "warmup": true,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8046327643096447,
+          "prefill_wall_ms": 8207.144303247333,
+          "decode_wall_ms": 2960.444174706936,
+          "request_wall_ms": 11170.393110718578,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659639200738466,
+            2659647407882769
+          ],
+          "decode": [
+            2659647407882769,
+            2659650368326944
+          ]
+        }
+      },
+      {
+        "case": "code-p4096",
+        "arm": "stock",
+        "visit": 2,
+        "warmup": false,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.0994070693850517,
+          "prefill_wall_ms": 8194.737143814564,
+          "decode_wall_ms": 2940.920166205615,
+          "request_wall_ms": 11138.756717089564,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659650379241547,
+            2659658573978691
+          ],
+          "decode": [
+            2659658573978691,
+            2659661514898857
+          ]
+        }
+      },
+      {
+        "case": "code-p4096",
+        "arm": "pingpong",
+        "visit": 3,
+        "warmup": false,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7625937946140766,
+          "prefill_wall_ms": 8188.158707227558,
+          "decode_wall_ms": 2957.9473310150206,
+          "request_wall_ms": 11148.868632037193,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659661525977628,
+            2659669714136335
+          ],
+          "decode": [
+            2659669714136335,
+            2659672672083666
+          ]
+        }
+      },
+      {
+        "case": "code-p4096",
+        "arm": "pingpong",
+        "visit": 4,
+        "warmup": false,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.007694147527218,
+          "prefill_wall_ms": 8173.103492241353,
+          "decode_wall_ms": 2948.605249635875,
+          "request_wall_ms": 11124.716436024755,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659672684080530,
+            2659680857184022
+          ],
+          "decode": [
+            2659680857184022,
+            2659683805789272
+          ]
+        }
+      },
+      {
+        "case": "code-p4096",
+        "arm": "stock",
+        "visit": 5,
+        "warmup": false,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6731272228062153,
+          "prefill_wall_ms": 8200.605352874845,
+          "decode_wall_ms": 2935.699393041432,
+          "request_wall_ms": 11138.977873139083,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659683817108515,
+            2659692017713868
+          ],
+          "decode": [
+            2659692017713868,
+            2659694953413261
+          ]
+        }
+      },
+      {
+        "case": "code-p4096",
+        "arm": "stock",
+        "visit": 6,
+        "warmup": false,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.72170826792717,
+          "prefill_wall_ms": 8196.77869277075,
+          "decode_wall_ms": 2935.119206085801,
+          "request_wall_ms": 11134.619607124478,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659694965285532,
+            2659703162064225
+          ],
+          "decode": [
+            2659703162064225,
+            2659706097183431
+          ]
+        }
+      },
+      {
+        "case": "code-p4096",
+        "arm": "pingpong",
+        "visit": 7,
+        "warmup": false,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.637139055877924,
+          "prefill_wall_ms": 8176.381036173552,
+          "decode_wall_ms": 2936.2195539288223,
+          "request_wall_ms": 11115.237729158252,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659706109060871,
+            2659714285441907
+          ],
+          "decode": [
+            2659714285441907,
+            2659717221661461
+          ]
+        }
+      }
+    ],
+    "manifest": "2149f8782b35b92104417b5e37e6952bcd7b2196f562cbc60e28b7b2ca3e6180"
+  },
+  "summary": {
+    "general_en-p4096": {
+      "prefill": {
+        "median_ms": {
+          "stock": 8220.838380046189,
+          "pingpong": 8198.682643007487
+        },
+        "delta_pct": -0.26950702610184507,
+        "paired_ratios": [
+          0.9972355897841116,
+          0.9976987658281045,
+          1.0006302540017848
+        ]
+      },
+      "decode": {
+        "median_ms": {
+          "stock": 2943.9561939798295,
+          "pingpong": 2957.3059608228505
+        },
+        "delta_pct": 0.45346350160779814,
+        "paired_ratios": [
+          0.9959291606972066,
+          1.0043073759561258,
+          1.0125213040127408
+        ]
+      }
+    },
+    "code-p4096": {
+      "prefill": {
+        "median_ms": {
+          "stock": 8196.77869277075,
+          "pingpong": 8176.381036173552
+        },
+        "delta_pct": -0.2488496684092123,
+        "paired_ratios": [
+          0.9991972364126442,
+          0.9966463621342476,
+          0.9975115033159079
+        ]
+      },
+      "decode": {
+        "median_ms": {
+          "stock": 2935.699393041432,
+          "pingpong": 2948.605249635875
+        },
+        "delta_pct": 0.43961778324559386,
+        "paired_ratios": [
+          1.0057897405733982,
+          1.004396177832456,
+          1.000374890342014
+        ]
+      }
+    }
+  },
+  "traces": {
+    "stock": {
+      "request": {
+        "case": "general_en-p4096",
+        "arm": "stock",
+        "visit": 1,
+        "warmup": false,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/stock": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.729218617081642,
+          "prefill_wall_ms": 8196.606073062867,
+          "decode_wall_ms": 3090.7752132043242,
+          "request_wall_ms": 11291.110504884273,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659732165435021,
+            2659740362041094
+          ],
+          "decode": [
+            2659740362041094,
+            2659743452816307
+          ]
+        }
+      },
+      "csv_sha256": "72fa7d5143695282dc64b213a4c753a954bf92facf57c3e0edbe909ffec4766e",
+      "prefill": {
+        "stock": {
+          "launches": 16,
+          "kernel_ms": 473.181708
+        },
+        "q6": {
+          "launches": 24,
+          "kernel_ms": 603.58414
+        }
+      }
+    },
+    "pingpong": {
+      "request": {
+        "case": "general_en-p4096",
+        "arm": "pingpong",
+        "visit": 1,
+        "warmup": false,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "counts": {
+          "gguf_q5_k/pingpong": 16,
+          "gguf_q6_k/stock": 24
+        },
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.4335129894316196,
+          "prefill_wall_ms": 8154.397948645055,
+          "decode_wall_ms": 3087.4941060319543,
+          "request_wall_ms": 11245.325567666441,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2659758791704261,
+            2659766946102210
+          ],
+          "decode": [
+            2659766946102210,
+            2659770033596316
+          ]
+        }
+      },
+      "csv_sha256": "36e969c05d6881bd365579f4942d73de265b372b90d55f935f973db7201f8987",
+      "prefill": {
+        "pingpong": {
+          "launches": 16,
+          "kernel_ms": 450.515641
+        },
+        "q6": {
+          "launches": 24,
+          "kernel_ms": 600.767569
+        }
+      }
+    }
+  }
+}

@@ -99,6 +99,23 @@ def test_grouped_down_prefers_registered_col8_and_keeps_col4_fallback(monkeypatc
     assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q6_k", **args).variant == col4
 
 
+@pytest.mark.parametrize("rows,sorted_rows,want_pingpong", [
+    (777, True, False), (1023, True, False), (1024, True, True),
+    (1025, True, True), (4096, True, True), (4096, False, False),
+])
+def test_q5k_pingpong_requires_sorted_bulk_rows(monkeypatch, rows, sorted_rows, want_pingpong):
+    parent = "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"
+    pingpong = "selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out"
+    available = {parent, pingpong}
+    monkeypatch.setattr(module, "is_registered", lambda key: key.variant in available)
+    args = dict(backend="fake", quant="gguf_q5_k", rows=rows, in_features=512,
+                out_features=2048, experts=256, map_ready=True, published=True,
+                sorted_top_k=8 if sorted_rows else None)
+    assert module._qwen4_exp_k_grouped_down_key(**args).variant == (pingpong if want_pingpong else parent)
+    available.remove(pingpong)
+    assert module._qwen4_exp_k_grouped_down_key(**args).variant == parent
+
+
 def test_nested_scopes_restore_each_owner_after_failure():
     owner = SimpleNamespace(q5k_row4_prefill=True)
     neighbor = SimpleNamespace(q5k_row4_prefill=False)
