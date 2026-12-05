@@ -1096,11 +1096,23 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
   };
 #endif
   const auto update = [&](const float (&weights)[Cols], const float (&input)[Rows]) {
+#if defined(__gfx1151__)
+    // Pair independent rows for instruction scheduling; each output keeps its K order.
+#pragma unroll
+    for (int r = 0; r < Rows; r += 2) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) {
+        acc[r][c] = fmaf(input[r], weights[c], acc[r][c]);
+        acc[r + 1][c] = fmaf(input[r + 1], weights[c], acc[r + 1][c]);
+      }
+    }
+#else
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
 #pragma unroll
       for (int c = 0; c < Cols; ++c) acc[r][c] = fmaf(input[r], weights[c], acc[r][c]);
     }
+#endif
   };
   float wa[Cols], wb[Cols], xa[Rows], xb[Rows];
 #if defined(__gfx1151__)
