@@ -19,6 +19,8 @@ Sharing converted Q8 scales raised public 4K/128 prefill from 479.6–480.3 to 4
 
 Single-wave Q5_K repair raised public 4K/128 prefill from 481.0–481.5 to 495.2–495.5 tok/s on two prompts (+2.84–3.00%). All six timed pairs improved with identical greedy output. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-wave32-repair.json).
 
+Single-wave Q4_K repair raised public 4K/128 prefill from 496.0–496.8 to 500.2–500.3 tok/s (+0.68–0.87%) on two prompts, with identical greedy outputs in all six timed pairs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q4-wave32-repair.json).
+
 ### Qwen4 vs. Qwen3.6 public streaming
 
 | Model and quantization | Time to first token (s) | Streaming decode (tok/s) |

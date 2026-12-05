@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q4_K repair raised public 4K/128 prefill from 496.0–496.8 to 500.2–500.3 tok/s (+0.68–0.87%) with identical greedy outputs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q4-wave32-repair.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q5_K repair raised public 4K/128 prefill from 481.0–481.5 to 495.2–495.5 tok/s (+2.84–3.00%) with identical output. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-wave32-repair.json).
 
 - **2026-12-05** — Radeon 8060S desktop: on four identical 4K/128 prompts, Qwen3.6-35B-A3B `UD-Q4_K_M` reached the first token 1.90–1.94× sooner and streamed decode 1.27× faster than Qwen4-35B-A3B `UD-Q4_K_XL`. [Matched public streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-public-stream-4k.json).

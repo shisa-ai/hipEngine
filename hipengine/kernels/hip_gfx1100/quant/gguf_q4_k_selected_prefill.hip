@@ -2524,6 +2524,67 @@ __global__ void gguf_q4_k_selected_dual_sparse_exact_repair_bf16_kernel(
   }
 }
 
+// Each wave computes one independent correction. Its four accumulators own
+// the same logical lanes as the parent workgroup, in the same K order.
+__global__ __launch_bounds__(32) void gguf_q4_k_sparse_exact_repair_wave32_kernel(
+    const uint16_t* __restrict__ input, const int64_t* __restrict__ starts,
+    const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
+    uint16_t* __restrict__ output, const int* __restrict__ count,
+    const int* __restrict__ indices, int capacity, int rows) {
+  constexpr int K = 2048, N = 1024, RowBytes = K / QK_K * Q4_K_BLOCK_BYTES;
+  const int lane = threadIdx.x;
+  const int bound = min(max(*count, 0), capacity);
+  const int stride = gridDim.x;
+  for (int slot = blockIdx.x; slot < bound; slot += stride) {
+    const int idx = indices[slot];
+    if (idx < 0 || idx >= rows * N) continue;
+    const int row = idx / N, col = idx % N;
+    int lo = 0, hi = 256;
+    while (lo < hi) {
+      const int mid = (lo + hi) >> 1;
+      if (starts[mid] <= row) lo = mid + 1;
+      else hi = mid;
+    }
+    const int expert = lo - 1;
+    if (expert < 0 || row < starts[expert] || row >= starts[expert + 1]) continue;
+    const auto* weight = (col >= 512 ? up : gate) + (expert * 512 + (col & 511)) * RowBytes;
+    const auto* x = input + row * K;
+    float acc[4] = {};
+#pragma unroll 4
+    for (int i = 0; i < K / QK_K; ++i) {
+      const auto* block = weight + i * Q4_K_BLOCK_BYTES;
+      const auto* scales = block + 4;
+      const auto* qs = block + Q4_K_QS_OFFSET;
+      const float d = fp16_bytes_to_float(block);
+      const float dmin = fp16_bytes_to_float(block + 2);
+#pragma unroll
+      for (int v = 0; v < 4; ++v) {
+        const int k = i * QK_K + 32 * v + lane;
+        const int paired = v + 4;
+        const float ds = d * static_cast<float>(gguf_q4_k_scale(scales, v));
+        const float dm = dmin * static_cast<float>(gguf_q4_k_min(scales, v));
+        const float dsp = d * static_cast<float>(gguf_q4_k_scale(scales, paired));
+        const float dmp = dmin * static_cast<float>(gguf_q4_k_min(scales, paired));
+        const uint8_t q0 = gguf_q4_k_quant(qs, v, lane);
+        const uint8_t q1 = gguf_q4_k_quant(qs, paired, lane);
+        acc[v] += bf16_bits_to_float(x[k]) * (ds * static_cast<float>(q0) - dm);
+        acc[v] += bf16_bits_to_float(x[k + 128]) * (dsp * static_cast<float>(q1) - dmp);
+      }
+    }
+#pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+#pragma unroll
+      for (int v = 0; v < 4; ++v) acc[v] += __shfl_down(acc[v], delta);
+    }
+    if (lane == 0) {
+      float total = 0.0f;
+#pragma unroll
+      for (int v = 0; v < 4; ++v) total += acc[v];
+      output[idx] = float_to_bf16_bits(total);
+    }
+  }
+}
+
 // Row-bucketed form of the same exact repair.
 //
 // The per-slot kernel above reads one full activation row (in_features bf16)
@@ -3506,6 +3567,36 @@ extern "C" int hipengine_gguf_q4_k_selected_dual_sparse_exact_repair_bf16(
       input, expert_start, qweight_a, qweight_b, out, risk_count,
       risk_indices, max_risks, compact_rows, in_features, out_features_a,
       out_features_b, num_experts, grid_blocks, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_dual_sparse_exact_repair_k2048_wave32_bf16(
+    const uint16_t* input,
+    const int64_t* expert_start,
+    const uint8_t* qweight_a,
+    const uint8_t* qweight_b,
+    uint16_t* out,
+    const int* risk_count,
+    const int* risk_indices,
+    int64_t max_risks,
+    int64_t compact_rows,
+    int64_t in_features,
+    int64_t out_features_a,
+    int64_t out_features_b,
+    int64_t num_experts,
+    int64_t grid_blocks,
+    hipStream_t stream) {
+  if (!input || !expert_start || !qweight_a || !qweight_b || !out || !risk_count || !risk_indices ||
+      compact_rows <= 0 || compact_rows > 32768 || in_features != 2048 ||
+      out_features_a != 512 || out_features_b != 512 || num_experts != 256 ||
+      max_risks < 0 || max_risks > compact_rows * 1024 || grid_blocks <= 0 ||
+      grid_blocks > (INT32_MAX - 32768 * 1024) / 4) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(gguf_q4_k_sparse_exact_repair_wave32_kernel,
+      dim3(static_cast<unsigned int>(grid_blocks * 4)), dim3(32), 0, stream,
+      input, expert_start, qweight_a, qweight_b, out, risk_count, risk_indices,
+      static_cast<int>(max_risks), static_cast<int>(compact_rows));
+  return static_cast<int>(hipGetLastError());
 }
 
 // Row-bucketed exact repair: fold the flat risk queue into a per-row column

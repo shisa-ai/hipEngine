@@ -28,6 +28,7 @@ from hipengine.kernels.registry import KernelKey, register
 _SOURCE = Path(__file__).with_name("gguf_q4_k_selected_prefill.hip")
 _OUTPUT_NAME = "gguf_q4_k_selected_prefill.so"
 _TOKEN_PACK_HEADER_TAG = sha256(_SOURCE.with_name("gguf_k_token_activation.h").read_bytes()).hexdigest()
+Q4K_REPAIR_WAVE32_VARIANT = "selected_dual_sparse_exact_repair_k2048_wave32_bf16"
 Q4K_RISK_TOKEN_PACKED_VARIANT = "selected_dual_wmma_iu8_risk_token_packed_bf16"
 _SYMBOL_GROUPED_ROW8_BF16 = (
     "hipengine_gguf_q4_k_selected_dual_grouped_rowbatch8_bf16_bf16_out"
@@ -948,6 +949,17 @@ def gguf_q4_k_selected_dual_sparse_exact_repair_bf16(
     )
 
 
+def gguf_q4_k_selected_dual_sparse_exact_repair_k2048_wave32_bf16(
+    *args, grid_blocks: int = 1024, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None, **kwargs,
+) -> None:
+    """Repair the K2048/N512 pair with one wave per queued output."""
+    _launch_sparse_exact_repair(
+        *args, grid_blocks=grid_blocks, stream=stream, library=library, runtime=runtime,
+        symbol=f"hipengine_gguf_q4_k_{Q4K_REPAIR_WAVE32_VARIANT}", **kwargs,
+    )
+
+
 def gguf_q4_k_selected_dual_wmma_iu8_prefill_bf16_bf16_out(
     x_ptr: int,
     expert_start_compact_ptr: int,
@@ -1481,6 +1493,7 @@ def _launch_sparse_exact_repair(
     stream: int,
     library: ctypes.CDLL | None,
     runtime: HipRuntime | None,
+    symbol: str = _SYMBOL_SPARSE_EXACT_REPAIR_BF16,
 ) -> None:
     for value, name in (
         (compact_rows, "compact_rows"),
@@ -1499,7 +1512,7 @@ def _launch_sparse_exact_repair(
         raise ValueError("max_risks must be non-negative and grid_blocks positive")
     library = library or build_gguf_q4_k_selected_prefill(load=True)
     runtime = runtime or get_hip_runtime()
-    fn = getattr(library, _SYMBOL_SPARSE_EXACT_REPAIR_BF16)
+    fn = getattr(library, symbol)
     fn.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int64] * 7 + [ctypes.c_void_p]
     fn.restype = ctypes.c_int
     err = fn(

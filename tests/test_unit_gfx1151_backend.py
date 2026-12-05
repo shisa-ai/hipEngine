@@ -358,6 +358,7 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "linear", "gguf_q4_k",
                   "selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out"),
         KernelKey("hip_gfx1151", "moe_linear", "gguf_q4_k", "selected_dual_wmma_iu8_risk_token_packed_bf16"),
+        KernelKey("hip_gfx1151", "moe_linear", "gguf_q4_k", "selected_dual_sparse_exact_repair_k2048_wave32_bf16"),
         KernelKey("hip_gfx1151", "moe_linear", "gguf_q5_k", "selected_dual_wmma_iu8_risk_token_packed_bf16"),
         KernelKey("hip_gfx1151", "moe_linear", "gguf_q5_k", "selected_dual_sparse_exact_repair_k2048_dpp_bf16"),
         KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32"),

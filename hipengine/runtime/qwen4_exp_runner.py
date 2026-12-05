@@ -116,6 +116,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     gguf_q4_k_quantize_bf16_q8_1,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_selected_prefill import (
+    Q4K_REPAIR_WAVE32_VARIANT,
     Q4K_RISK_TOKEN_PACKED_VARIANT,
     gguf_q4_k_selected_dual_grouped_rowbatch8_bf16_bf16_out,
     gguf_q4_k_selected_dual_grouped_rowbatch8_out4_bf16_bf16_out,
@@ -6730,6 +6731,16 @@ def _qwen4_exp_q5k_prefill_key(
     return KernelKey(backend, "moe_linear", "gguf_q5_k", Q5K_RISK_CHECKED_VARIANT)
 
 
+def _qwen4_exp_q4k_repair_key(
+    backend: str, *, compact: int, hidden: int, ffn: int, experts: int,
+) -> KernelKey:
+    if 0 < compact <= 32768 and (hidden, ffn, experts) == (2048, 512, 256):
+        key = KernelKey(backend, "moe_linear", "gguf_q4_k", Q4K_REPAIR_WAVE32_VARIANT)
+        if is_registered(key):
+            return key
+    return KernelKey(backend, "moe_linear", "gguf_q4_k", "selected_dual_sparse_exact_repair_bf16")
+
+
 def _qwen4_exp_q5k_repair_key(
     backend: str, *, compact: int, hidden: int, ffn: int, experts: int,
 ) -> KernelKey:
@@ -7962,9 +7973,12 @@ def run_qwen4_exp_moe(
                         "workspace_ptr": scratch.expert_up.ptr,
                         "sorted_lanes_ptr": scratch.group_sorted_lanes.ptr,
                     }
+                repair_key = _qwen4_exp_q4k_repair_key(
+                    backend, compact=compact, hidden=hidden, ffn=ffn, experts=experts,
+                )
                 sparse_exact_repair = resolve(
-                    backend=backend, layer="moe_linear", quant="gguf_q4_k",
-                    variant="selected_dual_sparse_exact_repair_bf16",
+                    backend=repair_key.backend, layer=repair_key.layer, quant=repair_key.quant,
+                    variant=repair_key.variant,
                 )
                 iu8_risk_gate_up(
                     gate_input,
