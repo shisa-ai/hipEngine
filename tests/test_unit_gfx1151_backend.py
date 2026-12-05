@@ -331,6 +331,7 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
     registered = [key for key in registered if key.variant != backend.TILE256_VARIANT]
     assert registered == [
         KernelKey("hip_gfx1151", "router_logits", "f32", "f32_hidden_k2048_e256_vector_dpp_exact"),
+        KernelKey("hip_gfx1151", "qsa_dense_prefill", "bf16_kv", "h256_head_pair_initial_spans_exact"),
         KernelKey("hip_gfx1151", "dense_gemv", "bf16", "k2048_rowtile8_f32_hidden_f32_out"),
         KernelKey("hip_gfx1151", "dense_gemv", "bf16", "k2048_rowtile8_col2_f32_hidden_f32_out"),
         KernelKey("hip_gfx1151", "elementwise", "fp32", "mul"),

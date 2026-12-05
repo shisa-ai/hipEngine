@@ -21,6 +21,8 @@ The exact 256-expert router raised public 4K prefill from 502.88–502.92 to 506
 
 Exchanging gated-residual values within one wave raised public 4K prefill from 506.53–507.56 to 507.85–508.89 tok/s on two prompts. All six timed pairs improved with identical greedy outputs; decode medians differed by less than 0.04%. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-gate.json).
 
+On 512–768-token prompts with 128 decode transitions, two-head dense attention cut prefill median latency by 0.16–0.71% across three prompts with identical greedy outputs. The 4K request keeps the existing route. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-dense-head-pair.json).
+
 ### Qwen4 vs. Qwen3.6 public streaming
 
 | Model and quantization | Time to first token (s) | Streaming decode (tok/s) |

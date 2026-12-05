@@ -7256,3 +7256,161 @@ extern "C" int hipengine_qwen35_paged_full_attn_prefill_gqa_gate_bf16_decode_ord
       rows, max_context_len, block_size, block_table_len, num_q_heads, num_kv_heads, head_dim,
       gate_stride1, gate_stride2, scale, 256, stream);
 }
+
+namespace {
+
+// Two query heads from one KV group share K/V loads. Each retains the
+// fixed256 score tree, denominator fold and ordered value accumulation.
+template <int Heads>
+__global__ void qwen4_qsa_dense_head_pair_kernel(
+    const float* query, const uint16_t* key_cache, const uint16_t* value_cache,
+    const int32_t* pages, const int64_t* live, float* out, int page_count,
+    int max_context) {
+  static_assert(Heads == 2);
+  constexpr int Dim = 256, QueryHeads = 16, WarpCount = 8, QK = 4;
+  const int row = blockIdx.y;
+  const int head = blockIdx.x * Heads;
+  const int kv = head / 8;
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+  const int64_t live_count = live[row];
+  if (live_count <= 0 || live_count > max_context) return;
+  const int context = static_cast<int>(live_count);
+  const int32_t* table = pages + static_cast<int64_t>(row) * page_count;
+  const int out_base = (row * QueryHeads + head) * Dim;
+  extern __shared__ float storage[];
+  float* scores = storage;
+  float* warp_buf = scores + context * Heads;
+  float* q = warp_buf + WarpCount * Heads;
+  int32_t* offsets = reinterpret_cast<int32_t*>(q + Dim * Heads);
+  for (int i = tid; i < context; i += 256) {
+    offsets[i] = ((table[i / 256] * 256 + i % 256) * 2 + kv) * Dim;
+  }
+#pragma unroll
+  for (int h = 0; h < Heads; ++h) q[h * Dim + tid] = query[out_base + h * Dim + tid];
+  __syncthreads();
+
+  float lmax[Heads];
+#pragma unroll
+  for (int h = 0; h < Heads; ++h) lmax[h] = -3.4028234663852886e38f;
+  for (int token = wave * QK; token < context; token += WarpCount * QK) {
+    int base[QK];
+#pragma unroll
+    for (int i = 0; i < QK; ++i) base[i] = offsets[token+i < context ? token+i : token];
+    float acc[QK][Heads] = {};
+    for (int d = lane * 4; d < Dim; d += 128) {
+#pragma unroll
+      for (int i = 0; i < QK; ++i) {
+        const float k0 = bf16_bits_to_float(key_cache[base[i]+d]);
+        const float k1 = bf16_bits_to_float(key_cache[base[i]+d+1]);
+        const float k2 = bf16_bits_to_float(key_cache[base[i]+d+2]);
+        const float k3 = bf16_bits_to_float(key_cache[base[i]+d+3]);
+#pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+          acc[i][h] += q[h*Dim+d] * k0;
+          acc[i][h] += q[h*Dim+d+1] * k1;
+          acc[i][h] += q[h*Dim+d+2] * k2;
+          acc[i][h] += q[h*Dim+d+3] * k3;
+        }
+      }
+    }
+    for (int o = 16; o > 0; o /= 2) {
+#pragma unroll
+      for (int i = 0; i < QK; ++i)
+#pragma unroll
+        for (int h = 0; h < Heads; ++h) acc[i][h] += __shfl_down(acc[i][h], o);
+    }
+    if (lane == 0) {
+#pragma unroll
+      for (int i = 0; i < QK; ++i) if (token+i < context) {
+#pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+          const float s = acc[i][h] * 0.0625f;
+          scores[h*context+token+i] = s;
+          lmax[h] = fmaxf(lmax[h],s);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < Heads; ++h) {
+    for (int o = 16; o > 0; o /= 2) lmax[h] = fmaxf(lmax[h],__shfl_down(lmax[h],o));
+    if (lane == 0) warp_buf[h*WarpCount+wave] = lmax[h];
+  }
+  __syncthreads();
+  if (tid < Heads) {
+    float s = warp_buf[tid*WarpCount];
+    for (int i = 1; i < WarpCount; ++i) s = fmaxf(s,warp_buf[tid*WarpCount+i]);
+    warp_buf[tid*WarpCount] = s;
+  }
+  __syncthreads();
+  float sums[Heads] = {};
+  for (int token = wave; token < context; token += WarpCount) if (lane == 0) {
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+      const float e = expf(scores[h*context+token]-warp_buf[h*WarpCount]);
+      scores[h*context+token] = e;
+      sums[h] += e;
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < Heads; ++h) {
+    for (int o = 16; o > 0; o /= 2) sums[h] += __shfl_down(sums[h],o);
+  }
+  // Keep the stock denominator fold in wave-index order. Use q storage only
+  // after all K scores have been published and all warps read the maxima.
+  if (lane == 0) {
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) q[h*WarpCount+wave] = sums[h];
+  }
+  __syncthreads();
+  if (tid < Heads) {
+    float s = q[tid*WarpCount];
+    for (int i = 1; i < WarpCount; ++i) s += q[tid*WarpCount+i];
+    warp_buf[tid*WarpCount] = 1.0f / fmaxf(s,1.0e-20f);
+  }
+  __syncthreads();
+  for (int token = wave; token < context; token += WarpCount) if (lane == 0) {
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) scores[h*context+token] *= warp_buf[h*WarpCount];
+  }
+  __syncthreads();
+  if (tid < Dim / 2) {
+    float acc[Heads][2] = {};
+    for (int token = 0; token < context; ++token) {
+      const int base = offsets[token] + tid*2;
+      const float v0 = bf16_bits_to_float(value_cache[base]);
+      const float v1 = bf16_bits_to_float(value_cache[base+1]);
+#pragma unroll
+      for (int h = 0; h < Heads; ++h) {
+        const float p = scores[h*context+token];
+        acc[h][0] += p*v0;
+        acc[h][1] += p*v1;
+      }
+    }
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+      out[out_base+h*Dim+tid*2] = acc[h][0];
+      out[out_base+h*Dim+tid*2+1] = acc[h][1];
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" int hipengine_qwen4_qsa_dense_head_pair_spans(
+    const float* query, const uint16_t* key, const uint16_t* value, float* out,
+    const int32_t* pages, const int64_t* live, int64_t rows, int64_t max_context,
+    int64_t page_count, int64_t capacity, hipStream_t stream) {
+  if (!query || !key || !value || !out || !pages || !live || rows < 320 ||
+      rows > 768 || max_context != rows || page_count < (rows + 255) / 256 ||
+      page_count > INT32_MAX || capacity < rows || capacity > INT32_MAX / 512) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int heads = 2;
+  hipLaunchKernelGGL((qwen4_qsa_dense_head_pair_kernel<heads>),
+      dim3(16 / heads, rows), dim3(256),
+      (max_context * (heads + 1) + heads * (8 + 256)) * sizeof(float),
+      stream, query, key, value, pages, live, out, static_cast<int>(page_count),
+      static_cast<int>(max_context));
+  return static_cast<int>(hipGetLastError());
+}

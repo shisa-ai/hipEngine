@@ -39,6 +39,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_flash import (
     qwen4_exp_qsa_flash_prefill,
 )
 from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import (
+    QSA_DENSE_HEAD_PAIR_VARIANT,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_promoted_spans,
     qwen35_paged_full_attn_decode_context_bf16_batch_spans,
     qwen35_paged_full_attn_decode_context_bf16_spans,
@@ -3457,6 +3458,16 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             kv_capacity_tokens = attention_state.key_cache.nbytes // (
                 kv_heads * head_dim * 2
             )
+            if 320 <= dense_rows <= 768 and start == 0:
+                key = _qwen4_exp_qsa_dense_head_pair_key(
+                    str(weights.projections["attn_q"].backend), start=start,
+                    rows=dense_rows, block_size=attention_state.block_size,
+                    query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim,
+                    capacity=kv_capacity_tokens,
+                )
+                if key is not None:
+                    dense_attention = resolve(backend=key.backend, layer=key.layer,
+                                              quant=key.quant, variant=key.variant)
         else:
             dense_attention = qwen35_paged_full_attn_decode_context_bf16_batch_spans
             kv_capacity_tokens = 0
@@ -4283,6 +4294,19 @@ def run_qwen4_exp_gr_read(
 
 def _qwen4_exp_qsa_dense_fixed256_enabled(rows: int) -> bool:
     return rows >= 2
+
+
+def _qwen4_exp_qsa_dense_head_pair_key(
+    backend: str, *, start: int, rows: int, block_size: int, query_heads: int,
+    kv_heads: int, head_dim: int, capacity: int,
+) -> KernelKey | None:
+    # Head sharing regresses long/continuation contexts and the 128-row public case.
+    if (start != 0 or not 320 <= rows <= 768
+        or (block_size, query_heads, kv_heads, head_dim) != (256, 16, 2, 256)
+        or not rows <= capacity <= (2**31 - 1) // 512):
+        return None
+    key = KernelKey(backend, "qsa_dense_prefill", "bf16_kv", QSA_DENSE_HEAD_PAIR_VARIANT)
+    return key if is_registered(key) else None
 
 
 def _qwen4_exp_q51_register_cache_key(

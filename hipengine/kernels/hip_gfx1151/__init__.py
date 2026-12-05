@@ -30,8 +30,10 @@ from hipengine.kernels.hip_gfx1100.attention.laguna_kv import (
     laguna_swa_f16_projection_head_kv_nontemporal_tile2_bf16_spans,
 )
 from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import (
+    QSA_DENSE_HEAD_PAIR_VARIANT,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_spans,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_threads_spans,
+    qwen4_qsa_dense_head_pair_spans,
 )
 from hipengine.kernels.hip_gfx1100.fused.gguf_iq4_q4_pair import (
     gguf_iq4_q4_pair_silu_bf16_bf16_out,
@@ -2007,6 +2009,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     router_key = KernelKey(_capability("BACKEND"), "router_logits", "f32", QWEN4_ROUTER_FIXED_VARIANT)
     if replace or not is_registered(router_key):
         register(router_key, qwen4_router_logits_f32_k2048_e256_vector_dpp_exact, replace=replace)
+
+    dense_pair_key = KernelKey(_capability("BACKEND"), "qsa_dense_prefill", "bf16_kv", QSA_DENSE_HEAD_PAIR_VARIANT)
+    if replace or not is_registered(dense_pair_key):
+        register(dense_pair_key, qwen4_qsa_dense_head_pair_spans, replace=replace)
 
     from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
         DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,

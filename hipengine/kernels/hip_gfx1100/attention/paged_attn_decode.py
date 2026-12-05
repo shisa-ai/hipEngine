@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
+from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
 from hipengine.core.tensor import Tensor
@@ -628,6 +629,38 @@ def qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_promoted_spans(
         ctypes.c_void_p(stream),
     )
     _check_launch(runtime, err)
+
+
+QSA_DENSE_HEAD_PAIR_VARIANT = "h256_head_pair_initial_spans_exact"
+_QSA_DENSE_HEAD_PAIR_ARGS = (ctypes.c_void_p,) * 6 + (ctypes.c_int64,) * 4 + (ctypes.c_void_p,)
+
+
+def qwen4_qsa_dense_head_pair_spans(
+    query_ptr: int, key_cache_ptr: int, value_cache_ptr: int, out_ptr: int,
+    spans: KVLiveSpans, rows: int, max_context_len: int, block_size: int,
+    num_q_heads: int, num_kv_heads: int, head_dim: int, scale: float,
+    kv_capacity_tokens: int, *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Share BF16 loads across two heads while retaining fixed256 arithmetic."""
+    if not 320 <= rows == max_context_len <= 768 or (
+        block_size, num_q_heads, num_kv_heads, head_dim, scale
+    ) != (256, 16, 2, 256, 0.0625):
+        raise ValueError("dense head pair requires an initial 320–768 row H256 QSA chunk")
+    if not rows <= kv_capacity_tokens <= (2**31 - 1) // 512:
+        raise ValueError("dense head pair requires a bounded int32 KV element range")
+    pages = _check_decode_batch_shape(
+        spans, rows, max_context_len, block_size, num_q_heads, num_kv_heads, head_dim,
+    )
+    library = library or build_qwen35_paged_attn_decode(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(library, "hipengine_qwen4_qsa_dense_head_pair_spans",
+                          _QSA_DENSE_HEAD_PAIR_ARGS, ctypes.c_int)
+    _check_launch(runtime, fn(
+        query_ptr, key_cache_ptr, value_cache_ptr, out_ptr,
+        spans.base_offsets.ptr, spans.live_counts.ptr, rows, max_context_len,
+        pages, kv_capacity_tokens, stream,
+    ))
 
 
 def qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_threads_spans(

@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: two-head dense attention cut public prefill median latency 0.16–0.71% across 512–768-token prompts with 128 decode transitions and identical greedy output. In the 512-token trace, the ten dense attention launches took 18.28 → 14.66 ms. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-dense-head-pair.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exchanging gated-residual values within one wave raised public 4K/128 prefill from 506.53–507.56 to 507.85–508.89 tok/s (+0.26%). All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-gate.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: the fixed 256-expert router raised public 4K/128 prefill from 502.88–502.92 to 506.12–506.59 tok/s (+0.64–0.73%). All six pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-router-fixed.json).

@@ -875,6 +875,15 @@ launch sites use it in every profile. The parent stays reachable through
 `tests/test_gpu_qwen4exp_gdn_norm_gate_waves.py`. Evidence:
 `benchmarks/results/2026-10-14-qwen4exp-gdn-norm-gate-waves/README.md`.
 
+## Qwen4 dense QSA head pairs
+
+`attention/paged_attn_decode.{hip,py}` registers
+`qsa_dense_prefill/bf16_kv/h256_head_pair_initial_spans_exact` on gfx1151.
+Two query heads in one KV group share paged loads while preserving the
+fixed256 per-head arithmetic. The route covers initial chunks of 320–768
+rows with 16 query heads, two KV heads, 256 dimensions, and an int32 KV
+element range. Other chunks use the existing dense attention path.
+
 ## Qwen4Exp WMMA QSA prefill attention
 
 `attention/qwen4_exp_qsa_wmma.{hip,py}` registers
