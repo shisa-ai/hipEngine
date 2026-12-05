@@ -59,7 +59,9 @@ _SYMBOL_BF16_ROWTILE_OUT = "hipengine_dense_gemv_rowtile_out_bf16"
 _SYMBOL_BF16_F32W_BF16_OUT = "hipengine_dense_gemv_bf16_f32w_bf16_out"
 _SYMBOL_F32_BF16W_F32_OUT = "hipengine_dense_gemv_f32_bf16w_f32_out"
 DENSE_BF16_K2048_ROWTILE8_VARIANT = "k2048_rowtile8_f32_hidden_f32_out"
+DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT = "k2048_rowtile8_col2_f32_hidden_f32_out"
 _SYMBOL_BF16_K2048_ROWTILE8 = "hipengine_dense_gemv_bf16w_k2048_rowtile8"
+_SYMBOL_BF16_K2048_ROWTILE8_COL2 = "hipengine_dense_gemv_bf16w_k2048_rowtile8_col2"
 _SYMBOL_BF16_F32W_PAIR_BF16_OUT = "hipengine_dense_pair_gemv_bf16_f32w_bf16_out"
 _SYMBOL_BF16_F32W_PAIR_ROWTILE2_BF16_OUT = (
     "hipengine_dense_pair_gemv_bf16_f32w_bf16_out_rowtile2"
@@ -395,11 +397,27 @@ def dense_gemv_bf16w_k2048_rowtile8(
     runtime: HipRuntime | None = None,
 ) -> None:
     """Run the exact two-wave tile with the parent's logical 256 threads."""
+    _launch_bf16_k2048_rowtile8(_SYMBOL_BF16_K2048_ROWTILE8, x_ptr, weight_ptr, out_ptr,
+                              rows, in_features, out_features, threads, stream, library, runtime)
+
+
+def dense_gemv_bf16w_k2048_rowtile8_col2(
+    x_ptr: int, weight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 256, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Share FP32 activations across two columns with the same ordered reduction."""
+    _launch_bf16_k2048_rowtile8(_SYMBOL_BF16_K2048_ROWTILE8_COL2, x_ptr, weight_ptr, out_ptr,
+                              rows, in_features, out_features, threads, stream, library, runtime)
+
+
+def _launch_bf16_k2048_rowtile8(symbol, x_ptr, weight_ptr, out_ptr, rows, in_features,
+                               out_features, threads, stream, library, runtime):
     if not dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features) or threads != 256:
         raise ValueError("unsupported BF16 K2048 rowtile8 geometry")
     library = library or _dense_gemv_library()
     runtime = runtime or get_hip_runtime()
-    fn = signed_kernel_fn(library, _SYMBOL_BF16_K2048_ROWTILE8, _ARGTYPES_DENSE_GEMV_SINGLE, ctypes.c_int)
+    fn = signed_kernel_fn(library, symbol, _ARGTYPES_DENSE_GEMV_SINGLE, ctypes.c_int)
     runtime.check(int(fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)))
 
 

@@ -194,7 +194,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 
 | Source | Purpose |
 | --- | --- |
-| `linear/dense_gemv.hip` | Dense matrix-vector projections and paired/residual variants. On gfx1151, `dense_gemv / bf16 / k2048_rowtile8_f32_hidden_f32_out` reuses weights across eight prompt rows and preserves the 256-thread FP32 reduction of `f32_hidden_f32_out`. |
+| `linear/dense_gemv.hip` | Dense matrix-vector projections and paired/residual variants. On gfx1151, `dense_gemv / bf16 / k2048_rowtile8_col2_f32_hidden_f32_out` reuses weights across eight prompt rows and FP32 activations across two output columns. It preserves the logical 256-thread reduction and falls back to `k2048_rowtile8_f32_hidden_f32_out` when the two-column variant is unavailable. |
 | `linear/lm_head.hip` | Vocabulary projection, argmax, and top-k reductions. |
 | `quant/paro_awq_gemv.hip` | PARO packed 4-bit projections and selected-expert variants. |
 | `quant/paro_marlin_k.hip` | PARO decode projection using the Marlin-K layout. |

@@ -15,7 +15,7 @@ Ranges are medians across four prompts with the same input IDs. Each engine repr
 
 After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
 
-Subsequent hipEngine-only comparisons measured **470.5–471.6 prefill tok/s** after [Q8 weight staging](results/2026-12-05-gfx1151-qwen4-q8-block-stage.json), **472.3–472.9** after [coalescing Q6_K expert-down writes](results/2026-12-05-gfx1151-qwen4-q6-down-coalesced.json), and **474.3–475.5** after [parallelizing the gated-residual output stage](results/2026-12-05-gfx1151-qwen4-gr-parallel-gate.json). Each public API comparison used two 4K prompts and matched greedy outputs against its own control. These runs did not refresh the llama.cpp comparison.
+The latest [hipEngine-only public API comparison](results/2026-12-05-gfx1151-qwen4-bf16-coltile.json) measured **478.8–479.9 prefill tok/s** on two 4K prompts, up from 474.0–474.7 after sharing BF16 projection inputs across two output columns. Greedy outputs matched. This run did not refresh the llama.cpp comparison.
 
 | Prompt tokens | Decode before (tok/s) | Decode after (tok/s) |
 | ---: | ---: | ---: |

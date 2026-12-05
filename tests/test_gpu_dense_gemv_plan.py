@@ -245,10 +245,12 @@ def test_dense_gemv_f32_hidden_bf16_weight_f32_output_matches_cpu_reference() ->
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-@pytest.mark.parametrize("rows,cols", [(512, 128), (519, 512)])
+@pytest.mark.parametrize("rows,cols", [(512, 128), (519, 512), (1033, 2048), (512, 8192)])
 def test_dense_bf16_prompt_rowtile_matches_parent(rows, cols):
     from hipengine.core.hip import get_hip_runtime
-    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_bf16w_k2048_rowtile8
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+        dense_gemv_bf16w_k2048_rowtile8, dense_gemv_bf16w_k2048_rowtile8_col2,
+    )
 
     rt = get_hip_runtime()
     lib = build_dense_gemv(load=True)
@@ -272,7 +274,9 @@ def test_dense_bf16_prompt_rowtile_matches_parent(rows, cols):
             copy_device_to_host(host_array_ptr(out), dy, runtime=rt)
             return out.copy()
         ref = result(dense_gemv_f32_bf16w_f32_out)
-        actual = result(dense_gemv_bf16w_k2048_rowtile8)
+        parent = result(dense_gemv_bf16w_k2048_rowtile8)
+        actual = result(dense_gemv_bf16w_k2048_rowtile8_col2)
+        np.testing.assert_array_equal(actual.view(np.uint32), parent.view(np.uint32))
         np.testing.assert_array_equal(actual.view(np.uint32), ref.view(np.uint32))
         expected = x[[0, rows - 1]].astype(np.float64) @ bf16_to_float32(w).astype(np.float64).T
         np.testing.assert_allclose(actual[[0, rows - 1]], expected, rtol=3e-6, atol=6e-5)

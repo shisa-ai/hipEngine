@@ -27,6 +27,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
     register_dense_f16_gemm_kernels,
 )
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+    DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
     DENSE_BF16_K2048_ROWTILE8_VARIANT,
     dense_bf16_k2048_rowtile8_admissible,
     register_dense_gemv_kernels,
@@ -3231,9 +3232,13 @@ def _dense_f16_gemm_dispatch(
             or dispatch.key.variant != "f32_hidden_f32_out"):
         return dispatch
     variant = dict(_dense_f16_gemm_variants.get()).get(dispatch.key.quant)
-    if variant == DENSE_BF16_K2048_ROWTILE8_VARIANT:
+    if variant in (DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT, DENSE_BF16_K2048_ROWTILE8_VARIANT):
         if threads not in (None, 0, 256) or not dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features):
             return dispatch
+        if variant == DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT and not is_registered(
+            KernelKey(dispatch.key.backend, dispatch.key.layer, dispatch.key.quant, variant)
+        ):
+            variant = DENSE_BF16_K2048_ROWTILE8_VARIANT
     elif variant == _DENSE_F16_GEMM_VARIANT:
         if (rows < _DENSE_F16_GEMM_MIN_ROWS or out_features < _DENSE_F16_GEMM_MIN_OUT_FEATURES
                 or in_features <= 0 or in_features % 32):

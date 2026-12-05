@@ -889,11 +889,11 @@ def test_qwen4_35b_strict_binds_bf16_rowtile_to_runner_and_clone():
     generator = SimpleNamespace(runner=SimpleNamespace())
     resolved.binder(generator, resolved)
     clone = _inherit_lane_decisions(generator, SimpleNamespace())
-    variant = "k2048_rowtile8_f32_hidden_f32_out"
+    variant = "k2048_rowtile8_col2_f32_hidden_f32_out"
     for runner in (generator.runner, clone):
         assert dict(runner.dense_f16_gemm_variants) == {"bf16": variant}
     row = _selection_map(resolved)[("dense_gemv", "prefill_rows_512_4096_k2048_dense_bf16")]
-    assert row["strict_fallback_variant"] == "f32_hidden_f32_out"
+    assert row["strict_fallback_variant"] == "k2048_rowtile8_f32_hidden_f32_out"
 
 
 def test_qwen4_35b_strict_binds_page256_sparse_prefill_to_all_runners():

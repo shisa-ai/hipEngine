@@ -42,6 +42,23 @@ def test_exact_bf16_prefill_scope(monkeypatch, rows, cols, k, selected):
         assert select() == parent
 
 
+@pytest.mark.parametrize('available,expected', [
+    ({'col2', 'rowtile8'}, 'col2'), ({'rowtile8'}, 'rowtile8'), (set(), 'parent'),
+])
+def test_exact_bf16_coltile_fallback(monkeypatch, available, expected):
+    variants = {
+        'col2': 'k2048_rowtile8_col2_f32_hidden_f32_out',
+        'rowtile8': 'k2048_rowtile8_f32_hidden_f32_out',
+        'parent': PARENT,
+    }
+    base = linear.GGUFLinearDispatch(KernelKey('hip_gfx1151', 'dense_gemv', 'bf16', PARENT), 'dense_bf16')
+    monkeypatch.setattr(linear, 'is_registered', lambda key: key.variant in {variants[v] for v in available})
+    with linear.dense_f16_gemm_session((('bf16', variants['col2']),)):
+        for rows, threads, want in ((1033, 0, expected), (511, 0, 'parent'), (1033, 128, 'parent')):
+            chosen = linear._dense_f16_gemm_dispatch(base, rows=rows, in_features=2048, out_features=512, threads=threads)
+            assert chosen.key.variant == variants[want]
+
+
 def test_scope_restores_after_exception():
     with pytest.raises(RuntimeError), linear.dense_f16_gemm_session((("bf16", WMMA),)):
         raise RuntimeError("test")
