@@ -209,11 +209,15 @@ __global__ void qwen4_exp_gdn_prefill_sigmoid_gate_f32_kernel(
   }
 }
 
-__device__ __forceinline__ void exact_norm128_wave_reduce(int t, float* values) {
+__device__ __forceinline__ void exact_norm128_wave_reduce(int t, const float* values, float* result) {
   float sum = (values[t] + values[t+64]) + (values[t+32] + values[t+96]);
   for (int stride = 16; stride > 0; stride >>= 1)
     sum += __shfl_down(sum, stride, 32);
-  if (t == 0) values[0] = sum;
+  if (t == 0) *result = sum;
+}
+
+__device__ __forceinline__ void exact_norm128_wave_reduce(int t, float* values) {
+  exact_norm128_wave_reduce(t, values, values);
 }
 
 __device__ inline void exact_norm128_wave_tail(float* values) {
@@ -346,13 +350,19 @@ qwen4_exp_gdn_prefill_f32_kernel(
           core_value += query[column] * q_scale * next;
         }
       }
-      core[value_index] = core_value;
+      if constexpr (!PRESCALE) core[value_index] = core_value;
       norm_reductions[threadIdx.x] = core_value * core_value;
     } else {
       norm_reductions[threadIdx.x] = 0.0f;
     }
     __syncthreads();
-    if constexpr (WAVE_NORM) {
+    if constexpr (PRESCALE) {
+      // The next token can write Q/K norm inputs before the slower waves
+      // finish this epilogue. Publish the RMS sum in the unused core slot,
+      // which is not touched again until after the next token's barriers.
+      if (threadIdx.x < 32) exact_norm128_wave_reduce(threadIdx.x, norm_reductions, core);
+      __syncthreads();
+    } else if constexpr (WAVE_NORM) {
       exact_norm128_wave_tail(norm_reductions);
     } else {
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -365,12 +375,12 @@ qwen4_exp_gdn_prefill_f32_kernel(
     if (value_index < head_v_dim) {
       const index_t index = v_head * head_v_dim + value_index;
       const float inv_rms = rsqrtf(
-          norm_reductions[0] / static_cast<float>(head_v_dim) + 1.0e-6f);
-      output[token * core_width + index] = core[value_index] * inv_rms
+          (PRESCALE ? core[0] : norm_reductions[0]) / static_cast<float>(head_v_dim) + 1.0e-6f);
+      output[token * core_width + index] = (PRESCALE ? core_value : core[value_index]) * inv_rms
           * norm_weight[value_index]
           * sigmoid_f32(output_gate[token * core_width + index]);
     }
-    __syncthreads();
+    if constexpr (!PRESCALE) __syncthreads();
   }
   if constexpr (REGISTER_STATE) {
 #pragma unroll

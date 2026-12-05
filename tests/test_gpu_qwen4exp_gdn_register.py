@@ -140,7 +140,9 @@ def test_prescaled_gdn_matches_narrow_prefill_and_split(tokens):
     try:
         f.run(False, fn=gdn.qwen4_exp_gdn_wave_norm_narrow_prefill_f32)
         expected = f.result(False)
-        for split in (None, 7) if tokens > 8 else (None,):
+        # Repeat the long launch to catch a cross-wave scratch reuse race.
+        splits = (None, 7, tokens - 2, None) if tokens > 8 else (None, None)
+        for split in splits:
             f.run(True, split=split, fn=gdn.qwen4_exp_gdn_prescale_prefill_f32)
             for actual, reference in zip(f.result(True), expected, strict=True):
                 np.testing.assert_array_equal(actual.view(np.uint32), reference.view(np.uint32))
