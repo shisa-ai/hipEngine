@@ -895,10 +895,22 @@ __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
                                 index_t, FULL_ROWS>(w, v, weight_rows, x, row_ok, row_base, K, k);
     };
     const auto accumulate = [&](const auto& w, const auto& v) {
+#if defined(__gfx1151__)
+      if constexpr (qtype == 8 && K == 512 && N == 2048 && ROW_BATCH == 8 && COL_TILE == 8) {
+        // Column-first issue order preserves the K order for each output.
 #pragma unroll
-      for (int r = 0; r < ROW_BATCH; ++r) {
+        for (int c = 0; c < COL_TILE; ++c) {
 #pragma unroll
-        for (int c = 0; c < COL_TILE; ++c) acc[r][c] = fmaf(v[r], w[c], acc[r][c]);
+          for (int r = 0; r < ROW_BATCH; ++r) acc[r][c] = fmaf(v[r], w[c], acc[r][c]);
+        }
+      } else
+#endif
+      {
+#pragma unroll
+        for (int r = 0; r < ROW_BATCH; ++r) {
+#pragma unroll
+          for (int c = 0; c < COL_TILE; ++c) acc[r][c] = fmaf(v[r], w[c], acc[r][c]);
+        }
       }
     };
     load(wa, xa, tid);
