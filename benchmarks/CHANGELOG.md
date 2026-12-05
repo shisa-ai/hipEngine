@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: 48-row Q8 tiles cut 70 traced prefill calls from 1,508.76 to 1,486.22 ms. Median public 4K/128 prefill rose 0.08–0.35% on Japanese and code, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage6.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: parallel writeback cut the traced time for two narrow Q8 decode projections from 126.74 to 124.78 ms (−1.54%). Median public 4K/128 decode rose by 0.06–0.24% on two prompts, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-decode-publish.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: packing decode inputs cut host-to-device calls from 384 to 128 per 128 transitions. Public 4K decode rose from 43.73 to 43.92 tok/s on English (+0.44%) and was effectively flat on code (43.54 → 43.56), with identical greedy outputs. [Paired timings and copy census](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json).

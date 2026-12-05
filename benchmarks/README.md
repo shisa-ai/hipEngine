@@ -15,9 +15,7 @@ Ranges are per-prompt medians for four matched prompts. hipEngine decoded 5.04�
 
 Paired 4K/128 results with identical greedy outputs: [fused recurrent projections](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json) raised prefill by 0.54–0.65%; [earlier Q6_K loads](results/2026-12-05-gfx1151-qwen4-q6-actsched.json) cut expert-down GPU time by 0.82%, with prefill throughput effectively unchanged.
 
-Packing decode inputs cut host-to-device copies from three to one per transition. In the public 4K/128 A/B, median decode rose from 43.73 to 43.92 tok/s on English and was effectively flat on code. Greedy outputs matched. [Paired timings and copy census](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json).
-
-Parallel writeback cut the traced time for two narrow Q8 decode projections from 126.74 to 124.78 ms. Median public 4K/128 decode rose by 0.06–0.24% on English and code, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-decode-publish.json).
+[48-row Q8 tiles](results/2026-12-05-gfx1151-qwen4-q8-stage6.json) raised median 4K prefill by 0.08–0.35%, with identical greedy outputs. Recent decode gains: [packed uploads](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json) and [parallel Q8 writeback](results/2026-12-05-gfx1151-qwen4-q8-decode-publish.json).
 
 [Earlier kernel A/B results](HISTORY.md#qwen4-35b-a3b-optimization-history).
 

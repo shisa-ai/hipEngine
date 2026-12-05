@@ -2199,9 +2199,9 @@ def gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out(
     *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Reuse a raw Q8 tile across four ordered eight-row output groups."""
+    """Reuse a raw Q8 tile across six ordered eight-row output groups."""
     if not q8_0_block_stage_prefill_admissible(rows, in_features, out_features) or threads != 128:
-        raise ValueError("block-staged Q8 requires K=2048, N=4096 or 8192, complete 32-row tiles in 1024–4096 rows and 128 logical threads")
+        raise ValueError("block-staged Q8 requires K=2048, N=4096 or 8192, 1024–4096 rows divisible by 32, and 128 logical threads")
     _launch(
         "gguf_q8_0", _symbol("gguf_q8_0", f"gemv_{Q8_BLOCK_STAGE_PREFILL_VARIANT}"),
         x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,

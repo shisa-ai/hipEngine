@@ -1025,12 +1025,12 @@ __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
   }
 }
 
-// Four groups share the aligned code tile and decoded scales. Stage each
+// Six groups share the aligned code tile and decoded scales. Stage each
 // directly from GGUF; the lane, FMA and reduction order are unchanged.
-__global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_kernel(
+__global__ __launch_bounds__(768) void q8_0_prefill_block_stage6_aligned_codes_kernel(
     const float* __restrict__ x, const uint8_t* __restrict__ w,
-    float* __restrict__ out, int n) {
-  constexpr int K = 2048, Cols = 8, Rows = 8, Groups = 4;
+    float* __restrict__ out, int n, int rows) {
+  constexpr int K = 2048, Cols = 8, Rows = 8, Groups = 6;
   constexpr int Blocks = K / Q8_0_BLOCK;
   constexpr int RowBytes = Blocks * Q8_0_BLOCK_BYTES;
   alignas(16) __shared__ uint8_t codes[Cols * Blocks * Q8_0_BLOCK];
@@ -1040,12 +1040,15 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
   const int col0 = blockIdx.x * Cols, row0 = (blockIdx.y * Groups + group) * Rows;
   const auto* raw = w + col0 * RowBytes;
   static_assert(Cols * Blocks == 512 && Q8_0_BLOCK == 32);
+  // Groups in the padded final tile still participate in the barriers.
+  // Read a valid eight-row group and skip publication for those lanes.
 #if defined(__gfx1151__)
-  const int activation_row0 = __builtin_amdgcn_readfirstlane(row0);
+  const int activation_row0 = __builtin_amdgcn_readfirstlane(row0 < rows ? row0 : rows - Rows);
 #endif
-  scales[tid / Blocks][tid % Blocks] = fp16_bytes_to_float(raw + tid * Q8_0_BLOCK_BYTES);
+  for (int i = tid; i < Cols * Blocks; i += 128 * Groups)
+    scales[i / Blocks][i % Blocks] = fp16_bytes_to_float(raw + i * Q8_0_BLOCK_BYTES);
   using halfwords = uint16_t __attribute__((ext_vector_type(4)));
-  for (int i = tid; i < Cols * Blocks * 4; i += 512) {
+  for (int i = tid; i < Cols * Blocks * 4; i += 128 * Groups) {
     const auto* p = raw + (i / 4) * Q8_0_BLOCK_BYTES + 2 + (i % 4) * 8;
     halfwords v;
     __builtin_memcpy(&v, __builtin_assume_aligned(p, 2), 8);
@@ -1104,7 +1107,7 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
   const auto load = [&](int ki, float (&weights)[Cols], float (&input)[Rows]) {
     load_weights(ki, weights);
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) input[r] = x[(row0 + r) * K + ki];
+    for (int r = 0; r < Rows; ++r) input[r] = x[((row0 < rows ? row0 : rows - Rows) + r) * K + ki];
   };
 #endif
   const auto update = [&](const float (&weights)[Cols], const float (&input)[Rows]) {
@@ -1158,7 +1161,7 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
     }
   }
   __syncthreads();
-  if (worker < Rows * Cols) {
+  if (row0 < rows && worker < Rows * Cols) {
     const int r = worker / Cols, c = worker % Cols;
     float total = 0.0f;
 #pragma unroll
@@ -7041,8 +7044,9 @@ extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_
     return hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out(
         x, qweight, out, rows, in_features, out_features, threads, stream);
   }
-  hipLaunchKernelGGL(q8_0_prefill_block_stage4_aligned_codes_kernel, dim3(out_features / 8, rows / 32),
-                     dim3(512), 0, stream, x, qweight, out, static_cast<int>(out_features));
+  hipLaunchKernelGGL(q8_0_prefill_block_stage6_aligned_codes_kernel,
+                     dim3(out_features / 8, (rows + 47) / 48), dim3(768), 0, stream,
+                     x, qweight, out, static_cast<int>(out_features), static_cast<int>(rows));
   return static_cast<int>(hipGetLastError());
 }
 
