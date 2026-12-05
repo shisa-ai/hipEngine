@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q5_K repair raised public 4K/128 prefill from 481.0–481.5 to 495.2–495.5 tok/s (+2.84–3.00%) with identical output. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-wave32-repair.json).
+
 - **2026-12-05** — Radeon 8060S desktop: on four identical 4K/128 prompts, Qwen3.6-35B-A3B `UD-Q4_K_M` reached the first token 1.90–1.94× sooner and streamed decode 1.27× faster than Qwen4-35B-A3B `UD-Q4_K_XL`. [Matched public streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-public-stream-4k.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: after the Q8 changes, hipEngine led llama.cpp HIP decode by 2.95–3.19% across all four matched 4K/128 prompts, reversing its earlier 0.02–0.74% deficit. llama.cpp remained 2.61–2.67× faster at prefill. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-post-q8.json).

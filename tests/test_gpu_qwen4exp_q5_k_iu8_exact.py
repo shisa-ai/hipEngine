@@ -104,7 +104,8 @@ def test_native_sparse_repair_registry_keeps_generic_fallback():
 
 
 @pytest.mark.skipif(not hip_available(), reason="HIP runtime is not available")
-def test_native_sparse_repair_matches_generic_and_cpu():
+@pytest.mark.parametrize("grid_blocks", [1, 7])
+def test_native_sparse_repair_matches_generic_and_cpu(grid_blocks):
     from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
         gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16 as native_repair,
     )
@@ -129,7 +130,7 @@ def test_native_sparse_repair_matches_generic_and_cpu():
         for repair in (sparse_repair, native_repair):
             dy = allocs.upload(sentinel, rt)
             repair(dx.ptr, ds.ptr, da.ptr, db.ptr, dy.ptr, dc.ptr, di.ptr,
-                   risks.size, 3, 2048, 512, 512, 256, grid_blocks=1, runtime=rt)
+                   risks.size, 3, 2048, 512, 512, 256, grid_blocks=grid_blocks, runtime=rt)
             outputs.append(allocs.download(dy, sentinel.shape, np.uint16, rt))
         np.testing.assert_array_equal(*outputs)
         mask = sentinel.copy().reshape(-1)

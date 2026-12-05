@@ -598,6 +598,60 @@ __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
   }
 }
 
+// One physical wave reconstructs the four logical waves of the native
+// parent, preserving the K traversal and the ordered sum of wave totals.
+__global__ __launch_bounds__(32) void gguf_q5_k_sparse_exact_repair_wave32_kernel(
+    const uint16_t* __restrict__ input, const int64_t* __restrict__ starts,
+    const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
+    uint16_t* __restrict__ output, const int* __restrict__ count,
+    const int* __restrict__ indices, int capacity, int rows) {
+  constexpr int K = 2048, N = 1024, RowBytes = K / QK_K * Q5_K_BLOCK_BYTES;
+  const int lane = threadIdx.x;
+  const int bound = min(max(*count, 0), capacity);
+  const int stride = gridDim.x;
+  for (int slot = blockIdx.x; slot < bound; slot += stride) {
+    const int idx = indices[slot];
+    if (idx < 0 || idx >= rows * N) continue;
+    const int row = idx / N, col = idx % N;
+    int lo = 0, hi = 256;
+    while (lo < hi) {
+      const int mid = (lo + hi) >> 1;
+      if (starts[mid] <= row) lo = mid + 1;
+      else hi = mid;
+    }
+    const int expert = lo - 1;
+    if (expert < 0 || row < starts[expert] || row >= starts[expert + 1]) continue;
+    const auto* weight = (col >= 512 ? up : gate) + (expert * 512 + (col & 511)) * RowBytes;
+    const auto* x = input + row * K;
+    float acc[4] = {};
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+#pragma unroll
+      for (int v = 0; v < 4; ++v) {
+        const int k = i * 128 + v * 32 + lane;
+        const int subblock = (i & 1) * 4 + v;
+        const auto* block = weight + (i / 2) * Q5_K_BLOCK_BYTES;
+        const float d = fp16_bytes_to_float(block);
+        const float dmin = fp16_bytes_to_float(block + 2);
+        const uint8_t* scales = block + 4;
+        const uint8_t q = gguf_q5_k_quant(block, subblock, lane);
+        const float w = d * static_cast<float>(gguf_q5_k_scale(scales, subblock)) *
+                static_cast<float>(q) -
+            dmin * static_cast<float>(gguf_q5_k_min(scales, subblock));
+        acc[v] += bf16_bits_to_float(x[k]) * w;
+      }
+    }
+#pragma unroll
+    for (int v = 0; v < 4; ++v) acc[v] = repair_dpp_wave_sum(acc[v]);
+    if (lane == 0) {
+      float total = 0.0f;
+#pragma unroll
+      for (int v = 0; v < 4; ++v) total += acc[v];
+      output[idx] = float_to_bf16_bits(total);
+    }
+  }
+}
+
 bool valid_selected_dual_common(
     const void* x,
     const void* expert_start_compact,
@@ -853,6 +907,21 @@ extern "C" int hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_b
       num_experts != 256 || max_risks < 0 || max_risks > compact_rows * 1024 ||
       grid_blocks <= 0 || grid_blocks > INT32_MAX - 32768 * 1024) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (!input || !expert_start || !gate || !up || !output || !risk_count || !risk_indices) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  // Widen the grid to keep the number of physical waves constant, unless
+  // doing so could overflow the device's signed grid-stride loop.
+  if (grid_blocks <= (INT32_MAX - 32768 * 1024) / 4) {
+    hipLaunchKernelGGL(gguf_q5_k_sparse_exact_repair_wave32_kernel,
+        dim3(static_cast<unsigned int>(grid_blocks * 4)), dim3(32), 0, stream,
+        static_cast<const uint16_t*>(input), static_cast<const int64_t*>(expert_start),
+        static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+        static_cast<uint16_t*>(output), static_cast<const int*>(risk_count),
+        static_cast<const int*>(risk_indices), static_cast<int>(max_risks),
+        static_cast<int>(compact_rows));
+    return static_cast<int>(hipGetLastError());
   }
   return launch_selected_dual_sparse_exact_repair_bf16<true>(
       static_cast<const uint16_t*>(input), static_cast<const int64_t*>(expert_start),
