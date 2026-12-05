@@ -8,12 +8,12 @@ Last updated: **2026-12-05 UTC**
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| hipEngine public API | 507.8–508.7 | 43.52–43.57 |
-| llama.cpp HIP | 1,256.0–1,286.0 | 41.55–41.59 |
+| hipEngine public API | 524.9–525.9 | 43.55–43.61 |
+| llama.cpp HIP | 1,252.9–1,282.2 | 41.58–41.59 |
 
-Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.65–4.83% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.47–2.53× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-d379dc48c.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
+Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.70–4.86% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.39–2.44× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-a21553a26.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
-In a later hipEngine-only test, scalar row bases for Q8 activation loads raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
+In an earlier hipEngine-only test, scalar row bases for Q8 activation loads raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
 Batching two Q8 activation load steps raised public 4K prefill from 517.78–518.39 to 518.53–519.01 tok/s in a separate A/B. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
 
@@ -29,10 +29,10 @@ On 512–768-token prompts with 128 decode transitions, two-head dense attention
 
 | Model and quantization | Time to first token (s) | Streaming decode (tok/s) |
 | --- | ---: | ---: |
-| Qwen4-35B-A3B UD-Q4_K_XL | 8.09–8.10 | 43.89–43.97 |
-| Qwen3.6-35B-A3B UD-Q4_K_M | 4.42–4.52 | 54.83–54.86 |
+| Qwen4-35B-A3B UD-Q4_K_XL | 7.82–7.84 | 43.87–43.95 |
+| Qwen3.6-35B-A3B UD-Q4_K_M | 4.41–4.51 | 54.78–54.86 |
 
-Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-d379dc48c.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
+Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-a21553a26.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
 
 A separate warm trace on two of those prompts measured 43.83–43.86 tok/s unprofiled for Qwen4 versus 54.89–54.92 for Qwen3.6. With profiling enabled, GPU kernels accounted for 60–64% of the decode time difference. The rest had no traced kernel or copy activity; the trace cannot assign it solely to CPU overhead. Qwen4 dispatched 150,779 kernels versus 80,320 for Qwen3.6 over the same 128-transition window. [Warm phase traces and kernel breakdown](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
 
