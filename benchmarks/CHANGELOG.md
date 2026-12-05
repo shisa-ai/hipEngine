@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing raw Q8 weights across four row groups raised public 4K/128 prefill from 468.9–469.1 to 470.5–471.6 tok/s (+0.31–0.58%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-q8-block-stage.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: ordered width-one attention raised public decode throughput by 10.0–46.8% at 512–1,840 prompt tokens with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-qsa-dense-c1.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing normalized query and key values raised paired public 4K/128 prefill from 467.1–468.1 to 469.1–470.2 tok/s (+0.43–0.44%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).

@@ -15,6 +15,8 @@ Ranges are medians across four prompts with the same input IDs. Each engine repr
 
 After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
 
+A separate [public API A/B](results/2026-12-05-gfx1151-qwen4-q8-block-stage.json) measured **470.5–471.6 prefill tok/s** on two 4K prompts, up from 468.9–469.1 after staging Q8 weights in shared memory. Greedy outputs matched; decode medians did not improve.
+
 | Prompt tokens | Decode before (tok/s) | Decode after (tok/s) |
 | ---: | ---: | ---: |
 | 512 | 39.23 | 43.14 |

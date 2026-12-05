@@ -21,6 +21,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
+    Q8_BLOCK_STAGE_PREFILL_VARIANT,
     Q8_FIXED_PREFILL_VARIANT,
     Q8_GROUP4_PREFILL_VARIANT,
 )
@@ -612,6 +613,7 @@ _Q8_WAVE_SCALE = "coltile8_rowbatch4_wave_scale_f32_f32_out"
 _Q8_CHECKED_SCOPE = "prefill_qwen4_35b_dense_q8_complete_tiles"
 _Q8_FIXED_SCOPE = "prefill_qwen4_35b_dense_q8_k512_or_k4096_n2048"
 _Q8_GROUP4_SCOPE = "prefill_qwen4_35b_large_dense_q8_k2048_n8192"
+_Q8_BLOCK_STAGE_SCOPE = "prefill_qwen4_35b_dense_q8_k2048_complete_32_rows"
 _Q8_CHECKED_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
 _QWEN4_35B_Q8_SCHEDULE_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-q8-schedule.json"
 _ORDERED_SCOPE = "qwen4exp_c1_h256_indexed_sparse_decode"
@@ -676,6 +678,8 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
                    "gguf_q8_0", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q8-fixed.json"),
         _selection("linear", _Q8_GROUP4_SCOPE, Q8_GROUP4_PREFILL_VARIANT, _Q8_CHECKED_VARIANT,
                    "gguf_q8_0", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q8-group4.json"),
+        _selection("linear", _Q8_BLOCK_STAGE_SCOPE, Q8_BLOCK_STAGE_PREFILL_VARIANT, _Q8_CHECKED_VARIANT,
+                   "gguf_q8_0", evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q8-block-stage.json"),
         _selection("moe_linear", _Q4K_REPAIR_SCOPE, _Q4K_IU8, _Q4K_REPAIR_FALLBACK,
                    "gguf_q4_k", evidence=_QWEN4_35B_Q4_REPAIR_EVIDENCE),
         _selection("moe_linear", _Q4K_REPAIR_SCOPE + "_token_packed_2048_512_top8",
@@ -1872,6 +1876,11 @@ def _bind(
         variant = "coltile8_wave_scale_checked"
         if fixed_q8:
             variant = "coltile8_wave_scale_fixed_group4" if group4_q8 else "coltile8_wave_scale_fixed"
+            if group4_q8 and any(
+                row["scope"] == _Q8_BLOCK_STAGE_SCOPE and row["selected_variant"] == Q8_BLOCK_STAGE_PREFILL_VARIANT
+                for row in resolved.manifest["selections"]
+            ):
+                variant = "coltile8_wave_scale_fixed_group4_stage"
         generator.raw_prefill_policy = RawPrefillPolicy(variant=variant)
     else:
         generator.raw_prefill_policy = RawPrefillPolicy()

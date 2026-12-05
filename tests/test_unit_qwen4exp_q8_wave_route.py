@@ -99,6 +99,31 @@ def test_owned_qwen4_grouped_q8_workgroup_order(monkeypatch, rows, k, n, eligibl
             )
 
 
+@pytest.mark.parametrize(('rows', 'k', 'n', 'eligible'), [
+    (512, 2048, 4096, False), (992, 2048, 8192, False),
+    (1024, 2048, 4096, True), (1032, 2048, 8192, False),
+    (1056, 2048, 8192, True), (4096, 2048, 4096, True),
+    (4128, 2048, 8192, False), (4096, 4096, 2048, False),
+])
+def test_owned_qwen4_q8_block_stage(monkeypatch, rows, k, n, eligible):
+    wave = linear.GGUFLinearDispatch(KernelKey(
+        'hip_gfx1151', 'linear', 'gguf_q8_0', 'coltile8_rowbatch4_wave_scale_f32_f32_out',
+    ), 'raw')
+    shape = dict(rows=rows, in_features=k, out_features=n)
+    dispatch = linear._raw_k_coltile_pipelined_dispatch
+    stage = 'coltile8_rowbatch8_dpp_block_stage4_f32_f32_out'
+    monkeypatch.setattr(linear, 'is_registered', lambda key: True)
+    with linear.raw_k_prefill_variant_session('coltile8_wave_scale_fixed_group4'):
+        parent = dispatch(wave, **shape)
+        assert parent.key.variant != stage
+    with linear.raw_k_prefill_variant_session('coltile8_wave_scale_fixed_group4_stage'):
+        assert (dispatch(wave, **shape).key.variant == stage) == eligible
+        monkeypatch.setattr(linear, 'is_registered', lambda key: key.variant != stage)
+        assert dispatch(wave, **shape) == parent
+        with linear.q8_dpp_reduction_session(False):
+            assert dispatch(wave, **shape).key.variant == 'coltile8_rowbatch4_wave_scale_pipelined_f32_f32_out'
+
+
 def test_wave_route_is_registry_checked_and_preserves_other_variants(monkeypatch):
     base = linear.GGUFLinearDispatch(
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "coltile8_rowbatch4_f32_f32_out"), "raw"

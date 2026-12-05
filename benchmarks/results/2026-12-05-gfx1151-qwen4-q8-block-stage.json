@@ -1,0 +1,2248 @@
+{
+  "schema": 1,
+  "status": "paired_public_ab",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "weights": {
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "shards": [
+      {
+        "bytes": 24719106144,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+      },
+      {
+        "bytes": 11520258240,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "hardware": "AMD Radeon 8060S desktop (gfx1151)",
+  "execution_profile": "strict",
+  "commands": {
+    "q8_block_stage_screen": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_block_stage_screen.py",
+    "q8_block_stage_model": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_block_stage_model.py",
+    "q8_block_stage_registered": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_block_stage_registered.py",
+    "trace": "source /tmp/gfx1151_env.sh; hipcc --version >/tmp/qwen4-opt/q8-block-stage-compiler.txt; PYTHONPATH=. HIPENGINE_COMPILER_VERSION_FILE=/tmp/qwen4-opt/q8-block-stage-compiler.txt HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace --output-format csv --output-directory /tmp/qwen4-opt/q8-block-stage-rocprof -- \"$GPY\" -u /tmp/qwen4-opt/q8_block_stage_registered.py --trace"
+  },
+  "measured_source_sha256": {
+    "hipengine/generation/qwen4_exp_profiles.py": "2b00f2347fda7cf6542724d5132a32a3a82f4fe2dcc534574e47186afcc479a2",
+    "hipengine/kernels/hip_gfx1100/quant/gguf_k_gemv.hip": "067f36d7dee47b9f122625e1e333d13a6327c3f404a0ede63e2f5f6748b3d606",
+    "hipengine/kernels/hip_gfx1100/quant/gguf_k_gemv.py": "fb5f1ec49fdd00f897a16a59dfac982cbd9d7f1d296c86b0d9823672c307a4b1",
+    "hipengine/kernels/hip_gfx1151/__init__.py": "d9d3d6861ce1738dafdf3e8da2103617b746ffbfc81191c4ec3f8c7c74de9704",
+    "hipengine/runtime/gguf_linear.py": "4d67ebff3be0931a39af0c9dd0ac37fdcb5c6fd9cafb29a0b82b08a2d2af4385"
+  },
+  "benchmark_scripts_sha256": {
+    "q8_block_stage_screen.py": "ae9f3550826a5e57eda74251abf6f14311e1cd9df82f1d3d71fc1ed136e0304d",
+    "q8_block_stage_model.py": "e14056538c5a474d25859f865ef739ca2177f92466415c406414b2aa9654b436",
+    "q8_block_stage_registered.py": "804bf3754e21c57dd703bc581981b18da93596ef4f0f16d27595834106a34035",
+    "q8_block_stage_probe.inc": "1eb8039a4765a5795804f22678550c27e30f3d0c1e4e474235a38df7c998bace"
+  },
+  "resident_screen": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "d50a1d5fd510f02e799b626c2ddcd3d1d47df153",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "4640292babe0bb7c6222c7a9e9f3ab9dc6d7bf1948ca54effa8b47ee080626fd",
+    "probe_sha256": "4457620c18ecbccf111986dedc1d166d3ae1a5e7b1af684beeaf5072277b5f98",
+    "samples": [
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            4.081954002380371,
+            4.235922177632649,
+            4.227359771728516,
+            4.189475377400716,
+            4.2082570393880205,
+            4.286336898803711,
+            4.192734718322754,
+            4.144150733947754
+          ],
+          "stage1": [
+            4.57475217183431,
+            4.406229337056478,
+            4.45003096262614,
+            4.448615074157715,
+            4.427668571472168,
+            4.429726282755534,
+            4.4264265696207685,
+            4.380153338114421
+          ],
+          "stage2": [
+            4.302822113037109,
+            4.282476425170898,
+            4.370615005493164,
+            4.264068603515625,
+            4.259246190388997,
+            4.2648970286051435,
+            4.2830244700113935,
+            4.211824099222819
+          ],
+          "stage4": [
+            4.095259030659993,
+            4.111128171284993,
+            4.121467590332031,
+            4.107067426045735,
+            4.091878573099772,
+            4.149881045023601,
+            4.163186073303223,
+            4.113733291625977
+          ]
+        },
+        "medians_ms": {
+          "raw": 4.200495878855387,
+          "stage1": 4.4286974271138515,
+          "stage2": 4.273686726888021,
+          "stage4": 4.112430731455484
+        }
+      },
+      {
+        "rows": 1056,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            8.412375132242838,
+            8.812458038330078,
+            8.459716161092123,
+            8.447640101114908,
+            8.347732543945312,
+            8.37423578898112,
+            8.262359619140625,
+            8.213427861531576
+          ],
+          "stage1": [
+            8.900976181030273,
+            8.856781005859375,
+            8.838734944661459,
+            8.84355608622233,
+            8.739347457885742,
+            8.704642613728842,
+            8.700675328572592,
+            8.655537287394205
+          ],
+          "stage2": [
+            8.587423960367838,
+            8.570871353149414,
+            8.648537317911783,
+            8.578112284342447,
+            8.526936213175455,
+            8.47602653503418,
+            8.418478647867838,
+            8.447933832804361
+          ],
+          "stage4": [
+            8.308846155802408,
+            8.634217580159506,
+            8.323848088582357,
+            8.219238917032877,
+            8.168315887451172,
+            8.247891743977865,
+            8.127799987792969,
+            8.099961598714193
+          ]
+        },
+        "medians_ms": {
+          "raw": 8.393305460611979,
+          "stage1": 8.789041201273601,
+          "stage2": 8.548903783162434,
+          "stage4": 8.233565330505371
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 8192,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.27.attn_q",
+          "layers.9.attn_qkv"
+        ],
+        "native_matrices": 40,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            32.46168518066406,
+            31.123143513997395,
+            30.017964680989582,
+            29.938390096028645,
+            30.0594482421875,
+            29.948448181152344,
+            29.90765126546224,
+            30.000595092773438
+          ],
+          "stage1": [
+            34.52133433024088,
+            33.43687438964844,
+            33.03753662109375,
+            31.934974670410156,
+            31.910303751627605,
+            31.756306966145832,
+            31.724380493164062,
+            31.754063924153645
+          ],
+          "stage2": [
+            32.73882802327474,
+            32.21960194905599,
+            31.740636189778645,
+            30.824920654296875,
+            30.815567016601562,
+            31.983985900878906,
+            30.834630330403645,
+            30.83014170328776
+          ],
+          "stage4": [
+            31.42670186360677,
+            30.909823099772137,
+            30.289820353190105,
+            29.649312337239582,
+            29.63830312093099,
+            29.736287434895832,
+            29.747416178385418,
+            29.701077779134113
+          ]
+        },
+        "medians_ms": {
+          "raw": 30.009279886881508,
+          "stage1": 31.922639211018883,
+          "stage2": 31.287633260091145,
+          "stage4": 29.741851806640625
+        }
+      },
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            1.949793020884196,
+            2.0568203926086426,
+            2.013071378072103,
+            2.0232772827148438,
+            2.0079685846964517,
+            2.0726633071899414,
+            2.0030792554219565,
+            2.0026119550069175
+          ],
+          "stage1": [
+            2.241219997406006,
+            2.2565420468648276,
+            2.2403780619303384,
+            2.218337059020996,
+            2.1534949938456216,
+            2.1474302609761557,
+            2.146121025085449,
+            2.1403236389160156
+          ],
+          "stage2": [
+            2.099180062611898,
+            2.19534699122111,
+            2.2227586110432944,
+            2.085888067881266,
+            2.099647363026937,
+            2.097683588663737,
+            2.0908309618631997,
+            2.0701120694478354
+          ],
+          "stage4": [
+            2.0538549423217773,
+            2.0529467264811196,
+            2.0075413386027017,
+            2.0112279256184897,
+            1.9978562990824382,
+            2.06327231725057,
+            2.076390266418457,
+            2.0775259335835776
+          ]
+        },
+        "medians_ms": {
+          "raw": 2.0105199813842773,
+          "stage1": 2.1859160264333086,
+          "stage2": 2.0984318256378174,
+          "stage4": 2.0534008344014483
+        }
+      },
+      {
+        "rows": 1056,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            4.3454891840616865,
+            4.241921424865723,
+            4.236257553100586,
+            4.249709447224935,
+            4.209834734598796,
+            4.252781867980957,
+            4.203128814697266,
+            4.174821853637695
+          ],
+          "stage1": [
+            4.522538185119629,
+            4.443580309549968,
+            4.480462392171224,
+            4.474504470825195,
+            4.404079119364421,
+            4.40214188893636,
+            4.421751976013184,
+            4.390359560648601
+          ],
+          "stage2": [
+            4.299549738566081,
+            4.2950747807820635,
+            4.347051938374837,
+            4.275758425394694,
+            4.2940324147542315,
+            4.273099899291992,
+            4.2671553293863935,
+            4.263067563374837
+          ],
+          "stage4": [
+            4.137458801269531,
+            4.127867380777995,
+            4.117327372233073,
+            4.125650087992351,
+            4.1101938883463545,
+            4.163667678833008,
+            4.157656351725261,
+            4.140023231506348
+          ]
+        },
+        "medians_ms": {
+          "raw": 4.239089488983154,
+          "stage1": 4.432666142781576,
+          "stage2": 4.284895420074463,
+          "stage4": 4.132663091023764
+        }
+      },
+      {
+        "rows": 4096,
+        "k": 2048,
+        "n": 4096,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.26.attn_gate",
+          "layers.9.attn_gate"
+        ],
+        "native_matrices": 30,
+        "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+        "exact": true,
+        "times_ms": {
+          "raw": [
+            16.441805521647137,
+            16.34863789876302,
+            16.77923838297526,
+            16.128550211588543,
+            15.90640385945638,
+            15.891559600830078,
+            15.4432373046875,
+            15.288734436035156
+          ],
+          "stage1": [
+            17.145543416341145,
+            17.073069254557293,
+            17.185306549072266,
+            16.82583236694336,
+            16.569605509440105,
+            16.40429433186849,
+            16.471019744873047,
+            15.939757029215494
+          ],
+          "stage2": [
+            16.55139668782552,
+            16.478914896647137,
+            16.46810785929362,
+            16.18255869547526,
+            16.088141123453777,
+            15.851537068684896,
+            15.522012074788412,
+            15.436840057373047
+          ],
+          "stage4": [
+            16.007951100667317,
+            15.877760569254557,
+            15.78017552693685,
+            15.668233235677084,
+            15.571090698242188,
+            15.331053415934244,
+            15.035099029541016,
+            15.63486353556315
+          ]
+        },
+        "medians_ms": {
+          "raw": 16.01747703552246,
+          "stage1": 16.697718938191734,
+          "stage2": 16.13534990946452,
+          "stage4": 15.651548385620117
+        }
+      }
+    ]
+  },
+  "teacher_pilot": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "d50a1d5fd510f02e799b626c2ddcd3d1d47df153",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "4640292babe0bb7c6222c7a9e9f3ab9dc6d7bf1948ca54effa8b47ee080626fd",
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "probe_sha256": "4457620c18ecbccf111986dedc1d166d3ae1a5e7b1af684beeaf5072277b5f98",
+    "forced_steps": 8,
+    "rows": [
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "raw",
+        "warmup": true,
+        "prefill_ms": 1131.922514,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "stage4",
+        "warmup": true,
+        "prefill_ms": 1113.428463,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 1114.963553,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 1113.01757,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 1113.808894,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 1111.623522,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 1110.849999,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215"
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 1119.012076,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "f88c6a64ebfdbae1c0cfc6c3c40b584042e67ab5e7df90a33725b6a5a25d6215"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "arm": "stage4",
+        "warmup": true,
+        "prefill_ms": 2231.345586,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "e668184944a022b0bf5359d1449c68a37cc668fcf6402cfc2ae7792ca3bd926d"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "arm": "raw",
+        "warmup": true,
+        "prefill_ms": 2232.742053,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "e668184944a022b0bf5359d1449c68a37cc668fcf6402cfc2ae7792ca3bd926d"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 2240.51023,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "e668184944a022b0bf5359d1449c68a37cc668fcf6402cfc2ae7792ca3bd926d"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 2236.184158,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "e668184944a022b0bf5359d1449c68a37cc668fcf6402cfc2ae7792ca3bd926d"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 2237.841123,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "e668184944a022b0bf5359d1449c68a37cc668fcf6402cfc2ae7792ca3bd926d"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 2247.002865,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "e668184944a022b0bf5359d1449c68a37cc668fcf6402cfc2ae7792ca3bd926d"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 2249.508504,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "e668184944a022b0bf5359d1449c68a37cc668fcf6402cfc2ae7792ca3bd926d"
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "prompt_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 2238.101923,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 70
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "e668184944a022b0bf5359d1449c68a37cc668fcf6402cfc2ae7792ca3bd926d"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "raw",
+        "warmup": true,
+        "prefill_ms": 8784.79923,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "stage4",
+        "warmup": true,
+        "prefill_ms": 8725.032493,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 8740.999623,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 8738.008475,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 8734.00713,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 8680.658183,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 8689.644656,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 8727.247426,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "9b6a860e59ef5c219c5d1f33c84f63f3e3ffc8241dc9882df8ba31443036cfa0"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "stage4",
+        "warmup": true,
+        "prefill_ms": 8719.159155,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "raw",
+        "warmup": true,
+        "prefill_ms": 8746.461714,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 8725.762658,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 8717.615467,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 8706.069761,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 8748.351595,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "raw",
+        "warmup": false,
+        "prefill_ms": 8757.420508,
+        "calls": {},
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "stage4",
+        "warmup": false,
+        "prefill_ms": 8704.080005,
+        "calls": {
+          "2048x8192": 40,
+          "2048x4096": 30
+        },
+        "selector_parent_cache_misses": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out": 30
+        },
+        "ids_exact": true,
+        "logits_exact": true,
+        "state_exact": true,
+        "logits_sha256": "3eec6f2563e4502cd0a52fdfec3f95e00794a6fb4c6c2b905a5affde9877ca31"
+      }
+    ]
+  },
+  "public_ab": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "d50a1d5fd510f02e799b626c2ddcd3d1d47df153",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "rows": [
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.2228082418441772,
+          "prefill_wall_ms": 8653.21419807151,
+          "decode_wall_ms": 3215.8129466697574,
+          "request_wall_ms": 11872.249952983111,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 473.3501224218916,
+        "decode_tok_s": 39.80331011869166
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.356548957526684,
+          "prefill_wall_ms": 8686.062031891197,
+          "decode_wall_ms": 3099.969428963959,
+          "request_wall_ms": 11789.388009812683,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 471.5600677224483,
+        "decode_tok_s": 41.290729774318734
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.971787005662918,
+          "prefill_wall_ms": 8717.243069317192,
+          "decode_wall_ms": 3096.434134989977,
+          "request_wall_ms": 11816.648991312832,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.8733266274326,
+        "decode_tok_s": 41.33787266894806
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8588450513780117,
+          "prefill_wall_ms": 8759.507556911558,
+          "decode_wall_ms": 3142.0236388221383,
+          "request_wall_ms": 11904.390040785074,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 467.6061951414281,
+        "decode_tok_s": 40.738076702689554
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.1588077545166016,
+          "prefill_wall_ms": 8735.061663202941,
+          "decode_wall_ms": 3079.922900069505,
+          "request_wall_ms": 11818.143371026963,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 468.9148351699321,
+        "decode_tok_s": 41.55948189388488
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6794993318617344,
+          "prefill_wall_ms": 8684.96265867725,
+          "decode_wall_ms": 3066.683615092188,
+          "request_wall_ms": 11754.3257731013,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 471.61975945948797,
+        "decode_tok_s": 41.73889975805417
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.850149292498827,
+          "prefill_wall_ms": 8682.338437996805,
+          "decode_wall_ms": 3095.506625715643,
+          "request_wall_ms": 11780.695213004947,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 471.76230565656596,
+        "decode_tok_s": 41.350258770778105
+      },
+      {
+        "case": "general_ja-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.967298962175846,
+          "prefill_wall_ms": 8724.112688098103,
+          "decode_wall_ms": 3062.9002870991826,
+          "request_wall_ms": 11789.980274159461,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+        "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.5033347732865,
+        "decode_tok_s": 41.79045610434366
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "default",
+        "repetition": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7860677801072598,
+          "prefill_wall_ms": 8702.369960956275,
+          "decode_wall_ms": 3090.8951740711927,
+          "request_wall_ms": 11796.051202807575,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 470.6763810751507,
+        "decode_tok_s": 41.41195116345663
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.478211186826229,
+          "prefill_wall_ms": 8727.165537886322,
+          "decode_wall_ms": 3061.6980139166117,
+          "request_wall_ms": 11791.34176298976,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.3390978111356,
+        "decode_tok_s": 41.80686645717183
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7031428180634975,
+          "prefill_wall_ms": 8732.210592366755,
+          "decode_wall_ms": 3070.4915076494217,
+          "request_wall_ms": 11805.40524283424,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.0679360825895,
+        "decode_tok_s": 41.687136955473584
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "default",
+        "repetition": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.2133301720023155,
+          "prefill_wall_ms": 8689.726382028311,
+          "decode_wall_ms": 3073.9889428950846,
+          "request_wall_ms": 11766.928655095398,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 471.3612166743428,
+        "decode_tok_s": 41.63970735673809
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "default",
+        "repetition": 4,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.1012389808893204,
+          "prefill_wall_ms": 8705.073239747435,
+          "decode_wall_ms": 3110.060448292643,
+          "request_wall_ms": 11818.234927020967,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 470.530216942648,
+        "decode_tok_s": 41.156756316511235
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 5,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7757291682064533,
+          "prefill_wall_ms": 8724.729253910482,
+          "decode_wall_ms": 3072.1835801377892,
+          "request_wall_ms": 11799.688563216478,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.4701555540128,
+        "decode_tok_s": 41.664176850479464
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "parent",
+        "repetition": 6,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.778334077447653,
+          "prefill_wall_ms": 8762.836825102568,
+          "decode_wall_ms": 3155.4317558184266,
+          "request_wall_ms": 11921.046914998442,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 467.4285373278141,
+        "decode_tok_s": 40.564971739279635
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "arm": "default",
+        "repetition": 7,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8823092579841614,
+          "prefill_wall_ms": 8706.500954926014,
+          "decode_wall_ms": 3178.687539882958,
+          "request_wall_ms": 11888.070804066956,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "ab580ab3e08c3bff848c928bcb86611c8c66d142caeda2a6081bad730fdcfe57",
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 470.453058146458,
+        "decode_tok_s": 40.268191948401785
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.5333338417112827,
+          "prefill_wall_ms": 1153.005522210151,
+          "decode_wall_ms": 3031.608978752047,
+          "request_wall_ms": 4187.147834803909,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 444.05684980464565,
+        "decode_tok_s": 42.221803965197
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.4528602845966816,
+          "prefill_wall_ms": 1146.6200170107186,
+          "decode_wall_ms": 2904.451963957399,
+          "request_wall_ms": 4054.5248412527144,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 446.5297940069137,
+        "decode_tok_s": 44.07027611005704
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.3151948116719723,
+          "prefill_wall_ms": 1145.6100014038384,
+          "decode_wall_ms": 2917.586990632117,
+          "request_wall_ms": 4065.512186847627,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 446.9234725365453,
+        "decode_tok_s": 43.87187097110954
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.290127333253622,
+          "prefill_wall_ms": 1140.5928246676922,
+          "decode_wall_ms": 2929.0911480784416,
+          "request_wall_ms": 4071.9741000793874,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 448.8893748294177,
+        "decode_tok_s": 43.699561921782895
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.145245671272278,
+          "prefill_wall_ms": 1140.904408879578,
+          "decode_wall_ms": 2950.5477300845087,
+          "request_wall_ms": 4093.597384635359,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 448.7667818750987,
+        "decode_tok_s": 43.38177576145628
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.5372407399117947,
+          "prefill_wall_ms": 1136.4301722496748,
+          "decode_wall_ms": 2907.8752086497843,
+          "request_wall_ms": 4046.842621639371,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 450.5336205448029,
+        "decode_tok_s": 44.018395156453195
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.2904877550899982,
+          "prefill_wall_ms": 1144.3679071962833,
+          "decode_wall_ms": 2898.384696803987,
+          "request_wall_ms": 4045.0430917553604,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 447.40856221178626,
+        "decode_tok_s": 44.162529612147075
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.075976226478815,
+          "prefill_wall_ms": 1140.1244630105793,
+          "decode_wall_ms": 2911.8666448630393,
+          "request_wall_ms": 4054.0670841000974,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 512,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 512,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 449.0737780049274,
+        "decode_tok_s": 43.95805701672871
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.1289363503456116,
+          "prefill_wall_ms": 2248.764618765563,
+          "decode_wall_ms": 2957.320772111416,
+          "request_wall_ms": 5208.214327227324,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 1056,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 1056,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "add4927801c0226d109ed07aebb88180c24bd8d60b9dea6fb0fa7b433c6d71e7",
+        "prompt_token_ids_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.5911662731873,
+        "decode_tok_s": 43.282420090199686
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.588297240436077,
+          "prefill_wall_ms": 2239.89150673151,
+          "decode_wall_ms": 2953.3838499337435,
+          "request_wall_ms": 5195.86365390569,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 1056,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 1056,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "add4927801c0226d109ed07aebb88180c24bd8d60b9dea6fb0fa7b433c6d71e7",
+        "prompt_token_ids_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 471.4514059392699,
+        "decode_tok_s": 43.34011645755819
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.157007809728384,
+          "prefill_wall_ms": 2238.942724186927,
+          "decode_wall_ms": 2960.9615677036345,
+          "request_wall_ms": 5202.06129970029,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 1056,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 1056,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "add4927801c0226d109ed07aebb88180c24bd8d60b9dea6fb0fa7b433c6d71e7",
+        "prompt_token_ids_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 471.6511899086149,
+        "decode_tok_s": 43.22920006667633
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.3447703570127487,
+          "prefill_wall_ms": 2248.534781858325,
+          "decode_wall_ms": 2954.5700810849667,
+          "request_wall_ms": 5205.449633300304,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 1056,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 1056,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "add4927801c0226d109ed07aebb88180c24bd8d60b9dea6fb0fa7b433c6d71e7",
+        "prompt_token_ids_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.6391661450119,
+        "decode_tok_s": 43.32271582232915
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.2841659374535084,
+          "prefill_wall_ms": 2248.6628009937704,
+          "decode_wall_ms": 2955.5035191588104,
+          "request_wall_ms": 5206.450486090034,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 1056,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 1056,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "add4927801c0226d109ed07aebb88180c24bd8d60b9dea6fb0fa7b433c6d71e7",
+        "prompt_token_ids_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.61242901039367,
+        "decode_tok_s": 43.30903318850763
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7810591273009777,
+          "prefill_wall_ms": 2242.533957120031,
+          "decode_wall_ms": 2953.4114408306777,
+          "request_wall_ms": 5198.72645707801,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 1056,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 1056,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "add4927801c0226d109ed07aebb88180c24bd8d60b9dea6fb0fa7b433c6d71e7",
+        "prompt_token_ids_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 470.8958794791966,
+        "decode_tok_s": 43.33971157232284
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.2843461483716965,
+          "prefill_wall_ms": 2240.8287348225713,
+          "decode_wall_ms": 2967.8562050685287,
+          "request_wall_ms": 5210.969286039472,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 1056,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 1056,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "add4927801c0226d109ed07aebb88180c24bd8d60b9dea6fb0fa7b433c6d71e7",
+        "prompt_token_ids_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "calls": {
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 471.2542210788876,
+        "decode_tok_s": 43.12877415738693
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 1056,
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.436682116240263,
+          "prefill_wall_ms": 2248.061425983906,
+          "decode_wall_ms": 2987.591556739062,
+          "request_wall_ms": 5238.089664839208,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 1056,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 1056,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "add4927801c0226d109ed07aebb88180c24bd8d60b9dea6fb0fa7b433c6d71e7",
+        "prompt_token_ids_sha256": "137700648d5cca68d96a653c4062ec5f8f585a8562ac6b5b58f35016a6105099",
+        "calls": {
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x8192": 40,
+          "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out:2048x4096": 30
+        },
+        "prefill_tok_s": 469.7380542161218,
+        "decode_tok_s": 42.84387526510191
+      }
+    ],
+    "manifest": "135707cdb0e01cbbe28b11f162db024aebfbbbdef3744e8663d5d98437f2d95c"
+  },
+  "public_summary": {
+    "general_ja-p4096:4096": {
+      "samples": {
+        "parent": {
+          "prefill_tok_s": [
+            467.6061951414281,
+            468.9148351699321,
+            469.5033347732865
+          ],
+          "decode_tok_s": [
+            40.738076702689554,
+            41.55948189388488,
+            41.79045610434366
+          ]
+        },
+        "default": {
+          "prefill_tok_s": [
+            469.8733266274326,
+            471.61975945948797,
+            471.76230565656596
+          ],
+          "decode_tok_s": [
+            41.33787266894806,
+            41.73889975805417,
+            41.350258770778105
+          ]
+        }
+      },
+      "medians": {
+        "parent": {
+          "prefill_tok_s": 468.9148351699321,
+          "decode_tok_s": 41.55948189388488
+        },
+        "default": {
+          "prefill_tok_s": 471.61975945948797,
+          "decode_tok_s": 41.350258770778105
+        }
+      },
+      "paired_prefill_elapsed_ratios": [
+        0.9951750155679678,
+        0.9942646078004536,
+        0.9952116333666473
+      ]
+    },
+    "mixed_ja_en-p4096:4096": {
+      "samples": {
+        "parent": {
+          "prefill_tok_s": [
+            469.0679360825895,
+            469.4701555540128,
+            467.4285373278141
+          ],
+          "decode_tok_s": [
+            41.687136955473584,
+            41.664176850479464,
+            40.564971739279635
+          ]
+        },
+        "default": {
+          "prefill_tok_s": [
+            471.3612166743428,
+            470.530216942648,
+            470.453058146458
+          ],
+          "decode_tok_s": [
+            41.63970735673809,
+            41.156756316511235,
+            40.268191948401785
+          ]
+        }
+      },
+      "medians": {
+        "parent": {
+          "prefill_tok_s": 469.0679360825895,
+          "decode_tok_s": 41.664176850479464
+        },
+        "default": {
+          "prefill_tok_s": 470.530216942648,
+          "decode_tok_s": 41.156756316511235
+        }
+      },
+      "paired_prefill_elapsed_ratios": [
+        0.9951347702979608,
+        0.997747091790357,
+        0.993571046534249
+      ]
+    },
+    "code-p512:512": {
+      "samples": {
+        "parent": {
+          "prefill_tok_s": [
+            448.8893748294177,
+            448.7667818750987,
+            449.0737780049274
+          ],
+          "decode_tok_s": [
+            43.699561921782895,
+            43.38177576145628,
+            43.95805701672871
+          ]
+        },
+        "default": {
+          "prefill_tok_s": [
+            446.9234725365453,
+            450.5336205448029,
+            447.40856221178626
+          ],
+          "decode_tok_s": [
+            43.87187097110954,
+            44.018395156453195,
+            44.162529612147075
+          ]
+        }
+      },
+      "medians": {
+        "parent": {
+          "prefill_tok_s": 448.8893748294177,
+          "decode_tok_s": 43.699561921782895
+        },
+        "default": {
+          "prefill_tok_s": 447.40856221178626,
+          "decode_tok_s": 44.018395156453195
+        }
+      },
+      "paired_prefill_elapsed_ratios": [
+        1.0043987447822214,
+        0.9960783422387707,
+        1.0037219131098187
+      ]
+    },
+    "general_en-p4096:1056": {
+      "samples": {
+        "parent": {
+          "prefill_tok_s": [
+            469.6391661450119,
+            469.61242901039367,
+            469.7380542161218
+          ],
+          "decode_tok_s": [
+            43.32271582232915,
+            43.30903318850763,
+            42.84387526510191
+          ]
+        },
+        "default": {
+          "prefill_tok_s": [
+            471.6511899086149,
+            470.8958794791966,
+            471.2542210788876
+          ],
+          "decode_tok_s": [
+            43.22920006667633,
+            43.33971157232284,
+            43.12877415738693
+          ]
+        }
+      },
+      "medians": {
+        "parent": {
+          "prefill_tok_s": 469.6391661450119,
+          "decode_tok_s": 43.30903318850763
+        },
+        "default": {
+          "prefill_tok_s": 471.2542210788876,
+          "decode_tok_s": 43.22920006667633
+        }
+      },
+      "paired_prefill_elapsed_ratios": [
+        0.9957340852590812,
+        0.9972744495657461,
+        0.9967826986052354
+      ]
+    }
+  },
+  "eligible_prefill_elapsed_ratios": [
+    0.9951750155679678,
+    0.9942646078004536,
+    0.9952116333666473,
+    0.9951347702979608,
+    0.997747091790357,
+    0.993571046534249,
+    0.9957340852590812,
+    0.9972744495657461,
+    0.9967826986052354
+  ],
+  "trace": {
+    "request": {
+      "case": "general_ja-p4096",
+      "tokens": 4096,
+      "arm": "default",
+      "repetition": 0,
+      "warmup": false,
+      "phase": {
+        "schema": 1,
+        "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+        "complete": true,
+        "registered_to_prefill_ms": 4.348190035670996,
+        "prefill_wall_ms": 8839.223152957857,
+        "decode_wall_ms": 3365.275986958295,
+        "request_wall_ms": 12208.847329951823,
+        "cache_restore_ms": 0.0,
+        "prompt_tokens": 4096,
+        "cached_prompt_tokens": 0,
+        "new_prompt_tokens": 4096,
+        "generated_tokens": 129,
+        "decode_transitions": 128
+      },
+      "output_sha256": "74f27496f50be9f64127520b67d5daf5e7048867084ea4e37ec6f396e16ce4bb",
+      "prompt_token_ids_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+      "calls": {
+        "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x8192": 40,
+        "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out:2048x4096": 30
+      },
+      "prefill_tok_s": 463.38913828975586,
+      "decode_tok_s": 38.035513430710566
+    },
+    "kernel": "(anonymous namespace)::q8_0_prefill_block_stage4_kernel(float const*, unsigned char const*, float*, int)",
+    "launches": 70,
+    "total_ms": 1739.851555,
+    "median_us": 30846.2445,
+    "csv_sha256": "f450be2c7780f427a9a94ee09c45868b4e81476e575af194b23e0df4dd784f2b"
+  },
+  "limitations": [
+    "One uncached greedy request, BF16 KV, prefill chunk 4096, no MTP, 128 decode transitions.",
+    "Three samples per arm and case, after one warmup per arm. The 512-token control stays on the parent.",
+    "The control masks only the staged Q8 registry key. Dispatch was counted in both arms.",
+    "No comparator or decode speedup was measured by this experiment."
+  ]
+}

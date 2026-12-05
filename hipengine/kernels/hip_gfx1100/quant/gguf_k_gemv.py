@@ -2130,6 +2130,28 @@ def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_ou
     )
 
 
+Q8_BLOCK_STAGE_PREFILL_VARIANT = "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out"
+
+
+def q8_0_block_stage_prefill_admissible(rows: int, k: int, n: int) -> bool:
+    return 1024 <= rows <= 4096 and rows % 32 == 0 and k == 2048 and n in (4096, 8192)
+
+
+def gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Reuse a raw Q8 tile across four ordered eight-row output groups."""
+    if not q8_0_block_stage_prefill_admissible(rows, in_features, out_features) or threads != 128:
+        raise ValueError("block-staged Q8 requires K=2048, N=4096 or 8192, complete 32-row tiles in 1024–4096 rows and 128 logical threads")
+    _launch(
+        "gguf_q8_0", _symbol("gguf_q8_0", f"gemv_{Q8_BLOCK_STAGE_PREFILL_VARIANT}"),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
 gguf_q8_0_iu8_wmma_prefill_f32_f32_t = _make_wrapper(
     "gguf_q8_0",
     "hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32_t",

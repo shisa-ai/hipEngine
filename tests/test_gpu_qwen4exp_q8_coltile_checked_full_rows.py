@@ -293,6 +293,58 @@ def test_group4_q8_rejects_out_of_scope_shapes(rows, k, n):
             1, 2, 3, rows, k, n, runtime=object())
 
 
+@pytest.mark.parametrize('rows,n,kind', [
+    (1024, 4096, 'cancellation'), (1056, 8192, 'mixed_scale'), (4096, 8192, 'normal'),
+])
+def test_block_stage_q8_matches_checked_tile_and_cpu(rows, n, kind):
+    runtime = get_hip_runtime()
+    k = 2048
+    x, raw = _make_operands(rows, k, n, seed=986, kind=kind)
+    allocations = []
+    try:
+        actual = _run(q8.gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out,
+                      x, raw, rows, k, n, runtime, allocations)
+        parent = _run(q8.gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
+                      x, raw, rows, k, n, runtime, allocations)
+        np.testing.assert_array_equal(actual.view('u4'), parent.view('u4'))
+        sample = np.linspace(0, rows - 1, 17, dtype=int)
+        expected = x[sample] @ dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).T
+        p, q = expected.astype(np.float64), actual[sample].astype(np.float64)
+        p -= np.logaddexp.reduce(p, axis=1, keepdims=True)
+        q -= np.logaddexp.reduce(q, axis=1, keepdims=True)
+        assert np.max(np.sum(np.exp(p) * (p - q), axis=1)) <= 0.05
+        assert np.mean(expected.argmax(-1) == actual[sample].argmax(-1)) >= 0.9
+    finally:
+        for ptr in reversed(allocations):
+            free(ptr, runtime=runtime)
+
+
+def test_block_stage_q8_handles_unaligned_weights_on_explicit_stream():
+    runtime = get_hip_runtime()
+    stream = runtime.stream_create()
+    rows, k, n = 1024, 2048, 4096
+    x, raw = _make_operands(rows, k, n, seed=219)
+    allocations = []
+    try:
+        stage = q8.gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out
+        parent = q8.gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out
+        expected = _run(parent, x, raw, rows, k, n, runtime, allocations, stream=stream)
+        dx = _upload(x, runtime, allocations)
+        padded = np.zeros(raw.size + 1, np.uint8)
+        padded[1:] = raw.ravel()
+        dw = _upload(padded, runtime, allocations)
+        for weight in (dw.ptr + 1, _upload(raw, runtime, allocations).ptr):
+            dy = _upload(np.full_like(expected, np.nan), runtime, allocations)
+            stage(dx.ptr, weight, dy.ptr, rows, k, n, runtime=runtime, stream=stream)
+            runtime.stream_synchronize(stream)
+            actual = _download(dy, expected.shape, np.float32, runtime)
+            np.testing.assert_array_equal(actual.view('u4'), expected.view('u4'))
+    finally:
+        runtime.stream_destroy(stream)
+        for ptr in reversed(allocations):
+            free(ptr, runtime=runtime)
+
+
 def test_sibling_is_bit_exact_to_the_wave_scale_grandparent() -> None:
     runtime = get_hip_runtime()
     rows, k, n = 512, 2560, 6144

@@ -2020,8 +2020,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q6_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
         gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
         gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out,
+        Q8_BLOCK_STAGE_PREFILL_VARIANT,
         Q8_FIXED_PREFILL_VARIANT,
         Q8_GROUP4_PREFILL_VARIANT,
+        gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out,
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out,
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out,
@@ -2064,6 +2066,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
          gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out),
         (Q8_GROUP4_PREFILL_VARIANT,
          gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out),
+        (Q8_BLOCK_STAGE_PREFILL_VARIANT, gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out),
     ):
         key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", variant)
         if replace or not is_registered(key):

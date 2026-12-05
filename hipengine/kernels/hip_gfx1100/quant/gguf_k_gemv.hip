@@ -1013,6 +1013,75 @@ __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
   }
 }
 
+// Four groups own disjoint eight-row output tiles and share the raw weight
+// load. Each group retains the checked DPP path's lane, FMA and reduction order.
+__global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ w,
+    float* __restrict__ out, int n) {
+  constexpr int K = 2048, Cols = 8, Rows = 8, Groups = 4;
+  constexpr int RowBytes = K / 32 * 34;
+  constexpr int TileBytes = Cols * RowBytes;
+  using chunk = uint32_t __attribute__((ext_vector_type(4)));
+  alignas(16) __shared__ uint8_t tile[TileBytes];
+  __shared__ float sums[Groups][4][Rows][Cols];
+  const int tid = threadIdx.x, worker = tid % 128, group = tid / 128;
+  const int col0 = blockIdx.x * Cols, row0 = (blockIdx.y * Groups + group) * Rows;
+  const auto* raw = w + col0 * RowBytes;
+  for (int i = tid * 16; i < TileBytes; i += 128 * Groups * 16) {
+    chunk bytes;
+    __builtin_memcpy(&bytes, __builtin_assume_aligned(raw + i, 16), 16);
+    __builtin_memcpy(__builtin_assume_aligned(tile + i, 16), &bytes, 16);
+  }
+  __syncthreads();
+  float acc[Rows][Cols] = {};
+  const auto load = [&](int ki, float (&weights)[Cols], float (&input)[Rows]) {
+    const int block = __builtin_amdgcn_readfirstlane(ki / 32);
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+      const auto* q = tile + c * RowBytes + block * 34;
+      weights[c] = fp16_bytes_to_float(q) * static_cast<float>(
+          reinterpret_cast<const int8_t*>(q + 2)[ki & 31]);
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) input[r] = x[(row0 + r) * K + ki];
+  };
+  const auto update = [&](const float (&weights)[Cols], const float (&input)[Rows]) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) acc[r][c] = fmaf(input[r], weights[c], acc[r][c]);
+    }
+  };
+  float wa[Cols], wb[Cols], xa[Rows], xb[Rows];
+  load(worker, wa, xa);
+#pragma unroll 1
+  for (int ki = worker; ki < K - 256; ki += 256) {
+    load(ki + 128, wb, xb);
+    update(wa, xa);
+    load(ki + 256, wa, xa);
+    update(wb, xb);
+  }
+  load(K - 128 + worker, wb, xb);
+  update(wa, xa);
+  update(wb, xb);
+  h7c_reduce_wave_accumulators_dpp<Rows, Cols>(acc);
+  if ((worker & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) sums[group][worker / 32][r][c] = acc[r][c];
+    }
+  }
+  __syncthreads();
+  if (worker < Rows * Cols) {
+    const int r = worker / Cols, c = worker % Cols;
+    float total = 0.0f;
+#pragma unroll
+    for (int wave = 0; wave < 4; ++wave) total += sums[group][wave][r][c];
+    out[(row0 + r) * n + col0 + c] = total;
+  }
+}
+
 // Qwen4Exp GR up projection plus sigmoid-gated branch mean. Every output keeps
 // the retained Q8 coltile8/rowbatch4 K ownership, FMA order, wave shuffle, and
 // serial wave publication. The eight output slots are remapped to two hidden
@@ -6577,6 +6646,26 @@ extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_
   hipLaunchKernelGGL((gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<
       float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, true>),
       grid, dim3(128), 0, stream, x, qweight, out, rows, in_features, out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out(
+    const float* x, const uint8_t* qweight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !qweight || !out || rows < 1024 || rows > 4096 || rows % 32 ||
+      in_features != 2048 || (out_features != 4096 && out_features != 8192) || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (reinterpret_cast<uintptr_t>(qweight) & 15) {
+    if (rows >= 2048 && out_features == 8192) {
+      return hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out(
+          x, qweight, out, rows, in_features, out_features, threads, stream);
+    }
+    return hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out(
+        x, qweight, out, rows, in_features, out_features, threads, stream);
+  }
+  hipLaunchKernelGGL(q8_0_prefill_block_stage4_kernel, dim3(out_features / 8, rows / 32),
+                     dim3(512), 0, stream, x, qweight, out, static_cast<int>(out_features));
   return static_cast<int>(hipGetLastError());
 }
 
