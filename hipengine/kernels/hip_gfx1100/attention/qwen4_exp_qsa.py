@@ -16,6 +16,7 @@ from hipengine.kvcache import KVLiveSpans
 _SOURCE = Path(__file__).with_name("qwen4_exp_qsa.hip")
 _OUTPUT_NAME = "qwen4_exp_qsa.so"
 QSA_ORDERED_C1_VARIANT = "strict_h256_ordered_c1_device_count_spans"
+QSA_ORDERED_DENSE_C1_VARIANT = "strict_h256_ordered_dense_c1_live_count_spans"
 QSA_ORDERED_C1_MAX_STRIDE = 4096
 _ARGS_SPLIT = (
     ctypes.c_void_p,
@@ -873,7 +874,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
     *, workspace_ptr: int, workspace_bytes: int, rows: int, selected_stride: int,
     block_size: int, query_heads: int, kv_heads: int, head_dim: int,
     scale: float | None = None, stream: int = 0, library: ctypes.CDLL | None = None,
-    runtime: HipRuntime | None = None,
+    runtime: HipRuntime | None = None, _dense: bool = False,
 ) -> None:
     """Run exact split-pass H256 attention over one device-selected row."""
     if (spans.spans_mode != "uniform" or spans.storage_dtype != DType.BF16
@@ -888,8 +889,14 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
         raise ValueError("ordered c1 QSA workspace is missing or undersized")
     library = library or build_qwen4_exp_qsa(load=True)
     runtime = runtime or get_hip_runtime()
+    if _dense:
+        if spans.live_counts.dtype != DType.INT64 or spans.token_positions is not None or spans.evict_mask is not None:
+            raise ValueError("ordered dense c1 QSA requires contiguous positions and an int64 live count")
+        positions_ptr, counts_ptr = 0, spans.live_counts.ptr
+    symbol = ("hipengine_qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32" if _dense else
+              "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32")
     fn = signed_kernel_fn(
-        library, "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32",
+        library, symbol,
         (ctypes.c_void_p,) * 9 + (ctypes.c_int64,) * 4 + (ctypes.c_float, ctypes.c_void_p),
         ctypes.c_int,
     )
@@ -899,6 +906,11 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
         spans.base_offsets.numel, query_heads, kv_heads,
         head_dim ** -0.5 if scale is None else float(scale), stream,
     ))
+
+
+def qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32(*args, **kwargs) -> None:
+    """Attend contiguous positions using the live count already in the KV span."""
+    qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(*args, **kwargs, _dense=True)
 
 
 def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(

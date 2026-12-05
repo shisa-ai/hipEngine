@@ -2285,11 +2285,16 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         )
     from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
         QSA_ORDERED_C1_VARIANT,
+        QSA_ORDERED_DENSE_C1_VARIANT,
+        qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32,
         qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32,
     )
     ordered_c1_key = KernelKey(_capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT)
     if replace or not is_registered(ordered_c1_key):
         register(ordered_c1_key, qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32, replace=replace)
+    dense_c1_key = KernelKey(_capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_DENSE_C1_VARIANT)
+    if replace or not is_registered(dense_c1_key):
+        register(dense_c1_key, qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32, replace=replace)
     dpp_key = KernelKey(
         _capability("BACKEND"), "gdn_recurrence_norm_gate", "f32_state",
         "qwen4exp_gdn_tiled16_dpp_prefill",

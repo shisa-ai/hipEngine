@@ -134,7 +134,9 @@ def _rehash(payload):
 
 
 def test_ordered_c1_manifest_binds_registered_path_and_head_pair_fallback(profile_manifest):
-    from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import QSA_ORDERED_C1_VARIANT
+    from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+        QSA_ORDERED_C1_VARIANT, QSA_ORDERED_DENSE_C1_VARIANT,
+    )
 
     runner = _runner()
     runner.block_size = 256
@@ -148,7 +150,18 @@ def test_ordered_c1_manifest_binds_registered_path_and_head_pair_fallback(profil
     assert entry["registry_key"]["variant"] == QSA_ORDERED_C1_VARIANT
     assert entry["scope"] == "batch_decode_width_one_dense_or_device_selection"
     assert entry["strict_fallback"]["registry_key"]["variant"] == "strict_h256_head_pair_rows_spans"
+    dense_role = "qsa_rows_attention_ordered_dense_c1"
+    dense = _entry(built, dense_role)
+    assert dense["registry_key"]["variant"] == QSA_ORDERED_DENSE_C1_VARIANT
+    assert dense["strict_fallback"]["registry_key"]["variant"] == QSA_ORDERED_C1_VARIANT
+    assert dense["scope"] == "batch_decode_width_one_contiguous_selection"
     assert _validate(built, profile_manifest)["valid"]
+
+    missing_dense = copy.deepcopy(built)
+    missing_dense["entries"].remove(_entry(missing_dense, dense_role))
+    assert "qsa_ordered_dense_c1_capability_role_mismatch" in _validate(
+        _rehash(missing_dense), profile_manifest
+    )["reasons"]
 
     scope_changed = copy.deepcopy(built)
     _entry(scope_changed, role)["scope"] = "batch_decode"

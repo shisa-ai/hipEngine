@@ -72,6 +72,35 @@ def test_ordered_c1_device_count_matches_head_pair(stride, count, edge, query_sc
         f.close()
 
 
+@pytest.mark.skipif(not hip_available(), reason="HIP unavailable")
+@pytest.mark.parametrize("stride,count", [(33, 0), (33, 34), (33, 1), (257, 256), (640, 639), (2051, 2049), (33, 2**32 + 1)])
+def test_ordered_dense_c1_uses_i64_live_count(stride, count):
+    from tests.test_gpu_qwen4exp_qsa_h256_wave import Fixture
+
+    f = Fixture(1, stride, page256=True, query_heads=16)
+    try:
+        positions = f.upload(np.arange(stride, dtype=np.int64))
+        explicit_count = f.upload(np.array([count if count <= stride else 0], np.int32))
+        live = f.upload(np.array([count], np.int64))
+        spans = KVLiveSpans.paged_uniform(
+            block_table=f.spans.base_offsets,
+            live_counts=Tensor.from_handle(live.ptr, (1,), DType.INT64, Device("hip", 0)),
+            max_live_count=f.spans.max_live_count, storage_dtype=DType.BF16)
+        workspace = f.upload(np.full((3, 16, stride), np.nan, np.float32))
+        args = f.dq.ptr, f.dk.ptr, f.dv.ptr
+        kwargs = dict(rows=1, selected_stride=stride, block_size=256, query_heads=16,
+                      kv_heads=2, head_dim=256, library=f.library, runtime=f.runtime,
+                      workspace_ptr=workspace.ptr, workspace_bytes=workspace.nbytes)
+        qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
+            *args, positions.ptr, explicit_count.ptr, f.parent.ptr, spans, **kwargs)
+        qsa.qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32(
+            *args, 0, 0, f.output.ptr, spans, **kwargs)
+        f.runtime.device_synchronize()
+        np.testing.assert_array_equal(f.download(True).view('u4'), f.download(False).view('u4'))
+    finally:
+        f.close()
+
+
 class OrderedV2Fixture:
     """c1 decode fixture for the ordered parent and its v2 rewrite."""
 

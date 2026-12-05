@@ -48,6 +48,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_ORDERED_C1_VARIANT,
+    QSA_ORDERED_DENSE_C1_VARIANT,
     qwen4_exp_qsa_scatter_index_keys_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
@@ -577,6 +578,8 @@ def build_qwen4_exp_batch_variant_manifest(
     selection = getattr(runner, "selection", None)
     if getattr(selection, "ordered_c1_workspace", None) is not None:
         config["qsa_ordered_c1_available"] = True
+        if is_registered(KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_DENSE_C1_VARIANT)):
+            config["qsa_ordered_dense_c1_available"] = True
     config["qsa_geometry"] = {
         "head_dim": int(getattr(runner.config, "attention_key_length", 0)),
         "query_heads": int(getattr(runner.config, "attention_head_count", 0)),
@@ -656,6 +659,13 @@ def build_qwen4_exp_batch_variant_manifest(
             KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT),
             scope="batch_decode_width_one_dense_or_device_selection",
             fallback_key=KernelKey(backend, "qsa_sparse_attention", "bf16_kv", attention_variant),
+        ))
+    if config.get("qsa_ordered_dense_c1_available"):
+        entries.append(_registry_entry(
+            "qsa_rows_attention_ordered_dense_c1",
+            KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_DENSE_C1_VARIANT),
+            scope="batch_decode_width_one_contiguous_selection",
+            fallback_key=KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT),
         ))
 
     if config["ple_layers"]:
@@ -1043,10 +1053,11 @@ def normalize_batch_variant_manifest(payload: Mapping[str, Any]) -> dict[str, An
         if not isinstance(geometry, Mapping) or set(geometry) != fields:
             raise ValueError("batch manifest qsa_geometry must name all four shape fields")
         config_result["qsa_geometry"] = {key: int(geometry[key]) for key in sorted(fields)}
-    if "qsa_ordered_c1_available" in raw_config:
-        if raw_config["qsa_ordered_c1_available"] is not True:
-            raise ValueError("batch manifest qsa_ordered_c1_available must be true when present")
-        config_result["qsa_ordered_c1_available"] = True
+    for capability in ("qsa_ordered_c1_available", "qsa_ordered_dense_c1_available"):
+        if capability in raw_config:
+            if raw_config[capability] is not True:
+                raise ValueError(f"batch manifest {capability} must be true when present")
+            config_result[capability] = True
     config_unknown = set(raw_config) - set(config_result)
     if config_unknown:
         raise ValueError(
@@ -1417,6 +1428,20 @@ def validate_batch_variant_manifest(
                 or ordered_c1["scope"] != "batch_decode_width_one_dense_or_device_selection"
                 or (ordered_c1["strict_fallback"] or {}).get("registry_key") != _key_payload(fallback_key)):
             reasons.append("qsa_ordered_c1_capability_contract_mismatch")
+
+    dense_c1_entries = entries_by_role.get("qsa_rows_attention_ordered_dense_c1", [])
+    dense_c1 = dense_c1_entries[0] if dense_c1_entries else None
+    if bool(dense_c1) != normalized["runtime_config"].get("qsa_ordered_dense_c1_available", False):
+        reasons.append("qsa_ordered_dense_c1_capability_role_mismatch")
+    if dense_c1 is not None:
+        backend = normalized["backend"]
+        dense_key = KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_DENSE_C1_VARIANT)
+        fallback_key = KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT)
+        if (ordered_c1 is None or dense_c1["binding"] != "registry"
+                or dense_c1["registry_key"] != _key_payload(dense_key)
+                or dense_c1["scope"] != "batch_decode_width_one_contiguous_selection"
+                or (dense_c1["strict_fallback"] or {}).get("registry_key") != _key_payload(fallback_key)):
+            reasons.append("qsa_ordered_dense_c1_capability_contract_mismatch")
 
     # The manifest may not silently omit a core role from its own requirement
     # list, and PLE roles are required whenever the runtime config has PLE layers.

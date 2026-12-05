@@ -44,6 +44,8 @@ The [two-column BF16 public API comparison](results/2026-12-05-gfx1151-qwen4-bf1
 
 Each row compares the two hipEngine attention paths on the same prompt and 128 decode transitions, with identical greedy outputs. [Short-context timings and GPU trace](results/2026-12-05-gfx1151-qwen4-qsa-dense-c1.json).
 
+Reusing the device KV live count removed one synchronous upload per dense decode transition. In a separate public A/B, median decode rose from 46.63 to 46.77 tok/s at 512 prompt tokens and from 46.20 to 46.55 tok/s at 777. Greedy outputs matched. [Paired timings and copy counts](results/2026-12-05-gfx1151-qwen4-qsa-dense-live-count.json).
+
 ## Hy4 Flash Q4_K_M — ZBook
 
 Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.

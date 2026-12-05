@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <float.h>
+#include <type_traits>
 
 namespace {
 
@@ -507,7 +508,7 @@ __global__ void qsa_sparse_attention_paged_bf16_ordered_values_f32_kernel(
   output[q_head * head_dim + dimension] = accumulator / scores[base];
 }
 
-template <bool DEVICE_COUNT = false>
+template <bool DEVICE_COUNT = false, bool DENSE = false>
 __global__ void qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel(
     const float* __restrict__ query,
     const uint16_t* __restrict__ key_cache,
@@ -521,14 +522,14 @@ __global__ void qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel(
     int64_t kv_heads,
     int64_t head_dim,
     float scale,
-    const int32_t* __restrict__ counts) {
+    const std::conditional_t<DENSE, int64_t, int32_t>* __restrict__ counts) {
   const int64_t selected_count = DEVICE_COUNT ? counts[0] : selected_stride;
   if (selected_count <= 0 || selected_count > selected_stride) return;
   extern __shared__ int sh_token[];
   const int64_t q_head = blockIdx.x;
   const int64_t kv_head = q_head / (query_heads / kv_heads);
   for (int64_t i = threadIdx.x; i < selected_count; i += blockDim.x) {
-    const int64_t position = selected_positions[i];
+    const int64_t position = DENSE ? i : selected_positions[i];
     const int64_t logical_block = position / block_size;
     sh_token[i] = (position < 0 || logical_block >= block_table_len)
         ? -1
@@ -572,12 +573,12 @@ __global__ void qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel(
   }
 }
 
-template <bool DEVICE_COUNT = false>
+template <bool DEVICE_COUNT = false, bool DENSE = false>
 __global__ void qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel(
     float* __restrict__ scores,
     float* __restrict__ coefficients,
     int64_t selected_stride,
-    const int32_t* __restrict__ counts) {
+    const std::conditional_t<DENSE, int64_t, int32_t>* __restrict__ counts) {
   const int64_t selected_count = DEVICE_COUNT ? counts[0] : selected_stride;
   if (selected_count <= 0 || selected_count > selected_stride) return;
   extern __shared__ float shared[];
@@ -743,6 +744,7 @@ __global__ void qsa_sparse_attention_paged_bf16_ordered_values_v2_f32_kernel(
 
 // One block per half-head. Keep the token addresses in LDS and broadcast
 // coefficients from global memory; each column retains the same recurrence.
+template <bool DENSE = false>
 __global__ __launch_bounds__(128) void qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel(
     const uint16_t* __restrict__ value_cache,
     const int64_t* __restrict__ selected_positions,
@@ -750,17 +752,18 @@ __global__ __launch_bounds__(128) void qsa_sparse_attention_paged_bf16_ordered_c
     const float* __restrict__ scores,
     const float* __restrict__ coefficients,
     float* __restrict__ output,
-    const int32_t* __restrict__ counts,
+    const std::conditional_t<DENSE, int64_t, int32_t>* __restrict__ counts,
     int selected_stride,
     int block_table_len) {
-  const int count = counts[0];
-  if (count <= 0 || count > selected_stride) return;
+  const int64_t live = counts[0];
+  if (live <= 0 || live > selected_stride) return;
+  const int count = static_cast<int>(live);
   const int head = blockIdx.x;
   const int kv_head = head / 8;
   const int dim = blockIdx.y * 128 + threadIdx.x;
   extern __shared__ int tokens[];
   for (int i = threadIdx.x; i < count; i += 128) {
-    const int64_t pos = selected_positions[i];
+    const int64_t pos = DENSE ? i : selected_positions[i];
     tokens[i] = pos < 0 || (pos >> 8) >= block_table_len
         ? -1 : block_table[pos >> 8] * 256 + (pos & 255);
   }
@@ -2066,31 +2069,51 @@ extern "C" int hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_v2_f3
   return static_cast<int>(hipGetLastError());
 }
 
-extern "C" int hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
+template <bool DENSE>
+static int launch_ordered_c1_qsa(
     const float* query, const uint16_t* key_cache, const uint16_t* value_cache,
     const int64_t* positions, const int32_t* table, float* scores, float* coefficients,
-    float* output, const int32_t* counts, int64_t stride, int64_t table_len,
-    int64_t query_heads, int64_t kv_heads, float scale, hipStream_t stream) {
-  if (!query || !key_cache || !value_cache || !positions || !table || !scores ||
+    float* output, const std::conditional_t<DENSE, int64_t, int32_t>* counts,
+    int64_t stride, int64_t table_len, int64_t query_heads, int64_t kv_heads,
+    float scale, hipStream_t stream) {
+  if (!query || !key_cache || !value_cache || (!DENSE && !positions) || !table || !scores ||
       !coefficients || !output || !counts || stride <= 0 || stride > 4096 ||
       table_len <= 0 || query_heads != 16 || kv_heads != 2) {
     return hipErrorInvalidValue;
   }
   constexpr int threads = 256;
-  hipLaunchKernelGGL((qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel<true>),
+  hipLaunchKernelGGL((qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel<true, DENSE>),
       dim3(query_heads, 8), dim3(threads), stride * sizeof(int), stream,
       query, key_cache, positions, table, scores, stride, 256, table_len,
       query_heads, kv_heads, 256, scale, counts);
   if (const auto error = hipGetLastError(); error != hipSuccess) return error;
-  hipLaunchKernelGGL((qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel<true>),
+  hipLaunchKernelGGL((qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel<true, DENSE>),
       dim3(query_heads), dim3(threads), 3 * stride * sizeof(float), stream,
       scores, coefficients, stride, counts);
   if (const auto error = hipGetLastError(); error != hipSuccess) return error;
-  hipLaunchKernelGGL(qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel,
+  hipLaunchKernelGGL((qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel<DENSE>),
       dim3(query_heads, 2), dim3(128), stride * sizeof(int), stream,
       value_cache, positions, table, scores, coefficients, output, counts,
       static_cast<int>(stride), table_len);
   return hipGetLastError();
+}
+
+extern "C" int hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
+    const float* query, const uint16_t* key_cache, const uint16_t* value_cache,
+    const int64_t* positions, const int32_t* table, float* scores, float* coefficients,
+    float* output, const int32_t* counts, int64_t stride, int64_t table_len,
+    int64_t query_heads, int64_t kv_heads, float scale, hipStream_t stream) {
+  return launch_ordered_c1_qsa<false>(query, key_cache, value_cache, positions, table,
+      scores, coefficients, output, counts, stride, table_len, query_heads, kv_heads, scale, stream);
+}
+
+extern "C" int hipengine_qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32(
+    const float* query, const uint16_t* key_cache, const uint16_t* value_cache,
+    const int64_t*, const int32_t* table, float* scores, float* coefficients,
+    float* output, const int64_t* live_counts, int64_t stride, int64_t table_len,
+    int64_t query_heads, int64_t kv_heads, float scale, hipStream_t stream) {
+  return launch_ordered_c1_qsa<true>(query, key_cache, value_cache, nullptr, table,
+      scores, coefficients, output, live_counts, stride, table_len, query_heads, kv_heads, scale, stream);
 }
 
 extern "C" int hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32(

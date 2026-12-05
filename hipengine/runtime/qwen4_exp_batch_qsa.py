@@ -58,6 +58,7 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.core.dtype import DType
 from hipengine.core.hip import HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
@@ -75,6 +76,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_ORDERED_C1_MAX_STRIDE,
     QSA_ORDERED_C1_VARIANT,
+    QSA_ORDERED_DENSE_C1_VARIANT,
     qwen4_exp_qsa_gate_context_f32,
     qwen4_exp_qsa_norm_mrope_rows_f32,
     qwen4_exp_qsa_norm_rope_rows_f32,
@@ -818,7 +820,24 @@ def run_qwen4_exp_batch_qsa_attention(
             index_state.prepare(slot_ids)
     else:
         device_selection = None
-    if device_selection is None:
+    workspace = selection.ordered_c1_workspace
+    workspace_bytes = 0 if workspace is None else workspace.nbytes
+    selected_stride = selection.stride if device_selection is None else device_selection.stride
+    ordered_key = _ordered_c1_key(
+        backend=selection.ordered_c1_backend, rows=count, device_selection=device_selection is not None,
+        dense_selection=not sparse_rows,
+        selected_stride=selected_stride, head_dim=head_dim, block_size=attention_state.block_size,
+        query_heads=query_heads, kv_heads=kv_heads, workspace_bytes=workspace_bytes,
+    )
+    if (ordered_key is not None and not sparse_rows
+            and active.decode_spans.live_counts.dtype == DType.INT64):
+        dense_key = KernelKey(ordered_key.backend, ordered_key.layer, ordered_key.quant,
+                              QSA_ORDERED_DENSE_C1_VARIANT)
+        if is_registered(dense_key):
+            ordered_key = dense_key
+    if ordered_key is not None and ordered_key.variant == QSA_ORDERED_DENSE_C1_VARIANT:
+        selected_positions_ptr = selected_counts_ptr = 0
+    elif device_selection is None:
         _stage_selection(
             selection,
             rows=count,
@@ -830,22 +849,9 @@ def run_qwen4_exp_batch_qsa_attention(
         )
         selected_positions_ptr = selection.positions.ptr
         selected_counts_ptr = selection.counts.ptr
-        selected_stride = selection.stride
     else:
-        # ``stride`` is the index owner's, which is the stride its selection
-        # kernel wrote; the selection scratch only has to cover it.
         selected_positions_ptr = device_selection.positions_ptr
         selected_counts_ptr = device_selection.counts_ptr
-        selected_stride = device_selection.stride
-    workspace = selection.ordered_c1_workspace
-    ordered_key = _ordered_c1_key(
-        backend=selection.ordered_c1_backend, rows=count, device_selection=device_selection is not None,
-        # The staging pass publishes the exact dense arange and live count.
-        dense_selection=not sparse_rows,
-        selected_stride=selected_stride, head_dim=head_dim, block_size=attention_state.block_size,
-        query_heads=query_heads, kv_heads=kv_heads,
-        workspace_bytes=0 if workspace is None else workspace.nbytes,
-    )
     workspace_args = {}
     if ordered_key is not None:
         assert workspace is not None
