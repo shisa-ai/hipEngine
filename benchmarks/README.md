@@ -17,7 +17,14 @@ In the hipEngine-only comparisons leading up to this run, fixed-size Q8 projecti
 
 Sharing converted Q8 scales raised public 4K/128 prefill from 479.6–480.3 to 481.5–482.6 tok/s on two prompts. All six timed pairs favored the new kernel, with identical greedy output. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q8-shared-scale.json).
 
-The separate Qwen3.6-35B-A3B UD-Q4_K_M run measured 1,603.9 prefill and 57.21 decode tok/s at 4K/128. That run used repeated input tokens and a different timing harness; it is a shape-only reference.
+### Qwen4 vs. Qwen3.6 public streaming
+
+| Model and quantization | Time to first token (s) | Streaming decode (tok/s) |
+| --- | ---: | ---: |
+| Qwen4-35B-A3B UD-Q4_K_XL | 8.52–8.55 | 43.16–43.30 |
+| Qwen3.6-35B-A3B UD-Q4_K_M | 4.40–4.50 | 54.87–54.94 |
+
+Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-public-stream-4k.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
 
 After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
 
