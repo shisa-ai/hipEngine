@@ -15,6 +15,8 @@ Ranges are per-prompt medians for four matched prompts. hipEngine decoded 5.04�
 
 Pairing the recurrent alpha and beta projections raised median public 4K prefill from 543.63–546.22 to 547.14–549.15 tok/s on code and English prompts. All six prefill and full-request pairs improved with identical greedy outputs. The English GPU trace halved the coefficient projection dispatches in both prefill and decode; the median public decode gain was 0.15–0.33%. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json).
 
+Loading BF16 activations before accumulation cut the 24 traced Q6_K expert-down calls from 579.29 to 574.52 ms (−0.82%) on English. Public 4K/128 prefill was effectively unchanged on code and English, and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q6-actsched.json).
+
 [Earlier kernel A/B results](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
 ### Qwen4 vs. Qwen3.6 public streaming

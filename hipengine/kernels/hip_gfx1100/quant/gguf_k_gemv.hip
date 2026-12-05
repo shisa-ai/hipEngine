@@ -2237,11 +2237,26 @@ __global__ void gguf_k_selected_grouped_k512_reuse_kernel(
                    (qtype == 5 && tile_rows == 8 && cols == 4 && pingpong))) {
       const auto accumulate_row = [&](int r, int row) {
         const uint16_t* src = x + static_cast<int64_t>(row) * k + tid;
+        if constexpr (qtype == 6 && tile_rows == 4 && cols == 8 && dpp && !pingpong) {
+          // Issue the row's four independent loads before its ordered FMAs.
+          float a0 = scalar_to_float<uint16_t>(src[0]);
+          float a1 = scalar_to_float<uint16_t>(src[128]);
+          float a2 = scalar_to_float<uint16_t>(src[256]);
+          float a3 = scalar_to_float<uint16_t>(src[384]);
+          asm volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3));
+          const float a[4] = {a0, a1, a2, a3};
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float act = scalar_to_float<uint16_t>(src[128 * i]);
+          for (int i = 0; i < 4; ++i) {
 #pragma unroll
-          for (int c = 0; c < cols; ++c) acc[r][c] += act * val[c][i];
+            for (int c = 0; c < cols; ++c) acc[r][c] += a[i] * val[c][i];
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float act = scalar_to_float<uint16_t>(src[128 * i]);
+#pragma unroll
+            for (int c = 0; c < cols; ++c) acc[r][c] += act * val[c][i];
+          }
         }
       };
       // The validated bucket bounds cover every row in a complete tile.
