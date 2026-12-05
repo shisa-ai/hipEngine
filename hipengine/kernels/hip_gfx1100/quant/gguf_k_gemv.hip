@@ -1028,6 +1028,9 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
   const int col0 = blockIdx.x * Cols, row0 = (blockIdx.y * Groups + group) * Rows;
   const auto* raw = w + col0 * RowBytes;
   static_assert(Cols * Blocks == 512 && Q8_0_BLOCK == 32);
+#if defined(__gfx1151__)
+  const int activation_row0 = __builtin_amdgcn_readfirstlane(row0);
+#endif
   scales[tid / Blocks][tid % Blocks] = fp16_bytes_to_float(raw + tid * Q8_0_BLOCK_BYTES);
   using halfwords = uint16_t __attribute__((ext_vector_type(4)));
   for (int i = tid; i < Cols * Blocks * 4; i += 512) {
@@ -1046,8 +1049,37 @@ __global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_k
       weights[c] = scales[c][block] * static_cast<float>(
           reinterpret_cast<const int8_t*>(q)[ki & (Q8_0_BLOCK - 1)]);
     }
+#if defined(__gfx1151__)
+    static_assert(Rows == 8 && K == 2048);
+    // Each wave reads the same eight rows. Reuse one lane-local byte
+    // offset with scalar row bases instead of forming eight vector addresses.
+    // Wait for the loads before making their destination registers visible to LLVM.
+    asm volatile(
+        "global_load_b32 %0, %8, %9\n\t"
+        "global_load_b32 %1, %8, %10\n\t"
+        "global_load_b32 %2, %8, %11\n\t"
+        "global_load_b32 %3, %8, %12\n\t"
+        "global_load_b32 %4, %8, %13\n\t"
+        "global_load_b32 %5, %8, %14\n\t"
+        "global_load_b32 %6, %8, %15\n\t"
+        "global_load_b32 %7, %8, %16\n\t"
+        "s_waitcnt vmcnt(0)"
+        : "=&v"(input[0]), "=&v"(input[1]), "=&v"(input[2]), "=&v"(input[3]),
+          "=&v"(input[4]), "=&v"(input[5]), "=&v"(input[6]), "=&v"(input[7])
+        : "v"(ki * static_cast<int>(sizeof(float))),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 0) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 1) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 2) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 3) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 4) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 5) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 6) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 7) * K))
+        : "memory");
+#else
 #pragma unroll
     for (int r = 0; r < Rows; ++r) input[r] = x[(row0 + r) * K + ki];
+#endif
   };
   const auto update = [&](const float (&weights)[Cols], const float (&input)[Rows]) {
 #pragma unroll

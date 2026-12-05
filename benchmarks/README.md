@@ -15,6 +15,8 @@ Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.65�
 
 In a later hipEngine-only 4K comparison, aligned Q8 staging raised prefill from 500.92–501.43 to 503.47–503.52 tok/s across two prompts, with identical greedy outputs. All six timed pairs improved; six additional Japanese prefill pairs also improved. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-aligned-codes.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
+Loading Q8 activations with scalar row bases raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json).
+
 Sharing one barrier for recurrent query and key normalization cut recurrent kernel time 2.18%. Removing the final per-token barrier cut it another 1.75% in a separate trace. Neither change produced a clear public 4K throughput gain. [Query/key timings](results/2026-12-05-gfx1151-qwen4-gdn-joint-norm.json) · [Final-barrier timings](results/2026-12-05-gfx1151-qwen4-gdn-rms-slot.json).
 
 The exact 256-expert router raised public 4K prefill from 502.88–502.92 to 506.12–506.59 tok/s on two prompts, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-router-fixed.json).
