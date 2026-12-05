@@ -13,6 +13,8 @@ Last updated: **2026-12-05 UTC**
 
 Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.58–4.79% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.38–2.43× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-f7d6485e7.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
+In a separate hipEngine A/B, unpacking aligned Q4_K gate/up weights four bytes at a time raised public 4K prefill from 527.84–529.01 to 532.73–534.06 tok/s on code and English prompts. All six timed pairs improved with identical greedy outputs. In the English trace, the 24 affected prefill dispatches fell from 615.98 to 546.49 ms; decode dispatches were unchanged. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q4-gate-word.json).
+
 In an earlier hipEngine-only test, scalar row bases for Q8 activation loads raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
 Batching two Q8 activation load steps raised public 4K prefill from 517.78–518.39 to 518.53–519.01 tok/s in a separate A/B. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).

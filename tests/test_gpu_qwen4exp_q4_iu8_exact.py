@@ -175,6 +175,7 @@ def _run_chain(
     allocations: list,
     tokens: np.ndarray | None = None,
     lanes: np.ndarray | None = None,
+    weight_offset: int = 0,
 ) -> tuple[np.ndarray, int]:
     """Run candidate risk prefill + sparse exact repair; return (out, risks)."""
 
@@ -182,8 +183,13 @@ def _run_chain(
     d_start = _upload(fixture.expert_start_compact, runtime, allocations)
     d_wmma = _upload(fixture.expert_start_wmma, runtime, allocations)
     d_tile = _upload(fixture.tile_expert, runtime, allocations)
-    d_qa = _upload(fixture.qweight_a, runtime, allocations)
-    d_qb = _upload(fixture.qweight_b, runtime, allocations)
+
+    def upload_weight(weight):
+        if weight_offset:
+            weight = np.pad(weight.view(np.uint8).ravel(), (weight_offset, 0))
+        return _upload(weight, runtime, allocations).ptr + weight_offset
+
+    qa, qb = map(upload_weight, (fixture.qweight_a, fixture.qweight_b))
     total = fixture.out_features_a + fixture.out_features_b
     d_out = _alloc(fixture.compact_rows * total, np.uint16, runtime, allocations)
     capacity = fixture.compact_rows * total
@@ -203,14 +209,14 @@ def _run_chain(
             sorted_lanes_ptr=_upload(lanes, runtime, allocations).ptr,
         )
     launch(
-        source.ptr, d_start.ptr, d_wmma.ptr, d_tile.ptr, d_qa.ptr, d_qb.ptr,
+        source.ptr, d_start.ptr, d_wmma.ptr, d_tile.ptr, qa, qb,
         d_out.ptr, d_risk_count.ptr, d_risk_indices.ptr, capacity,
         risk_multiplier, fixture.compact_rows, fixture.in_features,
         fixture.out_features_a, fixture.out_features_b, fixture.num_experts,
         fixture.wmma_total_rows, library=library, runtime=runtime, **pack_args,
     )
     q4.gguf_q4_k_selected_dual_sparse_exact_repair_bf16(
-        dx.ptr, d_start.ptr, d_qa.ptr, d_qb.ptr, d_out.ptr,
+        dx.ptr, d_start.ptr, qa, qb, d_out.ptr,
         d_risk_count.ptr, d_risk_indices.ptr, capacity, fixture.compact_rows,
         fixture.in_features, fixture.out_features_a, fixture.out_features_b,
         fixture.num_experts, library=library, runtime=runtime,
@@ -270,11 +276,14 @@ def test_token_packed_chain_matches_checked_and_pair2():
     try:
         args = dict(risk_multiplier=4, allocations=allocations)
         checked, n_checked = _run_chain(fixture, runtime, library, **args)
-        packed, n_packed = _run_chain(fixture, runtime, library, **args, tokens=tokens, lanes=lanes)
+        packed_args = dict(tokens=tokens, lanes=lanes, **args)
+        packed, n_packed = _run_chain(fixture, runtime, library, **packed_args)
+        unaligned, n_unaligned = _run_chain(fixture, runtime, library, **packed_args, weight_offset=1)
         strict = _run_parent(fixture, runtime, library, allocations=allocations)
         np.testing.assert_array_equal(packed, checked)
         np.testing.assert_array_equal(packed, strict)
-        assert n_packed == n_checked >= 16 * 1024
+        np.testing.assert_array_equal(packed, unaligned)
+        assert n_unaligned == n_packed == n_checked >= 16 * 1024
     finally:
         for buffer in reversed(allocations):
             free(buffer, runtime=runtime)

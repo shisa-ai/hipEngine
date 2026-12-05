@@ -2078,7 +2078,8 @@ template <bool NARROW_INDEX>
 using q4_iu8_index_t = typename std::conditional<NARROW_INDEX, int, int64_t>::type;
 
 template <typename scalar_t, int ACT_PLANES = 3, int TILE_ROWS = 16,
-          bool NARROW_INDEX = false, bool TOKEN_PACKED = false>
+          bool NARROW_INDEX = false, bool TOKEN_PACKED = false,
+          bool WORD_PACKED_WEIGHTS = false>
 __launch_bounds__(q4_k_iu8_warps<TILE_ROWS>() * 32,
                   TILE_ROWS == Q4_K_IU8_WARP_ROWS ? 2 : 1)
 __global__ void gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel(
@@ -2286,7 +2287,24 @@ __global__ void gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel(
       // activation q8 sums (llama mul_mat_q ds-trick), so the weight path has
       // no requantization error at all.
       int8_t wq8[32];
-      if (wcol_valid) {
+      iu8_int32x4 packed_fragments[2]{};
+      if constexpr (WORD_PACKED_WEIGHTS) {
+        if (wcol_valid) {
+          static_assert(Q4_K_BLOCK_BYTES % 4 == 0 && Q4_K_QS_OFFSET % 4 == 0);
+          const uint8_t* qs = block_ptr + Q4_K_QS_OFFSET + (sub >> 1) * 32;
+          // Select the low or high nibble in all four bytes of each word.
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            uint32_t words[4];
+            __builtin_memcpy(words, __builtin_assume_aligned(qs + half * 16, 4), 8);
+            __builtin_memcpy(words + 2, __builtin_assume_aligned(qs + half * 16 + 8, 4), 8);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              packed_fragments[half][i] = (words[i] >> ((sub & 1) * 4)) & 0x0f0f0f0fu;
+            }
+          }
+        }
+      } else if (wcol_valid) {
         const uint8_t* qs = block_ptr + Q4_K_QS_OFFSET;
 #pragma unroll
         for (int l = 0; l < 32; ++l) {
@@ -2308,11 +2326,13 @@ __global__ void gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel(
         }
 #pragma unroll
         for (int khalf = 0; khalf < 2; ++khalf) {
-          signed char bbytes[16];
-#pragma unroll
-          for (int j = 0; j < 16; ++j) bbytes[j] = wq8[khalf * 16 + j];
           iu8_int32x4 b_frag;
-          {
+          if constexpr (WORD_PACKED_WEIGHTS) {
+            b_frag = packed_fragments[khalf];
+          } else {
+            signed char bbytes[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) bbytes[j] = wq8[khalf * 16 + j];
             int32_t words[4];
             memcpy(words, bbytes, 16);
             b_frag = (iu8_int32x4){words[0], words[1], words[2], words[3]};
@@ -2839,16 +2859,26 @@ static int launch_selected_dual_wmma_iu8_risk(
     if (const auto status = hipGetLastError(); status != hipSuccess) return status;
   }
   using index_t = q4_iu8_index_t<NARROW_INDEX>;
-  hipLaunchKernelGGL(
-      (gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<scalar_t, ACT_PLANES, TILE_ROWS, NARROW_INDEX, TOKEN_PACKED>),
-      grid, block, 0, stream,
-      x, packed, sorted_lanes, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
-      qweight_b, out, risk_count, risk_indices,
-      static_cast<index_t>(max_risks), risk_multiplier,
-      static_cast<index_t>(compact_rows), static_cast<index_t>(in_features),
-      static_cast<index_t>(out_features_a), static_cast<index_t>(out_features_b),
-      static_cast<index_t>(num_experts), static_cast<index_t>(wmma_total_rows));
-  return static_cast<int>(hipGetLastError());
+  const auto launch = [&](auto word_packed) {
+    hipLaunchKernelGGL(
+        (gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<
+            scalar_t, ACT_PLANES, TILE_ROWS, NARROW_INDEX, TOKEN_PACKED, decltype(word_packed)::value>),
+        grid, block, 0, stream,
+        x, packed, sorted_lanes, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
+        qweight_b, out, risk_count, risk_indices,
+        static_cast<index_t>(max_risks), risk_multiplier,
+        static_cast<index_t>(compact_rows), static_cast<index_t>(in_features),
+        static_cast<index_t>(out_features_a), static_cast<index_t>(out_features_b),
+        static_cast<index_t>(num_experts), static_cast<index_t>(wmma_total_rows));
+    return static_cast<int>(hipGetLastError());
+  };
+  if constexpr (TOKEN_PACKED) {
+    // Block and row strides preserve word alignment in both weight banks.
+    if (((reinterpret_cast<uintptr_t>(qweight_a) | reinterpret_cast<uintptr_t>(qweight_b)) & 3u) == 0) {
+      return launch(std::true_type{});
+    }
+  }
+  return launch(std::false_type{});
 }
 
 static int launch_selected_dual_sparse_exact_repair_bf16(
