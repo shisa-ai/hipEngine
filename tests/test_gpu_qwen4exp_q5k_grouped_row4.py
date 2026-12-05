@@ -167,8 +167,12 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
     selected = rng.integers(0, experts - 1, rows, dtype=np.int64)
     selected[:min(rows, 5)] = 0
     if x_rows == 39:
-        # Exercise empty buckets, each tail size, and multiple complete tiles.
+        # Exercise empty buckets, short tails, and multiple complete tiles.
         selected = np.repeat(np.arange(experts, dtype=np.int64), [0, 1, 2, 3, 4, 5, 8, 16])
+    if x_rows == 8203:
+        # The ping-pong wrapper admits this shape. Cover an empty bucket,
+        # single and multiple tiles, and a partial tile after a full tile.
+        selected = np.repeat(np.arange(experts, dtype=np.int64), [0, 1, 7, 8, 9, 15, 16, 8147])
     if sorted_rows:
         selected.sort()
     order = np.argsort(selected, kind="stable").astype(np.int64)

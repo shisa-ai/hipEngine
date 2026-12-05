@@ -2232,7 +2232,9 @@ __global__ void gguf_k_selected_grouped_k512_reuse_kernel(
   for (int base = begin; base < end; base += tile_rows) {
     auto& sums = buffers[buffer];
     float acc[tile_rows][cols] = {};
-    if constexpr (qtype == 6 && tile_rows == 4 && cols == 8 && coalesced && !mapped) {
+    if constexpr (!mapped && coalesced &&
+                  ((qtype == 6 && tile_rows == 4 && cols == 8) ||
+                   (qtype == 5 && tile_rows == 8 && cols == 4 && pingpong))) {
       const auto accumulate_row = [&](int r, int row) {
         const uint16_t* src = x + static_cast<int64_t>(row) * k + tid;
 #pragma unroll
@@ -2242,7 +2244,7 @@ __global__ void gguf_k_selected_grouped_k512_reuse_kernel(
           for (int c = 0; c < cols; ++c) acc[r][c] += act * val[c][i];
         }
       };
-      // The validated bucket bounds cover all four rows in a complete tile.
+      // The validated bucket bounds cover every row in a complete tile.
       if (end - base >= tile_rows) {
 #pragma unroll
         for (int r = 0; r < tile_rows; ++r) accumulate_row(r, base + r);
@@ -6700,7 +6702,7 @@ extern "C" int hipengine_gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_
     return static_cast<int>(hipErrorInvalidValue);
   }
   const dim3 grid(out_features / 4, experts);
-  gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true, false, true><<<grid, 128, 0, stream>>>(
+  gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true, true, true><<<grid, 128, 0, stream>>>(
       x, starts, nullptr, weights, output, rows, out_features);
   return static_cast<int>(hipGetLastError());
 }

@@ -21,6 +21,8 @@ Reusing those packed Q5_K words across adjacent subblocks then raised public 4K 
 
 Reusing packed Q4_K gate/up words across adjacent subblocks raised median public 4K prefill by 0.08% on code and 0.20% on English. All six timed prefill pairs improved with identical greedy outputs. In the English GPU trace, the 24 affected calls fell from 543.62 to 536.72 ms, with no change in decode dispatches. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q4-gate-pair.json).
 
+Specializing complete eight-row tiles and coalescing output stores for Q5_K expert down raised public 4K prefill from 543.77–544.31 to 546.64–547.24 tok/s on code and English prompts. All six timed prefill and full-request pairs improved with identical greedy outputs. The 16 affected calls fell from 460.62 to 420.67 ms in the English GPU trace, with unchanged decode compute dispatch counts. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q5-full-tile.json).
+
 In an earlier hipEngine-only test, scalar row bases for Q8 activation loads raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
 Batching two Q8 activation load steps raised public 4K prefill from 517.78–518.39 to 518.53–519.01 tok/s in a separate A/B. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
