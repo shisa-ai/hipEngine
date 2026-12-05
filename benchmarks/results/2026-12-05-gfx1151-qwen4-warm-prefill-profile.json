@@ -1,0 +1,1414 @@
+{
+  "schema": 1,
+  "status": "completed",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "Radeon 8060S (gfx1151)",
+  "host": {
+    "hostname": "gfx1151",
+    "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+    "kernel": "7.3.1-1-cachyos",
+    "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+    "cpu_governors": {
+      "powersave": 32
+    },
+    "gpu_clock_policies": {
+      "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.0.0",
+    "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+  },
+  "matched_peer": "2026-12-05-gfx1151-qwen4-peer-4k-post-repair-head.json",
+  "previous_hipengine_trace": "2026-12-05-gfx1151-qwen4-public-phase-refresh.json",
+  "code_llama_median_prefill_budget_ms": 3258.773,
+  "commands": {
+    "general_en-p4096": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; out=/tmp/qwen4-opt/prefill-profile-462909585; export HIPENGINE_COMPILER_VERSION_FILE=\"$out/compiler.txt\"; HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace --output-format csv -d \"$out/general_en-p4096\" -- \"$GPY\" -u /tmp/qwen4-opt/qwen4_cold_warm_phase_trace.py general_en-p4096 \"$out/general_en-p4096\"",
+    "code-p4096": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; out=/tmp/qwen4-opt/prefill-profile-462909585; export HIPENGINE_COMPILER_VERSION_FILE=\"$out/compiler.txt\" HIPENGINE_REQUIRE_CACHED_BUILD=1; rocprofv3 --kernel-trace --output-format csv -d \"$out/code-p4096\" -- \"$GPY\" -u /tmp/qwen4-opt/qwen4_current_prefill_trace.py code-p4096 \"$out/code-p4096\""
+  },
+  "harnesses_sha256": {
+    "qwen4_cold_warm_phase_trace.py": "c7aab051184b18217d8d9adf8eb075825bb581f354d5c6a11e23237559e2141c",
+    "qwen4_current_prefill_trace.py": "06539500515553a24585c41d9b5db6bf651651c57f7cf2632a7957f567c4d358"
+  },
+  "notes": [
+    "Warm is a second uncached request with the same loaded model, not a prefix cache hit.",
+    "Kernel sums are diagnostic, not unprofiled wall time. Family labels group kernel names and are not claims of identical workloads across engines.",
+    "The old pinned llama.cpp trace used one output token and client request bounds, versus the hipEngine request-owned prefill interval. Treat sums as attribution only."
+  ],
+  "hipengine": {
+    "code-p4096": {
+      "warm": {
+        "case": "code-p4096",
+        "arm": "warm",
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "46290958564414e395faa8f7424717a59328cfff",
+          "tracked_clean": true
+        },
+        "manifest": "6fd8329456241f3d02e0bc2b36d0ad9611cc88cc07f2dd7b25ed9a8c6daac4ab",
+        "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+        "prompt_token_ids_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.786548040807247,
+          "prefill_wall_ms": 8175.710924901068,
+          "decode_wall_ms": 3083.4653140045702,
+          "request_wall_ms": 11262.962786946446,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2656154142190306,
+            2656162317901231
+          ],
+          "decode": [
+            2656162317901231,
+            2656165401366545
+          ]
+        }
+      },
+      "cold": {
+        "case": "code-p4096",
+        "arm": "cold",
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "46290958564414e395faa8f7424717a59328cfff",
+          "tracked_clean": true
+        },
+        "manifest": "6fd8329456241f3d02e0bc2b36d0ad9611cc88cc07f2dd7b25ed9a8c6daac4ab",
+        "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+        "prompt_token_ids_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.7499479949474335,
+          "prefill_wall_ms": 8443.34359979257,
+          "decode_wall_ms": 3147.483720909804,
+          "request_wall_ms": 11594.577268697321,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2656142468771004,
+            2656150912114604
+          ],
+          "decode": [
+            2656150912114604,
+            2656154059598325
+          ]
+        }
+      },
+      "prompt_token_ids_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+      "trace_sha256": "e917eda1f63cc9b0e253a7044f15443ad06be5a90c1bebe2969ef4033ca46819",
+      "dispatches": 2376,
+      "kernel_ms": 8099.031525,
+      "families": [
+        {
+          "name": "dense_q8",
+          "calls": 330,
+          "sum_ms": 2731.247692,
+          "median_us": 3458.7925
+        },
+        {
+          "name": "expert_down",
+          "calls": 40,
+          "sum_ms": 1076.603067,
+          "median_us": 25330.5665
+        },
+        {
+          "name": "expert_gate_up",
+          "calls": 40,
+          "sum_ms": 1060.414879,
+          "median_us": 25335.676
+        },
+        {
+          "name": "gated_residual_up",
+          "calls": 80,
+          "sum_ms": 879.556087,
+          "median_us": 10918.454
+        },
+        {
+          "name": "other",
+          "calls": 1774,
+          "sum_ms": 673.884632,
+          "median_us": 17.6735
+        },
+        {
+          "name": "gdn_recurrence",
+          "calls": 30,
+          "sum_ms": 652.452201,
+          "median_us": 21899.787
+        },
+        {
+          "name": "attention_context",
+          "calls": 20,
+          "sum_ms": 618.886757,
+          "median_us": 30927.8325
+        },
+        {
+          "name": "dense_bf16_specialized",
+          "calls": 22,
+          "sum_ms": 284.409244,
+          "median_us": 8904.5545
+        },
+        {
+          "name": "expert_gate_up_exact_repair",
+          "calls": 40,
+          "sum_ms": 121.576966,
+          "median_us": 2234.895
+        }
+      ],
+      "kernels": [
+        {
+          "name": "q8_0_prefill_block_stage4_shared_scale_kernel",
+          "calls": 70,
+          "sum_ms": 1683.061013,
+          "median_us": 30298.6715
+        },
+        {
+          "name": "q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<true, true, 4, true, 256, true>",
+          "calls": 80,
+          "sum_ms": 879.556087,
+          "median_us": 10918.454
+        },
+        {
+          "name": "qwen4_exp_gdn_prefill_f32_kernel<true, true, true, true>",
+          "calls": 30,
+          "sum_ms": 652.452201,
+          "median_us": 21899.787
+        },
+        {
+          "name": "gguf_k_selected_grouped_k512_reuse_kernel<6, 4, false, 8, true, true>",
+          "calls": 24,
+          "sum_ms": 602.125655,
+          "median_us": 25182.008
+        },
+        {
+          "name": "gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, 3, 16, false, true>",
+          "calls": 24,
+          "sum_ms": 583.757775,
+          "median_us": 23972.6175
+        },
+        {
+          "name": "gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, true>",
+          "calls": 16,
+          "sum_ms": 476.657104,
+          "median_us": 29419.662
+        },
+        {
+          "name": "gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true, false>",
+          "calls": 16,
+          "sum_ms": 474.477412,
+          "median_us": 29937.294
+        },
+        {
+          "name": "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, false>",
+          "calls": 180,
+          "sum_ms": 470.341248,
+          "median_us": 1990.0155
+        },
+        {
+          "name": "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 4096, 2048, 2, false>",
+          "calls": 40,
+          "sum_ms": 455.807764,
+          "median_us": 11187.8805
+        },
+        {
+          "name": "qsa_sparse_attention_h256_wave_rows_f32_kernel<true, 4>",
+          "calls": 10,
+          "sum_ms": 310.270792,
+          "median_us": 30974.0595
+        },
+        {
+          "name": "qwen35_paged_full_attn_decode_context_tensor_batch_kernel<true, 2, false, int, 4>",
+          "calls": 10,
+          "sum_ms": 308.615965,
+          "median_us": 30908.4365
+        },
+        {
+          "name": "dense_gemv_bf16w_k2048_rowtile8_col2_kernel",
+          "calls": 22,
+          "sum_ms": 284.409244,
+          "median_us": 8904.5545
+        },
+        {
+          "name": "qwen35_router_logits_f32_token_tile_dense_exact_kernel<4>",
+          "calls": 40,
+          "sum_ms": 164.219329,
+          "median_us": 4018.804
+        },
+        {
+          "name": "dense_gemv_out_kernel<float, float, false>",
+          "calls": 180,
+          "sum_ms": 124.269179,
+          "median_us": 599.966
+        },
+        {
+          "name": "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 512, 2048, 1, false>",
+          "calls": 40,
+          "sum_ms": 122.037667,
+          "median_us": 3062.3885
+        },
+        {
+          "name": "grouped_rmsnorm_bf16_f32_kernel",
+          "calls": 82,
+          "sum_ms": 84.430239,
+          "median_us": 1044.7615
+        },
+        {
+          "name": "gguf_q5_k_sparse_exact_repair_wave32_kernel",
+          "calls": 16,
+          "sum_ms": 70.303683,
+          "median_us": 4435.5655
+        },
+        {
+          "name": "gguf_q4_k_sparse_exact_repair_wave32_kernel",
+          "calls": 24,
+          "sum_ms": 51.273283,
+          "median_us": 2143.523
+        },
+        {
+          "name": "qwen35_moe_group_scatter_gather_kernel",
+          "calls": 40,
+          "sum_ms": 37.63028,
+          "median_us": 931.509
+        },
+        {
+          "name": "qwen4_exp_linear_attn_conv_prefill_exact_kernel",
+          "calls": 30,
+          "sum_ms": 36.585597,
+          "median_us": 1219.91
+        },
+        {
+          "name": "gr_write_bf16_f32_kernel",
+          "calls": 40,
+          "sum_ms": 33.478234,
+          "median_us": 836.2095
+        },
+        {
+          "name": "gr_write_bf16_bf16_kernel",
+          "calls": 40,
+          "sum_ms": 31.696701,
+          "median_us": 790.865
+        },
+        {
+          "name": "weighted_lanes_sum_out_bf16_vec8_kernel",
+          "calls": 40,
+          "sum_ms": 27.052058,
+          "median_us": 672.7625
+        },
+        {
+          "name": "silu_mul_dual_out_kernel<unsigned short>",
+          "calls": 40,
+          "sum_ms": 17.65618,
+          "median_us": 440.467
+        },
+        {
+          "name": "qwen35_router_select_cast_bf16_kernel",
+          "calls": 40,
+          "sum_ms": 17.603242,
+          "median_us": 428.845
+        },
+        {
+          "name": "qsa_topk_expand_f32_i64_kernel",
+          "calls": 10,
+          "sum_ms": 17.096531,
+          "median_us": 1694.541
+        },
+        {
+          "name": "qsa_score_h4_d128_rows_f32_kernel",
+          "calls": 10,
+          "sum_ms": 11.93484,
+          "median_us": 1193.36
+        },
+        {
+          "name": "gguf_k_pack_token_iu8",
+          "calls": 40,
+          "sum_ms": 11.86832,
+          "median_us": 295.8955
+        },
+        {
+          "name": "qsa_split_norm_rope_rows_f32_kernel<false>",
+          "calls": 10,
+          "sum_ms": 11.79506,
+          "median_us": 1179.1935
+        },
+        {
+          "name": "qsa_gate_context_strided_f32_kernel",
+          "calls": 10,
+          "sum_ms": 11.351786,
+          "median_us": 1133.9085
+        },
+        {
+          "name": "shared_gate_combine_f32_shared_out_bf16_kernel",
+          "calls": 40,
+          "sum_ms": 10.213887,
+          "median_us": 255.0785
+        },
+        {
+          "name": "ple_dilated_depthwise_conv_f32_kernel",
+          "calls": 1,
+          "sum_ms": 4.376135,
+          "median_us": 4376.135
+        },
+        {
+          "name": "scaled_silu_f32_kernel",
+          "calls": 81,
+          "sum_ms": 2.536526,
+          "median_us": 18.355
+        },
+        {
+          "name": "grouped_rmsnorm_f32_kernel",
+          "calls": 2,
+          "sum_ms": 2.502457,
+          "median_us": 1251.2285
+        },
+        {
+          "name": "silu_mul_f32_kernel",
+          "calls": 40,
+          "sum_ms": 2.128516,
+          "median_us": 52.839
+        },
+        {
+          "name": "__amd_rocclr_copyBuffer",
+          "calls": 598,
+          "sum_ms": 2.080816,
+          "median_us": 2.525
+        },
+        {
+          "name": "q6_k_vocab_pack8_k2048_pair_dpp_kernel",
+          "calls": 1,
+          "sum_ms": 1.893875,
+          "median_us": 1893.875
+        },
+        {
+          "name": "ple_add_delta_bf16_f32_kernel",
+          "calls": 1,
+          "sum_ms": 1.889387,
+          "median_us": 1889.387
+        },
+        {
+          "name": "qsa_norm_rope_rows_f32_kernel<false>",
+          "calls": 10,
+          "sum_ms": 1.72556,
+          "median_us": 172.6445
+        },
+        {
+          "name": "qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel<float>",
+          "calls": 10,
+          "sum_ms": 1.477135,
+          "median_us": 147.557
+        },
+        {
+          "name": "ple_signed_sqrt_gate_f32_kernel",
+          "calls": 1,
+          "sum_ms": 1.369811,
+          "median_us": 1369.811
+        },
+        {
+          "name": "ple_repeat_gated_value_f32_kernel",
+          "calls": 1,
+          "sum_ms": 0.722877,
+          "median_us": 722.877
+        },
+        {
+          "name": "repeat_bf16_branches_kernel",
+          "calls": 1,
+          "sum_ms": 0.65567,
+          "median_us": 655.67
+        },
+        {
+          "name": "qwen35_moe_wmma_tile_map_kernel",
+          "calls": 40,
+          "sum_ms": 0.310382,
+          "median_us": 7.3335
+        },
+        {
+          "name": "qsa_pool_norm_rope_f32_kernel",
+          "calls": 10,
+          "sum_ms": 0.266058,
+          "median_us": 26.5295
+        },
+        {
+          "name": "qsa_scatter_index_keys_f32_kernel",
+          "calls": 10,
+          "sum_ms": 0.222054,
+          "median_us": 22.1815
+        },
+        {
+          "name": "weighted_lanes_inverse_kernel",
+          "calls": 40,
+          "sum_ms": 0.180259,
+          "median_us": 4.408
+        },
+        {
+          "name": "qwen35_moe_group_count_kernel",
+          "calls": 40,
+          "sum_ms": 0.165793,
+          "median_us": 4.028
+        },
+        {
+          "name": "__amd_rocclr_fillBufferUnAligned",
+          "calls": 120,
+          "sum_ms": 0.163747,
+          "median_us": 1.2425
+        },
+        {
+          "name": "gguf_iq4_nl_embedding_bf16_out_kernel",
+          "calls": 1,
+          "sum_ms": 0.141505,
+          "median_us": 141.505
+        },
+        {
+          "name": "qwen35_moe_group_prefix_kernel",
+          "calls": 40,
+          "sum_ms": 0.075745,
+          "median_us": 1.844
+        },
+        {
+          "name": "qwen35_linear_attn_conv_prefill_state_kernel",
+          "calls": 30,
+          "sum_ms": 0.068205,
+          "median_us": 2.2245
+        },
+        {
+          "name": "qwen4_exp_gr_down_k256_col2_dpp_decode_kernel",
+          "calls": 1,
+          "sum_ms": 0.020519,
+          "median_us": 20.519
+        },
+        {
+          "name": "qwen4_exp_gr_up_mean_k256_dpp_decode_kernel",
+          "calls": 1,
+          "sum_ms": 0.017633,
+          "median_us": 17.633
+        },
+        {
+          "name": "argmax_stage1_kernel",
+          "calls": 1,
+          "sum_ms": 0.01074,
+          "median_us": 10.74
+        },
+        {
+          "name": "argmax_stage2_kernel",
+          "calls": 1,
+          "sum_ms": 0.001764,
+          "median_us": 1.764
+        }
+      ],
+      "counterfactual": {
+        "wall_ms_without_dense_q8": 5444.463232901068,
+        "wall_ms_if_dense_q8_and_routed_experts_2x": 5680.7896229010685
+      }
+    },
+    "general_en-p4096": {
+      "warm": {
+        "case": "general_en-p4096",
+        "arm": "warm",
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "46290958564414e395faa8f7424717a59328cfff",
+          "tracked_clean": true
+        },
+        "manifest": "6fd8329456241f3d02e0bc2b36d0ad9611cc88cc07f2dd7b25ed9a8c6daac4ab",
+        "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.83371626958251,
+          "prefill_wall_ms": 8217.54231583327,
+          "decode_wall_ms": 3091.0719418898225,
+          "request_wall_ms": 11312.447973992676,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2656104743116055,
+            2656112960658371
+          ],
+          "decode": [
+            2656112960658371,
+            2656116051730313
+          ]
+        }
+      },
+      "cold": {
+        "case": "general_en-p4096",
+        "arm": "cold",
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "46290958564414e395faa8f7424717a59328cfff",
+          "tracked_clean": true
+        },
+        "manifest": "6fd8329456241f3d02e0bc2b36d0ad9611cc88cc07f2dd7b25ed9a8c6daac4ab",
+        "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.197611775249243,
+          "prefill_wall_ms": 8434.374194126576,
+          "decode_wall_ms": 3148.1093047186732,
+          "request_wall_ms": 11585.681110620499,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2656093069881320,
+            2656101504255514
+          ],
+          "decode": [
+            2656101504255514,
+            2656104652364819
+          ]
+        }
+      },
+      "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+      "trace_sha256": "a1e79ba1ebe4ae7fff851e4ee188de9ce111219f555111b2fb25c783402a8041",
+      "dispatches": 2376,
+      "kernel_ms": 8137.536213,
+      "families": [
+        {
+          "name": "dense_q8",
+          "calls": 330,
+          "sum_ms": 2744.90356,
+          "median_us": 3474.8225
+        },
+        {
+          "name": "expert_down",
+          "calls": 40,
+          "sum_ms": 1078.175656,
+          "median_us": 25483.113
+        },
+        {
+          "name": "expert_gate_up",
+          "calls": 40,
+          "sum_ms": 1063.823872,
+          "median_us": 25386.6915
+        },
+        {
+          "name": "gated_residual_up",
+          "calls": 80,
+          "sum_ms": 885.168423,
+          "median_us": 10990.6705
+        },
+        {
+          "name": "other",
+          "calls": 1774,
+          "sum_ms": 676.02392,
+          "median_us": 17.613
+        },
+        {
+          "name": "gdn_recurrence",
+          "calls": 30,
+          "sum_ms": 655.071754,
+          "median_us": 21984.947
+        },
+        {
+          "name": "attention_context",
+          "calls": 20,
+          "sum_ms": 623.593271,
+          "median_us": 31167.363
+        },
+        {
+          "name": "dense_bf16_specialized",
+          "calls": 22,
+          "sum_ms": 290.452667,
+          "median_us": 8714.818
+        },
+        {
+          "name": "expert_gate_up_exact_repair",
+          "calls": 40,
+          "sum_ms": 120.32309,
+          "median_us": 2226.059
+        }
+      ],
+      "kernels": [
+        {
+          "name": "q8_0_prefill_block_stage4_shared_scale_kernel",
+          "calls": 70,
+          "sum_ms": 1691.515558,
+          "median_us": 30353.735
+        },
+        {
+          "name": "q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<true, true, 4, true, 256, true>",
+          "calls": 80,
+          "sum_ms": 885.168423,
+          "median_us": 10990.6705
+        },
+        {
+          "name": "qwen4_exp_gdn_prefill_f32_kernel<true, true, true, true>",
+          "calls": 30,
+          "sum_ms": 655.071754,
+          "median_us": 21984.947
+        },
+        {
+          "name": "gguf_k_selected_grouped_k512_reuse_kernel<6, 4, false, 8, true, true>",
+          "calls": 24,
+          "sum_ms": 605.777829,
+          "median_us": 25293.517
+        },
+        {
+          "name": "gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, 3, 16, false, true>",
+          "calls": 24,
+          "sum_ms": 584.300429,
+          "median_us": 23962.8585
+        },
+        {
+          "name": "gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, true>",
+          "calls": 16,
+          "sum_ms": 479.523443,
+          "median_us": 29663.459
+        },
+        {
+          "name": "gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true, false>",
+          "calls": 16,
+          "sum_ms": 472.397827,
+          "median_us": 29766.132
+        },
+        {
+          "name": "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, false>",
+          "calls": 180,
+          "sum_ms": 472.118502,
+          "median_us": 1993.542
+        },
+        {
+          "name": "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 4096, 2048, 2, false>",
+          "calls": 40,
+          "sum_ms": 458.467794,
+          "median_us": 11238.615
+        },
+        {
+          "name": "qsa_sparse_attention_h256_wave_rows_f32_kernel<true, 4>",
+          "calls": 10,
+          "sum_ms": 313.516123,
+          "median_us": 31332.452
+        },
+        {
+          "name": "qwen35_paged_full_attn_decode_context_tensor_batch_kernel<true, 2, false, int, 4>",
+          "calls": 10,
+          "sum_ms": 310.077148,
+          "median_us": 31073.426
+        },
+        {
+          "name": "dense_gemv_bf16w_k2048_rowtile8_col2_kernel",
+          "calls": 22,
+          "sum_ms": 290.452667,
+          "median_us": 8714.818
+        },
+        {
+          "name": "qwen35_router_logits_f32_token_tile_dense_exact_kernel<4>",
+          "calls": 40,
+          "sum_ms": 165.073613,
+          "median_us": 4040.0835
+        },
+        {
+          "name": "dense_gemv_out_kernel<float, float, false>",
+          "calls": 180,
+          "sum_ms": 124.78057,
+          "median_us": 602.451
+        },
+        {
+          "name": "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 512, 2048, 1, false>",
+          "calls": 40,
+          "sum_ms": 122.801706,
+          "median_us": 3075.593
+        },
+        {
+          "name": "grouped_rmsnorm_bf16_f32_kernel",
+          "calls": 82,
+          "sum_ms": 84.522211,
+          "median_us": 1042.677
+        },
+        {
+          "name": "gguf_q5_k_sparse_exact_repair_wave32_kernel",
+          "calls": 16,
+          "sum_ms": 69.361071,
+          "median_us": 4363.029
+        },
+        {
+          "name": "gguf_q4_k_sparse_exact_repair_wave32_kernel",
+          "calls": 24,
+          "sum_ms": 50.962019,
+          "median_us": 2114.509
+        },
+        {
+          "name": "qwen35_moe_group_scatter_gather_kernel",
+          "calls": 40,
+          "sum_ms": 37.732662,
+          "median_us": 934.875
+        },
+        {
+          "name": "qwen4_exp_linear_attn_conv_prefill_exact_kernel",
+          "calls": 30,
+          "sum_ms": 36.329953,
+          "median_us": 1210.652
+        },
+        {
+          "name": "gr_write_bf16_f32_kernel",
+          "calls": 40,
+          "sum_ms": 33.759923,
+          "median_us": 844.7455
+        },
+        {
+          "name": "gr_write_bf16_bf16_kernel",
+          "calls": 40,
+          "sum_ms": 32.024395,
+          "median_us": 798.92
+        },
+        {
+          "name": "weighted_lanes_sum_out_bf16_vec8_kernel",
+          "calls": 40,
+          "sum_ms": 27.030816,
+          "median_us": 672.903
+        },
+        {
+          "name": "qwen35_router_select_cast_bf16_kernel",
+          "calls": 40,
+          "sum_ms": 17.714849,
+          "median_us": 431.7305
+        },
+        {
+          "name": "silu_mul_dual_out_kernel<unsigned short>",
+          "calls": 40,
+          "sum_ms": 17.664875,
+          "median_us": 441.789
+        },
+        {
+          "name": "qsa_topk_expand_f32_i64_kernel",
+          "calls": 10,
+          "sum_ms": 17.188985,
+          "median_us": 1692.9975
+        },
+        {
+          "name": "qsa_score_h4_d128_rows_f32_kernel",
+          "calls": 10,
+          "sum_ms": 12.014592,
+          "median_us": 1200.6535
+        },
+        {
+          "name": "gguf_k_pack_token_iu8",
+          "calls": 40,
+          "sum_ms": 11.869322,
+          "median_us": 297.0375
+        },
+        {
+          "name": "qsa_split_norm_rope_rows_f32_kernel<false>",
+          "calls": 10,
+          "sum_ms": 11.77434,
+          "median_us": 1179.3335
+        },
+        {
+          "name": "qsa_gate_context_strided_f32_kernel",
+          "calls": 10,
+          "sum_ms": 11.337722,
+          "median_us": 1132.0855
+        },
+        {
+          "name": "shared_gate_combine_f32_shared_out_bf16_kernel",
+          "calls": 40,
+          "sum_ms": 10.191571,
+          "median_us": 254.558
+        },
+        {
+          "name": "ple_dilated_depthwise_conv_f32_kernel",
+          "calls": 1,
+          "sum_ms": 4.354453,
+          "median_us": 4354.453
+        },
+        {
+          "name": "scaled_silu_f32_kernel",
+          "calls": 81,
+          "sum_ms": 2.531913,
+          "median_us": 18.194
+        },
+        {
+          "name": "grouped_rmsnorm_f32_kernel",
+          "calls": 2,
+          "sum_ms": 2.489233,
+          "median_us": 1244.6165
+        },
+        {
+          "name": "silu_mul_f32_kernel",
+          "calls": 40,
+          "sum_ms": 2.182334,
+          "median_us": 54.622
+        },
+        {
+          "name": "__amd_rocclr_copyBuffer",
+          "calls": 598,
+          "sum_ms": 2.066619,
+          "median_us": 2.605
+        },
+        {
+          "name": "q6_k_vocab_pack8_k2048_pair_dpp_kernel",
+          "calls": 1,
+          "sum_ms": 1.893153,
+          "median_us": 1893.153
+        },
+        {
+          "name": "ple_add_delta_bf16_f32_kernel",
+          "calls": 1,
+          "sum_ms": 1.890148,
+          "median_us": 1890.148
+        },
+        {
+          "name": "qsa_norm_rope_rows_f32_kernel<false>",
+          "calls": 10,
+          "sum_ms": 1.724396,
+          "median_us": 172.884
+        },
+        {
+          "name": "qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel<float>",
+          "calls": 10,
+          "sum_ms": 1.467798,
+          "median_us": 146.6555
+        },
+        {
+          "name": "ple_signed_sqrt_gate_f32_kernel",
+          "calls": 1,
+          "sum_ms": 1.373017,
+          "median_us": 1373.017
+        },
+        {
+          "name": "ple_repeat_gated_value_f32_kernel",
+          "calls": 1,
+          "sum_ms": 0.727325,
+          "median_us": 727.325
+        },
+        {
+          "name": "repeat_bf16_branches_kernel",
+          "calls": 1,
+          "sum_ms": 0.659999,
+          "median_us": 659.999
+        },
+        {
+          "name": "qwen35_moe_wmma_tile_map_kernel",
+          "calls": 40,
+          "sum_ms": 0.308941,
+          "median_us": 7.4135
+        },
+        {
+          "name": "qsa_pool_norm_rope_f32_kernel",
+          "calls": 10,
+          "sum_ms": 0.268181,
+          "median_us": 26.69
+        },
+        {
+          "name": "qsa_scatter_index_keys_f32_kernel",
+          "calls": 10,
+          "sum_ms": 0.233958,
+          "median_us": 23.424
+        },
+        {
+          "name": "weighted_lanes_inverse_kernel",
+          "calls": 40,
+          "sum_ms": 0.181943,
+          "median_us": 4.569
+        },
+        {
+          "name": "qwen35_moe_group_count_kernel",
+          "calls": 40,
+          "sum_ms": 0.167233,
+          "median_us": 4.168
+        },
+        {
+          "name": "__amd_rocclr_fillBufferUnAligned",
+          "calls": 120,
+          "sum_ms": 0.159499,
+          "median_us": 1.243
+        },
+        {
+          "name": "gguf_iq4_nl_embedding_bf16_out_kernel",
+          "calls": 1,
+          "sum_ms": 0.139061,
+          "median_us": 139.061
+        },
+        {
+          "name": "qwen35_moe_group_prefix_kernel",
+          "calls": 40,
+          "sum_ms": 0.075979,
+          "median_us": 1.8435
+        },
+        {
+          "name": "qwen35_linear_attn_conv_prefill_state_kernel",
+          "calls": 30,
+          "sum_ms": 0.067965,
+          "median_us": 2.244
+        },
+        {
+          "name": "qwen4_exp_gr_up_mean_k256_dpp_decode_kernel",
+          "calls": 1,
+          "sum_ms": 0.02156,
+          "median_us": 21.56
+        },
+        {
+          "name": "qwen4_exp_gr_down_k256_col2_dpp_decode_kernel",
+          "calls": 1,
+          "sum_ms": 0.01615,
+          "median_us": 16.15
+        },
+        {
+          "name": "argmax_stage1_kernel",
+          "calls": 1,
+          "sum_ms": 0.01094,
+          "median_us": 10.94
+        },
+        {
+          "name": "argmax_stage2_kernel",
+          "calls": 1,
+          "sum_ms": 0.001723,
+          "median_us": 1.723
+        }
+      ],
+      "counterfactual": {
+        "wall_ms_without_dense_q8": 5472.63875583327,
+        "wall_ms_if_dense_q8_and_routed_experts_2x": 5713.92922683327
+      }
+    }
+  },
+  "llama_profile": {
+    "source": {
+      "binary": "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+      "binary_sha256": "0161ac0812dcb2107c61b1a1a67d0f5395ea90ed4abf51d9ace8b8750c20295e",
+      "source": {
+        "path": "/tmp/llamacpp-qwen4-hip-59b716523",
+        "head": null,
+        "tracked_clean": null
+      },
+      "source_diff_sha256": null,
+      "command": [
+        "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+        "-m",
+        "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18815",
+        "--parallel",
+        "1",
+        "--no-webui",
+        "-ngl",
+        "999",
+        "-c",
+        "4240",
+        "-b",
+        "4096",
+        "-ub",
+        "512",
+        "-fa",
+        "auto",
+        "-ctk",
+        "bf16",
+        "-ctv",
+        "bf16",
+        "--spec-type",
+        "none",
+        "-fit",
+        "off"
+      ]
+    },
+    "command": [
+      "qwen4exp_llamacpp_exact_profile.py",
+      "--server-bin",
+      "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+      "--source-root",
+      "/tmp/llamacpp-qwen4-hip-59b716523",
+      "--model",
+      "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "--fixture",
+      "/tmp/qwen4-opt/strict-trace/fixture.json",
+      "--case-id",
+      "code-p512",
+      "--case-id",
+      "code-p4096",
+      "--engine-label",
+      "llama.cpp-HIP-59b716523",
+      "--trace-root",
+      "/tmp/qwen4-opt/llama-trace/trace",
+      "--output",
+      "/tmp/qwen4-opt/llama-trace/profile.json",
+      "--port",
+      "18815",
+      "--server-arg=-ngl",
+      "--server-arg=999",
+      "--server-arg=-c",
+      "--server-arg=4240",
+      "--server-arg=-b",
+      "--server-arg=4096",
+      "--server-arg=-ub",
+      "--server-arg=512",
+      "--server-arg=-fa",
+      "--server-arg=auto",
+      "--server-arg=-ctk",
+      "--server-arg=bf16",
+      "--server-arg=-ctv",
+      "--server-arg=bf16",
+      "--server-arg=--spec-type",
+      "--server-arg=none",
+      "--server-arg=-fit",
+      "--server-arg=off"
+    ],
+    "protocol": {
+      "prefill": "exact prompt, cache_prompt=false, n_predict=1",
+      "decode": "append the measured prefill root token, cache_prompt=true, profile evaluation of that one appended token",
+      "temperature": 0.0,
+      "top_k": 1,
+      "seed": 12345,
+      "request_selection": "client CLOCK_MONOTONIC bounds into shared trace"
+    },
+    "fixture_sha256": "a527b38d9be7d132b29b18df7530e4dbe0b52bdc48d965b6b9b70981f1ed565a",
+    "trace_sha256": "fe681193262f6262bde21a3bb5003acc1a83edefed67446112e7e169bc6b4b93",
+    "row": {
+      "range": "code-p4096:prefill",
+      "range_start_ns": 2604962191354103,
+      "range_end_ns": 2604965562420485,
+      "range_duration_ms": 3371.066382,
+      "kernel_ms": 3200.295767,
+      "kernel_dispatches": 25629,
+      "kernel_share_of_range": 0.9493422568265522,
+      "buckets": [
+        {
+          "bucket": "llama_mmq_q8_0",
+          "total_ms": 756.385136,
+          "dispatches": 3240,
+          "avg_dispatch_ms": 0.2334522024691358,
+          "share_of_total": 0.23634850997195347
+        },
+        {
+          "bucket": "other",
+          "total_ms": 490.545594,
+          "dispatches": 5946,
+          "avg_dispatch_ms": 0.08250009989909182,
+          "share_of_total": 0.15328133076270134
+        },
+        {
+          "bucket": "llama_mmq_q5_k",
+          "total_ms": 380.224542,
+          "dispatches": 368,
+          "avg_dispatch_ms": 1.0332188641304347,
+          "share_of_total": 0.11880918817588774
+        },
+        {
+          "bucket": "llama_mmq_q4_k",
+          "total_ms": 333.62308,
+          "dispatches": 384,
+          "avg_dispatch_ms": 0.8688101041666667,
+          "share_of_total": 0.10424757718963668
+        },
+        {
+          "bucket": "llama_copy_layout",
+          "total_ms": 291.031481,
+          "dispatches": 2223,
+          "avg_dispatch_ms": 0.13091834502923977,
+          "share_of_total": 0.09093893258272713
+        },
+        {
+          "bucket": "llama_mmq_q6_k",
+          "total_ms": 262.595911,
+          "dispatches": 184,
+          "avg_dispatch_ms": 1.4271516902173913,
+          "share_of_total": 0.08205363820049699
+        },
+        {
+          "bucket": "llama_rocblas_gemm",
+          "total_ms": 127.71529,
+          "dispatches": 496,
+          "avg_dispatch_ms": 0.25749050403225804,
+          "share_of_total": 0.039907339601839995
+        },
+        {
+          "bucket": "llama_flash_attn",
+          "total_ms": 122.611192,
+          "dispatches": 100,
+          "avg_dispatch_ms": 1.2261119200000001,
+          "share_of_total": 0.0383124563874099
+        },
+        {
+          "bucket": "llama_quantize_q8_1",
+          "total_ms": 113.051446,
+          "dispatches": 4668,
+          "avg_dispatch_ms": 0.02421839031705227,
+          "share_of_total": 0.03532531185577761
+        },
+        {
+          "bucket": "llama_gdn",
+          "total_ms": 100.552274,
+          "dispatches": 270,
+          "avg_dispatch_ms": 0.3724158296296296,
+          "share_of_total": 0.03141968159219829
+        },
+        {
+          "bucket": "llama_norm",
+          "total_ms": 76.006085,
+          "dispatches": 1640,
+          "avg_dispatch_ms": 0.0463451737804878,
+          "share_of_total": 0.023749706443929437
+        },
+        {
+          "bucket": "llama_moe_scheduler",
+          "total_ms": 39.18306,
+          "dispatches": 936,
+          "avg_dispatch_ms": 0.04186224358974359,
+          "share_of_total": 0.012243574610833774
+        },
+        {
+          "bucket": "llama_elementwise",
+          "total_ms": 34.775717,
+          "dispatches": 3367,
+          "avg_dispatch_ms": 0.010328398277398277,
+          "share_of_total": 0.010866407211043254
+        },
+        {
+          "bucket": "llama_linear_attn_conv",
+          "total_ms": 25.624774,
+          "dispatches": 270,
+          "avg_dispatch_ms": 0.09490657037037037,
+          "share_of_total": 0.008007001810342362
+        },
+        {
+          "bucket": "llama_topk_argsort",
+          "total_ms": 15.144233,
+          "dispatches": 270,
+          "avg_dispatch_ms": 0.05608975185185185,
+          "share_of_total": 0.0047321354345309175
+        },
+        {
+          "bucket": "llama_mmvq_q8_0",
+          "total_ms": 9.501235,
+          "dispatches": 411,
+          "avg_dispatch_ms": 0.0231173600973236,
+          "share_of_total": 0.0029688615339783374
+        },
+        {
+          "bucket": "llama_rope",
+          "total_ms": 6.672675,
+          "dispatches": 360,
+          "avg_dispatch_ms": 0.018535208333333334,
+          "share_of_total": 0.002085018225129565
+        },
+        {
+          "bucket": "llama_mmvf",
+          "total_ms": 4.883038,
+          "dispatches": 415,
+          "avg_dispatch_ms": 0.011766356626506025,
+          "share_of_total": 0.001525808348825654
+        },
+        {
+          "bucket": "llama_mmvq_moe_q5_k",
+          "total_ms": 3.606686,
+          "dispatches": 31,
+          "avg_dispatch_ms": 0.11634470967741935,
+          "share_of_total": 0.0011269852109266
+        },
+        {
+          "bucket": "llama_mmvq_moe_q4_k",
+          "total_ms": 2.539889,
+          "dispatches": 24,
+          "avg_dispatch_ms": 0.10582870833333334,
+          "share_of_total": 0.0007936419584059026
+        },
+        {
+          "bucket": "llama_mmvq_moe_q6_k",
+          "total_ms": 2.121541,
+          "dispatches": 23,
+          "avg_dispatch_ms": 0.09224091304347827,
+          "share_of_total": 0.0006629202906419993
+        },
+        {
+          "bucket": "llama_mmvq_q6_k",
+          "total_ms": 1.839372,
+          "dispatches": 2,
+          "avg_dispatch_ms": 0.919686,
+          "share_of_total": 0.0005747506274159941
+        },
+        {
+          "bucket": "llama_mmvq_q5_k",
+          "total_ms": 0.061516,
+          "dispatches": 1,
+          "avg_dispatch_ms": 0.061516,
+          "share_of_total": 1.9221973367063482e-05
+        }
+      ],
+      "top_kernels": [
+        {
+          "kernel": "void mul_mat_q<(ggml_type)8, 128, false, (ggml_prec)30, false, false>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, float*, float*, float const*, ggml_glu_op, float, float const*, float const*, HIP_vector_type<unsigned int, 3u>, int, int, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>)",
+          "total_ms": 578.184099,
+          "dispatches": 2368,
+          "avg_dispatch_ms": 0.24416558234797295,
+          "share_of_total": 0.18066583250272442
+        },
+        {
+          "kernel": "void mul_mat_q<(ggml_type)13, 16, false, (ggml_prec)30, false, false>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, float*, float*, float const*, ggml_glu_op, float, float const*, float const*, HIP_vector_type<unsigned int, 3u>, int, int, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>)",
+          "total_ms": 380.224542,
+          "dispatches": 368,
+          "avg_dispatch_ms": 1.0332188641304347,
+          "share_of_total": 0.11880918817588774
+        },
+        {
+          "kernel": "void mul_mat_q<(ggml_type)12, 16, false, (ggml_prec)30, false, false>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, float*, float*, float const*, ggml_glu_op, float, float const*, float const*, HIP_vector_type<unsigned int, 3u>, int, int, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>)",
+          "total_ms": 333.62308,
+          "dispatches": 384,
+          "avg_dispatch_ms": 0.8688101041666667,
+          "share_of_total": 0.10424757718963668
+        },
+        {
+          "kernel": "void mul_mat_q<(ggml_type)14, 16, false, (ggml_prec)30, false, false>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, float*, float*, float const*, ggml_glu_op, float, float const*, float const*, HIP_vector_type<unsigned int, 3u>, int, int, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>)",
+          "total_ms": 262.595911,
+          "dispatches": 184,
+          "avg_dispatch_ms": 1.4271516902173913,
+          "share_of_total": 0.08205363820049699
+        },
+        {
+          "kernel": "void concat_non_cont<unsigned int, 0>(char const*, char const*, char*, long, long, long, long, unsigned long, unsigned long, unsigned long, unsigned long, long, long, long, long, unsigned long, unsigned long, unsigned long, unsigned long, long, long, long, long, unsigned long, unsigned long, unsigned long, unsigned long)",
+          "total_ms": 236.161603,
+          "dispatches": 248,
+          "avg_dispatch_ms": 0.9522645282258065,
+          "share_of_total": 0.0737936803951658
+        },
+        {
+          "kernel": "void mul_mat_q<(ggml_type)8, 128, true, (ggml_prec)30, false, false>(char const*, char const*, int const*, int const*, ggml_cuda_mm_id_tile_spec const*, float*, float*, float const*, ggml_glu_op, float, float const*, float const*, HIP_vector_type<unsigned int, 3u>, int, int, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, int, int, int, HIP_vector_type<unsigned int, 3u>)",
+          "total_ms": 178.201037,
+          "dispatches": 872,
+          "avg_dispatch_ms": 0.20435898738532113,
+          "share_of_total": 0.05568267746922905
+        },
+        {
+          "kernel": "moe_weighted_reduction_f32(float const*, float const*, float const*, float*, long, int)",
+          "total_ms": 174.145991,
+          "dispatches": 352,
+          "avg_dispatch_ms": 0.4947329289772728,
+          "share_of_total": 0.05441559270730992
+        },
+        {
+          "kernel": "void flash_attn_ext_f16<256, 256, 8, 8, false, false, false, (ggml_type)1, (ggml_type)1>(HIP_vector_type<float, 2u> const*, char const*, char const*, __half const*, float const*, int const*, int const*, float*, HIP_vector_type<float, 2u>*, float, float, float, float, unsigned int, float, int, HIP_vector_type<unsigned int, 3u>, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, long, long, fattn_bias_indexed)",
+          "total_ms": 121.935723,
+          "dispatches": 80,
+          "avg_dispatch_ms": 1.5241965375,
+          "share_of_total": 0.03810139183301304
+        },
+        {
+          "kernel": "void dsv4_hc_post_f32<false, false>(float const*, float const*, float const*, float const*, float*, long, long, long, long, long, long, long, long, long, long, long, long, long, long, long, long, float, float)",
+          "total_ms": 114.43754,
+          "dispatches": 704,
+          "avg_dispatch_ms": 0.16255332386363636,
+          "share_of_total": 0.03575842619923698
+        },
+        {
+          "kernel": "void dsv4_hc_pre_f32<true>(float const*, float const*, float*, long, long, long, long, long, long, long, long, long, long, long, float)",
+          "total_ms": 102.70718,
+          "dispatches": 712,
+          "avg_dispatch_ms": 0.14425165730337078,
+          "share_of_total": 0.032093027481731505
+        },
+        {
+          "kernel": "void gated_delta_net_cuda<128, false, false, false, 4>(float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, long, long, long, long, long, long, long, long, long, long, long, long, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, float, long, int, gdn_replay_args)",
+          "total_ms": 100.552274,
+          "dispatches": 270,
+          "avg_dispatch_ms": 0.3724158296296296,
+          "share_of_total": 0.03141968159219829
+        },
+        {
+          "kernel": "void quantize_mmq_q8_1<float, (mmq_q8_1_ds_layout)0, false>(float const*, int const*, void*, long, long, long, long, long, int, int, int)",
+          "total_ms": 89.472673,
+          "dispatches": 3424,
+          "avg_dispatch_ms": 0.026131037675233646,
+          "share_of_total": 0.027957626267734896
+        },
+        {
+          "kernel": "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8",
+          "total_ms": 76.143061,
+          "dispatches": 312,
+          "avg_dispatch_ms": 0.24404827243589744,
+          "share_of_total": 0.023792507487949317
+        },
+        {
+          "kernel": "void rms_norm_f32<float, 512, 1, true, true, false, false, float>(float const*, float*, int, int, int, long, long, long, float, float const*, long, long, long, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, float const*, long, long, long, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, HIP_vector_type<unsigned int, 3u>, float)",
+          "total_ms": 57.237025,
+          "dispatches": 740,
+          "avg_dispatch_ms": 0.07734733108108109,
+          "share_of_total": 0.017884917259899
+        },
+        {
+          "kernel": "void mm_ids_helper<8>(int const*, int*, int*, ggml_cuda_mm_id_tile_spec*, int, int, int, HIP_vector_type<unsigned int, 3u>, int, int, bool, int)",
+          "total_ms": 39.18306,
+          "dispatches": 936,
+          "avg_dispatch_ms": 0.04186224358974359,
+          "share_of_total": 0.012243574610833774
+        },
+        {
+          "kernel": "void cpy_scalar<&(void cpy_1_scalar<float, float>(char const*, char*))>(char const*, char*, long, long, long, long, long, long, long, long, long, long, long, long, long, long, long)",
+          "total_ms": 38.864625,
+          "dispatches": 378,
+          "avg_dispatch_ms": 0.10281646825396824,
+          "share_of_total": 0.012144072869999831
+        },
+        {
+          "kernel": "void im2col_kernel<float>(float const*, float*, long, long, long, long, long, long, long, long, long, long, long, long, long, int, int, int, int, int, int)",
+          "total_ms": 31.307518,
+          "dispatches": 9,
+          "avg_dispatch_ms": 3.478613111111111,
+          "share_of_total": 0.009782695187997603
+        },
+        {
+          "kernel": "void unary_gated_op_kernel<&(op_silu(float)), float>(float const*, float const*, float*, long, long, long, long)",
+          "total_ms": 25.635412,
+          "dispatches": 663,
+          "avg_dispatch_ms": 0.03866577978883861,
+          "share_of_total": 0.008010325878108128
+        },
+        {
+          "kernel": "void ssm_conv_long_token_f32<true, 128ul, 4ul, 32l>(float const*, float const*, float const*, int, int, int, int, float*, int, int, int, long)",
+          "total_ms": 25.555842,
+          "dispatches": 240,
+          "avg_dispatch_ms": 0.106482675,
+          "share_of_total": 0.00798546255115551
+        },
+        {
+          "kernel": "Cijk_Alik_Bljk_HB_MT128x128x32_MI16x16x16x1_SN_1LDSB0_AMAS3_BL1_BS1_EPS1_GLVWA8_GLVWB8_GRVW8_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA128_LBSPPB128_LPA8_LPB8_LRVW16_MIAV1_MMFGLC_NLCA1_NLCB1_PGR1_PLR0_SIA1_SS1_SU0_SUS0_SVW4_TT4_64_TLDS1_UMLDSA1_UMLDSB1_USFGROn1_VAW2_VSn1_VW4_VWB2_WSGRA1_WSGRB1_WS32_WG32_4_1_WGM4",
+          "total_ms": 22.932881,
+          "dispatches": 8,
+          "avg_dispatch_ms": 2.866610125,
+          "share_of_total": 0.007165862991937645
+        }
+      ],
+      "response": {
+        "prompt_n": 4096,
+        "prompt_ms": 3349.571,
+        "predicted_n": 1,
+        "predicted_ms": 0.001,
+        "output_token_ids_sha256": "83583cd2c1d734da1ad43127ec4acab7806b29827eb555b0f77a35a7ea4987e7",
+        "stop_type": "limit",
+        "truncated": false
+      },
+      "prompt_tokens": 4096,
+      "prompt_token_ids_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+    }
+  }
+}
