@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: parallel sigmoid gates raised public 4K/128 prefill from 471.7–472.7 to 474.3–475.5 tok/s (+0.54–0.59%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-gr-parallel-gate.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: coalesced Q6_K expert-down writes raised public 4K/128 prefill from 470.6–471.6 to 472.3–472.9 tok/s (+0.27–0.35%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-q6-down-coalesced.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing raw Q8 weights across four row groups raised public 4K/128 prefill from 468.9–469.1 to 470.5–471.6 tok/s (+0.31–0.58%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-q8-block-stage.json).

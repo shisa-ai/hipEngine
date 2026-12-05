@@ -343,6 +343,8 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out"),
         KernelKey("hip_gfx1151", "gr_decode", "gguf_q8_0", "gr_down_k256_col2_dpp_decode"),
         KernelKey("hip_gfx1151", "gr_decode", "gguf_q8_0", "gr_up_mean_k256_dpp_decode"),
+        KernelKey("hip_gfx1151", "linear+gr_gated_mean", "gguf_q8_0",
+                  "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32_exact"),
         *(KernelKey("hip_gfx1151", "linear", quant, f"selected_grouped_k512_{tile}_gemv_bf16_bf16_out")
           for quant in ("gguf_q5_k", "gguf_q6_k") for tile in ("col4", "col4_dpp")),
         KernelKey("hip_gfx1151", "linear", "gguf_q6_k", "selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out"),

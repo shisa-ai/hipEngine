@@ -953,6 +953,9 @@ def test_qwen4_35b_strict_binds_exact_integer_and_wave_scale_prefill(monkeypatch
     assert rows["linear", "prefill_qwen4_35b_large_dense_q8_k2048_n8192"]["selected_variant"] == (
         "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out"
     )
+    gr_prefill = rows["linear+gr_gated_mean", "prefill_qwen4_35b_gr_up_k256_full_rows"]
+    assert gr_prefill["selected_variant"] == "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32_exact"
+    assert gr_prefill["strict_fallback_variant"] == "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact"
     stage = rows["linear", "prefill_qwen4_35b_dense_q8_k2048_complete_32_rows"]
     assert stage["selected_variant"] == "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out"
     assert stage["strict_fallback_variant"] == rows["linear", "prefill_qwen4_35b_dense_q8_complete_tiles"]["selected_variant"]

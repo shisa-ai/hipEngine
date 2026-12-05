@@ -216,6 +216,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
     GR_DOWN_K256_COL2_DPP_VARIANT,
     GR_UP_K256_DPP_VARIANT,
+    GR_UP_K256_PARALLEL_PREFILL_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
@@ -5633,11 +5634,12 @@ def _qwen4_exp_gr_k256_full_rows_key(
         or (low_rank, hidden, branches) != (256, 2048, 4)
     ):
         return key
-    candidate = KernelKey(
-        key.backend, key.layer, key.quant,
-        "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact",
-    )
-    return candidate if is_registered(candidate) else key
+    for variant in (GR_UP_K256_PARALLEL_PREFILL_VARIANT,
+                    "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact"):
+        candidate = KernelKey(key.backend, key.layer, key.quant, variant)
+        if is_registered(candidate):
+            return candidate
+    return key
 
 
 def _qwen4_exp_gr_k320_full_rows_key(

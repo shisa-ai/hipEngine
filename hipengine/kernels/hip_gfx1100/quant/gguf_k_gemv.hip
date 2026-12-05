@@ -1316,7 +1316,7 @@ void q8_0_iu8_wmma_prefill_f32_f32_kernel(
 // waves/CU, or with a body change that lowers the accumulator cost.
 // Evidence: benchmarks/results/2026-10-04-qwen4exp-gr-row-batch-width/
 template <bool WAVE_SCALE = false, bool WRITE_GATE = true, int ROW_BATCH = 4,
-          bool DPP_REDUCTION = false, int FULL_K = 0>
+          bool DPP_REDUCTION = false, int FULL_K = 0, bool PARALLEL_GATE = false>
 __launch_bounds__(128, 2)
 __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
     const float* __restrict__ x,
@@ -1443,7 +1443,36 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
     }
   }
   __syncthreads();
-  if (tid < ROW_BATCH * HIDDEN_TILE) {
+  if constexpr (PARALLEL_GATE) {
+    static_assert(FULL_K == 256 && ROW_BATCH == 4 && WRITE_GATE && DPP_REDUCTION);
+    constexpr int outputs = ROW_BATCH * BRANCHES * HIDDEN_TILE;
+    __shared__ float gates[outputs];
+    // One wave evaluates all gates. The final fold keeps the branch order.
+    if (tid < outputs) {
+      const int r = tid / (BRANCHES * HIDDEN_TILE);
+      const int b = (tid / HIDDEN_TILE) % BRANCHES;
+      const int c = tid % HIDDEN_TILE;
+      float total = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) total += wave_sums[w][r][b][c];
+      const float sigmoid_gate = 1.0f / (1.0f + expf(-total));
+      gates[tid] = sigmoid_gate;
+      gate[((row_base + r) * BRANCHES + b) * 2048 + hidden_base + c] = sigmoid_gate;
+    }
+    __syncthreads();
+    if (tid < ROW_BATCH * HIDDEN_TILE) {
+      const int r = tid / HIDDEN_TILE, c = tid % HIDDEN_TILE;
+      const int row = row_base + r;
+      float value = 0.0f;
+#pragma unroll
+      for (int b = 0; b < BRANCHES; ++b) {
+        const int slot = (r * BRANCHES + b) * HIDDEN_TILE + c;
+        const int index = (row * BRANCHES + b) * 2048 + hidden_base + c;
+        value += normalized[index] * gates[slot];
+      }
+      mixed[row * 2048 + hidden_base + c] = value / static_cast<float>(BRANCHES);
+    }
+  } else if (tid < ROW_BATCH * HIDDEN_TILE) {
     const int row_idx = tid / HIDDEN_TILE;
     const int col = tid - row_idx * HIDDEN_TILE;
     if constexpr (FULL_K != 0) {
@@ -6488,7 +6517,7 @@ HIPENGINE_GGUF_Q8_F32_ROWBATCH_EXPORT(32)
 #undef HIPENGINE_GGUF_Q8_F32_ROWBATCH_EXPORT
 
 template <bool WAVE_SCALE, bool WRITE_GATE = true, int ROW_BATCH = 4,
-          bool DPP_REDUCTION = false, int FULL_K = 0>
+          bool DPP_REDUCTION = false, int FULL_K = 0, bool PARALLEL_GATE = false>
 int launch_q8_gr_up_scale(
     const float* x,
     const uint8_t* qweight,
@@ -6513,7 +6542,7 @@ int launch_q8_gr_up_scale(
   }
   hipLaunchKernelGGL(
       (q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<WAVE_SCALE, WRITE_GATE,
-                                                                      ROW_BATCH, DPP_REDUCTION, FULL_K>),
+                                                                      ROW_BATCH, DPP_REDUCTION, FULL_K, PARALLEL_GATE>),
       dim3(
           static_cast<unsigned int>(hidden / 2),
           static_cast<unsigned int>((rows + ROW_BATCH - 1) / ROW_BATCH)),
@@ -6552,6 +6581,15 @@ Q8_GR_SCALE_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbat
 Q8_GR_FULL_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32, 320)
 Q8_GR_FULL_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32, 256)
 #undef Q8_GR_FULL_ENTRY
+
+extern "C" int hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32(
+    const float* x, const uint8_t* qweight, const float* normalized,
+    float* gate, float* mixed, int64_t rows, int64_t in_features, int64_t branches,
+    int64_t hidden, int64_t threads, hipStream_t stream) {
+  return launch_q8_gr_up_scale<true, true, 4, true, 256, true>(
+      x, qweight, normalized, gate, mixed, rows, in_features, branches, hidden, threads, stream);
+}
+
 // dead gate store removed. ``gate`` may be null.
 Q8_GR_SCALE_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_no_gate_f32, false, false, 4)
 // Widened row reuse, kept only as the measured record of a rejected lever: bit-identical

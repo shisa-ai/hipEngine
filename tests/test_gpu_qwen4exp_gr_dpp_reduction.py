@@ -80,6 +80,10 @@ def test_dpp_gate_and_mixed_match_parent_bits(rows, k, h):
             full = run(getattr(q8, full_name), 0)
             for got, want in zip(full, parent, strict=True):
                 np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+        if full_name == K256_FULL and rows % 4 == 0:
+            parallel = run(getattr(q8, K256_FULL.replace("full_rows_f32", "full_rows_parallel_f32")), 0)
+            for got, want in zip(parallel, parent, strict=True):
+                np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
         unscaled = run(q8.gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_f32, 0)
         for got, want in zip(actual, unscaled, strict=True):
             np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
@@ -105,7 +109,7 @@ def test_dpp_gate_and_mixed_match_parent_bits(rows, k, h):
             count = min(rows, 8)
             logits = linear(x[:count], dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0))
             gate = _sigmoid(logits).reshape(count, 4, h)
-            got_rows = (v[:count] for v in (full if (rows, k, h) == (260, 256, 2048) else actual))
+            got_rows = (v[:count] for v in (parallel if (rows, k, h) == (260, 256, 2048) else actual))
             for got, want in zip(got_rows, (gate, (normalized[:count] * gate).mean(axis=1)), strict=True):
                 np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
                 def log_softmax(a):

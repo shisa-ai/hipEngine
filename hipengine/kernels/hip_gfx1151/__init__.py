@@ -2009,11 +2009,13 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         DOWN_K512_DECODE_BLOCK_VARIANT,
         GR_DOWN_K256_COL2_DPP_VARIANT,
         GR_UP_K256_DPP_VARIANT,
+        GR_UP_K256_PARALLEL_PREFILL_VARIANT,
         Q5_GATE_DECODE_BLOCK_VARIANT,
         Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
         Q6_GROUPED_K512_COL8_DPP_VARIANT,
         qwen4_exp_gr_down_k256_col2_dpp_decode,
         qwen4_exp_gr_up_mean_k256_dpp_decode,
+        gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32,
         gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out,
         gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out,
         gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out,
@@ -2081,6 +2083,13 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         key = KernelKey(_capability("BACKEND"), "gr_decode", "gguf_q8_0", variant)
         if replace or not is_registered(key):
             register(key, launch, replace=replace)
+
+    gr_prefill_key = KernelKey(_capability("BACKEND"), "linear+gr_gated_mean", "gguf_q8_0",
+                               GR_UP_K256_PARALLEL_PREFILL_VARIANT)
+    if replace or not is_registered(gr_prefill_key):
+        register(gr_prefill_key,
+                 gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32,
+                 replace=replace)
 
     for quant, shuffle, dpp in (
         ("gguf_q5_k", gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,

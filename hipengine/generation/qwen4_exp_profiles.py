@@ -19,6 +19,7 @@ from hipengine.execution_profiles import (
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import DENSE_BF16_K2048_ROWTILE8_VARIANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
+    GR_UP_K256_PARALLEL_PREFILL_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
@@ -672,6 +673,10 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         _selection("gdn_recurrence_norm_gate", _QWEN4_GDN_NARROW_SCOPE, _GDN_PRESCALE_VARIANT,
                    _GDN_NARROW_VARIANT, "f32_state",
                    evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-gdn-prescale.json"),
+        _selection("linear+gr_gated_mean", "prefill_qwen4_35b_gr_up_k256_full_rows",
+                   GR_UP_K256_PARALLEL_PREFILL_VARIANT,
+                   "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact", "gguf_q8_0",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-gr-parallel-gate.json"),
         _selection("linear", _Q8_CHECKED_SCOPE, _Q8_CHECKED_VARIANT,
                    "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out", "gguf_q8_0",
                    evidence=_QWEN4_35B_Q8_SCHEDULE_EVIDENCE),

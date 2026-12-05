@@ -337,6 +337,7 @@ def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
     _dpp: bool = False,
     _k320_full_rows: bool = False,
     _k256_full_rows: bool = False,
+    _parallel_gate: bool = False,
 ) -> None:
     """Launch exact raw-Q8 GR up, sigmoid gate, and branch mean.
 
@@ -375,8 +376,10 @@ def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
         raise ValueError("K256 full-row requires DPP, K256, H2048, and complete row groups through 4096")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
+    if _parallel_gate and not _k256_full_rows:
+        raise ValueError("parallel gate requires the K256 full-row kernel")
     if _k256_full_rows:
-        tail = "wave_scale_dpp_k256_full_rows_f32"
+        tail = "wave_scale_dpp_k256_full_rows_parallel_f32" if _parallel_gate else "wave_scale_dpp_k256_full_rows_f32"
     elif _dpp:
         tail = "wave_scale_dpp_k320_full_rows_f32" if _k320_full_rows else "wave_scale_dpp_f32"
     elif _no_gate:
@@ -436,6 +439,18 @@ def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_
     """Launch the complete-row rank-256 DPP sibling with ordered parent arithmetic."""
     gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
         *args, **kwargs, _wave_scale=True, _dpp=True, _k256_full_rows=True
+    )
+
+
+GR_UP_K256_PARALLEL_PREFILL_VARIANT = "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32_exact"
+
+
+def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32(
+    *args, **kwargs
+):
+    """Evaluate the rank-256 sigmoid gates in parallel before the ordered branch fold."""
+    gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
+        *args, **kwargs, _wave_scale=True, _dpp=True, _k256_full_rows=True, _parallel_gate=True
     )
 
 

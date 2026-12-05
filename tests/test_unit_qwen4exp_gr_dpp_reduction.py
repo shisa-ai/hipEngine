@@ -83,6 +83,9 @@ def test_k256_route_scope_and_missing_registration(monkeypatch, rows, k, branche
     shape = dict(rows=rows, branches=branches, low_rank=k, hidden=hidden)
     monkeypatch.setattr(runner, "is_registered", lambda key: True)
     want = DPP.replace("dpp_f32", "dpp_k256_full_rows_f32") if selected else DPP
+    parallel = want.replace("full_rows_f32", "full_rows_parallel_f32")
+    assert runner._qwen4_exp_gr_k256_full_rows_key(base, **shape).variant == parallel
+    monkeypatch.setattr(runner, "is_registered", lambda key: key.variant != parallel)
     assert runner._qwen4_exp_gr_k256_full_rows_key(base, **shape).variant == want
     monkeypatch.setattr(runner, "is_registered", lambda key: False)
     assert runner._qwen4_exp_gr_k256_full_rows_key(base, **shape) == base
