@@ -2027,6 +2027,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q6_k_selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out,
         gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out,
         Q8_BLOCK_STAGE_PREFILL_VARIANT,
+        Q8_FIXED_DECODE_VARIANT,
         Q8_FIXED_PREFILL_VARIANT,
         Q8_GROUP4_PREFILL_VARIANT,
         gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out,
@@ -2034,6 +2035,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out,
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out,
         gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
+        gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out,
     )
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
         Q4_GATE_DECODE_NATIVE_VARIANT,
@@ -2070,6 +2072,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     for variant, launch in (
         ("head_pairrows_f32", gguf_q8_0_head_pairrows_f32),
         ("head_fourrows_f32", gguf_q8_0_head_fourrows_f32),
+        (Q8_FIXED_DECODE_VARIANT, gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out),
         ("coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
          gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out),
         (Q8_FIXED_PREFILL_VARIANT,

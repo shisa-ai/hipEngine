@@ -34,6 +34,8 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q8_BLOCK_STAGE_PREFILL_VARIANT,
+    Q8_FIXED_DECODE_THREADS,
+    Q8_FIXED_DECODE_VARIANT,
     Q8_FIXED_PREFILL_VARIANT,
     Q8_GROUP4_PREFILL_VARIANT,
     gguf_q8_0_dual_gemv_bf16_bf16_out,
@@ -5783,8 +5785,17 @@ def _launch_gguf_linear_impl(
         _wmma_scope,
         _weight_layer_index(weight) if not _wmma_scope.is_empty else None,
     )
+    fixed_q8_decode = False
+    if rows == 1 and registered_variant is None and activation_dtype == output_dtype == "f32":
+        fixed_threads = Q8_FIXED_DECODE_THREADS.get((in_features, out_features))
+        if fixed_threads is not None:
+            effective_threads = threads or _pack8_gemv_decode_threads(
+                rows=rows, out_features=out_features, variant="pack8_gemv_f32_f32_out",
+            ) or 128
+            fixed_q8_decode = effective_threads == fixed_threads
     cache_key = (
         generation(),
+        fixed_q8_decode,
         _dense_wide_key,
         _staged_f32_key,
         _wmma_scope_key,
@@ -6070,6 +6081,12 @@ def _launch_gguf_linear_impl(
         # Off unless explicitly bound, and it never claims a dispatch the exact
         # chain would otherwise own. See the docstring for the gate it owes.
         dispatch = _raw_k_staged_f32_dispatch(dispatch, weight=weight)
+        if fixed_q8_decode and dispatch.abi == "raw" and (
+            dispatch.key.layer, dispatch.key.quant, dispatch.key.variant
+        ) == ("linear", "gguf_q8_0", "pack8_gemv_f32_f32_out"):
+            candidate = replace(dispatch.key, variant=Q8_FIXED_DECODE_VARIANT)
+            if is_registered(candidate):
+                dispatch = GGUFLinearDispatch(candidate, dispatch.abi)
         _ensure_linear_kernel_registered(dispatch.key)
         fn = resolve(
             backend=dispatch.key.backend,

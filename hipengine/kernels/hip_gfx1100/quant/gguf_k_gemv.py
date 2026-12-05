@@ -2108,6 +2108,30 @@ def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows
     )
 
 
+Q8_FIXED_DECODE_VARIANT = "pack8_gemv_fixed_dpp_f32_f32_out"
+Q8_FIXED_DECODE_THREADS = {
+    (2048, 8192): 128,
+    (2048, 4096): 128,
+    (4096, 2048): 128,
+    (2048, 512): 256,
+    (512, 2048): 128,
+}
+
+
+def gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    if rows != 1 or threads != Q8_FIXED_DECODE_THREADS.get((in_features, out_features)):
+        raise ValueError("fixed Q8 decode requires one row and a supported (K, N, threads) tuple")
+    _launch(
+        "gguf_q8_0", _symbol("gguf_q8_0", Q8_FIXED_DECODE_VARIANT),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
 Q8_FIXED_PREFILL_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out"
 
 

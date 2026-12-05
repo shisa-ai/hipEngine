@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: fixed-size Q8 projections raised 4K/128 public decode from 41.67 to 42.89 tok/s (+2.91%) on English and from 41.64 to 42.91 tok/s (+3.06%) on the mixed-language rerun, with identical outputs. [Initial brackets, rerun, and GPU traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-decode.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: same-host 4K/128 refresh measured 479.0–480.3 prefill tok/s on hipEngine, up 4.27–4.44% from the prior matched run. llama.cpp HIP remained 2.61–2.68× faster at prefill; its decode medians led by less than 1% on every prompt. [Matched timings and GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: two-column BF16 projections raised public 4K/128 prefill from 474.0–474.7 to 478.8–479.9 tok/s (+1.01–1.10%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-bf16-coltile.json).

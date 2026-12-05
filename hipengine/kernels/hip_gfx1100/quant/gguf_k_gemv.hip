@@ -6086,7 +6086,97 @@ static int launch_q8_0_iu8_wmma_prefill_f32_f32(
   return static_cast<int>(hipGetLastError());
 }
 
+// Same per-thread FMA order, wave reduction tree, and ordered wave sum as
+// raw pack8. Fixed K folds row strides; the pipeline overlaps adjacent loads
+// without regrouping any products.
+template <int K, int Threads, bool WaveScale, bool Pipeline = false>
+__global__ __launch_bounds__(Threads, 2) void gguf_q8_0_pack8_fixed_dpp_decode_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y) {
+  constexpr int Cols = 8, Waves = Threads / 32;
+  constexpr int RowBytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const int col = blockIdx.x * Cols;
+  const uint8_t* base = w + col * RowBytes;
+  float acc[1][Cols] = {};
+  const auto load = [&](int k, float (&weights)[Cols]) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+      if constexpr (WaveScale) weights[c] = q8_0_weight_wave_scale(base + c * RowBytes, k);
+      else weights[c] = q8_0_weight(base + c * RowBytes, k);
+    }
+  };
+  const auto add = [&](float v, const float (&weights)[Cols]) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) acc[0][c] += v * weights[c];
+  };
+  if constexpr (Pipeline) {
+    static_assert(K % (2 * Threads) == 0);
+    float wa[Cols], wb[Cols];
+    load(tid, wa);
+    float xa = x[tid];
+#pragma unroll 1
+    for (int p = 0; p < K / (2 * Threads) - 1; ++p) {
+      const int i = tid + 2 * p * Threads;
+      load(i + Threads, wb);
+      const float xb = x[i + Threads];
+      add(xa, wa);
+      load(i + 2 * Threads, wa);
+      xa = x[i + 2 * Threads];
+      add(xb, wb);
+    }
+    load(tid + K - Threads, wb);
+    const float xb = x[tid + K - Threads];
+    add(xa, wa);
+    add(xb, wb);
+  } else {
+#pragma unroll 1
+    for (int i = tid; i < K; i += Threads) {
+      float weights[Cols];
+      load(i, weights);
+      add(x[i], weights);
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<1, Cols>(acc);
+  __shared__ float sums[Waves][Cols];
+  if (lane == 0) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) sums[wave][c] = acc[0][c];
+  }
+  __syncthreads();
+  if (tid == 0) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+      float v = 0.0f;
+#pragma unroll
+      for (int g = 0; g < Waves; ++g) v += sums[g][c];
+      y[col + c] = v;
+    }
+  }
+}
+
 }  // namespace
+
+extern "C" int hipengine_gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out(
+    const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,
+    int64_t n, int64_t threads, hipStream_t stream) {
+  if (!x || !w || !y || rows != 1) return hipErrorInvalidValue;
+  if (k == 2048 && threads == 128 && (n == 8192 || n == 4096)) {
+    hipLaunchKernelGGL((gguf_q8_0_pack8_fixed_dpp_decode_kernel<2048, 128, true, true>),
+                       dim3(n / 8), dim3(128), 0, stream, x, w, y);
+  } else if (k == 4096 && n == 2048 && threads == 128) {
+    hipLaunchKernelGGL((gguf_q8_0_pack8_fixed_dpp_decode_kernel<4096, 128, false>),
+                       dim3(256), dim3(128), 0, stream, x, w, y);
+  } else if (k == 2048 && n == 512 && threads == 256) {
+    hipLaunchKernelGGL((gguf_q8_0_pack8_fixed_dpp_decode_kernel<2048, 256, true, true>),
+                       dim3(64), dim3(256), 0, stream, x, w, y);
+  } else if (k == 512 && n == 2048 && threads == 128) {
+    hipLaunchKernelGGL((gguf_q8_0_pack8_fixed_dpp_decode_kernel<512, 128, true>),
+                       dim3(256), dim3(128), 0, stream, x, w, y);
+  } else {
+    return hipErrorInvalidValue;
+  }
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32(
     const void* x,

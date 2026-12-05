@@ -280,6 +280,43 @@ def test_q6_k_vocab_pack8_matches_scalar_f32(in_features, out_features):
     np.testing.assert_allclose(host[1:2], gguf_q6_k_gemv(x, weight), rtol=1e-5, atol=1e-4)
 
 
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("k,n,threads", [
+    (2048, 8192, 128), (2048, 4096, 128), (4096, 2048, 128),
+    (2048, 512, 256), (512, 2048, 128),
+])
+def test_q8_fixed_decode_matches_pack8_and_cpu(k, n, threads):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out
+
+    rng = np.random.default_rng(551)
+    x = rng.normal(0, 0.2, (1, k)).astype(np.float32)
+    weight = np.empty((n, k // 32, 34), dtype=np.uint8)
+    scales = rng.uniform(0.001, 0.02, (n, k // 32)).astype(np.float16)
+    weight[:, :, :2] = scales.view(np.uint8).reshape(n, k // 32, 2)
+    weight[:, :, 2:] = rng.integers(-128, 128, (n, k // 32, 32), dtype=np.int8).view(np.uint8)
+    weight = weight.reshape(n, -1)
+    host = np.empty((2, n), dtype=np.float32)
+    rt = get_hip_runtime()
+    library = build_gguf_k_gemv(load=True)
+    buffers = []
+    try:
+        for size in (x.nbytes, weight.nbytes, host[0].nbytes):
+            buffers.append(malloc(size, runtime=rt))
+        dx, dw, dy = buffers
+        copy_host_array_to_device(dx, x, runtime=rt)
+        copy_host_array_to_device(dw, weight, runtime=rt)
+        for fn, dst in zip((gguf_q8_0_pack8_gemv_f32_f32_out, gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out), host, strict=True):
+            fn(dx.ptr, dw.ptr, dy.ptr, 1, k, n, threads=threads, runtime=rt, library=library)
+            copy_device_to_host(host_array_ptr(dst), dy, runtime=rt)
+    finally:
+        for buf in reversed(buffers):
+            free(buf, runtime=rt)
+    np.testing.assert_array_equal(host[0].view(np.uint32), host[1].view(np.uint32))
+    np.testing.assert_allclose(host[1:2], gguf_q8_0_gemv(x, weight), rtol=1e-5, atol=1e-4)
+
+
 def test_gguf_k_wrapper_validates_kernel_contract() -> None:
     with pytest.raises(ValueError, match="divisible"):
         gguf_q8_0_gemv_f32_f32_out(1, 2, 3, rows=1, in_features=31, out_features=1)

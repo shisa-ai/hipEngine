@@ -83,6 +83,38 @@ def test_dense_f16_manifest_scope_partitions_the_cache(monkeypatch):
         gl.clear_gguf_linear_dispatch_cache()
 
 
+@pytest.mark.parametrize("k,n,parent_threads", [
+    (2048, 8192, 128), (2048, 4096, 128), (4096, 2048, 128),
+    (2048, 512, 256), (512, 2048, 128),
+])
+def test_q8_fixed_decode_preserves_thread_override_after_cache_warmup(monkeypatch, k, n, parent_threads):
+    weight = _fake_weight(layout=LAYOUT_RAW_GGUF, quant_key="gguf_q8_0")
+    parent, fixed = "pack8_gemv_f32_f32_out", "pack8_gemv_fixed_dpp_f32_f32_out"
+    keys = [KernelKey("hip_gfx1151", "linear", "gguf_q8_0", v) for v in (parent, fixed)]
+    saved = {key: _KERNELS.get(key) for key in keys}
+    fired = []
+    for key in keys:
+        register(key, lambda *a, _v=key.variant, **kw: fired.append((_v, kw.get("threads", 128))), replace=True)
+    gl.clear_gguf_linear_dispatch_cache()
+    try:
+        monkeypatch.setenv("HIPENGINE_GGUF_PACK8_GEMV_WIDE", "1")
+        other_threads = 128 if parent_threads == 256 else 256
+        for threads in (0, other_threads, parent_threads):
+            launch_gguf_linear(weight, 1, 2, 1, k, n, activation_dtype="f32", output_dtype="f32",
+                               backend="hip_gfx1151", threads=threads)
+        monkeypatch.setenv("HIPENGINE_GGUF_PACK8_GEMV_WIDE", "0")
+        launch_gguf_linear(weight, 1, 2, 1, k, n, activation_dtype="f32", output_dtype="f32", backend="hip_gfx1151")
+        assert fired == [(fixed, parent_threads), (parent, other_threads), (fixed, parent_threads),
+                         (fixed if parent_threads == 128 else parent, 128)]
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                _KERNELS.pop(key, None)
+            else:
+                register(key, value, replace=True)
+        gl.clear_gguf_linear_dispatch_cache()
+
+
 def test_exact_dense_rowtile_respects_threads_after_cache_warmup():
     from hipengine.loading.qwen35_gguf_materialize import LAYOUT_DENSE_BF16
 
