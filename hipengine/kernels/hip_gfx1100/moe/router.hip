@@ -319,7 +319,7 @@ __device__ inline float router_dpp_add_row_shl1_f32(float value) {
   return result;
 }
 
-template <int TOKENS_PER_BLOCK>
+template <int TOKENS_PER_BLOCK, bool FIXED = false>
 __global__ void qwen35_router_logits_f32_token_tile4_dpp_exact_kernel(
     const float* __restrict__ hidden,
     const float* __restrict__ weight,
@@ -332,35 +332,57 @@ __global__ void qwen35_router_logits_f32_token_tile4_dpp_exact_kernel(
   const int64_t token_base = static_cast<int64_t>(blockIdx.y) * TOKENS_PER_BLOCK;
   if (expert >= num_experts) return;
   float acc[TOKENS_PER_BLOCK] = {};
-  const int64_t weight_row = expert * hidden_size;
-  const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
-  const int64_t main_end = (hidden_size / vec_stride) * vec_stride;
-  for (int64_t k_base = static_cast<int64_t>(threadIdx.x) * 8;
-       k_base < main_end;
-       k_base += vec_stride) {
-    const float* w_ptr = weight + weight_row + k_base;
+  if constexpr (FIXED) {
+    constexpr int k = 2048;
+    const int offset = threadIdx.x * 8;
+    const auto* w = reinterpret_cast<const float4*>(weight + static_cast<int>(expert) * k + offset);
+    const float4 w0 = w[0], w1 = w[1];
 #pragma unroll
     for (int t = 0; t < TOKENS_PER_BLOCK; ++t) {
-      const int64_t token = token_base + t;
+      const int token = static_cast<int>(token_base) + t;
       if (token < tokens) {
-        const float* x_ptr = hidden + token * hidden_size + k_base;
-        acc[t] = fmaf(x_ptr[0], w_ptr[0], acc[t]);
-        acc[t] = fmaf(x_ptr[1], w_ptr[1], acc[t]);
-        acc[t] = fmaf(x_ptr[2], w_ptr[2], acc[t]);
-        acc[t] = fmaf(x_ptr[3], w_ptr[3], acc[t]);
-        acc[t] = fmaf(x_ptr[4], w_ptr[4], acc[t]);
-        acc[t] = fmaf(x_ptr[5], w_ptr[5], acc[t]);
-        acc[t] = fmaf(x_ptr[6], w_ptr[6], acc[t]);
-        acc[t] = fmaf(x_ptr[7], w_ptr[7], acc[t]);
+        const auto* x = reinterpret_cast<const float4*>(hidden + token * k + offset);
+        const float4 x0 = x[0], x1 = x[1];
+        acc[t] = fmaf(x0.x, w0.x, acc[t]);
+        acc[t] = fmaf(x0.y, w0.y, acc[t]);
+        acc[t] = fmaf(x0.z, w0.z, acc[t]);
+        acc[t] = fmaf(x0.w, w0.w, acc[t]);
+        acc[t] = fmaf(x1.x, w1.x, acc[t]);
+        acc[t] = fmaf(x1.y, w1.y, acc[t]);
+        acc[t] = fmaf(x1.z, w1.z, acc[t]);
+        acc[t] = fmaf(x1.w, w1.w, acc[t]);
       }
     }
-  }
-  for (int64_t k = main_end + threadIdx.x; k < hidden_size; k += blockDim.x) {
-    const float w = weight[weight_row + k];
+  } else {
+    const int64_t weight_row = expert * hidden_size;
+    const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
+    const int64_t main_end = (hidden_size / vec_stride) * vec_stride;
+    for (int64_t k_base = static_cast<int64_t>(threadIdx.x) * 8;
+         k_base < main_end; k_base += vec_stride) {
+      const float* w_ptr = weight + weight_row + k_base;
 #pragma unroll
-    for (int t = 0; t < TOKENS_PER_BLOCK; ++t) {
-      const int64_t token = token_base + t;
-      if (token < tokens) acc[t] = fmaf(hidden[token * hidden_size + k], w, acc[t]);
+      for (int t = 0; t < TOKENS_PER_BLOCK; ++t) {
+        const int64_t token = token_base + t;
+        if (token < tokens) {
+          const float* x_ptr = hidden + token * hidden_size + k_base;
+          acc[t] = fmaf(x_ptr[0], w_ptr[0], acc[t]);
+          acc[t] = fmaf(x_ptr[1], w_ptr[1], acc[t]);
+          acc[t] = fmaf(x_ptr[2], w_ptr[2], acc[t]);
+          acc[t] = fmaf(x_ptr[3], w_ptr[3], acc[t]);
+          acc[t] = fmaf(x_ptr[4], w_ptr[4], acc[t]);
+          acc[t] = fmaf(x_ptr[5], w_ptr[5], acc[t]);
+          acc[t] = fmaf(x_ptr[6], w_ptr[6], acc[t]);
+          acc[t] = fmaf(x_ptr[7], w_ptr[7], acc[t]);
+        }
+      }
+    }
+    for (int64_t k = main_end + threadIdx.x; k < hidden_size; k += blockDim.x) {
+      const float w = weight[weight_row + k];
+#pragma unroll
+      for (int t = 0; t < TOKENS_PER_BLOCK; ++t) {
+        const int64_t token = token_base + t;
+        if (token < tokens) acc[t] = fmaf(hidden[token * hidden_size + k], w, acc[t]);
+      }
     }
   }
 #pragma unroll
@@ -1220,6 +1242,23 @@ extern "C" int hipengine_qwen35_router_logits_f32_f32w_token_tile4_dpp_exact(
            static_cast<unsigned int>((tokens + 3) / 4)),
       dim3(256), 256 * 4 * sizeof(float), stream,
       hidden, weight, logits, tokens, hidden_size, num_rows);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_router_logits_f32_k2048_e256_vector_dpp_exact(
+    const float* hidden, const float* weight, float* logits, int64_t tokens,
+    int64_t hidden_size, int64_t num_rows, int64_t threads, hipStream_t stream) {
+  if (!hidden || !weight || !logits || tokens < 33 || tokens > 4096 ||
+      hidden_size != 2048 || num_rows != 256 || threads != 256) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if ((reinterpret_cast<uintptr_t>(hidden) | reinterpret_cast<uintptr_t>(weight)) & 15) {
+    return hipengine_qwen35_router_logits_f32_f32w_token_tile4_dense_exact(
+        hidden, weight, logits, tokens, hidden_size, num_rows, threads, stream);
+  }
+  hipLaunchKernelGGL((qwen35_router_logits_f32_token_tile4_dpp_exact_kernel<4, true>),
+      dim3(256, static_cast<unsigned int>((tokens + 3) / 4)), dim3(256),
+      256 * 4 * sizeof(float), stream, hidden, weight, logits, tokens, 2048, 256);
   return static_cast<int>(hipGetLastError());
 }
 

@@ -20,6 +20,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
     DENSE_BF16_K2048_ROWTILE8_VARIANT,
 )
+from hipengine.kernels.hip_gfx1100.moe.router import QWEN4_ROUTER_FIXED_VARIANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
     GR_UP_K256_PARALLEL_PREFILL_VARIANT,
@@ -215,6 +216,7 @@ _ROUTER_DPP_EVIDENCE = (
 # the owner publication makes inert is still reported.
 _ROUTER_VARIANT_ENV = "HIPENGINE_QWEN4_EXP_ROUTER_VARIANT"
 _ROUTER_TILE4_VARIANT = "f32_hidden_token_tile4_dense_exact"
+_ROUTER_PRODUCER_SCOPE = "qwen4exp_multirow_f32_router"
 _ROUTER_WARP_REDUCE_VARIANT = "f32_hidden_warp_reduce_dense_exact"
 _ROUTER_DPP_VARIANT = "f32_hidden_token_tile4_dpp_exact"
 # One-barrier ordered DPP passed the natural-input/full-state canonical gate
@@ -520,8 +522,8 @@ def _strict_selections(*, recovery: bool = False) -> tuple[VariantSelection, ...
         ),
         _selection(
             "router_logits",
-            "qwen4exp_multirow_f32_router",
-            "f32_hidden_token_tile4_dense_exact",
+            _ROUTER_PRODUCER_SCOPE,
+            _ROUTER_TILE4_VARIANT,
             "f32_hidden",
             "f32",
             evidence=_ROUTER_F32_TILE4_EVIDENCE,
@@ -650,6 +652,9 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         if row.scope in replacements else row
         for row in _strict_selections()
     ) + (
+        _selection("router_logits", "prefill_rows_33_4096_k2048_e256_vector_router",
+                   QWEN4_ROUTER_FIXED_VARIANT, _ROUTER_TILE4_VARIANT, "f32",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-router-fixed.json"),
         _selection("linear", "prefill_rows_ge64_exact_grouped_down_gguf_q5_k",
                    "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out",
                    "selected_grouped_k512_col4_gemv_bf16_bf16_out", "gguf_q5_k",
@@ -891,7 +896,7 @@ def _production_selections(
         ),
         _selection(
             "router_logits",
-            "qwen4exp_multirow_f32_router",
+            _ROUTER_PRODUCER_SCOPE,
             _ROUTER_UD_LOGITS_SELECTED_VARIANT if recovery else _ROUTER_LOGITS_SELECTED_VARIANT,
             "f32_hidden_token_tile4_dense_exact",
             "f32",
@@ -1779,12 +1784,11 @@ def _bind(
     # The router-logit producer is the plan's own decision, published as
     # request-local runner state rather than the retired
     # ``HIPENGINE_QWEN4_EXP_ROUTER_VARIANT`` key. The manifest always declares
-    # it (tile4 on strict and Q4_K_M, the F16-operand GEMM on the UD plan), so
-    # the launch selection cannot disagree with the resolved plan; a gate arm
-    # names a different producer on the runner it measures.
+    # the base producer. Shape-specific exact variants refine that choice
+    # at launch; a gate arm can name a different producer on its runner.
     router_producer_variant = next(
         row["selected_variant"] for row in resolved.manifest["selections"]
-        if row["layer"] == "router_logits"
+        if row["layer"] == "router_logits" and row["scope"] == _ROUTER_PRODUCER_SCOPE
     )
     # GDN peer prefill owner's layer scope, published as request-local state on
     # the owning runner rather than the retired

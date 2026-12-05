@@ -608,6 +608,27 @@ def qwen35_router_logits_f32_f32w_token_tile4_dpp_exact(
     _check_launch(runtime, err)
 
 
+QWEN4_ROUTER_FIXED_VARIANT = "f32_hidden_k2048_e256_vector_dpp_exact"
+
+
+def qwen4_router_logits_f32_k2048_e256_vector_dpp_exact(
+    hidden_ptr: int, weight_ptr: int, logits_ptr: int, tokens: int,
+    hidden_size: int, num_rows: int, *, threads: int = 256, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Project the 256-expert router with the tile4 parent's exact FP32 tree."""
+    if not 33 <= tokens <= 4096 or (hidden_size, num_rows, threads) != (2048, 256, 256):
+        raise ValueError("fixed Qwen4 router requires K2048/E256, 256 threads and 33–4096 tokens")
+    library = library or _router_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, "hipengine_qwen4_router_logits_f32_k2048_e256_vector_dpp_exact",
+        _ARGTYPES_ROUTER_LOGITS, ctypes.c_int,
+    )
+    _check_launch(runtime, fn(hidden_ptr, weight_ptr, logits_ptr, tokens, hidden_size,
+                              num_rows, threads, stream))
+
+
 def qwen35_router_logits_f32_f32w_warp_reduce_dense_exact(
     hidden_ptr: int,
     weight_ptr: int,

@@ -17,6 +17,8 @@ In a later hipEngine-only 4K comparison, aligned Q8 staging raised prefill from 
 
 Sharing one barrier for recurrent query and key normalization cut recurrent kernel time 2.18%; public 4K prefill throughput was effectively flat on two prompts. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-joint-norm.json).
 
+The exact 256-expert router raised public 4K prefill from 502.88–502.92 to 506.12–506.59 tok/s on two prompts, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-router-fixed.json).
+
 ### Qwen4 vs. Qwen3.6 public streaming
 
 | Model and quantization | Time to first token (s) | Streaming decode (tok/s) |

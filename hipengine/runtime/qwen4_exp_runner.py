@@ -207,6 +207,7 @@ from hipengine.kernels.cpu_reference.qwen4_exp import (
     qsa_prepare_index_keys,
     qsa_select_positions,
 )
+from hipengine.kernels.hip_gfx1100.moe.router import QWEN4_ROUTER_FIXED_VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.kernels.registry import generation as _registry_generation
 from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
@@ -6048,6 +6049,16 @@ def _qwen4_exp_router_producer_variant(
     return requested
 
 
+def _qwen4_exp_router_geometry_variant(
+    variant: str | None, backend: str, rows: int, hidden: int, experts: int,
+) -> str | None:
+    if variant == _ROUTER_PRODUCER_TILE4_VARIANT and 33 <= rows <= 4096 and (hidden, experts) == (2048, 256):
+        key = KernelKey(backend, "router_logits", "f32", QWEN4_ROUTER_FIXED_VARIANT)
+        if is_registered(key):
+            return key.variant
+    return variant
+
+
 @contextlib.contextmanager
 def router_producer_variant(runner: Any, mode: str | None = None):
     """Temporarily bind the router-logit producer field on one owning runner.
@@ -7671,8 +7682,10 @@ def run_qwen4_exp_moe(
         raise ValueError("missing Qwen4Exp MoE weights: " + ", ".join(missing))
     backend = str(weights["expert_gate"].backend)
     _ensure_qwen4_exp_moe_backend(backend)
-    router_variant = _qwen4_exp_router_producer_variant(
-        rows, router_producer_variant)
+    router_variant = _qwen4_exp_router_geometry_variant(
+        _qwen4_exp_router_producer_variant(rows, router_producer_variant),
+        backend, rows, hidden, experts,
+    )
     if router_variant is not None:
         router_logits = resolve(
             backend=backend,

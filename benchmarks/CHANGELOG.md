@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: the fixed 256-expert router raised public 4K/128 prefill from 502.88–502.92 to 506.12–506.59 tok/s (+0.64–0.73%). All six pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-router-fixed.json).
+
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: publishing Q and K normalization together reduced recurrent kernel time from 624.51 to 610.91 ms (−2.18%) across 30 launches in a public 4K/128 trace. Public prefill throughput was effectively flat on two prompts, with identical greedy outputs. [Timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-joint-norm.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: staging aligned Q8 codes raised public 4K/128 prefill from 500.92–501.43 to 503.47–503.52 tok/s (+0.42–0.51%). All 12 timed prefill pairs, including the Japanese repeat, improved with identical greedy output. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-aligned-codes.json).

@@ -644,6 +644,11 @@ and Q4_K_M keep tile4; no gfx1100 execution or decode-speed claim.
 The tile4 parent remains registered as strict fallback and temporary rollback.
 Evidence: `benchmarks/results/2026-10-05-qwen4exp-router-dpp/README.md`.
 
+On gfx1151, `router_logits/f32/f32_hidden_k2048_e256_vector_dpp_exact`
+refines the tile4 route for K2048, 256 experts, and 33–4096 rows. It uses
+aligned vector operand loads and preserves the same FP32 reduction tree.
+Unaligned inputs use the dense tile4 parent.
+
 ## Qwen4Exp routed-expert F16 GEMMs
 
 `quant/qwen4_exp_routed_f16.{hip,py}` registers two routes, aliased to
