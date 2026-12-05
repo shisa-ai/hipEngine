@@ -8,10 +8,10 @@ Last updated: **2026-12-05 UTC**
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| hipEngine public API | 547.6–548.8 | 43.68–43.74 |
-| llama.cpp HIP | 1,257.9–1,287.1 | 41.57–41.60 |
+| hipEngine public API | 549.1–550.5 | 43.91–43.94 |
+| llama.cpp HIP | 1,251.4–1,283.3 | 41.52–41.60 |
 
-Ranges are per-prompt medians for four matched prompts. hipEngine decoded 5.04–5.22% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.30–2.35× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-a75567092.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
+Ranges are per-prompt medians for four matched prompts. hipEngine decoded 5.54–5.81% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.28–2.34× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-4af6c99e1.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
 Paired 4K/128 results with identical greedy outputs: [fused recurrent projections](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json) raised prefill by 0.54–0.65%; [earlier Q6_K loads](results/2026-12-05-gfx1151-qwen4-q6-actsched.json) cut expert-down GPU time by 0.82%, with prefill throughput effectively unchanged.
 
@@ -23,10 +23,10 @@ Paired 4K/128 results with identical greedy outputs: [fused recurrent projection
 
 | Model and quantization | Time to first token (s) | Streaming decode (tok/s) |
 | --- | ---: | ---: |
-| Qwen4-35B-A3B UD-Q4_K_XL | 7.49–7.51 | 44.05–44.08 |
-| Qwen3.6-35B-A3B UD-Q4_K_M | 4.40–4.50 | 54.76–54.81 |
+| Qwen4-35B-A3B UD-Q4_K_XL | 7.48–7.49 | 44.10–44.25 |
+| Qwen3.6-35B-A3B UD-Q4_K_M | 4.41–4.51 | 54.75–54.82 |
 
-Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-a75567092.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
+Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-4af6c99e1.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
 
 Separate warm traces on two of those prompts attributed 403–404 ms of the 599–607 ms decode gap to extra GPU kernel activity. Qwen4 issued 146,969 GPU dispatches and 10,287 host graph launches, versus 80,320 and 128 for Qwen3.6. The traces show where host calls overlap gaps in GPU activity, not what caused those gaps. [GPU and HIP runtime traces](results/2026-12-05-gfx1151-qwen4-qwen36-decode-api.json) · [Earlier phase breakdown](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
 
