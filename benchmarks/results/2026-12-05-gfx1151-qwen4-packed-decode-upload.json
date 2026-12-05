@@ -1,0 +1,1180 @@
+{
+  "schema": 1,
+  "hardware": "AMD Radeon 8060S (gfx1151) desktop",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "weights": {
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "shards": [
+      {
+        "bytes": 24719106144,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+      },
+      {
+        "bytes": 11520258240,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "execution_profile": "strict",
+  "protocol": "One uncached BF16-KV request, 4096 prompt tokens and 128 decode transitions. One warmup and three timed requests per arm per prompt. A/B arms share the packed backing allocation; the control uses the pre-change decode method and separate token, PLE and QSA uploads. The independent warm copy census does not count toward timing samples.",
+  "commands": {
+    "setup": "source /tmp/gfx1151_env.sh; export PYTHONPATH=. OPENBLAS_NUM_THREADS=1",
+    "prototype": "\"$GPY\" -X faulthandler -u /tmp/qwen4-opt/qwen4_pack_step_upload.py",
+    "integrated_census": "\"$GPY\" -X faulthandler -u /tmp/qwen4-opt/qwen4_pack_step_upload_registered.py --census",
+    "integrated": "\"$GPY\" -X faulthandler -u /tmp/qwen4-opt/qwen4_pack_step_upload_registered.py",
+    "gpu": "\"$GPY\" -m pytest -q -o addopts='' tests/test_gpu_qwen4exp_batch_runner.py tests/test_gpu_qwen4exp_ar_batch_decode.py",
+    "cpu": "\"$GPY\" -m pytest -q -o addopts='' tests/test_unit_qwen4exp_batch_{runner,attention_state,qsa_index,attention_dispatch,gdn,ple}.py tests/test_unit_qwen4exp_ar_batch_{admission,capacity,decode}.py"
+  },
+  "script_sha256": {
+    "qwen4_pack_step_upload.py": "de1e03f64bbe133b88b6717b992b6a9d8abc83405e028ebb77d609127973769e",
+    "qwen4_pack_step_upload_registered.py": "ac4ebc80800a3a740d0510c9325a7e6cf974b1db273f863ba7872b20ab6f0129",
+    "package_qwen4_pack_step_upload.py": "90372bbb2c0c87b27683d1a65b039db71e95ac03ca9c2688a53c0b37cbd89305"
+  },
+  "prototype": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "cec26544f1969af553f6a6e8a3703c7526b598d3",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "step_probe_sha256": "f5d034e3029106c6c97e589bfa5aed752ef88ea2ea4708497abfc3fb36ec222b",
+    "census": false,
+    "rows": [
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9814247973263264,
+          "prefill_wall_ms": 7421.64237704128,
+          "decode_wall_ms": 3063.4384150616825,
+          "request_wall_ms": 10488.062216900289,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8261239640414715,
+          "prefill_wall_ms": 7462.133033201098,
+          "decode_wall_ms": 2918.136485852301,
+          "request_wall_ms": 10383.095643017441,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.673206850886345,
+          "prefill_wall_ms": 7467.4068302847445,
+          "decode_wall_ms": 2915.5715317465365,
+          "request_wall_ms": 10385.651568882167,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.014597110450268,
+          "prefill_wall_ms": 7459.864996839315,
+          "decode_wall_ms": 2933.3089790306985,
+          "request_wall_ms": 10396.188572980464,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 4,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.719012089073658,
+          "prefill_wall_ms": 7449.9240019358695,
+          "decode_wall_ms": 2926.820162218064,
+          "request_wall_ms": 10379.463176243007,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 5,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.871409058570862,
+          "prefill_wall_ms": 7459.635907318443,
+          "decode_wall_ms": 2920.6788577139378,
+          "request_wall_ms": 10383.186174090952,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 6,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.149129915982485,
+          "prefill_wall_ms": 7444.67187486589,
+          "decode_wall_ms": 2925.581909250468,
+          "request_wall_ms": 10373.40291403234,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 7,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8389068320393562,
+          "prefill_wall_ms": 7447.631400078535,
+          "decode_wall_ms": 2929.0877282619476,
+          "request_wall_ms": 10379.558035172522,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "packed",
+        "visit": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.94604804366827,
+          "prefill_wall_ms": 7447.233432903886,
+          "decode_wall_ms": 2919.9648681096733,
+          "request_wall_ms": 10370.144349057227,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "visit": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.708431798964739,
+          "prefill_wall_ms": 7438.336508348584,
+          "decode_wall_ms": 2929.2157478630543,
+          "request_wall_ms": 10370.260688010603,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "visit": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8476635925471783,
+          "prefill_wall_ms": 7455.09044919163,
+          "decode_wall_ms": 2928.370993118733,
+          "request_wall_ms": 10386.30910590291,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "packed",
+        "visit": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.863864880055189,
+          "prefill_wall_ms": 7447.034780867398,
+          "decode_wall_ms": 2915.271420031786,
+          "request_wall_ms": 10365.170065779239,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "packed",
+        "visit": 4,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8188396245241165,
+          "prefill_wall_ms": 7440.3508780524135,
+          "decode_wall_ms": 2912.117101252079,
+          "request_wall_ms": 10355.286818929017,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "visit": 5,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8320150449872017,
+          "prefill_wall_ms": 7453.567189630121,
+          "decode_wall_ms": 2926.7770033329725,
+          "request_wall_ms": 10383.17620800808,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "visit": 6,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6284228079020977,
+          "prefill_wall_ms": 7449.709570966661,
+          "decode_wall_ms": 2926.3140740804374,
+          "request_wall_ms": 10378.652067855,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "packed",
+        "visit": 7,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7112080715596676,
+          "prefill_wall_ms": 7447.307382710278,
+          "decode_wall_ms": 2912.694945000112,
+          "request_wall_ms": 10362.71353578195,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      }
+    ],
+    "manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea"
+  },
+  "integrated_census": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "cec26544f1969af553f6a6e8a3703c7526b598d3",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "step_probe_sha256": {
+      "runner": "a8d1fd66a3cbfa28b9e9cfcf796c0b08facf302c3c578a65fe696eaaefccf05c",
+      "state": "4062815cc38bf222d5fce0a0e8e19c9c77a831ada7255d2dbdb816e3f2a7b50c"
+    },
+    "census": true,
+    "rows": [
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8255311772227287,
+          "prefill_wall_ms": 7469.638645648956,
+          "decode_wall_ms": 3025.3410669974983,
+          "request_wall_ms": 10497.805243823677,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.137325868010521,
+          "prefill_wall_ms": 7476.084497291595,
+          "decode_wall_ms": 2928.3165498636663,
+          "request_wall_ms": 10407.538373023272,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.212137147784233,
+          "prefill_wall_ms": 7513.6411669664085,
+          "decode_wall_ms": 2937.783293891698,
+          "request_wall_ms": 10454.63659800589,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": [
+          {
+            "kind": 1,
+            "bytes": 8,
+            "count": 128
+          },
+          {
+            "kind": 1,
+            "bytes": 240,
+            "count": 128
+          },
+          {
+            "kind": 1,
+            "bytes": 8192,
+            "count": 128
+          },
+          {
+            "kind": 2,
+            "bytes": 4,
+            "count": 128
+          }
+        ]
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.057406283915043,
+          "prefill_wall_ms": 7498.628353700042,
+          "decode_wall_ms": 2925.7890512235463,
+          "request_wall_ms": 10427.474811207503,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": [
+          {
+            "kind": 1,
+            "bytes": 8440,
+            "count": 128
+          },
+          {
+            "kind": 2,
+            "bytes": 4,
+            "count": 128
+          }
+        ]
+      }
+    ],
+    "manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea"
+  },
+  "integrated": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "cec26544f1969af553f6a6e8a3703c7526b598d3",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "step_probe_sha256": {
+      "runner": "a8d1fd66a3cbfa28b9e9cfcf796c0b08facf302c3c578a65fe696eaaefccf05c",
+      "state": "4062815cc38bf222d5fce0a0e8e19c9c77a831ada7255d2dbdb816e3f2a7b50c"
+    },
+    "census": false,
+    "rows": [
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.736344002187252,
+          "prefill_wall_ms": 7411.075533367693,
+          "decode_wall_ms": 3081.4447049051523,
+          "request_wall_ms": 10495.256582275033,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.770888153463602,
+          "prefill_wall_ms": 7464.070406742394,
+          "decode_wall_ms": 2923.9944401197135,
+          "request_wall_ms": 10390.835735015571,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.0650408007204533,
+          "prefill_wall_ms": 7458.118009380996,
+          "decode_wall_ms": 2939.2030546441674,
+          "request_wall_ms": 10400.386104825884,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6672538369894028,
+          "prefill_wall_ms": 7457.339648157358,
+          "decode_wall_ms": 2939.8092916235328,
+          "request_wall_ms": 10399.81619361788,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 4,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8223861008882523,
+          "prefill_wall_ms": 7461.817316710949,
+          "decode_wall_ms": 2934.27956616506,
+          "request_wall_ms": 10398.919268976897,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 5,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.0272696167230606,
+          "prefill_wall_ms": 7464.957186020911,
+          "decode_wall_ms": 2938.5998309589922,
+          "request_wall_ms": 10406.584286596626,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "packed",
+        "visit": 6,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.1039840541779995,
+          "prefill_wall_ms": 7457.537061069161,
+          "decode_wall_ms": 2919.1659349016845,
+          "request_wall_ms": 10379.806980025023,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "visit": 7,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.773224376142025,
+          "prefill_wall_ms": 7464.723419863731,
+          "decode_wall_ms": 2953.4750967286527,
+          "request_wall_ms": 10420.971740968525,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "packed",
+        "visit": 0,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.637839876115322,
+          "prefill_wall_ms": 7459.879946894944,
+          "decode_wall_ms": 2923.6582592129707,
+          "request_wall_ms": 10386.17604598403,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "visit": 1,
+        "warmup": true,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.768253907561302,
+          "prefill_wall_ms": 7455.6708741001785,
+          "decode_wall_ms": 2927.512818016112,
+          "request_wall_ms": 10385.951946023852,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "visit": 2,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.937561832368374,
+          "prefill_wall_ms": 7444.861874915659,
+          "decode_wall_ms": 2926.631953101605,
+          "request_wall_ms": 10374.431389849633,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "packed",
+        "visit": 3,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9501160606741905,
+          "prefill_wall_ms": 7445.5653871409595,
+          "decode_wall_ms": 2914.1074386425316,
+          "request_wall_ms": 10362.622941844165,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "packed",
+        "visit": 4,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.2076681964099407,
+          "prefill_wall_ms": 7442.892693914473,
+          "decode_wall_ms": 2910.7762440107763,
+          "request_wall_ms": 10356.87660612166,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "visit": 5,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7812477201223373,
+          "prefill_wall_ms": 7452.3682333529,
+          "decode_wall_ms": 2926.7570646479726,
+          "request_wall_ms": 10381.906545720994,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "visit": 6,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.818839158862829,
+          "prefill_wall_ms": 7454.586925916374,
+          "decode_wall_ms": 2927.3680057376623,
+          "request_wall_ms": 10384.773770812899,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "packed",
+        "visit": 7,
+        "warmup": false,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7617118321359158,
+          "prefill_wall_ms": 7452.504648361355,
+          "decode_wall_ms": 2914.058277849108,
+          "request_wall_ms": 10369.324638042599,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "copies": []
+      }
+    ],
+    "manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea"
+  },
+  "timings": {
+    "prototype": {
+      "code-p4096": {
+        "decode_wall_ms": {
+          "medians": {
+            "parent": 2929.0877282619476,
+            "packed": 2920.6788577139378
+          },
+          "paired_ratios": [
+            0.9939530927662372,
+            0.9979017144328156,
+            0.9988031020793086
+          ]
+        },
+        "prefill_wall_ms": {
+          "medians": {
+            "parent": 7449.9240019358695,
+            "packed": 7459.635907318443
+          },
+          "paired_ratios": [
+            1.001010987926541,
+            1.0013036247591318,
+            0.9996026219540599
+          ]
+        },
+        "request_wall_ms": {
+          "medians": {
+            "parent": 10379.558035172522,
+            "packed": 10383.186174090952
+          },
+          "paired_ratios": [
+            0.9989864550816554,
+            1.000358688863261,
+            0.9994069958355332
+          ]
+        },
+        "decode_tok_s": {
+          "parent": 43.69961294261139,
+          "packed": 43.82542766108413
+        }
+      },
+      "general_en-p4096": {
+        "decode_wall_ms": {
+          "medians": {
+            "parent": 2926.7770033329725,
+            "packed": 2912.694945000112
+          },
+          "paired_ratios": [
+            0.995526668882553,
+            0.9949911106776502,
+            0.9953459783415063
+          ]
+        },
+        "prefill_wall_ms": {
+          "medians": {
+            "parent": 7453.567189630121,
+            "packed": 7447.034780867398
+          },
+          "paired_ratios": [
+            0.9989194405649222,
+            0.9982268474622332,
+            0.9996775460528361
+          ]
+        },
+        "request_wall_ms": {
+          "medians": {
+            "parent": 10383.17620800808,
+            "packed": 10362.71353578195
+          },
+          "paired_ratios": [
+            0.9979647206810303,
+            0.9973139828776522,
+            0.9984642965224342
+          ]
+        },
+        "decode_tok_s": {
+          "parent": 43.73411430192167,
+          "packed": 43.94555640635242
+        }
+      }
+    },
+    "integrated": {
+      "code-p4096": {
+        "decode_wall_ms": {
+          "medians": {
+            "parent": 2939.8092916235328,
+            "packed": 2938.5998309589922
+          },
+          "paired_ratios": [
+            0.9997937835691952,
+            1.0014723425960323,
+            0.9883834599232038
+          ]
+        },
+        "prefill_wall_ms": {
+          "medians": {
+            "parent": 7461.817316710949,
+            "packed": 7458.118009380996
+          },
+          "paired_ratios": [
+            1.0001043751874477,
+            1.000420791501144,
+            0.9990372906817355
+          ]
+        },
+        "request_wall_ms": {
+          "medians": {
+            "parent": 10399.81619361788,
+            "packed": 10400.386104825884
+          },
+          "paired_ratios": [
+            1.0000548001231362,
+            1.0007370975215277,
+            0.9960498155098465
+          ]
+        },
+        "decode_tok_s": {
+          "parent": 43.5402392817498,
+          "packed": 43.55815945113835
+        }
+      },
+      "general_en-p4096": {
+        "decode_wall_ms": {
+          "medians": {
+            "parent": 2926.7570646479726,
+            "packed": 2914.058277849108
+          },
+          "paired_ratios": [
+            0.9957205023864377,
+            0.9945397515802636,
+            0.9954533465343383
+          ]
+        },
+        "prefill_wall_ms": {
+          "medians": {
+            "parent": 7452.3682333529,
+            "packed": 7445.5653871409595
+          },
+          "paired_ratios": [
+            1.0000944963435348,
+            0.9987285196944484,
+            0.9997206716380516
+          ]
+        },
+        "request_wall_ms": {
+          "medians": {
+            "parent": 10381.906545720994,
+            "packed": 10362.622941844165
+          },
+          "paired_ratios": [
+            0.9988617739554362,
+            0.9975890806289668,
+            0.9985123284232035
+          ]
+        },
+        "decode_tok_s": {
+          "parent": 43.73441224285409,
+          "packed": 43.924996618282435
+        }
+      }
+    }
+  }
+}

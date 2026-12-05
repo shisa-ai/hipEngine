@@ -1,3 +1,5 @@
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: packing decode inputs cut host-to-device calls from 384 to 128 per 128 transitions. Public 4K decode rose from 43.73 to 43.92 tok/s on English (+0.44%) and was effectively flat on code (43.54 → 43.56), with identical greedy outputs. [Paired timings and copy census](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json).
+
 - **2026-12-05** — Radeon 8060S desktop, two 4K/128 prompts: warm GPU traces attribute 403–404 ms of Qwen4's 599–607 ms decode gap versus Qwen3.6 to extra kernel activity. No runtime change. [GPU and HIP runtime traces](results/2026-12-05-gfx1151-qwen4-qwen36-decode-api.json).
 
 - **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: loading BF16 activations before accumulation cut 24 traced Q6_K expert-down prefill calls from 579.29 to 574.52 ms (−0.82%). Public 4K/128 prefill was effectively flat (550.55 → 550.64 tok/s on code, 549.86 → 549.92 on English), with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q6-actsched.json).

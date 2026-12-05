@@ -74,7 +74,6 @@ from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
-    copy_host_array_to_device,
     free,
     host_array_ptr,
     malloc,
@@ -1412,27 +1411,22 @@ class Qwen4ExpGGUFBatchRunner:
         self._owned.append(head_scratch)
         # Allocated before the pooled K/V slabs so the pool is sized from the
         # memory every other fixed allocation left, and before the QSA owners so
-        # its single buffer outlives every view they publish through.
+        # the packed decode input and metadata views outlive their consumers.
         step_metadata = Qwen4ExpBatchStepMetadata.allocate(
             layers=cfg.qsa_layer_count,
             state_slots=self.state_slots,
             runtime=self.runtime,
+            ple_width=cfg.hidden_size if self._ple_layers else 0,
         )
         self.step_metadata = step_metadata
         self._owned.append(step_metadata)
+        self.token_ids = step_metadata.token_ids
+        self.ple_embedding = step_metadata.ple_embedding
         argmax_blocks = lm_head_argmax_stage1_blocks(cfg.vocab_size, threads=256)
         buffers = _BufferGroup(
             [
                 malloc(
-                    self.state_slots * np.dtype(np.int64).itemsize,
-                    runtime=self.runtime,
-                ),
-                malloc(
                     self.state_slots * cfg.hidden_size * DType.BF16.itemsize,
-                    runtime=self.runtime,
-                ),
-                malloc(
-                    self.state_slots * cfg.hidden_size * DType.FP32.itemsize,
                     runtime=self.runtime,
                 ),
                 malloc(
@@ -1465,9 +1459,7 @@ class Qwen4ExpGGUFBatchRunner:
         )
         self._buffers = buffers
         (
-            self.token_ids,
             self.embedding,
-            self.ple_embedding,
             self.residual,
             self.logits,
             self.argmax_ids,
@@ -2344,12 +2336,35 @@ class Qwen4ExpGGUFBatchRunner:
         head_scratch = self.head_scratch
         rows = plan.rows
         position_host = np.ascontiguousarray(plan.positions)
-        copy_host_array_to_device(
-            self.token_ids,
-            tokens,
-            tokens.nbytes,
-            runtime=self.runtime,
-        )
+        ple_upload = None
+        if self._ple_layers:
+            ple_rows, ple_states = ple_hash_rows(
+                tokens.tolist(),
+                positions=position_host.tolist(),
+                sequence_ids=[int(slot) for slot in plan.slots],
+                states=self._ple_hash_states,
+                eos_token_id=cfg.ple_eos_token_id,
+                layer_multipliers=cfg.ple_layer_multipliers,
+                head_offsets=cfg.ple_head_offsets,
+                head_vocab_sizes=cfg.ple_head_vocab_sizes,
+                heads_per_ngram=cfg.ple_heads_per_ngram,
+                ngram_size=cfg.ple_ngram_size,
+            )
+            ple_upload = stage_qwen4_exp_ple_rows(
+                self.resident.ple_staging, ple_rows, hidden=cfg.hidden_size
+            )
+        for layer, attention_plan in enumerate(owner_plans.attention):
+            index_plan = owner_plans.index[layer]
+            step_metadata.stage(
+                layer,
+                positions=attention_plan.positions,
+                contexts=attention_plan.contexts,
+                index_positions=index_plan.positions,
+            )
+        # Publish token IDs, PLE and QSA metadata together before any launch.
+        step_metadata.upload(tokens, ple_upload)
+        if self._ple_layers:
+            self._ple_hash_states = ple_states
         embedding_kernel(
             self.token_ids.ptr,
             token_weight.allocation("raw").tensor.ptr,
@@ -2367,41 +2382,6 @@ class Qwen4ExpGGUFBatchRunner:
             rows=rows,
             runtime=self.runtime,
         )
-        if self._ple_layers:
-            ple_rows, ple_states = ple_hash_rows(
-                tokens.tolist(),
-                positions=position_host.tolist(),
-                sequence_ids=[int(slot) for slot in plan.slots],
-                states=self._ple_hash_states,
-                eos_token_id=cfg.ple_eos_token_id,
-                layer_multipliers=cfg.ple_layer_multipliers,
-                head_offsets=cfg.ple_head_offsets,
-                head_vocab_sizes=cfg.ple_head_vocab_sizes,
-                heads_per_ngram=cfg.ple_heads_per_ngram,
-                ngram_size=cfg.ple_ngram_size,
-            )
-            staged = stage_qwen4_exp_ple_rows(
-                self.resident.ple_staging, ple_rows, hidden=cfg.hidden_size
-            )
-            ple_upload = np.ascontiguousarray(staged)
-            copy_host_array_to_device(
-                self.ple_embedding,
-                ple_upload,
-                staged.nbytes,
-                runtime=self.runtime,
-            )
-            self._ple_hash_states = ple_states
-        for layer, attention_plan in enumerate(owner_plans.attention):
-            index_plan = owner_plans.index[layer]
-            step_metadata.stage(
-                layer,
-                positions=attention_plan.positions,
-                contexts=attention_plan.contexts,
-                index_positions=index_plan.positions,
-            )
-        # One upload for every QSA owner's dynamic per-step metadata. Staging is
-        # host-only, so a step that cannot stage its rows publishes nothing.
-        step_metadata.upload()
         for layer, attention_plan in enumerate(owner_plans.attention):
             attention_states[layer].publish(
                 attention_plan, packed=step_metadata.views(layer)

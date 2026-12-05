@@ -1132,7 +1132,7 @@ def test_packed_step_metadata_uses_one_upload_and_stable_views(two_qsa_model, mo
     original_copy = metadata_module.copy_host_array_to_device
 
     def record_copy(destination, array, nbytes=None, *, runtime=None):
-        if destination.ptr == batch.step_metadata.buffer.ptr:
+        if destination.ptr == batch.step_metadata.upload_buffer.ptr:
             uploads.append(destination.ptr)
         return original_copy(destination, array, nbytes, runtime=runtime)
 

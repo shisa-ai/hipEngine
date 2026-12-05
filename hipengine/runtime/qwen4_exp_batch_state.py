@@ -165,6 +165,12 @@ class Qwen4ExpBatchStepMetadata:
     closing: bool = False
     _views: dict[int, Qwen4ExpBatchPackedMetadataViews] = field(default_factory=dict)
     _pending_free: list[DeviceBuffer] = field(default_factory=list)
+    _upload_buffer: DeviceBuffer | None = None
+    _upload_host: np.ndarray | None = None
+    token_ids: DeviceBuffer | None = None
+    ple_embedding: DeviceBuffer | None = None
+    _token_host: np.ndarray | None = None
+    _ple_host: np.ndarray | None = None
 
     # -- construction -----------------------------------------------------
 
@@ -175,32 +181,43 @@ class Qwen4ExpBatchStepMetadata:
         layers: int,
         state_slots: int,
         runtime: HipRuntime | None = None,
+        ple_width: int | None = None,
     ) -> "Qwen4ExpBatchStepMetadata":
         """Allocate the packed buffer for ``layers`` owners of ``state_slots`` rows.
 
         ``layers`` may be zero (a configuration with no QSA layer); the buffer is
-        then a single unused int64 so no caller has to special-case a null
-        pointer, and ``views`` rejects every layer index.
+        then a single unused int64 for a metadata-only allocation, and
+        ``views`` rejects every layer index. Passing ``ple_width`` also
+        reserves token IDs and, if positive, PLE embeddings in the packet.
         """
 
         parsed_layers = _int_index(layers, "layers")
         if parsed_layers < 0:
             raise ValueError(f"layers must not be negative, got {parsed_layers}")
         slots = _positive_int(state_slots, "state_slots")
-        host = np.zeros(
-            (parsed_layers, STEP_METADATA_COLUMNS, slots), dtype=np.int64
-        )
+        ple = 0 if ple_width is None else _int_index(ple_width, "ple_width")
+        if ple < 0:
+            raise ValueError("ple_width must not be negative")
+        ple_bytes = slots * ple * DType.FP32.itemsize
+        # The PLE operand starts at the allocation base; align the following
+        # int64 views even when the PLE geometry is odd.
+        ids_offset = (ple_bytes + 7) & ~7
+        meta_offset = ids_offset + slots * DType.INT64.itemsize if ple_width is not None else 0
+        shape = (parsed_layers, STEP_METADATA_COLUMNS, slots)
+        meta_bytes = parsed_layers * STEP_METADATA_COLUMNS * slots * DType.INT64.itemsize
+        upload_host = np.zeros(meta_offset + meta_bytes, dtype=np.uint8)
+        host = upload_host[meta_offset:].view(np.int64).reshape(shape)
+        token_host = upload_host[ids_offset:meta_offset].view(np.int64) if meta_offset else None
+        ple_host = upload_host[:ple_bytes].view(np.float32).reshape(slots, ple) if ple else None
         active_runtime = runtime or get_hip_runtime()
-        buffer = malloc(
-            max(host.nbytes, DType.INT64.itemsize), runtime=active_runtime
-        )
+        owner = malloc(max(upload_host.nbytes, DType.INT64.itemsize), runtime=active_runtime)
+        buffer = DeviceBuffer(owner.ptr + meta_offset, meta_bytes) if meta_offset else owner
         try:
-            # A row that was never staged must read as a checkable value rather
-            # than as uninitialized memory.
-            active_runtime.memset(buffer.ptr, 0, buffer.nbytes)
+            # Unstaged rows start at zero, not uninitialized memory.
+            active_runtime.memset(owner.ptr, 0, owner.nbytes)
         except BaseException as error:
             try:
-                _free_pending([buffer], active_runtime)
+                _free_pending([owner], active_runtime)
             except Exception as cleanup_error:  # pragma: no cover - defensive
                 error.add_note(
                     f"cleanup after the failed allocation also failed: {cleanup_error!r}"
@@ -212,10 +229,20 @@ class Qwen4ExpBatchStepMetadata:
             layers=parsed_layers,
             state_slots=slots,
             runtime=active_runtime,
-            _pending_free=[buffer],
+            _pending_free=[owner],
+            _upload_buffer=owner,
+            _upload_host=upload_host if meta_offset else None,
+            token_ids=DeviceBuffer(owner.ptr + ids_offset, token_host.nbytes) if token_host is not None else None,
+            ple_embedding=DeviceBuffer(owner.ptr, ple_bytes) if ple else None,
+            _token_host=token_host,
+            _ple_host=ple_host,
         )
 
-    # -- geometry ---------------------------------------------------------
+    # -- geometry
+
+    @property
+    def upload_buffer(self) -> DeviceBuffer:
+        return self.buffer if self._upload_buffer is None else self._upload_buffer
 
     @property
     def bytes_per_column(self) -> int:
@@ -290,18 +317,29 @@ class Qwen4ExpBatchStepMetadata:
             self.host[parsed, column, :rows] = array
         return rows
 
-    def upload(self) -> None:
-        """Publish every staged layer with one host-to-device copy."""
+    def upload(self, tokens: np.ndarray | None = None, ple: np.ndarray | None = None) -> None:
+        """Publish all staged metadata and, when configured, the decode inputs."""
 
         self._require_open()
-        if not self.host.size:
-            return
-        copy_host_array_to_device(
-            self.buffer,
-            self.host,
-            self.host.nbytes,
-            runtime=self.runtime,
-        )
+        if self._token_host is None:
+            if tokens is not None or ple is not None:
+                raise ValueError("step upload has no decode input views")
+        else:
+            if (tokens is None or tokens.dtype != np.int64 or tokens.ndim != 1
+                    or not 0 < tokens.size <= self.state_slots):
+                raise ValueError("step upload requires one int64 token ID per active row")
+            if self._ple_host is None:
+                if ple is not None:
+                    raise ValueError("step upload has no PLE view")
+            elif (ple is None or ple.dtype != np.float32
+                    or ple.shape != (tokens.size, self._ple_host.shape[1])):
+                raise ValueError("step upload requires one FP32 PLE embedding per active row")
+            else:
+                self._ple_host[:tokens.size] = ple
+            self._token_host[:tokens.size] = tokens
+        payload = self.host if self._upload_host is None else self._upload_host
+        if payload.size:
+            copy_host_array_to_device(self.upload_buffer, payload, payload.nbytes, runtime=self.runtime)
 
     # -- lifecycle --------------------------------------------------------
 
@@ -313,7 +351,7 @@ class Qwen4ExpBatchStepMetadata:
         self.closing = True
         pending = self._pending_free
         if not pending:
-            pending.append(self.buffer)
+            pending.append(self.upload_buffer)
         _free_pending(pending, self.runtime)
         self.closed = True
 

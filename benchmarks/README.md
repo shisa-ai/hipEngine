@@ -17,6 +17,8 @@ Pairing the recurrent alpha and beta projections raised median public 4K prefill
 
 Loading BF16 activations before accumulation cut the 24 traced Q6_K expert-down calls from 579.29 to 574.52 ms (−0.82%) on English. Public 4K/128 prefill was effectively unchanged on code and English, and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q6-actsched.json).
 
+Packing decode inputs cut host-to-device copies from three to one per transition. In the public 4K/128 A/B, median decode rose from 43.73 to 43.92 tok/s on English and was effectively flat on code. Greedy outputs matched. [Paired timings and copy census](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json).
+
 [Earlier kernel A/B results](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
 ### Qwen4 vs. Qwen3.6 public streaming
