@@ -574,6 +574,9 @@ __global__ void dense_gemv_bf16w_k2048_rowtile8_kernel(
 
 // Share each FP32 activation load between two output columns, preserving
 // the rowtile8 parent's eight FMAs per logical lane and reduction order.
+// Aligned GGUF weights supply eight BF16 values in one 16-byte load.
+using bf16_weight_bits8 = uint16_t __attribute__((ext_vector_type(8)));
+template <bool AlignedWeight>
 __launch_bounds__(64, 4)
 __global__ void dense_gemv_bf16w_k2048_rowtile8_col2_kernel(
     const float* __restrict__ x, const uint16_t* __restrict__ w,
@@ -585,12 +588,22 @@ __global__ void dense_gemv_bf16w_k2048_rowtile8_col2_kernel(
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int k = (i * 64 + tid) * 8;
+    bf16_weight_bits8 packed[C];
+    if constexpr (AlignedWeight) {
+#pragma unroll
+      for (int c = 0; c < C; ++c) {
+        const auto* base = __builtin_assume_aligned(w + (col + c) * K + k, 16);
+        __builtin_memcpy(&packed[c], base, sizeof(packed[c]));
+      }
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       float weights[C];
 #pragma unroll
-      for (int c = 0; c < C; ++c)
-        weights[c] = bf16_bits_to_float(w[(col + c) * K + k + j]);
+      for (int c = 0; c < C; ++c) {
+        const auto bits = AlignedWeight ? packed[c][j] : w[(col + c) * K + k + j];
+        weights[c] = bf16_bits_to_float(bits);
+      }
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         if (row + r < m) {
@@ -1765,9 +1778,14 @@ extern "C" int hipengine_dense_gemv_bf16w_k2048_rowtile8_col2(
       threads != 256) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  hipLaunchKernelGGL(dense_gemv_bf16w_k2048_rowtile8_col2_kernel,
-      dim3(out_features / 2, (rows + 7) / 8), dim3(64), 0, stream,
-      x, weight, out, static_cast<int>(out_features), static_cast<int>(rows));
+  const dim3 grid(out_features / 2, (rows + 7) / 8);
+  if ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0) {
+    hipLaunchKernelGGL((dense_gemv_bf16w_k2048_rowtile8_col2_kernel<true>),
+        grid, dim3(64), 0, stream, x, weight, out, static_cast<int>(out_features), static_cast<int>(rows));
+  } else {
+    hipLaunchKernelGGL((dense_gemv_bf16w_k2048_rowtile8_col2_kernel<false>),
+        grid, dim3(64), 0, stream, x, weight, out, static_cast<int>(out_features), static_cast<int>(rows));
+  }
   return static_cast<int>(hipGetLastError());
 }
 

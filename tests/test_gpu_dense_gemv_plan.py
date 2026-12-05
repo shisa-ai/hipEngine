@@ -278,6 +278,18 @@ def test_dense_bf16_prompt_rowtile_matches_parent(rows, cols):
         actual = result(dense_gemv_bf16w_k2048_rowtile8_col2)
         np.testing.assert_array_equal(actual.view(np.uint32), parent.view(np.uint32))
         np.testing.assert_array_equal(actual.view(np.uint32), ref.view(np.uint32))
+        # The raw-pointer owner also accepts weights that are not 16-byte aligned.
+        if cols == 128:
+            padded = np.empty(w.size + 1, dtype=w.dtype)
+            padded[0] = 0
+            padded[1:] = w.ravel()
+            dw_padded = alloc(padded, True)
+            dense_gemv_bf16w_k2048_rowtile8_col2(
+                dx.ptr, dw_padded.ptr + w.itemsize, dy.ptr, rows, k, cols, library=lib, runtime=rt,
+            )
+            rt.device_synchronize()
+            copy_device_to_host(host_array_ptr(out), dy, runtime=rt)
+            np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
         expected = x[[0, rows - 1]].astype(np.float64) @ bf16_to_float32(w).astype(np.float64).T
         np.testing.assert_allclose(actual[[0, rows - 1]], expected, rtol=3e-6, atol=6e-5)
         np.testing.assert_array_equal(actual[[0, rows - 1]].argmax(axis=1), expected.argmax(axis=1))
