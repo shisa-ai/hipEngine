@@ -1013,40 +1013,38 @@ __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
   }
 }
 
-// Four groups own disjoint eight-row output tiles and share the raw weight
-// load and decoded scales. The lane, FMA and reduction order are unchanged.
-__global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_shared_scale_kernel(
+// Four groups share the aligned code tile and decoded scales. Stage each
+// directly from GGUF; the lane, FMA and reduction order are unchanged.
+__global__ __launch_bounds__(512) void q8_0_prefill_block_stage4_aligned_codes_kernel(
     const float* __restrict__ x, const uint8_t* __restrict__ w,
     float* __restrict__ out, int n) {
   constexpr int K = 2048, Cols = 8, Rows = 8, Groups = 4;
   constexpr int Blocks = K / Q8_0_BLOCK;
   constexpr int RowBytes = Blocks * Q8_0_BLOCK_BYTES;
-  constexpr int TileBytes = Cols * RowBytes;
-  using chunk = uint32_t __attribute__((ext_vector_type(4)));
-  alignas(16) __shared__ uint8_t tile[TileBytes];
+  alignas(16) __shared__ uint8_t codes[Cols * Blocks * Q8_0_BLOCK];
   __shared__ float scales[Cols][Blocks];
   __shared__ float sums[Groups][4][Rows][Cols];
   const int tid = threadIdx.x, worker = tid % 128, group = tid / 128;
   const int col0 = blockIdx.x * Cols, row0 = (blockIdx.y * Groups + group) * Rows;
   const auto* raw = w + col0 * RowBytes;
-  for (int i = tid * 16; i < TileBytes; i += 128 * Groups * 16) {
-    chunk bytes;
-    __builtin_memcpy(&bytes, __builtin_assume_aligned(raw + i, 16), 16);
-    __builtin_memcpy(__builtin_assume_aligned(tile + i, 16), &bytes, 16);
-  }
-  // Read scales from the raw tile's source so the existing barrier also
-  // publishes the converted values. Each of the 512 threads owns one scale.
-  static_assert(Cols * Blocks == 512);
+  static_assert(Cols * Blocks == 512 && Q8_0_BLOCK == 32);
   scales[tid / Blocks][tid % Blocks] = fp16_bytes_to_float(raw + tid * Q8_0_BLOCK_BYTES);
+  using halfwords = uint16_t __attribute__((ext_vector_type(4)));
+  for (int i = tid; i < Cols * Blocks * 4; i += 512) {
+    const auto* p = raw + (i / 4) * Q8_0_BLOCK_BYTES + 2 + (i % 4) * 8;
+    halfwords v;
+    __builtin_memcpy(&v, __builtin_assume_aligned(p, 2), 8);
+    __builtin_memcpy(__builtin_assume_aligned(codes + i * 8, 8), &v, 8);
+  }
   __syncthreads();
   float acc[Rows][Cols] = {};
   const auto load = [&](int ki, float (&weights)[Cols], float (&input)[Rows]) {
     const int block = __builtin_amdgcn_readfirstlane(ki / Q8_0_BLOCK);
 #pragma unroll
     for (int c = 0; c < Cols; ++c) {
-      const auto* q = tile + c * RowBytes + block * Q8_0_BLOCK_BYTES;
+      const auto* q = codes + (c * Blocks + block) * Q8_0_BLOCK;
       weights[c] = scales[c][block] * static_cast<float>(
-          reinterpret_cast<const int8_t*>(q + 2)[ki & (Q8_0_BLOCK - 1)]);
+          reinterpret_cast<const int8_t*>(q)[ki & (Q8_0_BLOCK - 1)]);
     }
 #pragma unroll
     for (int r = 0; r < Rows; ++r) input[r] = x[(row0 + r) * K + ki];
@@ -6892,7 +6890,7 @@ extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_
     return hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out(
         x, qweight, out, rows, in_features, out_features, threads, stream);
   }
-  hipLaunchKernelGGL(q8_0_prefill_block_stage4_shared_scale_kernel, dim3(out_features / 8, rows / 32),
+  hipLaunchKernelGGL(q8_0_prefill_block_stage4_aligned_codes_kernel, dim3(out_features / 8, rows / 32),
                      dim3(512), 0, stream, x, qweight, out, static_cast<int>(out_features));
   return static_cast<int>(hipGetLastError());
 }

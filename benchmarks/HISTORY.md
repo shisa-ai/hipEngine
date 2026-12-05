@@ -9,6 +9,80 @@ the promotion rules in [`docs/BENCHMARK.md`](../docs/BENCHMARK.md).
 The operational scoreboard, platform freshness index, reproduction commands,
 and root README export blocks are in [`benchmarks/README.md`](README.md).
 
+## Qwen4-35B-A3B optimization history
+
+These earlier hipEngine-only runs used Qwen4-35B-A3B UD-Q4_K_XL on the Radeon 8060S desktop. See the [current scoreboard](README.md#qwen4-35b-a3b-ud-q4_k_xl--radeon-8060s-desktop) for matched peer comparisons.
+
+In the hipEngine-only comparisons leading up to this run, fixed-size Q8 projections raised public decode medians from 41.67 to 42.89 tok/s on English and from 41.64 to 42.91 tok/s on a mixed Japanese/English rerun. The initial mixed-language bracket was slower (41.69 to 41.34 tok/s); all six pairs in the rerun favored the new kernel. Greedy outputs matched. [Paired timings and matched GPU traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-decode.json).
+
+Sharing converted Q8 scales raised public 4K/128 prefill from 479.6–480.3 to 481.5–482.6 tok/s on two prompts. All six timed pairs favored the new kernel, with identical greedy output. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q8-shared-scale.json).
+
+Single-wave Q5_K repair raised public 4K/128 prefill from 481.0–481.5 to 495.2–495.5 tok/s on two prompts (+2.84–3.00%). All six timed pairs improved with identical greedy output. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-wave32-repair.json).
+
+Single-wave Q4_K repair raised public 4K/128 prefill from 496.0–496.8 to 500.2–500.3 tok/s (+0.68–0.87%) on two prompts, with identical greedy outputs in all six timed pairs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q4-wave32-repair.json).
+
+Alternating shared-memory buffers in Q5_K expert down raised public 4K/128 prefill from 498.2–499.7 to 499.6–501.0 tok/s (+0.25–0.27%) across two prompts, with identical greedy outputs. Five of six timed pairs improved. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-down-pingpong.json).
+
+Specializing the Q6_K vocabulary projection raised public 4K/128 decode from 42.85–42.88 to 43.54–43.56 tok/s (+1.54–1.64%) on two prompts, with identical greedy outputs and prefill within 0.07%. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q6-head-fixed.json).
+
+After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
+
+The [two-column BF16 public API comparison](results/2026-12-05-gfx1151-qwen4-bf16-coltile.json) measured **478.8–479.9 prefill tok/s** on two 4K prompts, up from 474.0–474.7 after sharing BF16 projection inputs across two output columns. Greedy outputs matched. This run did not refresh the llama.cpp comparison.
+
+| Prompt tokens | Decode before (tok/s) | Decode after (tok/s) |
+| ---: | ---: | ---: |
+| 512 | 39.23 | 43.14 |
+| 777 | 36.93 | 43.58 |
+| 1,840 | 29.06 | 42.68 |
+
+Each row compares the two hipEngine attention paths on the same prompt and 128 decode transitions, with identical greedy outputs. [Short-context timings and GPU trace](results/2026-12-05-gfx1151-qwen4-qsa-dense-c1.json).
+
+Reusing the device KV live count removed one synchronous upload per dense decode transition. In a separate public A/B, median decode rose from 46.63 to 46.77 tok/s at 512 prompt tokens and from 46.20 to 46.55 tok/s at 777. Greedy outputs matched. [Paired timings and copy counts](results/2026-12-05-gfx1151-qwen4-qsa-dense-live-count.json).
+
+## Qwen3.8-27B speculative diagnostics — ZBook
+
+A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),
+`Q4_K_M`, production profile and BF16 KV uses all ten mtpbench prompts plus
+eight category heldouts, two repetitions and 256 greedy outputs per request.
+One request runs at a time with rotating method order and no prefix cache;
+three target owners remain resident, with AR/MTP sharing one.
+
+| Method | Pooled request tok/s | Pooled arrival transitions/s | Median first token (s) |
+| --- | ---: | ---: | ---: |
+| AR | 9.01 | 9.13 | 0.460 |
+| MTP budget 3 | 15.05 | 15.47 | 0.539 |
+| EAGLE-4 depth 3 | 14.45 | 14.98 | 0.690 |
+| DSpine budget 5 | 11.24 | 11.59 | 0.774 |
+
+Request rate divides total output tokens by external request wall time;
+arrival rate divides total output transitions by first-to-last token arrival
+time. Every method repeats exactly and runs its intended route. All three
+speculative methods produce identical IDs, but differ from production AR on
+13 of 18 prompts. These are diagnostic timings, not an AR-equivalent quality
+claim or a desktop result. MTP's request rate exceeds EAGLE-4 by 4.10% in this
+session; all methods slow in the second repetition. First-use latency is
+recorded separately and is not a process-cold measurement.
+[Commands, IDs, stream arrivals, manifests and per-category results](results/2026-11-12-qwen38-public-production-comparison.json).
+
+The short `Q4_K_M` EAGLE-4 depth sweep on **zbook / Radeon 8060S**
+(`gfx1151`, ten mtpbench prompts, 25 outputs, three repetitions) does not
+establish a winning depth. Reconstructing throughput from the saved per-prompt
+median times gives **17.94 tok/s at depth 2** and **17.87 tok/s at depth 3**;
+the previously reported depth-3 figure, 18.61 tok/s, is a median of prompt rates.
+Q8 drafter timing gains survive reaggregation within each method, but these
+harness-only measurements do not establish public serving performance or an
+EAGLE-versus-MTP ranking. The MTP suite also uses a different token denominator.
+[Reproducible correction, commands, source hashes, and evidence limitations](results/2026-11-12-qwen38-specdec-reaggregation.json).
+
+A fixed-prefix verifier diagnostic on the same host, using the public production
+owner, measures increasing cost from two through eight rows. At a 64-token
+prefix, four/six/eight rows take 122.14/149.37/167.83 ms; at 2048 tokens they take
+144.13/177.25/213.28 ms (unprofiled medians, six repetitions). All measured IDs
+match the greedy teacher and public AR. Kernel tracing attributes the short-prefix
+cost mainly to quantized projections; longer-prefix attention also grows per row.
+These are verifier-only timings, not end-to-end method rankings.
+[Protocol, selected variants, samples and kernel attribution](results/2026-11-12-qwen38-verifier-width/summary.json).
+
 ## Hy4 Flash optimization history
 
 These experiments used Hy4 Flash Q4_K_M on `zbook`. See the

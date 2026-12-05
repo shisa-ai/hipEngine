@@ -294,7 +294,8 @@ def test_group4_q8_rejects_out_of_scope_shapes(rows, k, n):
 
 
 @pytest.mark.parametrize('rows,n,kind', [
-    (1024, 4096, 'cancellation'), (1056, 8192, 'mixed_scale'), (4096, 8192, 'normal'),
+    (1024, 4096, 'cancellation'), (1056, 8192, 'mixed_scale'),
+    (2048, 4096, 'subnormal_scale'), (4096, 8192, 'normal'),
 ])
 def test_block_stage_q8_matches_checked_tile_and_cpu(rows, n, kind):
     runtime = get_hip_runtime()
