@@ -2280,6 +2280,7 @@ __global__ void gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel(
         }
       }
     }
+    uint32_t words[2][4]{};
 #pragma unroll 1
     for (int sub = 0; sub < Q4_K_SUBBLOCKS; ++sub) {
       // Weight bytes are the raw Q4_K nibble values q (0..15) exactly; the
@@ -2291,16 +2292,20 @@ __global__ void gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel(
       if constexpr (WORD_PACKED_WEIGHTS) {
         if (wcol_valid) {
           static_assert(Q4_K_BLOCK_BYTES % 4 == 0 && Q4_K_QS_OFFSET % 4 == 0);
-          const uint8_t* qs = block_ptr + Q4_K_QS_OFFSET + (sub >> 1) * 32;
-          // Select the low or high nibble in all four bytes of each word.
+          // Adjacent subblocks use opposite nibbles of the same 32 bytes.
+          if ((sub & 1) == 0) {
+            const uint8_t* qs = block_ptr + Q4_K_QS_OFFSET + (sub >> 1) * 32;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+              __builtin_memcpy(words[half], __builtin_assume_aligned(qs + half * 16, 4), 8);
+              __builtin_memcpy(words[half] + 2, __builtin_assume_aligned(qs + half * 16 + 8, 4), 8);
+            }
+          }
 #pragma unroll
           for (int half = 0; half < 2; ++half) {
-            uint32_t words[4];
-            __builtin_memcpy(words, __builtin_assume_aligned(qs + half * 16, 4), 8);
-            __builtin_memcpy(words + 2, __builtin_assume_aligned(qs + half * 16 + 8, 4), 8);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-              packed_fragments[half][i] = (words[i] >> ((sub & 1) * 4)) & 0x0f0f0f0fu;
+              packed_fragments[half][i] = (words[half][i] >> ((sub & 1) * 4)) & 0x0f0f0f0fu;
             }
           }
         }
