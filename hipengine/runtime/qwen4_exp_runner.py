@@ -212,6 +212,7 @@ from hipengine.kernels.cpu_reference.qwen4_exp import (
 from hipengine.kernels.hip_gfx1100.moe.router import QWEN4_ROUTER_FIXED_VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.kernels.registry import generation as _registry_generation
+from hipengine.kernels.hip_gfx1100.linear.dense_gemv import QWEN4_GDN_COEFF_PAIR_VARIANT
 from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     declare_f16_mirror,
     invalidate_f16_mirror,
@@ -247,7 +248,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_prefill import (
     wmma_tile_policy,
 )
 from hipengine.kvcache import KVLiveSpans
-from hipengine.loading.qwen4_exp_materialize import LAYOUT_RAW_GGUF, Qwen4ExpResidentWeights
+from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW_GGUF, Qwen4ExpResidentWeights
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
 from hipengine.loading.qwen4_exp_scratch import qwen4_exp_wide_f16_activation_nbytes
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
@@ -286,6 +287,34 @@ def _launch_qwen4_exp_dense_pair(
             launch_gguf_linear(weight, x_ptr, output, rows, in_features, n,
                 activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
                 stream=stream, runtime=runtime)
+
+
+def try_qwen4_exp_gdn_coeff_pair(
+    alpha, beta, x_ptr: int, alpha_ptr: int, beta_ptr: int,
+    rows: int, hidden: int, heads: int, *, stream=0, runtime=None,
+) -> bool:
+    """Use the exact paired projection when its registered layout fits."""
+    if (hidden, heads) != (2048, 32) or (rows != 1 and not 512 <= rows <= 4096):
+        return False
+    backend = getattr(alpha, "backend", None)
+    if not backend or backend != getattr(beta, "backend", None):
+        return False
+    for weight in (alpha, beta):
+        spec = getattr(weight, "spec", None)
+        if (getattr(spec, "layout", None), getattr(spec, "quant_key", None)) != (LAYOUT_DENSE_F32, "f32"):
+            return False
+        if getattr(getattr(spec, "source", None), "shape", None) != (heads, hidden):
+            return False
+    key = KernelKey(backend, "linear_pair", "f32", QWEN4_GDN_COEFF_PAIR_VARIANT)
+    if not is_registered(key):
+        return False
+    a_ptr, b_ptr = (w.allocation().tensor.ptr for w in (alpha, beta))
+    if (x_ptr | a_ptr | b_ptr) & 15:
+        return False
+    resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
+        x_ptr, a_ptr, b_ptr, alpha_ptr, beta_ptr, rows, stream=stream, runtime=runtime,
+    )
+    return True
 
 
 def _qwen4_exp_layer_scope_contains(slot_path: str, scope: str | None) -> bool:
@@ -10041,6 +10070,17 @@ _GDN_STATE_ROWS_CAPTURE: contextvars.ContextVar[Mapping[int, tuple[int, int]] | 
 )
 
 
+def _launch_qwen4_exp_gdn_coefficients_separately(
+    weights, mixed_ptr, scratch, rows, hidden, heads, *, stream, runtime,
+):
+    for slot, output in (("ssm_alpha", scratch.alpha), ("ssm_beta", scratch.beta)):
+        launch_gguf_linear(
+            weights[slot], mixed_ptr, output.ptr, rows, hidden, heads,
+            activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
+            stream=stream, runtime=runtime,
+        )
+
+
 def run_qwen4_exp_gdn_token_mixer(
     mixed_ptr: int,
     weights: Mapping[str, GGUFDeviceWeight],
@@ -10125,21 +10165,13 @@ def run_qwen4_exp_gdn_token_mixer(
         scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
         stream=stream, runtime=active_runtime,
     )
-    for slot, output, out_features in (
-        ("ssm_alpha", scratch.alpha, num_v_heads),
-        ("ssm_beta", scratch.beta, num_v_heads),
+    if not try_qwen4_exp_gdn_coeff_pair(
+        weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
+        scratch.beta.ptr, rows, hidden, num_v_heads, stream=stream, runtime=active_runtime,
     ):
-        launch_gguf_linear(
-            weights[slot],
-            mixed_ptr,
-            output.ptr,
-            rows,
-            hidden,
-            out_features,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            stream=stream,
-            runtime=active_runtime,
+        _launch_qwen4_exp_gdn_coefficients_separately(
+            weights, mixed_ptr, scratch, rows, hidden, num_v_heads,
+            stream=stream, runtime=active_runtime,
         )
     if rows == 1:
         qwen35_linear_attn_conv_decode_f32(

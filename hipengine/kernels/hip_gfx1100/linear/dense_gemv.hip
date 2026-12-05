@@ -2076,6 +2076,87 @@ extern "C" int hipengine_dense_gemv_out_f32(
   return static_cast<int>(hipGetLastError());
 }
 
+namespace {
+// Fold the original 256 logical threads to 128 physical threads. Each
+// half keeps its eight FP32 FMAs; the two halves meet at the original s=128.
+template<int Tile>
+__launch_bounds__(128, 4)
+__global__ void gdn_coeff_pair(const float* __restrict__ x,
+    const float* __restrict__ a, const float* __restrict__ b,
+    float* __restrict__ ya, float* __restrict__ yb, int rows) {
+  constexpr int K = 2048, N = 32;
+  const int tid = threadIdx.x;
+  const int col = blockIdx.x;
+  const int first = blockIdx.y * Tile;
+  float aa[2][Tile] = {}, bb[2][Tile] = {};
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int k = (tid + half * 128) * 8;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      float4 wa, wb;
+      __builtin_memcpy(&wa, __builtin_assume_aligned(a + col*K + k + j*4, 16), 16);
+      __builtin_memcpy(&wb, __builtin_assume_aligned(b + col*K + k + j*4, 16), 16);
+#pragma unroll
+      for (int r = 0; r < Tile; ++r) {
+        if (first + r >= rows) continue;
+        float4 xv;
+        __builtin_memcpy(&xv, __builtin_assume_aligned(x + (first+r)*K + k + j*4, 16), 16);
+        float av = aa[half][r], bv = bb[half][r];
+        av = fmaf(xv.x, wa.x, av); bv = fmaf(xv.x, wb.x, bv);
+        av = fmaf(xv.y, wa.y, av); bv = fmaf(xv.y, wb.y, bv);
+        av = fmaf(xv.z, wa.z, av); bv = fmaf(xv.z, wb.z, bv);
+        av = fmaf(xv.w, wa.w, av); bv = fmaf(xv.w, wb.w, bv);
+        aa[half][r] = av; bb[half][r] = bv;
+      }
+    }
+  }
+  __shared__ float tmp[2][Tile][128];
+#pragma unroll
+  for (int r = 0; r < Tile; ++r) {
+    tmp[0][r][tid] = aa[0][r] + aa[1][r];
+    tmp[1][r][tid] = bb[0][r] + bb[1][r];
+  }
+  __syncthreads();
+  if (tid < 64) {
+#pragma unroll
+    for (int r = 0; r < Tile; ++r) {
+      tmp[0][r][tid] += tmp[0][r][tid+64];
+      tmp[1][r][tid] += tmp[1][r][tid+64];
+    }
+  }
+  __syncthreads();
+  if (tid < 32) {
+#pragma unroll
+    for (int r = 0; r < Tile; ++r) {
+      float sa = tmp[0][r][tid] + tmp[0][r][tid+32];
+      float sb = tmp[1][r][tid] + tmp[1][r][tid+32];
+#pragma unroll
+      for (int d = 16; d > 0; d >>= 1) {
+        sa += __shfl_down(sa, d, 32);
+        sb += __shfl_down(sb, d, 32);
+      }
+      if (tid == 0 && first + r < rows) {
+        ya[(first+r)*N + col] = sa;
+        yb[(first+r)*N + col] = sb;
+      }
+    }
+  }
+}
+}
+
+extern "C" int hipengine_qwen4_gdn_coeff_pair_f32(const float* x, const float* a,
+    const float* b, float* ya, float* yb, int rows, hipStream_t stream) {
+  if (!x || !a || !b || !ya || !yb || (rows != 1 && (rows < 512 || rows > 4096)) ||
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(a) |
+        reinterpret_cast<uintptr_t>(b)) & 15)) return hipErrorInvalidValue;
+#define RUN(T) hipLaunchKernelGGL((gdn_coeff_pair<T>),dim3(32,(rows+(T)-1)/(T)),dim3(128),0,stream,x,a,b,ya,yb,rows)
+  if (rows == 1) { RUN(1); }
+  else { RUN(8); }
+#undef RUN
+  return hipGetLastError();
+}
+
 extern "C" int hipengine_dense_dual_gemv_out_bf16(
     const uint16_t* x,
     const uint16_t* weight_a,

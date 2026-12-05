@@ -2017,9 +2017,14 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
         DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
         DENSE_BF16_K2048_ROWTILE8_VARIANT,
+        QWEN4_GDN_COEFF_PAIR_VARIANT,
         dense_gemv_bf16w_k2048_rowtile8,
         dense_gemv_bf16w_k2048_rowtile8_col2,
+        qwen4_gdn_coeff_pair_f32,
     )
+    coeff_key = KernelKey(_capability("BACKEND"), "linear_pair", "f32", QWEN4_GDN_COEFF_PAIR_VARIANT)
+    if replace or not is_registered(coeff_key):
+        register(coeff_key, qwen4_gdn_coeff_pair_f32, replace=replace)
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
         gguf_q5_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
         gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out,

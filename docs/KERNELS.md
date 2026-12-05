@@ -771,6 +771,8 @@ skip the conversion when an image is declared.
 
 For Hk16/Hv32/D128 bulk prefill, the gfx1151 `qwen4exp_sigmoid_prescale_prefill` variant uses separate waves to reduce query and key normalization and publishes both sums at one barrier. It keeps each output column in registers and publishes the output RMS sum separately from the next token's query and key scratch, so no barrier is needed after the output store. The narrow wave-norm variant is its strict fallback.
 
+On gfx1151, `linear_pair / f32 / gdn_coeff_pair_k2048_n32_f32_out` computes GDN alpha and beta in one launch for K2048/N32 dense FP32 weights. It uses one row per tile in singleton decode and eight rows per tile for 512–4,096 prefill rows, with the same FP32 accumulation and reduction order as the two independent projections. Other shapes and backends keep the separate projections.
+
 ## Qwen4Exp row-split GDN prefill recurrence
 
 `linear_attn/qwen4_exp_gdn.hip`

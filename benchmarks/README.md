@@ -13,33 +13,9 @@ Last updated: **2026-12-05 UTC**
 
 Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.00–4.75% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.32–2.38× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-2b4575858.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
-In a separate hipEngine A/B, unpacking aligned Q4_K gate/up weights four bytes at a time raised public 4K prefill from 527.84–529.01 to 532.73–534.06 tok/s on code and English prompts. All six timed pairs improved with identical greedy outputs. In the English trace, the 24 affected prefill dispatches fell from 615.98 to 546.49 ms; decode dispatches were unchanged. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q4-gate-word.json).
+Pairing the recurrent alpha and beta projections raised median public 4K prefill from 543.63–546.22 to 547.14–549.15 tok/s on code and English prompts. All six prefill and full-request pairs improved with identical greedy outputs. The English GPU trace halved the coefficient projection dispatches in both prefill and decode; the median public decode gain was 0.15–0.33%. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json).
 
-Loading the Q5_K fifth-bit plane once per weight block and unpacking weights by word raised public 4K prefill from 531.77–532.90 to 540.80–542.57 tok/s on code and English prompts. All six timed pairs improved with identical greedy outputs. The 16 affected prefill dispatches fell from 480.97 to 362.44 ms in the English GPU trace. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q5-gate-word.json).
-
-Reusing those packed Q5_K words across adjacent subblocks then raised public 4K prefill from 540.42–541.28 to 542.49–543.45 tok/s on code and English prompts. All six prefill pairs improved and greedy outputs matched. The English trace put the 16 affected calls at 351.41 ms, down from 360.56 ms. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q5-gate-pair.json).
-
-Reusing packed Q4_K gate/up words across adjacent subblocks raised median public 4K prefill by 0.08% on code and 0.20% on English. All six timed prefill pairs improved with identical greedy outputs. In the English GPU trace, the 24 affected calls fell from 543.62 to 536.72 ms, with no change in decode dispatches. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q4-gate-pair.json).
-
-Specializing complete eight-row tiles and coalescing output stores for Q5_K expert down raised public 4K prefill from 543.77–544.31 to 546.64–547.24 tok/s on code and English prompts. All six timed prefill and full-request pairs improved with identical greedy outputs. The 16 affected calls fell from 460.62 to 420.67 ms in the English GPU trace, with unchanged decode compute dispatch counts. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q5-full-tile.json).
-
-In an earlier hipEngine-only test, scalar row bases for Q8 activation loads raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
-
-Batching two Q8 activation load steps raised public 4K prefill from 517.78–518.39 to 518.53–519.01 tok/s in a separate A/B. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
-
-Using one exponential per finite-score softmax update cut the ten long sparse-attention dispatches from 329.22 to 308.14 ms in a public 4K prefill trace. In a separate paired run, code prefill rose from 525.78 to 527.52 tok/s, Japanese prefill was flat, and greedy outputs matched. [Timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-single-exp.json).
-
-Column-first scheduling cut the 40 fixed K512 Q8 dispatches from 126.08 to 125.74 ms in a public 4K prefill trace. Paired public throughput was effectively unchanged, and greedy outputs matched. [Timings and traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-fma.json).
-
-Pairing independent rows in the aligned Q8 projection raised public 4K prefill from 526.22–527.00 to 528.68–528.94 tok/s on two prompts. All six paired prefill times improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-fma.json).
-
-Specializing complete four-row tiles in Q6_K expert down raised public 4K prefill from 524.93–525.47 to 526.28–526.47 tok/s on English and mixed-language prompts. All six paired prefill times improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q6-full-tile.json).
-
-Distributing gated-residual input loads across the wave cut the 80 affected 4K prefill dispatches from 895.55 to 886.01 ms. Public throughput was effectively unchanged in the paired runs, and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-input.json).
-
-Loading eight aligned BF16 weights at a time raised public 4K prefill from 515.94–519.19 to 522.32–524.30 tok/s on code and Japanese prompts. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-bf16-vec.json).
-
-On 512–768-token prompts with 128 decode transitions, two-head dense attention cut prefill median latency by 0.16–0.71% across three prompts with identical greedy outputs. The 4K request keeps the existing route. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-dense-head-pair.json).
+[Earlier kernel A/B results](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
 ### Qwen4 vs. Qwen3.6 public streaming
 
