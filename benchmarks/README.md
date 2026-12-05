@@ -8,10 +8,10 @@ Last updated: **2026-12-05 UTC**
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
-| hipEngine public API | 499.1–500.0 | 43.59–43.66 |
-| llama.cpp HIP | 1,256.9–1,288.5 | 41.62–41.63 |
+| hipEngine public API | 507.8–508.7 | 43.52–43.57 |
+| llama.cpp HIP | 1,256.0–1,286.0 | 41.55–41.59 |
 
-Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.73–4.90% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.52–2.58× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-post-repair-head.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
+Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.65–4.83% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.47–2.53× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-d379dc48c.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
 In a later hipEngine-only 4K comparison, aligned Q8 staging raised prefill from 500.92–501.43 to 503.47–503.52 tok/s across two prompts, with identical greedy outputs. All six timed pairs improved; six additional Japanese prefill pairs also improved. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-aligned-codes.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
@@ -27,10 +27,10 @@ On 512–768-token prompts with 128 decode transitions, two-head dense attention
 
 | Model and quantization | Time to first token (s) | Streaming decode (tok/s) |
 | --- | ---: | ---: |
-| Qwen4-35B-A3B UD-Q4_K_XL | 8.52–8.55 | 43.16–43.30 |
-| Qwen3.6-35B-A3B UD-Q4_K_M | 4.40–4.50 | 54.87–54.94 |
+| Qwen4-35B-A3B UD-Q4_K_XL | 8.09–8.10 | 43.89–43.97 |
+| Qwen3.6-35B-A3B UD-Q4_K_M | 4.42–4.52 | 54.83–54.86 |
 
-Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-public-stream-4k.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
+Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-d379dc48c.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
 
 A separate warm trace on two of those prompts measured 43.83–43.86 tok/s unprofiled for Qwen4 versus 54.89–54.92 for Qwen3.6. With profiling enabled, GPU kernels accounted for 60–64% of the decode time difference. The rest had no traced kernel or copy activity; the trace cannot assign it solely to CPU overhead. Qwen4 dispatched 150,779 kernels versus 80,320 for Qwen3.6 over the same 128-transition window. [Warm phase traces and kernel breakdown](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
 
