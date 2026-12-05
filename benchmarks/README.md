@@ -34,6 +34,8 @@ Specializing the Q6_K vocabulary projection raised public 4K/128 decode from 42.
 
 Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-public-stream-4k.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
 
+A separate warm trace on two of those prompts measured 43.83–43.86 tok/s unprofiled for Qwen4 versus 54.89–54.92 for Qwen3.6. With profiling enabled, GPU kernels accounted for 60–64% of the decode time difference. The rest had no traced kernel or copy activity; the trace cannot assign it solely to CPU overhead. Qwen4 dispatched 150,779 kernels versus 80,320 for Qwen3.6 over the same 128-transition window. [Warm phase traces and kernel breakdown](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
+
 After the [Q4_K packing change](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json), a separate hipEngine-only A/B measured **469.1–470.2 prefill tok/s** on two 4K prompts, up from 467.1–468.1 tok/s with identical greedy outputs. [Paired recurrent prefill timings](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
 
 The [two-column BF16 public API comparison](results/2026-12-05-gfx1151-qwen4-bf16-coltile.json) measured **478.8–479.9 prefill tok/s** on two 4K prompts, up from 474.0–474.7 after sharing BF16 projection inputs across two output columns. Greedy outputs matched. This run did not refresh the llama.cpp comparison.
