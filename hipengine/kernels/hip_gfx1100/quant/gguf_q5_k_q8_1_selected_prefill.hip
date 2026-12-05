@@ -161,7 +161,7 @@ bool valid_selected_dual_common(
     int64_t tile_m,
     int64_t tile_n);
 
-template <typename scalar_t, bool token_packed>
+template <typename scalar_t, bool token_packed, bool word_packed_weights>
 __launch_bounds__(128, 2)
 __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
     const scalar_t* __restrict__ x,
@@ -341,14 +341,36 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
         }
       }
     }
+    uint32_t high[8]{};
+    if constexpr (word_packed_weights) {
+      static_assert(Q5_K_BLOCK_BYTES % 4 == 0 && Q5_K_QH_OFFSET % 4 == 0 &&
+                    Q5_K_QS_OFFSET % 4 == 0);
+      // The same fifth-bit plane supplies all eight subblocks.
+      if (wcol_valid) {
+        __builtin_memcpy(high, __builtin_assume_aligned(block_ptr + Q5_K_QH_OFFSET, 4), sizeof(high));
+      }
+    }
 #pragma unroll 1
     for (int sub = 0; sub < Q5_K_SUBBLOCKS; ++sub) {
-      // Weight bytes are the raw Q5_K q values (0..31) exactly; the
-      // min-offset term is reconstructed per subblock from the staged
-      // activation q8 sums (llama mul_mat_q ds-trick), so the weight path has
-      // no requantization error at all.
+      // The unsigned values written to B are the original 5-bit weights.
       int8_t wq8[32];
-      if (wcol_valid) {
+      iu8_int32x4 packed_fragments[2]{};
+      if constexpr (word_packed_weights) {
+        if (wcol_valid) {
+          const uint8_t* qs = block_ptr + Q5_K_QS_OFFSET + (sub >> 1) * 32;
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            uint32_t low[4];
+            __builtin_memcpy(low, __builtin_assume_aligned(qs + half * 16, 4), sizeof(low));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const uint32_t lo = (low[i] >> ((sub & 1) * 4)) & 0x0f0f0f0fu;
+              const uint32_t hi = ((high[half * 4 + i] >> sub) & 0x01010101u) << 4;
+              packed_fragments[half][i] = lo | hi;
+            }
+          }
+        }
+      } else if (wcol_valid) {
 #pragma unroll
         for (int l = 0; l < 32; ++l) {
           wq8[l] = static_cast<int8_t>(gguf_q5_k_quant(block_ptr, sub, l));
@@ -369,11 +391,13 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
         }
 #pragma unroll
         for (int khalf = 0; khalf < 2; ++khalf) {
-          signed char bbytes[16];
-#pragma unroll
-          for (int j = 0; j < 16; ++j) bbytes[j] = wq8[khalf * 16 + j];
           iu8_int32x4 b_frag;
-          {
+          if constexpr (word_packed_weights) {
+            b_frag = packed_fragments[khalf];
+          } else {
+            signed char bbytes[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) bbytes[j] = wq8[khalf * 16 + j];
             int32_t words[4];
             memcpy(words, bbytes, 16);
             b_frag = (iu8_int32x4){words[0], words[1], words[2], words[3]};
@@ -738,14 +762,24 @@ static int launch_selected_dual_wmma_iu8_risk(
                        block, 0, stream, x, packed, count);
     if (const auto status = hipGetLastError(); status != hipSuccess) return status;
   }
-  hipLaunchKernelGGL(
-      (gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<scalar_t, token_packed>),
-      grid, block, 0, stream,
-      x, packed, sorted_lanes, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
-      qweight_b, out, risk_count, risk_indices, max_risks, risk_multiplier,
-      compact_rows, in_features, out_features_a, out_features_b, expert_stride,
-      num_experts, wmma_total_rows);
-  return static_cast<int>(hipGetLastError());
+  const auto launch = [&](auto word_packed) {
+    hipLaunchKernelGGL(
+        (gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<
+            scalar_t, token_packed, decltype(word_packed)::value>),
+        grid, block, 0, stream,
+        x, packed, sorted_lanes, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
+        qweight_b, out, risk_count, risk_indices, max_risks, risk_multiplier,
+        compact_rows, in_features, out_features_a, out_features_b, expert_stride,
+        num_experts, wmma_total_rows);
+    return static_cast<int>(hipGetLastError());
+  };
+  if constexpr (token_packed) {
+    // The token-packed route requires native, unpadded expert strides.
+    if (((reinterpret_cast<uintptr_t>(qweight_a) | reinterpret_cast<uintptr_t>(qweight_b)) & 3u) == 0) {
+      return launch(std::true_type{});
+    }
+  }
+  return launch(std::false_type{});
 }
 
 template <bool native = false>

@@ -229,13 +229,21 @@ class _Allocs:
             free(device)
 
 
-def _run_candidate(fixture, runtime, library, *, risk_multiplier, allocs, tokens=None, lanes=None):
+def _run_candidate(
+    fixture, runtime, library, *, risk_multiplier, allocs, tokens=None, lanes=None,
+    weight_offset=0,
+):
     dx = allocs.upload(fixture.x_host, runtime)
     d_start = allocs.upload(fixture.expert_start_compact, runtime)
     d_wmma = allocs.upload(fixture.expert_start_wmma, runtime)
     d_tile = allocs.upload(fixture.tile_expert, runtime)
-    d_qa = allocs.upload(fixture.qweight_a, runtime)
-    d_qb = allocs.upload(fixture.qweight_b, runtime)
+
+    def upload_weight(weight):
+        if weight_offset:
+            weight = np.pad(weight.view(np.uint8).ravel(), (weight_offset, 0))
+        return allocs.upload(weight, runtime).ptr + weight_offset
+
+    qa, qb = map(upload_weight, (fixture.qweight_a, fixture.qweight_b))
     total = fixture.out_features_a + fixture.out_features_b
     d_out = allocs.alloc(fixture.compact_rows * total, np.uint16, runtime)
     capacity = fixture.compact_rows * total
@@ -258,14 +266,14 @@ def _run_candidate(fixture, runtime, library, *, risk_multiplier, allocs, tokens
             sorted_lanes_ptr=allocs.upload(lanes, runtime).ptr,
         )
     launch(
-        source.ptr, d_start.ptr, d_wmma.ptr, d_tile.ptr, d_qa.ptr, d_qb.ptr,
+        source.ptr, d_start.ptr, d_wmma.ptr, d_tile.ptr, qa, qb,
         d_out.ptr, d_risk_count.ptr, d_risk_indices.ptr, capacity,
         risk_multiplier, fixture.compact_rows, fixture.in_features,
         fixture.out_features_a, fixture.out_features_b, fixture.num_experts,
         fixture.wmma_total_rows, library=library, runtime=runtime, **pack_args,
     )
     sparse_repair(
-        dx.ptr, d_start.ptr, d_qa.ptr, d_qb.ptr, d_out.ptr,
+        dx.ptr, d_start.ptr, qa, qb, d_out.ptr,
         d_risk_count.ptr, d_risk_indices.ptr, capacity, fixture.compact_rows,
         fixture.in_features, fixture.out_features_a, fixture.out_features_b,
         fixture.num_experts, library=library, runtime=runtime,
@@ -322,14 +330,18 @@ def test_token_packed_risk_and_repair_match_checked_and_row4():
     allocs = _Allocs()
     try:
         checked, checked_risks = _run_candidate(fixture, runtime, library, risk_multiplier=16, allocs=allocs)
-        packed, packed_risks = _run_candidate(fixture, runtime, library, risk_multiplier=16, allocs=allocs,
-                                               tokens=tokens, lanes=lanes)
+        packed_args = dict(risk_multiplier=16, allocs=allocs, tokens=tokens, lanes=lanes)
+        packed, packed_risks = _run_candidate(fixture, runtime, library, **packed_args)
+        unaligned, unaligned_risks = _run_candidate(
+            fixture, runtime, library, **packed_args, weight_offset=1,
+        )
         strict = _run_parent(fixture, runtime, library, allocs)
     finally:
         allocs.free()
     np.testing.assert_array_equal(packed, checked)
     np.testing.assert_array_equal(packed, strict)
-    assert packed_risks == checked_risks >= 16 * 1024
+    np.testing.assert_array_equal(packed, unaligned)
+    assert unaligned_risks == packed_risks == checked_risks >= 16 * 1024
 
 
 _FIXTURE_CASES = [

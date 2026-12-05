@@ -15,6 +15,8 @@ Ranges are per-prompt medians for four matched prompts. hipEngine decoded 4.58�
 
 In a separate hipEngine A/B, unpacking aligned Q4_K gate/up weights four bytes at a time raised public 4K prefill from 527.84–529.01 to 532.73–534.06 tok/s on code and English prompts. All six timed pairs improved with identical greedy outputs. In the English trace, the 24 affected prefill dispatches fell from 615.98 to 546.49 ms; decode dispatches were unchanged. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q4-gate-word.json).
 
+Loading the Q5_K fifth-bit plane once per weight block and unpacking weights by word raised public 4K prefill from 531.77–532.90 to 540.80–542.57 tok/s on code and English prompts. All six timed pairs improved with identical greedy outputs. The 16 affected prefill dispatches fell from 480.97 to 362.44 ms in the English GPU trace. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q5-gate-word.json).
+
 In an earlier hipEngine-only test, scalar row bases for Q8 activation loads raised public 4K prefill from 508.66–509.16 to 517.22–517.33 tok/s on code and Japanese prompts. All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json) · [Optimization history](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
 Batching two Q8 activation load steps raised public 4K prefill from 517.78–518.39 to 518.53–519.01 tok/s in a separate A/B. All six timed prefill pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
