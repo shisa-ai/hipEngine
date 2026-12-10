@@ -46,9 +46,9 @@ ABSOLUTE_PATH_EXEMPT = ("docs/testing/", "docs/examples/", "benchmarks/results/"
 SECTIONS = {
     "": ("Top level", "Rules and live references every agent should know exist."),
     "reference": ("Reference", "Current subsystem contracts. Read the one your task touches."),
-    "campaigns": ("Campaigns", "Bounded model/hardware campaigns. Mostly closed; kept as evidence."),
+    "campaigns": ("Campaigns", "History. Read only when working on that campaign; nothing here binds."),
     "model-cards": ("Model cards", "Per-model support status, quality, and integration notes."),
-    "archive": ("Archive", "Superseded documents, closed proposals, and frozen history."),
+    "archive": ("Archive", "History: superseded documents and closed proposals. Read only for a specific past decision; nothing here binds."),
 }
 #  Not part of the indexed doc set.
 EXCLUDE_DIRS = ("examples", "testing")

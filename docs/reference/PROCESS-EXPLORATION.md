@@ -1,7 +1,10 @@
 ---
-status: current
+status: superseded
 owns: Approved methodology for broad optimization searches: hypothesis beams, evaluation firewalls, anti-overfitting gates.
+superseded_by: docs/OPTIMIZATION.md
 ---
+> **Superseded on 2026-12-11.** The optimization loop replaces this search methodology. Current policy: [`OPTIMIZATION.md`](../OPTIMIZATION.md). Kept as history; nothing here binds.
+
 # Optimization Exploration Methodology
 
 Status: approved methodology for exploratory optimization work as of 2026-08-15.

@@ -2963,7 +2963,7 @@ for the current gfx1151 FP32 production profile.
 MTP ratios always use a true no-MTP AR path from the same protocol. Verifier
 `off`/`B0` diagnostics are not speedup denominators. The full category suite,
 heldouts, and anti-gaming rules are mandatory; see
-[`docs/BENCHMARK.md`](../docs/BENCHMARK.md#anti-gaming).
+[`docs/BENCHMARK.md`](../docs/BENCHMARK.md#3-anti-gaming).
 
 ## Maple-Preview retained backend comparison
 

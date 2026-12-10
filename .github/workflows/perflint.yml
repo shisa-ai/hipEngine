@@ -1,15 +1,12 @@
 name: Focused performance analysis
 
+# Paused 2026-12-11 (lead decision): perflint no longer runs on pull requests.
+# Restore the pull_request trigger below to re-enable it:
+#   pull_request:
+#     paths: ['hipengine/**', 'scripts/**', 'tests/**', 'audit/**',
+#             'conftest.py', 'pyproject.toml', '.github/workflows/perflint.yml']
 on:
-  pull_request:
-    paths:
-      - 'hipengine/**'
-      - 'scripts/**'
-      - 'tests/**'
-      - 'audit/**'
-      - 'conftest.py'
-      - 'pyproject.toml'
-      - '.github/workflows/perflint.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read

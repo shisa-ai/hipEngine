@@ -13,10 +13,12 @@ def test_repository_uses_tier_names_and_isolates_unit_imports(root: str) -> None
     assert inspect_tests(Path(__file__).resolve().parents[1] / root) == []
 
 
-def test_product_and_audit_contract_tests_are_in_default_discovery() -> None:
+def test_product_tests_are_in_default_discovery() -> None:
+    # audit/tests left default discovery when audit/perflint were paused
+    # (2026-12-11 lead decision); they still run when named explicitly.
     project = Path(__file__).resolve().parents[1] / "pyproject.toml"
     config = tomllib.loads(project.read_text())["tool"]["pytest"]["ini_options"]
-    assert {"tests", "audit/tests"} <= set(config["testpaths"])
+    assert "tests" in set(config["testpaths"])
 
 
 def test_explicit_audit_collection_respects_nonunit_suite() -> None:
