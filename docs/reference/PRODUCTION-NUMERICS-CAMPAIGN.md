@@ -1,7 +1,10 @@
 ---
-status: current
+status: superseded
 owns: Approved evaluator, calibration, historical-candidate, c1, and c>N/A4 execution plan.
+superseded_by: docs/EXECUTION-PROFILES.md
 ---
+> **Superseded on 2026-12-11.** This plan implemented the strict-relative KL envelope, which is now a diagnostic. Current policy: [`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md). Kept as history; nothing here binds.
+
 # Production Numerics Performance Campaign
 
 Status: **approved; P0-P4 infrastructure complete; first ZBook c1/cN package decision complete with public default blocked on soak; the next ZBook tuning cycle has a frozen PLAN/PUNCHLIST; W7900/specialized recovery and named-profile certification remain open**

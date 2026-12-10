@@ -1,11 +1,13 @@
 ---
-status: normative
+status: current
 owns: The protocol every cross-engine comparison on this host follows: fixtures, settings, and what a comparable row must record.
 ---
 # Cross-Engine Comparison Protocol
 
-Status: 2026-10-12, active campaign. Normative for every cross-engine
-comparison run on this host. Companion documents:
+Status: 2026-10-12, written for the Qwen4Exp campaign; the recommended
+setup for cross-engine comparisons on this host. Since 2026-12-11 its G1/G2
+strict-teacher rows are diagnostics; quality decisions follow
+[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §4. Companion documents:
 [`QWEN4EXP-STATUS.md`](QWEN4EXP-STATUS.md) §1.2 (prior same-fixture rows),
 [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) (the hipEngine-internal gates
 this document references but does not modify), and
