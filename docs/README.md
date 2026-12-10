@@ -27,6 +27,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 <!-- BEGIN GENERATED: top -->
 | Document | Status | Owns |
 | --- | --- | --- |
+| [`ANALYSIS-OPTIMIZATION-GAP.md`](ANALYSIS-OPTIMIZATION-GAP.md) | current | Verified analysis of why hipEngine trails llama.cpp and Gufo on Qwen4-35B-A3B gfx1151 prefill, why the agent optimization loop stopped closing the gap, and the recommended technical and process changes. |
 | [`API.md`](API.md) | current | OpenAI-compatible server usage, endpoint support, request/response semantics, and current limitations. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | current | Architecture navigation, production subsystem ownership, dependency boundaries, and the distinction between kernel selection and request lifecycle. |
 | [`BENCHMARK.md`](BENCHMARK.md) | **normative** | Benchmark protocols, baselines to beat, required evidence fields, correctness thresholds, and artifact/rollup format. |
