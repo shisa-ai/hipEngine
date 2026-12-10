@@ -1,0 +1,359 @@
+{
+ "schema": 1,
+ "kind": "qwen4_35b_routed_f16_prefill_ab",
+ "created_at": "2026-12-10T17:03:04Z",
+ "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+ "profile_manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea",
+ "prefill_chunk_size": 4096,
+ "rounds": 2,
+ "rotation": [
+  false,
+  true,
+  true,
+  false
+ ],
+ "summary": {
+  "code-p4096": {
+   "strict_median_ms": 7497.88389,
+   "routed_median_ms": 5784.500051,
+   "ratio": 0.7714843462319874,
+   "strict_tok_s": 546.2874672496429,
+   "routed_tok_s": 708.0992244596663,
+   "first_token_match": true
+  },
+  "general_en-p4096": {
+   "strict_median_ms": 7491.717306,
+   "routed_median_ms": 5810.675953,
+   "ratio": 0.775613349471465,
+   "strict_tok_s": 546.7371275100807,
+   "routed_tok_s": 704.9093828550656,
+   "first_token_match": true
+  },
+  "general_ja-p4096": {
+   "strict_median_ms": 7489.388431,
+   "routed_median_ms": 5805.134004,
+   "ratio": 0.7751145580821324,
+   "strict_tok_s": 546.9071390456768,
+   "routed_tok_s": 705.5823340473572,
+   "first_token_match": true
+  },
+  "mixed_ja_en-p4096": {
+   "strict_median_ms": 7494.901681,
+   "routed_median_ms": 5808.563474,
+   "ratio": 0.7750019574939904,
+   "strict_tok_s": 546.504834130592,
+   "routed_tok_s": 705.1657468037166,
+   "first_token_match": true
+  }
+ },
+ "rows": [
+  {
+   "case": "code-p4096",
+   "round": 0,
+   "routed_f16": false,
+   "prefill_ms": 7513.323956,
+   "first_token": 248068,
+   "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+  },
+  {
+   "case": "code-p4096",
+   "round": 0,
+   "routed_f16": true,
+   "prefill_ms": 5771.844619,
+   "first_token": 248068,
+   "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+  },
+  {
+   "case": "code-p4096",
+   "round": 0,
+   "routed_f16": true,
+   "prefill_ms": 5783.585737,
+   "first_token": 248068,
+   "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+  },
+  {
+   "case": "code-p4096",
+   "round": 0,
+   "routed_f16": false,
+   "prefill_ms": 7497.88389,
+   "first_token": 248068,
+   "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+  },
+  {
+   "case": "code-p4096",
+   "round": 1,
+   "routed_f16": false,
+   "prefill_ms": 7473.090896,
+   "first_token": 248068,
+   "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+  },
+  {
+   "case": "code-p4096",
+   "round": 1,
+   "routed_f16": true,
+   "prefill_ms": 5796.601712,
+   "first_token": 248068,
+   "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+  },
+  {
+   "case": "code-p4096",
+   "round": 1,
+   "routed_f16": true,
+   "prefill_ms": 5784.500051,
+   "first_token": 248068,
+   "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+  },
+  {
+   "case": "code-p4096",
+   "round": 1,
+   "routed_f16": false,
+   "prefill_ms": 7481.276602,
+   "first_token": 248068,
+   "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75"
+  },
+  {
+   "case": "general_en-p4096",
+   "round": 0,
+   "routed_f16": false,
+   "prefill_ms": 7491.717306,
+   "first_token": 248068,
+   "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91"
+  },
+  {
+   "case": "general_en-p4096",
+   "round": 0,
+   "routed_f16": true,
+   "prefill_ms": 5810.994852,
+   "first_token": 248068,
+   "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91"
+  },
+  {
+   "case": "general_en-p4096",
+   "round": 0,
+   "routed_f16": true,
+   "prefill_ms": 5805.876235,
+   "first_token": 248068,
+   "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91"
+  },
+  {
+   "case": "general_en-p4096",
+   "round": 0,
+   "routed_f16": false,
+   "prefill_ms": 7496.579049,
+   "first_token": 248068,
+   "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91"
+  },
+  {
+   "case": "general_en-p4096",
+   "round": 1,
+   "routed_f16": false,
+   "prefill_ms": 7480.09008,
+   "first_token": 248068,
+   "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91"
+  },
+  {
+   "case": "general_en-p4096",
+   "round": 1,
+   "routed_f16": true,
+   "prefill_ms": 5810.675953,
+   "first_token": 248068,
+   "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91"
+  },
+  {
+   "case": "general_en-p4096",
+   "round": 1,
+   "routed_f16": true,
+   "prefill_ms": 5786.55853,
+   "first_token": 248068,
+   "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91"
+  },
+  {
+   "case": "general_en-p4096",
+   "round": 1,
+   "routed_f16": false,
+   "prefill_ms": 7485.765115,
+   "first_token": 248068,
+   "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91"
+  },
+  {
+   "case": "general_ja-p4096",
+   "round": 0,
+   "routed_f16": false,
+   "prefill_ms": 7480.397785,
+   "first_token": 248068,
+   "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87"
+  },
+  {
+   "case": "general_ja-p4096",
+   "round": 0,
+   "routed_f16": true,
+   "prefill_ms": 5797.27655,
+   "first_token": 248068,
+   "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87"
+  },
+  {
+   "case": "general_ja-p4096",
+   "round": 0,
+   "routed_f16": true,
+   "prefill_ms": 5800.303044,
+   "first_token": 248068,
+   "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87"
+  },
+  {
+   "case": "general_ja-p4096",
+   "round": 0,
+   "routed_f16": false,
+   "prefill_ms": 7489.388431,
+   "first_token": 248068,
+   "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87"
+  },
+  {
+   "case": "general_ja-p4096",
+   "round": 1,
+   "routed_f16": false,
+   "prefill_ms": 7489.121241,
+   "first_token": 248068,
+   "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87"
+  },
+  {
+   "case": "general_ja-p4096",
+   "round": 1,
+   "routed_f16": true,
+   "prefill_ms": 5805.134004,
+   "first_token": 248068,
+   "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87"
+  },
+  {
+   "case": "general_ja-p4096",
+   "round": 1,
+   "routed_f16": true,
+   "prefill_ms": 5815.47597,
+   "first_token": 248068,
+   "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87"
+  },
+  {
+   "case": "general_ja-p4096",
+   "round": 1,
+   "routed_f16": false,
+   "prefill_ms": 7499.136408,
+   "first_token": 248068,
+   "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87"
+  },
+  {
+   "case": "mixed_ja_en-p4096",
+   "round": 0,
+   "routed_f16": false,
+   "prefill_ms": 7493.30205,
+   "first_token": 248068,
+   "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51"
+  },
+  {
+   "case": "mixed_ja_en-p4096",
+   "round": 0,
+   "routed_f16": true,
+   "prefill_ms": 5798.274449,
+   "first_token": 248068,
+   "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51"
+  },
+  {
+   "case": "mixed_ja_en-p4096",
+   "round": 0,
+   "routed_f16": true,
+   "prefill_ms": 5808.563474,
+   "first_token": 248068,
+   "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51"
+  },
+  {
+   "case": "mixed_ja_en-p4096",
+   "round": 0,
+   "routed_f16": false,
+   "prefill_ms": 7498.258459,
+   "first_token": 248068,
+   "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51"
+  },
+  {
+   "case": "mixed_ja_en-p4096",
+   "round": 1,
+   "routed_f16": false,
+   "prefill_ms": 7489.489217,
+   "first_token": 248068,
+   "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51"
+  },
+  {
+   "case": "mixed_ja_en-p4096",
+   "round": 1,
+   "routed_f16": true,
+   "prefill_ms": 5806.89721,
+   "first_token": 248068,
+   "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51"
+  },
+  {
+   "case": "mixed_ja_en-p4096",
+   "round": 1,
+   "routed_f16": true,
+   "prefill_ms": 5810.137275,
+   "first_token": 248068,
+   "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51"
+  },
+  {
+   "case": "mixed_ja_en-p4096",
+   "round": 1,
+   "routed_f16": false,
+   "prefill_ms": 7494.901681,
+   "first_token": 248068,
+   "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51"
+  }
+ ],
+ "source": {
+  "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+  "head": "36c894e4deceb6ea15bdc53dd156cdfaefd9e062",
+  "tracked_clean": true
+ },
+ "host": {
+  "hostname": "gfx1151",
+  "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+  "kernel": "7.3.1-1-cachyos",
+  "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+  "cpu_governors": {
+   "powersave": 32
+  },
+  "gpu_clock_policies": {
+   "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+  },
+  "rocm_platform": "10.0.0",
+  "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+ },
+ "model": {
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+  "shards": [
+   {
+    "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "bytes": 24719106144,
+    "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+   },
+   {
+    "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "bytes": 11520258240,
+    "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+   }
+  ],
+  "note": "The 2026-12-09 update grafts the updated MTP block into shard 1 (revision baa46a43 -> 252c8a4e). The AR path reproduces the 2026-12-04 strict and routed-F16 trajectories bit for bit, including the 0.01176882162562372 mean KL, so only the MTP block changed."
+ },
+ "command": [
+  "routed_4k_ab.py",
+  "--fixture",
+  "/tmp/qwen4-perf-fixture.json",
+  "--rounds",
+  "2",
+  "--max-sequence-length",
+  "4240",
+  "--prefill-chunk-size",
+  "4096"
+ ],
+ "limitations": [
+  "Prefill only; decode is unchanged by the routed-expert owner.",
+  "Two warm visits and two rounds per case with rotated arm order; medians over four measured visits per arm per case.",
+  "The routed-F16 arm is not a promoted route; this is the price of a candidate, not a serving result."
+ ]
+}
