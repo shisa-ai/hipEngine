@@ -124,7 +124,7 @@ the same artifact, quant and KV policy.
 
 | Check | Binding requirement |
 | --- | --- |
-| Gold-text likelihood | Teacher-forced NLL over committed text (the canonical category suite `benchmarks/prompts/mtpbench-code-general-ja.jsonl` plus the long retrieval suite `benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl` for long-context models). Mean ΔNLL (production − strict) `<= 0.005` nats/token overall (≈0.5% perplexity) and `<= 0.02` in every category. |
+| Gold-text likelihood | Teacher-forced NLL over committed gold text (hand-written answers to the canonical category suite, `benchmarks/prompts/quality-gate-gold-v1.jsonl`, plus the long retrieval suite `benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl` for long-context models). Mean ΔNLL (production − strict) `<= 0.005` nats/token overall (≈0.5% perplexity) and `<= 0.02` in every category. |
 | Task battery | Every predeclared task check that applies to the model (long-context retrieval, code execution/tests, structured-output parsing, multilingual, tool schemas) passes at least as many items as `strict`, minus at most one item or 2%, whichever is larger. Retrieval must match `strict` exactly. |
 | Determinism and finiteness | Three identical repeats under the same schedule; finite logits and state. |
 | Ownership | Every §3 surface exact under the applicable dynamic scenarios (ragged lengths, neighbor substitution, cancellation, width transitions). |
@@ -134,12 +134,19 @@ definition. Report alongside, never as the decision: NLL of the same GGUF
 under llama.cpp, or of a BF16 teacher where available. A gap of more than 1%
 against llama.cpp on the same GGUF triggers a bug hunt in both of our profiles.
 
-**Tooling.** The gold-text NLL mode is an extension of the existing
-strict-teacher evaluator ([`reference/TESTING-RECIPES.md`](reference/TESTING-RECIPES.md)):
-force the gold token chain instead of the strict chain and record the gold
-token's log-probability. Until that mode lands as `scripts/quality_gate.py`,
-which is the clearing command for this gate, a lead may promote on the operator
-gate plus the task battery plus a reviewed sample of outputs.
+**Tooling.** [`scripts/quality_gate.py`](../scripts/quality_gate.py) is the
+clearing command for the likelihood, retrieval, determinism and finiteness
+checks. It teacher-forces both profiles through the gold answers in
+`benchmarks/prompts/quality-gate-gold-v1.jsonl` (hand-written answers to the
+canonical category suite, so neither arm's own output defines the gold) and
+the long retrieval suite, then applies the limits above. Exit status 0 is a
+pass. A `--limit` run is a harness smoke test, not a gate result. Ownership and
+the rest of the task battery are not covered by the tool; the report lists them
+under `not_covered`.
+
+```bash
+uv run python scripts/quality_gate.py --model <gguf path> --output <report.json>
+```
 
 **Diagnostics, never decisions.** Strict-relative KL, top-1 agreement, and
 free-running generated-ID equality are reported because they localize drift and
