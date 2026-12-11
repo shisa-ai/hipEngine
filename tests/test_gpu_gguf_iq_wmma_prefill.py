@@ -3,9 +3,9 @@
 The route expands raw IQ blocks into fp16 WMMA operands and reads activations
 straight from the caller's bf16 buffer, so unlike the integer-MMQ route it has
 no quantized activation plane. Measured on real tensors it lands at the strict
-GEMV's accuracy (both at the bf16 output floor) while the integer MMQ sits
-~3.4x above; it is 1.4-2.1x slower than the integer MMQ and 5-8x faster than
-the GEMV, so it is registered but not routed by any dispatch policy.
+GEMV's accuracy (both at the bf16 output floor). The cooperative IQ4_XS
+variant shares weight expansion across waves without changing the one-wave
+accumulation order.
 """
 from __future__ import annotations
 
@@ -84,14 +84,8 @@ def test_is_the_dense_iq_prefill_default_on_both_hip_backends(backend):
     assert set(policy) == {"gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
                            "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs"}
     for quant, entry in policy.items():
-        # IQ4_XS routes to the cooperative shared-LDS owner on gfx1100
-        # (bit-exact sibling, same registered family); the one-wave variant
-        # remains the default for the other six quants and on gfx1151.
-        # gfx1100 routes by quant through the cooperative owners; the
-        # split quants (Q3_K, IQ2_S, IQ2_XS) and IQ3_S take the 32-column
-        # cooperative owner, IQ4_XS and IQ4_NL the 64-column one.
-        if backend == "hip_gfx1100" and quant in ("gguf_iq4_xs",
-                                                  "gguf_iq4_nl"):
+        # gfx1151 switches only IQ4_XS to the 64-column cooperative owner.
+        if quant == "gguf_iq4_xs" or (backend == "hip_gfx1100" and quant == "gguf_iq4_nl"):
             assert entry["variant"] == w4a16._COOP64_VARIANT, quant
         elif backend == "hip_gfx1100" and quant in ("gguf_q3_k", "gguf_iq3_s"):
             assert entry["variant"] == w4a16._COOP_VARIANT, quant
@@ -131,6 +125,91 @@ def test_iq4_nl_block_alignment_is_32_not_256():
 # ------------------------------------------------------------------- numerics
 
 
+@pytest.mark.parametrize("rows", (129, 256, 273))
+def test_iq4_xs_fp16_staging_matches_inline_cast(library, rows):
+    from contextlib import ExitStack
+    import json
+
+    from hipengine.core.memory import (copy_device_to_host, copy_host_to_device,
+                                       free, host_array_ptr, malloc)
+    from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_fp16
+    from hipengine.kernels.registry import resolve
+
+    entries = json.loads((FIXTURE / "real_rows.json").read_text())["entries"]
+    entry = next(e for e in entries if e["type"] == "IQ4_XS")
+    with np.load(FIXTURE / "real_rows.npz") as data:
+        source = data[entry["key"] + "_raw"]
+        k = data[entry["key"] + "_f32"].shape[1]
+    n = 128
+    raw = np.ascontiguousarray(source[np.arange(n) % len(source)])
+    x = bf16(np.random.default_rng(17).normal(0, 0.1, (rows, k)))
+    want = np.empty((rows, n), dtype=np.uint16)
+    got = np.empty_like(want)
+    load_backend_kernel_package("hip_gfx1151")
+    staged = resolve(backend="hip_gfx1151", layer="linear", quant="gguf_iq4_xs",
+                     variant=w4a16._COOP64_FP16_VARIANT)
+
+    with ExitStack() as stack:
+        def alloc(nbytes, host=None):
+            buffer = malloc(nbytes)
+            stack.callback(free, buffer)
+            if host is not None:
+                copy_host_to_device(buffer, host_array_ptr(host), nbytes)
+            return buffer
+
+        x_b, w_b = alloc(x.nbytes, x), alloc(raw.nbytes, raw)
+        stage, out = alloc(x.nbytes), alloc(got.nbytes)
+        w4a16.launch_coop64(x_b.ptr, w_b.ptr, out.ptr, rows, k, n,
+                           quant="gguf_iq4_xs", library=library)
+        copy_device_to_host(host_array_ptr(want), out, want.nbytes)
+        bf16_to_fp16(x_b.ptr, stage.ptr, rows * k)
+        staged(stage.ptr, w_b.ptr, out.ptr, rows, k, n, library=library)
+        copy_device_to_host(host_array_ptr(got), out, got.nbytes)
+    assert np.isfinite(bf16_f32(got)).all()
+    np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("backend", ("hip_gfx1100", "hip_gfx1151"))
+def test_one_row_tile_iq4_xs_owner_is_registered_on_both_hip_backends(backend):
+    load_backend_kernel_package(backend)
+    assert is_registered(KernelKey(backend, "linear", "gguf_iq4_xs", w4a16._COOP64_R1_VARIANT))
+
+
+@pytest.mark.parametrize("rows", (8, 40, 64, 96))
+def test_iq4_xs_one_row_tile_matches_the_two_row_tile_owner(library, rows):
+    """The one-row-tile owner changes only how row tiles are split per wave."""
+    import json
+
+    from hipengine.core.memory import (copy_device_to_host, copy_host_to_device,
+                                       free, host_array_ptr, malloc)
+
+    entries = json.loads((FIXTURE / "real_rows.json").read_text())["entries"]
+    entry = next(e for e in entries if e["type"] == "IQ4_XS")
+    with np.load(FIXTURE / "real_rows.npz") as data:
+        source = data[entry["key"] + "_raw"]
+        k = data[entry["key"] + "_f32"].shape[1]
+    n = 128
+    raw = np.ascontiguousarray(source[np.arange(n) % len(source)])
+    x = bf16(np.random.default_rng(23).normal(0, 0.1, (rows, k)))
+    want = np.empty((rows, n), dtype=np.uint16)
+    got = np.empty_like(want)
+    bufs = []
+    try:
+        def dev(a):
+            b = malloc(a.nbytes); bufs.append(b)
+            copy_host_to_device(b, host_array_ptr(a), a.nbytes); return b
+        x_b, w_b = dev(x), dev(raw)
+        o_b = malloc(want.nbytes); bufs.append(o_b)
+        for launch, into in ((w4a16.launch_coop64, want), (w4a16.launch_coop64_r1, got)):
+            launch(x_b.ptr, w_b.ptr, o_b.ptr, rows, k, n, quant="gguf_iq4_xs", library=library)
+            copy_device_to_host(host_array_ptr(into), o_b, into.nbytes)
+    finally:
+        for b in reversed(bufs):
+            free(b)
+    assert np.isfinite(bf16_f32(want)).all()
+    np.testing.assert_array_equal(got, want)
+
+
 @pytest.mark.parametrize("quant", ("IQ4_XS", "IQ4_NL", "IQ3_S", "Q3_K",
                                  "IQ2_S", "IQ2_XS"))
 @pytest.mark.parametrize("rows", (16, 64))
@@ -167,6 +246,7 @@ def test_matches_the_strict_gemv_on_real_rows(library, quant, rows):
     dense_lib = build_gguf_iq_dense()
     got = np.zeros((rows, n), dtype=np.uint16)
     ref = np.zeros((rows, n), dtype=np.uint16)
+    cooperative = np.empty_like(got) if quant == "IQ4_XS" else None
     bufs = []
     try:
         def dev(a):
@@ -182,10 +262,16 @@ def test_matches_the_strict_gemv_on_real_rows(library, quant, rows):
                      quant=qkey, library=library)
         copy_device_to_host(host_array_ptr(ref), r_b, ref.nbytes)
         copy_device_to_host(host_array_ptr(got), o_b, got.nbytes)
+        if cooperative is not None:
+            w4a16.launch_coop64(x_b.ptr, w_b.ptr, o_b.ptr, rows, k, n,
+                               quant=qkey, library=library)
+            copy_device_to_host(host_array_ptr(cooperative), o_b, cooperative.nbytes)
     finally:
         for b in reversed(bufs):
             free(b)
 
+    if cooperative is not None:
+        np.testing.assert_array_equal(cooperative, got)
     a = bf16_f32(ref).astype(np.float64)
     c = bf16_f32(got).astype(np.float64)
     assert np.isfinite(c).all()

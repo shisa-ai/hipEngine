@@ -115,6 +115,9 @@ _Q4_DENSE_WMMA_SHARED_B_ROW64_BF16 = (
 _Q4_DENSE_WMMA_SHARED_B_FP16_IN = (
     "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out"
 )
+_Q4_DENSE_WMMA_SHARED_B2T2_FP16_IN = (
+    "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out"
+)
 _Q4_DENSE_WMMA_SHARED_B2W2_BF16 = (
     "hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2w2_bf16_bf16_out"
 )
@@ -2536,6 +2539,7 @@ __all__ = [
     "gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_shared_b3w8r3_fp16_in_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out",
+    "gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_smallm_bf16_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_lowvgpr_bf16_bf16_out",
     "gguf_q4_k_t16_wmma_prefill_lowvgpr48_bf16_bf16_out",
@@ -2561,6 +2565,8 @@ __all__ = [
     "gguf_q5_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out",
+    "gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out",
+    "gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_shared8r2_bf16_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_shared8r4_bf16_bf16_out",
     "gguf_q5_k_t16_wmma_prefill_shared8r3_bf16_bf16_out",
@@ -2616,6 +2622,9 @@ gguf_q4_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out = _f16_in_wrapper(
 gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out = _f16_in_wrapper(
     _Q4_DENSE_WMMA_SHARED_B2W2_FP16_IN
 )
+gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out = _f16_in_wrapper(
+    _Q4_DENSE_WMMA_SHARED_B2T2_FP16_IN
+)
 gguf_q4_k_t16_wmma_prefill_shared_b2w4_fp16_in_bf16_out = _f16_in_wrapper(
     _Q4_DENSE_WMMA_SHARED_B2W4_FP16_IN
 )
@@ -2635,4 +2644,10 @@ gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out = _f16_in_wrapper(
 )
 gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out = _f16_in_wrapper(
     "hipengine_gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out"
+)
+gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out = _f16_in_wrapper(
+    "hipengine_gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out"
+)
+gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out = _f16_in_wrapper(
+    "hipengine_gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out"
 )

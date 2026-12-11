@@ -342,95 +342,30 @@ prefetch can hide latency, but promotion requires measured TTFT/ITL behavior.
 
 ### Execution-profile architecture
 
-hipEngine exposes exactly three execution profiles:
+Profiles: `production` (the default, any arithmetic that passes the quality
+gate), `strict` (the reference arithmetic, a debugging and bisection oracle),
+`batch_invariant` (fixed-seed equality across batch compositions) and `fast`
+(opt-in, routes that passed the operator gate but not yet the model gate).
+Production quality is decided by an operator gate (each kernel against a
+float64 reference within its precision class) plus a model-quality gate
+(gold-text NLL and a task battery), not by KL distance from the strict
+trajectory. A new geometry in a supported family inherits the family's
+production plan where its kernels support the shapes.
 
-- **`strict`** is the implementation oracle for the selected model, quant, KV
-  policy, and backend.
-- **`production`** preserves exact request/slot/token/position/mask/KV/state
-  ownership while allowing calibrated same-quant T1/T2 arithmetic drift,
-  deterministic under an identical execution schedule.
-- **`batch_invariant`** adds a fixed-seed result guarantee across supported
-  slots, neighbors, batch widths, admission order, cancellation, and
-  compaction. Its first implementation may reuse strict variants.
+Execution profile is orthogonal to weights, quant, KV storage, sampling and
+speculative policy. It resolves to an immutable variant manifest over the
+`(backend, layer, quant, variant)` registry. It is not a fifth plugin axis and
+adds no `if profile` branches to hot paths. Missing benchmark coverage is not an
+implementation failure: run implemented paths and fix what fails.
 
-An omitted profile resolves to `production` for a model, backend, and
-quantization combination with a certified production plan, and keeps the
-pre-profile migration path otherwise. A registered production plan with an
-explicit qualification failure defaults to `strict`; an explicit request for
-that failed plan uses the strict binder/variants and reports the failure reason.
-`strict` stays the exact oracle and is
-always selectable. See [EXECUTION-PROFILES.md](EXECUTION-PROFILES.md) §2.1 for
-the registered combinations and the default decision.
-
-Execution profile is orthogonal to model weights, quant, KV storage, sampling,
-and speculative policy. Weight/KV representation changes and approximate
-routing, acceptance, or sampling remain explicit product/experiment choices.
-Profile resolution produces an immutable variant manifest over the existing
-`(backend, layer, quant, variant)` registry; it is not a fifth plugin axis and
-must not add `if profile` branches to engine/model hot paths. Public profile
-selection keeps registered strict fallbacks for uncertified arithmetic; an
-implemented candidate remains reachable for explicitly recorded evaluation.
-Profile factories remain ordinary plugin construction hooks, not artifact
-validation or transaction frameworks. Model loaders own format/consumer checks;
-numerical evidence is still scoped to the tested artifact and workload.
-The gfx1151 dense GGUF binder carries its Q4 verifier rowtile decision on the
-generator; all resident and NextN session constructors receive that owner value.
-Unbound/direct sessions still parse the explicit diagnostic environment input at
-construction. The existing verifier ContextVar scopes the frozen session choice.
-Recurrent-state storage is also owner-bound across generator, runner, session and
-NextN construction. The runner resolves it once before native preflight and scratch
-allocation; a reused/shared allocation must already have the requested ABI. Unbound
-runners retain environment/backend defaults without inheriting another binder's writes.
-The verifier prefill-GDN capture choice is owner-bound through the same generator,
-runner, resident and NextN construction paths. Unbound runners freeze their diagnostic
-input once; verifier operations can explicitly select a capture producer without
-retargeting the owner. Native target graph identity includes this resolved choice.
-The gfx1151 MoE router, persistent-counter and broad Q8T16 rowtile selections are
-also generator/runner-owned. Router predicates consume the bound value; single,
-pair and triple projection launches receive the resolved broad-rowtile decision
-explicitly. The production broad-rowtile floor is confined to packed AR decode;
-verifier, native-row and prompt-prefill calls keep their exact broad policy.
-Unbound/direct calls retain ambient/session diagnostic resolution,
-and the independent pair-specific floor is unchanged. Native target graph keys
-include the bound route selections.
-The gfx1100 F32 residual/post-norm and R28 selections follow the same construction
-ownership. Verifier operations carry explicit F32 overrides through capture and
-replay; graph identity includes those choices and the owner's R28 selection.
-F32 resource checks inspect the selected buffers and scratch for that invocation.
-Bound R28 dispatch bypasses ambient policy caching; unbound/direct callers keep
-the existing diagnostic environment and cache semantics.
-
-Missing benchmark coverage is not an implementation failure. Within declared
-input, resource and execution contracts, run implemented paths, measure real
-workloads and fix observed failures instead of adding per-workload allowlists.
-Separate runnability from evidence-backed claims/default promotion. A concrete
-unsupported operation, resource bound or known failure may require a scoped
-fallback; a local transition must not permanently disable valid subsequent work
-or unrelated requests. See [EXECUTION-PROFILES.md](EXECUTION-PROFILES.md) §1.1.
-
-Failure recovery contains the smallest affected ownership scope the runner can
-establish, with quiescence and safe reclamation; unknown post-failure state
-requires a controlled stop. Group scheduling preserves per-request capabilities
-while permitting explicit compatibility, resource, fairness and economic
-choices. Sections 4.3–4.4 of the same contract define those obligations.
-
-The exact control-plane, determinism, numerical calibration, evaluator, and
-migration/default rules are normative in
-[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md). The approved implementation
-and performance sequence is
-[`PRODUCTION-NUMERICS-CAMPAIGN.md`](reference/PRODUCTION-NUMERICS-CAMPAIGN.md). Current
-non-exact defaults are not grandfathered, and public behavior does not change
-until the evaluator, manifests, and serving gates are retained. The first
-ZBook Qwen3.6 c1/cN package decision retains small implementation-route wins
-but does not switch the public default: its canonical server packet fails soak
-completion (87 completed, 33 overloaded of 120), and named-profile manifest,
-task, and BF16-relative evidence remains open. See the
-[`bundle decision`](../benchmarks/results/2026-08-16-zbook-qwen36-production-profile-cn-blocked.json).
-The frozen
-[`ZBook production-numerics PLAN/PUNCHLIST`](campaigns/QWEN36-35B-ZBOOK-PRODUCTION-NUMERICS.md)
-records that campaign's evaluator/control sequence. Under the evaluation policy
-above, completing a qualification packet is not a prerequisite for implementing
-or running the candidate that the packet must evaluate.
+The contract (exact ownership, the quality gate, promotion) is normative in
+[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md). Failure containment and group
+eligibility are in
+[`reference/EXECUTION-OWNERSHIP.md`](reference/EXECUTION-OWNERSHIP.md). The
+owner-binding details of individual GGUF binders (verifier rowtile, recurrent
+state storage, GDN capture, router and rowtile selections, F32 residual and R28)
+are in this section's Git history before 2026-12-11. The previous profile policy
+is [`archive/EXECUTION-PROFILES-2026-12.md`](archive/EXECUTION-PROFILES-2026-12.md).
 
 ## Architecture
 
@@ -1179,7 +1114,7 @@ Build system: **no `torch.utils.cpp_extension`**. hipEngine's own build layer (`
 
 ### Reference backend for correctness
 
-`hipengine/kernels/cpu_reference/` holds a torch-free numpy implementation of every `layer` key registered by any hardware backend. This is the correctness oracle: when a new gfx1100 kernel is ported, the test suite runs the same inputs through the CPU reference and asserts KL ≤ 0.05 / top-1 ≥ 90%. The reference backend also lets hipEngine run on machines without a GPU for CI and for architecture bring-up (develop a new model plugin on CPU first, then port its kernels to gfx1100).
+`hipengine/kernels/cpu_reference/` holds a torch-free numpy implementation of every `layer` key registered by any hardware backend. This is the correctness oracle: when a new gfx1100 kernel is ported, the test suite runs the same inputs through the CPU reference and checks the operator-gate bound for the kernel's precision class ([`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §4.1). The reference backend also lets hipEngine run on machines without a GPU for CI and for architecture bring-up (develop a new model plugin on CPU first, then port its kernels to gfx1100).
 
 ### VibeVoice ASR integration (2026-09-14)
 
@@ -1332,6 +1267,67 @@ independently of the probe; the runner still re-exports the probe for import
 compatibility. The
 [runtime structure reference](reference/QWEN-GGUF-RUNTIME.md) describes these
 boundaries and the orchestration that remains in the runner.
+
+### Hy4 Flash text GGUF runtime ownership
+
+`hipengine/loading/hy4_gguf.py` validates the split inventory and binds tensor
+names to shard byte ranges. `hipengine/runtime/hy4_weights.py` owns HIP
+allocations for raw quantized linears, while `hipengine/loading/hy4_engram.py`
+reads only selected n-gram rows from the original table. The operating system
+may cache those pages; no full-table mapping, repack, or upload is needed.
+`hipengine/runtime/hy4_runner.py` owns each request's token history, latent
+attention cache, and compressed indexer pools. Prompt chunks share layer
+projection launches while writing the latent cache and updating the indexer
+in token order. Each decode step advances one token. The runner composes
+registered linears with host attention. Independent attention and feed-forward
+projections that share an input can use a single upload and readback without
+changing their kernels. During decode, the routed-down projection and the
+shared expert's gate and up projections share staging. Prefill, including a
+one-token prompt tail, keeps them separate. On gfx1151, Q8_0 attention head
+projections derive head indices from launch geometry and reuse weights across
+complete four-token tiles. Partial tiles and singleton decode use the paired
+kernel. For complete prefill tiles, the weight owner keeps Q8_0 attention
+values on the GPU through FP32 gating and the output projection. The host
+still computes the sigmoid. On gfx1151 the resident output projection uses
+an eight-row Q8_0 tile for 32-token chunks with 8,192 or 16,384 inputs and
+3,072 outputs. Other shapes keep the existing dense selector. Partial tiles
+and backends without the required kernels use the separate projections and
+host multiply. Q4_K expert
+projections can share weight reads between two prompt routes to the same
+expert and still write outputs in the original route order. Multi-token
+FP32 router projections split independent expert outputs across a weight-owned
+CPU worker pool when four CPUs are available; singleton projections stay serial.
+Multi-token FP32 expert selection partitions the scores and stably sorts the
+leading candidates. Rows with ties across the cutoff use a stable full sort.
+Singleton routing keeps the scalar selector.
+For multi-token prefill, the session lazily allocates and reuses host scratch
+for routed expert activation. The routed tail consumes the activation before
+that scratch can be reused. Singleton prompts and decode do not allocate it.
+The expert down outputs stay on the GPU through the ordered FP32 reduction and
+routed up projection. During decode, the weight owner can reuse the gate/up
+route indices for the down projection within the same expert chain. The weight
+owner reuses linear scratch for intermediate results and falls back to the host
+reduction if the device chain cannot run.
+
+### Hy4 device-resident forward
+
+`hipengine/runtime/hy4_device.py` runs the same layer schedule as the host
+runner with every activation in device memory. `Hy4DeviceSession` takes the
+runner's arguments and contract; the generator selects it when the weight set
+is resident and the request stays inside the dense attention range, and
+selects `Hy4Session` otherwise. A decode step queues the whole forward and
+synchronizes once, for the logits. Prompt chunks read the expert route map
+back once per mixture layer to pair routes on the host.
+`hipengine/runtime/hy4_attention.py` owns the attention core: rocBLAS
+strided-batched score and value products around the masked sink softmax for
+multi-token chunks, with leading dimensions that address each head in place.
+`hipengine/kernels/hip_gfx1151/hy4_glue.{hip,py}` supplies the FP32 ops
+between projections: the hyper-connection gate with its residual add, expert
+routing, Engram and indexer updates, the router GEMV, and single-token
+attention. Small FP32 tensors and the token embedding table are uploaded once
+per weight set. Staging for token IDs and Engram rows uses process-wide pinned
+slots; each session owns one device arena for activations, key caches and
+indexer pools, released with the session.
 
 ### PARO packed-prefill execution boundary
 
@@ -4679,7 +4675,7 @@ numerics waiver.
 | Prefill attention | **Own HIP FA2 prefill kernel** (~1,500 lines) | Replaces `F.scaled_dot_product_attention`; needed anyway for long-context prefill on gfx1100 |
 | Graph capture | `hipGraph` via ctypes on `libamdhip64.so` | Phase-0 dispatch lever; zero Python overhead at replay; ROCm-native (no torch) |
 | Build | `hipcc` / `nvcc` via `subprocess.run` + `ctypes.CDLL` + hash cache | Drop `torch.utils.cpp_extension`; 3 profiles (decode `-mcumode`, prefill WGP, baseline) |
-| Correctness oracle | `hipengine/kernels/cpu_reference/` torch-free numpy | Every `layer` key has a CPU implementation; KL ≤ 0.05 / top-1 ≥ 90% gate |
+| Correctness oracle | `hipengine/kernels/cpu_reference/` torch-free numpy | Every `layer` key has a CPU implementation; operator gate by precision class |
 | Quantization | Plugin registry with six orthogonal axes (weight storage / activation preprocess / compute dtype / scale granularity / calibration artifact / kernel family) | Lets GPTQ, GPTAQ, AWQ, PARO-W4, W8A16 all share the `gemm_dequant` kernel family. EXL3/QTIP adds `codebook_lut` family (Phase 5). FastKron adds `kronecker` family (research). FP8 weight is backend-gated (not gfx1100). |
 | KV cache | `KVCacheBackend` with `KVLiveSpans` + registered `KVStorageView` as the kernel ABI and atomic `ResourceClaimSet`/delta accounting as the scheduler boundary | Makes retention topology, hot codec/layout, and cold tiering replaceable without request-lifecycle forks. Avoids both vLLM-DMS surgery and the current separate-INT8-concurrency trap. RadixCache uses backend snapshot capabilities. |
 | DMS support | Phase 4 topology/backend composition + compact HIP kernel families + loader | `KVLiveSpans`, global backend pool sets, and generic resource claims are designed before DMS so BF16/FP8/INT8 payload changes do not rewrite concurrency |
@@ -4801,7 +4797,7 @@ Every performance claim in hipEngine must include:
 - **Source**: hipEngine commit plus separate staged, unstaged, and untracked state
 - **Command**: exact benchmark invocation
 - **Result**: tok/s prefill, tok/s decode, peak GiB
-- **Correctness**: KL divergence ≤ 0.05, top-1 agreement ≥ 90%
+- **Correctness**: output sanity (finite logits, greedy output reproduced across repeats) and the quality gate in [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §4 for a changed default
 
 This policy is inherited from the `LESSONS-LEARNED.md` discipline: fast rows are invalid until output sanity proves they are real.
 

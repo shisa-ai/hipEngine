@@ -14,6 +14,7 @@ import sys
 from functools import partial
 from importlib import import_module
 
+from hipengine.core.specdec2_scope import single_native_verifier_enabled
 from hipengine.kernels.backends import (
     backend_package_capability_from_module,
     hip_target_arch_for_backend,
@@ -22,6 +23,7 @@ from hipengine.kernels.policy import (
     QWEN35_DENSE_H1024_GEOMETRY,
     QWEN35_DENSE_H5120_GEOMETRY,
     QWEN35_MOE_H2048_E256_GEOMETRY,
+    tile_rows_admitted,
 )
 from hipengine.kernels.hip_gfx1100.attention.laguna_kv import (
     laguna_global_f16_projection_head_kv_nontemporal_tile2_bf16_spans,
@@ -31,12 +33,21 @@ from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import (
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_spans,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_threads_spans,
 )
+from hipengine.kernels.hip_gfx1100.fused.gguf_iq4_q4_pair import (
+    gguf_iq4_q4_pair_silu_bf16_bf16_out,
+    gguf_q4_iq4_pair_silu_bf16_bf16_out,
+    launch_mixed_pair_silu_shared_rows,
+)
 from hipengine.kernels.hip_gfx1100.linear_attn.gdn import (
     qwen35_gdn_recurrent_rmsnorm_gate_indexed_shared_statecache24_lowp_bf16,
     qwen35_gdn_recurrent_rmsnorm_gate_indexed_shared_statecache24_lowp_bf16_fp16state,
 )
 from hipengine.kernels.hip_gfx1100.moe.router import (
     qwen35_router_logits_bf16_f32w,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_iq_dense import (
+    launch_local32_dual_silu,
+    launch_local32_rows,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
     gguf_q8_0_t16_wmma_prefill_auto_4wave_bf16_bf16_out,
@@ -64,6 +75,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q4_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out,
+    gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b2w4_fp16_in_bf16_out,
     gguf_q4_k_t16_wmma_prefill_shared_b3w8r3_fp16_in_bf16_out,
@@ -75,9 +87,16 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q5_k_t16_wmma_prefill_lowvgpr_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out,
+    gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out,
+    gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out,
     gguf_q5_k_t16_wmma_prefill_lowvgpr48_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_shared8r3_bf16_bf16_out,
     gguf_q5_k_t16_wmma_prefill_lowvgpr_bf16_bf16_out,
+)
+from hipengine.kernels.hip_gfx1151.gguf_tile256_prefill import (
+    LAUNCHERS as TILE256_LAUNCHERS,
+    PAIR_LAUNCHERS as TILE256_PAIR_LAUNCHERS,
+    VARIANT as TILE256_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
     gguf_q6_k_t16_qmicro_planar_wmma_prefill_bf16_bf16_out,
@@ -101,6 +120,8 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     gguf_q4_k_t16_dense_dual_local32_silu_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out,
     gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out,
+    gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out,
+    gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out,
 )
 from hipengine.kernels.registry import (
     KernelKey,
@@ -437,6 +458,38 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(
     )
 
 
+_Q4_F16_OWNERS = {
+    "shared_b": gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out,
+    "shared_b2r1": gguf_q4_k_t16_wmma_prefill_shared_b2r1_fp16_in_bf16_out,
+    "shared_b2t2": gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out,
+    "shared_b2w2": gguf_q4_k_t16_wmma_prefill_shared_b2w2_fp16_in_bf16_out,
+    "lowvgpr48": gguf_q4_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
+}
+
+
+_Q5_F16_OWNERS = {
+    "shared8r1_pair": gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out,
+    "lowvgpr48": gguf_q5_k_t16_wmma_prefill_lowvgpr48_fp16_in_bf16_out,
+}
+
+
+def _tile256_owner(quant, shape, row_count):
+    """The 256 x 256 tile owner when it runs this shape and row count."""
+
+    min_rows = _capability("GGUF_TILE256_PREFILL_MIN_ROWS")[quant].get(shape)
+    admitted = tile_rows_admitted(row_count, 256, min_rows)
+    return TILE256_LAUNCHERS[quant] if admitted else None
+
+
+def _measured_owner(table, owners, shape, row_count):
+    """Owner measured fastest for this shape and row band, or None."""
+
+    for in_features, out_features, min_rows, max_rows, owner in table:
+        if shape == (in_features, out_features) and min_rows <= row_count <= max_rows:
+            return owners[owner]
+    return None
+
+
 def gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
     x_ptr: int,
     tiles_ptr: int,
@@ -450,11 +503,21 @@ def gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
 
     Same band ladder as the BF16 router; every band body is the registered
     input-F16 sibling. The BF16 router remains the selected strict fallback.
+    Where a measured owner is faster for one shape and row band, it runs
+    instead of the ladder's owner.
     """
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
-    if (
+    measured = _tile256_owner("gguf_q4_k_t16_v1", shape, row_count) or _measured_owner(
+        _capability("GGUF_Q4_T16_F16_MEASURED_OWNERS"),
+        _Q4_F16_OWNERS,
+        shape,
+        row_count,
+    )
+    if measured is not None:
+        fn = measured
+    elif (
         row_count <= _capability("GGUF_Q4_T16_PHYSICAL_SMALLM_MAX_ROWS")
         and shape in _capability("GGUF_Q4_T16_PHYSICAL_SMALLM_SHAPES")
     ):
@@ -609,14 +672,38 @@ def gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(
     out_features: int,
     **kwargs,
 ):
-    """F16-staged twin of the Q5 dense prefill router (B2 P1)."""
+    """Select the measured shared or low-VGPR owner for F16-staged Q5.
+
+    Where the measured table names an owner for this shape and row band, it
+    runs instead of the ladder's owner.
+    """
 
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
-    if (
-        _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS") <= row_count
-        <= _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MAX_ROWS")
-        and shape in _capability("GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES")
+    measured = _tile256_owner("gguf_q5_k_t16_v1", shape, row_count) or _measured_owner(
+        _capability("GGUF_Q5_T16_F16_MEASURED_OWNERS"),
+        _Q5_F16_OWNERS,
+        shape,
+        row_count,
+    )
+    shared_min, shared_max = _capability("GGUF_Q5_T16_F16_SHARED8R3_ROW_BAND")
+    if measured is not None:
+        fn = measured
+    elif (
+        row_count == _capability("GGUF_Q5_T16_F16_SHARED8R3_PAIR_ROWS")
+        and shape in _capability("GGUF_Q5_T16_F16_SHARED8R3_PAIR_SHAPES")
+    ):
+        fn = gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out
+    elif (
+        (
+            _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS") <= row_count
+            <= _capability("GGUF_Q5_T16_DENSE_SHARED8R3_MAX_ROWS")
+            and shape in _capability("GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES")
+        )
+        or (
+            shared_min <= row_count <= shared_max
+            and shape in _capability("GGUF_Q5_T16_F16_SHARED8R3_SHAPES")
+        )
     ):
         fn = gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out
     elif (
@@ -767,6 +854,27 @@ def gguf_q6_k_t16_qmicro_planar_wmma_prefill_gfx1151_bf16_bf16_out(
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
     if (
+        _capability("GGUF_Q6_PLANAR_SERVING_MIN_ROWS")
+        <= row_count
+        <= _capability("GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS")
+        and shape in _capability("GGUF_Q6_PLANAR_SERVING_R3_SHAPES")
+    ):
+        fn = gguf_q6_k_t16_qmicro_planar_wmma_prefill_shared4r3_bf16_bf16_out
+    elif (
+        _capability("GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS")
+        < row_count
+        <= _capability("GGUF_Q6_PLANAR_SERVING_MAX_ROWS")
+        and shape in _capability("GGUF_Q6_PLANAR_SERVING_R4_SHAPES")
+    ):
+        fn = gguf_q6_k_t16_qmicro_planar_wmma_prefill_shared4r4_bf16_bf16_out
+    elif (
+        _capability("GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS")
+        < row_count
+        <= _capability("GGUF_Q6_PLANAR_SERVING_MAX_ROWS")
+        and shape in _capability("GGUF_Q6_PLANAR_SERVING_R3_SHAPES")
+    ):
+        fn = gguf_q6_k_t16_qmicro_planar_wmma_prefill_shared4r3_bf16_bf16_out
+    elif (
         row_count == _capability("GGUF_Q6_PLANAR_PREFILL_SHARED4R9_ROWS")
         and shape == _capability("GGUF_Q6_PLANAR_PREFILL_SHARED4R9_SHAPE")
     ):
@@ -912,6 +1020,34 @@ def gguf_q6_k_t16_qmicro_planar_wmma_prefill_gfx1151_bf16_bf16_out(
 
 
 
+def _gguf_iq4_xs_local32_rows_gfx1151(
+    x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, **kwargs
+):
+    prefer_col2 = (
+        rows == 4
+        and (in_features, out_features) in ((5120, 17408), (17408, 5120))
+        and single_native_verifier_enabled()
+    )
+    return launch_local32_rows(
+        x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+        quant="gguf_iq4_xs", prefer_col2=prefer_col2, **kwargs,
+    )
+
+
+def _gguf_mixed_pair_silu_gfx1151(
+    x_ptr, gate_ptr, up_ptr, out_ptr, rows, in_features, out_features, *, reverse, **kwargs
+):
+    args = (x_ptr, gate_ptr, up_ptr, out_ptr, rows, in_features, out_features)
+    if (
+        2 <= rows <= 4
+        and (in_features, out_features) == (5120, 17408)
+        and single_native_verifier_enabled()
+    ):
+        return launch_mixed_pair_silu_shared_rows(*args, reverse=reverse, **kwargs)
+    parent = gguf_q4_iq4_pair_silu_bf16_bf16_out if reverse else gguf_iq4_q4_pair_silu_bf16_bf16_out
+    return parent(*args, **kwargs)
+
+
 def _gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out(
     x_ptr: int,
     tiles_ptr: int,
@@ -921,11 +1057,23 @@ def _gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out(
     out_features: int,
     **kwargs,
 ) -> None:
+    shape = (int(in_features), int(out_features))
+    col8 = shape in _capability("_GGUF_Q5_T16_ROWTILE_COL8_SHAPES")
+    if single_native_verifier_enabled():
+        geometry = (rows, *shape)
+        if geometry in _capability("_GGUF_Q5_T16_VERIFIER_PARALLEL_EPILOGUE"):
+            return gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out(
+                x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features, **kwargs,
+            )
+        packed = _capability("_GGUF_Q5_T16_VERIFIER_WAVE_METADATA").get(geometry)
+        if packed is not None:
+            return gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
+                x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,
+                columns=8 if col8 else 4, packed=packed, **kwargs,
+            )
     fn = (
         gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out
-        if (int(in_features), int(out_features))
-        in _capability("_GGUF_Q5_T16_ROWTILE_COL8_SHAPES")
-        else gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out
+        if col8 else gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out
     )
     fn(
         x_ptr,
@@ -1681,6 +1829,19 @@ _GFX1151_ALIAS_EXCLUSIONS = frozenset(
     }
 )
 _GFX1151_OVERRIDES = {
+    ("linear", "gguf_iq4_xs", "local32_rows_gemv_bf16_bf16_out"):
+        _gguf_iq4_xs_local32_rows_gfx1151,
+    (
+        "linear_pair_silu", "gguf_iq4_xs+gguf_q4_k_t16_v1", "iq4_q4_pair_silu_bf16_bf16_out",
+    ): partial(_gguf_mixed_pair_silu_gfx1151, reverse=False),
+    (
+        "linear_pair_silu", "gguf_q4_k_t16_v1+gguf_iq4_xs", "q4_iq4_pair_silu_bf16_bf16_out",
+    ): partial(_gguf_mixed_pair_silu_gfx1151, reverse=True),
+    (
+        "linear_pair_silu",
+        "gguf_iq4_xs",
+        "local32_pair_silu_bf16_bf16_out",
+    ): partial(launch_local32_dual_silu, prefer_col4=True),
     # Source-faithful Vulkan DMMV output-row reuse, adapted without Vulkan's
     # rejected wave64/local64 geometry: one retained local256 block owns two
     # adjacent F16 columns, shares the BF16 activation load/conversion, and
@@ -1846,6 +2007,73 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     """Register gfx1151 aliases for the current gfx1100 kernel key space."""
 
     import_gfx1100_kernel_modules()
+
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
+        gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
+    )
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
+        gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out,
+        gguf_q4_k_selected_wavecol_pairrows_routebranch_f32,
+        gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out,
+        gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out,
+    )
+    for layer, launchers in (
+        ("linear", TILE256_LAUNCHERS),
+        ("linear_pair_silu", TILE256_PAIR_LAUNCHERS),
+    ):
+        for quant, launch in launchers.items():
+            key = KernelKey(_capability("BACKEND"), layer, quant, TILE256_VARIANT)
+            if replace or not is_registered(key):
+                register(key, launch, replace=replace)
+
+    from hipengine.kernels.hip_gfx1151.hy4_routed_sum import hy4_routed_sum
+    from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import mtp_mul_f32
+
+    mul_key = KernelKey(_capability("BACKEND"), "elementwise", "fp32", "mul")
+    if replace or not is_registered(mul_key):
+        register(mul_key, mtp_mul_f32, replace=replace)
+
+    for variant, launch in (
+        ("head_pairrows_f32", gguf_q8_0_head_pairrows_f32),
+        ("head_fourrows_f32", gguf_q8_0_head_fourrows_f32),
+        ("coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
+         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out),
+    ):
+        key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", variant)
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
+
+    pair_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32")
+    if replace or not is_registered(pair_key):
+        register(pair_key, gguf_q4_k_selected_wavecol_pairrows_routebranch_f32, replace=replace)
+
+    for variant, launch in (
+        ("selected_wavecol_aligned_gemv_f32_f32_out", gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out),
+        ("selected_wavecol_uniform_gemv_f32_f32_out", gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out),
+        ("selected_wavecol_uniform_fixed_gemv_f32_f32_out", gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out),
+    ):
+        decode_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", variant)
+        if replace or not is_registered(decode_key):
+            register(decode_key, launch, replace=replace)
+
+    sum_key = KernelKey(_capability("BACKEND"), "moe_weighted_sum", "fp32", "ordered")
+    if replace or not is_registered(sum_key):
+        register(sum_key, hy4_routed_sum, replace=replace)
+
+    # Grouped expert projection on raw Q4_K with exact int8 weights: tiles of 16
+    # rows of one expert on the int8 WMMA unit. Hy4DeviceSession composes it
+    # with ``hy4_expert_stage_i8`` from the same module.
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_expert_gemm_q4k_i8, hy4_expert_gemm_q8_i8
+
+    grouped_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "grouped_i8_wmma_prefill_f32_f32")
+    if replace or not is_registered(grouped_key):
+        register(grouped_key, hy4_expert_gemm_q4k_i8, replace=replace)
+
+    # Per-head Q8_0 projections on the same tiling (expert = head).
+    grouped_q8_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
+    if replace or not is_registered(grouped_q8_key):
+        register(grouped_q8_key, hy4_expert_gemm_q8_i8, replace=replace)
 
     # LDS-staged f32 dense Q8_0 tile. A production-gate candidate, not a default:
     # it is measured 1.23x to 2.22x faster than the exact coltile leaf across all

@@ -9,6 +9,703 @@ the promotion rules in [`docs/BENCHMARK.md`](../docs/BENCHMARK.md).
 The operational scoreboard, platform freshness index, reproduction commands,
 and root README export blocks are in [`benchmarks/README.md`](README.md).
 
+## Hy4 Flash optimization history
+
+These experiments used Hy4 Flash Q4_K_M on `zbook`. See the
+[scoreboard](README.md) for the current cross-engine comparison.
+
+Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
+FP32 latent KV and no speculation. Earlier gains came from
+[grouping projections](results/2026-11-21-gfx1151-hy4-selected-f32-diagnostic.json),
+[chunking prefill](results/2026-11-21-gfx1151-hy4-chunk-prefill-diagnostic.json),
+[tiling dense Q8_0](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json), and
+[tiling selected head and expert projections](results/2026-11-21-gfx1151-hy4-selected-pack8-diagnostic.json).
+
+A wave-per-column Q4_K expert kernel raised prefill from **6.67–6.73 to
+12.20–12.51 tok/s** and decode from **3.88–3.99 to 5.84–5.86 tok/s** at
+65 and 129 input tokens. All four paired cases matched full logits and greedy
+IDs. [Paired results and default-route trace](results/2026-11-21-gfx1151-hy4-q4-wavecol-diagnostic.json).
+
+A [BLAS router diagnostic](results/2026-11-21-gfx1151-hy4-router-blas-diagnostic.json)
+raised prefill by 6.25% at 257 input tokens. It did not become the default:
+the [numerical check](results/2026-11-21-gfx1151-hy4-router-blas-numerics.json)
+found a long-context KL divergence of 0.146, above the 0.05 limit.
+
+In the [four-token head projection replay](results/2026-11-22-gfx1151-hy4-head-fourrows-screen.json),
+four-token tiles ran 7.88% faster than two-token tiles, including transfers,
+across 36 key and value projections from two 545-token prompts. Every output
+matched bit for bit. In [public generation](results/2026-11-22-gfx1151-hy4-head-fourrows-ab.json),
+the four-token path won all four prefill and request timings at 545 input
+tokens, lowering request latency by 0.47%. Results at 65 input tokens were
+mixed. In a [fresh process](results/2026-11-22-gfx1151-hy4-head-fourrows-repeat.json),
+all four 545-token pairs again improved, with request latency 0.59% lower.
+The short code prompt regression did not repeat. All 32 requests across the
+two runs matched full logits and greedy tokens. The [registered default](results/2026-11-22-gfx1151-hy4-head-fourrows-production.json)
+raised prefill throughput by 0.54% and lowered request latency by 0.44%
+across both depths. It matched all 16 requests bit for bit and retained the
+paired kernel for singleton decode and incomplete tiles. In the [512-token
+same-file rerun](results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json),
+pinned ROCm llama.cpp still led by 12.23× in prefill and 1.67× in decode.
+All 24 greedy continuations matched; full logits were not compared across engines.
+A [separate transfer profile](results/2026-11-22-gfx1151-hy4-copy-roles.json)
+attributed 18.17 GiB of requested prefill copies to projection stages. Expert
+gate/up, attention value and key projections, and the routed expert tail
+accounted for 69.34% of those bytes. Device copy events occupied 0.65 s of
+the trace; neither byte volume nor blocking copy-call time estimates the
+latency saved by removing copies. A [value-to-output projection replay](results/2026-11-22-gfx1151-hy4-attn-output-resident-screen.json)
+kept projected values on the GPU through gate multiplication and removed one
+readback per chain. Stage throughput rose 6.41% over 24 bitwise-identical
+prefill operand sets. Only the control fed generation in that replay. A
+[public comparison](results/2026-11-22-gfx1151-hy4-attn-output-resident-ab.json)
+raised prefill throughput by 2.92% and reduced end-to-end latency by 1.79%
+at 65 and 545 input tokens. The candidate won all eight pairs on both
+measures and matched full logits and greedy tokens in all 16 requests. The
+[default route](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json)
+reproduced the gain against the host fallback: 2.96% higher prefill
+throughput and 1.75% lower request latency, with all 16 requests exact.
+At 545 input tokens it removed 714 readbacks (1,224 MiB of requested copy
+bytes) per request. Decode dispatch did not change. In a [separate 512-token
+rerun](results/2026-11-23-gfx1151-hy4-resident-output-same-file-p512.json),
+ROCm llama.cpp led by 12.38× in prefill and 1.66× in decode, with all 24
+greedy continuations matching. HipEngine's rates were 1.50% lower for prefill
+and 0.65% lower for decode than in the previous 512-token session. This is
+not a paired comparison of the runtime change. A [512-token copy profile](results/2026-11-23-gfx1151-hy4-resident-output-profile.json)
+confirmed 672 fewer prefill readbacks and 1,152 MiB less requested copy
+payload, with no change in decode copies. Paired Q4_K experts took 7.21 s
+of GPU kernel time; host attention took 4.91 s in a separate run.
+A [query-projection replay](results/2026-11-23-gfx1151-hy4-resident-query-screen.json)
+passed the intermediate projection directly to the next GPU kernel. The
+chain used two copies instead of four and raised stage throughput by 16.37%
+across 24 bitwise-identical operand sets from two 545-token prompts. Only
+host-path outputs fed generation in that run. In the [public comparison](results/2026-11-23-gfx1151-hy4-resident-query-ab.json),
+all 16 requests matched full logits and greedy tokens. The query stage
+ran at 1.172× the host-staged rate, but request latency improved in only
+four of eight pairs. Both repetitions of the 65-token English explanation
+prompt were slower overall. In a [fresh-process repeat](results/2026-11-23-gfx1151-hy4-resident-query-repeat.json),
+the candidate was slower in three of four 65-token pairs and faster in
+three of four 545-token pairs. Across both sessions, the respective totals
+were six losses and six wins out of eight pairs at each depth. All 32
+requests matched full logits and greedy tokens. The short-prompt regression
+keeps the host-staged query path as the default.
+
+A [paired Q4_K expert replay](results/2026-11-23-gfx1151-hy4-paired-routebranch-screen.json)
+moved the partner check outside the accumulation loop. Including staging
+and readback, throughput increased by 26.15% for gate/up and 23.87% for down.
+All 36 outputs matched bit for bit. The trace showed 96 vector registers per
+thread instead of 64, with no scratch allocation in either path. Only the
+shipping path fed generation in the replay. The [public comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-ab.json)
+showed 6.09% higher prefill throughput and 3.79% lower request latency.
+All eight pairs improved on both measures, and all 16 requests matched
+full logits and greedy tokens. The [registered default](results/2026-11-23-gfx1151-hy4-paired-routebranch-production.json)
+reproduced the gain against the pre-change binary: 6.15% higher prefill
+throughput and 3.85% lower request latency across 65 and 545 input tokens.
+All eight pairs improved on both measures and all 16 requests matched.
+The default-route trace confirmed 492 specialized launches with no scratch
+allocation. Decode dispatch was unchanged. In a [matched 512-token rerun](results/2026-11-23-gfx1151-hy4-paired-routebranch-same-file-p512.json),
+hipEngine measured 21.37–21.44 prefill tok/s and 6.65–6.66 decode tok/s.
+Pinned ROCm llama.cpp still led by 11.57× in prefill and 1.66× in decode.
+All 24 greedy continuations matched; cross-engine full logits were not compared.
+HipEngine's rates rose 7.29% and 0.55% from the previous session; that
+comparison does not isolate the kernel change. A [follow-up profile](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json)
+recorded 6.23 s of paired Q4_K kernel time versus 7.21 s in the previous
+trace, with the same launch count, copy volume, and decode dispatch counts.
+A [dense projection trace](results/2026-11-23-gfx1151-hy4-dense-role-trace.json)
+reconciled all 6,944 dense Q8_0 launches at 512 tokens. Attention output and
+gate took 1.26 s and 1.08 s, together 65.4% of the 3.57 s kernel-time sum.
+A [column-tile replay](results/2026-11-23-gfx1151-hy4-dense-cols16-screen.json)
+found that processing 16 instead of eight columns increased throughput by
+10.64% on the 3,072-to-8,192 gate projection but slowed attention output.
+All 32 outputs matched. In a [gate-only public comparison](results/2026-11-23-gfx1151-hy4-dense-cols16-gate-ab.json),
+the wider tile left request latency flat at 65 and 545 input tokens and
+won four of eight pairs. All 16 requests matched full logits and greedy
+tokens. Production keeps eight-column tiles. [Compile-time input widths](results/2026-11-23-gfx1151-hy4-dense-fixed-width-screen.json)
+reduced attention output replay throughput by 4.93% across widths 8,192 and
+16,384. All 16 outputs matched bit for bit; the runtime width remains the default.
+An [aligned scale-load replay](results/2026-11-23-gfx1151-hy4-dense-aligned-scale-screen.json)
+matched the same outputs but reduced throughput by 0.99% overall. An
+[eight-row tile](results/2026-11-23-gfx1151-hy4-dense-rows8-screen.json)
+increased attention output replay throughput by 32.98% versus four rows,
+with all 16 outputs bit-identical. In a [public generation comparison](results/2026-11-23-gfx1151-hy4-dense-rows8-ab.json)
+at 65 and 545 input tokens, the eight-row tile raised prefill throughput by
+2.47% and lowered request latency by 1.52%. All 16 requests matched full
+logits and greedy tokens.
+Host attention took 4.53 s in a separate run. A [matched host breakdown](results/2026-11-23-gfx1151-hy4-attention-stages.json)
+attributed 2.57 s to score multiplication and scaling and 1.47 s to value
+multiplication, together 88.8% of attributed host attention time. A
+[feature-major key replay](results/2026-11-23-gfx1151-hy4-feature-major-keys-screen.json)
+reduced throughput by 23.0% versus row-major keys across 24 chunks, including
+the cost of writing new keys. The default cache layout is unchanged. On the
+same chunks, [forcing the Haswell OpenBLAS kernel](results/2026-11-23-gfx1151-hy4-openblas-core-screen.json)
+reduced throughput by 22.3% versus the automatically selected SkylakeX kernel.
+A [block-unroll replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json)
+found that one- and six-block unrolling slowed both projection roles, even
+though all 36 outputs matched. The two-block loop remains the default.
+Using a [compile-time activation stride](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json)
+in that loop sped up down projections by 1.75% but slowed gate/up by 1.21%
+in the replay. All 36 outputs matched bit for bit. Applied only to down
+projections in [public generation](results/2026-11-23-gfx1151-hy4-fixedstride-down-ab.json),
+the fixed stride left aggregate request latency flat and won only three of
+eight pairs. All 16 requests matched full logits and greedy tokens. The runtime
+stride remains the default.
+
+Sharing transfers between the expert gate and up projections improved the four
+65- and 129-token cases by 2.7% in prefill and 3.3% in decode (geometric means
+of paired throughput ratios). All full-logit hashes and greedy IDs matched.
+[Paired transfer timings and default-route check](results/2026-11-21-gfx1151-hy4-selected-pair-diagnostic.json).
+
+Keeping the expert down projection, weighted sum, and routed up projection on
+the GPU sped up that stage by **1.28× at one token** and **1.11× at 32 tokens**
+(geometric means across six real-operand comparisons per width). Across four
+65- and 129-token requests, end-to-end prefill and decode changed by +0.60%
+and +0.47%, with mixed per-case results. All full-logit hashes matched.
+[Stage and request timings](results/2026-11-21-gfx1151-hy4-routed-tail-diagnostic.json).
+
+Staging one input for the attention Q-A, KV-A, and gate projections, and
+for the feed-forward gate and up projections, improved decode by **3.2%**
+across four 65- and 129-token cases. Prefill changed by +0.4%, with mixed
+per-case results. Both figures are geometric means of paired throughput
+ratios. All full-logit hashes and greedy IDs matched.
+[Shared dense projection timings](results/2026-11-21-gfx1151-hy4-dense-group-diagnostic.json).
+A [three-projection feed-forward comparison](results/2026-11-21-gfx1151-hy4-ffn-input-group-diagnostic.json)
+raised prefill throughput by 4.56% at 513 prompt tokens but reduced it by
+0.99% at 129 tokens, with identical logits in all 16 requests. On
+[Japanese and mixed-language prompts](results/2026-11-21-gfx1151-hy4-ffn-input-group-heldout.json),
+prefill throughput rose 4.30% at 577 tokens and changed by +0.37% and
+−0.53% at 129 and 321 tokens. All 24 follow-up requests matched logits
+and greedy tokens. A [projection-stage screen](results/2026-11-21-gfx1151-hy4-ffn-input-group-stage.json)
+measured 1.22× throughput at one token and 1.11× at 32 tokens, with one
+fewer upload and one fewer readback per group. The [production-route
+comparison](results/2026-11-21-gfx1151-hy4-ffn-input-production-ab.json)
+matched all 16 outputs and full-logit hashes but reduced 65-token prefill
+throughput by 3.43%. A [decode-only comparison](results/2026-11-21-gfx1151-hy4-ffn-input-decode-ab.json)
+raised decode throughput by 1.13% at 65 and 545 input tokens, with
+identical prefill and decode logits in all 16 requests. The [production
+path](results/2026-11-21-gfx1151-hy4-ffn-input-decode-production.json)
+now groups these projections only during decode. It improved decode
+throughput by 0.75% across the same four cases, with identical logits
+and greedy tokens.
+
+Pairing prompt routes to the same expert improved prefill by **14.6%**
+across four 65- and 129-token cases, from 11.86–14.13 to 14.02–15.82 tok/s.
+All full-logit hashes and greedy IDs matched. Decode uses the same kernel
+in both arms; its timing differences do not measure a decode optimization.
+[Paired expert projection timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
+A [workgroup-size comparison](results/2026-11-22-gfx1151-hy4-expert-workgroup.json)
+matched all 36 projection outputs bit for bit. Compared with 128 threads,
+64 threads raised gate/up throughput by 0.35% but lowered down-projection
+throughput by 0.42%, including transfers. The 256-thread version slowed
+both projections. Production keeps 128 threads. A [grid-order comparison](results/2026-11-22-gfx1151-hy4-expert-grid.json)
+matched all 36 projection outputs but slowed gate/up by 2.09–2.85% and
+the down projection by 1.41–3.32%, including transfers. Production keeps
+its existing launch order. An [aligned Q4_K header comparison](results/2026-11-22-gfx1151-hy4-expert-header-screen.json)
+raised staged gate/up throughput by 7.06% and down throughput by 6.23%,
+with bit-identical outputs for all 36 operand sets. The [request comparison](results/2026-11-22-gfx1151-hy4-expert-header-ab.json)
+raised prefill throughput by 3.08% at 65 tokens and 5.54% at 545 tokens,
+with exact logits and greedy tokens in all 16 requests. Production dispatch
+was unchanged in this comparison. The [integrated kernel](results/2026-11-22-gfx1151-hy4-expert-header-production.json)
+raised prefill throughput by 2.09% at 65 tokens and 5.03% at 545 tokens.
+All 16 requests matched and a default request trace confirmed aligned loads.
+In the separate [single-route decode replay](results/2026-11-22-gfx1151-hy4-decode-header-screen.json),
+aligned header loads matched all 36 projection outputs. Across projection
+roles, kernel throughput rose 5.17–5.31% and throughput including readback
+rose 0.59–3.06% without tracing. The [public decode comparison](results/2026-11-22-gfx1151-hy4-decode-header-ab.json)
+raised decode throughput by 0.43%, winning seven of eight pairs at 65 and
+545 input tokens. Total latency fell 0.09%. All 16 requests matched full logits
+and greedy tokens. The [integrated decode path](results/2026-11-22-gfx1151-hy4-decode-header-production.json)
+raised decode throughput by 0.78% and reduced request latency by 0.57% over
+the same four cases, with exact outputs. A default request trace confirmed
+aligned loads during decode and byte loads in the singleton prompt tail.
+A [scalar-header decode replay](results/2026-11-22-gfx1151-hy4-decode-uniform-screen.json)
+matched all 36 projection outputs. Relative to aligned vector loads, kernel
+throughput rose 30.69–30.87% across roles; throughput including launch and
+readback rose 14.54–16.55% without tracing. In the [public decode comparison](results/2026-11-22-gfx1151-hy4-decode-uniform-ab.json),
+scalar headers raised decode throughput by 1.63% at 65 and 545 input tokens,
+winning all eight decode pairs. All 16 requests matched logits and greedy
+tokens. Overall request latency fell 0.55%. With [scalar headers selected by default](results/2026-11-22-gfx1151-hy4-decode-uniform-production.json),
+decode throughput rose 2.03% over aligned vector loads and request latency
+fell 0.71%. The scalar path won all eight decode pairs and seven of eight
+request pairs, with exact logits and greedy tokens in all 16 runs. The default
+trace confirmed scalar loads during decode and byte loads in the singleton
+prompt tail. A [fixed-width decode replay](results/2026-11-22-gfx1151-hy4-decode-fixed-screen.json)
+matched all 36 outputs for both unroll factors. Fully unrolling six blocks
+raised kernel throughput by 9.73–9.87% across roles and throughput including
+launch and readback by 2.96–5.54% without tracing. It used 96 vector registers
+versus 48 for the dynamic loop, with no scratch in either arm. Only the
+registered dynamic loop fed generation in the replay. In the [public request comparison](results/2026-11-22-gfx1151-hy4-decode-fixed-ab.json),
+full unrolling raised decode throughput by 0.68%, winning all eight timing
+pairs. Total request latency fell 0.09% overall, with mixed results by prompt
+length. All 16 requests matched full logits and greedy tokens. The
+[registered unrolled kernel](results/2026-11-22-gfx1151-hy4-decode-fixed-production.json)
+raised decode throughput by 0.77% and lowered end-to-end latency by 0.29%,
+winning all eight pairs on both measures. All 16 requests matched exactly,
+and a default trace confirmed the paired and singleton prefill paths were
+unchanged. In the [512-token same-file rerun](results/2026-11-22-gfx1151-hy4-scalar-decode-same-file-p512.json),
+hipEngine decode throughput rose 1.16% and prefill fell 1.19% compared with the
+[previous session](results/2026-11-22-gfx1151-hy4-uniform-header-same-file-p512.json).
+Those session-to-session differences do not isolate the decode change. A
+[refreshed profile](results/2026-11-22-gfx1151-hy4-post-scalar-decode-profile.json)
+recorded 7.57 s in paired Q4_K experts and 3.42 s in dense Q8_0 during prefill.
+Host attention took 5.13 s in a separate run. Both profiles matched the saved
+nine-token continuation. A [paired reduction replay](results/2026-11-22-gfx1151-hy4-paired-dpp-screen.json)
+replaced shuffles with lane shifts and preserved all 36 outputs. Throughput
+including staging and readback rose 2.93% for gate/up and 2.76% for down.
+Only the original kernel fed generation in the replay. The [public request comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-ab.json)
+raised prefill throughput by 2.11% and lowered total latency by 1.94% at 321
+and 577 input tokens. It won all eight pairs on both measures. All 16 runs
+matched the saved full logits and greedy tokens. The [registered specialization](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json)
+raised prefill throughput by 2.18% and lowered request latency by 2.01% over
+the scalar-header shuffle path. All eight pairs improved on both measures,
+and all 16 requests matched exactly. A default request trace confirmed
+lane shifts only in paired prefill, with unchanged singleton and decode paths.
+A [header-base replay](results/2026-11-22-gfx1151-hy4-paired-header-base-screen.json)
+computed the shared address before the block loop, cutting compiled lane-read
+instructions from four to two. Including staging and readback, throughput
+rose 1.04% for gate/up and 0.76% for down. All 36 projection outputs matched;
+the replay did not measure request throughput. In the [public comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-ab.json),
+prefill throughput rose 0.55% and request latency fell 0.50% at 321 and 577
+input tokens. The candidate won seven of eight prefill pairs and six of eight
+latency pairs; all 16 requests matched full logits and greedy tokens. The
+[registered path](results/2026-11-22-gfx1151-hy4-paired-header-base-production.json)
+raised prefill throughput by 0.17% and lowered latency by 0.16% overall.
+Both measures improved in seven of eight pairs. At 577 tokens, prefill
+throughput rose 0.38%; at 321 tokens it was effectively flat (−0.04%).
+All 16 requests matched exactly, and the default trace confirmed unchanged
+singleton prefill and decode dispatch. In the [512-token same-file rerun](results/2026-11-22-gfx1151-hy4-paired-prefill-same-file-p512.json),
+hipEngine prefill throughput rose 1.67% and decode throughput rose 0.41%
+compared with the previous session. ROCm llama.cpp still had 12.42× the prefill
+throughput and 1.69× the decode throughput. All 24 greedy continuations
+matched; these session-to-session differences do not isolate either change.
+A [shared activation replay](results/2026-11-22-gfx1151-hy4-paired-activation-lds-screen.json)
+matched all 36 outputs but lost every timing comparison. Including staging
+and readback, throughput fell 31.17% for gate/up and 29.67% for down. The
+candidate used 12 KiB of workgroup shared memory and 128 vector registers,
+versus no shared memory and 64 vector registers for the direct-load kernel.
+
+A [row-indexing screen](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json)
+replaced division with a shift, improving staged throughput by 1.44% for
+gate/up and 0.35% for down with identical outputs. In [public generation](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json),
+prefill throughput rose 0.67% and request latency fell 0.27% across four cases.
+All 16 requests matched logits and greedy tokens, but results at 545 tokens
+varied with run order. On [held-out requests](results/2026-11-22-gfx1151-hy4-expert-row-shift-heldout.json),
+shift-based indexing raised prefill throughput by 0.33% across four cases and
+won all eight 577-token pairs in both run orders. All 32 requests matched
+saved logits and greedy tokens. The [production comparison](results/2026-11-22-gfx1151-hy4-expert-row-shift-production.json)
+raised prefill throughput by 0.92% and lowered request latency by 0.53% at 65
+and 545 input tokens. All 16 requests matched exactly, and the default trace
+confirmed the shift for aligned, power-of-two fanout. Other shapes use division.
+In a [fixed-width loop replay](results/2026-11-22-gfx1151-hy4-expert-unroll-screen.json),
+unrolling two Q4_K blocks at a time raised staged throughput by 2.31% for
+gate/up and 1.99% for down. Full unrolling slowed both projections. All
+36 operand sets matched the registered kernel bit for bit. In [public generation](results/2026-11-22-gfx1151-hy4-expert-unroll-ab.json),
+the two-block candidate raised prefill throughput by 1.60% and reduced
+request latency by 1.49% at 321 and 577 input tokens. It won all 16 timing
+pairs for both measures, with identical logits and greedy tokens in all 32
+requests. The [registered specialization](results/2026-11-22-gfx1151-hy4-expert-unroll-production.json)
+raised prefill throughput by 1.68% and reduced request latency by 1.60% on
+the same workloads, with exact logits and greedy tokens in all 32 requests.
+A [checked 32-bit offset replay](results/2026-11-22-gfx1151-hy4-expert-offset32-screen.json)
+matched all 36 outputs. Staged down throughput rose 0.88% without tracing and
+1.18% with tracing. Gate/up was flat without tracing and 1.64% faster with it.
+The [down-only request comparison](results/2026-11-22-gfx1151-hy4-expert-offset32-down-ab.json)
+measured 0.15% higher prefill throughput and 0.11% lower latency, with exact
+logits and greedy tokens in all 16 requests. The Japanese prompt improved only
+when the candidate ran second, so production keeps the current offsets.
+A [wave-uniform header replay](results/2026-11-22-gfx1151-hy4-expert-uniform-header-screen.json)
+replaced vector header loads with scalar loads and matched all 36 outputs.
+Staged throughput rose 8.68% for gate/up and 7.42% for down without tracing.
+In [public generation](results/2026-11-22-gfx1151-hy4-expert-uniform-header-ab.json),
+prefill throughput rose 5.64% and request latency fell 5.07% at 321 and 577
+input tokens. All eight timing pairs improved, and all 16 requests matched
+full logits and greedy tokens. The [registered path](results/2026-11-22-gfx1151-hy4-expert-uniform-header-production.json)
+raised prefill throughput by 5.71% and lowered request latency by 5.13% on
+the same cases, with exact outputs. The default trace confirmed the scalar
+loads for aligned six-block paired projections.
+A [host route-map comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json)
+matched all 18 maps and saved a median 4.60 μs per map. In [public generation](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json),
+the scan built maps at 1.46× the original rate, but prefill throughput fell
+0.30% and request latency rose 0.19%. All 16 requests matched map digests,
+logits, and greedy tokens. Production keeps the original builder.
+A [single gate/up launch](results/2026-11-22-gfx1151-hy4-dual-pairrows.json)
+removed 82–697 launches per prompt and preserved logits, but the registered
+candidate reduced prefill throughput by 0.22% and increased request latency
+by 0.30%. Production continues to launch the projections separately.
+[Reusing expert route uploads](results/2026-11-21-gfx1151-hy4-expert-route-reuse-screen.json)
+saved one upload per routed expert chain and preserved bitwise outputs.
+The chain ran 5.20% faster at one token and 0.57% faster at 32 tokens;
+a [public decode comparison](results/2026-11-21-gfx1151-hy4-expert-route-reuse-ab.json)
+measured 0.55% higher decode throughput at 65 and 545 input tokens, with
+identical logits and greedy tokens in all 16 requests. The [production
+route](results/2026-11-21-gfx1151-hy4-expert-route-reuse-production.json)
+reproduced the 0.55% decode gain and saved 1,312 uploads per 32 decode
+transitions. A [prefill comparison](results/2026-11-22-gfx1151-hy4-prefill-route-reuse-ab.json)
+removed 82 uploads at 65 tokens and 697 at 545 tokens, but reduced prefill
+throughput by 0.18% across four cases. All 16 requests matched logits and
+greedy tokens. Prefill still stages the gate/up and down routes separately.
+[Batching expert selection](results/2026-11-21-gfx1151-hy4-expert-selection-diagnostic.json)
+improved 65-token prefill throughput by 1.76% but reduced it by 0.41% at
+545 tokens. All 16 requests matched logits and greedy IDs. A subsequent
+[partial-selection replay](results/2026-11-22-gfx1151-hy4-partial-router-screen.json)
+ran 6.30× as fast as scalar full sorting and 4.20× as fast as batched full
+sorting. Expert order and routing weights matched in all 18 batches. In
+[public generation](results/2026-11-22-gfx1151-hy4-partial-router-ab.json),
+partial selection raised prefill throughput by 1.04% and reduced request
+latency by 0.98% at 321 and 577 tokens, winning all eight pairs. Routes, logits,
+and greedy tokens matched in all 16 requests. The [production selector](results/2026-11-22-gfx1151-hy4-partial-router-production.json)
+raised prefill throughput by 1.21% and reduced latency by 1.14%, with exact
+outputs in all 16 requests. It uses partial selection for multi-token FP32
+chunks and the scalar selector for singleton prompt tails and decode.
+
+[Reusing CPU activation buffers](results/2026-11-21-gfx1151-hy4-expert-activation-ab.json)
+improved prefill throughput by **10.19%** across four 65- and 545-token
+cases and reduced request latency by **6.04%** (geometric means). All 16
+requests matched the previous production logits and greedy tokens. The
+candidate used 9.75 MiB of host scratch per request at width 32 and did not
+change decode. The [activation-only screen](results/2026-11-21-gfx1151-hy4-expert-activation-screen.json)
+matched activation bits on all 18 operand sets. A [parallel activation
+screen](results/2026-11-21-gfx1151-hy4-threaded-activation-screen.json)
+measured 1.70× serial activation throughput with four CPU workers, including
+submission and joining. All 18 outputs matched bit for bit. In the [public
+comparison](results/2026-11-22-gfx1151-hy4-threaded-activation-ab.json), four
+workers ran the activation at 2.28× serial throughput but reduced prefill
+throughput by 1.07% across four 65- and 545-token cases. All 16 requests
+matched logits and greedy tokens. The default stays serial. A [serial tile
+screen](results/2026-11-22-gfx1151-hy4-tiled-activation-screen.json) cut
+reusable scratch from 9.75 to 3.28 MiB with bit-identical outputs, but the
+fastest tile ran at 0.996× the current activation throughput. A [native CPU
+screen](results/2026-11-22-gfx1151-hy4-native-activation-screen.json) kept
+NumPy's exponential and fused the surrounding operations. The activation ran
+**5.84× faster** on 18 captured operand sets with bit-identical results. This
+is operator throughput, not an end-to-end speedup. In [public generation](results/2026-11-22-gfx1151-hy4-native-activation-ab.json),
+activation ran 5.66× as fast and all 16 requests matched baseline logits and
+greedy tokens. Prefill throughput fell 0.42% and request latency rose 0.52%.
+Production keeps the NumPy path. In a [paired prefill profile](results/2026-11-22-gfx1151-hy4-native-activation-profile.json),
+native activation saved 2.41 s on each 545-token case, but prefill took
+0.71–0.79 s longer. Host attention added 0.88–0.89 s, the largest measured
+increase. A [follow-up on the 545-token code prompt](results/2026-11-22-gfx1151-hy4-native-activation-clock.json)
+found that 98.2–99.5% of the extra attention time was spent on the calling
+thread. CPU clock samples were lower in the native arm; these snapshots do
+not establish why attention slowed. Restricting the production inference
+thread to [four cores sharing L3](results/2026-11-22-gfx1151-hy4-caller-affinity.json)
+matched all 16 requests and changed prefill throughput by +0.35% overall,
+with opposite results on the two 65-token cases. Production leaves CPU
+scheduling unrestricted.
+An [integer-dot gate/up screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json)
+lost all 18 stage comparisons at both tested workgroup sizes. The faster
+integer variant achieved 0.786× the paired FP32 throughput with staging and
+activation included. A separate [compact tiled gate/up screen](results/2026-11-21-gfx1151-hy4-expert-tiled-mmq-diagnostic.json)
+was 1.17× faster than paired FP32 across all 18 samples, with up to 2.03%
+relative L2 error after activation. In a [public generation comparison](results/2026-11-21-gfx1151-hy4-expert-tiled-ab-diagnostic.json),
+compact gate/up raised prefill throughput by 14.79% across four 129- and
+513-token cases, but changed the greedy continuation on one case. In a
+[teacher-forced check](results/2026-11-21-gfx1151-hy4-expert-tiled-numerics.json),
+its maximum KL divergence was 0.574 nats against a 0.05 limit. The FP32
+default is unchanged.
+
+Threading only the multi-token FP32 router improved prefill throughput by
+**2.43%** and reduced whole-request latency by **1.57%** across four 129- and
+513-token cases (geometric means). Decode stayed on the serial path and
+measured 0.07% slower. All 16 requests matched full-logit hashes and greedy IDs.
+[Paired router timings and default-route check](results/2026-11-21-gfx1151-hy4-threaded-router-diagnostic.json).
+[Overlapping the host router with the GPU routed-input projection](results/2026-11-22-gfx1151-hy4-router-overlap-ab.json)
+reduced prefill throughput by 0.73% across four 65- and 545-token cases,
+with identical logits and greedy tokens in all 16 requests. The production
+schedule is unchanged.
+
+Reusing Q8_0 attention-head weights across two prompt tokens improved
+prefill throughput by **1.81%** and reduced whole-request latency by **1.15%**
+across four 129- and 513-token cases (geometric means). Decode used the same
+kernel and measured 0.58% slower. All 16 requests matched full-logit hashes
+and greedy IDs. [Projection and request timings](results/2026-11-21-gfx1151-hy4-head-pairrows-diagnostic.json).
+
+The same Q8_0 kernel now derives head indices for single-token prompt tails
+and decode, avoiding **84 index uploads per decode step**. In the first
+65- and 545-token comparison, decode won seven of eight pairs but aggregate
+throughput fell 0.29%. A separate six-repeat comparison at 65 tokens won all
+12 decode pairs, raising throughput by **1.33%** and reducing whole-request
+latency by 0.77%. All 40 timed requests matched the prior prefill and decode
+logits and greedy tokens. [Both comparisons and the default-route trace](results/2026-11-22-gfx1151-hy4-singleton-heads.json).
+
+In a [rotary coefficient reuse comparison](results/2026-11-22-gfx1151-hy4-rope-ab.json),
+request-local tables preserved all logits and greedy tokens across 16 requests.
+Throughput was essentially unchanged (+0.03% prefill, +0.07% decode), and
+whole-request latency rose 0.09%. The default still computes coefficients
+on demand.
+
+Host attention still uses strided latent values. [Packing them once per
+chunk](results/2026-11-22-gfx1151-hy4-packed-latent-screen.json) preserved
+all 24 outputs bit for bit but achieved only 0.962× the strided throughput
+including the copy. A [persistent contiguous value plane](results/2026-11-22-gfx1151-hy4-persistent-latent-screen.json)
+also matched all 24 outputs but ran at 0.956× the strided throughput when
+it included the incremental row writes. [Reusing score
+buffers](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json) did not improve
+request throughput at 129 and 257 tokens. [Batching score
+multiplies](results/2026-11-21-gfx1151-hy4-bulk-scores-diagnostic.json) did not
+improve prefill at 129 or 513 tokens. Both matched full logits in their
+request benchmarks. A [parallel host attention screen](results/2026-11-21-gfx1151-hy4-threaded-mla-screen.json)
+matched serial outputs bit for bit. Four workers sped up attention at
+prompt offsets 224 and 480, but slowed it at offset zero. With BLAS
+limited to one thread, a [public request comparison](results/2026-11-21-gfx1151-hy4-threaded-mla-ab-diagnostic.json)
+measured **2.31% higher prefill throughput** and **2.21% lower request
+latency** across four 289- and 545-token cases. Full-logit hashes and
+outputs matched in all 24 requests, including the 97-token controls that
+stayed serial. The default is unchanged: with [uncapped BLAS on real
+operands](results/2026-11-21-gfx1151-hy4-threaded-mla-blas.json), four workers
+ran at 0.74× serial attention throughput at prompt offset 480.
+A [wrapped-window replay](results/2026-11-22-gfx1151-hy4-wrapped-mla-screen.json)
+ran host attention at 2.58× serial throughput with four workers and
+single-threaded BLAS, including ring copies and thread synchronization.
+All 12 chunks matched attention outputs and final cache state bit for bit.
+Only serial output fed the replay. In [public generation](results/2026-11-22-gfx1151-hy4-wrapped-mla-ab.json),
+four workers sped up the wrapped stage by 2.10× at 577 input tokens, but
+prefill and total request time were essentially unchanged. All 16 requests
+matched saved logits and greedy tokens. A [combined comparison](results/2026-11-22-gfx1151-hy4-combined-mla-ab.json)
+parallelized both the stable prefixes and wrapped windows with single-threaded
+BLAS. Prefill throughput rose **3.14% at 321 tokens** and **4.04% at 577 tokens**,
+and request latency fell 2.89% and 3.72%, respectively. All 16 requests matched
+saved logits and greedy tokens. With [BLAS thread caps unset](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json),
+the same change reduced prefill throughput by 1.80% at 321 tokens and 5.40%
+at 577 tokens. All 16 uncapped requests matched within that run. Production
+still uses serial attention.
+A [rocBLAS attention screen](results/2026-11-21-gfx1151-hy4-rocblas-mla-screen.json)
+measured 2.84× and 3.69× the host attention throughput at prompt offsets 224
+and 480, including transfers and host softmax. It slowed to 0.78× at offset
+zero. Outputs differed by up to 4.53e-6. The operator screen did not feed
+candidate outputs into generation or measure request throughput. A [public
+A/B](results/2026-11-21-gfx1151-hy4-rocblas-mla-ab.json) measured 4.58%
+higher prefill throughput and 3.68% lower request latency at 545 prompt
+tokens. All 16 requests repeated exactly within each arm and both arms
+produced the same greedy tokens, but logits differed on the longer prompts.
+The 65-token controls did not dispatch rocBLAS. A [teacher-forced check](results/2026-11-21-gfx1151-hy4-rocblas-mla-numerics.json)
+reproduced the timing-run logits but found a maximum KL divergence of
+0.42340 nats on the 2,061-token boundary trajectory, above the 0.05 limit.
+Host attention remains the default. A [value-only rocBLAS screen](results/2026-11-22-gfx1151-hy4-rocblas-value-screen.json)
+kept score calculation and softmax on the host. With transfers included, it
+ran at 1.13× and 1.20× host operator throughput at offsets 224 and 480,
+but at 0.83× at offset zero. The maximum absolute output difference was
+3.58e-6. In the [public-generation comparison](results/2026-11-22-gfx1151-hy4-rocblas-value-ab.json),
+value-only offload improved prefill throughput by 1.33% at 545 input tokens
+and reduced whole-request latency by 1.21%. Greedy tokens matched in all
+16 requests. Logits differed at 545 tokens; the 65-token controls stayed
+on the host path and matched exactly. A [fixed-token replay](results/2026-11-22-gfx1151-hy4-rocblas-value-numerics.json)
+matched all 171 top tokens, with a maximum KL divergence of 0.000929 nats.
+On the 2,061-token trajectory, 30 of 540 sparse selections changed which
+keys were selected, while replay and Engram lookups remained deterministic.
+This is a numerical pilot, not production qualification. An [expanded replay](results/2026-11-22-gfx1151-hy4-rocblas-value-categories.json)
+matched all 557 top tokens across four categories and held-out prompts. The
+maximum KL divergence was 0.02656 nats: below the 0.05 ceiling but above the
+0.02 review threshold. The [focused replay](results/2026-11-22-gfx1151-hy4-rocblas-value-outlier.json)
+reproduced the outlier. The five leading tokens were the same, but the top
+token's probability fell from 98.83% to 94.49%. The live cache was finite in
+both runs. In an [18-task greedy comparison](results/2026-11-22-gfx1151-hy4-rocblas-value-tasks.json),
+five responses finished and matched exactly. Both arms reached the
+384-token cap on the other 13; 11 pairs matched up to the cap and two
+pairs diverged before it. Both divergent pairs [finished with a larger budget](results/2026-11-22-gfx1151-hy4-rocblas-value-extended-tasks.json)
+and reproduced their original prefixes. Both code answers contained a bad
+expected result, and both Japanese answers discussed the three requested
+tradeoffs but misstated attention cost. Eleven pairs still lack completed
+responses. Host attention remains the default.
+
+A [device-resident expert-chain experiment](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json)
+improved decode by 3.83% but slowed prefill by 1.56% across four 65- and
+129-token cases. Greedy IDs matched, but full logits differed. The default
+is unchanged. A [decode-only follow-up](results/2026-11-21-gfx1151-hy4-resident-decode-diagnostic.json)
+improved decode by 4.95% across four 129- and 513-token cases with exact
+prefill logits. The [expanded numerical check](results/2026-11-21-gfx1151-hy4-resident-decode-numerics.json)
+found a maximum KL divergence of 0.15149, above the 0.05 limit. Sparse
+attention changed key order in 14 of 336 decode selections without changing
+which keys were selected. Host activation remains the default.
+
+At 512 input tokens, ROCm llama.cpp leads hipEngine by **14.90× in prefill**
+and **1.75× in decode** (geometric means across four prompts). Both engines
+ran the same GGUF files and token IDs three times, with 32 decode transitions
+per request. All 33 greedy output IDs matched on each prompt; full-logit and
+task-quality equivalence were not tested.
+
+| Engine | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| hipEngine | 16.18–16.84 | 6.36–6.43 |
+| llama.cpp (ROCm) | 244.41–248.61 | 10.99–11.38 |
+
+[Inputs, timings, and engine identities](results/2026-11-21-gfx1151-hy4-activation-same-file-p512.json).
+Against the [previous session](results/2026-11-21-gfx1151-hy4-head-pairrows-same-file-p512.json),
+hipEngine throughput was 11.69% higher in prefill and 1.77% higher in decode.
+The sessions differ by more than one optimization, so this does not isolate
+the effect of activation scratch.
+
+In a [separate batch-width sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json),
+ROCm llama.cpp still led prefill by **5.13×** at the same 32-token chunk width
+as hipEngine. The 32- and 512-token widths matched all greedy continuations;
+at width 128, two of four prompts produced different continuations.
+In a [hipEngine-only comparison](results/2026-11-22-gfx1151-hy4-prefill-width64.json),
+64-token chunks reduced prefill throughput by 2.59% and increased request
+latency by 1.41% at 65 and 545 input tokens. All 16 requests matched the
+32-token baseline logits and greedy tokens. A [16-token comparison](results/2026-11-22-gfx1151-hy4-prefill-width16.json)
+on the same host and prompt lengths reduced prefill throughput by 5.10% and
+increased request latency by 3.25%. All 16 requests matched full logits and
+all 33 greedy tokens. Production keeps 32-token chunks.
+A [one-buffer RMS normalization comparison](results/2026-11-22-gfx1151-hy4-rms-buffer-ab.json)
+matched full logits and greedy tokens in all 16 requests. Prefill
+normalization took 0.54% less time, but prefill throughput fell 1.03%
+and end-to-end latency rose 0.31%. Production keeps the original normalization.
+A [residual update comparison](results/2026-11-22-gfx1151-hy4-prefill-residual.json)
+matched all 16 requests but reduced prefill throughput by 2.38% and increased
+request latency by 1.61%. Production keeps the allocating update.
+
+A [phase trace](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json)
+of one 512-token prompt at width 32 shows 13,665 host/device copy events in
+hipEngine prefill versus 485 in llama.cpp. The Q4_K projection kernels took
+8.79 s in hipEngine and 2.90 s in llama.cpp. These traces locate bottlenecks;
+the throughput table uses the unprofiled runs. A [second trace before
+activation buffer reuse](results/2026-11-21-gfx1151-hy4-current-phase-profile.json) again
+recorded 13,665 prefill copies and 8.80 s in Q4_K expert projections. A
+separate instrumented run attributed 5.20 s to host attention and 4.20 s to
+sigmoid. After activation scratch reuse, a [fresh trace](results/2026-11-22-gfx1151-hy4-post-activation-profile.json)
+of the same prompt found 8.95 s in paired Q4_K expert kernels and the same
+13,665 prefill copies. In a separate host profile, attention took 5.67 s
+and expert activation took 2.75 s. Both replays matched the nine saved greedy
+IDs; these are profiled phase timings, not throughput measurements. After
+aligned header loads, the [same prompt profile](results/2026-11-22-gfx1151-hy4-post-header-profile.json)
+recorded 8.51 s across 1,968 paired Q4_K kernel launches and again counted
+13,665 prefill copies. A separate host profile measured 5.50 s for attention
+and 2.58 s for expert activation. Both runs matched the saved greedy IDs.
+
+A [dense Q8_0 operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json)
+found a 1.10× geometric-mean speedup for three-plane tiled attention Q-B
+projection, including packing and readback. All 12 cases improved; this is
+not a request-level speedup. In a [public A/B](results/2026-11-21-gfx1151-hy4-qb-mmq-ab-diagnostic.json)
+across four 129- and 513-token cases, the tiled path delivered 0.32% lower
+prefill throughput. The default is unchanged.
+A later [dense pipeline replay](results/2026-11-22-gfx1151-hy4-dense-q8-pipeline-screen.json)
+measured 23.12% higher staged throughput for checked full-row addressing and
+10.78% lower throughput for eight-row tiling. Both matched all 48 outputs
+bit for bit. In [public generation](results/2026-11-22-gfx1151-hy4-dense-q8-checked-ab.json),
+the checked kernel improved prefill by 3.41% and reduced request latency by
+3.15% at 321 and 577 input tokens, with exact outputs in all 16 requests.
+The [registered route](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json)
+improved prefill throughput by 3.32% and reduced request latency by 3.10%
+on the same workloads. All 16 requests matched logits and greedy tokens,
+and the default trace confirmed checked dispatch for complete row tiles.
+
+A [device-resident forward](results/2026-11-24-gfx1151-hy4-device-resident-p512.json)
+kept every activation on the GPU between projections, so a decode step queues
+the whole forward and reads back only its logits. At 512 input tokens, prefill
+rose from 26.12–26.35 to 39.50–40.38 tok/s (+52.2%) and decode from
+6.69–6.78 to 13.12–13.68 tok/s (+101.2%). HipEngine outpaced llama.cpp in
+decode on all twelve requests. All twelve greedy continuations matched,
+including the three mixed-language requests that had diverged at token 17.
+In a serialized kernel trace of one decode step, weight-reading projections
+took about 63 of 72 ms, an average of roughly 170 GB/s against the 240 GB/s
+this host streams. Wider prefill chunks did not help on their own: above 32
+rows the dense projections fall back to a per-row kernel, and one 512-token
+prompt took 37.9 s with 64-row chunks in the parity harness against 12.8 s
+for the benchmarked 32-row route.
+
+The [default eight-row attention output tile](results/2026-11-23-gfx1151-hy4-dense-rows8-production.json)
+raised prefill throughput by 2.62% and reduced request latency by 1.63%
+versus the four-row tile at 65 and 545 input tokens in an isolated run.
+All 16 requests matched full logits and greedy tokens. Decode dispatch did not change.
+
+## Qwen3.8 27B UD prefill experiments on Radeon 8060S
+
+On host `gfx1151`, with one HTTP request, BF16 KV, no prefix reuse, and 128
+outputs after a 4,096-token prompt, the cooperative IQ4_XS prefill kernel
+raised prompt processing from **238.44–238.46 to 299.78 tok/s (+25.7%)**.
+Whole-request time fell from 28.02–28.04 to 24.50 s, while post-prefill decode
+stayed at about 11.74 transitions/s. All fixed-shape generated IDs matched in
+the control/candidate/control comparison. These are same-host diagnostic
+measurements on a pinned patch, not a release-wide performance or MTP parity
+claim. [Protocol and results](results/2026-11-21-gfx1151-qwen38-ud-cooperative-prefill-diagnostic.json).
+
+Sharing decoded Q5 weights then raised 4K prefill from **300.00–300.07 to
+317.04 tok/s (+5.66% vs the faster control)** in a separate bracket. The
+128-output request fell from 24.49–24.50 to 23.77 s. Decode stayed near 11.73
+transitions/s, and all compared greedy output IDs matched. [Protocol and
+results](results/2026-11-21-gfx1151-qwen38-ud-shared-q5-prefill.json).
+
+In a separate 4,096-input, 32-output bracket, cooperative IQ4_NL, IQ3_S,
+and Q3_K prefill raised prompt processing from **317.55–317.69 to 335.35
+tok/s (+5.56% versus the faster control)**. Whole-request time fell from
+15.56 to 14.88 s; post-prefill decode stayed near 11.71 transitions/s. The
+candidate preserved the parent’s greedy IDs in plain and speculative modes.
+On one 32-output prompt, both revisions’ speculative outputs differed from
+plain decode. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-cooperative-iq-tail.json).
+
+Staging FP16 activations for the same cooperative IQ4_XS kernel raised
+4K prefill from **328.90–329.19 to 335.66 tok/s (+1.96% versus the faster
+control)** in a separate 32-output bracket. Median request time fell from
+15.10–15.11 to 14.86 s. All 54 fixed-shape outputs matched, and three-token
+speculation matched plain greedy IDs on all 18 prompts in a separate
+1,290-token check. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-f16-staging.json).
+
+The default paired-column Q5 loader raised 4K prefill from **333.57 to
+347.61 tok/s (+4.21%)** and cut the 32-output HTTP request from 14.92 to
+14.42 s (−3.35%) versus the faster control. All 90 timed responses matched
+the greedy reference; a separate GPU trace confirmed default dispatch.
+[Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-paired-prefill.json).
+
+Using the 256-row fused Q5 gate/up tile raised 4K prefill from **347.92 to
+358.81 input tok/s (+3.13% versus the faster control)** in the ordinary
+server. All 30 timed responses matched the reference token IDs and finish
+reasons, and a separate trace confirmed all 144 fused Q5 launches used the
+wider tile. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-dual-prefill.json).
+
+The strict Q3_K prefill pin and the automatic gated delta-net (GDN) route
+stay in place. Compensated Q3_K accumulation improved the projection against
+FP64 but still missed KL limits against the reconstructed historical reference.
+GDN cluster8 passed the 18-prompt, 4,096-token numerical check, but its override
+sent ragged two-request prefill through the slower exact fallback.
+[Qualification results](results/2026-11-25-gfx1151-qwen38-ud-q3-gdn-qualification.json).
+
+## Qwen3.8 Q5 verifier tiles — Radeon 8060S
+
+Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
+profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
+outputs. Public-library category/heldout comparison with fresh sessions and
+parent/candidate/candidate/parent ordering after a warmup each:
+
+| Q5 wide-shape selection | Mean whole-request suite wall |
+| --- | ---: |
+| Previous selection | 63.453 s |
+| Eight-column tiles at both added wide shapes | 62.700 s |
+
+Wall is **1.19% lower**, every category improves, and output IDs and speculative
+controls match across arms/repeats. The baseline already includes the IQ4 change
+below. [Commands, shape screen and validation](results/2026-11-12-gfx1151-q5-col8/NOTES.md).
+
+## Qwen3.8 IQ4 verifier tile — Radeon 8060S
+
+Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
+profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
+outputs. Public-library ten-category-prompt plus eight-heldout comparison,
+fresh parent/candidate/candidate/parent sessions after a warmup each:
+
+| IQ4 output columns per block | Mean whole-request suite wall |
+| --- | ---: |
+| Eight | 64.804 s |
+| Four | 63.483 s |
+
+Wall is **2.04% lower**, with every category improving and identical output IDs,
+acceptance counts and fallback reasons across arms/repeats. Scalar decode is
+unchanged. [Commands, numerical checks and hardware counters](results/2026-11-12-gfx1151-iq4-col4/NOTES.md).
+
+## Qwen3.8 rollback snapshot batching — Radeon 8060S
+
+Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
+profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
+outputs. Same-resident-session public-library diagnostic over ten category
+prompts plus eight held-outs, loop/batch/batch/loop order after warmup:
+
+| Snapshot execution | Mean suite wall |
+| --- | ---: |
+| Per-state copy loop | 63.790 s |
+| Pointer-table copy | 62.838 s |
+
+Whole-request wall is **1.49% lower**, with matching output IDs and checked
+speculative controls across arms/repeats. Fresh-session comparisons exposed
+acceptance-count variation in both paths and failed control repeatability;
+this result does not establish a fresh-session speedup or resolve that issue.
+[Protocol, failed comparisons, byte checks and commands](results/2026-11-12-gfx1151-snapshot-copy/NOTES.md).
+
 ## PARO October 23 numerical diagnostic — W7900
 
 The October 23 production B1 fast/raw-D24 snapshot reported

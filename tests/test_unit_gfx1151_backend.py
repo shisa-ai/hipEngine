@@ -328,7 +328,20 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
 
     backend.register_gfx1151_kernels()
 
+    registered = [key for key in registered if key.variant != backend.TILE256_VARIANT]
     assert registered == [
+        KernelKey("hip_gfx1151", "elementwise", "fp32", "mul"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_pairrows_f32"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_fourrows_f32"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q8_0",
+                  "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "selected_wavecol_aligned_gemv_f32_f32_out"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "selected_wavecol_uniform_gemv_f32_f32_out"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "selected_wavecol_uniform_fixed_gemv_f32_f32_out"),
+        KernelKey("hip_gfx1151", "moe_weighted_sum", "fp32", "ordered"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "grouped_i8_wmma_prefill_f32_f32"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32"),
         KernelKey(
             "hip_gfx1151", "linear", "gguf_q8_0",
             "staged_f32_bm128_bn64_bk32",
@@ -587,6 +600,112 @@ def test_gfx1151_q5_standard_prefill_shared8r3_is_scoped(
     ]
 
 
+@pytest.mark.parametrize(
+    ("rows", "shape", "expected"),
+    [
+        (239, (17_408, 5_120), "shared8r1_pair_"),
+        (240, (17_408, 5_120), "shared8r1_pair_"),
+        (247, (5_120, 1_024), "shared8r1_pair_"),
+        (255, (5_120, 6_144), "shared8r1_pair_"),
+        (256, (5_120, 1_024), "shared8r1_pair_"),
+        (256, (5_120, 6_144), "shared8r1_pair_"),
+        (256, (5_120, 10_240), "shared8r1_pair_"),
+        (256, (5_120, 12_288), "shared8r1_pair_"),
+        (256, (5_120, 17_408), "shared8r1_pair_"),
+        (256, (6_144, 5_120), "shared8r1_pair_"),
+        (256, (17_408, 5_120), "shared8r1_pair_"),
+        (257, (5_120, 10_240), "shared8r3_"),
+        (263, (5_120, 12_288), "shared8r3_"),
+        (272, (5_120, 17_408), "shared8r3_"),
+        (273, (5_120, 17_408), ""),
+        (351, (6_144, 5_120), "shared8r3_"),
+        (256, (5_120, 4_096), ""),
+    ],
+)
+def test_gfx1151_q5_f16_prefill_shared_weight_band(monkeypatch, rows, shape, expected):
+    # The 256-tile owner has its own routing test; pin the ladder below it.
+    monkeypatch.setattr(gfx1151_backend, "_tile256_owner", lambda *_args: None)
+    calls = []
+    for suffix in ("", "shared8r3_", "shared8r3_pair_", "shared8r1_pair_", "lowvgpr48_"):
+        def launch(*args, stream, selected=suffix):
+            calls.append((selected, args, stream))
+
+        name = f"gguf_q5_k_t16_wmma_prefill_{suffix}fp16_in_bf16_out"
+        monkeypatch.setattr(gfx1151_backend, name, launch)
+        if suffix.strip("_") in gfx1151_backend._Q5_F16_OWNERS:
+            monkeypatch.setitem(gfx1151_backend._Q5_F16_OWNERS, suffix.strip("_"), launch)
+    args = (1, 2, 3, rows, *shape)
+    gfx1151_backend.gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(*args, stream=7)
+    assert calls == [(expected, args, 7)]
+
+
+@pytest.mark.parametrize(
+    ("rows", "shape", "expected"),
+    [
+        # One-row-tile pair from the 17-row floor on the 1,024-output shape.
+        (17, (5_120, 1_024), "shared8r1_pair_"),
+        (128, (5_120, 1_024), "shared8r1_pair_"),
+        (255, (5_120, 1_024), "shared8r1_pair_"),
+        # One-row-tile pair from 45 or 53 rows on the six large shapes.
+        (45, (5_120, 17_408), "shared8r1_pair_"),
+        (188, (5_120, 17_408), "shared8r1_pair_"),
+        (53, (5_120, 6_144), "shared8r1_pair_"),
+        (136, (5_120, 6_144), "shared8r1_pair_"),
+        (53, (5_120, 10_240), "shared8r1_pair_"),
+        (53, (5_120, 12_288), "shared8r1_pair_"),
+        (53, (17_408, 5_120), "shared8r1_pair_"),
+        (188, (17_408, 5_120), "shared8r1_pair_"),
+        (53, (6_144, 5_120), "shared8r1_pair_"),
+        (188, (6_144, 5_120), "shared8r1_pair_"),
+        # 48-VGPR owner below the pair band on the two feed-forward shapes.
+        (37, (5_120, 17_408), "lowvgpr48_"),
+        (44, (5_120, 17_408), "lowvgpr48_"),
+        (37, (17_408, 5_120), "lowvgpr48_"),
+        (52, (17_408, 5_120), "lowvgpr48_"),
+        # Outside the measured bands the ladder keeps its owner.
+        (16, (5_120, 1_024), ""),
+        (36, (5_120, 17_408), ""),
+        (45, (5_120, 6_144), "lowvgpr48_"),
+        (52, (6_144, 5_120), "lowvgpr_"),
+        (256, (5_120, 17_408), "shared8r1_pair_"),
+        (257, (5_120, 10_240), "shared8r3_"),
+        (256, (5_120, 4_096), ""),
+    ],
+)
+def test_gfx1151_q5_f16_prefill_measured_owner_bands(monkeypatch, rows, shape, expected):
+    """Shapes with a measured faster owner take it inside the measured band.
+
+    Below 240 rows the Q5 ladder reaches only the plain owner; the
+    one-row-tile pair is bit-identical to it and 10-55% faster from 45 or 53
+    rows, and 0.18-0.61x on the 1,024-output shape. At 256 rows and outside
+    the bands the ladder's owner is unchanged.
+    """
+
+    # The 256-tile owner has its own routing test; pin the ladder below it.
+    monkeypatch.setattr(gfx1151_backend, "_tile256_owner", lambda *_args: None)
+    calls = []
+
+    def recorder(selected):
+        return lambda *args, **kwargs: calls.append((selected, args, kwargs))
+
+    owners = {}
+    for name in dir(gfx1151_backend):
+        if (
+            name.startswith("gguf_q5_k_t16_wmma_prefill_")
+            and name.endswith("fp16_in_bf16_out")
+            and name != "gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out"
+        ):
+            monkeypatch.setattr(gfx1151_backend, name, recorder(name))
+            owners[name[len("gguf_q5_k_t16_wmma_prefill_"): -len("_fp16_in_bf16_out")]] = name
+    for owner, name in owners.items():
+        if owner in gfx1151_backend._Q5_F16_OWNERS:
+            monkeypatch.setitem(gfx1151_backend._Q5_F16_OWNERS, owner, recorder(name))
+    suffix = f"gguf_q5_k_t16_wmma_prefill_{expected}fp16_in_bf16_out"
+    args = (1, 2, 3, rows, *shape)
+    gfx1151_backend.gguf_q5_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(*args)
+    assert calls == [(suffix, args, {})]
+
+
 def test_gfx1151_q6_shared3r1_is_scoped_to_rows33_48(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -807,6 +926,9 @@ def test_gfx1151_q6_planar_prefill_shared4_covers_physical_shapes_from_row256(
     fn(1, 2, 3, 256, 5_120, 1_024, stream=13)
     fn(1, 2, 3, 256, 5_120, 6_144, stream=9)
     fn(1, 2, 3, 255, 5_120, 6_144, stream=10)
+    fn(1, 2, 3, 200, 5_120, 17_408, stream=15)
+    fn(1, 2, 3, 192, 6_144, 5_120, stream=16)
+    fn(1, 2, 3, 257, 6_144, 5_120, stream=17)
     fn(1, 2, 3, 1_024, 5_120, 1_024, stream=11)
     fn(1, 2, 3, 512, 5_120, 248_320, stream=12)
     fn(1, 2, 3, 4_096, 17_408, 5_120, stream=14)
@@ -817,6 +939,10 @@ def test_gfx1151_q6_planar_prefill_shared4_covers_physical_shapes_from_row256(
         ("shared4r3", (1, 2, 3, 256, 5_120, 1_024), {"stream": 13}),
         ("shared4", (1, 2, 3, 256, 5_120, 6_144), {"stream": 9}),
         ("retained", (1, 2, 3, 255, 5_120, 6_144), {"stream": 10}),
+        # Serving-row bands: shared4r3 through 192 rows, shared4r4 to 256.
+        ("shared4r4", (1, 2, 3, 200, 5_120, 17_408), {"stream": 15}),
+        ("shared4r3", (1, 2, 3, 192, 6_144, 5_120), {"stream": 16}),
+        ("shared4", (1, 2, 3, 257, 6_144, 5_120), {"stream": 17}),
         ("retained", (1, 2, 3, 1_024, 5_120, 1_024), {"stream": 11}),
         ("retained", (1, 2, 3, 512, 5_120, 248_320), {"stream": 12}),
         ("shared4_gfx1100", (1, 2, 3, 4_096, 17_408, 5_120), {"stream": 14}),
@@ -913,9 +1039,10 @@ def test_gfx1151_q6_planar_prefill_lowvgpr_bands_route_by_rows_and_shape(
     for _ in (65, 80):
         expected += ["lowvgpr"] * len(lowvgpr80_shapes)
         expected += ["lowvgpr48"] * len(set(shapes) - lowvgpr80_shapes)
-    # rows45 (5_120, 1_024) is the other retained shared3r1 shape and rows512
-    # (17_408, 5_120) is the retained shared4r4 band; both must stay stubbed.
-    expected += ["plain", "plain", "shared3r1", "shared4r4"]
+    # rows145 (6_144, 5_120) opens the serving band on shared4r3, rows45
+    # (5_120, 1_024) is the other retained shared3r1 shape and rows512
+    # (17_408, 5_120) is the retained shared4r4 band; all must stay stubbed.
+    expected += ["plain", "shared4r3", "shared3r1", "shared4r4"]
     assert calls == expected
 
 
@@ -1210,16 +1337,40 @@ def test_gfx1151_highrow_prefill_bands_route_by_family_and_shape(
             (17_408, 5_120): "q6_lv48",
         },
     )
-    assert_routes(q6, (145, 255), {shape: "q6_plain" for shape in shapes})
+    # Serving-row bands measured 2026-11-24 on the Radeon 8060S: the three
+    # dense Qwen3.8 Q6 shapes take shared4r3 through 192 rows and shared4r4
+    # from 193 through 256; every other shape keeps the plain owner there.
+    assert_routes(
+        q6,
+        (145, 192),
+        {
+            **{shape: "q6_plain" for shape in shapes},
+            (5_120, 17_408): "q6_shared4r3",
+            (6_144, 5_120): "q6_shared4r3",
+            (17_408, 5_120): "q6_shared4r3",
+        },
+    )
+    assert_routes(
+        q6,
+        (193, 255),
+        {
+            **{shape: "q6_plain" for shape in shapes},
+            (5_120, 17_408): "q6_shared4r4",
+            (6_144, 5_120): "q6_shared4r4",
+            (17_408, 5_120): "q6_shared4r4",
+        },
+    )
     # The retained Y2 high-row owners take (17_408, 5_120) at exact bands:
-    # shared4r4 at rows256, shared4r4 through row1024, shared4r9 at rows536,
-    # and the 48-column four-wave owner from row1025 (2026-09-13 wide-down
-    # row screen). Every other shape keeps shared4 from row256.
+    # shared4r4 through row1024, shared4r9 at rows536, and the 48-column
+    # four-wave owner from row1025 (2026-09-13 wide-down row screen). Every
+    # other shape keeps shared4 from row256.
     assert_routes(
         q6,
         (256,),
         {
             **{shape: "q6_shared4" for shape in shapes},
+            (5_120, 17_408): "q6_shared4r4",
+            (6_144, 5_120): "q6_shared4r4",
             (17_408, 5_120): "q6_shared4r4",
         },
     )
@@ -1651,6 +1802,96 @@ def test_gfx1151_backend_overrides_q5_rowtile_with_scoped_col8_wrapper(
     assert calls == ["col8", "col4"] + ["col8"] * 8 + ["col4", "col4"]
 
 
+def test_q5_rowtile_uses_measured_loads_only_in_single_verifier(monkeypatch):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+
+    calls = []
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out",
+                        lambda *a, **kw: calls.append("parent8"))
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_bf16_bf16_out",
+                        lambda *a, **kw: calls.append("parent4"))
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out",
+                        lambda *a, **kw: calls.append((kw["columns"], kw["packed"], kw["stream"])))
+    launch = gfx1151_backend._gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out
+    launch(1, 2, 3, 4, 5_120, 17_408)
+    with single_native_verifier_session(True):
+        launch(1, 2, 3, 4, 5_120, 17_408, stream=42)
+        launch(1, 2, 3, 4, 17_408, 5_120, stream=7)
+        launch(1, 2, 3, 2, 5_120, 1_024, stream=3)
+        launch(1, 2, 3, 2, 5_120, 17_408)
+        launch(1, 2, 3, 2, 17_408, 5_120)
+        launch(1, 2, 3, 3, 5_120, 6_144)
+        launch(1, 2, 3, 4, 2_048, 1_024)
+        with single_native_verifier_session(False):
+            launch(1, 2, 3, 4, 5_120, 17_408)
+    launch(1, 2, 3, 4, 5_120, 17_408)
+    assert calls == [
+        "parent8", (8, True, 42), (8, False, 7), (4, False, 3),
+        "parent8", "parent8", "parent4", "parent4", "parent8", "parent8",
+    ]
+
+
+def test_q5_parallel_epilogue_is_scoped_to_four_row_native_ssm_out(monkeypatch):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+
+    calls = []
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out",
+                        lambda *a, **kw: calls.append(("parallel", a[3:], kw["stream"])), raising=False)
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out",
+                        lambda *a, **kw: calls.append("metadata"))
+    monkeypatch.setattr(gfx1151_backend, "gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out",
+                        lambda *a, **kw: calls.append("parent"))
+    launch = gfx1151_backend._gguf_q5_k_t16_gemv_rowtile_gfx1151_bf16_bf16_out
+    launch(1, 2, 3, 4, 6144, 5120)
+    with single_native_verifier_session(True):
+        launch(1, 2, 3, 4, 6144, 5120, stream=42)
+        launch(1, 2, 3, 2, 6144, 5120)
+        launch(1, 2, 3, 4, 17408, 5120)
+    assert calls == ["parent", ("parallel", (4, 6144, 5120), 42), "metadata", "metadata"]
+
+
+def test_iq4_xs_two_columns_only_for_four_row_native_ffn(monkeypatch):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+
+    calls = []
+    monkeypatch.setattr(gfx1151_backend, "launch_local32_rows",
+                        lambda *a, **kw: calls.append(kw))
+    fn = resolve(backend="hip_gfx1151", layer="linear", quant="gguf_iq4_xs",
+                 variant="local32_rows_gemv_bf16_bf16_out")
+    fn(1, 2, 3, 4, 5120, 17408, stream=42)
+    with single_native_verifier_session(True):
+        for rows, k, n in ((4, 5120, 17408), (4, 17408, 5120),
+                           (4, 6144, 5120), (3, 5120, 17408), (2, 17408, 5120)):
+            fn(1, 2, 3, rows, k, n, stream=42)
+    assert [c.get("prefer_col2", False) for c in calls] == [False, True, True, False, False, False]
+    assert all(c["stream"] == 42 for c in calls)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mixed_pair_shares_weights_only_in_single_native_verifier(monkeypatch, reverse):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+
+    parent = "gguf_q4_iq4_pair_silu" if reverse else "gguf_iq4_q4_pair_silu"
+    quant = "gguf_q4_k_t16_v1+gguf_iq4_xs" if reverse else "gguf_iq4_xs+gguf_q4_k_t16_v1"
+    calls = []
+    monkeypatch.setattr(gfx1151_backend, parent + "_bf16_bf16_out",
+                        lambda *a, **kw: calls.append(("parent", a, kw)))
+    monkeypatch.setattr(gfx1151_backend, "launch_mixed_pair_silu_shared_rows",
+                        lambda *a, **kw: calls.append(("shared", a, kw)))
+    fn = resolve(backend="hip_gfx1151", layer="linear_pair_silu", quant=quant,
+                 variant=parent.removeprefix("gguf_") + "_bf16_bf16_out")
+    opts = dict(stream=42, library=object(), runtime=object())
+    fn(1, 2, 3, 4, 4, 5120, 17408, **opts)
+    with single_native_verifier_session(True):
+        for rows in (1, 2, 3, 4, 5):
+            fn(1, 2, 3, 4, rows, 5120, 17408, **opts)
+        fn(1, 2, 3, 4, 4, 5120, 17424, **opts)
+    assert [c[0] for c in calls] == ["parent", "parent", "shared", "shared", "shared", "parent", "parent"]
+    for _, args, kwargs in calls:
+        assert args[:4] == (1, 2, 3, 4) and all(kwargs[k] is v for k, v in opts.items())
+    assert all(kw["reverse"] is reverse for route, _, kw in calls if route == "shared")
+
+
 def test_gfx1151_backend_declares_generation2_physical_widths() -> None:
     assert _capability("GGUF_SHARED_SLOT_AR_PHYSICAL_WIDTHS") == (1, 2, 3, 4, 5, 6, 7, 8)
     assert backend_package_capability(
@@ -1825,6 +2066,9 @@ def test_gfx1151_backend_admits_dense_q5_t16_ssm_out_and_08b_roles() -> None:
         (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_M", "gguf_ud_q4_k_m"): {
             (1, 5_120, 17_408): "dense_dual_local32_bf16_bf16_out",
         },
+        (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_S", "gguf_ud_q4_k_s"): {
+            (1, 5_120, 17_408): "dense_dual_local32_bf16_bf16_out",
+        },
         (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_S"): {
             (1, 5_120, 17_408): (
                 "dense_dual_q8_1x2_split_weight_dp4a_bf16_bf16_out"
@@ -1972,6 +2216,24 @@ def test_gfx1151_pair_silu_policy_reaches_the_ud_preset_identity() -> None:
     )[(QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_M", "gguf_ud_q4_k_m")] == {
         (1, 5_120, 17_408): "dense_dual_q8_1x2_dp4a_bf16_bf16_out"
     }
+
+
+def test_gfx1151_ud_q4_k_s_pair_silu_is_scalar_only() -> None:
+    from hipengine.runtime import qwen35_gguf_runner as gguf_runner
+
+    weights = SimpleNamespace(
+        config=SimpleNamespace(is_moe=False, architecture="qwen35"),
+        geometry=QWEN35_DENSE_H5120_GEOMETRY,
+        file_type_name="MOSTLY_Q4_K_S",
+        artifact_preset_key="gguf_ud_q4_k_s",
+    )
+    runner = SimpleNamespace(backend="hip_gfx1151", weights=weights)
+    select = gguf_runner._gguf_dense_pair_silu_decode_variant
+    assert select(runner, rows=1, in_features=5_120, out_features=17_408) == (
+        "dense_dual_local32_bf16_bf16_out"
+    )
+    assert select(runner, rows=4, in_features=5_120, out_features=17_408) is None
+    assert select(runner, rows=1, in_features=5_120, out_features=16_384) is None
 
 
 def test_gfx1151_dense_pair_silu_t128_variant_binds_threads(monkeypatch) -> None:
@@ -2132,6 +2394,40 @@ def test_gfx1151_fixed_norm_residual_policies_are_exact() -> None:
                     variant,
                 )
             )
+
+
+@pytest.mark.parametrize(
+    ("backend", "k", "n", "expected"),
+    [
+        ("hip_gfx1151", 5120, 17408, "col4"),
+        ("hip_gfx1151", 5120, 17416, "base"),
+        ("hip_gfx1151", 5376, 17408, "base"),
+        ("hip_gfx1100", 5120, 17408, "base"),
+    ],
+)
+def test_iq4_xs_scalar_pair_selects_backend_tile(monkeypatch, backend, k, n, expected):
+    from hipengine.kernels.hip_gfx1100.quant import gguf_iq_dense
+
+    calls = []
+
+    class Export:
+        def __init__(self, name):
+            self.name = name
+
+        def __call__(self, x, a, b, out, rows, k, n, waves, stream):
+            calls.append((self.name, rows, k, n, waves, stream.value))
+            return 0
+
+    monkeypatch.setattr(gguf_iq_dense, "_LOCAL32_DUAL_HANDLES", {})
+    library = SimpleNamespace(
+        hipengine_gguf_iq4_xs_local32_dual_silu=Export("base"),
+        hipengine_gguf_iq4_xs_local32_dual_silu_col4=Export("col4"),
+    )
+    register_gfx1151_kernels()
+    pair = resolve(backend=backend, layer="linear_pair_silu", quant="gguf_iq4_xs",
+                   variant="local32_pair_silu_bf16_bf16_out")
+    pair(20, 21, 22, 23, 1, k, n, stream=31, library=library)
+    assert calls == [(expected, 1, k, n, 2, 31)]
 
 
 def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
@@ -2716,7 +3012,7 @@ def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
     assert _capability("GGUF_GDN_PREFILL_AUTO_MODE") == "chain_lds32_direct_nonvolatile"
     assert _capability("GGUF_GDN_PREFILL_AUTO_MODES_BY_QUANT_SHAPE") == {
         ("MOSTLY_Q4_K_M", 16, 16, 128, 128): "chain_peer_cluster8",
-        ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_compact_peer_wave32",
+        ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_peer_cluster8",
         ("MOSTLY_Q4_K_S", 16, 48, 128, 128): "chain_compact_peer_wave32",
         # D08-X2-K2: fresh five-block gate admitted Q8_0 after P2's 0.0108%
         # rejection was superseded by exact-core graph-decode evidence.
@@ -3670,3 +3966,132 @@ def test_gfx1151_scopes_qwen4_exp_moe_graph_replay() -> None:
     assert backend_package_capability(
         "hip_gfx1100", "QWEN4_EXP_MOE_GRAPH", False
     ) is False
+
+
+@pytest.mark.parametrize(
+    "backend,quant,rows,in_features,out_features,excluded",
+    [
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 17, 5_120, 17_408, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 256, 5_120, 17_408, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 256, 17_408, 5_120, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 200, 6_144, 5_120, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 129, 5_120, 1_024, True),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 16, 5_120, 17_408, False),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 257, 5_120, 17_408, False),
+        ("hip_gfx1151", "gguf_q6_k_t16_qmicro_planar_v1", 256, 5_120, 10_240, False),
+        ("hip_gfx1151", "gguf_q5_k_t16_v1", 256, 5_120, 17_408, False),
+        ("hip_gfx1100", "gguf_q6_k_t16_qmicro_planar_v1", 256, 5_120, 17_408, False),
+        (None, "gguf_q6_k_t16_qmicro_planar_v1", 256, 5_120, 17_408, False),
+    ],
+)
+def test_gfx1151_planar_q6_prefill_skips_f16_staging_in_the_measured_band(
+    backend, quant, rows, in_features, out_features, excluded
+) -> None:
+    """Planar-Q6 prefill keeps its BF16 owner where staging measured slower.
+
+    The exclusion names one quant, one row band and four shapes. Every other
+    quant, row count, shape and backend still stages.
+    """
+
+    from hipengine.runtime import gguf_linear as gl
+
+    assert (
+        gl._t16_f16_staging_excluded(
+            backend,
+            quant=quant,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+        )
+        is excluded
+    )
+    table = _capability("GGUF_T16_F16_STAGING_EXCLUSIONS")
+    assert set(table) == {"gguf_q6_k_t16_qmicro_planar_v1"}
+    rule = table["gguf_q6_k_t16_qmicro_planar_v1"]
+    assert rule["max_rows"] == 256
+    assert rule["shapes"] == {
+        (17_408, 5_120),
+        (5_120, 17_408),
+        (6_144, 5_120),
+        (5_120, 1_024),
+    }
+
+
+@pytest.mark.parametrize(
+    ("rows", "shape", "expected"),
+    [
+        # Narrow 1,024-output shape: two column tiles, one row tile per wave.
+        (17, (5_120, 1_024), "shared_b2r1_"),
+        (56, (5_120, 1_024), "shared_b2r1_"),
+        (100, (5_120, 1_024), "shared_b2r1_"),
+        (101, (5_120, 1_024), "shared_b2t2_"),
+        (256, (5_120, 1_024), "shared_b2t2_"),
+        # 32-column-block twin.
+        (129, (17_408, 5_120), "shared_b2t2_"),
+        (256, (17_408, 5_120), "shared_b2t2_"),
+        (129, (6_144, 5_120), "shared_b2t2_"),
+        (256, (6_144, 5_120), "shared_b2t2_"),
+        (256, (5_120, 10_240), "shared_b2t2_"),
+        (200, (5_120, 17_408), "shared_b2t2_"),
+        # Reduced-accumulator twin.
+        (128, (5_120, 10_240), "shared_b2w2_"),
+        (128, (5_120, 17_408), "shared_b2w2_"),
+        (112, (5_120, 12_288), "shared_b2w2_"),
+        (120, (5_120, 6_144), "shared_b2w2_"),
+        # Plain shared-b and the 48-VGPR owner.
+        (136, (5_120, 12_288), "shared_b_"),
+        (144, (5_120, 6_144), "shared_b_"),
+        (40, (5_120, 6_144), "lowvgpr48_"),
+        (48, (6_144, 5_120), "lowvgpr48_"),
+        (96, (5_120, 6_144), "shared_b2r1_"),
+        (60, (5_120, 12_288), "shared_b2r1_"),
+        (24, (17_408, 5_120), "lowvgpr_"),
+        (80, (17_408, 5_120), "lowvgpr48_"),
+        (56, (17_408, 5_120), "lowvgpr_"),
+        (128, (6_144, 5_120), "lowvgpr48_"),
+        # Outside the measured bands the ladder keeps its owner.
+        (36, (17_408, 5_120), "lowvgpr_"),
+        (257, (17_408, 5_120), "shared_b2w2_"),
+        (56, (5_120, 6_144), "lowvgpr_"),
+        (72, (5_120, 6_144), "lowvgpr48_"),
+        (149, (5_120, 6_144), "shared_b_"),
+        (16, (17_408, 5_120), "shared_b2w2_"),
+        (16, (5_120, 1_024), "shared_b_"),
+        (257, (5_120, 1_024), "shared_b_"),
+        (257, (6_144, 5_120), "shared_b2w2_"),
+        (237, (5_120, 17_408), "shared_b_"),
+        (256, (5_120, 17_408), "shared_b_"),
+        (149, (5_120, 12_288), "shared_b_"),
+    ],
+)
+def test_gfx1151_q4_f16_prefill_serving_band_selects_measured_owners(monkeypatch, rows, shape, expected):
+    """Shapes with a measured faster owner take it inside the measured band.
+
+    Every owner in the measured table is bit-identical to the band ladder's
+    owner and faster on every screened row count inside its band; other
+    shapes and row counts keep the ladder's owner.
+    """
+
+    # The 256-tile owner has its own routing test; pin the ladder below it.
+    monkeypatch.setattr(gfx1151_backend, "_tile256_owner", lambda *_args: None)
+    calls = []
+
+    def recorder(selected):
+        return lambda *args, **kwargs: calls.append((selected, args, kwargs))
+
+    owners = {}
+    for name in dir(gfx1151_backend):
+        if (
+            name.startswith("gguf_q4_k_t16_wmma_prefill_")
+            and name.endswith("fp16_in_bf16_out")
+            and name != "gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out"
+        ):
+            monkeypatch.setattr(gfx1151_backend, name, recorder(name))
+            owners[name[len("gguf_q4_k_t16_wmma_prefill_"): -len("_fp16_in_bf16_out")]] = name
+    for owner, name in owners.items():
+        if owner in gfx1151_backend._Q4_F16_OWNERS:
+            monkeypatch.setitem(gfx1151_backend._Q4_F16_OWNERS, owner, recorder(name))
+    suffix = f"gguf_q4_k_t16_wmma_prefill_{expected}fp16_in_bf16_out"
+    args = (1, 2, 3, rows, *shape)
+    gfx1151_backend.gguf_q4_k_t16_wmma_prefill_gfx1151_fp16_in_bf16_out(*args)
+    assert calls == [(suffix, args, {})]

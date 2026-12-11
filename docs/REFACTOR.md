@@ -49,6 +49,31 @@ Validate with
 
 ## Outstanding work
 
+### R0529 — Stage Hy4 prefill expert routes on the device
+
+Owner: `hipengine/runtime/hy4_device.py`.
+
+Scope: `hipengine/runtime/hy4_device.py` (`_feedforward`, `_stage_routes`),
+`hipengine/kernels/hip_gfx1151/hy4_glue.hip`.
+
+Done when: a device kernel builds the sorted route pairs for a prompt chunk and
+the pair-row consumer takes its pair count without a host read, so a prompt
+chunk no longer synchronizes once per mixture layer. The greedy token IDs of a
+512-token prompt match the host session at the tolerance recorded in
+`tests/test_gpu_hy4_device.py`.
+
+### R0527 — Run Hy4 sparse-index attention on the device
+
+Owner: `hipengine/runtime/hy4_device.py`.
+
+Scope: `hipengine/runtime/hy4_device.py` (`sparse_limit`, `_attention`),
+`hipengine/runtime/hy4_attention.py`.
+
+Done when: positions at and beyond `index_top_k` on indexed layers attend
+through gathered key rows on the device, `sparse_limit` is gone, and a test
+covers a request that crosses the threshold on both sides. `Hy4Session` stays
+as the no-ROCm path.
+
 ### R0060 — Bind historical dense serving evidence when its artifact is available
 
 Owner: `hipengine/models/qwen35.py`.
@@ -173,15 +198,20 @@ Owner: `hipengine/kvcache/dense.py`.
 
 Scope: `tests/test_unit_qwen38_int8_kv_capability.py`; `tests/test_unit_qwen35_gguf_int8_kv_policy.py`; `tests/test_unit_gguf_packed_verify_layout.py`.
 
-Done when: Dependency: finish the remaining replacement validation and migrate actual mirror consumers, not
-implement row-batched attention again. **Clearing action:** exercise public direct and mirrored
-requests on both HIP backends with short, long, shifted and ragged allocations, cancellation,
-refill, resource rejection and cleanup; record selected storage/attention sources and actual
-persistent/transient ownership. Use the current planner to price these cases rather than reusing old
-capacity ceilings. Migrate or explicitly retire remaining mirrored callers before removing its
-allocation/copy/dispatch code. Run `tests/test_unit_qwen38_int8_kv_capability.py`,
-`tests/test_unit_qwen35_gguf_int8_kv_policy.py`, `tests/test_unit_gguf_packed_verify_layout.py` and
-`tests/test_unit_gguf_int8_mtp.py` alongside that public validation.
+The gfx1100 public lifecycle check passed on Qwen3.8-27B-Q4_K_M with compact
+INT8 and a diagnostic mirror control. `LLM.generate_detailed()` reported
+`int8_direct` without persistent mirrors and `bf16_mirror` with real mirror
+allocations. Short ragged prompts, a 1153-token prompt and a shifted continuation
+with 512 reused tokens produced matching greedy IDs. Both arms passed
+cancellation, refill, named capacity refusal, recovery and allocation teardown.
+The capability, policy, packed layout and INT8 MTP host bundle and four live
+page/split transition cases passed.
+
+Done when: validate the corresponding public lifecycle on gfx1151, then migrate
+or explicitly retire the remaining shared mirror consumers before removing their
+allocation, copy and attention dispatch code. The scratch planner, resumed
+prefill, packed verifier state transfer and full-attention cache binding still
+consume mirror state; the gfx1100 comparison does not retire any of them.
 
 ### R0214/R0215 / R0378 — Cumulative-semantic rollback-control migration
 
@@ -276,6 +306,42 @@ folded into a general drafter-quantization setting.
 **Clearing action:** run `scripts/qwen38_eagle4_baseline.py --n-draft 2 --reps 3
 --max-new-tokens 25` with the control unset, confirm AR-exact output and
 acceptance, then remove the env read and the BF16 fallback branch.
+
+### R0530 — Buffered MoE NextN prompt priming
+
+Owner: `hipengine/runtime/qwen35_gguf_nextn.py`.
+
+Scope: `_bulk_prompt_prime`, `_prime_prompt_rows_bulk` and
+`Qwen35GGUFResidentSession.prime_hidden_sequence_kv`.
+
+A multi-request MoE NextN executor buffers every prompt hidden row up to the full
+context and appends the K/V at prefill end through the packed verify workspace.
+Every other executor appends bounded runs of 256 rows while the target prefills
+(`_append_prompt_kv_rows`), which needs no context-sized buffer. The append never
+runs the draft FFN, so MoE needs no separate path.
+
+Done when: a multi-request run of a GGUF MoE NextN model on gfx1100 gives the same draft counts and outputs with `_bulk_prompt_prime` false.
+
+### R0526 — GGUF direct INT8 prefill rollback control
+
+Owner: `hipengine/runtime/qwen35_gguf_runner.py`.
+
+Scope: `HIPENGINE_GGUF_INT8_PREFILL_DIRECT` (default on); the BF16-oracle
+prefill attention branch it selects when set to `0` on mirror-free INT8 KV.
+
+Direct prefill reads the retained INT8 store instead of a temporary BF16 K/V
+oracle. The calibrated same-prefix evaluator and the six-category task gate
+accepted it for per-token-head and tail-four Hadamard INT8 on Qwen3.8-27B
+(gfx1100), and it is the default. The control exists only as an arithmetic
+rollback lever.
+
+Done when: the direct route has served the admitted mirror-free INT8
+configurations as the default without a rollback, including a gfx1151 run.
+**Clearing action:** run
+`python scripts/execution_profile_gguf_int8_direct_prefill_task_gate.py --model "$GGUF_MODEL" --backend <target>`
+(both `--kv-layout` values)
+on each target with the control unset and confirm the candidate arm passes,
+then remove the env read and the oracle branch selected by `0`.
 
 ### R0217 — PM4 diagnostic controls and transport rollback
 
@@ -1317,14 +1383,17 @@ Public dense and DMS pressure checks exercise real 512-token reuse, speculative 
 and zero tracked allocations after close. Fresh/resumed INT8 token differences disappear
 when both paths select direct-INT8 prefill; default fresh prefill uses a transient BF16
 oracle instead. This diagnostic does not change the arithmetic default or establish its
-numerical quality. The separate Japanese AR/speculative mismatch reproduces with caching
-off, strict mode, and BF16 KV; it remains an unresolved server parity-gate failure.
+numerical quality. On gfx1100, the separate eight-request Japanese translation
+mismatch traced to the grouped planar-Q6 hipBLASLt prefill projection, not to
+checkpoint restore. The [scoped repair](../worklog/entries/20261121T032539.131734Z-lhl-r0509-packed-q6-prefill-2ccb11.md)
+restores parity across the canonical seven- and eight-request HTTP suite. The
+post-fix compact-INT8 radix gate also passed all four categories with 512-token
+prefix hits, speculative cycles and matching prefix-reusing AR outputs.
 
-Done when: Keep the rollback until shared accounting and coordinated eviction are tested. Run
-`scripts/int8_mtp_prefix_gate.py` against a radix-enabled server: require real prefix hits, compact
-INT8, speculative cycles and parity with the same prefix-reusing AR route. A cache miss or AR-only
-response is not a pass. Include budget pressure, overwrite, target eviction and shutdown release
-tests.
+Done when: decide whether to retain the explicit entry-cap and zero-disable
+controls across supported backends. Before removing either control, run the
+same-route server parity gate on each affected backend and preserve shared
+budget pressure, overwrite, target eviction and shutdown-release coverage.
 
 ### R0515 — Decide retirement of the Gemma 4 gate/up MMQ rollback
 
@@ -1676,26 +1745,6 @@ verifies strict fallback and batch-invariant behavior, retire omitted-profile le
 duplicate environment adapters, retaining registered strict fallbacks. Verify public resolution and
 fallback attribution across registered, failed and missing-plan cases before removing compatibility.
 
-### R0207 — Migrate remaining chunk-local KV consumers before allocator retirement
-
-Owner: `hipengine/kvcache/`.
-
-Scope: `dense_pool`, `layer_outer`.
-
-**Deferred storage migration:** replace base-pointer execution with page-table views across chunks
-and replace DMS transient ownership before removing unused legacy factories, chunk allocation or
-identity branches. Keep same-arena checks until snapshot restore proves equivalent ownership;
-missing benchmark coverage is not a refusal reason.
-
-Done when: `uv run pytest tests/test_unit_kvcache_global_device_pool.py
-tests/test_unit_gguf_vmm_kv_pool.py tests/test_unit_gguf_global_pool_growth.py
-tests/test_unit_gguf_device_kv_binding.py tests/test_unit_gguf_prefix_cache_runner.py -q`. Then
-exercise real ordinary/DMS growth, prefix reuse, cancellation and teardown. Preserve the original
-BF16 long-context and no-mirror INT8 global-adapter gates on both gfx1100 and gfx1151:
-graph-pointer, lifecycle, cancellation, pressure, SLO and production load. Only after remaining
-registered packages migrate may compatibility fixtures retire. Registered strict/unfused/serial
-numerical fallbacks remain independent of allocator cleanup.
-
 ### R0523-C4 — Closed: intermittent gfx1100 c4 packed-decode nondeterminism
 
 Owner: `hipengine/kernels/hip_gfx1100/quant/gguf_t16_selected_gemv.hip`.
@@ -1736,7 +1785,7 @@ scripts/server_f1_concurrency_bench.py --engine hipengine --model
 strict --hipengine-route-expectation native --hipengine-kv-storage bf16
 --concurrencies 1,4 --live-concurrency 4 --measured-runs 20 --json <out>`.
 
-### R0526 — HIPENGINE_INKLING2_DEVICE_ROUTES opt-in
+### R0531 — HIPENGINE_INKLING2_DEVICE_ROUTES opt-in
 
 Owner: `hipengine/loading/inkling2_gguf_device.py`.
 
@@ -1765,7 +1814,7 @@ while any caller still selects it explicitly.
 Clearing command: `HIPENGINE_INKLING2_DEVICE_ROUTES=1 .venv/bin/python
 scripts/inkling2_gguf_task_check.py <model> --backend hip_gfx1100 --reverse` on the W7900 (the 12
 known-answer cases through `LLM.generate_detailed`, `fast` against `strict`), then the
-[Execution Profiles §6](EXECUTION-PROFILES.md#6-production-numerical-gate) gate against the strict
+[Execution Profiles §6](archive/EXECUTION-PROFILES-2026-12.md#6-production-numerical-gate) gate against the strict
 teacher. A pass on both architectures promotes the default to `1` and the flag becomes the
 rollback lever.
 
@@ -1782,13 +1831,13 @@ failed the code category](../benchmarks/results/2026-11-25-w7900-inkling2-mini-g
 rejected](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-fast-resident-q8-dot-rejected.json).
 
 Default 2026-11-26: the `production` plan turns the flag on for `inkling2_gguf` on gfx1100 and
-gfx1151 ([decision](EXECUTION-PROFILES.md#214-inkling-2-mini-gguf-production-plan-2026-11-26)). The
+gfx1151 ([decision](archive/EXECUTION-PROFILES-2026-12.md#216-inkling-2-mini-gguf-production-plan-2026-11-26)). The
 condition above is met: the [Strix Halo row](../benchmarks/results/2026-11-25-strixhalo-inkling2-mini-gguf-profile-gate-wave-attention-fast-resident.json)
 at `832d43611` passes every gate with the device routes on (687 rows, median KL 1.4e-13, p90 4.1e-4,
 top-1 99.71%), as the W7900 rows do. `0` is the rollback lever and stays how the gate measures the
 arm without route flags. Remove the flag together with that arm, which depends on it.
 
-### R0527 — HIPENGINE_INKLING2_RESIDENT_DECODE opt-in
+### R0532 — HIPENGINE_INKLING2_RESIDENT_DECODE opt-in
 
 Owner: `hipengine/runtime/inkling2_gguf.py`.
 
@@ -1839,7 +1888,7 @@ Done when: the step is faster than the default path in paired runs at each of th
 becomes `1` and the flag is the rollback lever. Both conditions hold on the W7900. The default does
 not change yet: the same gate has no gfx1151 row, and a `production` plan has to say what
 two-to-four-row decode runs, where the `fast` generator still selects the Q8-dot chain that failed
-the envelope. If the step cannot beat the default at depth, remove the path, R0528 with it, and close
+the envelope. If the step cannot beat the default at depth, remove the path, R0533 with it, and close
 this entry. Validation: `tests/test_unit_inkling2_resident_decode.py` and the known-answer check
 below; its twelve sequential requests are the regression guard for request-order state.
 
@@ -1862,7 +1911,7 @@ concurrent requests reach 22.1 tok/s in aggregate against 35.1 for one
 released when the session closes ([entry](../worklog/entries/20261125T152718.024327Z-lhl-inkling2-mini-3116a0.md)).
 The flag stays as the rollback lever and for the gate's arms.
 
-### R0528 — HIPENGINE_INKLING2_DECODE_GRAPH opt-in
+### R0533 — HIPENGINE_INKLING2_DECODE_GRAPH opt-in
 
 Owner: `hipengine/runtime/inkling2_gguf.py`.
 
@@ -1891,7 +1940,7 @@ costs 3.2 µs here, so fewer nodes are worth as much as the replay itself. `HIPE
 refuse the graph today: it holds about 321 memcpy nodes per step and the in-tree inspector takes
 kernel nodes only; the step then runs resident eager with the same output.
 
-Paired rows later on 2026-11-25 with the selected F32 experts (the three files named in R0527):
+Paired rows later on 2026-11-25 with the selected F32 experts (the three files named in R0532):
 32.78 against 32.38 tok/s for resident eager after 47 prompt tokens (1.839 and 1.837 against the
 default path), 29.36 against 29.22 after 575 (1.659 and 1.665) and 26.66 against 26.52 after 2,057
 (1.545 and 1.545). One capture of 29 to 30 ms per request, 0.992 replays per token and 22 HIP calls
@@ -1901,9 +1950,9 @@ candidate rows equal the resident row's bit for bit across two processes. The [r
 resident row's numbers. The [row at `cbe01e818`](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-256-row-blocks-fast-graph.json) on 256-row `fast` blocks
 passes with the resident row's bytes. It stays at `0` for the reason `HIPENGINE_INKLING2_RESIDENT_DECODE` does.
 
-Done when: R0527 is done, the Inkling adapter of the production numerical gate admits the path,
+Done when: R0532 is done, the Inkling adapter of the production numerical gate admits the path,
 and the step wins at every campaign depth. Then recording becomes unconditional for resident
-decode, the flag is removed, and this entry closes. If R0527's path is removed, remove this with
+decode, the flag is removed, and this entry closes. If R0532's path is removed, remove this with
 it.
 
 Gate 2026-11-25 (W7900): with the selected F32 experts on the device-route path the graph passes

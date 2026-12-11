@@ -81,13 +81,12 @@ def test_gfx1151_declares_the_same_dense_iq_row_regime_policy(policy_name):
 
 @pytest.mark.parametrize(
     "table_name",
-    ["GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS", "GGUF_IQ_DENSE_DECODE_STRICT_SLOTS"],
+    ["GGUF_IQ_DENSE_DECODE_STRICT_SLOTS"],
 )
 def test_gfx1151_declares_the_same_dense_iq_strict_slot_pins(table_name):
-    """The per-artifact strict pins are a property of the shared arithmetic.
+    """The per-artifact decode strict pins are a property of the shared arithmetic.
 
-    gfx1100 pins UD-Q4_K_M's ``layers.0.ffn_up`` out of the Q3_K W4A16
-    prefill route and its IQ3_S decode slots out of the local32 route because
+    gfx1100 pins UD-Q4_K_M's IQ3_S decode slots out of the local32 route because
     the unpinned routes compounded past the calibrated max-row ceiling. A
     backend that resolves the same kernels and omits the pin runs the
     configuration the pin exists to prevent.
@@ -100,20 +99,30 @@ def test_gfx1151_declares_the_same_dense_iq_strict_slot_pins(table_name):
     assert PINNED_ARTIFACT in target
 
 
-def test_gfx1151_prefill_policy_is_deliberately_not_the_gfx1100_prefill_policy():
-    """Guard the one place the two packages are *meant* to differ.
+def test_gfx1151_prefill_declares_no_strict_slot_pins():
+    """UD-Q4_K_M's ``layers.0.ffn_up`` takes the Q3_K W4A16 prefill route here.
 
-    gfx1151 routes all seven dense-IQ quants through the one-wave W4A16 owner
-    while gfx1100 refines four of them to the cooperative owners. That is a
-    recorded gfx1151 choice, so the parity tests above must not be generalised
-    into "every dense-IQ policy matches".
+    gfx1100 pinned that slot after its tokenized category gate breached the
+    max-row ceiling. On gfx1151 the 18-prompt, 512-token teacher-forced gate
+    measures the unpinned route inside every calibrated bound (pooled
+    mean/p95/p99/max KL 1.88e-4 / 6.15e-4 / 2.37e-3 / 2.36e-2, 1169/1170
+    top-1), at the same distance from strict as the rest of the shipped IQ
+    routing and at the one-ULP round-off floor's mean.
     """
 
+    assert _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS") == {}
+
+
+def test_gfx1151_prefill_keeps_the_incumbent_variants_outside_cooperative_scope():
     source = _cap(SOURCE, "GGUF_IQ_DENSE_PREFILL_POLICY")
     target = _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_POLICY")
     assert set(source) == set(target)
-    variants = {str(entry["variant"]) for entry in target.values()}
-    assert variants == {"dense_wmma_w4a16_prefill_bf16_bf16_out"}
+    for quant, entry in target.items():
+        assert entry["variant"] == (
+            "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
+            if quant == "gguf_iq4_xs"
+            else "dense_wmma_w4a16_prefill_bf16_bf16_out"
+        )
 
 
 # --------------------------------------------------------------------------
@@ -201,27 +210,105 @@ def test_gfx1151_decode_keeps_the_strict_owner_without_a_session():
     assert held.key.variant == "gemv_bf16_bf16_out"
 
 
-def test_gfx1151_prefill_keeps_the_strict_owner_for_the_pinned_slot():
-    """``layers.0.ffn_up`` is the slot the gfx1100 gate pinned. Same kernels,
-    same arithmetic, so gfx1151 must pin it too."""
+def test_gfx1151_cooperative_iq4_xs_is_scoped_to_prefill():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    strict = _strict_decode("prefill_bf16_bf16_out")
+    shape = dict(in_features=5120, out_features=17408)
+    assert gl._iq_dense_prefill_dispatch(strict, rows=256, **shape) == strict
+    with iq_dense_mmq_session(True):
+        assert gl._iq_dense_prefill_dispatch(strict, rows=7, **shape) == strict
+        assert gl._iq_dense_prefill_dispatch(strict, rows=256, **shape).key.variant == (
+            "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
+        )
+        assert gl._iq_dense_decode_dispatch(_strict_decode(), rows=1, out_features=17408).key.variant == (
+            "local32_gemv_bf16_bf16_out"
+        )
+    assert gl._iq4_xs_admitted_prefill_variant(TARGET) is None
+
+
+@pytest.mark.parametrize("quant,n,k,variant", [
+    ("gguf_iq3_s", 5120, 17408, "coop64"),
+    ("gguf_iq3_s", 17408, 5120, "coop64"),
+    ("gguf_iq4_nl", 5120, 17408, "coop64"),
+    ("gguf_iq4_nl", 10240, 5120, "coop64"),
+    ("gguf_iq4_nl", 17408, 5120, "coop64"),
+    ("gguf_q3_k", 5120, 17408, "coop"),
+    ("gguf_q3_k", 17408, 5120, "coop"),
+])
+def test_gfx1151_prefill_selects_the_cooperative_shape_only(quant, n, k, variant):
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    base = gl.GGUFLinearDispatch(KernelKey(TARGET, "linear", quant, "prefill_bf16_bf16_out"), "raw")
+    shape = dict(in_features=k, out_features=n)
+    assert gl._iq_dense_prefill_dispatch(base, rows=256, **shape) == base
+    with iq_dense_mmq_session(True, strict_slots=("layers.0.ffn_up",)):
+        cooperative = f"dense_wmma_w4a16_prefill_{variant}_bf16_bf16_out"
+        for rows in (128, 256, 512):
+            assert gl._iq_dense_prefill_dispatch(base, rows=rows, **shape).key.variant == cooperative
+        incumbent = "dense_wmma_w4a16_prefill_bf16_bf16_out"
+        for rows in (127, 513):
+            assert gl._iq_dense_prefill_dispatch(base, rows=rows, **shape).key.variant == incumbent
+        assert gl._iq_dense_prefill_dispatch(base, rows=256, in_features=k, out_features=8192).key.variant == incumbent
+        assert gl._iq_dense_prefill_dispatch(base, rows=256, slot_path="layers.0.ffn_up", **shape) == base
+
+
+def test_iq4_xs_staged_owner_requires_qualified_shape_and_bounded_scratch():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    quant = "gguf_iq4_xs"
+    parent = _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_POLICY")[quant]["variant"]
+    sibling = "dense_wmma_w4a16_prefill_coop64_fp16_in_bf16_out"
+    args = (TARGET, "linear", quant, parent)
+    pick = gl._iq_prefill_f16_staged_variant
+    nbytes = 256 * 5120 * 2
+    assert is_registered(KernelKey(TARGET, "linear", quant, sibling))
+    with iq_dense_mmq_session(True):
+        assert pick(*args, 256, 5120, 17408) is None
+        with gl.prefill_f16_staging_session(True, workspace_ptr=101, workspace_nbytes=nbytes - 1):
+            assert pick(*args, 256, 5120, 17408) is None
+        with gl.prefill_f16_staging_session(False, workspace_ptr=101, workspace_nbytes=nbytes):
+            assert pick(*args, 256, 5120, 17408) is None
+        with gl.prefill_f16_staging_session(True, workspace_ptr=101, workspace_nbytes=nbytes):
+            assert pick(*args, 256, 5120, 12288) == sibling
+            assert pick(*args, 256, 5120, 17408) == "dense_tile256_prefill_fp16_in_bf16_out"
+            assert pick(*args, 127, 5120, 17408) is None
+            assert pick(*args, 129, 5120, 17408) == sibling
+            assert pick(*args, 256, 5120, 8192) is None
+            assert pick(SOURCE, *args[1:], 256, 5120, 17408) is None
+            assert pick(TARGET, "linear", quant, "prefill_bf16_bf16_out", 256, 5120, 17408) is None
+    assert pick(*args, 256, 5120, 17408) is None
+
+
+def test_gfx1151_prefill_routes_the_formerly_pinned_slot_to_w4a16():
+    """``layers.0.ffn_up`` takes the cooperative W4A16 owner like its siblings.
+
+    The pin mechanism itself stays available: an owning session that names
+    the slot still holds the strict per-row GEMV.
+    """
 
     from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
         iq_dense_mmq_session,
     )
 
-    pinned = tuple(_cap(TARGET, "GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS")[PINNED_ARTIFACT])
-    assert pinned
-    with iq_dense_mmq_session(True, strict_slots=pinned):
-        held = gl._iq_dense_prefill_dispatch(
-            _strict_prefill(), rows=512, in_features=5120, out_features=17408,
-            slot_path=pinned[0],
-        )
+    with iq_dense_mmq_session(True, strict_slots=()):
         routed = gl._iq_dense_prefill_dispatch(
             _strict_prefill(), rows=512, in_features=5120, out_features=17408,
-            slot_path="layers.14.ffn_up",
+            slot_path="layers.0.ffn_up",
         )
+    with iq_dense_mmq_session(True, strict_slots=("layers.0.ffn_up",)):
+        held = gl._iq_dense_prefill_dispatch(
+            _strict_prefill(), rows=512, in_features=5120, out_features=17408,
+            slot_path="layers.0.ffn_up",
+        )
+    assert routed.key.variant == "dense_wmma_w4a16_prefill_coop_bf16_bf16_out"
     assert held.key.variant == "prefill_bf16_bf16_out"
-    assert routed.key.variant == "dense_wmma_w4a16_prefill_bf16_bf16_out"
 
 
 # --------------------------------------------------------------------------
@@ -249,5 +336,58 @@ def test_pins_name_real_ud_q4_k_m_slots():
 
     for table_name in ("GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS",
                        "GGUF_IQ_DENSE_DECODE_STRICT_SLOTS"):
-        for slot in _cap(TARGET, table_name)[PINNED_ARTIFACT]:
+        for slot in _cap(TARGET, table_name).get(PINNED_ARTIFACT, ()):
             assert slot in present, f"{table_name} pins absent slot {slot}"
+
+
+@pytest.mark.parametrize("n,k", [
+    (17408, 5120), (5120, 17408), (10240, 5120),
+    (6144, 5120), (12288, 5120), (5120, 6144),
+])
+def test_gfx1151_iq4_xs_low_rows_take_the_one_row_tile_owner(n, k):
+    """Below 65 rows the 4x2 cooperative owner leaves most of its row tiles idle.
+
+    The one-row-tile owner is bit-identical and 0.67-0.93x its time from 8 to
+    64 rows on the six measured shapes; from 65 rows and on other shapes the
+    two-row-tile owner keeps the launch.
+    """
+
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    quant = "gguf_iq4_xs"
+    parent = "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
+    low = "dense_wmma_w4a16_prefill_coop64_r1_bf16_bf16_out"
+    base = gl.GGUFLinearDispatch(KernelKey(TARGET, "linear", quant, "prefill_bf16_bf16_out"), "raw")
+    assert is_registered(KernelKey(TARGET, "linear", quant, low))
+    shape = dict(in_features=k, out_features=n)
+    assert gl._iq_dense_prefill_dispatch(base, rows=40, **shape) == base
+    with iq_dense_mmq_session(True):
+        for rows in (8, 24, 40, 64):
+            assert gl._iq_dense_prefill_dispatch(base, rows=rows, **shape).key.variant == low
+        for rows in (65, 72, 128, 256):
+            assert gl._iq_dense_prefill_dispatch(base, rows=rows, **shape).key.variant == parent
+        other = gl._iq_dense_prefill_dispatch(base, rows=40, in_features=k, out_features=8192)
+        assert other.key.variant == parent
+        assert gl._iq_dense_prefill_dispatch(base, rows=7, **shape) == base
+    with iq_dense_mmq_session(True, strict_slots=("layers.0.ffn_up",)):
+        pinned = gl._iq_dense_prefill_dispatch(base, rows=40, slot_path="layers.0.ffn_up", **shape)
+        assert pinned == base
+
+
+def test_gfx1151_other_dense_iq_quants_have_no_low_row_owner():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_iq_source_mmq_prefill import (
+        iq_dense_mmq_session,
+    )
+
+    policy = _cap(TARGET, "GGUF_IQ_DENSE_PREFILL_POLICY")
+    for quant, entry in policy.items():
+        if quant == "gguf_iq4_xs":
+            assert entry["low_rows"]["max_rows"] == 64
+            continue
+        assert "low_rows" not in entry, quant
+        base = gl.GGUFLinearDispatch(KernelKey(TARGET, "linear", quant, "prefill_bf16_bf16_out"), "raw")
+        with iq_dense_mmq_session(True):
+            pick = gl._iq_dense_prefill_dispatch(base, rows=40, in_features=5120, out_features=17408)
+            assert pick.key.variant == entry["variant"], quant

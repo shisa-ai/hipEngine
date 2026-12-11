@@ -272,6 +272,8 @@ void iq4_q4_pair_silu_kernel(
           *reinterpret_cast<const uint16_t*>(ba + byteoff_nl + 6)};
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
+#pragma clang fp contract(off)
+        // The standalone IQ4_NL local32 owner rounds the product before adding.
         const int code_a = int((qn[j >> 1] >> (8 * (j & 1))) & 0xffu);
         acc_a[t] += xv[j] * (sd_a * s_cb[code_a + (nib << 8)]);
       }
@@ -540,6 +542,98 @@ void iq4_q4_pair_silu_kernel(
   }
 }
 
+// The two logical waves and the per-row reduction order match the parent.
+// Four output columns limit accumulator pressure when sharing decoded weights.
+template<int R, bool Q4_GATE>
+__global__ __launch_bounds__(64, 8) void iq4_q4_pair_shared_rows_silu_kernel(
+    const uint16_t* x, const uint8_t* wa, const uint8_t* wb,
+    uint16_t* y, int64_t k, int64_t n) {
+    constexpr int C = 4;
+    int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    int g = lane >> 2, nib = (lane >> 1) & 1;
+    int byteoff = 8 + g * 16 + (lane & 1) * 8;
+    int64_t col = int64_t(blockIdx.x) * C, nb = k / 256;
+    x += int64_t(blockIdx.y) * R * k;
+    y += int64_t(blockIdx.y) * R * n;
+    __shared__ float cb[512];
+    __shared__ float pa[2][R][C], pb[R][C];
+    for (int i = tid; i < 512; i += 64)
+        cb[i] = float(iq4_values[i >= 256 ? ((i & 255) >> 4) : (i & 15)]);
+    __syncthreads();
+    float a[R][C] = {}, b[R][C] = {};
+    for (int64_t blk = wave; blk < nb; blk += 2) {
+        float xv[R][8];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xv[r][j] = bf16_load(x[r*k + blk*256 + lane*8 + j]);
+#pragma unroll
+        for (int t = 0; t < C; ++t) {
+            const uint8_t* w = wa + ((col+t)*nb + blk)*136;
+            uint32_t hdr = *reinterpret_cast<const uint32_t*>(w);
+            uint32_t scl = *reinterpret_cast<const uint32_t*>(w+4);
+            int sc = (((scl >> (8*(g >> 1)+4*(g & 1))) & 15) | (((hdr >> (16+2*g)) & 3) << 4)) - 32;
+            float scale = half_load(w)*float(sc);
+            uint32_t q[2] = {*reinterpret_cast<const uint32_t*>(w + byteoff),
+                              *reinterpret_cast<const uint32_t*>(w + byteoff + 4)};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int code = int((q[j >> 2] >> (8*(j & 3))) & 255);
+                float wv = scale * cb[code + (nib << 8)];
+#pragma unroll
+                for (int r = 0; r < R; ++r) a[r][t] += xv[r][j] * wv;
+            }
+        }
+    }
+    if (wave == 0) {
+        int col_base = int(col & 15), sb = lane >> 2;
+        for (int64_t blk = 0; blk < nb; ++blk) {
+            const uint8_t* tile = wb + ((col >> 4)*nb + blk)*Q4_T16_BLOCK_BYTES;
+            float scale[C], minv[C];
+#pragma unroll
+            for (int t = 0; t < C; ++t) {
+                int c = col_base + t;
+                scale[t] = fp16_bits_to_float(*reinterpret_cast<const uint16_t*>(tile + Q4_T16_D_OFFSET + c*2)) * float(tile[Q4_T16_SCALE_OFFSET + sb*16+c]);
+                minv[t] = fp16_bits_to_float(*reinterpret_cast<const uint16_t*>(tile + Q4_T16_DMIN_OFFSET + c*2)) * float(tile[Q4_T16_MIN_OFFSET + sb*16+c]);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int kin = lane*8 + j;
+                uint16_t q = *reinterpret_cast<const uint16_t*>(tile + Q4_T16_Q_OFFSET + kin*8 + col_base/2);
+#pragma unroll
+                for (int t = 0; t < C; ++t) {
+                    float wv = float((q >> (4*t)) & 15)*scale[t] - minv[t];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) b[r][t] = fmaf(bf16_load(x[r*k + blk*256 + kin]), wv, b[r][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < C; ++t) {
+            IQ_PAIR_T16_WAVE_REDUCE(a[r][t]);
+            if (wave == 0) { IQ_PAIR_T16_WAVE_REDUCE(b[r][t]); }
+            if (lane == 0) {
+                pa[wave][r][t] = a[r][t];
+                if (wave == 0) pb[r][t] = b[r][t];
+            }
+        }
+    __syncthreads();
+    if (tid < R*C) {
+        int r = tid/C, t = tid%C;
+        float av = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) av += pa[w][r][t];
+        float bv = pb[r][t];
+        float ga = bf16_load(bf16_store(Q4_GATE ? bv : av));
+        float ub = bf16_load(bf16_store(Q4_GATE ? av : bv));
+        float sig = 1.0f / (1.0f + expf(-ga));
+        y[r*n + col+t] = bf16_store(ga * sig * ub);
+    }
+}
+
 }  // namespace
 
 extern "C" int hipengine_gguf_iq4_q4_pair_silu(const void* x, const void* wa,
@@ -611,10 +705,10 @@ extern "C" int hipengine_gguf_q4_iq4_pair_silu(const void* x, const void* wa,
 extern "C" int hipengine_gguf_iq4_q5_pair_silu(const void* x, const void* wa,
     const void* wb, void* out, int64_t rows, int64_t K, int64_t N, int waves,
     void* stream) {
-  if (!x || !wa || !wb || !out || rows != 1 || K <= 0 || K % 256 || N <= 0 ||
-      N % 16)
+  if (!x || !wa || !wb || !out || rows <= 0 || rows > 65535 || K <= 0 ||
+      K % 256 || N <= 0 || N % 16)
     return int(hipErrorInvalidValue);
-  const dim3 grid(unsigned((N + COLS - 1) / COLS));
+  const dim3 grid(unsigned((N + COLS - 1) / COLS), unsigned(rows));
   const hipStream_t s = (hipStream_t)stream;
   int err;
   switch (waves) {
@@ -746,12 +840,14 @@ extern "C" int hipengine_gguf_iq4nl_q5_pair_silu(const void* x, const void* wa,
 // E6 same-quant closeout: (IQ4_NL gate, IQ4_NL up) pair + SiLU owner.
 // Side A = A_KIND=2 (the NL local32 single's split-K verbatim), side B
 // = B_KIND=4 (the same body mirrored into side B), GATE from side A.
+// Each grid row retains the scalar projection and SiLU arithmetic.
 extern "C" int hipengine_gguf_iq4nl_nl_pair_silu(const void* x, const void* wa,
     const void* wb, void* out, int64_t rows, int64_t K, int64_t N, int waves,
     void* stream) {
-    if (!x || !wa || !wb || !out || rows != 1 || K <= 0 || K % 256 || N <= 0 || N % 16)
+    if (!x || !wa || !wb || !out || rows <= 0 || rows > 65535 || K <= 0 ||
+        K % 256 || N <= 0 || N % 16)
         return int(hipErrorInvalidValue);
-    const dim3 grid(unsigned((N + COLS - 1) / COLS));
+    const dim3 grid(unsigned((N + COLS - 1) / COLS), unsigned(rows));
     const hipStream_t s = (hipStream_t)stream;
     int err;
     switch (waves) {
@@ -773,4 +869,25 @@ extern "C" int hipengine_gguf_iq4nl_nl_pair_silu(const void* x, const void* wa,
         default:
             return int(hipErrorInvalidValue);
     }
+}
+
+// Keep the existing independent-row entry points as the general fallback.
+extern "C" int hipengine_gguf_iq4_q4_pair_shared_rows_silu(
+    const uint16_t* x, const uint8_t* a, const uint8_t* b, uint16_t* y,
+    int64_t k, int64_t n, int64_t rows, int reverse, void* stream) {
+    if (!x || !a || !b || !y || k != 5120 || n != 17408 ||
+        rows < 2 || rows > 4) return int(hipErrorInvalidValue);
+    const dim3 grid(n / 4);
+    const hipStream_t s = (hipStream_t)stream;
+    if (rows == 2) {
+        if (reverse) iq4_q4_pair_shared_rows_silu_kernel<2, true><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
+        else iq4_q4_pair_shared_rows_silu_kernel<2, false><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
+    } else if (rows == 3) {
+        if (reverse) iq4_q4_pair_shared_rows_silu_kernel<3, true><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
+        else iq4_q4_pair_shared_rows_silu_kernel<3, false><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
+    } else {
+        if (reverse) iq4_q4_pair_shared_rows_silu_kernel<4, true><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
+        else iq4_q4_pair_shared_rows_silu_kernel<4, false><<<grid, 64, 0, s>>>(x, a, b, y, k, n);
+    }
+    return int(hipGetLastError());
 }

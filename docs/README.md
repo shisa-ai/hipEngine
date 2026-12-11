@@ -13,6 +13,14 @@ Every document carries front-matter declaring its `status` and what it `owns`:
 Project-wide ground rules live in [`../AGENTS.md`](../AGENTS.md), which every
 session reads. Start there, then come here for the document your task touches.
 
+Process rules live in five documents: [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md)
+(profiles and the quality gate), [`OPTIMIZATION.md`](OPTIMIZATION.md) (the
+optimization loop), [`TESTING.md`](TESTING.md), [`BENCHMARK.md`](BENCHMARK.md)
+and [`HOWTO-README.md`](HOWTO-README.md). The Campaigns and Archive sections
+below are history. Read them only when working on that campaign or tracing a
+specific past decision. Nothing in them binds, and where they disagree with the
+binding documents, the binding documents win.
+
 ## Architecture: start here
 
 [Architecture and subsystem boundaries](ARCHITECTURE.md) maps production owners,
@@ -27,18 +35,19 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 <!-- BEGIN GENERATED: top -->
 | Document | Status | Owns |
 | --- | --- | --- |
+| [`ANALYSIS-OPTIMIZATION-GAP.md`](ANALYSIS-OPTIMIZATION-GAP.md) | current | Verified analysis of why hipEngine trails llama.cpp and Gufo on Qwen4-35B-A3B gfx1151 prefill, why the agent optimization loop stopped closing the gap, and the recommended technical and process changes. |
 | [`API.md`](API.md) | current | OpenAI-compatible server usage, endpoint support, request/response semantics, and current limitations. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | current | Architecture navigation, production subsystem ownership, dependency boundaries, and the distinction between kernel selection and request lifecycle. |
-| [`BENCHMARK.md`](BENCHMARK.md) | **normative** | Benchmark protocols, baselines to beat, required evidence fields, correctness thresholds, and artifact/rollup format. |
-| [`CROSS-ENGINE-PROTOCOL.md`](CROSS-ENGINE-PROTOCOL.md) | **normative** | The protocol every cross-engine comparison on this host follows: fixtures, settings, and what a comparable row must record. |
+| [`BENCHMARK.md`](BENCHMARK.md) | **normative** | What a published benchmark number carries, anti-gaming, measurement statistics, and the benchmark rollup. |
+| [`CROSS-ENGINE-PROTOCOL.md`](CROSS-ENGINE-PROTOCOL.md) | current | The protocol every cross-engine comparison on this host follows: fixtures, settings, and what a comparable row must record. |
 | [`ENVS.md`](ENVS.md) | current | Complete environment-variable reference and the recommended profiles for normal use, ROCm setup, and profiling. |
-| [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) | **normative** | Strict/production/batch-invariant contracts, numerical gates, exact ownership and failure-containment semantics, and kernel-variant selection policy. |
+| [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) | **normative** | Execution profiles, what is exact in every profile, the production quality gate (operator gate plus model-quality gate), and promotion. |
 | [`HOWTO-README.md`](HOWTO-README.md) | **normative** | Rules for editing the root README product page: who it is for, what belongs there, and the failure patterns that have repeatedly made it unreadable. |
 | [`KERNELS.md`](KERNELS.md) | current | Kernel source catalog, model/quant and registry mappings, arithmetic variants, and fused fallback map. |
 | [`LESSONS-LEARNED.md`](LESSONS-LEARNED.md) | current | Architecture-independent porting, build, and runtime gotchas, plus historical integration case studies. |
 | [`MODELS.md`](MODELS.md) | current | Models, quantizations, and backends hipEngine has implemented and measured. |
 | [`MTP-SERVING.md`](MTP-SERVING.md) | current | The what-works-where MTP serving policy matrix across models, backends, sampling modes, concurrency widths, and automatic-versus-explicit admission, plus the per-request force semantics. |
-| [`OPTIMIZATION.md`](OPTIMIZATION.md) | **normative** | Rules for kernel work, performance claims, and benchmark rows: evidence fields, anti-gaming, correctness gates, promotion, lineage, profiling. |
+| [`OPTIMIZATION.md`](OPTIMIZATION.md) | **normative** | The optimization loop for kernel and performance work: measure, Amdahl-rank, change one mechanism, operator gate, end-to-end A/B, keep or delete, log one row. |
 | [`PLAN.md`](PLAN.md) | **normative** | Architecture, plugin boundaries, phase roadmap, LoC budgets, and the invariants that define hipEngine. |
 | [`PREFILL-WILKIN-INDEPENDENT-AUDIT.md`](PREFILL-WILKIN-INDEPENDENT-AUDIT.md) | closed | The September 2026 independent source and evidence audit of the prefill and Wilkin work. |
 | [`PRODUCTION-ACCURACY-RECALIBRATION-PROPOSAL-2026-09-16.md`](PRODUCTION-ACCURACY-RECALIBRATION-PROPOSAL-2026-09-16.md) | closed | The predeclared 2026-09-16 accuracy recalibration proposal, frozen before its measurements. |
@@ -55,7 +64,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | [`RDNA3-TUNING-GUIDE.md`](RDNA3-TUNING-GUIDE.md) | current | Externally-referenced RDNA3 tuning guide; the current respin of the kernel-level findings also recorded in LESSONS-LEARNED.md. |
 | [`REFACTOR.md`](REFACTOR.md) | current | Cleanup ledger for dead flags, duplicate dispatch paths, and fallback code to remove after optimal paths are proven. |
 | [`ROOFLINE.md`](ROOFLINE.md) | current | RDNA3 / W7900 performance model: hardware limits, regimes, decision tree, and the what-not-to-chase catalog. |
-| [`TESTING.md`](TESTING.md) | **normative** | RED/GREEN workflow, correctness oracles, fixture policy, test naming/discovery, and the validation matrix. |
+| [`TESTING.md`](TESTING.md) | **normative** | RED/GREEN workflow, oracles, fixture policy, GPU-test guards, test naming and discovery, and validation tiers. |
 | [`TOKEN-LOGPROBS.md`](TOKEN-LOGPROBS.md) | current | How Flash-Next token logprobs record tokenizer bytes and align them with text. |
 <!-- END GENERATED: top -->
 
@@ -64,10 +73,10 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 <!-- BEGIN GENERATED: sections -->
 | Directory | Contents | Files |
 | --- | --- | --- |
-| [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 50 |
-| [`campaigns/`](campaigns/) | Bounded model/hardware campaigns. Mostly closed; kept as evidence. | 79 |
+| [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 54 |
+| [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 81 |
 | [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 12 |
-| [`archive/`](archive/) | Superseded documents, closed proposals, and frozen history. | 25 |
+| [`archive/`](archive/) | History: superseded documents and closed proposals. Read only for a specific past decision; nothing here binds. | 26 |
 <!-- END GENERATED: sections -->
 
 ## Campaign and reference documents

@@ -13,22 +13,26 @@ def test_repository_uses_tier_names_and_isolates_unit_imports(root: str) -> None
     assert inspect_tests(Path(__file__).resolve().parents[1] / root) == []
 
 
-def test_product_and_audit_contract_tests_are_in_default_discovery() -> None:
+def test_product_tests_are_in_default_discovery() -> None:
+    # audit/tests left default discovery when audit/perflint were paused
+    # (2026-12-11 lead decision); they still run when named explicitly.
     project = Path(__file__).resolve().parents[1] / "pyproject.toml"
     config = tomllib.loads(project.read_text())["tool"]["pytest"]["ini_options"]
-    assert {"tests", "audit/tests"} <= set(config["testpaths"])
+    assert "tests" in set(config["testpaths"])
 
 
 def test_explicit_audit_collection_respects_nonunit_suite() -> None:
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "audit/tests", "--suite", "integration",
-         "--collect-only", "-q"],
+         "--collect-only", "-o", "addopts=", "-q"],
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True, text=True, timeout=30,
     )
-    # All audit contracts are unit tests: an integration-only selection is empty,
-    # not an unknown-option error from suite hooks living in the product subtree.
-    assert result.returncode == 5, result.stdout + result.stderr
+    # Audit may include process-boundary tests. The selected nodes must belong
+    # to the requested tier, never silently include the default unit contracts.
+    nodes = [line for line in result.stdout.splitlines() if "::" in line]
+    assert result.returncode == (0 if nodes else 5), result.stdout + result.stderr
+    assert all("/test_integration_" in node for node in nodes), nodes
 
 
 def test_product_test_imports_resolve_to_product_tree() -> None:

@@ -117,6 +117,54 @@ def test_mixed_pair_batch_matches_scalar_rows(reverse, rows, k, n):
             free(buf, runtime=runtime)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("rows", [2, 3, 4])
+def test_gfx1151_mixed_pair_shared_rows_matches_parent(reverse, rows):
+    from hipengine.core.specdec2_scope import single_native_verifier_session
+    from hipengine.kernels.backends import load_backend_kernel_package
+    from hipengine.kernels.registry import resolve
+
+    runtime = get_hip_runtime()
+    k, n = 5120, 17408
+    arrays = mixed_pair_inputs(rows, k, n)
+    backend = load_backend_kernel_package("hip_gfx1151")
+    parent = (gguf_q4_iq4_pair_silu_bf16_bf16_out if reverse
+              else gguf_iq4_q4_pair_silu_bf16_bf16_out)
+    quant = "gguf_q4_k_t16_v1+gguf_iq4_xs" if reverse else "gguf_iq4_xs+gguf_q4_k_t16_v1"
+    fn = resolve(backend="hip_gfx1151", layer="linear_pair_silu", quant=quant,
+                 variant=parent.__name__.removeprefix("gguf_"))
+    assert fn.func is backend._gguf_mixed_pair_silu_gfx1151
+    lib = build_gguf_iq4_q4_pair(load=True)
+    stream = runtime.stream_create()
+    bufs = []
+    try:
+        for array in (*arrays, np.zeros((rows, n), np.uint16), np.zeros((rows, n), np.uint16)):
+            buf = malloc(array.nbytes, runtime=runtime)
+            bufs.append(buf)
+            copy_host_array_to_device(buf, array, runtime=runtime)
+        x, iq4, q4, ref, got = bufs
+        a, b = (q4, iq4) if reverse else (iq4, q4)
+        opts = dict(stream=stream, library=lib, runtime=runtime)
+        parent(x.ptr, a.ptr, b.ptr, ref.ptr, rows, k, n, **opts)
+        expected = np.empty((rows, n), np.uint16)
+        actual = np.empty_like(expected)
+        with single_native_verifier_session(True):
+            for _ in range(2):
+                fn(x.ptr, a.ptr, b.ptr, got.ptr, rows, k, n, **opts)
+                runtime.stream_synchronize(stream)
+                copy_device_to_host(host_array_ptr(expected), ref, expected.nbytes, runtime=runtime)
+                copy_device_to_host(host_array_ptr(actual), got, actual.nbytes, runtime=runtime)
+                np.testing.assert_array_equal(actual, expected)
+        x_bits, iq4_bits, tiles = arrays
+        _check_cpu_floor((x_bits, iq4_bits[:64 * (k // 256)], tiles),
+                         actual[:, :64], reverse=reverse, k=k, n=64)
+    finally:
+        runtime.stream_synchronize(stream)
+        runtime.stream_destroy(stream)
+        for buf in reversed(bufs):
+            free(buf, runtime=runtime)
+
+
 @pytest.mark.parametrize("rows", [0, -1, 65536])
 @pytest.mark.parametrize("fn", [gguf_iq4_q4_pair_silu_bf16_bf16_out,
                                gguf_q4_iq4_pair_silu_bf16_bf16_out])

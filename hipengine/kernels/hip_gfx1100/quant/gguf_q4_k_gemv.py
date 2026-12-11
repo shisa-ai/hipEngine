@@ -1400,7 +1400,56 @@ def _make_selected_wrapper(symbol: str):
     return wrapper
 
 
+gguf_q4_k_selected_gemv_f32_f32_out = _make_selected_wrapper(
+    "hipengine_gguf_q4_k_selected_gemv_f32_f32_out"
+)
 gguf_q4_k_selected_gemv_bf16_bf16_out = _make_selected_wrapper(_SYMBOL_SELECTED_BF16_BF16_OUT)
+gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out = _make_selected_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out"
+)
+gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out = _make_selected_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out"
+)
+gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out = _make_selected_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out"
+)
+
+
+def _make_pairrows_f32_wrapper(symbol):
+    def launch(
+        x_ptr: int, pairs_ptr: int, qweight_ptr: int, out_ptr: int,
+        x_rows: int, rows: int, num_experts: int, in_features: int, out_features: int,
+        *, pair_count: int, stream: int = 0, library=None, runtime=None,
+    ) -> None:
+        """Project paired FP32 routes. The int32 map must cover each route once."""
+        library = library or build_gguf_q4_k_gemv()
+        runtime = runtime or get_hip_runtime()
+        fn = getattr(library, symbol)
+        fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 6 + [ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        status = fn(x_ptr, pairs_ptr, qweight_ptr, out_ptr, x_rows, rows, num_experts,
+                    in_features, out_features, pair_count, stream)
+        if status:
+            runtime.check(status)
+
+    return launch
+
+
+gguf_q4_k_selected_wavecol_pairrows_f32 = _make_pairrows_f32_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_pairrows_f32"
+)
+gguf_q4_k_selected_wavecol_pairrows_uniform_f32 = _make_pairrows_f32_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_f32"
+)
+gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_f32 = _make_pairrows_f32_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_f32"
+)
+gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_hoist_f32 = _make_pairrows_f32_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_hoist_f32"
+)
+gguf_q4_k_selected_wavecol_pairrows_routebranch_f32 = _make_pairrows_f32_wrapper(
+    "hipengine_gguf_q4_k_selected_wavecol_pairrows_routebranch_f32"
+)
 
 
 def gguf_q4_k_selected_grouped_prefill_compact_rowbatch8_bf16_bf16_out(
@@ -1500,6 +1549,9 @@ def gguf_q4_k_selected_grouped_prefill_staged_out8_bf16_bf16_out(
         runtime.check(int(err))
 
 
+gguf_q4_k_selected_pack8_gemv_f32_f32_out = _make_selected_wrapper(
+    "hipengine_gguf_q4_k_selected_pack8_gemv_f32_f32_out"
+)
 gguf_q4_k_selected_pack8_gemv_bf16_bf16_out = _make_selected_wrapper(
     _SYMBOL_SELECTED_PACK8_BF16_BF16_OUT
 )
@@ -1535,12 +1587,17 @@ _EXTRA_Q4_K_WRAPPERS = {
     "gemv_f32_fp16_out": gguf_q4_k_gemv_f32_fp16_out,
     "gemv_fp16_fp16_out": gguf_q4_k_gemv_fp16_fp16_out,
     "gemv_bf16_fp16_out": gguf_q4_k_gemv_bf16_fp16_out,
+    "selected_gemv_f32_f32_out": gguf_q4_k_selected_gemv_f32_f32_out,
     "selected_gemv_bf16_bf16_out": gguf_q4_k_selected_gemv_bf16_bf16_out,
     "selected_dual_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_gemv_bf16_bf16_out,
     "selected_dual_silu_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_silu_gemv_bf16_bf16_out,
     "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_silu_logical128_t64_gemv_bf16_bf16_out,
     "selected_dual_q8_1_dp4a_silu_logical128_t64_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_q8_1_dp4a_silu_logical128_t64_gemv_bf16_bf16_out,
     "selected_dual_dp4a_gemv_bf16_bf16_out": gguf_q4_k_selected_dual_dp4a_gemv_bf16_bf16_out,
+    "selected_pack8_gemv_f32_f32_out": gguf_q4_k_selected_pack8_gemv_f32_f32_out,
+    "selected_wavecol_gemv_f32_f32_out": _make_selected_wrapper(
+        "hipengine_gguf_q4_k_selected_wavecol_gemv_f32_f32_out"
+    ),
     "selected_pack8_gemv_bf16_bf16_out": gguf_q4_k_selected_pack8_gemv_bf16_bf16_out,
     "prefill_f32_f32_out": gguf_q4_k_prefill_f32_f32_out,
     "prefill_f32_fp16_out": gguf_q4_k_prefill_f32_fp16_out,

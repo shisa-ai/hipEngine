@@ -1206,6 +1206,233 @@ __global__ void gguf_q4_k_selected_pack8_prefill_out_kernel(
   }
 }
 
+template <int I, bool AlignedHeader>
+__device__ inline void q4_k_wavecol_scale_min(
+    const uint8_t* scales, const uint32_t (&header)[4], int half, float& scale, float& minv) {
+  if constexpr (AlignedHeader) {
+    const uint32_t s = header[1] >> (8 * I);
+    const uint32_t m = header[2] >> (8 * I);
+    const uint32_t sm = header[3] >> (8 * I);
+    scale = static_cast<float>(half ? (sm & 15u) | ((s >> 2) & 48u) : s & 63u);
+    minv = static_cast<float>(half ? ((sm >> 4) & 15u) | ((m >> 2) & 48u) : m & 63u);
+  } else {
+    scale = static_cast<float>(gguf_q4_k_scale(scales, 4 * half + I));
+    minv = static_cast<float>(gguf_q4_k_min(scales, 4 * half + I));
+  }
+}
+
+template <bool UniformHeader>
+__device__ inline const uint8_t* q4_k_wavecol_header_address(const uint8_t* block) {
+#if defined(__gfx1151__)
+  // Each wave32 works on one column and shares its block header.
+  if constexpr (UniformHeader) {
+    if (warpSize == 32) {
+      const auto address = reinterpret_cast<uintptr_t>(block);
+      const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address));
+      const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address >> 32));
+      return reinterpret_cast<const uint8_t*>((static_cast<uintptr_t>(hi) << 32) | lo);
+    }
+  }
+#endif
+  return block;
+}
+
+// One physical wave per column, retaining the reference's four logical waves.
+// For each block, logical waves (0,1) and (2,3) share the packed nibble bytes.
+// Keep twelve logical additions per lane at K=1536 in the original order.
+template <bool AlignedHeader, bool UniformHeader = false, int FixedBlocks = 0>
+__launch_bounds__(128, 2)
+__global__ void gguf_q4_k_selected_wavecol_f32_kernel(
+    const float* __restrict__ x, const int64_t* __restrict__ selected,
+    const uint8_t* __restrict__ qweight, float* __restrict__ out,
+    int x_rows, int rows, int num_experts, int in_features, int out_features) {
+  const int row = blockIdx.y;
+  const int lane = threadIdx.x & 31;
+  const int col = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (col >= out_features || row >= rows) return;
+  const int64_t expert = selected[row];
+  if (expert < 0 || expert >= num_experts) return;
+  const int blocks = FixedBlocks ? FixedBlocks : in_features / QK_K;
+  const int source_row = row / (rows / x_rows);
+  const float* xv = x + static_cast<int64_t>(source_row) * in_features;
+  const uint8_t* weight = qweight + (expert * out_features + col) * blocks * Q4_K_BLOCK_BYTES;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll (FixedBlocks ? 6 : 1)
+  for (int b = 0; b < blocks; ++b) {
+    const uint8_t* block = weight + static_cast<int64_t>(b) * Q4_K_BLOCK_BYTES;
+    uint32_t header[4];
+    float d, dm;
+    if constexpr (AlignedHeader) {
+      const auto* header_address = q4_k_wavecol_header_address<UniformHeader>(block);
+      __builtin_memcpy(header, __builtin_assume_aligned(header_address, 16), sizeof(header));
+      union { uint16_t u16; half_t f16; } d_bits, dm_bits;
+      d_bits.u16 = static_cast<uint16_t>(header[0]);
+      dm_bits.u16 = static_cast<uint16_t>(header[0] >> 16);
+      d = static_cast<float>(d_bits.f16);
+      dm = static_cast<float>(dm_bits.f16);
+    } else {
+      d = fp16_bytes_to_float(block);
+      dm = fp16_bytes_to_float(block + 2);
+    }
+    const uint8_t* scales = block + 4;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      float s0, s1, s2, s3, m0, m1, m2, m3;
+      q4_k_wavecol_scale_min<0, AlignedHeader>(scales, header, half, s0, m0);
+      q4_k_wavecol_scale_min<1, AlignedHeader>(scales, header, half, s1, m1);
+      q4_k_wavecol_scale_min<2, AlignedHeader>(scales, header, half, s2, m2);
+      q4_k_wavecol_scale_min<3, AlignedHeader>(scales, header, half, s3, m3);
+      const uint8_t q01 = block[16 + half * 64 + lane];
+      const uint8_t q23 = block[48 + half * 64 + lane];
+      const float* v = xv + b * QK_K + half * 128 + lane;
+      // Keep the same dequantization expression and multiply-add in both paths.
+      a0 += v[0] * (d * s0 * (q01 & 15) - dm * m0);
+      a1 += v[32] * (d * s1 * (q01 >> 4) - dm * m1);
+      a2 += v[64] * (d * s2 * (q23 & 15) - dm * m2);
+      a3 += v[96] * (d * s3 * (q23 >> 4) - dm * m3);
+    }
+  }
+  a0 = warp_reduce_sum(a0);
+  a1 = warp_reduce_sum(a1);
+  a2 = warp_reduce_sum(a2);
+  a3 = warp_reduce_sum(a3);
+  if (lane == 0) {
+    out[static_cast<int64_t>(row) * out_features + col] = (((0.0f + a0) + a1) + a2) + a3;
+  }
+}
+
+// H7C-style exchange and row shifts preserve the shuffle tree at lane zero.
+template <int Shift>
+__device__ inline float q4_pairrows_dpp_shift(float value) {
+  const int bits = __builtin_bit_cast(int, value);
+  return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(bits, 0x100 + Shift, 0xF, 0xF, true));
+}
+
+template <bool Dpp>
+__device__ inline float q4_pairrows_reduce(float value) {
+#if defined(__gfx1151__)
+  if constexpr (Dpp) {
+    if (warpSize == 32) {
+      const auto bits = __builtin_bit_cast(uint32_t, value);
+      value += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(
+          bits, bits, 0x76543210U, 0xFEDCBA98U, false, false));
+      value += q4_pairrows_dpp_shift<8>(value);
+      value += q4_pairrows_dpp_shift<4>(value);
+      value += q4_pairrows_dpp_shift<2>(value);
+      float result;
+      asm volatile(
+          "v_add_f32_dpp %0, %1, %1 row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+          : "=v"(result) : "v"(value));
+      return result;
+    }
+  }
+#endif
+  return warp_reduce_sum(value);
+}
+
+// PartnerMode: -1 checks at runtime, 0 is a singleton, 1 has a partner.
+// Each accumulator follows the single-route wave-column reduction order.
+template <int PartnerMode, bool AlignedHeader, bool ShiftRows, int FixedBlocks,
+          bool UniformHeader, bool Dpp, bool HoistHeader>
+__device__ __forceinline__ void q4_pairrows_project_column(
+    const float* __restrict__ x, const uint8_t* __restrict__ qweight,
+    float* __restrict__ out, int row_index_arg, int k, int n,
+    int lane, int col, int expert, int first, int second) {
+  const bool has_second = PartnerMode < 0 ? second >= 0 : PartnerMode == 1;
+  const int row1 = ShiftRows ? first >> row_index_arg : first / row_index_arg;
+  const int row2 = !has_second ? row1 :
+      (ShiftRows ? second >> row_index_arg : second / row_index_arg);
+  const float* x1 = x + static_cast<int64_t>(row1) * k;
+  const float* x2 = x + static_cast<int64_t>(row2) * k;
+  const int blocks = FixedBlocks ? FixedBlocks : k / QK_K;
+  const uint8_t* weight = qweight + (static_cast<int64_t>(expert) * n + col) * blocks * Q4_K_BLOCK_BYTES;
+  float a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+  const auto* header_base = HoistHeader ? q4_k_wavecol_header_address<UniformHeader>(weight) : weight;
+#pragma unroll (FixedBlocks ? 2 : 1)
+  for (int b = 0; b < blocks; ++b) {
+    const uint8_t* block = weight + static_cast<int64_t>(b) * Q4_K_BLOCK_BYTES;
+    uint32_t header[4];
+    float d, dm;
+    if constexpr (AlignedHeader) {
+      // The quantized payload continues to use the lane-local address.
+      const auto* header_address = HoistHeader
+          ? header_base + static_cast<int64_t>(b) * Q4_K_BLOCK_BYTES
+          : q4_k_wavecol_header_address<UniformHeader>(block);
+      __builtin_memcpy(header, __builtin_assume_aligned(header_address, 16), sizeof(header));
+      union { uint16_t u16; half_t f16; } d_bits, dm_bits;
+      d_bits.u16 = static_cast<uint16_t>(header[0]);
+      dm_bits.u16 = static_cast<uint16_t>(header[0] >> 16);
+      d = static_cast<float>(d_bits.f16);
+      dm = static_cast<float>(dm_bits.f16);
+    } else {
+      d = fp16_bytes_to_float(block);
+      dm = fp16_bytes_to_float(block + 2);
+    }
+    const uint8_t* scales = block + 4;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const uint8_t q01 = block[16 + half * 64 + lane], q23 = block[48 + half * 64 + lane];
+      const int i = b * QK_K + half * 128 + lane;
+      float s0, s1, s2, s3, m0, m1, m2, m3;
+      q4_k_wavecol_scale_min<0, AlignedHeader>(scales, header, half, s0, m0);
+      q4_k_wavecol_scale_min<1, AlignedHeader>(scales, header, half, s1, m1);
+      q4_k_wavecol_scale_min<2, AlignedHeader>(scales, header, half, s2, m2);
+      q4_k_wavecol_scale_min<3, AlignedHeader>(scales, header, half, s3, m3);
+      const float w0 = d * s0 * (q01 & 15) - dm * m0;
+      const float w1 = d * s1 * (q01 >> 4) - dm * m1;
+      const float w2 = d * s2 * (q23 & 15) - dm * m2;
+      const float w3 = d * s3 * (q23 >> 4) - dm * m3;
+      a0 += x1[i] * w0;
+      a1 += x1[i + 32] * w1;
+      a2 += x1[i + 64] * w2;
+      a3 += x1[i + 96] * w3;
+      if (has_second) {
+        b0 += x2[i] * w0;
+        b1 += x2[i + 32] * w1;
+        b2 += x2[i + 64] * w2;
+        b3 += x2[i + 96] * w3;
+      }
+    }
+  }
+  a0 = q4_pairrows_reduce<Dpp>(a0); a1 = q4_pairrows_reduce<Dpp>(a1);
+  a2 = q4_pairrows_reduce<Dpp>(a2); a3 = q4_pairrows_reduce<Dpp>(a3);
+  if (lane == 0) out[static_cast<int64_t>(first) * n + col] = (((0.0f + a0) + a1) + a2) + a3;
+  if (has_second) {
+    b0 = q4_pairrows_reduce<Dpp>(b0); b1 = q4_pairrows_reduce<Dpp>(b1);
+    b2 = q4_pairrows_reduce<Dpp>(b2); b3 = q4_pairrows_reduce<Dpp>(b3);
+    if (lane == 0) out[static_cast<int64_t>(second) * n + col] = (((0.0f + b0) + b1) + b2) + b3;
+  }
+}
+
+// Each map entry is (expert, original route, second route or -1).
+template <bool AlignedHeader, bool ShiftRows, int FixedBlocks = 0, bool UniformHeader = false,
+          bool Dpp = false, bool HoistHeader = false, bool RouteBranch = false>
+__launch_bounds__(128, 2)
+__global__ void gguf_q4_k_selected_wavecol_pairrows_f32_kernel(
+    const float* __restrict__ x, const int32_t* __restrict__ map,
+    const uint8_t* __restrict__ qweight, float* __restrict__ out,
+    int row_index_arg, int rows, int experts, int k, int n) {
+  const int lane = threadIdx.x & 31;
+  const int col = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (col >= n) return;
+  const int32_t* entry = map + 3 * blockIdx.y;
+  const int expert = entry[0], first = entry[1], second = entry[2];
+  if (expert < 0 || expert >= experts || first < 0 || first >= rows ||
+      second < -1 || second >= rows || second == first) return;
+  if constexpr (RouteBranch) {
+    // Every wave in the workgroup reads the same route entry.
+    if (second >= 0) {
+      q4_pairrows_project_column<1, AlignedHeader, ShiftRows, FixedBlocks, UniformHeader, Dpp, HoistHeader>(
+          x, qweight, out, row_index_arg, k, n, lane, col, expert, first, second);
+    } else {
+      q4_pairrows_project_column<0, AlignedHeader, ShiftRows, FixedBlocks, UniformHeader, Dpp, HoistHeader>(
+          x, qweight, out, row_index_arg, k, n, lane, col, expert, first, second);
+    }
+  } else {
+    q4_pairrows_project_column<-1, AlignedHeader, ShiftRows, FixedBlocks, UniformHeader, Dpp, HoistHeader>(
+        x, qweight, out, row_index_arg, k, n, lane, col, expert, first, second);
+  }
+}
 
 template <typename scalar_t, typename out_t>
 int launch_gguf_q4_k_selected_dual_gemv_out(
@@ -2610,6 +2837,14 @@ extern "C" int hipengine_gguf_q4_k_gemv_bf16_bf16_out(
       x, qweight, out, rows, in_features, out_features, threads, stream);
 }
 
+extern "C" int hipengine_gguf_q4_k_selected_gemv_f32_f32_out(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_gemv_out<float, float>(
+      x, selected, qweight, out, x_rows, rows, num_experts, in_features, out_features, threads, stream);
+}
+
 extern "C" int hipengine_gguf_q4_k_selected_gemv_bf16_bf16_out(
     const uint16_t* x,
     const int64_t* selected,
@@ -2889,6 +3124,142 @@ extern "C" int hipengine_gguf_q4_k_selected_dual_gemv_q8_1_dp4a_bf16_bf16_out(
       out_features,
       threads,
       stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_pack8_gemv_f32_f32_out(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_pack8_gemv_out<float, float>(
+      x, selected, qweight, out, x_rows, rows, num_experts, in_features, out_features, threads, stream);
+}
+
+template <bool UniformHeader = false, bool FixedDecode = false>
+static int launch_gguf_q4_k_selected_wavecol(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream, bool allow_aligned) {
+  if (!x || !selected || !qweight || !out || x_rows <= 0 || rows <= 0 ||
+      rows % x_rows != 0 || num_experts <= 0 || in_features <= 0 ||
+      in_features % QK_K != 0 || out_features <= 0 || threads != 128 ||
+      rows > INT32_MAX || num_experts > INT32_MAX ||
+      in_features > INT32_MAX || out_features > INT32_MAX) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  static_assert(Q4_K_BLOCK_BYTES % 16 == 0, "Q4_K headers must retain base alignment");
+  const auto kernel = allow_aligned && reinterpret_cast<uintptr_t>(qweight) % 16 == 0
+      ? (FixedDecode && in_features == 6 * QK_K
+          ? gguf_q4_k_selected_wavecol_f32_kernel<true, UniformHeader, 6>
+          : gguf_q4_k_selected_wavecol_f32_kernel<true, UniformHeader>)
+      : gguf_q4_k_selected_wavecol_f32_kernel<false>;
+  const dim3 grid(static_cast<unsigned int>((out_features + 3) / 4), static_cast<unsigned int>(rows));
+  hipLaunchKernelGGL(kernel, grid, dim3(128), 0, stream,
+                    x, selected, qweight, out, static_cast<int>(x_rows), static_cast<int>(rows),
+                    static_cast<int>(num_experts), static_cast<int>(in_features), static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_gemv_f32_f32_out(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol(x, selected, qweight, out, x_rows, rows, num_experts,
+                                          in_features, out_features, threads, stream, false);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol(x, selected, qweight, out, x_rows, rows, num_experts,
+                                          in_features, out_features, threads, stream, true);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_uniform_gemv_f32_f32_out(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol<true>(x, selected, qweight, out, x_rows, rows, num_experts,
+                                                in_features, out_features, threads, stream, true);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out(
+    const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol<true, true>(x, selected, qweight, out, x_rows, rows, num_experts,
+                                                      in_features, out_features, threads, stream, true);
+}
+
+template <bool UniformHeader, bool Dpp = false, bool HoistHeader = false, bool RouteBranch = false>
+static int launch_gguf_q4_k_selected_wavecol_pairrows_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  if (!x || !map || !qweight || !out || x_rows <= 0 || rows <= 0 || rows > INT32_MAX ||
+      rows % x_rows || experts <= 0 || experts > INT32_MAX || k <= 0 || k > INT32_MAX || k % QK_K ||
+      n <= 0 || n > INT32_MAX || pairs <= 0 || pairs > 65535 || pairs > rows || pairs < (rows + 1) / 2 ||
+      experts * n > INT64_MAX / (k / QK_K * Q4_K_BLOCK_BYTES)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  static_assert(Q4_K_BLOCK_BYTES % 16 == 0, "Q4_K headers must retain base alignment");
+  // Validation above ensures a positive fanout that fits in an int.
+  const auto fanout = static_cast<unsigned int>(rows / x_rows);
+  const bool aligned = reinterpret_cast<uintptr_t>(qweight) % 16 == 0;
+  // Preserve the byte-load fallback; specialize the common aligned route.
+  const bool shift_rows = aligned && (fanout & (fanout - 1u)) == 0;
+  const auto kernel = shift_rows
+      ? (k == 6 * QK_K
+            ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true, 6, UniformHeader, Dpp, HoistHeader, RouteBranch>
+            : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, true>)
+      : aligned ? gguf_q4_k_selected_wavecol_pairrows_f32_kernel<true, false>
+                : gguf_q4_k_selected_wavecol_pairrows_f32_kernel<false, false>;
+  const int row_index_arg = shift_rows ? __builtin_ctz(fanout) : static_cast<int>(fanout);
+  const dim3 grid(static_cast<unsigned int>((n + 3) / 4), static_cast<unsigned int>(pairs));
+  hipLaunchKernelGGL(kernel, grid, dim3(128), 0, stream,
+                    x, map, qweight, out, row_index_arg, static_cast<int>(rows),
+                    static_cast<int>(experts), static_cast<int>(k), static_cast<int>(n));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<false>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true, true>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_uniform_dpp_hoist_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true, true, true>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_wavecol_pairrows_routebranch_f32(
+    const float* x, const int32_t* map, const uint8_t* qweight, float* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n,
+    int64_t pairs, hipStream_t stream) {
+  return launch_gguf_q4_k_selected_wavecol_pairrows_f32<true, true, true, true>(
+      x, map, qweight, out, x_rows, rows, experts, k, n, pairs, stream);
 }
 
 extern "C" int hipengine_gguf_q4_k_selected_pack8_gemv_bf16_bf16_out(

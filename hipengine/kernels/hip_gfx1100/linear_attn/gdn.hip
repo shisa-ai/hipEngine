@@ -3216,7 +3216,12 @@ __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_wave32_xor_kerne
   }
 }
 
-template <typename state_t = float>
+// ``kWaves`` only decides how many independent value columns share a block:
+// every wave still owns one ``value_idx`` and runs the same per-token
+// sequence, and both reductions are warp-local ``__shfl_xor`` trees, so any
+// wave count produces bit-identical output. It is a launch-geometry knob, not
+// an arithmetic one.
+template <typename state_t = float, int kWaves = 4>
 __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_kernel(
     const float* __restrict__ query,
     const float* __restrict__ key,
@@ -3236,7 +3241,7 @@ __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_
   constexpr int kRowsPerLane = kHeadKDim / kWaveWidth;
   const int wave = static_cast<int>(threadIdx.x) / kWaveWidth;
   const int lane = static_cast<int>(threadIdx.x) & (kWaveWidth - 1);
-  const int waves_per_block = static_cast<int>(blockDim.x) / kWaveWidth;
+  constexpr int waves_per_block = kWaves;
   const int64_t segment = blockIdx.x;
   const int64_t v_head = blockIdx.y;
   const int64_t value_idx =
@@ -3263,6 +3268,12 @@ __global__ void qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_
         recurrent_state, state_col + static_cast<int64_t>(idx) * head_v_dim);
   }
 
+  // Four tokens per iteration: the value/decay/beta loads and the output
+  // reduction of token t are off the recurrence's critical path, which runs
+  // state(t) -> kv_shard(t+1) -> delta(t+1) -> state(t+1), so interleaving
+  // iterations lets the compiler hide them. Per-token arithmetic, order and
+  // stores are unchanged, so the output is bit-identical.
+#pragma unroll 4
   for (int64_t token = start; token < end; ++token) {
     const int64_t head_offset = token * num_v_heads + v_head;
     const int64_t qk_base = (token * num_k_heads + k_head) * kHeadKDim;
@@ -7275,11 +7286,18 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segment
       cu_seqlens == nullptr || state_indices == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  constexpr int kThreads = 128;
-  constexpr int kWavesPerBlock = kThreads / 32;
+  // Eight waves per block, not four: the compact recurrence is latency-bound on
+  // its two dependent warp-shuffle reductions, and screening the wave count on
+  // the real geometry (48 value heads, 128 key and value dim) measured 0.730
+  // against 0.799 ms at the 256-token chunk production feeds it, 0.430 against
+  // 0.450 at 136 tokens, 0.124 against 0.153 at 9, and 6.23 against 9.03 ms at
+  // 2,048. Every wave count is bit-identical (tests/test_gpu_gdn_prefill_wave_counts.py),
+  // so this is a launch-geometry choice only.
+  constexpr int kWavesPerBlock = 8;
+  constexpr int kThreads = kWavesPerBlock * 32;
   hipLaunchKernelGGL(
       (qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_kernel<
-          float>),
+          float, kWavesPerBlock>),
       dim3(
           static_cast<unsigned int>(segments),
           static_cast<unsigned int>(num_v_heads),
@@ -7302,6 +7320,98 @@ extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segment
       num_v_heads,
       head_v_dim);
   return static_cast<int>(hipGetLastError());
+}
+
+// Launch-geometry screen: identical per-wave work, only the number of value
+// columns a block carries changes. Exposed so a leaf screen can pick the wave
+// count without a new symbol per value.
+template <int kWaves>
+static int launch_gdn_prefill_compact_segments_waves_f32(
+    const float* query,
+    const float* key,
+    const float* value,
+    const float* beta,
+    const float* decay,
+    float* recurrent_state,
+    float* out,
+    const int32_t* cu_seqlens,
+    const int64_t* state_indices,
+    int64_t segments,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_v_dim,
+    hipStream_t stream) {
+  hipLaunchKernelGGL(
+      (qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_kernel<
+          float, kWaves>),
+      dim3(
+          static_cast<unsigned int>(segments),
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>(
+              (head_v_dim + kWaves - 1) / kWaves)),
+      dim3(kWaves * 32),
+      0,
+      stream,
+      query,
+      key,
+      value,
+      beta,
+      decay,
+      recurrent_state,
+      out,
+      cu_seqlens,
+      state_indices,
+      segments,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_waves_f32(
+    const float* query,
+    const float* key,
+    const float* value,
+    const float* beta,
+    const float* decay,
+    float* recurrent_state,
+    float* out,
+    const int32_t* cu_seqlens,
+    const int64_t* state_indices,
+    int64_t total_tokens,
+    int64_t segments,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t waves_per_block,
+    hipStream_t stream) {
+  if (total_tokens <= 0 || segments <= 0 || num_k_heads <= 0 ||
+      num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0 ||
+      head_k_dim != 128 || head_v_dim <= 0 || head_v_dim > 128 ||
+      cu_seqlens == nullptr || state_indices == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  switch (waves_per_block) {
+    case 1:
+      return launch_gdn_prefill_compact_segments_waves_f32<1>(
+          query, key, value, beta, decay, recurrent_state, out, cu_seqlens,
+          state_indices, segments, num_k_heads, num_v_heads, head_v_dim, stream);
+    case 2:
+      return launch_gdn_prefill_compact_segments_waves_f32<2>(
+          query, key, value, beta, decay, recurrent_state, out, cu_seqlens,
+          state_indices, segments, num_k_heads, num_v_heads, head_v_dim, stream);
+    case 4:
+      return launch_gdn_prefill_compact_segments_waves_f32<4>(
+          query, key, value, beta, decay, recurrent_state, out, cu_seqlens,
+          state_indices, segments, num_k_heads, num_v_heads, head_v_dim, stream);
+    case 8:
+      return launch_gdn_prefill_compact_segments_waves_f32<8>(
+          query, key, value, beta, decay, recurrent_state, out, cu_seqlens,
+          state_indices, segments, num_k_heads, num_v_heads, head_v_dim, stream);
+    default:
+      return static_cast<int>(hipErrorInvalidValue);
+  }
 }
 
 extern "C" int hipengine_qwen35_gdn_prefill_recurrent_compact_normalized_segments_wave32_xor_fp16state(

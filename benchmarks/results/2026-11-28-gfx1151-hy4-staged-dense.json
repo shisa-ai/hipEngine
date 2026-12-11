@@ -1,0 +1,775 @@
+{
+  "schema": 1,
+  "scope": "zbook gfx1151, performance profile, Hy4 Flash Q4_K_M single-request p512 with 33 outputs. Independent matched public runs; profiler is a separate one-prompt diagnostic.",
+  "baseline": "2026-11-28-gfx1151-hy4-chunk512-p512.json",
+  "revision": "fe1e0b3c92e64835630d090945e2524369d1872a",
+  "host": "zbook",
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "llama_revision": "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+  "llama_binary_sha256": "65f20b010e0de07b69fad11e8fa567d57ef4f432118fda2bac282210d432028c",
+  "prompt_fixture_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+  "runs": [
+    {
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              122.79943046688842,
+              122.38035202715415,
+              122.1433642339572
+            ],
+            "decode_tok_s": [
+              13.724034728369539,
+              13.582762210547777,
+              13.662754608504091
+            ],
+            "wall_s": [
+              6.501076269894838,
+              6.539605388883501,
+              6.533929308876395
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              241.88081228489972,
+              246.51734071344623,
+              246.74294493487818
+            ],
+            "decode_tok_s": [
+              11.170621823136242,
+              11.172388558915497,
+              10.893094152757262
+            ],
+            "wall_s": [
+              4.98309640865773,
+              4.942447839770466,
+              5.0139714307151735
+            ]
+          },
+          "output_ids_equal": true
+        },
+        "general_en_plan-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              122.09090372172197,
+              122.21357079687131,
+              122.04976812800123
+            ],
+            "decode_tok_s": [
+              13.643176745044364,
+              13.624016027985471,
+              13.650864273081465
+            ],
+            "wall_s": [
+              6.539091402199119,
+              6.538180931005627,
+              6.539183937013149
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              247.06155982701827,
+              246.95907521543805,
+              248.12705268192875
+            ],
+            "decode_tok_s": [
+              11.136388392681583,
+              10.766196565179563,
+              11.224116135929657
+            ],
+            "wall_s": [
+              4.947117252741009,
+              5.047020392026752,
+              4.915837909094989
+            ]
+          },
+          "output_ids_equal": true
+        },
+        "general_ja_explain-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              122.50700075464974,
+              122.24698428112242,
+              122.29761132656989
+            ],
+            "decode_tok_s": [
+              13.615524821593594,
+              13.644972858046076,
+              13.659719204448008
+            ],
+            "wall_s": [
+              6.529611274600029,
+              6.533428426831961,
+              6.529162892140448
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              248.29202245490976,
+              249.9702183919494,
+              248.46721931211465
+            ],
+            "decode_tok_s": [
+              10.941439024898955,
+              11.064146115879643,
+              11.269153158356254
+            ],
+            "wall_s": [
+              4.988008832093328,
+              4.941997159272432,
+              4.901648350059986
+            ]
+          },
+          "output_ids_equal": true
+        },
+        "mixed_ja_en_review-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              120.30952416127545,
+              120.16391680157928,
+              120.0341641474353
+            ],
+            "decode_tok_s": [
+              13.682177635291643,
+              13.642176813104362,
+              13.663346112525764
+            ],
+            "wall_s": [
+              6.594498662743717,
+              6.606513173785061,
+              6.6074847392737865
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              242.41609301960023,
+              243.7816630480326,
+              244.35315139204937
+            ],
+            "decode_tok_s": [
+              11.03969425566759,
+              11.01012380884223,
+              10.950357580504804
+            ],
+            "wall_s": [
+              5.012062559835613,
+              5.00818422390148,
+              5.018949418794364
+            ]
+          },
+          "output_ids_equal": true
+        }
+      },
+      "ratio": 0.49393075329589026,
+      "peak_gtt_gib": 87.1109619140625,
+      "hip_tree_diff": "8ff4e9dcc42120942c5d7273d84d50964dcadda2b01b1614c59b3b3e63cec4dd",
+      "commands": [
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "hipengine",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.uQLSm6ur/hip.json"
+        ],
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "llama.cpp",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--port",
+          "18784",
+          "--llama-server",
+          "scratch/hy4-references/llama-build/bin/llama-server",
+          "--llama-source-revision",
+          "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.uQLSm6ur/llama.json"
+        ]
+      ]
+    },
+    {
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              122.13049721511561,
+              120.81376664885087,
+              120.55355205984281
+            ],
+            "decode_tok_s": [
+              13.652009809843953,
+              13.654914231965279,
+              13.475624887024841
+            ],
+            "wall_s": [
+              6.536214307881892,
+              6.581406284123659,
+              6.621733156964183
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              242.48210747261655,
+              244.37437772833013,
+              244.67906660670758
+            ],
+            "decode_tok_s": [
+              10.837967975836749,
+              11.25777094024551,
+              11.06219546553694
+            ],
+            "wall_s": [
+              5.065689794719219,
+              4.939001969061792,
+              4.986519071739167
+            ]
+          },
+          "output_ids_equal": true
+        },
+        "general_en_plan-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              122.26822157224576,
+              121.97154201304016,
+              122.19221816885032
+            ],
+            "decode_tok_s": [
+              13.639920167178296,
+              13.636611255455788,
+              13.624988646111571
+            ],
+            "wall_s": [
+              6.533569689840078,
+              6.5443245312199,
+              6.538745342288166
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              247.6383667282377,
+              245.86767037020857,
+              247.19217211913696
+            ],
+            "decode_tok_s": [
+              10.940133538004996,
+              11.059675937670432,
+              11.037794096849744
+            ],
+            "wall_s": [
+              4.993917264975607,
+              4.977195698302239,
+              4.971764414105564
+            ]
+          },
+          "output_ids_equal": true
+        },
+        "general_ja_explain-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              122.57617908938334,
+              122.65216203970643,
+              122.25283744203257
+            ],
+            "decode_tok_s": [
+              13.647230569201353,
+              13.651886370268958,
+              13.674029003602442
+            ],
+            "wall_s": [
+              6.521792366169393,
+              6.518405057024211,
+              6.52824458386749
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              248.50786075988077,
+              248.32730703100938,
+              249.14441763222294
+            ],
+            "decode_tok_s": [
+              11.096631548139616,
+              10.994308040584114,
+              10.992767102770348
+            ],
+            "wall_s": [
+              4.945412531960756,
+              4.9737223400734365,
+              4.967386284843087
+            ]
+          },
+          "output_ids_equal": true
+        },
+        "mixed_ja_en_review-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              120.26268838225589,
+              120.19946293536987,
+              120.25862793281357
+            ],
+            "decode_tok_s": [
+              13.635221900531912,
+              13.606167070694731,
+              13.65335222713118
+            ],
+            "wall_s": [
+              6.604210199788213,
+              6.611461112741381,
+              6.601237539667636
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              243.25259121021966,
+              244.7656249626517,
+              244.4380788694739
+            ],
+            "decode_tok_s": [
+              11.148283669471505,
+              11.187766736462017,
+              10.945701793932114
+            ],
+            "wall_s": [
+              4.976659300737083,
+              4.953422896564007,
+              5.019410831853747
+            ]
+          },
+          "output_ids_equal": true
+        }
+      },
+      "ratio": 0.49348133454897125,
+      "peak_gtt_gib": 87.1109619140625,
+      "hip_tree_diff": "8ff4e9dcc42120942c5d7273d84d50964dcadda2b01b1614c59b3b3e63cec4dd",
+      "commands": [
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "hipengine",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.w3LIfuVI/hip.json"
+        ],
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "llama.cpp",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--port",
+          "18784",
+          "--llama-server",
+          "scratch/hy4-references/llama-build/bin/llama-server",
+          "--llama-source-revision",
+          "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.w3LIfuVI/llama.json"
+        ]
+      ]
+    }
+  ],
+  "per_operator_screen": [
+    {
+      "name": "blk.0.attn_kv_a_mqa.weight",
+      "shape": [
+        512,
+        3072,
+        576
+      ],
+      "old_maxrel_sample": 2.447135270505967e-07,
+      "new_maxrel_sample": 2.447135270505967e-07,
+      "ms": {
+        "old": [
+          0.4939516510796077,
+          0.4355285509044062
+        ],
+        "new": [
+          0.4649429810578348,
+          0.4366886406510613
+        ]
+      }
+    },
+    {
+      "name": "blk.0.attn_q_a.weight",
+      "shape": [
+        512,
+        3072,
+        1024
+      ],
+      "old_maxrel_sample": 2.4868607458904697e-07,
+      "new_maxrel_sample": 2.4868607458904697e-07,
+      "ms": {
+        "old": [
+          0.753766376546171,
+          0.7415825794278471
+        ],
+        "new": [
+          0.6588904208528172,
+          0.6478100294067014
+        ]
+      }
+    },
+    {
+      "name": "blk.1.ffn_routed_down.weight",
+      "shape": [
+        512,
+        3072,
+        1536
+      ],
+      "old_maxrel_sample": 2.299556597485885e-07,
+      "new_maxrel_sample": 2.299556597485885e-07,
+      "ms": {
+        "old": [
+          1.1337619978578741,
+          1.075278274134122
+        ],
+        "new": [
+          0.984725056161337,
+          1.0125573578695155
+        ]
+      }
+    },
+    {
+      "name": "blk.2.attn_gate.weight",
+      "shape": [
+        512,
+        3072,
+        16384
+      ],
+      "old_maxrel_sample": 2.79086795638504e-07,
+      "new_maxrel_sample": 2.79086795638504e-07,
+      "ms": {
+        "old": [
+          16.332564892114274,
+          15.800863687348153
+        ],
+        "new": [
+          11.409449662702778,
+          11.425112891528341
+        ]
+      }
+    },
+    {
+      "name": "blk.2.attn_output.weight",
+      "shape": [
+        512,
+        16384,
+        3072
+      ],
+      "old_maxrel_sample": 4.982461367488949e-07,
+      "new_maxrel_sample": 4.982461367488949e-07,
+      "ms": {
+        "old": [
+          15.305927721783519,
+          15.596114065764207
+        ],
+        "new": [
+          12.78550419374369,
+          12.332128386737573
+        ]
+      }
+    }
+  ],
+  "quality": {
+    "code_merge_intervals@512": {
+      "category": "code",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "code_topological_sort@512": {
+      "category": "code",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "code_lru_cache@512": {
+      "category": "code",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "code_markdown_table@512": {
+      "category": "code",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "general_en_plan@512": {
+      "category": "general_en",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "general_en_plan@127": {
+      "category": "general_en",
+      "calls": 0,
+      "rows": 8,
+      "exact": true,
+      "flips": []
+    },
+    "general_en_plan@128": {
+      "category": "general_en",
+      "calls": 380,
+      "rows": 8,
+      "exact": true,
+      "flips": []
+    },
+    "general_en_plan@224": {
+      "category": "general_en",
+      "calls": 380,
+      "rows": 8,
+      "exact": true,
+      "flips": []
+    },
+    "general_en_plan@225": {
+      "category": "general_en",
+      "calls": 0,
+      "rows": 8,
+      "exact": true,
+      "flips": []
+    },
+    "general_en_plan@527": {
+      "category": "general_en",
+      "calls": 380,
+      "rows": 8,
+      "exact": true,
+      "flips": []
+    },
+    "general_en_explain@512": {
+      "category": "general_en",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "general_ja_plan@512": {
+      "category": "general_ja",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "general_ja_explain@512": {
+      "category": "general_ja",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "mixed_ja_en_translate@512": {
+      "category": "mixed_ja_en",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    },
+    "mixed_ja_en_review@512": {
+      "category": "mixed_ja_en",
+      "calls": 380,
+      "rows": 64,
+      "exact": true,
+      "flips": []
+    }
+  },
+  "prefill_kernel_traces": {
+    "width512-trace": [
+      {
+        "kernel": "(anonymous namespace)::q8_0_iu8_wmma_prefill_f32_f32_kernel(float const*, unsigned char const*, float*, int, int, int)",
+        "ms": 1620.4581529999998,
+        "launches": 422
+      },
+      {
+        "kernel": "void hy4_expert_gemm_i8_kernel<3, false>(signed char const*, float const*, float const*, unsigned char const*, int const*, int const*, int const*, int const*, float*, int, int, int)",
+        "ms": 1548.7542540000004,
+        "launches": 123
+      },
+      {
+        "kernel": "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8",
+        "ms": 625.701135,
+        "launches": 83
+      },
+      {
+        "kernel": "Cijk_Ailk_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8",
+        "ms": 351.695325,
+        "launches": 42
+      },
+      {
+        "kernel": "void hy4_expert_gemm_i8_kernel<3, true>(signed char const*, float const*, float const*, unsigned char const*, int const*, int const*, int const*, int const*, float*, int, int, int)",
+        "ms": 202.70891199999997,
+        "launches": 84
+      },
+      {
+        "kernel": "hy4_expert_stage_i8_kernel(float const*, int const*, int const*, int const*, signed char*, float*, float*, int, int, int, int)",
+        "ms": 105.46385799999997,
+        "launches": 166
+      },
+      {
+        "kernel": "void hy4_hc_gate_kernel<true>(float*, float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, int, int, int, float, float, float)",
+        "ms": 61.00463700000002,
+        "launches": 85
+      },
+      {
+        "kernel": "hy4_swiglu_f32",
+        "ms": 43.975610999999994,
+        "launches": 83
+      },
+      {
+        "kernel": "hy4_sink_softmax_rows_f32",
+        "ms": 35.40383100000001,
+        "launches": 42
+      },
+      {
+        "kernel": "hy4_build_query_f32",
+        "ms": 34.184467999999995,
+        "launches": 42
+      },
+      {
+        "kernel": "hy4_gate_mul_f32",
+        "ms": 15.805327999999998,
+        "launches": 42
+      },
+      {
+        "kernel": "(anonymous namespace)::hy4_routed_sum_f32(float const*, float const*, float*, long, long, long)",
+        "ms": 11.583172,
+        "launches": 41
+      }
+    ],
+    "staged-trace": [
+      {
+        "kernel": "void hy4_expert_gemm_i8_kernel<3, false>(signed char const*, float const*, float const*, unsigned char const*, int const*, int const*, int const*, int const*, float*, int, int, int)",
+        "ms": 1598.4187189999996,
+        "launches": 123
+      },
+      {
+        "kernel": "void hy4_expert_gemm_i8_kernel<3, true>(signed char const*, float const*, float const*, unsigned char const*, int const*, int const*, int const*, int const*, float*, int, int, int)",
+        "ms": 1406.934741,
+        "launches": 464
+      },
+      {
+        "kernel": "Cijk_Alik_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8",
+        "ms": 615.206085,
+        "launches": 83
+      },
+      {
+        "kernel": "Cijk_Ailk_Bljk_SB_MT32x32x8_SN_1LDSB0_AMAS0_BL1_BS1_EPS0_GLVWA1_GLVWB1_GRVW1_GSU1_GSUASB_ISA1151_IU1_K1_KLA_LBSPPA0_LBSPPB0_LPA0_LPB0_LRVW1_MIAV0_MMFGLC_NLCA1_NLCB1_PGR0_PLR1_SIA1_SS0_SU32_SUS256_SVW4_TT2_2_TLDS0_UMLDSA0_UMLDSB0_USFGROn1_VAW1_VSn1_VW1_VWB1_WSGRA0_WSGRB0_WS64_WG16_16_1_WGM8",
+        "ms": 352.68382699999995,
+        "launches": 42
+      },
+      {
+        "kernel": "hy4_expert_stage_i8_kernel(float const*, int const*, int const*, int const*, signed char*, float*, float*, int, int, int, int)",
+        "ms": 130.10568999999998,
+        "launches": 546
+      },
+      {
+        "kernel": "void hy4_hc_gate_kernel<true>(float*, float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, int, int, int, float, float, float)",
+        "ms": 61.865141,
+        "launches": 85
+      },
+      {
+        "kernel": "hy4_swiglu_f32",
+        "ms": 43.768750000000004,
+        "launches": 82
+      },
+      {
+        "kernel": "hy4_sink_softmax_rows_f32",
+        "ms": 35.172971000000004,
+        "launches": 42
+      },
+      {
+        "kernel": "hy4_build_query_f32",
+        "ms": 33.299402,
+        "launches": 42
+      },
+      {
+        "kernel": "(anonymous namespace)::q8_0_iu8_wmma_prefill_f32_f32_kernel(float const*, unsigned char const*, float*, int, int, int)",
+        "ms": 25.419243,
+        "launches": 42
+      },
+      {
+        "kernel": "hy4_gate_mul_f32",
+        "ms": 15.779466,
+        "launches": 42
+      },
+      {
+        "kernel": "(anonymous namespace)::hy4_routed_sum_f32(float const*, float const*, float*, long, long, long)",
+        "ms": 12.061786999999995,
+        "launches": 41
+      }
+    ]
+  }
+}

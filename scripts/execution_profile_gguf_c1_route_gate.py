@@ -17,10 +17,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
@@ -33,6 +35,7 @@ from hipengine.benchmark.execution_profiles import EvaluationThresholds
 from hipengine.benchmark.provenance import collect_artifact_provenance
 from scripts.execution_profile_gdn_calibration import (
     PromptCalibrationCapture,
+    _trajectory_arrays,
     build_candidate_quality,
     validate_strict_baseline,
 )
@@ -323,6 +326,61 @@ def _capture(
     )
 
 
+def retain_trajectories(captures, directory: Path) -> dict[str, Any]:
+    """Retain numerical replay inputs, not an ownership or task-quality verdict."""
+    directory.mkdir(parents=True, exist_ok=False)
+    prompts = []
+    def save(trajectory, name):
+        logits, token_ids = _trajectory_arrays(trajectory)
+        path = directory / name
+        np.savez(path, logits=logits, token_ids=np.asarray(token_ids, dtype='<i8'))
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1 << 20), b''):
+                digest.update(block)
+        return {'path': name, 'sha256': digest.hexdigest()}
+    for index, capture in enumerate(captures):
+        prompts.append({
+            'prompt_id': capture.prompt_id, 'category': capture.category,
+            'strict': save(capture.strict, f'{index}-strict.npz'),
+            'candidate_runs': {
+                mode: [save(run, f'{index}-{mode_index}-{repeat}.npz')
+                       for repeat, run in enumerate(runs)]
+                for mode_index, (mode, runs) in enumerate(capture.candidate_runs.items())},
+        })
+    return {'schema_version': 1, 'kind': 'c1_route_raw_trajectories',
+            'directory': str(directory.resolve()), 'prompts': prompts,
+            'scope': 'Numerical and repeat replay inputs; no ownership or task-quality certification.'}
+
+
+def load_retained_trajectories(record) -> tuple[PromptCalibrationCapture, ...]:
+    """Read the hashed bytes once; never consume a stored scoring verdict."""
+    if record.get('schema_version') != 1 or record.get('kind') != 'c1_route_raw_trajectories':
+        raise ValueError('unsupported raw trajectory record')
+    directory = Path(record['directory']).resolve()
+    def load(ref):
+        path = (directory / ref['path']).resolve()
+        if path.parent != directory:
+            raise ValueError('trajectory path escapes artifact directory')
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != ref['sha256']:
+            raise ValueError('trajectory hash mismatch')
+        with np.load(io.BytesIO(raw), allow_pickle=False) as data:
+            logits, ids = data['logits'], data['token_ids']
+        if (logits.dtype != np.float32 or logits.ndim != 2 or not all(logits.shape)
+                or ids.dtype.kind not in 'iu' or ids.shape != (len(logits),)):
+            raise ValueError('invalid trajectory arrays')
+        return tuple({'logits': row, 'token_id': int(token)}
+                     for row, token in zip(logits, ids, strict=True))
+    captures = tuple(PromptCalibrationCapture(
+        row['prompt_id'], row['category'], load(row['strict']),
+        {mode: tuple(load(ref) for ref in refs) for mode, refs in row['candidate_runs'].items()})
+        for row in record['prompts'])
+    if not captures:
+        raise ValueError('raw trajectories need at least one prompt')
+    return captures
+
+
 def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
     if not args.model.is_file():
         raise GateError(f"model does not exist: {args.model}")
@@ -344,6 +402,9 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
         resolved_backend,
         target_arch,
     ) = _capture(args, prompt_rows=prompt_rows, candidate=candidate)
+    args.json.parent.mkdir(parents=True, exist_ok=True)
+    raw_root = Path(tempfile.mkdtemp(prefix=args.json.stem + '-raw-', dir=args.json.parent))
+    raw_trajectories = retain_trajectories(captures, raw_root / 'trajectories')
     thresholds = EvaluationThresholds()
     evaluated = build_candidate_quality(
         captures,
@@ -410,6 +471,7 @@ def run(args: argparse.Namespace, *, command: Sequence[str]) -> dict[str, Any]:
             "thresholds": thresholds.to_dict(),
         },
         "prompts": prompt_manifest,
+        "raw_trajectories": raw_trajectories,
         "quality": evaluated,
         "state_repeat_gate": state_gate,
         "provenance": provenance,

@@ -150,6 +150,20 @@ __global__ void fp16_to_bf16_strided_rows_kernel(
   }
 }
 
+__global__ void bf16_copy_strided_rows_kernel(
+    const uint16_t* __restrict__ x,
+    uint16_t* __restrict__ out,
+    int64_t rows,
+    int64_t cols,
+    int64_t dst_row_stride,
+    int64_t dst_col_offset) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < rows * cols) {
+    const int64_t row = idx / cols;
+    out[row * dst_row_stride + dst_col_offset + (idx - row * cols)] = x[idx];
+  }
+}
+
 bool valid_count(int64_t count) {
   return count > 0;
 }
@@ -293,6 +307,23 @@ extern "C" int hipengine_f32_scale_rows(
       row_scales,
       rows,
       cols);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_bf16_copy_strided_rows(
+    const uint16_t* x,
+    uint16_t* out,
+    int64_t rows,
+    int64_t cols,
+    int64_t dst_row_stride,
+    int64_t dst_col_offset,
+    hipStream_t stream) {
+  if (!valid_strided_rows(rows, cols, dst_row_stride, dst_col_offset)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int threads = 256;
+  const int blocks = static_cast<int>((rows * cols + threads - 1) / threads);
+  hipLaunchKernelGGL(bf16_copy_strided_rows_kernel, dim3(blocks), dim3(threads), 0, stream, x, out, rows, cols, dst_row_stride, dst_col_offset);
   return static_cast<int>(hipGetLastError());
 }
 

@@ -107,7 +107,7 @@ def launch_local32(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
 
 def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
                         out_features, *, quant='gguf_iq4_xs', output='bf16',
-                        stream=0, library=None, runtime=None):
+                        stream=0, library=None, runtime=None, prefer_col2=False):
     """Launch the rows 2-4 verifier sibling of the local32 IQ decode owner.
 
     One block owns ``rows`` prompt rows and shares the weight decode across
@@ -132,7 +132,9 @@ def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
     if not all((x_ptr, qweight_ptr, out_ptr)):
         raise ValueError('local32 dense IQ rows decode pointers must be nonzero')
     library = library or _default_library()
-    key = (id(library), quant)
+    col2 = (prefer_col2 and quant == 'gguf_iq4_xs' and rows == 4
+            and (in_features, out_features) in ((5120, 17408), (17408, 5120)))
+    key = (id(library), quant, col2)
     fn = _LOCAL32_ROWS_HANDLES.get(key)
     if fn is None:
         if quant in _LOCAL32_SPLIT_QUANTS:
@@ -143,6 +145,8 @@ def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
             symbol = ('hipengine_gguf_iq4_xs_local32_rows_gemv'
                       if quant == 'gguf_iq4_xs'
                       else 'hipengine_gguf_iq4_nl_local32_rows_gemv')
+            if col2:
+                symbol = 'hipengine_gguf_iq4_xs_local32_rows_col2_gemv'
             fn = getattr(library, symbol)
             fn.argtypes = ([ctypes.c_void_p] * 3 + [ctypes.c_int64] * 4
                            + [ctypes.c_void_p])
@@ -168,7 +172,7 @@ def launch_local32_rows(x_ptr, qweight_ptr, out_ptr, rows, in_features,
 def launch_local32_dual_silu(x_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr,
                              rows, in_features, out_features, *,
                              quant='gguf_iq4_xs', output='bf16', stream=0,
-                             library=None, runtime=None):
+                             library=None, runtime=None, prefer_col4=False):
     """Launch the fused IQ4_XS gate/up dual local32 + SiLU decode GEMV.
 
     Bit-exact with the unfused single/single/silu_mul path: the per-column
@@ -187,16 +191,16 @@ def launch_local32_dual_silu(x_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr,
     if not all((x_ptr, qweight_a_ptr, qweight_b_ptr, out_ptr)):
         raise ValueError('local32 dense IQ decode pointers must be nonzero')
     library = library or _default_library()
-    key = id(library)
+    col4 = prefer_col4 and (in_features, out_features) == (5120, 17408)
+    key = (id(library), col4)
     fn = _LOCAL32_DUAL_HANDLES.get(key)
     if fn is None:
-        fn = library.hipengine_gguf_iq4_xs_local32_dual_silu
+        fn = (library.hipengine_gguf_iq4_xs_local32_dual_silu_col4 if col4
+              else library.hipengine_gguf_iq4_xs_local32_dual_silu)
         fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 4 + [ctypes.c_void_p]
         fn.restype = ctypes.c_int
         _LOCAL32_DUAL_HANDLES[key] = fn
-    waves = 4 if out_features < 8192 else 2
-    while waves > 1 and in_features // 256 < 4 * waves:
-        waves //= 2
+    waves = _local32_waves(in_features, out_features)
     err = fn(ctypes.c_void_p(x_ptr), ctypes.c_void_p(qweight_a_ptr),
              ctypes.c_void_p(qweight_b_ptr), ctypes.c_void_p(out_ptr),
              rows, in_features, out_features, waves,
@@ -228,11 +232,31 @@ def _row_batch(rows):
     """
 
     if rows > ROW_BATCHES[-1]:
-        return ROW_BATCHES[-1]
+        return _PREFILL_ROW_BATCH
     for candidate in ROW_BATCHES:
         if rows <= candidate:
             return candidate
     return ROW_BATCHES[-1]
+
+
+# Above the decode batch the kernel is compute- and occupancy-bound, not
+# weight-traffic-bound, so the largest slab is never the best one. Measured on
+# gfx1151 with the shipped hoisted body on the real pinned tensor
+# (blk.0.ffn_up, Q3_K, K5120/N17408), bit-identical at every slab and width:
+#
+#   rows   9: R=8 1.53 ms, R=4 1.29 ms (-16.0%)
+#   rows  32: 3.09 ms vs 2.47 ms (-20.0%)
+#   rows  80: 10.79 ms vs 8.46 ms (-21.6%)
+#   rows 136: 18.29 ms vs 14.28 ms (-21.9%)
+#   rows 256: 34.33 ms vs 26.92 ms (-21.6%)
+#
+# R=4 halves the accumulator footprint, so twice as many blocks fit per SIMD.
+# The doubled weight read is under a millisecond at these sizes and is already
+# repaid at 9 rows, where R=8 pads the second slab to 16 row-lanes for 9 rows of
+# work. Every width above the decode batch measured a win, so the whole band
+# uses four rows; the decode band keeps the single-read slab it was measured
+# with.
+_PREFILL_ROW_BATCH = 4
 
 
 def build_gguf_iq_dense(**kwargs):

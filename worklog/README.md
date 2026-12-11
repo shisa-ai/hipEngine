@@ -54,10 +54,15 @@ Allowed statuses are `completed`, `checkpoint`, `decision`, `blocked`, and
 `handoff`. Benchmark evidence classes remain in compact artifacts and prose;
 they are not substitutes for the logical-unit status.
 
-Use one entry per logical unit and commit it with the code, tests, docs, and
-compact artifacts it describes. Do not create entries for every trivial command
-or typo. Exact performance claims still follow `docs/BENCHMARK.md` and update
-the required rollup and changelog.
+Write an entry for a decision, a blocker, a handoff, or a substantial landed
+unit the next session needs, and commit it with the code it describes. Do not
+write entries for rejected or neutral experiments: those get one row in
+`benchmarks/EXPERIMENTS.md` (see `docs/OPTIMIZATION.md` §6). Do not write
+entries for routine commits, trivial commands or typos. Published benchmark
+numbers follow `docs/BENCHMARK.md`.
+
+Entries are history, not instructions. Agents do not read them by default (see
+`AGENTS.md`, "History is not instructions").
 
 ## Immutable after commit
 

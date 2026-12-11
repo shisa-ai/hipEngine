@@ -327,6 +327,51 @@ def test_nextn_cached_only_lookup_rejects_a_drifted_binding() -> None:
     assert len(executor._proposal_graphs) == 0
 
 
+@pytest.mark.parametrize("aliased_seed", [False, True])
+def test_nextn_graph_waits_for_seed_before_consuming_it(monkeypatch, aliased_seed):
+    executor = _executor()
+    graph = _graph(0, 3)
+    graph.seed_ready_event = 0xD003
+    events = []
+    executor._proposal_graphs = SimpleNamespace(acquire=lambda *_: (graph, None))
+    executor._proposal_graph_binding = lambda **_: None
+    executor._proposal_attention_schedule = lambda *_: ()
+    executor._slot = lambda _: 0
+    executor._set_batch_session_position = lambda *_: None
+    executor._token_host = nextn.np.zeros(1, dtype=nextn.np.int64)
+    executor._proposal_results_host = object()
+    scratch = SimpleNamespace(
+        position_host=[0], context_host=[0],
+        position_buf=executor.scratch.position_buf,
+        context_buf=executor.scratch.context_buf,
+    )
+    executor.scratch.for_slot = lambda *_args, **_kwargs: scratch
+    executor.runtime = SimpleNamespace(
+        event_record=lambda event, stream: events.append(("record", event, stream)),
+        stream_wait_event=lambda stream, event: events.append(("wait", stream, event)),
+        memcpy_async=lambda dst, src, nbytes, kind, stream: events.append(("copy", dst, kind, stream)),
+        graph_launch=lambda handle, stream: events.append(("launch", handle, stream)),
+    )
+    monkeypatch.setattr(nextn, "set_decode_position_i64", lambda *_, **kw: events.append(("position", kw["stream"])))
+    staged = executor._proposal_target_hidden.ptr
+    seed = nextn.Tensor.from_handle(staged if aliased_seed else 0x8000, (1, 5120), nextn.DType.BF16, nextn.Device("hip", 0))
+
+    proposal = executor.launch_cached_graph_chain_device(7, 21, 1290, seed, candidate_budget=3)
+
+    ready = 0xD003
+    stream = graph.stream
+    assert events == [
+        ("record", ready, 0),
+        ("wait", stream, ready),
+        *([] if aliased_seed else [("copy", staged, nextn.HipMemcpyKind.DEVICE_TO_DEVICE, stream)]),
+        ("copy", executor._token_buf.ptr, nextn.HipMemcpyKind.HOST_TO_DEVICE, stream),
+        ("position", stream),
+        ("launch", graph.graph_exec, stream),
+        ("record", graph.completion_event, stream),
+    ]
+    assert proposal.completion_event == graph.completion_event
+
+
 def test_nextn_proposal_graph_cleanup_releases_every_handle_after_one_failure() -> None:
     graph = _graph(0, 3)
     runtime = _Runtime(fail="graph_exec_destroy", fail_handle=graph.graph_exec)
@@ -769,6 +814,23 @@ def test_nextn_capture_partial_release_is_retained_and_retried() -> None:
     assert runtime.attempts("graph_destroy") == [0x10000, 0x10000]
     assert runtime.attempts("event_destroy") == [0xE000]
     assert executor.proposal_graph_cleanup()["pending_partial_handles"] == []
+
+
+def test_nextn_seed_event_release_is_retried_without_destroying_completion_twice():
+    ready = 0xD000
+    runtime = _Runtime(fail="event_destroy", fail_handle=ready, fail_times=1, strict=True)
+    executor = _executor(runtime=runtime)
+
+    errors = executor._release_capture_partial(
+        slot=0, budget=3, stream=0x11000, graph=0x10000, graph_exec=0xF000,
+        completion_event=0xE000, capturing=False, seed_ready_event=ready,
+    )
+
+    assert len(errors) == 1
+    assert executor.proposal_graph_cleanup()["pending_partial_handles"] == [[ready]]
+    assert executor._retry_proposal_graph_partials() == []
+    assert executor.proposal_graph_cleanup()["pending_partial_handles"] == []
+    assert runtime.attempts("event_destroy") == [ready, 0xE000, ready]
 
 
 def test_nextn_close_reports_a_retained_capture_partial(monkeypatch) -> None:

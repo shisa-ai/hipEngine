@@ -1,7 +1,10 @@
 ---
-status: current
+status: superseded
 owns: Dated evidence review of production cutoffs, calibration limits, quality impact, and recalibration triggers.
+superseded_by: docs/EXECUTION-PROFILES.md
 ---
+> **Superseded on 2026-12-11.** This reviewed the strict-relative KL cutoffs, which no longer decide promotion. Current policy: [`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md). Kept as history; nothing here binds.
+
 # Production Accuracy Policy Review — 2026-08-31
 
 Status: **evidence review and recalibration recommendation; not a normative
@@ -40,7 +43,7 @@ The defaults are implemented by `EvaluationThresholds` and
 `Bf16NoninferiorityThresholds` in
 [`hipengine/benchmark/execution_profiles.py`](../hipengine/benchmark/execution_profiles.py)
 and documented in
-[`EXECUTION-PROFILES.md` section 6](../EXECUTION-PROFILES.md#6-production-numerical-gate).
+[`EXECUTION-PROFILES.md` section 6](../archive/EXECUTION-PROFILES-2026-12.md#6-production-numerical-gate).
 
 ### Same-quant strict-teacher envelope
 
@@ -88,7 +91,7 @@ sampling changes are not admitted by this same-quant implementation-drift gate.
 Production generated-ID equality to strict is diagnostic rather than binding;
 strict and `batch_invariant` have stronger identity requirements. These rules
 are normative in
-[`EXECUTION-PROFILES.md` sections 4–10](../EXECUTION-PROFILES.md#4-what-is-exact-in-every-profile).
+[`EXECUTION-PROFILES.md` sections 4–10](../archive/EXECUTION-PROFILES-2026-12.md#4-what-is-exact-in-every-profile).
 
 ### BF16-relative gate
 

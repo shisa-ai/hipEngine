@@ -2,6 +2,7 @@
 
 from hipengine.tokenization.gguf import (
     Gemma4GGUFTokenizer,
+    Hy4GGUFTokenizer,
     LagunaGGUFTokenizer,
     Qwen35GGUFTokenizer,
     Qwen4ExpGGUFTokenizer,
@@ -11,6 +12,7 @@ from hipengine.tokenization.maple import MapleTokenizer
 
 __all__ = [
     "Gemma4GGUFTokenizer",
+    "Hy4GGUFTokenizer",
     "LagunaGGUFTokenizer",
     "MapleTokenizer",
     "Qwen35GGUFTokenizer",

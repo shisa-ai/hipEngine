@@ -1,0 +1,288 @@
+"""Grouped projections on Q4_K and Q8_0 weights with exact int8 weights (gfx1151).
+
+The int8 WMMA kernels are checked against a float reference built with the
+repo's Q4_K dequantizer on synthetic experts with uneven route counts, an
+odd tile count and both output mappings (identity and scatter to route order).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests._rocm_guard import hip_runtime_available
+from tests.test_gpu_qwen4_exp_pf3_moe_schedules import (
+    _alloc as _alloc_device, _download as _download_device, _upload as _upload_device,
+)
+
+
+def _raw(device):
+    """The launch wrappers take raw device pointers; the shared helpers return DeviceBuffer."""
+    return getattr(device, "ptr", device)
+
+
+def _upload(array, runtime, allocations):
+    return _raw(_upload_device(array, runtime, allocations))
+
+
+def _alloc(shape, dtype, runtime, allocations):
+    return _raw(_alloc_device(shape, dtype, runtime, allocations))
+
+
+def _download(device, shape, dtype, runtime):
+    if isinstance(device, int):
+        from hipengine.core.memory import DeviceBuffer
+
+        device = DeviceBuffer(ptr=device, nbytes=int(np.prod(shape)) * np.dtype(dtype).itemsize)
+    return _download_device(device, shape, dtype, runtime)
+
+pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
+
+EXPERTS, N, K, ROWS, TOP_K = 9, 48, 512, 7, 5  # K: two Q4_K super-blocks
+
+
+def _q4_k_pack(rng: np.random.Generator, experts: int, n: int, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Random Q4_K blocks [experts * n, k // 2] plus their float32 weights."""
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+
+    blocks = k // 256
+    qs = rng.integers(0, 256, size=(experts * n, blocks, 128), dtype=np.uint8)
+    sc = rng.integers(1, 64, size=(experts * n, blocks, 8), dtype=np.uint8)
+    mn = rng.integers(0, 64, size=(experts * n, blocks, 8), dtype=np.uint8)
+    scales = np.zeros((experts * n, blocks, 12), dtype=np.uint8)
+    scales[..., :4] = sc[..., :4] | ((sc[..., 4:] >> 4) << 6)
+    scales[..., 4:8] = mn[..., :4] | ((mn[..., 4:] >> 4) << 6)
+    scales[..., 8:] = (sc[..., 4:] & 0xF) | ((mn[..., 4:] & 0xF) << 4)
+    d = (rng.random((experts * n, blocks)) * 0.01 + 1e-4).astype(np.float16)
+    dmin = (rng.random((experts * n, blocks)) * 0.01 + 1e-4).astype(np.float16)
+    raw = np.concatenate([d.view(np.uint8).reshape(-1, blocks, 2), dmin.view(np.uint8).reshape(-1, blocks, 2), scales, qs],
+                         axis=2).reshape(experts * n, blocks * 144)
+    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q4_K).astype(np.float64).reshape(experts, n, k)
+    return raw, weights
+
+
+@pytest.fixture(scope="module")
+def case():
+    rng = np.random.default_rng(20261126)
+    raw, weights = _q4_k_pack(rng, EXPERTS, N, K)
+    ids = rng.integers(0, EXPERTS, size=(ROWS, TOP_K))
+    ids[0, :] = 4  # one expert with six routes, so tile counts are uneven
+    x = rng.standard_normal((ROWS, K)).astype(np.float32)
+    from hipengine.runtime.hy4_expert_plan import expert_tile_plan
+
+    return raw, weights, ids, x, expert_tile_plan(ids)
+
+
+def _reference(weights, ids, x, plan):
+    routes = ids.reshape(-1)
+    ref = np.stack([x[r // TOP_K].astype(np.float64) @ weights[e].T for r, e in enumerate(routes)])
+    valid = plan["rowmask"] == 1
+    return ref, plan["row_route"][valid], valid
+
+
+@pytest.mark.parametrize("planes,limit", [(3, 3e-6), (2, 2e-4)])
+def test_gpu_hy4_expert_i8_grouped_projection_matches_the_dequantized_reference(case, planes, limit):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        build_hy4_expert_i8, hy4_expert_gemm_q4k_i8, hy4_expert_stage_i8,
+    )
+    from hipengine.runtime.hy4_expert_plan import TILE
+
+    raw, weights, ids, x, plan = case
+    ref, routes_of_rows, valid = _reference(weights, ids, x, plan)
+    runtime = get_hip_runtime()
+    library = build_hy4_expert_i8()
+    allocations: list = []
+    try:
+        rows, tiles, blocks = plan["rows"], plan["tiles"], K // 32
+        xp = _upload(x, runtime, allocations)
+        wp = _upload(raw, runtime, allocations)
+        maps = {key: _upload(plan[key], runtime, allocations)
+                for key in ("tile_expert", "tile_row0", "tile_cnt", "row_route", "row_src", "rowmask")}
+        planes_p = _alloc((planes, rows, K), np.int8, runtime, allocations)
+        da = _alloc((rows, blocks, planes), np.float32, runtime, allocations)
+        xs = _alloc((rows, blocks), np.float32, runtime, allocations)
+        out = _alloc((rows, N), np.float32, runtime, allocations)
+        scattered = _alloc((routes_of_rows.size + 3, N), np.float32, runtime, allocations)
+
+        hy4_expert_stage_i8(xp, maps["row_src"], maps["rowmask"], planes_p, da, xs, rows, K, planes,
+                            runtime=runtime, library=library)
+        hy4_expert_gemm_q4k_i8(planes_p, da, xs, wp, maps["tile_expert"], maps["tile_row0"], maps["tile_cnt"], None,
+                               out, rows, N, K, tiles, planes, runtime=runtime, library=library)
+        runtime.stream_synchronize(0)
+        got = _download(out, (rows, N), np.float32, runtime).astype(np.float64)
+        scale = np.abs(ref).max()
+        # padding rows of the compact output are never written
+        assert np.isfinite(got[valid]).all()
+        rel = np.abs(got[valid] - ref[routes_of_rows]).max() / scale
+        assert rel <= limit, rel
+
+        # scatter to route order: every route row is written, padded rows are skipped
+        hy4_expert_gemm_q4k_i8(planes_p, da, xs, wp, maps["tile_expert"], maps["tile_row0"], maps["tile_cnt"],
+                               maps["row_route"], scattered, rows, N, K, tiles, planes, runtime=runtime, library=library)
+        runtime.stream_synchronize(0)
+        scattered_host = _download(scattered, (routes_of_rows.size + 3, N), np.float32, runtime).astype(np.float64)
+        assert np.abs(scattered_host[:routes_of_rows.size] - ref).max() / scale <= limit
+    finally:
+        from hipengine.core.memory import free
+
+        for allocation in reversed(allocations):
+            free(allocation, runtime=runtime)
+
+
+def test_gpu_hy4_expert_i8_wrappers_reject_geometry_they_do_not_support(case):
+    from hipengine.core.hip import HipError, get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import build_hy4_expert_i8, hy4_expert_gemm_q4k_i8, hy4_expert_stage_i8
+
+    raw, _, _, x, plan = case
+    runtime = get_hip_runtime()
+    library = build_hy4_expert_i8()
+    allocations: list = []
+    try:
+        rows = plan["rows"]
+        xp = _upload(x, runtime, allocations)
+        wp = _upload(raw, runtime, allocations)
+        mask = _upload(plan["rowmask"], runtime, allocations)
+        planes_p = _alloc((3, rows, K), np.int8, runtime, allocations)
+        da = _alloc((rows, K // 32, 3), np.float32, runtime, allocations)
+        xs = _alloc((rows, K // 32), np.float32, runtime, allocations)
+        out = _alloc((rows, N), np.float32, runtime, allocations)
+        te = _upload(plan["tile_expert"], runtime, allocations)
+        tr = _upload(plan["tile_row0"], runtime, allocations)
+        tc = _upload(plan["tile_cnt"], runtime, allocations)
+        with pytest.raises(HipError):
+            hy4_expert_stage_i8(xp, None, mask, planes_p, da, xs, rows, K, 4, runtime=runtime, library=library)
+        with pytest.raises(HipError):
+            hy4_expert_gemm_q4k_i8(planes_p, da, xs, wp, te, tr, tc, None, out, rows, N, K + 32, plan["tiles"], 3,
+                                   runtime=runtime, library=library)
+        with pytest.raises(HipError):
+            hy4_expert_gemm_q4k_i8(planes_p, da, xs, wp, te, tr, tc, None, out, rows, N, K, plan["tiles"] + 1, 3,
+                                   runtime=runtime, library=library)
+    finally:
+        from hipengine.core.memory import free
+
+        for allocation in reversed(allocations):
+            free(allocation, runtime=runtime)
+
+
+@pytest.mark.parametrize("k,n", [(192, 48), (512, 16)])
+def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_reference(k, n):
+    """Expert = head: token-major [tokens, heads, k] input, raw Q8_0 [heads][n][k] weights."""
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        build_hy4_expert_i8, hy4_expert_gemm_q8_i8, hy4_expert_stage_i8,
+    )
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from hipengine.runtime.hy4_expert_plan import TILE, expert_tile_plan
+    from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
+
+    heads, tokens = 9, 37  # three tiles per head, the last partial; 27 tiles padded to 28
+    rng = np.random.default_rng(20261126 + k)
+    weights = rng.standard_normal((heads * n, k)).astype(np.float32)
+    raw = _q8_0_pack(weights)
+    ref = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).astype(np.float64).reshape(heads, n, k)
+    src = rng.standard_normal((tokens, heads, k)).astype(np.float32)
+    expected = np.stack([src[:, h].astype(np.float64) @ ref[h].T for h in range(heads)], axis=1)  # [tokens, heads, n]
+    plan = expert_tile_plan(np.broadcast_to(np.arange(heads, dtype=np.int64), (tokens, heads)))
+    assert plan["tiles"] == 28 and plan["tile_cnt"].tolist()[:3] == [16, 16, 5]
+    col = (np.repeat(plan["tile_expert"][:27], TILE) * k).astype(np.int32)
+
+    runtime = get_hip_runtime()
+    library = build_hy4_expert_i8()
+    allocations: list = []
+    try:
+        rows, tiles = plan["rows"], plan["tiles"]
+        sp = _upload(src, runtime, allocations)
+        wp = _upload(raw, runtime, allocations)
+        maps = {key: _upload(plan[key], runtime, allocations)
+                for key in ("tile_expert", "tile_row0", "tile_cnt", "row_route", "row_src", "rowmask")}
+        cm = _upload(col, runtime, allocations)
+        planes_p = _alloc((3, rows, k), np.int8, runtime, allocations)
+        da = _alloc((rows, k // 32, 3), np.float32, runtime, allocations)
+        xs = _alloc((rows, k // 32), np.float32, runtime, allocations)
+        out = _alloc((tokens * heads, n), np.float32, runtime, allocations)
+        hy4_expert_stage_i8(sp, maps["row_src"], maps["rowmask"], planes_p, da, xs, rows, k, 3, col_map=cm,
+                            pitch=heads * k, runtime=runtime, library=library)
+        hy4_expert_gemm_q8_i8(planes_p, da, wp, maps["tile_expert"], maps["tile_row0"], maps["tile_cnt"],
+                              maps["row_route"], out, rows, n, k, tiles, 3, runtime=runtime, library=library)
+        runtime.stream_synchronize(0)
+        got = _download(out, (tokens * heads, n), np.float32, runtime).astype(np.float64)
+        scale = np.abs(expected).max()
+        assert np.isfinite(got).all()
+        rel = np.abs(got - expected.reshape(tokens * heads, n)).max() / scale
+        assert rel <= 3e-6, rel
+    finally:
+        from hipengine.core.memory import free
+
+        for allocation in reversed(allocations):
+            free(allocation, runtime=runtime)
+
+
+MODEL = Path(os.environ.get("HIPENGINE_HY4_MODEL", "/nonexistent"))
+PROMPT = ("Planning a release: list the steps, name the risks for each step, and say what you would check "
+          "before shipping. Keep the answer short and concrete.\n\n")
+
+
+@pytest.mark.skipif(not MODEL.exists(), reason="set HIPENGINE_HY4_MODEL to the first Hy4 GGUF shard")
+def test_gpu_hy4_expert_i8_per_head_path_matches_the_scalar_kernel_across_layers():
+    """Key and value projections alternate within a layer and their plans are cached after
+    the first layer; every call must still stage with its own projection's offsets."""
+    from hipengine import LLM
+    from hipengine.core.runtime import MemcpyKind
+    from hipengine.runtime.hy4_device import Hy4DeviceSession
+
+    tokens = 48
+    llm = LLM(MODEL, backend="hip_gfx1151", max_sequence_length=64, max_active_requests=1)
+    try:
+        llm.prepare()
+        generator = llm._get_text_generator()
+        cfg = generator.model.config
+        prompt = tuple(generator.tokenize(PROMPT * 3))[:tokens]
+        assert len(prompt) == tokens
+        original = Hy4DeviceSession._heads_grouped
+        checked = []
+
+        def comparing(self, ptr, src, dst, count, heads, k, n):
+            served = original(self, ptr, src, dst, count, heads, k, n)
+            if not served:
+                return served
+            runtime = self.runtime
+            scratch = self._buf["eg"]  # idle outside the mixture section
+            assert self._bytes["eg"] >= count * heads * n * 4
+            self.w._head_fourrows(src, ptr, scratch, count, heads, k, n, runtime=runtime,
+                                  library=self._library(self.w._device[original_name[0]][2]))
+            runtime.stream_synchronize(0)
+            got = np.empty(count * heads * n, np.float32)
+            want = np.empty(count * heads * n, np.float32)
+            runtime.memcpy(got.ctypes.data, dst, got.nbytes, MemcpyKind.DEVICE_TO_HOST)
+            runtime.memcpy(want.ctypes.data, scratch, want.nbytes, MemcpyKind.DEVICE_TO_HOST)
+            checked.append((original_name[0], k, float(np.abs(got - want).max() / max(np.abs(want).max(), 1e-30))))
+            return served
+
+        original_name = [""]
+        original_heads = Hy4DeviceSession._heads
+
+        def naming(self, name, src, dst, count, heads, k, n):
+            original_name[0] = name
+            return original_heads(self, name, src, dst, count, heads, k, n)
+
+        Hy4DeviceSession._heads_grouped = comparing
+        Hy4DeviceSession._heads = naming
+        try:
+            session = Hy4DeviceSession(cfg, generator.weights, generator.engram, 64, prompt_length=tokens)
+            try:
+                session.prefill_chunk(prompt, logits=False)
+            finally:
+                session.close()
+        finally:
+            Hy4DeviceSession._heads_grouped = original
+            Hy4DeviceSession._heads = original_heads
+        widths = sorted({k for _, k, _ in checked})
+        assert len(checked) >= 8 and widths == sorted({cfg.kv_rank, cfg.qk - cfg.rope})
+        worst = max(rel for _, _, rel in checked)
+        assert worst <= 1e-5, checked
+    finally:
+        llm.close()

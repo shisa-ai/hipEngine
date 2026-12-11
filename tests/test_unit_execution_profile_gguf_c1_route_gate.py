@@ -10,6 +10,48 @@ import pytest
 from scripts import execution_profile_gguf_c1_route_gate as gate
 
 
+def test_raw_trajectories_preserve_repeat_inputs(tmp_path):
+    import hashlib
+    import numpy as np
+    trajectory = ({'token_id': 1, 'logits': np.array([0., 1.], dtype=np.float32)},)
+    changed = ({'token_id': 0, 'logits': np.array([2., 1.], dtype=np.float32)},)
+    captures = (gate.PromptCalibrationCapture('prompt/unsafe', 'control', trajectory,
+                 {'candidate': (trajectory, changed, trajectory)}),)
+    result = gate.retain_trajectories(captures, tmp_path / 'raw')
+    assert result['prompts'][0]['prompt_id'] == 'prompt/unsafe'
+    refs = result['prompts'][0]
+    for ref in [refs['strict'], *refs['candidate_runs']['candidate']]:
+        path = tmp_path / 'raw' / ref['path']
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == ref['sha256']
+        with np.load(path, allow_pickle=False) as data:
+            assert data['logits'].dtype == np.float32
+            assert data['token_ids'].shape == (1,)
+    with np.load(tmp_path / 'raw' / refs['candidate_runs']['candidate'][1]['path']) as data:
+        np.testing.assert_array_equal(data['logits'], [[2., 1.]])
+        np.testing.assert_array_equal(data['token_ids'], [0])
+    restored = gate.load_retained_trajectories(result)
+    kwargs = {'candidate_mode': 'candidate', 'scenario_id': 'roundtrip'}
+    assert gate.build_candidate_quality(restored, **kwargs) == gate.build_candidate_quality(captures, **kwargs)
+    assert not gate.build_candidate_quality(restored, **kwargs)['repeat_determinism']['passed']
+    path.write_bytes(path.read_bytes() + b'changed')
+    with pytest.raises(ValueError, match='hash mismatch'):
+        gate.load_retained_trajectories(result)
+    with pytest.raises(FileExistsError):
+        gate.retain_trajectories(captures, tmp_path / 'raw')
+
+
+def test_raw_loader_rejects_paths_outside_artifact_directory(tmp_path):
+    record = {'schema_version': 1, 'kind': 'c1_route_raw_trajectories',
+              'directory': str(tmp_path), 'prompts': [
+                  {'prompt_id': 'p', 'category': 'c',
+                   'strict': {'path': '../outside.npz', 'sha256': ''}}]}
+    with pytest.raises(ValueError, match='escapes'):
+        gate.load_retained_trajectories(record)
+    record['prompts'] = []
+    with pytest.raises(ValueError, match='at least one'):
+        gate.load_retained_trajectories(record)
+
+
 def _state(prompt_id: str, digest: str, **overrides):
     row = {
         "prompt_id": prompt_id,

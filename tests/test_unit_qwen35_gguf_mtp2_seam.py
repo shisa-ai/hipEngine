@@ -1804,6 +1804,7 @@ def test_physical_adapter_returns_device_candidate_graph_before_target(
     targets = (
         SimpleNamespace(
             position=5,
+            _last_target_hidden_normalized=True,
             last_target_hidden=Tensor.from_handle(
                 0x1100, (1, 8), DType.BF16, Device("hip", 0)
             ),
@@ -1811,6 +1812,7 @@ def test_physical_adapter_returns_device_candidate_graph_before_target(
         ),
         SimpleNamespace(
             position=8,
+            _last_target_hidden_normalized=True,
             last_target_hidden=Tensor.from_handle(
                 0x1200, (1, 8), DType.BF16, Device("hip", 0)
             ),
@@ -1914,6 +1916,7 @@ def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, mon
     calls: list[tuple[object, ...]] = []
     target = SimpleNamespace(
         position=5,
+        _last_target_hidden_normalized=True,
         last_target_hidden=Tensor.from_handle(
             0x1100, (1, 8), DType.BF16, Device("hip", 0)
         ),
@@ -1986,6 +1989,7 @@ def test_c1_adapter_warms_proposal_graph_independent_of_target(target_ready, mon
 def test_c1_adapter_carries_cached_proposal_descriptor_without_materializing_ids() -> None:
     target = SimpleNamespace(
         position=5,
+        _last_target_hidden_normalized=True,
         last_target_hidden=Tensor.from_handle(
             0x1100, (1, 8), DType.BF16, Device("hip", 0)
         ),
@@ -3435,11 +3439,13 @@ def test_provider_batch_device_repair_uses_root_snapshot_and_kminus1_state() -> 
     ]
 
 
-def test_k0_catchup_consumes_current_root_before_target_ar() -> None:
+def test_k0_catchup_consumes_current_root_before_target_ar(monkeypatch) -> None:
     calls = []
+    copies = []
     executor = SimpleNamespace(
+        hidden_size=8,
         advance_state_only=lambda request_id, token, position, hidden: calls.append(
-            (request_id, token, position, hidden)
+            (request_id, token, position, hidden.ptr)
         )
     )
     provider = SimpleNamespace(executor=executor)
@@ -3454,12 +3460,21 @@ def test_k0_catchup_consumes_current_root_before_target_ar() -> None:
     row = SimpleNamespace(
         first_token_emitted=True,
         lease=SimpleNamespace(
-            session=SimpleNamespace(position=15, last_target_hidden="pre-root-hidden")
+            session=SimpleNamespace(
+                position=15,
+                runtime=SimpleNamespace(memcpy=lambda *args: copies.append(args)),
+                _last_target_hidden_normalized=True,
+                last_target_hidden=Tensor.from_handle(
+                    0x1100, (1, 8), DType.BF16, Device("hip", 0)
+                ),
+            )
         ),
         slot=SimpleNamespace(generated_ids=[90]),
         mtp2_k0_catchups=0,
     )
     adapter = object.__new__(Qwen35GGUFMTP2Adapter)
+    slab = Tensor.from_handle(0x3000, (1, 8), DType.BF16, Device("hip", 0))
+    monkeypatch.setattr(adapter, "_cycle_hidden_tensors", lambda *a, **k: (slab, slab))
     adapter._states = {7: state}
     adapter._intents = {7: 3}
     adapter._prompt_hidden_rows = {7: np.zeros((1, 4), dtype=np.float32)}
@@ -3476,8 +3491,74 @@ def test_k0_catchup_consumes_current_root_before_target_ar() -> None:
 
     adapter.prepare_k0(plan, (), stream=None)
 
-    assert calls == [(7, 90, 15, "pre-root-hidden")]
+    assert calls == [(7, 90, 15, 0x3000)]
+    assert [(dst, src, size) for dst, src, size, _kind in copies] == [
+        (0x3000, 0x1100, 16)
+    ]
     assert row.mtp2_k0_catchups == 1
+
+
+@pytest.mark.parametrize("normalized", (True, False))
+def test_target_seed_is_output_normalized_exactly_once(normalized, monkeypatch) -> None:
+    copies = []
+    norms = []
+    monkeypatch.setattr(
+        mtp2_module,
+        "gguf_rmsnorm_bf16_f32_weight",
+        lambda *args, **kwargs: norms.append((args, kwargs)),
+    )
+    weight = SimpleNamespace(allocation=lambda: SimpleNamespace(tensor=SimpleNamespace(ptr=0x7000)))
+    target = SimpleNamespace(
+        _last_target_hidden_normalized=normalized,
+        last_target_hidden=Tensor.from_handle(
+            0x1100, (1, 8), DType.BF16, Device("hip", 0)
+        ),
+        runner=SimpleNamespace(
+            weights=SimpleNamespace(
+                root=lambda name: {"output_norm": weight}[name],
+                config=SimpleNamespace(rms_norm_eps=1e-6),
+            )
+        ),
+        runtime=SimpleNamespace(memcpy=lambda *args: copies.append(args[:3])),
+    )
+    slab = Tensor.from_handle(0x3000, (4, 8), DType.BF16, Device("hip", 0))
+
+    seed = Qwen35GGUFMTP2Adapter._stage_target_seed(target, slab, 2, hidden_size=8)
+
+    assert (seed.ptr, seed.shape) == (0x3020, (1, 8))
+    if normalized:
+        assert copies == [(0x3020, 0x1100, 16)] and norms == []
+    else:
+        assert copies == [] and norms[0][0] == (0x1100, 0x7000, 0x3020)
+
+
+@pytest.mark.parametrize("accepted", (0, 1))
+def test_partial_accept_keeps_proposal_cells_without_replay(accepted) -> None:
+    """A provider without recurrent state needs only its cursor moved."""
+
+    from hipengine.runtime.qwen35_gguf_nextn import Qwen35GGUFNextNRequestCheckpoint
+
+    restored = []
+    executor = SimpleNamespace(restore_request_checkpoint=restored.append)
+    checkpoint = Qwen35GGUFNextNRequestCheckpoint(
+        request_id=7, slot=0, state_pairs=(), position=9, context_length=10
+    )
+    context = SimpleNamespace(root_positions=(10,))
+
+    assert Qwen35GGUFMTP2Adapter._keep_proposal_prefix(
+        executor, checkpoint, context, accepted
+    )
+    assert [(c.position, c.context_length) for c in restored] == [
+        (10 + accepted, 11 + accepted)
+    ]
+    # The cycle's own backup stays intact for a later rollback.
+    assert (checkpoint.position, checkpoint.context_length) == (9, 10)
+
+    recurrent = SimpleNamespace(state_pairs=(("live", "backup"),))
+    assert not Qwen35GGUFMTP2Adapter._keep_proposal_prefix(
+        executor, recurrent, context, accepted
+    )
+    assert len(restored) == 1
 
 
 def _prepare_k0_adapter(row: SimpleNamespace) -> Qwen35GGUFMTP2Adapter:

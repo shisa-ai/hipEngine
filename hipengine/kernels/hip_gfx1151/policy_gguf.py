@@ -140,10 +140,17 @@ GGUF_GDN_PREFILL_AUTO_MODE = "chain_lds32_direct_nonvolatile"
 # after a 0.0108% guard miss; X2-K2's fresh five-block gate superseded it.
 GGUF_GDN_PREFILL_AUTO_MODES_BY_QUANT_SHAPE = {
     ("MOSTLY_Q4_K_M", 16, 16, 128, 128): "chain_peer_cluster8",
-    # Qwen3.8-27B P3: compact per-K-head Q/K plus wave32/XOR is bit exact to
-    # the peer-wave oracle and 1.42-1.52x faster than direct LDS32 at
-    # 512/1K/4K when recurrence chunks are capped at 1K rows.
-    ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_compact_peer_wave32",
+    # Qwen3.8-27B K_M: the clustered eight-wave recurrence for the 16-K-head,
+    # 48-V-head geometry, on slabs of at least 256 rows. Teacher-forced on 18
+    # prompts it stays inside the production envelope against the exact route
+    # at 1,290 and 4,096 tokens, and prefill is 2.2-2.5% faster in the ordinary
+    # server. Slabs under 256 rows (short prompts and prompt tails) keep
+    # compact peer: at 39-71 tokens cluster8 measured farther from the exact
+    # route than compact (mean 2.5e-4 vs 1.4e-4, one row at 5.5e-2). Packed
+    # multi-segment slabs keep the compact peer segmented route
+    # (_gguf_gdn_packed_slab_route). K_S keeps compact peer: FP16 recurrent
+    # state has only that recurrence.
+    ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_peer_cluster8",
     # Qwen3.8-27B Q4_K_S has the same GDN geometry and unchanged recurrent
     # state math; only projection tensor quant assignments differ.
     ("MOSTLY_Q4_K_S", 16, 48, 128, 128): "chain_compact_peer_wave32",
@@ -198,17 +205,43 @@ GGUF_FP16_RECURRENT_STATE_DEFAULT_FILE_TYPES = frozenset({"mostly_q4_k_s"})
 # Dense linear-attention verifier rows above the full-attention split threshold
 # stage the batched projection/head-norm/rotary/KV-write/output-projection chain
 # instead of the per-row scalar c1 owner. The staged chain reassociates BF16
-# projections, so the default binds the loader-qualified plain artifact identity
-# (a UD/unknown-manifest preset never inherits it) and the file types whose
-# eager-route teacher parity, straddle-band and task packets were measured:
-# Qwen3.8-27B Q4_K_M on 2026-09-19 is byte-exact against the serial-exact
-# teacher at the 1024/3530/8192 straddles with the staged owner confirmed by
-# route counters, and the committed long-context task packet binds task,
-# AR-id and eager-ownership equality at a 4,096-token context. The row-wise c1
-# route remains the registered strict fallback behind
+# projections, so the default binds the loader-qualified artifact identity: a
+# plain artifact by the file-type stamps below, a preset-bound (UD) artifact by
+# the (stamp, preset) pairs after them. An unlisted identity never inherits the
+# default. Stamps carry the eager-route teacher parity, straddle-band and task
+# packets measured for them: Qwen3.8-27B Q4_K_M on 2026-09-19 is byte-exact
+# against the serial-exact teacher at the 1024/3530/8192 straddles with the
+# staged owner confirmed by route counters, and the committed long-context task
+# packet binds task, AR-id and eager-ownership equality at a 4,096-token
+# context. The row-wise c1 route remains the registered strict fallback behind
 # ``HIPENGINE_GGUF_STAGED_LINEAR_ROWS_LONG=0``. Other file types keep the
 # row-wise route until their own packet is measured.
 GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES = frozenset({"mostly_q4_k_m"})
+# Preset-bound artifacts admitted to the same default, as (file type, preset)
+# pairs. UD-Q4_K_M measured on 2026-11-24 on the Radeon 8060S against the
+# row-wise owner on shared token histories: 1,800 teacher-forced
+# full-vocabulary rows at 1,022 (the split straddle), 1,290 and 4,096 inputs
+# with top-1 1,800/1,800 and mean/p95/p99/max KL
+# 3.70e-6/3.49e-6/1.14e-4/5.28e-4 (eager two- and four-row blocks and every
+# graph block bit-identical to scalar decode; only eager three-row blocks
+# differ), both routes bit-identical across repeats, all 52 commit/rollback
+# cases, and greedy output identical to plain decode on every HTTP response.
+# The row-wise c1 route stays behind ``HIPENGINE_GGUF_STAGED_LINEAR_ROWS_LONG=0``.
+GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_PRESETS = frozenset({
+    ("mostly_q4_k_m", "gguf_ud_q4_k_m"),
+})
+# Preserve scalar gate/up arithmetic at the listed dense verifier geometries.
+GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES = {
+    "linear_attention": frozenset({
+        ("gguf_iq4_xs", "gguf_q5_k_t16_v1", 2, 5120, 17408),
+        ("gguf_iq4_xs", "gguf_q5_k_t16_v1", 4, 5120, 17408),
+    }),
+    "full_attention": frozenset({
+        ("gguf_iq4_nl", "gguf_iq4_nl", 2, 5120, 17408),
+        ("gguf_iq4_nl", "gguf_iq4_nl", 3, 5120, 17408),
+        ("gguf_iq4_nl", "gguf_iq4_nl", 4, 5120, 17408),
+    }),
+}
 # Default AOTriton ON for gfx1151. An earlier 2026-08-20 slice measurement
 # (64..2048) claimed native causal_gqa_gate_bf16 was ~2-5% faster with no
 # crossover, which set this to False; but the native full-attention path scales
@@ -321,6 +354,12 @@ GGUF_DENSE_PAIR_SILU_DECODE_POLICIES = {
     # the same qualified owner in both arms; the IQ4_XS dual branch selects
     # its own key and does not read this value.
     (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_M", "gguf_ud_q4_k_m"): {
+        (1, 5_120, 17_408): "dense_dual_local32_bf16_bf16_out",
+    },
+    # The UD K_S scalar FFN has raw IQ4_XS gate/up pairs. Enter the pair
+    # resolver so it can fuse the two local32 projections and SiLU when both
+    # operands match. Wider rows keep their existing routes.
+    (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_S", "gguf_ud_q4_k_s"): {
         (1, 5_120, 17_408): "dense_dual_local32_bf16_bf16_out",
     },
     (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_S"): {
@@ -479,6 +518,36 @@ GGUF_Q4_T16_DENSE_LOWM_SHAPES = frozenset(
         (17_408, 5_120),
     }
 )
+# F16-staged owners measured faster than the band ladder on the Radeon 8060S
+# (2026-11-24, Qwen3.8-27B UD-Q4_K_M, real tensors, an 8-row grid from 8 to
+# 256 rows). Rows are (in_features, out_features, min_rows, max_rows, owner);
+# every owner is bit-identical to the ladder's owner on every screened row
+# count and faster on every grid point inside its band, which starts at the
+# 17-row floor of F16 staging at the lowest. The narrow 1,024-output shape is
+# the outlier: two column tiles and one row tile per wave run in a quarter of
+# the ladder owner's time up to 100 rows.
+GGUF_Q4_T16_F16_MEASURED_OWNERS = frozenset(
+    {
+        (5_120, 1_024, 17, 100, "shared_b2r1"),
+        (5_120, 1_024, 101, 256, "shared_b2t2"),
+        (6_144, 5_120, 37, 52, "lowvgpr48"),
+        (6_144, 5_120, 129, 256, "shared_b2t2"),
+        (5_120, 10_240, 93, 132, "shared_b2w2"),
+        (5_120, 10_240, 133, 256, "shared_b2t2"),
+        (5_120, 17_408, 69, 132, "shared_b2w2"),
+        (5_120, 17_408, 133, 236, "shared_b2t2"),
+        (5_120, 12_288, 53, 68, "shared_b2r1"),
+        (5_120, 12_288, 85, 132, "shared_b2w2"),
+        (5_120, 12_288, 133, 148, "shared_b"),
+        (5_120, 6_144, 37, 52, "lowvgpr48"),
+        (5_120, 6_144, 85, 100, "shared_b2r1"),
+        (5_120, 6_144, 101, 132, "shared_b2w2"),
+        (5_120, 6_144, 133, 148, "shared_b"),
+        (17_408, 5_120, 37, 52, "lowvgpr48"),
+        (17_408, 5_120, 69, 100, "lowvgpr48"),
+        (17_408, 5_120, 101, 256, "shared_b2t2"),
+    }
+)
 GGUF_Q4_T16_DENSE_LOWVGPR_MAX_ROWS = 32
 GGUF_Q4_T16_DENSE_LOWVGPR48_MAX_ROWS = 48
 GGUF_Q4_T16_DENSE_LOWVGPR64_MAX_ROWS = 64
@@ -503,6 +572,9 @@ GGUF_Q6_PLANAR_LOWVGPR80_SHAPES = frozenset(
         (5_120, 17_408),
     }
 )
+# One 256-row tile stages the Q5 gate and up slabs once where the 128-row
+# owner would stage them twice. The generic row ladder handles other shapes.
+GGUF_Q5_T16_DENSE_DUAL_SILU_ROW256_BANDS = {(5_120, 17_408): (129, 256)}
 # Q5 uses separately measured per-band shape sets. The 96/112-VGPR owners
 # preserve the plain owner's per-tile order; row/shape misses retain plain.
 GGUF_Q5_T16_DENSE_LOWM_SHAPES = GGUF_Q4_T16_DENSE_LOWM_SHAPES
@@ -511,6 +583,51 @@ GGUF_Q5_T16_DENSE_LOWM_SHAPES = GGUF_Q4_T16_DENSE_LOWM_SHAPES
 GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS = 256
 GGUF_Q5_T16_DENSE_SHARED8R3_MAX_ROWS = 384
 GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES = frozenset({(6_144, 5_120)})
+# Source-F16 projections where sharing decoded weights wins across the
+# 256-row tile and its nearby tails. BF16 input keeps its independent policy.
+GGUF_Q5_T16_F16_SHARED8R3_ROW_BAND = (240, 272)
+GGUF_Q5_T16_F16_SHARED8R3_SHAPES = frozenset(
+    {
+        (5_120, 1_024),
+        (5_120, 6_144),
+        (5_120, 10_240),
+        (5_120, 12_288),
+        (5_120, 17_408),
+        (17_408, 5_120),
+    }
+)
+# Full FP16 chunk: reuse the packed planes across adjacent output columns.
+# The existing shared loader still handles tails and other row counts.
+# At exactly 256 rows the F16 shared owner runs one M16 row tile per wave
+# (128-row blocks) instead of three: 0.88-0.93x the time of the three-tile
+# pair-column owner at 256 rows on the Radeon 8060S (2026-11-24, Qwen3.8-27B
+# UD-Q4_K_M), bit-identical outputs.
+GGUF_Q5_T16_F16_SHARED8R3_PAIR_ROWS = 256
+GGUF_Q5_T16_F16_SHARED8R3_PAIR_SHAPES = (
+    GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES | GGUF_Q5_T16_F16_SHARED8R3_SHAPES
+)
+# F16-staged Q5 owners measured faster than the band ladder on the Radeon
+# 8060S (2026-11-24, Qwen3.8-27B UD-Q4_K_M), from the same screen as the Q4
+# table: every Q5_K shape of the model, an 8-row grid from 8 to 256 rows,
+# the ladder's owner next to every registered F16-input geometry on real
+# tensors. Rows are (in_features, out_features, min_rows, max_rows, owner);
+# every owner is bit-identical to the ladder's owner on every screened row
+# count and faster on every grid point inside its band. Below 240 rows the
+# ladder reaches only the plain owner, which the one-row-tile pair beats by
+# 10-55%; on the 1,024-output shape it takes a fifth of the time.
+GGUF_Q5_T16_F16_MEASURED_OWNERS = frozenset(
+    {
+        (5_120, 1_024, 17, 255, "shared8r1_pair"),
+        (5_120, 6_144, 53, 255, "shared8r1_pair"),
+        (5_120, 10_240, 53, 255, "shared8r1_pair"),
+        (5_120, 12_288, 53, 255, "shared8r1_pair"),
+        (5_120, 17_408, 37, 44, "lowvgpr48"),
+        (5_120, 17_408, 45, 255, "shared8r1_pair"),
+        (17_408, 5_120, 37, 52, "lowvgpr48"),
+        (17_408, 5_120, 53, 255, "shared8r1_pair"),
+        (6_144, 5_120, 53, 255, "shared8r1_pair"),
+    }
+)
 GGUF_Q5_T16_DENSE_LOWVGPR_MAX_ROWS = 32
 GGUF_Q5_T16_DENSE_LOWVGPR48_MAX_ROWS = 48
 GGUF_Q5_T16_DENSE_LOWVGPR64_MAX_ROWS = 64
@@ -708,6 +825,11 @@ GGUF_T16_TARGET_VERIFIER_TRUE_ROWTILE_VARIANTS = {
 # drop these three, or they will find no registered owner and fall through to
 # the strict GEMV - correct, but silently slower.
 _IQ_DENSE_W4A16_VARIANT = "dense_wmma_w4a16_prefill_bf16_bf16_out"
+_IQ_DENSE_W4A16_COOP_VARIANT = "dense_wmma_w4a16_prefill_coop_bf16_bf16_out"
+_IQ_DENSE_W4A16_COOP64_VARIANT = "dense_wmma_w4a16_prefill_coop64_bf16_bf16_out"
+_IQ_DENSE_W4A16_COOP64_R1_VARIANT = (
+    "dense_wmma_w4a16_prefill_coop64_r1_bf16_bf16_out"
+)
 _IQ_DENSE_INTEGER_MMQ_VARIANT = (
     "dense_mmq_i128_j128_k256_q8_1_ds4_prefill_bf16_bf16_out"
 )
@@ -721,9 +843,89 @@ GGUF_IQ_DENSE_PREFILL_POLICY = {
         "max_rows": 131072,
         "variant": _IQ_DENSE_W4A16_VARIANT,
     }
-    for quant in ("gguf_iq4_xs", "gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
+    for quant in ("gguf_iq3_xxs", "gguf_iq3_s", "gguf_iq4_nl",
                  "gguf_q3_k", "gguf_iq2_s", "gguf_iq2_xs")
 }
+# Share IQ4_XS weight expansion across waves without changing accumulation order.
+GGUF_IQ_DENSE_PREFILL_POLICY["gguf_iq4_xs"] = {
+    "min_rows": 8,
+    "max_rows": 131072,
+    "variant": _IQ_DENSE_W4A16_COOP64_VARIANT,
+    # The cast-inclusive route lost on some short tails. Keep inline casting
+    # outside the bulk crossover and geometries tested on this backend.
+    "f16_staging": {
+        "min_rows": 129,
+        "max_rows": 513,
+        "variant": "dense_wmma_w4a16_prefill_coop64_fp16_in_bf16_out",
+        "shapes": frozenset({
+            (5120, 6144), (5120, 10240), (5120, 12288), (5120, 17408),
+            (6144, 5120), (17408, 5120),
+        }),
+    },
+    # One M16 row tile per wave instead of two. On short prompts the
+    # two-row-tile owner leaves most of its row tiles idle; the one-row-tile
+    # owner is bit-identical and ran 0.67-0.93x its time from 8 to 64 rows on
+    # every measured shape (Radeon 8060S, 2026-11-24, Qwen3.8-27B UD-Q4_K_M).
+    "low_rows": {
+        "min_rows": 8,
+        "max_rows": 64,
+        "variant": _IQ_DENSE_W4A16_COOP64_R1_VARIANT,
+        "shapes": frozenset({
+            (5120, 6144), (5120, 10240), (5120, 12288), (5120, 17408),
+            (6144, 5120), (17408, 5120),
+        }),
+    },
+}
+# Bit-identical 256 x 256 tile owner for dense FP16-input prefill, as the first
+# row count where it is faster, per (in_features, out_features). A group fills
+# one workgroup processor, so it loses on outputs whose group count packs the
+# device badly; those shapes are absent and keep the smaller tile owners
+# (Radeon 8060S, 2026-11-30, 129-256 rows).
+GGUF_TILE256_PREFILL_MIN_ROWS = {
+    "gguf_iq4_xs": {
+        (5_120, 10_240): 145,
+        (5_120, 17_408): 255,
+        (6_144, 5_120): 129,
+        (17_408, 5_120): 129,
+    },
+    "gguf_iq4_nl": {
+        (5_120, 10_240): 129,
+        (5_120, 12_288): 129,
+        (5_120, 17_408): 129,
+        (6_144, 5_120): 129,
+        (17_408, 5_120): 129,
+    },
+    "gguf_q4_k_t16_v1": {
+        (5_120, 10_240): 193,
+        (5_120, 17_408): 225,
+        (6_144, 5_120): 193,
+        (17_408, 5_120): 193,
+    },
+    "gguf_q5_k_t16_v1": {
+        (5_120, 10_240): 129,
+        (5_120, 12_288): 255,
+        (5_120, 17_408): 193,
+        (6_144, 5_120): 129,
+        (17_408, 5_120): 129,
+    },
+}
+# The same owner for a fused gate/up/SiLU pair, whose 128 logical columns per
+# group pack the 17,408-wide FFN well from 129 rows.
+GGUF_TILE256_PREFILL_PAIR_MIN_ROWS = {(5_120, 17_408): 129}
+# Share weight expansion at the measured bulk geometries; keep one-wave
+# W4A16 for other shapes and small tails, and honor the strict slot pin.
+for _quant, _variant, _shapes in (
+    ("gguf_iq3_s", _IQ_DENSE_W4A16_COOP64_VARIANT, {(17408, 5120), (5120, 17408)}),
+    ("gguf_iq4_nl", _IQ_DENSE_W4A16_COOP64_VARIANT, {(17408, 5120), (5120, 10240), (5120, 17408)}),
+    ("gguf_q3_k", _IQ_DENSE_W4A16_COOP_VARIANT, {(17408, 5120), (5120, 17408)}),
+):
+    GGUF_IQ_DENSE_PREFILL_POLICY[_quant]["cooperative"] = {
+        "min_rows": 128,
+        "max_rows": 512,
+        "variant": _variant,
+        "shapes": frozenset(_shapes),
+    }
+del _quant, _variant, _shapes
 # Q3_K, IQ2_S and IQ2_XS history: the integer-MMQ contract could never
 # express them (per-16 scales put their residuals at +/-128 and +/-1333),
 # but W4A16 expands per element and has no such constraint. Routed unsplit
@@ -780,17 +982,19 @@ GGUF_IQ_DENSE_VERIFY_POLICY = {
     for quant in ("gguf_iq4_xs", "gguf_iq4_nl", "gguf_iq3_s", "gguf_iq3_xxs",
                   "gguf_iq2_s", "gguf_iq2_xs")
 }
-# Per-artifact strict pins, keyed by (file_type, artifact preset). UD-Q4_K_M's
-# layers.0.ffn_up is its only Q3_K ffn_up, and it is the slot whose W4A16 hi+lo
-# split reached a 5.3e-2 max-row KL against the incumbent on natural tokenized
-# prompts (one position of the 18-prompt category suite) - above the 5e-2
-# pooled ceiling - so it keeps the strict per-row GEMV in prefill. The decode
-# pins keep the same artifact's IQ3_S population (0.82 ms/token, 4 launches) on
+# Per-artifact decode strict pins, keyed by (file_type, artifact preset). The
+# decode pins keep UD-Q4_K_M's IQ3_S population (0.82 ms/token, 4 launches) on
 # the strict owner: unpinned the family's accumulation-order tail measured
 # 5.19e-2 max, and with three of the four slots pinned, 1.785e-1.
-GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS = {
-    ("MOSTLY_Q4_K_M", "gguf_ud_q4_k_m"): ("layers.0.ffn_up",),
-}
+GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS = {}
+# gfx1151 carries no prefill pin. gfx1100 pinned UD-Q4_K_M's layers.0.ffn_up
+# out of the Q3_K W4A16 route after a 9.4e-2 max row; on this backend's
+# kernels the 18-prompt, 512-token teacher-forced gate measures the unpinned
+# route at pooled mean/p95/p99/max 1.88e-4 / 6.15e-4 / 2.37e-3 / 2.36e-2 with
+# 1169/1170 top-1, inside every calibrated bound. It matches the distance the
+# rest of the shipped IQ routing already keeps from strict (1.99e-4 mean) and
+# sits at the one-BF16-ulp round-off floor (1.48-1.94e-4 mean over three
+# controls). A session may still pin the slot through iq_dense_mmq_session.
 GGUF_IQ_DENSE_DECODE_STRICT_SLOTS = {
     ("MOSTLY_Q4_K_M", "gguf_ud_q4_k_m"): (
         "layers.11.ffn_gate", "layers.14.ffn_down", "layers.15.ffn_down",
@@ -857,6 +1061,23 @@ _GGUF_Q5_T16_ROWTILE_COL8_SHAPES = frozenset(
         (5_120, 17_408),
     }
 )
+# (rows, K, N) -> whether to combine the quant-byte loads. Only the
+# single-request native target uses these exact four-wave specializations.
+_GGUF_Q5_T16_VERIFIER_PARALLEL_EPILOGUE = frozenset({(4, 6_144, 5_120)})
+_GGUF_Q5_T16_VERIFIER_WAVE_METADATA = {
+    (2, 5_120, 1_024): False,
+    (2, 5_120, 6_144): False,
+    (2, 5_120, 10_240): True,
+    (2, 5_120, 12_288): True,
+    (2, 6_144, 5_120): True,
+    (4, 5_120, 1_024): True,
+    (4, 5_120, 6_144): True,
+    (4, 5_120, 10_240): True,
+    (4, 5_120, 12_288): True,
+    (4, 5_120, 17_408): True,
+    (4, 6_144, 5_120): True,
+    (4, 17_408, 5_120): False,
+}
 
 
 # Qwen3.8-27B P5 exact serial-c1 output subdivisions. Full-attention K/V
@@ -936,6 +1157,33 @@ GGUF_Q6_PLANAR_PREFILL_SHARED4R3_SHAPES = frozenset(
 )
 GGUF_Q6_PLANAR_PREFILL_SHARED4_MIN_ROWS = 256
 GGUF_Q6_PLANAR_PREFILL_SHARED4_SHAPES = GGUF_Q4_T16_DENSE_LOWM_SHAPES
+# Planar-Q6 prefill at serving row counts, measured 2026-11-24 on the Radeon
+# 8060S with Qwen3.8-27B UD-Q4_K_M tensors. F16 staging for this quant
+# dequantizes the weights and calls hipBLASLt, which runs at 4.1-5.0 TFLOPS
+# here; the direct BF16 WMMA owners are bit-identical to the registered parent
+# and to each other, and take 1.1-6.3x less time at 17-256 rows on all four
+# shapes (K17408/N5120, K5120/N17408, K6144/N5120, K5120/N1024). Staging is
+# skipped inside that band. The 145-256-row bands below pick the measured
+# owner per shape: shared4r3 through 192 rows, shared4r4 above that for the
+# three large shapes and shared4r3 for K5120/N1024. Larger row counts keep
+# their previous staging and owners.
+GGUF_T16_F16_STAGING_EXCLUSIONS = {
+    "gguf_q6_k_t16_qmicro_planar_v1": {
+        "max_rows": 256,
+        "shapes": frozenset(
+            {(17_408, 5_120), (5_120, 17_408), (6_144, 5_120), (5_120, 1_024)}
+        ),
+    },
+}
+GGUF_Q6_PLANAR_SERVING_MIN_ROWS = 145
+GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS = 192
+GGUF_Q6_PLANAR_SERVING_MAX_ROWS = 256
+GGUF_Q6_PLANAR_SERVING_R3_SHAPES = frozenset(
+    {(17_408, 5_120), (5_120, 17_408), (6_144, 5_120), (5_120, 1_024)}
+)
+GGUF_Q6_PLANAR_SERVING_R4_SHAPES = frozenset(
+    {(17_408, 5_120), (5_120, 17_408), (6_144, 5_120)}
+)
 GGUF_DENSE_T16_F16_ROCBLAS_PREFILL_POLICIES = {
     QWEN35_DENSE_H5120_GEOMETRY: True,
 }
@@ -1247,6 +1495,8 @@ __all__ = [
     "GGUF_PAGED_ATTN_PARALLEL_REDUCE",
     "GGUF_PAGED_ATTN_PARALLEL_REDUCE_MIN_CONTEXT",
     "GGUF_PREFILL_CHUNK_SIZES_BY_GEOMETRY",
+    "GGUF_TILE256_PREFILL_MIN_ROWS",
+    "GGUF_TILE256_PREFILL_PAIR_MIN_ROWS",
     "GGUF_PREFILL_DEVICE_METADATA_MAX_TOKENS",
     "GGUF_PREFILL_ROUTER_SELECT_THREADS",
     "GGUF_PREFILL_SCRATCH_ARENA_GROUPING",
@@ -1290,11 +1540,14 @@ __all__ = [
     "GGUF_Q4_T16_DENSE_SHARED2_384_MAX_ROWS",
     "GGUF_Q4_T16_DENSE_SHARED3W8R3_384_MIN_ROWS",
     "GGUF_Q4_T16_DENSE_SHARED3W8R3_384_SHAPES",
+    "GGUF_Q4_T16_F16_MEASURED_OWNERS",
+    "GGUF_Q5_T16_F16_MEASURED_OWNERS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_MAX_ROWS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_ROWS",
     "GGUF_Q4_T16_PHYSICAL_SMALLM_SHAPES",
     "GGUF_Q4_T16_SELECTED_PAIRREUSE_MIN_ROWS",
     "GGUF_Q4_T16_SELECTED_PREFILL_AUTO_MODE",
+    "GGUF_Q5_T16_DENSE_DUAL_SILU_ROW256_BANDS",
     "GGUF_Q5_T16_DENSE_LOWM_SHAPES",
     "GGUF_Q5_T16_DENSE_LOWVGPR128_MAX_ROWS",
     "GGUF_Q5_T16_DENSE_LOWVGPR144_MAX_ROWS",
@@ -1313,6 +1566,10 @@ __all__ = [
     "GGUF_Q5_T16_DENSE_SHARED8R3_MIN_ROWS",
     "GGUF_Q5_T16_DENSE_SHARED8R3_SHAPES",
     "GGUF_Q5_T16_F16_ROCBLAS_PREFILL_POLICIES",
+    "GGUF_Q5_T16_F16_SHARED8R3_PAIR_ROWS",
+    "GGUF_Q5_T16_F16_SHARED8R3_PAIR_SHAPES",
+    "GGUF_Q5_T16_F16_SHARED8R3_ROW_BAND",
+    "GGUF_Q5_T16_F16_SHARED8R3_SHAPES",
     "GGUF_Q5_T16_SELECTED_PAIRREUSE_MIN_ROWS",
     "GGUF_Q5_T16_SELECTED_QWEN_TILE8",
     "GGUF_Q6_DENSE_INTEGER_MMQ_PREFILL_POLICY",
@@ -1342,6 +1599,12 @@ __all__ = [
     "GGUF_Q6_PLANAR_PREFILL_SHARED4_GFX1100_SHAPES",
     "GGUF_Q6_PLANAR_PREFILL_SHARED4_MIN_ROWS",
     "GGUF_Q6_PLANAR_PREFILL_SHARED4_SHAPES",
+    "GGUF_Q6_PLANAR_SERVING_MAX_ROWS",
+    "GGUF_Q6_PLANAR_SERVING_MIN_ROWS",
+    "GGUF_Q6_PLANAR_SERVING_R3_MAX_ROWS",
+    "GGUF_Q6_PLANAR_SERVING_R3_SHAPES",
+    "GGUF_Q6_PLANAR_SERVING_R4_SHAPES",
+    "GGUF_T16_F16_STAGING_EXCLUSIONS",
     "GGUF_Q6_PLANAR_SHARED4_128_SHAPES",
     "GGUF_Q6_PLANAR_SHARED4_144_SHAPES",
     "GGUF_Q6_PREFILL_SHARED3R1_MAX_ROWS",
@@ -1388,6 +1651,8 @@ __all__ = [
     "GGUF_SPECDEC2_PHYSICAL_PROMPT_STREAMING_POLICIES",
     "GGUF_SPECDEC2_PROPOSAL_LM_HEAD_ROWTILE_POLICIES",
     "GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_FILE_TYPES",
+    "GGUF_STAGED_LINEAR_ROWS_LONG_DEFAULT_PRESETS",
+    "GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES",
     "GGUF_T16_C1_VARIANTS_BY_QUANT_SHAPE",
     "GGUF_T16_F16_ROCBLAS_MAX_ROWS_BY_QUANT_SHAPE",
     "GGUF_T16_F16_ROCBLAS_VARIANT_POLICIES",

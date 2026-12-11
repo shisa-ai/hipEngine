@@ -2155,7 +2155,8 @@ __global__ void gguf_q5_k_t16_dense_dual_wmma_prefill_silu_bf16_kernel(
 // 32-column output slab into LDS, then eight waves consume three independent
 // M16 tiles each. This preserves the parent kernel's K16 WMMA order while
 // reducing the rows288 weight sweep from five workgroups to one.
-template <int WAVES_PER_BLOCK, int ROW_TILES_PER_WAVE, int OUT_TILES_PER_BLOCK, typename scalar_t = uint16_t>
+template <int WAVES_PER_BLOCK, int ROW_TILES_PER_WAVE, int OUT_TILES_PER_BLOCK,
+          typename scalar_t = uint16_t, bool PAIR_COLUMNS = false>
 __global__ __launch_bounds__((WAVES_PER_BLOCK > 4 ? 256 : 128), 1)
 void gguf_q5_t16_dense_wmma_prefill_shared_bf16_kernel(
     const scalar_t* __restrict__ x,
@@ -2196,38 +2197,75 @@ void gguf_q5_t16_dense_wmma_prefill_shared_bf16_kernel(
   }
 
   for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
-    constexpr int DECODE_UNITS = OUT_COLS_PER_BLOCK * Q4_SUBBLOCKS *
-                                 K_TILES_PER_SUBBLOCK;
-    for (int decode_unit = tid; decode_unit < DECODE_UNITS;
-         decode_unit += blockDim.x) {
-      const int local_col = decode_unit /
-                            (Q4_SUBBLOCKS * K_TILES_PER_SUBBLOCK);
-      const int local_kt = decode_unit %
-                           (Q4_SUBBLOCKS * K_TILES_PER_SUBBLOCK);
+    if constexpr (PAIR_COLUMNS) {
+      // A thread decodes one K16 fragment for two adjacent columns, reusing
+      // both packed planes. Half staging and WMMA order are unchanged.
+      constexpr int K_FRAGMENTS = QK_K / K_TILE;
+      static_assert(WAVES_PER_BLOCK * 32 == OUT_COLS_PER_BLOCK / 2 * K_FRAGMENTS);
+      const int local_col = (tid / K_FRAGMENTS) * 2;
+      const int local_kt = tid % K_FRAGMENTS;
       const int sb = local_kt / K_TILES_PER_SUBBLOCK;
-      const int kt = local_kt % K_TILES_PER_SUBBLOCK;
-      const int tm = local_col / T16_COLS;
+      const int k_off = local_kt * K_TILE;
       const int col = local_col % T16_COLS;
-      const int64_t col_tile = col_tile_base + tm;
-      const int64_t safe_col_tile =
-          col_tile < out_tiles ? col_tile : out_tiles - 1;
-      const uint8_t* __restrict__ tile = k_t16_tile_ptr(
-          tiles, 0, safe_col_tile, blk, out_tiles, blocks_per_row,
-          Q5_T16_BLOCK_BYTES);
-      const float d = fp16_bytes_to_float(
-          tile + Q5_T16_D_OFFSET + col * 2);
-      const float dmin = fp16_bytes_to_float(
-          tile + Q5_T16_DMIN_OFFSET + col * 2);
-      const float scale = d * static_cast<float>(
-          tile[Q5_T16_SCALE_OFFSET + sb * T16_COLS + col]);
-      const float min_value = dmin * static_cast<float>(
-          tile[Q5_T16_MIN_OFFSET + sb * T16_COLS + col]);
-      const int k_off = sb * Q4_SUBBLOCK + kt * K_TILE;
+      const int64_t col_tile = col_tile_base + local_col / T16_COLS;
+      const int64_t safe_col_tile = col_tile < out_tiles ? col_tile : out_tiles - 1;
+      const uint8_t* tile = k_t16_tile_ptr(
+          tiles, 0, safe_col_tile, blk, out_tiles, blocks_per_row, Q5_T16_BLOCK_BYTES);
+      float scale[2], min_value[2];
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int n = col + c;
+        const float d = fp16_bytes_to_float(tile + Q5_T16_D_OFFSET + n * 2);
+        const float dmin = fp16_bytes_to_float(tile + Q5_T16_DMIN_OFFSET + n * 2);
+        scale[c] = d * static_cast<float>(tile[Q5_T16_SCALE_OFFSET + sb * T16_COLS + n]);
+        min_value[c] = dmin * static_cast<float>(tile[Q5_T16_MIN_OFFSET + sb * T16_COLS + n]);
+      }
 #pragma unroll
       for (int kk = 0; kk < K_TILE; ++kk) {
-        const int q = q5_t16_quant(tile, sb, kt * K_TILE + kk, col);
-        weight_tile[local_col * SLAB_STRIDE + k_off + kk] =
-            static_cast<half_t>(scale * static_cast<float>(q) - min_value);
+        const int k = k_off + kk;
+        const uint8_t ql = tile[Q5_T16_QL_OFFSET + k * (T16_COLS / 2) + (col >> 1)];
+        const uint8_t qh = tile[Q5_T16_QH_OFFSET + k * (T16_COLS / 8) + (col >> 3)];
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const int q = ((ql >> (c * 4)) & 15) | (((qh >> ((col & 7) + c)) & 1) << 4);
+          weight_tile[(local_col + c) * SLAB_STRIDE + k] =
+              static_cast<half_t>(scale[c] * static_cast<float>(q) - min_value[c]);
+        }
+      }
+    } else {
+      constexpr int DECODE_UNITS = OUT_COLS_PER_BLOCK * Q4_SUBBLOCKS *
+                                   K_TILES_PER_SUBBLOCK;
+      for (int decode_unit = tid; decode_unit < DECODE_UNITS;
+           decode_unit += blockDim.x) {
+        const int local_col = decode_unit /
+                              (Q4_SUBBLOCKS * K_TILES_PER_SUBBLOCK);
+        const int local_kt = decode_unit %
+                             (Q4_SUBBLOCKS * K_TILES_PER_SUBBLOCK);
+        const int sb = local_kt / K_TILES_PER_SUBBLOCK;
+        const int kt = local_kt % K_TILES_PER_SUBBLOCK;
+        const int tm = local_col / T16_COLS;
+        const int col = local_col % T16_COLS;
+        const int64_t col_tile = col_tile_base + tm;
+        const int64_t safe_col_tile =
+            col_tile < out_tiles ? col_tile : out_tiles - 1;
+        const uint8_t* __restrict__ tile = k_t16_tile_ptr(
+            tiles, 0, safe_col_tile, blk, out_tiles, blocks_per_row,
+            Q5_T16_BLOCK_BYTES);
+        const float d = fp16_bytes_to_float(
+            tile + Q5_T16_D_OFFSET + col * 2);
+        const float dmin = fp16_bytes_to_float(
+            tile + Q5_T16_DMIN_OFFSET + col * 2);
+        const float scale = d * static_cast<float>(
+            tile[Q5_T16_SCALE_OFFSET + sb * T16_COLS + col]);
+        const float min_value = dmin * static_cast<float>(
+            tile[Q5_T16_MIN_OFFSET + sb * T16_COLS + col]);
+        const int k_off = sb * Q4_SUBBLOCK + kt * K_TILE;
+#pragma unroll
+        for (int kk = 0; kk < K_TILE; ++kk) {
+          const int q = q5_t16_quant(tile, sb, kt * K_TILE + kk, col);
+          weight_tile[local_col * SLAB_STRIDE + k_off + kk] =
+              static_cast<half_t>(scale * static_cast<float>(q) - min_value);
+        }
       }
     }
     __syncthreads();
@@ -2998,7 +3036,7 @@ int launch_q5_k_t16_dense_dual_wmma_prefill_silu_bf16(
 }
 
 template <int WAVES = 8, int ROW_TILES = 3, int OUT_TILES = 2,
-          typename scalar_t = uint16_t>
+          typename scalar_t = uint16_t, bool PAIR_COLUMNS = false>
 int launch_q5_t16_dense_wmma_prefill_shared_bf16(
     const scalar_t* x,
     const uint8_t* tiles,
@@ -3020,7 +3058,7 @@ int launch_q5_t16_dense_wmma_prefill_shared_bf16(
                                 (WAVES * ROW_TILES * 16)));
   hipLaunchKernelGGL(
       (gguf_q5_t16_dense_wmma_prefill_shared_bf16_kernel<
-          WAVES, ROW_TILES, OUT_TILES, scalar_t>),
+          WAVES, ROW_TILES, OUT_TILES, scalar_t, PAIR_COLUMNS>),
       grid, block, 0, stream, x, tiles, out, rows, in_features, out_features);
   return static_cast<int>(hipGetLastError());
 }
@@ -3338,6 +3376,28 @@ extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b_fp16_in_bf16_out(
         stream);
   }
   return launch_q4_t16_dense_wmma_prefill_shared_b_impl<3, 4, 4, half_t>(
+      reinterpret_cast<const half_t*>(x),
+      tiles,
+      out,
+      rows,
+      in_features,
+      out_features,
+      stream);
+}
+
+// 32-column-block twin of the F16-staged shared-b owner. The gfx1151 router
+// selects it from its measured shape-and-row table (Radeon 8060S, 2026-11-24):
+// bit-identical to the ladder's owner and 0.52-0.98x its time on five
+// Qwen3.8-27B UD-Q4_K_M shapes between 69 and 256 rows.
+extern "C" int hipengine_gguf_q4_k_t16_wmma_prefill_shared_b2t2_fp16_in_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q4_t16_dense_wmma_prefill_shared_b_impl<2, 8, 2, half_t>(
       reinterpret_cast<const half_t*>(x),
       tiles,
       out,
@@ -3693,6 +3753,38 @@ extern "C" int hipengine_gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out(
     int64_t out_features,
     hipStream_t stream) {
   return launch_q5_t16_dense_wmma_prefill_shared_bf16<8, 3, 2, half_t>(
+      reinterpret_cast<const half_t*>(x),
+      tiles, out, rows, in_features, out_features, stream);
+}
+
+extern "C" int hipengine_gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q5_t16_dense_wmma_prefill_shared_bf16<8, 3, 2, half_t, true>(
+      reinterpret_cast<const half_t*>(x),
+      tiles, out, rows, in_features, out_features, stream);
+}
+
+// One M16 row tile per wave: a block covers 128 rows, so each wave carries a
+// quarter of the accumulator registers of the 8r3 form and the 256-row serving
+// chunk runs two blocks per 32-column slab. Same decode, K order and WMMA
+// arithmetic per output as 8r3 (bit-identical on every screened shape); on the
+// Radeon 8060S (2026-11-24, Qwen3.8-27B UD-Q4_K_M, 256 rows) it took
+// 0.88-0.93x the time of the pair-column 8r3 owner.
+extern "C" int hipengine_gguf_q5_k_t16_wmma_prefill_shared8r1_pair_fp16_in_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  return launch_q5_t16_dense_wmma_prefill_shared_bf16<8, 1, 2, half_t, true>(
       reinterpret_cast<const half_t*>(x),
       tiles, out, rows, in_features, out_features, stream);
 }

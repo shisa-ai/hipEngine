@@ -539,6 +539,9 @@ gguf_q8_0_exact_prefill_tile16x4_bf16_bf16_out = _make_pack8_wrapper(
 gguf_q8_0_exact_prefill_tile4x16_bf16_bf16_out = _make_pack8_wrapper(
     "gguf_q8_0", _symbol("gguf_q8_0", "exact_prefill_tile4x16_bf16_bf16_out")
 )
+gguf_q8_0_selected_gemv_f32_f32_out = _make_selected_wrapper(
+    "gguf_q8_0", _symbol("gguf_q8_0", "selected_gemv_f32_f32_out")
+)
 gguf_q8_0_selected_gemv_bf16_bf16_out = _make_selected_wrapper("gguf_q8_0", _symbol("gguf_q8_0", "selected_gemv_bf16_bf16_out"))
 
 
@@ -663,6 +666,37 @@ gguf_q8_0_selected_grouped_row4_register_gemv_bf16_bf16_out = _make_selected_gro
 )
 gguf_q5_k_selected_grouped_row4_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
     "gguf_q5_k", _symbol("gguf_q5_k", "selected_grouped_row4_gemv_bf16_bf16_out")
+)
+def gguf_q8_0_head_pairrows_f32(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, tokens: int, heads: int,
+    in_features: int, out_features: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Project all heads of each token, with token-major input and output."""
+    symbol = 'hipengine_gguf_q8_0_head_pairrows_f32'
+    launch_census.record_launch('gguf_q8_0', symbol, tokens * heads, in_features, out_features, heads)
+    lib = library or build_gguf_k_gemv()
+    fn = _cached_fn(lib, symbol, [_VOID] * 3 + [_I64] * 4 + [_VOID])
+    err = fn(x_ptr, qweight_ptr, out_ptr, tokens, heads, in_features, out_features, stream)
+    _check_launch(runtime or get_hip_runtime(), err)
+
+
+def gguf_q8_0_head_fourrows_f32(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, tokens: int, heads: int,
+    in_features: int, out_features: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Project all heads in complete four-token tiles, in token-major order."""
+    symbol = 'hipengine_gguf_q8_0_head_fourrows_f32'
+    launch_census.record_launch('gguf_q8_0', symbol, tokens * heads, in_features, out_features, heads)
+    lib = library or build_gguf_k_gemv()
+    fn = _cached_fn(lib, symbol, [_VOID] * 3 + [_I64] * 4 + [_VOID])
+    err = fn(x_ptr, qweight_ptr, out_ptr, tokens, heads, in_features, out_features, stream)
+    _check_launch(runtime or get_hip_runtime(), err)
+
+
+gguf_q8_0_selected_pack8_gemv_f32_f32_out = _make_selected_pack8_wrapper(
+    "gguf_q8_0", _symbol("gguf_q8_0", "selected_pack8_gemv_f32_f32_out")
 )
 gguf_q8_0_selected_pack8_gemv_bf16_bf16_out = _make_selected_pack8_wrapper("gguf_q8_0", _symbol("gguf_q8_0", "selected_pack8_gemv_bf16_bf16_out"))
 gguf_q8_0_prefill_f32_f32_out = gguf_q8_0_gemv_f32_f32_out
@@ -1964,6 +1998,30 @@ def gguf_q8_0_gemv_coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows
     )
 
 
+def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 128,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Project complete eight-row groups with checked signed 32-bit offsets."""
+    if not q8_0_coltile_checked_int32_admissible(rows, in_features, out_features, 8, 8):
+        raise ValueError("checked eight-row tile requires complete tiles and signed int32 ranges")
+    _launch(
+        "gguf_q8_0",
+        _symbol("gguf_q8_0", "gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
 gguf_q8_0_iu8_wmma_prefill_f32_f32_t = _make_wrapper(
     "gguf_q8_0",
     "hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32_t",
@@ -1988,11 +2046,13 @@ _WRAPPERS = {
         "exact_prefill_tile8x4_bf16_bf16_out": gguf_q8_0_exact_prefill_tile8x4_bf16_bf16_out,
         "exact_prefill_tile16x4_bf16_bf16_out": gguf_q8_0_exact_prefill_tile16x4_bf16_bf16_out,
         "exact_prefill_tile4x16_bf16_bf16_out": gguf_q8_0_exact_prefill_tile4x16_bf16_bf16_out,
+        "selected_gemv_f32_f32_out": gguf_q8_0_selected_gemv_f32_f32_out,
         "selected_gemv_bf16_bf16_out": gguf_q8_0_selected_gemv_bf16_bf16_out,
         "selected_grouped_gemv_bf16_bf16_out": gguf_q8_0_selected_grouped_gemv_bf16_bf16_out,
         "selected_grouped_row4_gemv_bf16_bf16_out": gguf_q8_0_selected_grouped_row4_gemv_bf16_bf16_out,
         "selected_grouped_row4_bundle_gemv_bf16_bf16_out": gguf_q8_0_selected_grouped_row4_bundle_gemv_bf16_bf16_out,
         "selected_grouped_row4_register_gemv_bf16_bf16_out": gguf_q8_0_selected_grouped_row4_register_gemv_bf16_bf16_out,
+        "selected_pack8_gemv_f32_f32_out": gguf_q8_0_selected_pack8_gemv_f32_f32_out,
         "selected_pack8_gemv_bf16_bf16_out": gguf_q8_0_selected_pack8_gemv_bf16_bf16_out,
         "prefill_f32_f32_out": gguf_q8_0_prefill_f32_f32_out,
         "prefill_f32_fp16_out": gguf_q8_0_prefill_f32_fp16_out,

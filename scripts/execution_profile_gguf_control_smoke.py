@@ -350,6 +350,34 @@ def _write_fixture(
     return path
 
 
+def _write_capture_provenance(output_dir, *, source_before, source_after,
+                              model, builds, backend, target_arch, capture_paths):
+    # This receipt describes smoke inputs, not full observed control coverage.
+    captures = []
+    for path in capture_paths:
+        raw = path.read_bytes()
+        capture = json.loads(raw)
+        logits_path = (path.parent / capture["logits_path"]).resolve()
+        captures.append({"path": str(path.resolve()),
+                         "sha256": hashlib.sha256(raw).hexdigest(),
+                         "logits": {"path": str(logits_path),
+                                    "sha256": _sha256_file(logits_path)}})
+    receipt = {
+        "schema_version": 1, "kind": "execution_profile_capture_provenance",
+        "source": source_before, "source_after": source_after,
+        "source_changed_during_capture": source_before != source_after,
+        "model": model, "builds": builds,
+        "backend": backend, "target_arch": target_arch,
+        "entry_point": "Qwen35GGUFResidentSession",
+        "coverage": {"controls": "schedule_derived", "task_quality": "smoke_only",
+                     "full_profile_contract": "unknown"},
+        "captures": captures,
+    }
+    path = output_dir / "capture-provenance.json"
+    path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
 def _selected_ids(capture_path: Path) -> list[int]:
     return list(json.loads(capture_path.read_text(encoding="utf-8"))["selected_token_ids"])
 
@@ -597,6 +625,9 @@ def main() -> int:
         QWEN36_GGUF_QUANT,
     )
 
+    from audit.hipaudit.perflint.capture import source_identity, loaded_builds
+    from hipengine.benchmark.provenance import collect_model_identity
+    source_before = source_identity(REPO_ROOT)
     register_builtin_generators()
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -828,6 +859,15 @@ def main() -> int:
         scenario_id=args.scenario_id + ISOLATION_SCENARIO_SUFFIX,
         run_id=f"{args.run_id}-isolation",
         records=isolation_expected_records,
+    )
+    # Keep provenance outside the frozen numerical capture schema. These
+    # controls are schedule-derived; the receipt must not claim device coverage.
+    source_after = source_identity(REPO_ROOT)
+    capture_paths = (strict_capture, production_capture, repeat_capture, isolation_capture)
+    _write_capture_provenance(
+        output_dir, source_before=source_before, source_after=source_after,
+        model=collect_model_identity(args.model), builds=loaded_builds(),
+        backend=resolved_backend, target_arch=target_arch, capture_paths=capture_paths,
     )
     greedy_aligned = bool(
         _selected_ids(strict_capture) == _selected_ids(production_capture)

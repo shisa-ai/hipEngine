@@ -302,10 +302,26 @@ prefill tokens, `cache_host_bytes`, and `cache_provider_device_bytes`.
 MTP timing fields `specdec2_mtp2_prompt_prime_rows` and
 `specdec2_mtp2_prompt_reused_rows` distinguish draft work from restored state.
 
-After a session has been prepared, `/ready.dms.policy` reports the loaded
-window, target compression, prefill selection mode, decision source and compact
-storage. Non-streaming choice telemetry exposes `hipengine.diagnostics.dms`,
-including actual compression, live rows, device bytes and eviction counters.
+After a session has been prepared, `GET /ready` reports `dms.status: "prepared"`
+and `dms.policy` describes the selected compact route, loaded sidecar path,
+window, target compression, prefill/decision modes, storage and resolved scales.
+`"requested"` means DMS was selected but no prepared policy is available;
+`"disabled"` means it was not selected and no prepared policy is available.
+For compact INT8, the resolved scales are FP32 per token/head even if the server
+request used the default FP16 scale setting.
+
+`dms.active_stores` reports formats read from currently owned backend stores;
+it is empty when none exist. `dms.last_observed_store` preserves format metadata
+from the most recently released store, or is null before one has been observed.
+It is not a live allocation or a capacity measurement. Each observed format
+includes `device_payloads` to distinguish device-backed storage from a host-only
+backend. `kv_capacity` retains the server's requested storage/scale settings and
+labels them with `configuration_source: "server_request"`.
+`model.kv_capability` is capability provenance, not a live storage inventory;
+compact DMS uses `scope: "compact_dms_configuration"`, separate from dense
+approximate-KV evidence. Non-streaming choice telemetry exposes
+`hipengine.diagnostics.dms`, including actual compression, live rows, device
+bytes and eviction counters.
 Target compression is a policy setting, not a promise of achieved compression:
 the protected recent window and generated tokens affect the retained size.
 A local W256/2× sidecar is a different policy from a published W8192 sidecar;
@@ -469,6 +485,33 @@ authentication:
 export HIPENGINE_API_KEY=local-secret
 curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 ```
+
+### Hy4 Flash text inference
+
+The `hy_v4_flash` GGUF plugin runs text generation on `gfx1151` with the
+Q4_K routed experts resident in GPU-accessible memory. It reads Engram rows
+on demand from the original GGUF on SSD. Keep all shards together and pass
+the first shard or a directory containing just that model.
+
+```python
+from hipengine import LLM, SamplingParams
+
+llm = LLM(
+    "/models/gguf/nace-ai-Hy4-flash-Q4_K_M",
+    backend="hip_gfx1151",
+    max_sequence_length=4096,
+)
+try:
+    print(llm.generate("The capital of Japan is", SamplingParams(temperature=0, max_tokens=16))[0])
+finally:
+    llm.close()
+```
+
+This route processes one prompt at a time in chunks of up to 32 tokens, then
+decodes one token at a time. Both phases use FP32 latent KV. Engram offload does
+not offload the expert weights. Greedy output is not necessarily identical to
+llama.cpp: the two runtimes use different projection arithmetic. The
+implementation does not include speculative drafting, vision, or tool-call serving.
 
 ## Endpoints
 
@@ -1355,7 +1398,7 @@ change with ordinary traffic and with any kernel or variant selection. When
 several evidence rows describe the same physical cell, the cell takes the
 strongest authorization: an automatic-eligible row wins over an explicit-only
 row. See
-[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md#29-capability-admits-evidence-selects-and-promotes).
+[`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md#2-capability-admits-evidence-selects).
 
 ### Finish details
 
@@ -2085,6 +2128,11 @@ continuation-handle counts. It intentionally omits prompts, generated text,
 tool results, and raw
 request/response payloads.
 
+Readiness does not run a full-context capacity test:
+`context.capacity_verified_by_readiness` is false. Configured/effective context,
+a startup scratch probe, and a successful short request do not establish that a
+full-depth prompt plus its output allowance fits.
+
 If eager startup fails, the server does not stay up unready. The failed stage,
 exception type, generic message, and operator guidance are recorded in
 `startup.error` with a matching diagnostics entry and logged, and then startup
@@ -2222,11 +2270,18 @@ explicit unavailable reasons otherwise, and a compact capability snapshot
 including sampler/MTP compatibility, tokenizer-dependent tool/reasoning
 controls, and cache/session support. Normal result-validation artifacts record
 affected choice indexes and finish metadata, not generated assistant text.
+Chat streams rejected by final tool validation or the streaming/final-parser
+consistency check also include `result.generated_text_chunks`: the model text
+chunks received before reasoning splitting and XML-to-JSON translation. This
+preserves source boundaries for parser debugging; it does not execute tools or
+retry the request. Errors raised earlier during generation do not include these
+chunks.
 
 The default `--replay-redaction hash` replaces every string value in the request
-JSON and compact sampler/agentic-control payload with SHA-256 and length
-metadata. `--replay-redaction none` stores raw strings and should only be used
-in local, non-sensitive debugging sessions.
+JSON, compact sampler/agentic-control payload, and generated text chunks with
+SHA-256 and length metadata. `--replay-redaction none` stores raw strings and
+should only be used in local, non-sensitive debugging sessions. Exact parser
+replay requires `none`; hashes alone cannot recover the model's XML.
 
 ## Metrics and live-loop observability
 

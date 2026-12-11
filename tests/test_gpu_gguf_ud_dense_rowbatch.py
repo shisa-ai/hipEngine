@@ -93,8 +93,7 @@ def test_launch_rejects_unsupported_row_batches(row_batch, monkeypatch):
 
 
 @pytest.mark.parametrize('rows,expected', [(1, 1), (2, 2), (3, 4), (4, 4), (5, 8),
-                                           (6, 8), (7, 8), (8, 8), (9, 8),
-                                           (512, 8)])
+                                           (6, 8), (7, 8), (8, 8)])
 def test_default_slab_is_the_smallest_one_that_covers_the_prompt(rows, expected) -> None:
     """The default slab keeps the prompt's weight traffic to a single read.
 
@@ -109,7 +108,7 @@ def test_default_slab_is_the_smallest_one_that_covers_the_prompt(rows, expected)
 
 
 @pytest.mark.parametrize('rows,expected', [(1, 1), (2, 2), (3, 4), (4, 4), (7, 8),
-                                           (8, 8), (9, 8), (512, 8)])
+                                           (8, 8), (9, 4), (512, 4)])
 @pytest.mark.parametrize('stale_value', ('1', 'maybe'))
 def test_row_batch_ignores_retired_switch(
     rows, expected, stale_value, monkeypatch: pytest.MonkeyPatch

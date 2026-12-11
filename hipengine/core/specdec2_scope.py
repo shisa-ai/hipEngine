@@ -25,6 +25,9 @@ _target_verifier_active_slots: ContextVar[int] = ContextVar(
     "target_verifier_active_slots",
     default=0,
 )
+_single_native_verifier: ContextVar[bool] = ContextVar(
+    "single_native_verifier", default=False,
+)
 _q5_t16_physical_rowtile: ContextVar[bool] = ContextVar(
     "q5_t16_physical_rowtile",
     default=False,
@@ -93,6 +96,21 @@ def target_verifier_active_slots() -> int:
     """Return the live request count for the current packed target call."""
 
     return int(_target_verifier_active_slots.get())
+
+
+@contextlib.contextmanager
+def single_native_verifier_session(enabled: bool) -> Iterator[None]:
+    """Publish native single-request verification to backend launchers."""
+
+    token = _single_native_verifier.set(enabled)
+    try:
+        yield
+    finally:
+        _single_native_verifier.reset(token)
+
+
+def single_native_verifier_enabled() -> bool:
+    return _single_native_verifier.get()
 
 
 @contextlib.contextmanager
@@ -230,6 +248,8 @@ __all__ = [
     "q6_t16_physical_mixed_rowtiles_session",
     "q6_t16_physical_rowtile_enabled",
     "q6_t16_physical_rowtile_session",
+    "single_native_verifier_enabled",
+    "single_native_verifier_session",
     "target_verifier_active_slots",
     "target_verifier_active_slots_session",
 ]

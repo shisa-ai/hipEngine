@@ -127,6 +127,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
 from hipengine.kernels.hip_gfx1100.runtime.laguna_launch_batch import (
     register_laguna_launch_batch_kernels,
 )
+from hipengine.kernels.policy import tile_rows_admitted
 from hipengine.kernels.registry import (
     _KERNELS as _REGISTRY_KERNELS,
     KernelKey,
@@ -324,6 +325,9 @@ _wmma_prefill_weight_filter: ContextVar[
 _GEMV_DECODE_ENV = "HIPENGINE_GGUF_GEMV_DECODE"
 _gemv_decode_session_enabled: bool | None = None
 _native_batch_decode_session_enabled = False
+_long_verifier_scalar_pair_grid_scope: ContextVar[str | None] = ContextVar(
+    "gguf_long_verifier_scalar_pair_grid_scope", default=None
+)
 _target_verifier_rowtile_session_enabled: ContextVar[bool] = ContextVar(
     "gguf_target_verifier_rowtile_session_enabled",
     default=False,
@@ -381,6 +385,8 @@ class PrefillF16StagingWorkspace:
     ptr: int
     nbytes: int
     workspace_owner: object | None = None
+    cast_library: ctypes.CDLL | None = None
+    multiple_sequences: bool = False
 
     def __post_init__(self) -> None:
         if int(self.ptr) <= 0 or int(self.nbytes) <= 0:
@@ -399,8 +405,11 @@ def prefill_f16_staging_session(
     workspace_ptr: int = 0,
     workspace_nbytes: int = 0,
     workspace_owner: object | None = None,
+    cast_library: ctypes.CDLL | None = None,
+    enable_t16: bool = True,
+    multiple_sequences: bool = False,
 ) -> Iterator[None]:
-    """Enable F16 staging with one caller-owned bounded device workspace."""
+    """Bind bounded prefill scratch; T16 staging is independently scoped."""
 
     workspace = None
     if enabled and (int(workspace_ptr) or int(workspace_nbytes)):
@@ -408,14 +417,54 @@ def prefill_f16_staging_session(
             ptr=int(workspace_ptr),
             nbytes=int(workspace_nbytes),
             workspace_owner=workspace_owner,
+            cast_library=cast_library,
+            multiple_sequences=multiple_sequences,
         )
-    enabled_token = _prefill_f16_staging_session_enabled.set(bool(enabled))
+    enabled_token = _prefill_f16_staging_session_enabled.set(bool(enabled and enable_t16))
     workspace_token = _prefill_f16_staging_workspace.set(workspace)
     try:
         yield
     finally:
         _prefill_f16_staging_workspace.reset(workspace_token)
         _prefill_f16_staging_session_enabled.reset(enabled_token)
+
+
+def _t16_f16_staging_excluded(
+    backend: str | None,
+    *,
+    quant: str,
+    rows: int,
+    in_features: int,
+    out_features: int,
+) -> bool:
+    """True when the backend keeps this launch on its BF16 T16 owner.
+
+    A backend lists a quant here when the staged sibling measured slower than
+    the direct owner for a row band and projection shapes; the exclusion never
+    reaches a row count or shape it does not name. An unresolved backend and a
+    backend without a table exclude nothing.
+    """
+
+    try:
+        table = backend_package_capability(
+            backend, "GGUF_T16_F16_STAGING_EXCLUSIONS", {}
+        )
+    except ValueError:
+        return False
+    rule = table.get(quant) if isinstance(table, Mapping) else None
+    if not isinstance(rule, Mapping):
+        return False
+    shapes = {
+        (int(pair[0]), int(pair[1]))
+        for pair in rule.get("shapes", ())
+        if len(pair) == 2
+    }
+    return (
+        _PREFILL_F16_STAGING_MIN_ROWS
+        <= int(rows)
+        <= int(rule.get("max_rows", _PREFILL_F16_STAGING_MIN_ROWS))
+        and (int(in_features), int(out_features)) in shapes
+    )
 
 
 def prefill_f16_staging_enabled(default: bool = False) -> bool:
@@ -456,6 +505,44 @@ def _prefill_f16_stage_ptr(count: int) -> int:
     return int(workspace.ptr)
 
 
+def _iq_prefill_f16_staged_variant(
+    backend: str, layer: str, quant: str, variant: str,
+    rows: int, in_features: int, out_features: int,
+) -> str | None:
+    """Replace an admitted inline IQ owner only with bounded prefill scratch."""
+
+    if iq_dense_mmq_workspace() is None or not _prefill_f16_stage_ptr(rows * in_features):
+        return None
+    policy = backend_package_capability(backend, "GGUF_IQ_DENSE_PREFILL_POLICY", {})
+    entry = policy.get(quant) if isinstance(policy, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return None
+    cooperative = entry.get("cooperative")
+    inline = {entry.get("variant")} | (
+        {cooperative.get("variant")} if isinstance(cooperative, Mapping) else set()
+    )
+    if variant not in inline:
+        return None
+    tiles = backend_package_capability(backend, "GGUF_TILE256_PREFILL_MIN_ROWS", {})
+    min_rows = tiles.get(quant, {}).get((in_features, out_features))
+    if tile_rows_admitted(rows, 256, min_rows):
+        sibling = "dense_tile256_prefill_fp16_in_bf16_out"
+        if is_registered(KernelKey(backend, layer, quant, sibling)):
+            return sibling
+    if variant != entry.get("variant"):
+        return None
+    staging = entry.get("f16_staging")
+    if not isinstance(staging, Mapping):
+        return None
+    if not (
+        int(staging["min_rows"]) <= rows <= int(staging["max_rows"])
+        and (in_features, out_features) in staging["shapes"]
+    ):
+        return None
+    sibling = str(staging["variant"])
+    return sibling if is_registered(KernelKey(backend, layer, quant, sibling)) else None
+
+
 def _launch_prefill_f16_staged(
     fn,
     weight: GGUFDeviceWeight,
@@ -488,6 +575,13 @@ def _launch_prefill_f16_staged(
         quant=key.quant,
         variant=key.variant,
     )
+    workspace = prefill_f16_staging_workspace()
+    if (
+        workspace is not None
+        and workspace.multiple_sequences
+        and getattr(sibling, "requires_single_prefill_sequence", False)
+    ):
+        return False
     count = int(rows) * int(in_features)
     stage_ptr = _prefill_f16_stage_ptr(count)
     if stage_ptr <= 0:
@@ -501,7 +595,6 @@ def _launch_prefill_f16_staged(
     )
     stage_kwargs = dict(kwargs)
     stage_kwargs.pop("library", None)
-    workspace = prefill_f16_staging_workspace()
     owner_type = getattr(sibling, "workspace_owner_type", None)
     if (
         workspace is not None
@@ -2611,6 +2704,16 @@ def gguf_native_batch_decode_enabled() -> bool:
     """Return whether the current execution context owns native batch decode."""
 
     return _native_batch_decode_session_enabled
+
+
+@contextlib.contextmanager
+def long_verifier_scalar_pair_grid_session(layer_type: str | None) -> Iterator[None]:
+    """Allow backend-declared scalar pair grids in this verifier FFN."""
+    token = _long_verifier_scalar_pair_grid_scope.set(layer_type)
+    try:
+        yield
+    finally:
+        _long_verifier_scalar_pair_grid_scope.reset(token)
 
 
 @contextlib.contextmanager
@@ -5940,11 +6043,21 @@ def _launch_gguf_linear_impl(
         )
         _DISPATCH_RESOLVE_CACHE[cache_key] = cached
     abi, fn, dispatch_backend, layer, quant, variant = cached
+    iq_staged_variant = None
+    if (
+        abi == "raw"
+        and activation_dtype == GGUF_ACTIVATION_BF16
+        and output_dtype == GGUF_OUTPUT_BF16
+        and prefill_f16_staging_workspace() is not None
+    ):
+        iq_staged_variant = _iq_prefill_f16_staged_variant(
+            dispatch_backend, layer, quant, variant, rows, in_features, out_features,
+        )
     _record_gguf_linear_dispatch(
         backend=dispatch_backend,
         layer=layer,
         quant=quant,
-        variant=variant,
+        variant=iq_staged_variant or variant,
         abi=abi,
         rows=rows,
         in_features=in_features,
@@ -6034,6 +6147,13 @@ def _launch_gguf_linear_impl(
         and abi == "t16"
         and quant in _PREFILL_F16_STAGING_QUANTS
         and variant == _PREFILL_F16_STAGING_SOURCE_VARIANT
+        and not _t16_f16_staging_excluded(
+            resolved_backend,
+            quant=quant,
+            rows=int(rows),
+            in_features=int(in_features),
+            out_features=int(out_features),
+        )
         and _PREFILL_F16_STAGING_MIN_ROWS <= int(rows)
         <= PREFILL_F16_STAGING_MAX_ROWS
         and activation_dtype == GGUF_ACTIVATION_BF16
@@ -6054,6 +6174,24 @@ def _launch_gguf_linear_impl(
             runtime=runtime,
         ):
             return
+    if iq_staged_variant is not None:
+        from hipengine.kernels.hip_gfx1100.convert.cast import bf16_to_fp16
+
+        workspace = prefill_f16_staging_workspace()
+        key = KernelKey(dispatch_backend, layer, quant, iq_staged_variant)
+        sibling = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+        stage_ptr = int(workspace.ptr)
+        _invalidate_wide_f16_pair()
+        bf16_to_fp16(
+            x_ptr, stage_ptr, rows * in_features, stream=stream, runtime=runtime,
+            library=workspace.cast_library,
+        )
+        _LAUNCH_ABI[abi](
+            sibling, weight, stage_ptr, out_ptr, rows, in_features, out_features,
+            {"stream": stream, "runtime": runtime,
+             "library": _variant_scoped_library(libraries, key, fallback_keys=())},
+        )
+        return
     if abi == "raw" and _launch_dense_wide_f16_staged(
         fn,
         weight,
@@ -6243,15 +6381,26 @@ _Q5_T16_DENSE_DUAL_SILU_ROW_VARIANTS = (
 _Q5_T16_DENSE_DUAL_SILU_MIN_TILE_ROWS = 32
 
 
-def _q5_t16_dense_pair_silu_variant(rows: int) -> str | None:
+def _q5_t16_dense_pair_silu_variant(
+    rows: int,
+    *,
+    backend: str | None = None,
+    in_features: int = 0,
+    out_features: int = 0,
+) -> str | None:
     """Row-qualified Q5T16 gate/up dual fused-SiLU owner, if any.
 
-    Returns ``None`` below one full row tile, so a verifier-row call keeps the
-    two-singles path (see ``_Q5_T16_DENSE_DUAL_SILU_MIN_TILE_ROWS``).
+    Below one full row tile, keep the two-singles verifier path.
     """
 
     if int(rows) < _Q5_T16_DENSE_DUAL_SILU_MIN_TILE_ROWS:
         return None
+    if backend is not None:
+        row_band = backend_package_capability(
+            backend, "GGUF_Q5_T16_DENSE_DUAL_SILU_ROW256_BANDS", {}
+        ).get((in_features, out_features))
+        if row_band is not None and row_band[0] <= rows <= row_band[1]:
+            return "dense_dual_wmma_prefill_bf16_bf16_out"
     for min_rows, variant in _Q5_T16_DENSE_DUAL_SILU_ROW_VARIANTS:
         if rows >= min_rows:
             return variant
@@ -8217,13 +8366,20 @@ def _resolve_gguf_linear_pair_silu_plan(
         rows=rows,
     )
     if rows != 1:
-        if (
+        pair_quants = (dispatch_a.key.quant, dispatch_b.key.quant)
+        grid_scope = _long_verifier_scalar_pair_grid_scope.get()
+        scalar_pair_grid = grid_scope is not None and (
+            (*pair_quants, rows, in_features, out_features)
+            in backend_package_capability(
+                resolved_backend, "GGUF_LONG_VERIFIER_SCALAR_PAIR_GRID_SHAPES", {}
+            ).get(grid_scope, ())
+        )
+        if scalar_pair_grid or (
             _native_batch_decode_session_enabled
-            and {dispatch_a.key.quant, dispatch_b.key.quant}
-            == {"gguf_iq4_xs", "gguf_q4_k_t16_v1"}
+            and set(pair_quants) == {"gguf_iq4_xs", "gguf_q4_k_t16_v1"}
         ):
-            # Mixed verifier rows share one launch but retain scalar projection
-            # reductions and BF16 rounding before SiLU.
+            # Share a launch across verifier rows without changing the scalar
+            # fused activation arithmetic.
             with native_batch_decode_session(False):
                 scalar_plan = _resolve_gguf_linear_pair_silu_plan(
                     weight_a, weight_b, rows=1,
@@ -8312,7 +8468,12 @@ def _resolve_gguf_linear_pair_silu_plan(
                     library_key="gguf_iq4_xs",
                 )
         q5_pair_variant = (
-            _q5_t16_dense_pair_silu_variant(int(rows))
+            _q5_t16_dense_pair_silu_variant(
+                int(rows),
+                backend=resolved_backend,
+                in_features=in_features,
+                out_features=out_features,
+            )
             if dense_pair_quant == "gguf_q5_k_t16_v1"
             else None
         )
@@ -8860,8 +9021,9 @@ def _resolve_gguf_linear_pair_silu_plan(
     # the E6 closeout IQ4_NL gate routes on - and gate-first order
     # matches the C geometry: side A = A_KIND=2 (the NL single's
     # split-K verbatim), side B = B_KIND=4 (the same body mirrored
-    # into side B, staging only). Bit-exact with local32 + local32 +
-    # silu_mul. rows != 1 declines unchanged.
+    # into side B, staging only). The scalar fused arithmetic can differ from
+    # separate projections plus SiLU; qualified verifier grids use this same
+    # plan so they do not change the scalar result.
     iq4nl_nl_pair = KernelKey(
         resolved_backend,
         "linear_pair_silu",
@@ -9248,6 +9410,88 @@ def _execute_gguf_linear_pair_silu_plan(
     return True
 
 
+def _launch_tile256_pair_silu(
+    weight_a: GGUFDeviceWeight,
+    weight_b: GGUFDeviceWeight,
+    x_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    backend: str | None,
+    stream: int,
+    runtime,
+) -> bool:
+    """Run a bulk-prefill gate/up pair through the backend's 256-tile owner.
+
+    T16 and raw-IQ operands may be mixed. Each side keeps the admission its
+    single projection has: FP16 staging for T16, an open dense-IQ prefill
+    session without a strict slot pin for raw IQ.
+    """
+
+    workspace = prefill_f16_staging_workspace()
+    if workspace is None:
+        return False
+    resolved_backend = _weight_backend(weight_a, backend=backend)
+    min_rows = backend_package_capability(
+        resolved_backend, "GGUF_TILE256_PREFILL_PAIR_MIN_ROWS", {}
+    ).get((int(in_features), int(out_features)))
+    stage_ptr = _prefill_f16_stage_ptr(int(rows) * int(in_features))
+    if not tile_rows_admitted(int(rows), 256, min_rows) or stage_ptr <= 0:
+        return False
+    operands = []
+    for weight in (weight_a, weight_b):
+        spec = getattr(weight, "spec", None)
+        if weight.has_allocation("tiles"):
+            admitted = prefill_f16_staging_enabled()
+            operand = weight.allocation("tiles").tensor.ptr
+        elif weight.has_allocation("raw"):
+            admitted = (
+                iq_dense_mmq_workspace() is not None
+                and getattr(spec, "slot_path", None) not in iq_dense_mmq_strict_slots()
+            )
+            operand = weight.allocation("raw").tensor.ptr
+        else:
+            return False
+        if not admitted:
+            return False
+        operands.append(operand)
+    key = KernelKey(
+        resolved_backend,
+        "linear_pair_silu",
+        f"{weight_a.spec.quant_key}+{weight_b.spec.quant_key}",
+        "dense_tile256_prefill_fp16_in_bf16_out",
+    )
+    if not is_registered(key):
+        return False
+    from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_cast_bf16_to_f16
+
+    fn = resolve(
+        backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant
+    )
+    _invalidate_wide_f16_pair()
+    gguf_cast_bf16_to_f16(
+        x_ptr,
+        stage_ptr,
+        int(rows) * int(in_features),
+        stream=stream,
+        runtime=runtime,
+    )
+    fn(
+        stage_ptr,
+        operands[0],
+        operands[1],
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        stream=stream,
+        runtime=runtime,
+    )
+    return True
+
+
 def launch_gguf_linear_pair_silu(
     weight_a: GGUFDeviceWeight,
     weight_b: GGUFDeviceWeight,
@@ -9273,6 +9517,19 @@ def launch_gguf_linear_pair_silu(
 ) -> bool:
     """Launch a registered gate/up pair plus SiLU, or return False."""
 
+    if _launch_tile256_pair_silu(
+        weight_a,
+        weight_b,
+        x_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        backend=backend,
+        stream=stream,
+        runtime=runtime,
+    ):
+        return True
     plan = _resolve_gguf_linear_pair_silu_plan(
         weight_a,
         weight_b,
@@ -12855,6 +13112,26 @@ def _iq_dense_prefill_dispatch(
         return dispatch
     if not admitted:
         return dispatch
+    # A backend may select another geometry for a row band and projection
+    # shapes while keeping its base W4A16 owner everywhere else.
+    for band_name in ("cooperative", "low_rows"):
+        band = entry.get(band_name)
+        if isinstance(band, Mapping):
+            try:
+                use_band = (
+                    int(band["min_rows"]) <= int(rows) <= int(band["max_rows"])
+                    and (int(in_features), int(out_features)) in band["shapes"]
+                )
+                band_variant = str(band["variant"])
+            except (KeyError, TypeError, ValueError):
+                use_band = False
+            if use_band:
+                key = KernelKey(
+                    dispatch.key.backend, dispatch.key.layer, dispatch.key.quant,
+                    band_variant,
+                )
+                if is_registered(key):
+                    return GGUFLinearDispatch(key, dispatch.abi)
     if variant == _IQ_DENSE_INTEGER_MMQ_VARIANT and not iq_dense_mmq_has_workspace():
         return dispatch
     key = KernelKey(
@@ -13437,6 +13714,7 @@ __all__ = [
     "prefill_f16_staging_session",
     "prefill_f16_staging_workspace",
     "q6_integer_mmq_for",
+    "long_verifier_scalar_pair_grid_session",
     "target_verifier_rowtile_session",
     "target_verifier_production_q4_rowtile_session",
     "TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ENV",

@@ -352,6 +352,11 @@ _VARIANTS = {
     "dense_wide64x128_residual_w_f32_f32_out": (
         "hipengine_gguf_q8_0_dense_wide64x128_residual_w_f32_f32_out"
     ),
+    # The other single-product form: the weight high by the activation
+    # residual. Diagnostic only; no profile selects it.
+    "dense_wide64x128_residual_x_f32_f32_out": (
+        "hipengine_gguf_q8_0_dense_wide64x128_residual_x_f32_f32_out"
+    ),
     "dense_wide256_bf16in_f32_f32_out": (
         "hipengine_gguf_q8_0_dense_wide256_bf16in_f32_f32_out"
     ),

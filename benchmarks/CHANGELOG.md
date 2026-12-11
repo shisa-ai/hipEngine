@@ -1,5 +1,383 @@
 - **2026-12-04** — Inkling 2 Mini `UD-Q4_K_M` on `epyc` / Radeon Pro W7900: fusing NVFP4 gate/up and SITU increased single-stream production decode from 38.24 to 39.92 tok/s (+4.4%) after 575 prompt tokens, with identical greedy output and a passing production quality gate. [Matched A/B](results/2026-12-04-w7900-inkling2-mini-nvfp4-situ.json).
 
+- **2026-11-28** — Staging each wide dense projection's inputs once raised Hy4 prefill from 112–114 to 120–123 tok/s on the ZBook p512 suite. The matched speed ratio rose 7.3%; all 680 teacher-forced rows were bit-identical to the previous build. [Both runs and GPU timings](results/2026-11-28-gfx1151-hy4-staged-dense.json).
+
+- **2026-11-28** — With grouped experts, 512-row Hy4 prefill chunks raised throughput from 105–110 to 112–114 tok/s on the ZBook p512 suite. The speed ratio against llama.cpp rose from 0.437 to 0.460 on both runs; peak GTT use rose by 0.64 GiB. [Timings and accuracy](results/2026-11-28-gfx1151-hy4-chunk512-p512.json).
+
+- **2026-11-28** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: all five workloads refreshed on `5efbe96f9`. Against `7dffc1f3e`, 4,096-token plain prefill rose from **439.55 to 473.42 input tok/s (+7.7%)** and 1,290-token budget-three whole-request throughput from **6.405 to 6.654 output tok/s (+3.9%)**; short plain and budget-three rows are unchanged within drift (11.743 and 20.726 output tok/s). [Per-visit rates and comparisons](results/2026-11-28-gfx1151-qwen38-ud-same-build-scoreboard.json).
+
+- **2026-11-28** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: the clustered gated delta-net recurrence on prefill chunks of at least 256 rows raises 4,096-token prefill from **461.93 to 473.77 input tok/s (+2.51% versus the faster control)** and 1,290-token budget-three prefill from **377.54 to 385.76 tok/s (+2.16%)**. Short prompts keep the previous route and identical output; one 4,096-token output changed at a known near tie. [Gates and bracket](results/2026-11-28-gfx1151-qwen38-ud-gdn-cluster8.json).
+
+- **2026-11-25** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: removing the gfx1151 strict pin on the layer-0 Q3_K projection raises 4,096-token prefill from **443.06 to 463.61 input tok/s (+4.64% versus the faster control)** and 1,290-token budget-three prefill from **365.60 to 378.90 tok/s (+3.64%)**. All 18 outputs at 4,096 tokens match; the unpinned route passes the 512-token teacher-forced gate at mean KL 1.88e-4 and 1169/1170 top-1. [Gate and bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin.json).
+
+- **2026-11-25** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: refreshed all five workloads on `7dffc1f3e`. Short plain/budget-three HTTP throughput was **11.772/20.771 output tok/s** (17/18 exact output matches); at 1,290 tokens it was **5.591/6.405** (18/18). Plain 4,096-token prefill was **439.55 input tok/s**. No new speedup attributed to the epilogue. [Per-visit rates and comparisons](results/2026-11-25-gfx1151-qwen38-ud-same-build-scoreboard.json).
+
+- **2026-11-25** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: keep the strict Q3_K pin and compact GDN default. Compensated Q3_K still missed the historical KL limits despite improved FP64 agreement. Cluster8 matched strict top-1 on 594/594 forced rows, but its exact segmented fallback raised median 173/245-token packed prefill from 1.067 to 2.292 s. No default change. [Diagnostic results](results/2026-11-25-gfx1151-qwen38-ud-q3-gdn-qualification.json).
+
+- **2026-11-25** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: the exact four-row Q5_K epilogue cuts traced K6144/N5120 projection time from **99.62 to 98.29 ms (−1.33%)** over 748 dispatches versus the faster control trace. All 18 suite outputs and draft counts match; no end-to-end speedup claimed. [Protocol and results](results/2026-11-25-gfx1151-qwen38-ud-q5-verifier-epilogue.json).
+
+- **2026-11-24** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 256-row prompt chunks raised hipEngine prefill from 40.02 to 43.55 tok/s (−8.1% prefill time) at 512 input tokens, with decode unchanged at 13.55 tok/s and all 33 greedy ids identical. The constant also caps the dense tiled leaf at one row count, so the wider chunk and the tiled kernel arrive together; with the cap left at 32, widths above it fell back to the per-row leaf and took about 37 s against 12.6 s. [256-row diagnostic](results/2026-11-24-gfx1151-hy4-chunk256-p512.json)
+
+- **2026-11-24** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the device-resident forward raised hipEngine prefill to 39.50–40.38 tok/s and decode to 13.12–13.68 tok/s at 512 input tokens (+52.2% and +101.2% versus the prior session, geomeans). Decode exceeded pinned ROCm llama.cpp on all 12 requests; llama.cpp leads prefill by 6.10×. All 12 greedy continuations match llama.cpp. [Same-file comparison](results/2026-11-24-gfx1151-hy4-device-resident-p512.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: GPU-resident chunked prefill attention raised hipEngine prefill to 26.12–26.35 tok/s and decode to 6.69–6.78 tok/s at 512 input tokens (+20.0% and +1.6% versus the prior session, geomeans). Nine of twelve hipEngine requests reproduce the llama.cpp greedy continuations; the mixed-language prompt diverges at token index 17 on all three repeats (fp32 reduction-order change in the attention path). Pinned ROCm llama.cpp now leads by 9.31× prefill and 1.59× decode. [Same-file comparison](results/2026-11-23-gfx1151-hy4-gpu-attention-p512.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: after the eight-row output change, hipEngine measured 21.81–21.91 prefill tok/s and 6.60–6.63 decode tok/s at 512 input tokens (+2.05% and −0.67% versus the prior session). Pinned ROCm llama.cpp led by 11.33× and 1.69×, respectively. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-23-gfx1151-hy4-rows8-same-file-p512.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default eight-row attention output tile raised prefill throughput by 2.62% and lowered request latency by 1.63% versus four rows at 65 and 545 input tokens in an isolated run. All 16 requests matched full logits and greedy tokens; decode dispatch was unchanged. [Production comparison](results/2026-11-23-gfx1151-hy4-dense-rows8-production.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: eight-row attention output tiles raised prefill throughput by 2.47% and lowered request latency by 1.52% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-23-gfx1151-hy4-dense-rows8-ab.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: eight-row Q8_0 tiles raised attention output replay throughput by 32.98% versus four rows. All 16 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-rows8-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: naturally aligned 16-bit Q8_0 scale loads reduced attention output replay throughput by 0.99%. All 16 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-aligned-scale-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: compile-time input widths of 8,192 and 16,384 reduced attention output replay throughput by 4.93%. All 16 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-fixed-width-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: applying 16-column tiles only to the smaller attention gate left request latency flat across 65- and 545-token inputs. All 16 requests matched full logits and greedy tokens. The eight-column tile remains the default. [Public comparison](results/2026-11-23-gfx1151-hy4-dense-cols16-gate-ab.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 16-column tiles raised 3,072-to-8,192 attention gate throughput by 10.64% but reduced attention output throughput by 2.94% versus eight-column tiles. All 32 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-dense-cols16-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token trace, attention output and gate projections accounted for 65.4% of dense Q8_0 GPU kernel time (1.26 s and 1.08 s). The trace matched the saved greedy continuation and previous dispatch counts. [Projection breakdown](results/2026-11-23-gfx1151-hy4-dense-role-trace.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the Haswell OpenBLAS kernel reduced host attention replay throughput by 22.3% versus the automatically selected SkylakeX kernel, losing all 48 pairs. The runtime configuration is unchanged. [Operator replay](results/2026-11-23-gfx1151-hy4-openblas-core-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a feature-major attention key cache reduced replay throughput by 23.0% across 24 prompt chunks, including incremental key writes. Production keeps row-major keys. [Operator replay](results/2026-11-23-gfx1151-hy4-feature-major-keys-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: score multiplication and scaling took 2.57 s and value multiplication took 1.47 s in a 512-token prefill, together 88.8% of attributed host attention time. The split and control matched greedy tokens, call counts, and transfer totals. [Host attention breakdown](results/2026-11-23-gfx1151-hy4-attention-stages.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a fixed activation stride for down projections left request latency flat at 65 and 545 input tokens, with three wins across eight pairs. All 16 requests matched full logits and greedy tokens. Runtime strides remain the default. [Public comparison](results/2026-11-23-gfx1151-hy4-fixedstride-down-ab.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a compile-time activation stride sped up expert down projections by 1.75% and slowed gate/up by 1.21% versus the runtime stride. All 36 outputs matched bit for bit; production is unchanged. [Operator replay](results/2026-11-23-gfx1151-hy4-routebranch-stride-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one- and six-block unrolling reduced specialized Q4_K expert projection throughput by 4.99–5.98% and 3.26–3.69%, respectively, versus two-block unrolling. All 36 outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-routebranch-unroll-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token profile, paired Q4_K kernel time fell from 7.21 s to 6.23 s across the same 1,968 launches. Copy calls and requested bytes were unchanged. Both profiling runs matched the saved greedy continuation. [Host and ROCm profiles](results/2026-11-23-gfx1151-hy4-paired-routebranch-profile.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 21.37–21.44 prefill tok/s and 6.65–6.66 decode tok/s. Pinned ROCm llama.cpp led by 11.57× in prefill and 1.66× in decode. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-same-file-p512.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default specialized paired Q4_K expert loops raised prefill throughput by 6.15% and reduced request latency by 3.85% at 65 and 545 input tokens versus the prior kernel. All 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-production.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: separate loops for single and paired expert routes raised prefill throughput by 6.09% and reduced request latency by 3.79% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-23-gfx1151-hy4-paired-routebranch-ab.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: specializing the paired Q4_K kernel for routes with and without a partner increased projection throughput by 26.15% for gate/up and 23.87% for down, including staging and readback. All 36 replay outputs matched bit for bit. [Operator replay](results/2026-11-23-gfx1151-hy4-paired-routebranch-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the GPU-resident query repeat raised stage throughput by 13.91%, but 65-token requests took 0.43% longer and 545-token requests took 0.17% less time. All 16 requests matched full logits and greedy tokens. The host-staged path stays the default. [Independent repeat](results/2026-11-23-gfx1151-hy4-resident-query-repeat.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: GPU-resident query projections raised stage throughput by 17.16% in public generation, but end-to-end latency fell only 0.15% overall and improved in four of eight pairs at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. Production dispatch is unchanged. [Public comparison](results/2026-11-23-gfx1151-hy4-resident-query-ab.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the intermediate query projection on the GPU raised stage throughput by 16.37% across 24 exact prefill operand sets. Each chain used two copies instead of four; this was not a request-throughput test. [Operator replay](results/2026-11-23-gfx1151-hy4-resident-query-screen.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a 512-token prefill on the default path requested 15,154 host/device copies (17.05 GiB), down from 15,826 (18.17 GiB). The 672 removed readbacks account for the entire difference; both profiles matched the saved greedy continuation. [Host and ROCm profiles](results/2026-11-23-gfx1151-hy4-resident-output-profile.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 19.85–20.04 prefill tok/s and 6.61–6.63 decode tok/s. Pinned ROCm llama.cpp had 12.38× the prefill throughput and 1.66× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-23-gfx1151-hy4-resident-output-same-file-p512.json).
+
+- **2026-11-23** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default GPU-resident attention output increased prefill throughput by 2.96% and lowered request latency by 1.75% versus the host fallback at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-23-gfx1151-hy4-attn-output-resident-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping attention values on the GPU raised prefill throughput by 2.92% and lowered request latency by 1.79% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-attn-output-resident-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the attention value projection on device through gating and output projection raised stage throughput by 6.41% across 24 exact prefill operand sets. The chain requested three copies instead of four. [Operator replay](results/2026-11-22-gfx1151-hy4-attn-output-resident-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one 512-token prefill requested 18.17 GiB in 15,826 blocking copy calls. Four projection stages accounted for 69.34% of requested bytes. Both profiling runs matched the saved greedy continuation. [Copy attribution](results/2026-11-22-gfx1151-hy4-copy-roles.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 20.21–20.30 prefill tok/s and 6.65–6.68 decode tok/s. Pinned ROCm llama.cpp had 12.23× the prefill throughput and 1.67× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default four-token Q8_0 head tiles raised prefill throughput by 0.54% and lowered request latency by 0.44% across 65- and 545-token inputs. All 16 requests matched full logits and greedy tokens. Singleton decode keeps the paired kernel. [Production comparison](results/2026-11-22-gfx1151-hy4-head-fourrows-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a fresh four-token head-tiling comparison raised prefill throughput by 0.69% and reduced request latency by 0.59% at 545 input tokens. The short code prompt regression did not repeat; all 16 requests matched full logits and greedy tokens. [Independent repeat](results/2026-11-22-gfx1151-hy4-head-fourrows-repeat.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-token Q8_0 head tiles raised prefill throughput by 0.59% and reduced request latency by 0.47% at 545 input tokens, winning all four pairs on both measures. At 65 tokens only two of four pairs improved. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-head-fourrows-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-token Q8_0 attention-head tiles raised projection throughput by 7.88% versus two-token tiles, including transfers. All 36 projections from 545-token prompts matched bit for bit and ran faster; no request speedup measured. [Operator replay](results/2026-11-22-gfx1151-hy4-head-fourrows-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: one-buffer RMS normalization reduced prefill normalization time by 0.54%, but prefill throughput fell by 1.03% and request latency rose by 0.31% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens; production is unchanged. [Normalization comparison](results/2026-11-22-gfx1151-hy4-rms-buffer-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 16-token chunks reduced prefill throughput by 5.10% and increased request latency by 3.25% versus 32-token chunks at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. Production keeps 32-token chunks. [Chunk-width comparison](results/2026-11-22-gfx1151-hy4-prefill-width16.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default six-block unrolling raised decode throughput by 0.77% and reduced request latency by 0.29% at 65 and 545 input tokens. All eight pairs improved on both measures, and all 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-22-gfx1151-hy4-decode-fixed-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: full six-block unrolling raised decode throughput by 0.68% at 65 and 545 input tokens, winning all eight decode pairs. Total request latency fell 0.09% overall. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-decode-fixed-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: full six-block unrolling raised expert decode kernel throughput by 9.73–9.87% across projection roles, or 2.96–5.54% including launch and readback without tracing. All 36 outputs matched. [Operator replay](results/2026-11-22-gfx1151-hy4-decode-fixed-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: workgroup-shared activation staging reduced paired expert projection throughput by 31.17% for gate/up and 29.67% for down, including staging and readback. All 36 outputs matched. Production keeps direct loads. [Operator replay](results/2026-11-22-gfx1151-hy4-paired-activation-lds-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 19.72–20.12 prefill tok/s and 6.59–6.60 decode tok/s. Pinned ROCm llama.cpp had 12.42× the prefill throughput and 1.69× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-22-gfx1151-hy4-paired-prefill-same-file-p512.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the default once-per-wave paired Q4_K header base raised prefill throughput by 0.17% and lowered request latency by 0.16% overall at 321 and 577 input tokens. All 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: calculating the paired Q4_K header base once per wave raised prefill throughput by 0.55% and lowered request latency by 0.50% at 321 and 577 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-paired-header-base-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: computing the paired Q4_K header base once per wave raised projection throughput, including staging and readback, by 1.04% for gate/up and 0.76% for down. All 36 outputs matched bit for bit. [Operator replay](results/2026-11-22-gfx1151-hy4-paired-header-base-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default paired Q4_K lane-shift reductions raised prefill throughput by 2.18% and lowered request latency by 2.01% at 321 and 577 input tokens. All eight pairs improved on both measures; all 16 requests matched full logits and greedy tokens. [Production comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: paired Q4_K lane-shift reductions raised prefill throughput by 2.11% and lowered request latency by 1.94% at 321 and 577 input tokens. All eight timing pairs improved on both measures. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-paired-dpp-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: lane-shift reductions in the paired Q4_K expert replay raised throughput by 2.93% for gate/up and 2.76% for down, including staging and readback. All 36 outputs matched bit for bit. [Operator replay](results/2026-11-22-gfx1151-hy4-paired-dpp-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in the 512-token production prefill trace, paired Q4_K experts accounted for 7.57 s, dense Q8_0 for 3.42 s, and device copies for 0.67 s. The separate host profile measured 5.13 s in attention. Both profiles matched the saved greedy continuation. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-scalar-decode-profile.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 19.52–19.64 prefill tok/s and 6.56–6.57 decode tok/s. Pinned ROCm llama.cpp had 12.67× the prefill throughput and 1.67× the decode throughput. All 24 greedy continuations matched. [Same-file comparison](results/2026-11-22-gfx1151-hy4-scalar-decode-same-file-p512.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default scalar Q4_K decode headers raised decode throughput by 2.03% and lowered request latency by 0.71% versus aligned vector loads at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens; a default trace verified decode dispatch. [Production comparison](results/2026-11-22-gfx1151-hy4-decode-uniform-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: scalar Q4_K headers raised public decode throughput by 1.63% and lowered request latency by 0.55% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens. [Public comparison](results/2026-11-22-gfx1151-hy4-decode-uniform-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: scalar Q4_K headers raised single-route decode kernel throughput by 30.69–30.87%, or 14.54–16.55% including launch and readback without tracing. All 36 outputs matched the aligned vector kernel. [Operator replay](results/2026-11-22-gfx1151-hy4-decode-uniform-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine reached 19.72–19.87 prefill tok/s and 6.48–6.49 decode tok/s. Pinned ROCm llama.cpp led by 12.48× in prefill and 1.70× in decode. All 24 requests matched saved greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-uniform-header-same-file-p512.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default wave-uniform paired expert headers raised prefill throughput by 5.71% and reduced request latency by 5.13% at 321 and 577 input tokens. All 16 requests matched full logits and greedy tokens; the default trace confirmed scalar-header dispatch. [Production comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: wave-uniform paired expert headers raised prefill throughput by 5.64% and lowered request latency by 5.07% at 321 and 577 input tokens. All eight timing pairs improved, with exact logits and greedy tokens in all 16 requests. [Public comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: wave-uniform header addressing raised staged paired gate/up throughput by 8.68% and down throughput by 7.42% without tracing. All 36 outputs matched; the compiler emitted scalar header loads. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-uniform-header-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, partial expert selection took 0.23 s in the host profile. The separate ROCm trace recorded 8.22 s in paired expert kernels and 3.39 s in checked dense Q8_0. Both runs matched the saved greedy continuation. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-partial-router-profile.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default partial expert selection raised prefill throughput by 1.21% and reduced latency by 1.14% at 321 and 577 input tokens. It won all eight pairs, with exact routes, logits, and greedy tokens in all 16 requests. [Production comparison](results/2026-11-22-gfx1151-hy4-partial-router-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: partial expert selection raised prefill throughput by 1.04% and reduced latency by 0.98% at 321 and 577 input tokens. It won all eight pairs, with exact routes, logits, and greedy tokens in all 16 requests. [Public request comparison](results/2026-11-22-gfx1151-hy4-partial-router-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: partial expert selection ran 6.30× as fast as scalar full sorting and 4.20× as fast as batched full sorting, with exact expert order and weight bits in all 18 batches. [Router replay](results/2026-11-22-gfx1151-hy4-partial-router-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at 512 input tokens, hipEngine measured 17.90–18.19 prefill tok/s and 6.45–6.46 decode tok/s after the aligned-header change. Pinned ROCm llama.cpp led by 13.74× in prefill and 1.73× in decode. All 24 requests matched the saved greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-decode-aligned-same-file-p512.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: default aligned Q4_K decode headers raised decode throughput by 0.78% and reduced request latency by 0.57% at 65 and 545 input tokens. All 16 requests matched full logits and greedy tokens; a default request trace verified decode-only dispatch. [Production comparison](results/2026-11-22-gfx1151-hy4-decode-header-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: aligned Q4_K headers improved public decode throughput by 0.43% at 65 and 545 input tokens, winning seven of eight pairs. Total latency fell 0.09%; all 16 requests matched full logits and greedy tokens. [Public request comparison](results/2026-11-22-gfx1151-hy4-decode-header-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: aligned headers raised single-route decode expert kernel throughput by 5.17–5.31% by role, and by 0.59–3.06% including launch and readback without tracing. All 36 outputs matched. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-decode-header-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked down-projection offsets improved prefill by 0.15% and reduced request latency by 0.11% at 321 and 577 input tokens. All 16 requests matched exactly, but the Japanese prompt was sensitive to run order. Production is unchanged. [Public request comparison](results/2026-11-22-gfx1151-hy4-expert-offset32-down-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked 32-bit offsets improved staged paired down-projection throughput by 0.88% without tracing and 1.18% with tracing; gate/up was flat without tracing. All 36 outputs matched bit for bit. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-expert-offset32-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: dense Q8_0 kernel time fell from 4.11 s to 3.34 s in separate 512-token traces, with the same 6,944 launches. Paired experts still accounted for 8.09 s. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-checked-profile.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512-token same-file comparison: hipEngine prefill rose from 17.46–17.78 to 17.93–18.12 tok/s (+2.34% across sessions). Pinned ROCm llama.cpp led by 13.72× in prefill and 1.70× in decode. All 24 requests matched greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-checked-same-file-p512.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: registered checked dense Q8_0 dispatch improved prefill by 3.32% and reduced request latency by 3.10% at 321 and 577 input tokens. All 16 requests matched logits and greedy tokens. [Production comparison and default trace](results/2026-11-22-gfx1151-hy4-dense-q8-checked-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked full-row Q8_0 improved prefill by 3.41% and reduced request latency by 3.15% at 321 and 577 input tokens. All 16 requests matched logits and greedy tokens. [Public request comparison](results/2026-11-22-gfx1151-hy4-dense-q8-checked-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: checked full-row addressing raised staged dense Q8_0 throughput by 23.12% across 48 bit-identical projections. Eight-row tiling reduced throughput by 10.78%. [Operator comparison](results/2026-11-22-gfx1151-hy4-dense-q8-pipeline-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in a 512-token prefill trace, HIP copy calls occupied 15.93 s, including 13.80 s overlapping kernels and 0.66 s overlapping only transfers. Paired-expert kernel time fell from 8.51 s to 8.10 s in separate traces with identical dispatch counts. [Timeline attribution](results/2026-11-22-gfx1151-hy4-post-unroll-profile.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512-token same-file comparison: hipEngine prefill rose from 17.24–17.60 to 17.46–17.78 tok/s (+1.05% across sessions), with decode essentially unchanged (−0.04%). Pinned ROCm llama.cpp led by 14.07× in prefill and 1.72× in decode. All 24 requests matched greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-unroll-same-file-p512.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the registered two-block Q4_K unroll improved prefill throughput by 1.68% and reduced request latency by 1.60% at 321 and 577 input tokens. All 32 requests matched logits and greedy tokens. [Production comparison and default trace](results/2026-11-22-gfx1151-hy4-expert-unroll-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: two-block expert unrolling raised prefill throughput by 1.60% and lowered request latency by 1.49% at 321 and 577 input tokens. All 32 requests matched logits and greedy tokens. [Public request comparison](results/2026-11-22-gfx1151-hy4-expert-unroll-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: unrolling two Q4_K blocks at a time improved staged paired-expert throughput by 2.31% for gate/up and 1.99% for down. Full unrolling slowed both projections. All 36 operand sets matched bit for bit. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-expert-unroll-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the registered shift-based row index raised prefill throughput by 0.92% and reduced request latency by 0.53% across 65- and 545-token inputs. All 16 requests matched logits and greedy tokens. [Production comparison and default dispatch trace](results/2026-11-22-gfx1151-hy4-expert-row-shift-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: shift-based row indexing improved prefill throughput and reduced request latency by 0.33% across 321- and 577-token held-out cases. All 32 requests matched saved logits and greedy tokens. [Held-out request comparison](results/2026-11-22-gfx1151-hy4-expert-row-shift-heldout.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: shift-based row indexing improved prefill by 0.67% and reduced request latency by 0.27% at 65 and 545 input tokens, with exact logits in all 16 requests. The 545-token result varied with run order; production still uses division. [Request comparison](results/2026-11-22-gfx1151-hy4-expert-row-shift-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: shift-based row indexing raised staged paired-expert projection throughput by 1.44% for gate/up and 0.35% for down, with 36 bit-identical outputs. [Operator comparison and trace](results/2026-11-22-gfx1151-hy4-expert-row-shift-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: paired Q4_K prefill kernel time in separate 512-token traces fell from 8.95 s to 8.51 s with the same 1,968 launches. The prefill copy count stayed at 13,665. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-header-profile.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512-token same-file comparison: hipEngine prefill rose from 16.18–16.84 to 17.24–17.60 tok/s (+5.16%) and decode from 6.36–6.43 to 6.42–6.44 tok/s (+0.76%) across sessions. Pinned ROCm llama.cpp led by 14.18× in prefill and 1.72× in decode. All 24 requests matched greedy tokens. [Same-file comparison](results/2026-11-22-gfx1151-hy4-aligned-same-file-p512.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the registered aligned Q4_K kernel raised prefill throughput by 2.09% at 65 tokens and 5.03% at 545 tokens. All 16 requests matched logits and greedy tokens. Default dispatch and SSD Engram tests passed. [Production comparison](results/2026-11-22-gfx1151-hy4-expert-header-production.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: aligned Q4_K header reads raised prefill throughput by 3.08% at 65 tokens and 5.54% at 545 tokens. All eight timing pairs improved prefill and request latency; all 16 requests matched logits and greedy tokens. [Public-generation diagnostic](results/2026-11-22-gfx1151-hy4-expert-header-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: aligned Q4_K header reads raised staged paired-expert projection throughput by 7.06% for gate/up and 6.23% for down. All 36 operand sets matched bit for bit. [Operator comparison and dispatch trace](results/2026-11-22-gfx1151-hy4-expert-header-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: with BLAS thread caps unset, four-worker stable and wrapped attention reduced prefill throughput by 1.80% at 321 tokens and 5.40% at 577 tokens. All 16 requests matched logits and greedy tokens within the run. Production stays serial. [Paired comparison](results/2026-11-22-gfx1151-hy4-combined-mla-uncapped-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-worker stable and wrapped attention raised prefill throughput by 3.14% at 321 tokens and 4.04% at 577 tokens with single-threaded BLAS. All 16 requests matched saved logits and greedy tokens. [Paired comparison](results/2026-11-22-gfx1151-hy4-combined-mla-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four workers ran wrapped-window attention at 2.10× serial throughput inside 577-token requests with single-threaded BLAS, but prefill and total request time were essentially unchanged. All 16 requests matched logits. [Paired comparison](results/2026-11-22-gfx1151-hy4-wrapped-mla-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four workers ran wrapped-window host attention at 2.58× serial throughput with single-threaded BLAS, including cache copies and synchronization. All 12 output chunks and final cache states matched. [Operator comparison](results/2026-11-22-gfx1151-hy4-wrapped-mla-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a persistent contiguous attention-value plane matched all 24 captured chunks but ran at 0.956× strided throughput including incremental writes. [Operator comparison](results/2026-11-22-gfx1151-hy4-persistent-latent-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the route-map scan ran at 1.46× the original construction rate and matched all 16 requests, but prefill throughput fell 0.30% and request latency rose 0.19%. [Paired comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a group-start scan matched 18 captured expert route maps and saved a median 4.60 μs per map. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-pair-map-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: restricting the inference thread to four cores sharing L3 changed prefill throughput by +0.35% overall, with mixed short-prompt results. All 16 requests matched logits; production leaves scheduling unchanged. [Paired comparison](results/2026-11-22-gfx1151-hy4-caller-affinity.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 98.2–99.5% of the native activation arm's extra host attention time on the 545-token code prompt was accounted for by calling-thread CPU time. All four requests matched logits. [Timing and clock samples](results/2026-11-22-gfx1151-hy4-native-activation-clock.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: native activation saved 2.41 s per 545-token prefill, but the profiled prefill took 0.71–0.79 s longer. Host attention accounted for the largest measured increase. All eight requests matched logits. [Paired profile](results/2026-11-22-gfx1151-hy4-native-activation-profile.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: native CPU activation ran 5.66× as fast inside generation and matched all 16 requests, but prefill throughput fell 0.42% and request latency rose 0.52%. [Paired comparison](results/2026-11-22-gfx1151-hy4-native-activation-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: native CPU pointwise fusion with NumPy exponential ran expert activation at 5.84× the existing operator throughput, with bitwise parity on 18 operand sets. [Operator comparison](results/2026-11-22-gfx1151-hy4-native-activation-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusing the prefill residual buffer matched all 16 requests but cut prefill throughput by 2.38% and raised request latency by 1.61%. [Paired comparison](results/2026-11-22-gfx1151-hy4-prefill-residual.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 64-token prefill chunks lost all eight pairs against 32-token chunks, reducing prefill throughput by 2.59% with exact logits. [Paired comparison](results/2026-11-22-gfx1151-hy4-prefill-width64.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: two tiled launch orders for paired experts matched all 36 outputs but slowed gate/up by 2.09–2.85% and down by 1.41–3.32%. Production keeps column-first order. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-grid.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 64-thread paired expert workgroups changed gate/up and down throughput by +0.35% and −0.42%, respectively; 256 threads slowed both. All 36 outputs matched; the default stays at 128 threads. [Operator comparison](results/2026-11-22-gfx1151-hy4-expert-workgroup.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the registered single-launch gate/up candidate removed 82–697 launches per prompt and matched all 16 requests bit for bit, but prefill throughput fell 0.22%. Production keeps separate launches. [Paired comparison](results/2026-11-22-gfx1151-hy4-dual-pairrows.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: implicit single-token head indexing removed 84 uploads per decode step and improved decode throughput by 1.33% in the 65-token follow-up. All 40 requests across both runs matched the prior logits and greedy tokens. [Paired timings and trace](results/2026-11-22-gfx1151-hy4-singleton-heads.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: both divergent task pairs finished within 1,536 tokens and reproduced their original prefixes. Both code answers had an incorrect test expectation; both Japanese explanations misstated attention cost. [Extended task comparison](results/2026-11-22-gfx1151-hy4-rocblas-value-extended-tasks.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: value-only rocBLAS matched all five completed greedy chat responses; 13 other pairs hit the 384-token cap in both arms, including two differing prefixes. Host attention remains the default. [Task comparison](results/2026-11-22-gfx1151-hy4-rocblas-value-tasks.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the 0.02656-nat rocBLAS outlier kept all five leading tokens and finite live cache state, but top-token probability fell from 98.83% to 94.49%. [Focused replay](results/2026-11-22-gfx1151-hy4-rocblas-value-outlier.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: value-only rocBLAS matched all 557 top tokens in a broader replay. One row reached 0.02656 nats KL divergence and requires review; the default is unchanged. [Category replay](results/2026-11-22-gfx1151-hy4-rocblas-value-categories.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: value-only rocBLAS matched all 171 top tokens on fixed continuations, with a maximum KL divergence of 0.000929 nats. Sparse key membership changed in 30 of 540 selections. [Numerical pilot](results/2026-11-22-gfx1151-hy4-rocblas-value-numerics.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: value-only rocBLAS raised 545-token prefill throughput by 1.33% and reduced request latency by 1.21%. Greedy tokens matched, but logits differed on the longer prompts. [Public A/B](results/2026-11-22-gfx1151-hy4-rocblas-value-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: moving only the attention value multiplication to rocBLAS reached 1.13× and 1.20× host operator throughput at offsets 224 and 480, including transfers. Maximum absolute output difference was 3.58e-6. [Operator screen](results/2026-11-22-gfx1151-hy4-rocblas-value-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: packing latent attention values once per chunk preserved all 24 outputs bit for bit but ran at 0.962× strided throughput including the copy. [Operator screen](results/2026-11-22-gfx1151-hy4-packed-latent-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: prefill expert route reuse removed 82–697 uploads per request and matched logits and greedy tokens in all 16 requests, but reduced prefill throughput by 0.18%. Prefill stays unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-prefill-route-reuse-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: after activation scratch reuse, a 512-token trace attributed 8.95 s to paired Q4_K expert kernels. A separate host profile measured 5.67 s for attention and 2.75 s for expert activation. [Phase attribution](results/2026-11-22-gfx1151-hy4-post-activation-profile.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: request-local rotary tables preserved exact logits and greedy tokens in 16 requests at 65 and 545 prompt tokens, but did not reduce whole-request latency (+0.09%). Default unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-rope-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: overlapping the host router with the GPU routed-input projection reduced prefill throughput by 0.73% across four 65- and 545-token cases. All 16 requests matched logits and greedy tokens; the default is unchanged. [Public A/B](results/2026-11-22-gfx1151-hy4-router-overlap-ab.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: serial activation tiling cut reusable scratch from 9.75 to 3.28 MiB with exact outputs but ran at 0.996× current activation throughput. [Operator screen](results/2026-11-22-gfx1151-hy4-tiled-activation-screen.json).
+
+- **2026-11-22** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four CPU workers sped up expert activation by 2.28× but reduced prefill throughput by 1.07% across four 65- and 545-token cases. All 16 requests matched logits and greedy tokens; serial stays the default. [Public A/B](results/2026-11-22-gfx1151-hy4-threaded-activation-ab.json).
+
+- **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: the default 256-row fused Q5 gate/up tile raises 4K HTTP prefill from **347.92 to 358.81 input tok/s (+3.13% versus the faster control)**. All 30 timed responses match the reference, and the ordinary-server trace confirms dispatch. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-dual-prefill.json).
+
+- **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: two-column IQ4_XS tiles for two four-row verifier shapes raise short budget-three HTTP throughput from **20.072 to 20.131 output tok/s (+0.29% versus the faster control)**, with unchanged greedy IDs and draft accounting. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-col2-verifier.json).
+
+- **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: the default shared-row IQ4_XS/Q4_K gate/up kernel raises short budget-three HTTP throughput from **18.24 to 20.06 output tok/s (+10.0% versus the faster control)**. Outputs and draft accounting match the controls, and the ordinary-server trace confirms dispatch. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-mixed-pair-verifier.json).
+
+- **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: the default paired-column Q5 loader raises 4K prefill from **333.57 to 347.61 tok/s (+4.21%)** and cuts 32-output HTTP time from 14.92 to 14.42 s (−3.35%) versus the faster control. All 90 greedy responses match, and the ordinary-server trace confirms dispatch. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-paired-prefill.json).
+
+- **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: four-column IQ4_XS gate/up tiles cut 512/128 and 2,049/128 plain HTTP wall time from **12.197 to 12.130 s (−0.54%)** and **17.528 to 17.455 s (−0.42%)**, respectively, in a bracketed launcher substitution. The ordinary server selects the same tile and preserves greedy output; short B3 throughput stays within the controls in the bracket. [Results and dispatch check](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-scalar-pair.json).
+
+- **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: four-wave Q5 load changes raise short budget-three HTTP throughput from **17.96 to 18.19 output tok/s (+1.27% versus the faster control)** with identical generated IDs and draft accounting across the 18-prompt bracket. Greedy output also matches plain decode on both padded suites. [Bracketed diagnostic](results/2026-11-22-gfx1151-qwen38-ud-q5-verifier-loads.json).
+
+- **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: staging FP16 activations before cooperative IQ4_XS projections raises 4K prefill from **328.90–329.19 to 335.66 tok/s (+1.96% versus the faster control)** and cuts 32-output HTTP wall time from 15.10–15.11 to 14.86 s. Greedy IDs match in the fixed-shape and 1,290-token suite comparisons. [Bracketed diagnostic](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-f16-staging.json).
+
+- **2026-11-22** — Qwen3.8-27B `UD-Q4_K_M` on the Radeon 8060S desktop: cooperative IQ4_NL, IQ3_S, and Q3_K prefill raises 4K prompt processing from **317.55–317.69 to 335.35 tok/s (+5.56% versus the faster control)** and cuts 32-output HTTP wall time from 15.56 to 14.88 s. Both decode modes preserve their respective parent outputs; neither revision resolves the shared 32-output B3 mismatch against plain decode. [Bracketed diagnostic](results/2026-11-22-gfx1151-qwen38-ud-cooperative-iq-tail.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four CPU workers ran the 32-token expert activation at 1.70× serial throughput with bitwise parity on all 18 samples. [Operator screen](results/2026-11-21-gfx1151-hy4-threaded-activation-screen.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: rocBLAS attention reached 0.42340 maximum KL divergence against a 0.05 limit on a 2,061-token boundary trajectory. All 171 top tokens matched, but the host default stays. [Numerical check](results/2026-11-21-gfx1151-hy4-rocblas-mla-numerics.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: rocBLAS attention improved prefill throughput by 4.58% at 545 prompt tokens. Greedy tokens matched, but logits differed on both longer prompts. [Public A/B](results/2026-11-21-gfx1151-hy4-rocblas-mla-ab.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: FP32 rocBLAS ran latent attention at 2.84× and 3.69× host throughput at prompt offsets 224 and 480, including transfers and host softmax. At offset zero it ran at 0.78×. [Operator screen](results/2026-11-21-gfx1151-hy4-rocblas-mla-screen.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: hipEngine advanced from 14.82–14.90 to 16.18–16.84 prefill tok/s on four 512-token prompts. ROCm llama.cpp still led by 14.90× in prefill and 1.75× in decode; all 24 measured greedy continuations matched. [Same-file comparison](results/2026-11-21-gfx1151-hy4-activation-same-file-p512.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: request-local activation scratch raised prefill throughput by 10.19% and reduced request latency by 6.04% across four 65- and 545-token cases. All 16 requests matched logits and greedy tokens. [Public A/B](results/2026-11-21-gfx1151-hy4-expert-activation-ab.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusable buffers with `np.where` ran the 32-token CPU expert activation at 1.108× reference throughput, with bitwise parity on all 18 samples. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-activation-screen.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: a 512-token production trace attributed 8.80 s to Q4_K expert projections; a separate host profile attributed 5.20 s to attention and 4.20 s to sigmoid. [Trace and host profile](results/2026-11-21-gfx1151-hy4-current-phase-profile.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: batched expert selection changed prefill throughput by +1.76% at 65 prompt tokens and −0.41% at 545. All 16 requests matched logits and greedy IDs; default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-expert-selection-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: production expert route reuse improved decode throughput by 0.55% across four 65- and 545-token cases and saved 1,312 uploads per request. All 16 requests matched logits and greedy IDs. [Production A/B](results/2026-11-21-gfx1151-hy4-expert-route-reuse-production.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusing expert route uploads during decode increased throughput by 0.55% across four 65- and 545-token cases. All 16 requests matched logits and greedy IDs. [Public A/B](results/2026-11-21-gfx1151-hy4-expert-route-reuse-ab.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reusing the expert route map saved one upload and sped up the routed projection chain by 5.20% at one token and 0.57% at 32 tokens, with identical outputs. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-route-reuse-screen.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: production decode-only feed-forward grouping improved decode throughput by 0.75% across four 65- and 545-token cases, with identical logits and greedy IDs. Prefill uses the previous schedule. [Production A/B](results/2026-11-21-gfx1151-hy4-ffn-input-decode-production.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: decode-only feed-forward grouping improved decode throughput by 1.13% at 65 and 545 input tokens, matching prefill and decode logits in all 16 requests. [Decode-only A/B](results/2026-11-21-gfx1151-hy4-ffn-input-decode-ab.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: production feed-forward grouping reduced 65-token prefill throughput by 3.43% and raised 545-token prefill throughput by 0.27%. All 16 requests matched logits and greedy IDs; default unchanged. [Production A/B](results/2026-11-21-gfx1151-hy4-ffn-input-production-ab.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: three-projection feed-forward staging ran at 1.22× throughput at width one and 1.11× at width 32, with bit-identical outputs. [Projection-stage screen](results/2026-11-21-gfx1151-hy4-ffn-input-group-stage.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: three-projection feed-forward grouping raised 577-token prefill throughput by 4.30% on held-out prompts, with mixed results at 129 and 321 tokens. All 24 requests matched logits and greedy IDs. [Held-out A/B](results/2026-11-21-gfx1151-hy4-ffn-input-group-heldout.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: grouping routed-down and shared-expert gate/up raised prefill throughput by 4.56% at 513 tokens but reduced it by 0.99% at 129 tokens. All 16 requests matched logits and greedy IDs; default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-ffn-input-group-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: at prompt offset 480, four-worker attention ran at 0.74× serial throughput with uncapped BLAS versus 2.81× with one BLAS thread. Outputs were bit-identical within each setting. [BLAS screen](results/2026-11-21-gfx1151-hy4-threaded-mla-blas.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-worker host attention raised prefill throughput by 2.31% and reduced request latency by 2.21% at 289 and 545 input tokens with single-threaded BLAS. All 24 requests matched logits and greedy IDs; default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-threaded-mla-ab-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: four-worker host attention was 2.28× and 2.68× as fast as serial attention at prompt offsets 224 and 480, respectively, with identical outputs; the opening chunk was slower. [Operator screen](results/2026-11-21-gfx1151-hy4-threaded-mla-screen.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: compact tiled gate/up prefill exceeded the 0.05 maximum KL limit on 8 of 151 teacher-forced rows (maximum 0.574). FP32 remains the default. [Numerical pilot](results/2026-11-21-gfx1151-hy4-expert-tiled-numerics.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: compact tiled gate/up raised prefill throughput by 14.79% and reduced request latency by 12.37% at 129 and 513 input tokens. One of four greedy continuations differed. Default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-expert-tiled-ab-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: compact tiled Q4_K improved gate/up stage throughput by 17.45% at width 32 (18/18 wins); maximum activated-output relative L2 error was 2.03%. Default unchanged. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-tiled-mmq-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the three-plane tiled attention Q-B path changed prefill throughput by −0.32% and increased request time by 0.34% at 129 and 513 input tokens. Greedy IDs matched. Default unchanged. [Public A/B](results/2026-11-21-gfx1151-hy4-qb-mmq-ab-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: three-plane tiled Q8_0 raised attention Q-B stage throughput by 10.07% at width 32 (12/12 wins). All 384 projection argmaxes matched FP32. Default unchanged. [Dense operator screen](results/2026-11-21-gfx1151-hy4-dense-q8-mmq-diagnostic.json).
+
+- **2026-11-21** — In separate Hy4 Flash Q4_K_M traces on `zbook` / Radeon 8060S at a 32-token chunk width, hipEngine prefill recorded 13,665 host/device copies versus 485 in ROCm llama.cpp; Q4_K projection dispatches took 8.79 s versus 2.90 s. Nine greedy output IDs matched. [Phase traces](results/2026-11-21-gfx1151-hy4-llama-phase-profile.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: reducing ROCm llama.cpp's batch and microbatch widths from 512 to 32 lowered 512-token prefill from 247.43 to 76.24 tok/s (−69.19%), still 5.13× hipEngine at the same chunk width. Both widths matched greedy output IDs; width 128 diverged on two prompts. [Width sweep](results/2026-11-21-gfx1151-hy4-llama-width-sweep.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the Q8_1 integer-dot gate/up candidate lost all 18 prefill-stage comparisons at 64 and 128 threads. The faster variant achieved 0.786× the FP32 stage throughput. Default unchanged. [Operator screen](results/2026-11-21-gfx1151-hy4-expert-dp4a-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M at 512 input tokens on `zbook` / Radeon 8060S: hipEngine measured 14.82–14.90 prefill and 6.26–6.28 decode tok/s after router threading and attention-head pairing. ROCm llama.cpp measured 244.20–250.05 and 11.01–11.25 tok/s. Greedy output IDs matched in all 24 requests. [Same-file comparison and trace](results/2026-11-21-gfx1151-hy4-head-pairrows-same-file-p512.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: pairing Q8_0 attention-head projections raised prefill throughput by 1.81% and reduced request latency by 1.15% across four 129- and 513-token cases. Decode used the same kernel and measured 0.58% slower; full logits and greedy IDs matched. [Projection and request timings](results/2026-11-21-gfx1151-hy4-head-pairrows-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: threading the multi-token router improved prefill throughput by 2.43% and reduced request latency by 1.57% across four 129- and 513-token cases. Decode was unchanged in code and measured 0.07% slower. All 16 requests matched full-logit hashes and greedy IDs. [Paired timings](results/2026-11-21-gfx1151-hy4-threaded-router-diagnostic.json).
+
+- **2026-11-21** — The Hy4 Flash Q4_K_M GPU expert decode candidate exceeded the maximum KL limit on `zbook` / Radeon 8060S (0.15149 versus 0.05). Sparse key order changed in 14 of 336 decode selections; membership was unchanged. Host activation remains the default. [Expanded numerical check](results/2026-11-21-gfx1151-hy4-resident-decode-numerics.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the expert chain on the GPU only during decode improved decode by 4.95% at 129 and 513 input tokens. Prefill logits and all greedy IDs matched; long-context sparse decode selections differed. Default unchanged. [Timings and numerical pilot](results/2026-11-21-gfx1151-hy4-resident-decode-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the expert chain on the GPU improved decode by 3.83% but slowed prefill by 1.56% across four 65- and 129-token cases. Greedy IDs matched; full logits differed. Default unchanged. [Timing and numerical pilot](results/2026-11-21-gfx1151-hy4-resident-experts-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: batching host attention scores did not improve any of four 129- or 513-token prefill cases (−0.36% geometric mean). Full-logit hashes and greedy IDs matched; the default is unchanged. [Paired timings](results/2026-11-21-gfx1151-hy4-bulk-scores-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: in-place host attention preserved exact logits but did not improve public throughput across four 129- and 257-token cases (−0.02% prefill, −0.10% decode). Default unchanged. [Host profile and paired timings](results/2026-11-21-gfx1151-hy4-host-mla-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S at 512 input tokens: hipEngine measured 14.04–14.32 prefill and 6.26–6.28 decode tok/s versus ROCm llama.cpp at 243.94–249.57 and 10.88–11.14 tok/s. All greedy IDs matched in 24 measured requests. [Same-file comparison and phase trace](results/2026-11-21-gfx1151-hy4-pairrows-same-file-p512.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: sharing Q4_K expert weights between prompt routes improved prefill by 14.6% at 65 and 129 tokens, from 11.86–14.13 to 14.02–15.82 tok/s. All full-logit hashes and greedy IDs matched; the decode kernel is unchanged. [Paired timings](results/2026-11-21-gfx1151-hy4-expert-pairrows-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: sharing attention and feed-forward input staging improved decode by 3.2% at 65 and 129 input tokens. Prefill changed by +0.4% with mixed per-case results; all full-logit hashes and greedy IDs matched. [Paired timings](results/2026-11-21-gfx1151-hy4-dense-group-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: keeping the expert reduction and routed up projection on device sped up the stage by 1.28× at one token and 1.11× at 32 tokens. End-to-end throughput changed by +0.60% prefill and +0.47% decode, with mixed per-case results and exact logits. [Stage and request timings](results/2026-11-21-gfx1151-hy4-routed-tail-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: sharing routed gate/up transfers raised prefill by 2.7% and decode by 3.3% across four 65- and 129-token cases, with identical full-logit hashes and greedy IDs. [Paired transfer results](results/2026-11-21-gfx1151-hy4-selected-pair-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S at 512 prompt tokens: hipEngine's wave-per-column default measured 12.23–13.59 prefill and 5.82–5.89 decode tok/s versus ROCm llama.cpp's 238.22–243.29 and 10.69–10.91 tok/s. Greedy IDs matched across four prompts and three repeats. [Same-file comparison](results/2026-11-21-gfx1151-hy4-wavecol-same-file-p512.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: the experimental BLAS router failed its long-context numerical gate (maximum KL 0.146 vs. a 0.05 limit). All 557 top tokens matched; the shipping router is unchanged. [Numerical evidence](results/2026-11-21-gfx1151-hy4-router-blas-numerics.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: experimental BLAS router improved prefill by 6.25% and decode by 0.47% at 257 inputs across four prompts. Greedy IDs matched and each arm repeated exactly, but full logits differed across arms. Default unchanged. [Paired diagnostic](results/2026-11-21-gfx1151-hy4-router-blas-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: wave-per-column Q4_K expert projections improved prefill by 84.7% and decode by 49.1% (geometric means at 65 and 129 inputs). All 16 measurements matched full logits and greedy IDs within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-q4-wavecol-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S, 512 input tokens: the hipEngine pack8 route measured 6.40–6.57 prefill and 3.76–3.79 decode tok/s versus ROCm llama.cpp at 235.37–241.63 and 10.80–10.88 tok/s. Greedy outputs matched on all four prompts and three repeats. [Same-file diagnostic](results/2026-11-21-gfx1151-hy4-same-file-p512-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: selected head and expert tiling increased prefill throughput by 16.9–17.4% and decode by 0.3–7.7% at 65 and 129 input tokens, with identical logits and greedy IDs across all 16 rows within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-selected-pack8-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: tiled dense Q8_0 projections increased prefill by 31.9–32.7% and decode by 10.0–10.9% at 65 and 129 input tokens. All 16 rows matched full logits and greedy IDs within their cases. [Paired results and trace](results/2026-11-21-gfx1151-hy4-dense-q8-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: 32-token chunks increased prefill throughput by 22.1–24.6% versus grouped serial prefill at 65 and 257 input tokens. All 16 measurements matched full logits and greedy IDs within their cases. [Paired results](results/2026-11-21-gfx1151-hy4-chunk-prefill-diagnostic.json).
+
+- **2026-11-21** — Hy4 Flash Q4_K_M on `zbook` / Radeon 8060S: grouping FP32 head and expert projections improved short-context decode by 14.7–17.3% across two balanced, bit-identical public A/B cases. The original engine trailed llama.cpp in a separate same-file screen; no cross-engine win claimed. [Diagnostic results](results/2026-11-21-gfx1151-hy4-selected-f32-diagnostic.json).
+
+- **2026-11-21** — Qwen3.8-27B `UD-Q4_K_M` on `gfx1151` / Radeon 8060S desktop: shared-weight Q5T16 prefill raises 4K prompt processing from **300.00–300.07 to 317.04 tok/s (+5.66% vs the faster control)** and reduces 4K/128-output HTTP wall from 24.49–24.50 to 23.77 s. Post-prefill decode and greedy IDs are unchanged within the measured comparison. [Bracketed diagnostic](results/2026-11-21-gfx1151-qwen38-ud-shared-q5-prefill.json).
+
+- **2026-11-21** — Qwen3.8-27B `UD-Q4_K_M` on `gfx1151` / Radeon 8060S desktop: cooperative IQ4_XS prefill improves 4K prompt processing from **238.44–238.46 to 299.78 tok/s (+25.7%)** and 4K/128-output HTTP wall from 28.02–28.04 to 24.50 s. Post-prefill decode and greedy IDs are unchanged on the tested shapes. [Bracketed diagnostic](results/2026-11-21-gfx1151-qwen38-ud-cooperative-prefill-diagnostic.json).
+
 - **2026-11-20** — On `epyc` / W7900, scheduling the two row pairs for the same compact Q4 weight tile next to each other increased four-request Qwen3.8-27B-Q4_K_M median aggregate HTTP throughput from 54.32 to 57.04 output tokens/s (+5.01%, 512 inputs and 128 outputs per request). All 120 measured outputs matched the strict reference; the separate default-route run passed at 56.64 tokens/s. [Commands and results](results/2026-11-20-w7900-r0387-adjacent-pairs.json).
 
 - **2026-11-20** — Qwen3.8-27B-Q4_K_M on `epyc` / W7900, four packed requests (512 inputs, 128 outputs each): paired gate/up tiles increased median aggregate HTTP throughput from 45.59 to 54.32 output tokens/s (+19.16%) against the corrected single-row tiles. All 120 measured outputs matched the strict reference in each arm. [Matched diagnostic and default-route checks](results/2026-11-20-w7900-r0523-pair2.json).

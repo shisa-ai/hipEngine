@@ -1899,6 +1899,7 @@ class Qwen35GGUFMTP2Adapter:
                 row = self.owner._row(request_id)
                 target = row.lease.session
                 target._last_target_hidden_ptr = int(state.root_hidden_buffer.ptr)
+                target._last_target_hidden_normalized = True
                 self._states[request_id] = state
                 row.mtp2_prompt_streaming = True
                 row.mtp2_prompt_prime_rows = int(getattr(
@@ -3061,11 +3062,19 @@ class Qwen35GGUFMTP2Adapter:
             target = row.lease.session
             root_token = int(row.slot.generated_ids[-1])
             root_position = int(target.position)
-            state.provider.executor.advance_state_only(
+            executor = state.provider.executor
+            hidden_size = int(executor.hidden_size)
+            seed_rows, _repair_hidden = self._cycle_hidden_tensors(
+                target.runtime,
+                hidden_size=hidden_size,
+            )
+            executor.advance_state_only(
                 rid,
                 root_token,
                 root_position,
-                target.last_target_hidden,
+                self._stage_target_seed(
+                    target, seed_rows, 0, hidden_size=hidden_size
+                ),
             )
             row.mtp2_k0_catchups += 1
 
@@ -3153,6 +3162,49 @@ class Qwen35GGUFMTP2Adapter:
         ):
             raise RuntimeError("GGUF MTP2 cycle hidden workspace is incomplete")
         return self._cycle_proposal_hidden, self._cycle_repair_hidden
+
+    @staticmethod
+    def _stage_target_seed(
+        target: Any,
+        seed_rows: Tensor,
+        index: int,
+        *,
+        hidden_size: int,
+    ) -> Tensor:
+        """Copy one target row into cycle-owned storage, output-normalized.
+
+        The NextN block consumes output-normalized target hidden rows, at the
+        prompt and at every decode root. The verifier overwrites the session's
+        own row with the committed one, so a consumer that still needs the root
+        seed after verification must read this copy.
+        """
+
+        row_nbytes = int(hidden_size) * DType.BF16.itemsize
+        seed_ptr = int(seed_rows.ptr) + int(index) * row_nbytes
+        source = target.last_target_hidden
+        if bool(getattr(target, "_last_target_hidden_normalized", False)):
+            target.runtime.memcpy(
+                seed_ptr,
+                source.ptr,
+                row_nbytes,
+                HipMemcpyKind.DEVICE_TO_DEVICE,
+            )
+        else:
+            gguf_rmsnorm_bf16_f32_weight(
+                source.ptr,
+                target.runner.weights.root("output_norm").allocation().tensor.ptr,
+                seed_ptr,
+                rows=1,
+                hidden_size=int(hidden_size),
+                eps=target.runner.weights.config.rms_norm_eps,
+                runtime=target.runtime,
+            )
+        return Tensor.from_handle(
+            seed_ptr,
+            (1, int(hidden_size)),
+            DType.BF16,
+            Device("hip", 0),
+        )
 
     def _close_cycle_workspace(self) -> None:
         workspace = getattr(self, "_cycle_workspace", None)
@@ -3398,7 +3450,7 @@ class Qwen35GGUFMTP2Adapter:
         )
         journal: SpeculativeStateJournal | None = None
         try:
-            row_nbytes = hidden_size * DType.BF16.itemsize
+            seeds: list[Tensor] = []
             for index, target in enumerate(targets):
                 self.owner._flush_row_owner(rows[index])
                 if int(target.position) != int(slots[index].seq_position):
@@ -3407,11 +3459,10 @@ class Qwen35GGUFMTP2Adapter:
                         f"request={ids[index]} target={int(target.position)} "
                         f"slot={int(slots[index].seq_position)}"
                     )
-                target.runtime.memcpy(
-                    hidden_batch.ptr + index * row_nbytes,
-                    target.last_target_hidden.ptr,
-                    row_nbytes,
-                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                seeds.append(
+                    self._stage_target_seed(
+                        target, hidden_batch, index, hidden_size=hidden_size
+                    )
                 )
             context = MtpProposalContext(
                 request_ids=ids,
@@ -3527,7 +3578,7 @@ class Qwen35GGUFMTP2Adapter:
                     request_ids=(request_id,),
                     root_tokens=(int(context.root_tokens[index]),),
                     root_positions=(int(context.root_positions[index]),),
-                    target_hidden=targets[index].last_target_hidden,
+                    target_hidden=seeds[index],
                 )
                 state.proposal_device = device_proposal
                 state.proposal_device_batch = device_draft
@@ -6075,6 +6126,32 @@ class Qwen35GGUFMTP2Adapter:
                     hidden,
                 )
 
+    @staticmethod
+    def _keep_proposal_prefix(
+        executor: Any,
+        checkpoint: Any,
+        context: MtpProposalContext,
+        accepted: int,
+    ) -> bool:
+        """Publish the accepted prefix of a proposal by moving its cursor.
+
+        The proposal already wrote the root and accepted-candidate K/V cells
+        from the tokens and hidden rows a replay would use. Only a provider
+        that also owns recurrent state has to restore and replay.
+        """
+
+        if getattr(checkpoint, "state_pairs", None) != ():
+            return False
+        last_position = int(context.root_positions[0]) + int(accepted)
+        executor.restore_request_checkpoint(
+            replace(
+                checkpoint,
+                position=last_position,
+                context_length=last_position + 1,
+            )
+        )
+        return True
+
     def _repair_provider_state_device(
         self,
         state: _MTP2RequestState,
@@ -6093,6 +6170,10 @@ class Qwen35GGUFMTP2Adapter:
         if accepted < 0 or accepted > int(proposal.budget):
             raise ValueError("accepted_count is outside the device proposal")
         executor = state.provider.executor
+        if accepted < int(proposal.budget) and self._keep_proposal_prefix(
+            executor, checkpoint, context, accepted
+        ):
+            return
         if accepted < int(proposal.budget):
             executor.restore_request_checkpoint(checkpoint)
             executor.advance_state_only(
@@ -6148,6 +6229,8 @@ class Qwen35GGUFMTP2Adapter:
                 state.request_id,
                 accepted_count=accepted,
             )
+            return
+        if self._keep_proposal_prefix(executor, checkpoint, context, accepted):
             return
         executor.restore_request_checkpoint(checkpoint)
         executor.advance_state_only(
@@ -6520,6 +6603,7 @@ class Qwen35GGUFMTP2Adapter:
             )
             for request_id, target in zip(request_ids, targets, strict=True):
                 target._last_target_hidden_ptr = int(root_buffers[request_id].ptr)
+                target._last_target_hidden_normalized = True
                 self._states[request_id] = _MTP2RequestState(
                     request_id=request_id,
                     provider=provider,
@@ -6574,6 +6658,7 @@ class Qwen35GGUFMTP2Adapter:
                 error.add_note(f"provider refill rollback failed: {cleanup_error!r}")
             raise
         target._last_target_hidden_ptr = int(root_hidden.ptr)
+        target._last_target_hidden_normalized = True
         group.request_ids.add(request_id)
         return _MTP2RequestState(
             request_id=request_id,
@@ -6747,6 +6832,7 @@ class Qwen35GGUFMTP2Adapter:
                 target,
             )
             target._last_target_hidden_ptr = int(root_hidden_buffer.ptr)
+            target._last_target_hidden_normalized = True
             verifier = Qwen35GGUFTransactionalVerifier(
                 target,
                 max_candidate_budget=self.candidate_budget,

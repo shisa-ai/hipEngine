@@ -150,6 +150,56 @@ def _float_to_bf16_bits(values: np.ndarray) -> np.ndarray:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="ROCm/HIP runtime unavailable")
+def test_q5_paired_columns_match_shared_fp16_parent() -> None:
+    from contextlib import ExitStack
+
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.cpu_reference import gguf_quant_gemv
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
+        gguf_q5_k_t16_wmma_prefill_shared8r3_fp16_in_bf16_out as parent,
+        gguf_q5_k_t16_wmma_prefill_shared8r3_pair_fp16_in_bf16_out as paired,
+    )
+    from hipengine.quant.gguf import GGMLQuantizationType
+    from hipengine.quant.gguf_t16 import repack_gguf_q5_k_tile16
+    from tests._gguf_synthetic_weights import make_q5_k_weight
+
+    # Two K blocks, more than one output CTA, and a final single T16 tile.
+    rows, k, n = 256, 512, 48
+    weights = make_q5_k_weight(n, k)
+    tiles = repack_gguf_q5_k_tile16(weights[np.newaxis, :, :]).tiles
+    x = np.random.default_rng(59).standard_normal((rows, k)).astype(np.float16)
+    runtime = get_hip_runtime()
+    with ExitStack() as stack:
+        def alloc(size):
+            buf = malloc(size, runtime=runtime)
+            stack.callback(free, buf, runtime=runtime)
+            return buf
+
+        x_dev, w_dev, out_dev = alloc(x.nbytes), alloc(tiles.nbytes), alloc(rows * n * 2)
+        stream = runtime.stream_create()
+        stack.callback(runtime.stream_destroy, stream)
+        copy_host_to_device(x_dev, host_array_ptr(x), runtime=runtime)
+        copy_host_to_device(w_dev, host_array_ptr(tiles), runtime=runtime)
+
+        outputs = []
+        for launch in (parent, paired):
+            bits = np.full((rows, n), 0x7FC0, dtype=np.uint16)
+            copy_host_to_device(out_dev, host_array_ptr(bits), runtime=runtime)
+            launch(x_dev.ptr, w_dev.ptr, out_dev.ptr, rows, k, n, runtime=runtime, stream=stream)
+            runtime.stream_synchronize(stream)
+            copy_device_to_host(host_array_ptr(bits), out_dev, runtime=runtime)
+            outputs.append(bits)
+
+    np.testing.assert_array_equal(outputs[1], outputs[0])
+    ref = gguf_quant_gemv(x.astype(np.float32), weights, GGMLQuantizationType.Q5_K)
+    actual = _bf16_bits_to_float(outputs[1])
+    # The CPU oracle uses FP32 weights, before the kernel's FP16 staging.
+    np.testing.assert_allclose(actual, ref, rtol=0.015, atol=0.5)
+    assert np.mean(actual.argmax(axis=1) == ref.argmax(axis=1)) >= 0.97
+
+
+@pytest.mark.skipif(not _hip_available(), reason="ROCm/HIP runtime unavailable")
 @pytest.mark.parametrize("rows", B2_ROWS)
 def test_f16_dense_sibling_numerics_vs_bf16_owner(rows: int) -> None:
     """GREEN contract: F16-input output agrees with the BF16 owner (T1).

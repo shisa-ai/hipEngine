@@ -2294,6 +2294,57 @@ def gguf_q5_k_t16_gemv_rowtile_col8_bf16_bf16_out(
     )
 
 
+def gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out(
+    x_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    columns: int,
+    packed: bool,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the exact four-wave Q5T16 rowtile with wave-uniform metadata."""
+    if rows not in (2, 4) or columns not in (4, 8):
+        raise ValueError("Q5T16 wave-metadata rowtile requires rows 2 or 4 and columns 4 or 8")
+    _check_dense_q5_t16_shape(rows, in_features, out_features, rowtile=True)
+    lib = library or _t16_selected_gemv_library()
+    fn = lib.hipengine_gguf_q5_k_t16_gemv_rowtile_wave_metadata_bf16_bf16_out
+    fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_int] * 2 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    status = fn(x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features, columns, int(packed), stream)
+    if status != HIP_SUCCESS:
+        rt = runtime or get_hip_runtime()
+        raise RuntimeError(f"Q5T16 wave-metadata rowtile failed with HIP status {status}: {rt.error_string(status)}")
+
+
+def gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out(
+    x_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the packed four-row Q5T16 rowtile with one output per epilogue lane."""
+    if rows != 4:
+        raise ValueError("Q5T16 parallel-epilogue rowtile requires rows == 4")
+    _check_dense_q5_t16_shape(rows, in_features, out_features, rowtile=True)
+    _launch_dense_q5_t16(
+        "hipengine_gguf_q5_k_t16_gemv_rowtile_parallel_epilogue_bf16_bf16_out",
+        x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
 def gguf_q5_k_t16_gemv_rowtile_single_wave_bf16_bf16_out(
     x_ptr: int,
     tiles_ptr: int,

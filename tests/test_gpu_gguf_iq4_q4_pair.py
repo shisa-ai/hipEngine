@@ -415,6 +415,55 @@ def test_iq4_q5_pair_silu_is_bit_exact_with_singles_and_silu_mul() -> None:
     )
 
 
+@pytest.mark.parametrize("rows", (2, 3, 4, 8))
+def test_iq4_q5_pair_silu_grid_rows_match_scalar(rows: int) -> None:
+    """Each grid row must retain the existing scalar fused arithmetic."""
+    from contextlib import ExitStack
+
+    from hipengine.kernels.hip_gfx1100.fused.gguf_iq4_q4_pair import (
+        build_gguf_iq4_q4_pair,
+    )
+
+    k, n = 5120, 17408
+    rng = np.random.default_rng(0xE6B3)
+    gate = rng.integers(0, 256, (n, k // 256, 136), dtype=np.uint8)
+    scales = rng.uniform(0.0001, 0.031, gate.shape[:2]).astype(np.float16)
+    gate[..., :2] = scales.view(np.uint8).reshape(*scales.shape, 2)
+    up = np.tile(make_q5_k_weight(16, k), (n // 16, 1))
+    tiles = np.ascontiguousarray(repack_gguf_q5_k_tile16(up[None, ...]).tiles)
+    x = bf16(rng.normal(0.0, 0.1, size=(rows, k)))
+    rt = get_hip_runtime()
+    lib = build_gguf_iq4_q4_pair(load=True)
+    with ExitStack() as stack:
+        def alloc(size):
+            buf = malloc(size, runtime=rt)
+            stack.callback(free, buf, runtime=rt)
+            return buf
+
+        def upload(host):
+            buf = alloc(host.nbytes)
+            copy_host_to_device(buf, host_array_ptr(host), host.nbytes, runtime=rt)
+            return buf
+
+        xb, wa, wb = map(upload, (x, gate, tiles))
+        ref = np.empty((rows, n), dtype=np.uint16)
+        got = np.empty_like(ref)
+        ref_buf, got_buf = alloc(ref.nbytes), alloc(got.nbytes)
+        for row in range(rows):
+            gguf_iq4_q5_pair_silu_bf16_bf16_out(
+                xb.ptr + row * k * 2, wa.ptr, wb.ptr, ref_buf.ptr + row * n * 2,
+                1, k, n, library=lib, runtime=rt,
+            )
+        gguf_iq4_q5_pair_silu_bf16_bf16_out(
+            xb.ptr, wa.ptr, wb.ptr, got_buf.ptr, rows, k, n, library=lib, runtime=rt,
+        )
+        rt.device_synchronize()
+        copy_device_to_host(host_array_ptr(ref), ref_buf, ref.nbytes, runtime=rt)
+        copy_device_to_host(host_array_ptr(got), got_buf, got.nbytes, runtime=rt)
+    assert np.isfinite((ref.astype(np.uint32) << 16).view(np.float32)).all()
+    np.testing.assert_array_equal(got, ref)
+
+
 def test_q4_q5_mixed_pair_registered_as_pair_silu_owner() -> None:
     assert is_registered(
         KernelKey(
@@ -665,7 +714,8 @@ def test_iq4nl_q5_mixed_pair_registered_as_pair_silu_owner() -> None:
     )
 
 
-def test_iq4nl_q5_pair_silu_is_bit_exact_with_singles_and_silu_mul() -> None:
+@pytest.mark.parametrize("n", (16, 8192))
+def test_iq4nl_q5_pair_silu_is_bit_exact_with_singles_and_silu_mul(n: int) -> None:
     """E6 closeout: (IQ4_NL gate, Q5_K up) fused owner vs unfused chain.
 
     Chain = IQ4_NL local32 single (gate) + Q5_K tile8 single (up) +
@@ -685,13 +735,19 @@ def test_iq4nl_q5_pair_silu_is_bit_exact_with_singles_and_silu_mul() -> None:
         pytest.skip(f"IQ4_NL fixture K={k} is not block-aligned")
 
     rng = np.random.default_rng(0xE6C2)
-    n = 16  # one resident Q5_T16 tile
     w_gate = np.ascontiguousarray(
         source[rng.integers(0, len(source), n) % len(source)]
     )
     if w_gate.shape[0] != n or n % 8:
         pytest.skip("IQ4_NL fixture rows are not (N, 8-compatible)")
-    raw_up = make_q5_k_weight(n, k)
+    # Repeat one tile of synthetic up weights; only the IQ4_NL side needs
+    # wide coverage here. Use varied half scales to stress BF16 rounding.
+    raw_up = np.tile(make_q5_k_weight(16, k), (n // 16, 1))
+    if n > 16:
+        blocks = w_gate.reshape(n, k // 32, 18)
+        scales = rng.uniform(0.0001, 0.031, blocks.shape[:2]).astype(np.float16)
+        blocks[..., :2] = scales.view(np.uint8).reshape(*scales.shape, 2)
+        blocks[..., 2:] = rng.integers(0, 256, blocks[..., 2:].shape, dtype=np.uint8)
     tiles_up = np.ascontiguousarray(repack_gguf_q5_k_tile16(raw_up[None, ...]).tiles)
 
     x_bits = bf16(rng.normal(0.0, 0.1, size=(1, k)))
@@ -782,6 +838,58 @@ def test_iq4nl_nl_same_quant_pair_registered_as_pair_silu_owner() -> None:
             "iq4nl_nl_pair_silu_bf16_bf16_out",
         )
     )
+
+
+@pytest.mark.parametrize("rows", (2, 4, 8))
+def test_iq4nl_nl_pair_silu_grid_rows_match_scalar(rows: int) -> None:
+    """Batch the scalar fused path without altering its arithmetic."""
+    from contextlib import ExitStack
+
+    from hipengine.kernels.hip_gfx1100.fused.gguf_iq4_q4_pair import (
+        build_gguf_iq4_q4_pair,
+    )
+
+    k, n = 5120, 17408
+    rng = np.random.default_rng(0xE65028)
+
+    def weights():
+        raw = rng.integers(0, 256, (n, k // 32, 18), dtype=np.uint8)
+        scales = rng.uniform(0.0001, 0.031, raw.shape[:2]).astype(np.float16)
+        raw[..., :2] = scales.view(np.uint8).reshape(*scales.shape, 2)
+        return raw
+
+    x = bf16(rng.normal(0.0, 0.1, size=(rows, k)))
+    rt = get_hip_runtime()
+    lib = build_gguf_iq4_q4_pair(load=True)
+    with ExitStack() as stack:
+        def alloc(size):
+            buf = malloc(size, runtime=rt)
+            stack.callback(free, buf, runtime=rt)
+            return buf
+
+        def upload(host):
+            buf = alloc(host.nbytes)
+            copy_host_to_device(buf, host_array_ptr(host), host.nbytes, runtime=rt)
+            return buf
+
+        xb, wa, wb = map(upload, (x, weights(), weights()))
+        ref = np.empty((rows, n), dtype=np.uint16)
+        got = np.empty_like(ref)
+        ref_buf, got_buf = alloc(ref.nbytes), alloc(got.nbytes)
+        launch = gguf_iq4nl_nl_pair_silu_bf16_bf16_out
+        for row in range(rows):
+            launch(
+                xb.ptr + row * k * 2, wa.ptr, wb.ptr, ref_buf.ptr + row * n * 2,
+                1, k, n, library=lib, runtime=rt,
+            )
+        launch(
+            xb.ptr, wa.ptr, wb.ptr, got_buf.ptr, rows, k, n, library=lib, runtime=rt,
+        )
+        rt.device_synchronize()
+        copy_device_to_host(host_array_ptr(ref), ref_buf, ref.nbytes, runtime=rt)
+        copy_device_to_host(host_array_ptr(got), got_buf, got.nbytes, runtime=rt)
+    assert np.isfinite((ref.astype(np.uint32) << 16).view(np.float32)).all()
+    np.testing.assert_array_equal(got, ref)
 
 
 def test_iq4nl_nl_pair_silu_is_bit_exact_with_singles_and_silu_mul() -> None:

@@ -1909,6 +1909,81 @@ def test_native_staged_linear_rows_long_default_binds_the_measured_artifact(
     )
 
 
+def test_native_staged_linear_rows_long_default_admits_the_measured_preset(
+    monkeypatch,
+) -> None:
+    """The shipped default admits the measured UD artifact and nothing wider.
+
+    Plain ``mostly_q4_k_m`` and the UD-Q4_K_M preset on gfx1151 take the staged
+    chain. The same stamp with another preset, another stamp with the same
+    preset, and every artifact on gfx1100 keep the row-wise strict route.
+    """
+
+    from hipengine.runtime import qwen35_gguf_runner as qgr
+
+    monkeypatch.delenv(qgr._GGUF_STAGED_LINEAR_ROWS_LONG_ENV, raising=False)
+    enabled = qgr._gguf_staged_linear_rows_long_enabled
+    assert (
+        enabled(
+            "hip_gfx1151",
+            file_type_name="MOSTLY_Q4_K_M",
+            artifact_preset_key="gguf_ud_q4_k_m",
+        )
+        is True
+    )
+    assert (
+        enabled(
+            "hip_gfx1151",
+            file_type_name="MOSTLY_Q4_K_M",
+            artifact_preset_key="gguf_ud_q4_k_s",
+        )
+        is False
+    )
+    assert (
+        enabled(
+            "hip_gfx1151",
+            file_type_name="MOSTLY_Q4_K_S",
+            artifact_preset_key="gguf_ud_q4_k_m",
+        )
+        is False
+    )
+    assert (
+        enabled(
+            "hip_gfx1151", file_type_name=None, artifact_preset_key="gguf_ud_q4_k_m"
+        )
+        is False
+    )
+    assert (
+        enabled(
+            "hip_gfx1100",
+            file_type_name="MOSTLY_Q4_K_M",
+            artifact_preset_key="gguf_ud_q4_k_m",
+        )
+        is False
+    )
+    assert enabled("hip_gfx1100", file_type_name="MOSTLY_Q4_K_M") is False
+
+    # An explicit env value still wins in either direction.
+    monkeypatch.setenv(qgr._GGUF_STAGED_LINEAR_ROWS_LONG_ENV, "0")
+    assert (
+        enabled(
+            "hip_gfx1151",
+            file_type_name="MOSTLY_Q4_K_M",
+            artifact_preset_key="gguf_ud_q4_k_m",
+        )
+        is False
+    )
+    monkeypatch.setenv(qgr._GGUF_STAGED_LINEAR_ROWS_LONG_ENV, "1")
+    assert (
+        enabled(
+            "hip_gfx1151",
+            file_type_name="MOSTLY_Q4_K_M",
+            artifact_preset_key="gguf_ud_q4_k_s",
+        )
+        is True
+    )
+
+
 def test_native_staged_linear_rows_long_fails_closed_without_a_backend(
     monkeypatch,
 ) -> None:

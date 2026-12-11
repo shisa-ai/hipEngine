@@ -188,7 +188,9 @@ def test_state_journal_initial_snapshot_and_rollback_use_one_pointer_table_launc
             (0x12000, [0]),
         ]
 
+        target._last_target_hidden_normalized = True
         journal.capture_initial(stream=7)
+        target._last_target_hidden_normalized = False
 
         assert target.runtime.memcpy_async_calls == [
             (0xE000, 0x5000, 8, mtp_module.HipMemcpyKind.DEVICE_TO_DEVICE, 7),
@@ -238,6 +240,7 @@ def test_state_journal_initial_snapshot_and_rollback_use_one_pointer_table_launc
             9,
         )
         assert target._last_target_hidden_ptr == 0x6000
+        assert target._last_target_hidden_normalized is True
 
         # Per-row journal capture stays on the original exact memcpy path; only
         # the once-per-cycle rollback boundary is collapsed.

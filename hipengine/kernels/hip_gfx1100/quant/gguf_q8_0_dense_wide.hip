@@ -1362,7 +1362,7 @@ HIPENGINE_DENSE_WIDE_EXPORT_SPLIT(
 
 // The residual form takes two LDS tiles per operand, which the 64 x 128 layout
 // holds in 55,296 bytes; the wider layouts would not.
-#define DENSE_WIDE_EXPORT_RESIDUAL(name, x_t, BM, BN, WTM, WTN, CROSS)               \
+#define HIPENGINE_DENSE_WIDE_EXPORT_RESIDUAL(name, x_t, BM, BN, WTM, WTN, CROSS)               \
   extern "C" int name(const void* x, const void* qweight, void* out,           \
                       int64_t rows, int64_t in_features, int64_t out_features, \
                       int64_t threads, hipStream_t stream) {                   \
@@ -1371,13 +1371,13 @@ HIPENGINE_DENSE_WIDE_EXPORT_SPLIT(
         x, qweight, out, rows, in_features, out_features, stream);             \
   }
 
-DENSE_WIDE_EXPORT_RESIDUAL(
+HIPENGINE_DENSE_WIDE_EXPORT_RESIDUAL(
     hipengine_gguf_q8_0_dense_wide64x128_residual_f32_f32_out, float, 64, 128, 32, 32, 3)
 // One residual product each: the weight residual by the activation high, or the
 // weight high by the activation residual.
-DENSE_WIDE_EXPORT_RESIDUAL(
+HIPENGINE_DENSE_WIDE_EXPORT_RESIDUAL(
     hipengine_gguf_q8_0_dense_wide64x128_residual_w_f32_f32_out, float, 64, 128, 32, 32, 1)
-DENSE_WIDE_EXPORT_RESIDUAL(
+HIPENGINE_DENSE_WIDE_EXPORT_RESIDUAL(
     hipengine_gguf_q8_0_dense_wide64x128_residual_x_f32_f32_out, float, 64, 128, 32, 32, 2)
 
 // ``x_t`` selects the activation ABI. The f32 exports convert during staging;

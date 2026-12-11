@@ -20,6 +20,104 @@ runs, and the production quality gate passes. The steady short-prompt trace
 shows 1,450 → 1,406 launches per decode step.
 [Commands, measurements, and correctness checks](results/2026-12-04-w7900-inkling2-mini-nvfp4-situ.json).
 
+## Hy4 Flash Q4_K_M — ZBook
+
+Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
+FP32 latent KV and no speculation in hipEngine.
+
+At 512 input tokens, ROCm llama.cpp had **2.03× the prefill throughput** and
+hipEngine had **1.23× the decode throughput** (geometric means across four
+prompts). Both engines used the same shards and token IDs. Each request timed
+32 decode transitions. All 24 greedy continuations in two three-repeat runs
+matched llama.cpp. That comparison did not measure task quality.
+
+| Engine | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| hipEngine | 120.16–122.58 | 13.64–13.66 |
+| llama.cpp (ROCm) | 243.78–248.51 | 10.99–11.17 |
+
+[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json)
+· [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
+
+## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
+
+Same-build HTTP measurements at `5efbe96f9`: one uncached request, BF16 KV,
+18 category and held-out prompts, two visits per workload. Rates pool tokens
+and time within each visit, then average the two visits.
+
+| Prompt tokens | Output cap | Decode mode | HTTP output tok/s | Prefill input tok/s | Post-prefill transitions/s |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 39–71 | 64 | Plain | 11.743 | 184.50 | 12.20 |
+| 39–71 | 64 | MTP, budget 3 | 20.726 | 171.30 | 22.74 |
+| 1,290 | 32 | Plain | 5.795 | 447.51 | 11.78 |
+| 1,290 | 32 | MTP, budget 3 | 6.654 | 386.36 | 21.28 |
+| 4,096 | 32 | Plain | 2.841 | 473.42 | 11.94 |
+
+Outputs and draft accounting repeated within each mode. Budget three and
+plain decode matched on 16/18 short prompts and 18/18 at 1,290 tokens. The
+short differences are single positions that earlier rounding-class changes
+also flipped (`general_ja_explain` output 41, `heldout_mixed_summary`
+output 12); see the [Q3_K bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin.json).
+[Per-visit rates and matched cohorts](results/2026-11-28-gfx1151-qwen38-ud-same-build-scoreboard.json)
+· [Scoreboard at `7dffc1f3e`](results/2026-11-25-gfx1151-qwen38-ud-same-build-scoreboard.json)
+· [Earlier prefill experiments](HISTORY.md#qwen38-27b-ud-prefill-experiments-on-radeon-8060s).
+
+Removing the strict pin on the layer-0 Q3_K projection raised 4,096-token
+prefill from **443.06 to 463.61 input tok/s (+4.64% versus the faster
+control)** and 1,290-token budget-three prefill from **365.60 to 378.90 tok/s
+(+3.64%)**. Whole-request rates rose 3.63% and 2.35%. All 18 outputs at
+4,096 tokens matched; budget-three outputs changed at one near-tie at 1,290
+tokens and three at short length. The route passes the 512-token
+teacher-forced gate (mean KL 1.88e-4, 1169/1170 top-1).
+[Gate and bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin.json).
+
+Running the clustered gated delta-net recurrence on prefill chunks of at
+least 256 tokens raised 4,096-token prefill from **461.93 to 473.77 input
+tok/s (+2.51% versus the faster control)** and 1,290-token budget-three
+prefill from **377.54 to 385.76 tok/s (+2.16%)**. Whole-request rates rose
+1.94% and 1.51%. Short prompts keep the previous route and identical
+output; one 4,096-token output changed at a near tie.
+[Gate and bracket](results/2026-11-28-gfx1151-qwen38-ud-gdn-cluster8.json).
+
+## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
+
+For one uncached HTTP request with BF16 KV and 128 greedy outputs, the
+four-column IQ4_XS gate/up kernel reduced post-prefill time by **0.60–0.65%**
+in the 512- and 2,049-token prompt comparison. Whole-request time fell by
+0.54% and 0.42%, respectively, versus the faster neighboring control. All
+outputs matched the reference, and short budget-three throughput stayed
+within the control range. A separate trace confirmed that the ordinary
+server selects the new kernel. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-scalar-pair.json).
+
+## Qwen3.8-27B UD-Q4_K_M speculative decode — Radeon 8060S desktop
+
+With one uncached request at a time and BF16 KV, the four-wave Q5 verifier
+load changes raised short budget-three throughput from **17.96 to 18.19
+output tok/s (+1.27% versus the faster control)**. The short suite used 18
+prompts of 39–71 tokens with up to 64 greedy outputs. All outputs matched
+plain decode and both controls. In that earlier bracket, speculation also
+matched plain greedy IDs on all 18 prompts at each padded length, but was
+slower end to end at 1,290 and 4,096 prompt tokens with a 32-output cap. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-q5-verifier-loads.json).
+
+Sharing decoded IQ4_XS/Q4_K gate and up weights across verifier rows raised
+short budget-three throughput from **18.24 to 20.06 output tok/s (+10.0%
+versus the faster control)** on the same 18-prompt suite. All outputs matched
+plain greedy decoding, including the padded 1,290- and 4,096-token suites.
+Budget-three speculation was still slower than plain decoding on those padded
+suites. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-mixed-pair-verifier.json).
+
+Two-column IQ4_XS tiles for two four-row feed-forward shapes raised
+throughput to **20.131 output tok/s (+0.29% versus the faster control at
+20.072)** in a separate short bracket. Generated IDs and draft accounting
+were unchanged. [Protocol and results](results/2026-11-22-gfx1151-qwen38-ud-iq4xs-col2-verifier.json).
+
+The exact four-row Q5_K epilogue at K6144/N5120 reduced the profiled
+projection time from **99.62 to 98.29 ms (−1.33%)** over 748 dispatches
+in one short budget-three HTTP request, compared with the faster control
+trace. Generated IDs and draft accounting matched across the 18-prompt
+suite. The suite did not establish an end-to-end throughput gain.
+[Protocol and results](results/2026-11-25-gfx1151-qwen38-ud-q5-verifier-epilogue.json).
+
 ## Qwen3.8-27B speculative diagnostics — ZBook
 
 A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),
@@ -81,79 +179,17 @@ controls match across arms/repeats. This is a same-owner diagnostic, not a
 fresh-session or MTP-versus-AR claim.
 [Protocol, commands and validation](results/2026-11-12-gfx1151-nextn-long-graphs/NOTES.md).
 
-## Qwen3.8 Q5 verifier tiles — Radeon 8060S
-
-Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
-profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
-outputs. Public-library category/heldout comparison with fresh sessions and
-parent/candidate/candidate/parent ordering after a warmup each:
-
-| Q5 wide-shape selection | Mean whole-request suite wall |
-| --- | ---: |
-| Previous selection | 63.453 s |
-| Eight-column tiles at both added wide shapes | 62.700 s |
-
-Wall is **1.19% lower**, every category improves, and output IDs and speculative
-controls match across arms/repeats. The baseline already includes the IQ4 change
-below. [Commands, shape screen and validation](results/2026-11-12-gfx1151-q5-col8/NOTES.md).
-
-## Qwen3.8 IQ4 verifier tile — Radeon 8060S
-
-Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
-profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
-outputs. Public-library ten-category-prompt plus eight-heldout comparison,
-fresh parent/candidate/candidate/parent sessions after a warmup each:
-
-| IQ4 output columns per block | Mean whole-request suite wall |
-| --- | ---: |
-| Eight | 64.804 s |
-| Four | 63.483 s |
-
-Wall is **2.04% lower**, with every category improving and identical output IDs,
-acceptance counts and fallback reasons across arms/repeats. Scalar decode is
-unchanged. [Commands, numerical checks and hardware counters](results/2026-11-12-gfx1151-iq4-col4/NOTES.md).
-
-## Qwen3.8 rollback snapshot batching — Radeon 8060S
-
-Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production
-profile, BF16 KV, MTP budget 3, prefix cache off, one request and 64 greedy
-outputs. Same-resident-session public-library diagnostic over ten category
-prompts plus eight held-outs, loop/batch/batch/loop order after warmup:
-
-| Snapshot execution | Mean suite wall |
-| --- | ---: |
-| Per-state copy loop | 63.790 s |
-| Pointer-table copy | 62.838 s |
-
-Whole-request wall is **1.49% lower**, with matching output IDs and checked
-speculative controls across arms/repeats. Fresh-session comparisons exposed
-acceptance-count variation in both paths and failed control repeatability;
-this result does not establish a fresh-session speedup or resolve that issue.
-[Protocol, failed comparisons, byte checks and commands](results/2026-11-12-gfx1151-snapshot-copy/NOTES.md).
+Earlier Q5 and IQ4 verifier tile and snapshot-copy diagnostics are in the
+[benchmark archive](HISTORY.md).
 
 ## Qwen3.8 dense MTP mixed-pair batching — Radeon 8060S
 
-Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**
-(Ryzen AI MAX+ 395), default production profile, BF16 KV, prefix cache off,
-MTP budget 3, one request and 64 greedy outputs. Public-library diagnostic:
-ten category prompts plus eight held-outs, one discarded warmup per fresh
-session, loop/batch/batch/loop order.
-
-| Mixed-pair execution | Mean suite wall | Whole-call throughput |
-| --- | ---: | ---: |
-| Previous per-row loop | 63.339 s | 18.188 tok/s |
-| Single batched launch | 62.701 s | 18.373 tok/s |
-
-Batching reduces whole-request wall by **1.01%**; every category improves.
-All batch/loop outputs, acceptance counts and fallback reasons match, including
-repeats. These rates include prompt processing, not just decode. The baseline
-already differs from true AR on `general_en_explain`; this is an optimization
-comparison against the previous MTP path, not an AR-exactness or quality claim.
-[Commands, samples, numerical checks and public trace](results/2026-11-12-gfx1151-qwen38-mixed-pair-batch/NOTES.md).
-The clean-source ten-prompt server confirmation measures MTP complete-request
-wall **35.478 → 35.156 s (−0.91%)**, with unchanged per-arm IDs and acceptance.
-Both runs still fail the same AR-exact comparison on `general_en_explain`.
-[Server confirmation and remaining dense costs](results/2026-11-12-gfx1151-qwen38-dense-followup/NOTES.md).
+On the Radeon 8060S, batching mixed-pair launches reduced short budget-three
+suite wall time by **1.01%** in the public-library comparison and **0.91%**
+in the ten-prompt HTTP confirmation. Outputs and draft accounting matched
+between arms; the existing plain-decode mismatch remained.
+[Library protocol](results/2026-11-12-gfx1151-qwen38-mixed-pair-batch/NOTES.md) ·
+[HTTP confirmation](results/2026-11-12-gfx1151-qwen38-dense-followup/NOTES.md).
 
 
 ## Muse Glimmer 30B DFlash — Radeon 8060S (gfx1151)
@@ -2945,7 +2981,7 @@ for the current gfx1151 FP32 production profile.
 MTP ratios always use a true no-MTP AR path from the same protocol. Verifier
 `off`/`B0` diagnostics are not speedup denominators. The full category suite,
 heldouts, and anti-gaming rules are mandatory; see
-[`docs/BENCHMARK.md`](../docs/BENCHMARK.md#anti-gaming).
+[`docs/BENCHMARK.md`](../docs/BENCHMARK.md#3-anti-gaming).
 
 ## Maple-Preview retained backend comparison
 

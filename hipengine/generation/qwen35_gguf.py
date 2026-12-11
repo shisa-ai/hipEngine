@@ -17,7 +17,7 @@ from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any, ClassVar, Iterator, Mapping, Sequence
 
@@ -53,7 +53,9 @@ from hipengine.generation.packed_decode_ownership import (
     flush_packed_decode_owners_if_chunk_changed,
 )
 from hipengine.generation.constraints import token_sequence_state_for_tokens
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.deadline import (
+    raise_if_generation_deadline_expired, raise_if_generation_stop_requested,
+)
 from hipengine.speculative.weight_uploads import WeightUploadCache
 from hipengine.generation.engine_loop import (
     ExecutionFailure,
@@ -1632,6 +1634,8 @@ class Qwen35GGUFBringupGenerator:
             payload = resolution.as_dict()
             payload["max_packed_rows"] = self._effective_packed_decode_rows()
             return payload
+        dms = getattr(self, "dms_metadata_path", None) is not None
+        signature = getattr(self, "_prepared_kv_signature", None)
         return {
             "schema_version": 1,
             "status": "not_applicable",
@@ -1639,7 +1643,8 @@ class Qwen35GGUFBringupGenerator:
             "promotion_eligible": False,
             "diagnostic_override": False,
             "requested": None,
-            "effective_kv_storage": "bf16",
+            "effective_kv_storage": (None if signature is None else signature[0]) if dms else "bf16",
+            **({"scope": "compact_dms_configuration"} if dms else {}),
             "max_packed_rows": self._effective_packed_decode_rows(),
             "artifact": {
                 "path": str(getattr(self.weight_index, "path", self.model_path)),
@@ -1649,7 +1654,11 @@ class Qwen35GGUFBringupGenerator:
                 "error": None,
             },
             "evidence": None,
-            "reason": "BF16/default KV does not require approximate-KV capability evidence",
+            "reason": (
+                "Dense approximate-KV capability evidence does not describe compact DMS; "
+                "this is prepared configuration, not live storage or demonstrated capacity"
+                if dms else "BF16/default KV does not require approximate-KV capability evidence"
+            ),
         }
 
     def _effective_packed_decode_rows(self) -> int | None:
@@ -3416,21 +3425,7 @@ class Qwen35GGUFBringupGenerator:
                 )
                 context = next_context
             else:
-                dms_source = getattr(session, "_dms_source", None)
-                if dms_source is not None:
-                    config = dms_source.config
-                    self._dms_serving_policy = {
-                        "metadata_path": self.dms_metadata_path,
-                        "decision_source": config.decision_source,
-                        "decision_mode": session.dms_decision_mode,
-                        "window_size": config.window_size,
-                        "target_compression_ratio": config.target_compression_ratio,
-                        "prefill_selection_mode": config.prefill_selection_mode,
-                        "storage": self._prepared_kv_signature[0],
-                        "prefill_mode": session.dms_prefill_mode,
-                        "max_active_requests": 1,
-                        "prefix_cache": "off",
-                    }
+                self._record_dms_serving_policy(session)
                 self._attach_capacity_estimate(
                     session,
                     shared_runner,
@@ -3441,6 +3436,31 @@ class Qwen35GGUFBringupGenerator:
         raise MemoryError(
             "GGUF resident context sizing exhausted its attempts"
         )  # pragma: no cover - the loop always returns or raises
+
+    def _record_dms_serving_policy(self, session) -> None:
+        """Publish prepared session configuration, not an observed KV allocation."""
+        source = getattr(session, "_dms_source", None)
+        if source is None:
+            return
+        config = source.config
+        signature = self._prepared_kv_signature
+        storage = None if signature is None else signature[0]
+        self._dms_serving_policy = {
+            "route": "compact_dms",
+            "source": "prepared_session_configuration",
+            "metadata_path": self.dms_metadata_path,
+            "decision_source": config.decision_source,
+            "decision_mode": session.dms_decision_mode,
+            "window_size": config.window_size,
+            "target_compression_ratio": config.target_compression_ratio,
+            "prefill_selection_mode": config.prefill_selection_mode,
+            "storage": storage,
+            "scale_dtype": "fp32" if storage == "int8_per_token_head" else None,
+            "scale_granularity": "per_token_head" if storage == "int8_per_token_head" else None,
+            "prefill_mode": session.dms_prefill_mode,
+            "max_active_requests": 1,
+            "prefix_cache": "off",
+        }
 
     def _attach_capacity_estimate(
         self,
@@ -3781,6 +3801,9 @@ class Qwen35GGUFBringupGenerator:
 
         if bool(getattr(self, "_closed", False)):
             return
+        quiesce = getattr(getattr(self, "_shared_runner", None), "_quiesce_failed_prefill_sessions", None)
+        if callable(quiesce):
+            quiesce()
         self._closed = True
         self._ensure_shared_pools()
         with self._shared_session_pool_lock:
@@ -3956,6 +3979,10 @@ class Qwen35GGUFBringupGenerator:
                 session.prefill_config or PrefillConfig(),
                 attn_aotriton_min_tokens=int(aotriton_min_tokens),
             )
+
+    # Tokenizer construction finishes in __post_init__; encode/decode read only
+    # CPU vocabulary/BPE state and may run while the device driver is occupied.
+    supports_thread_safe_tokenization = True
 
     def tokenize(self, text: str) -> tuple[int, ...]:
         return tuple(int(token) for token in self.tokenizer.encode(str(text)))
@@ -7382,6 +7409,45 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             self._graph_buckets[label]["invalidations"] += 1
             remaining -= 1
 
+    @staticmethod
+    def _dms_store_snapshot(session) -> dict[str, Any] | None:
+        backend = getattr(session, "_dms_backend", None)
+        if backend is None:
+            return None
+        storage = backend.codec
+        return {
+            "source": "observed_backend",
+            "topology": "dms_compact",
+            "storage": storage,
+            "scale_dtype": "fp32" if storage == "int8_per_token_head" else None,
+            "scale_granularity": "per_token_head" if storage == "int8_per_token_head" else None,
+            "device_payloads": bool(backend.device_payloads_enabled),
+            "no_dense_shadow": True,
+        }
+
+    def _remember_dms_store(self, session) -> None:
+        snapshot = self._dms_store_snapshot(session)
+        if snapshot is not None:
+            self._last_dms_store = snapshot
+
+    def _dms_retention_snapshot(self, sessions) -> dict[str, Any] | None:
+        policy = getattr(self.generator, "_dms_serving_policy", None)
+        if policy is None:
+            return None
+        return {
+            "policy": "dms",
+            "storage": policy.get("storage"),
+            "prefill_mode": policy.get("prefill_mode"),
+            "compact": next((session._dms_backend.observability_snapshot()
+                             for session in sessions
+                             if getattr(session, "_dms_backend", None) is not None
+                             and callable(getattr(session._dms_backend, "observability_snapshot", None))), None),
+            "configuration": copy.deepcopy(policy),
+            "active_stores": [snapshot for session in sessions
+                              if (snapshot := self._dms_store_snapshot(session)) is not None],
+            "last_observed_store": copy.deepcopy(getattr(self, "_last_dms_store", None)),
+        }
+
     def observability_snapshot(self) -> dict[str, Any]:
         """Return real GGUF resource, graph, and route/fallback evidence."""
 
@@ -7487,6 +7553,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     for audit in kv_layout_audits
                 ),
             },
+            "retention": self._dms_retention_snapshot(sessions),
             "kv_pool": pool_stats,
             "prefix_cache": prefix_observability,
             "graph_buckets": {
@@ -10431,6 +10498,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
     def close(self) -> None:
         if self._closed:
             return
+        quiesce = getattr(getattr(self, "_shared_runner", None), "_quiesce_failed_prefill_sessions", None)
+        if callable(quiesce):
+            quiesce()
         self._closed = True
         error: BaseException | None = None
         with hip_target_arch_environment(self.generator.target_arch):
@@ -10569,6 +10639,7 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 raise RuntimeError("GGUF row retained KV without a session lease")
             return
         session = lease.session
+        self._remember_dms_store(session)
         self._close_c1_decode_graph(row)
         self._retire_request_session(row)
 
@@ -10832,7 +10903,30 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
             raise RuntimeError("GGUF MTP2 streaming prompt adapter disappeared")
         adapter.finish_prompt_streaming(ids, success=bool(success), stream=int(stream))
 
+    @property
+    def supports_cooperative_prefill_deadlines(self) -> bool:
+        # DMS executes one owned row at a time and attributes partial mutations
+        # before entering the backend. Dense shared physical batches must keep
+        # relying on scheduler cancellation rather than per-row exceptions.
+        return bool(getattr(self.generator, "dms_metadata_path", None))
+
+    @contextmanager
+    def _prefill_request_control(self, row):
+        raise_if_generation_stop_requested(row.request)
+        row.lease = row.lease or self._acquire_lease()
+        session = row.lease.session
+        previous_control = getattr(session, "prefill_control", None)
+        session.prefill_control = partial(raise_if_generation_stop_requested, row.request)
+        try:
+            yield
+        finally:
+            session.prefill_control = previous_control
+
     def _prefill_dms_row(self, row: _GGUFResidentLoopRow) -> None:
+        with self._prefill_request_control(row):
+            self._prefill_dms_row_controlled(row)
+
+    def _prefill_dms_row_controlled(self, row: _GGUFResidentLoopRow) -> None:
         raise_if_generation_deadline_expired(row.request)
         row.lease = row.lease or self._acquire_lease()
         session = row.lease.session
@@ -10913,11 +11007,13 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                     **({"target_hidden_chunk_sink": sink,
                         "target_hidden_request_id": row.request_id} if sink is not None else {}),
                 )
+                session._check_prefill_control()
                 if cache_eligible:
                     from hipengine.runtime.dms_prefix import capture_prompt
                     captured = capture_prompt(
                         session, row.prompt_ids, result, sampled=bool(row.native_sampled)
                     )
+            session._check_prefill_control()
         except BaseException:
             self._finish_mtp2_prompt_streaming((row,), sinks, success=False)
             raise
@@ -11122,6 +11218,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         lease = row.lease
         if lease is None:
             raise RuntimeError("GGUF sampled prefill finished without a session lease")
+        if getattr(lease.session, "prefill_control", None) is not None:
+            lease.session._check_prefill_control()
         sampling_request, sampling_state = self._prepare_sampled_prefill(row)
         if native_sample is None:
             if row.native_sampler:
@@ -11925,6 +12023,8 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
         lease = row.lease
         if lease is None:
             raise RuntimeError("GGUF resident prefill finished without a session lease")
+        if getattr(lease.session, "prefill_control", None) is not None:
+            lease.session._check_prefill_control()
         token = int(getattr(result, "token_id"))
         vocab_size = int(
             getattr(getattr(self, "_shared_runner", None), "vocab_size", 0) or 0
@@ -12302,6 +12402,9 @@ class Qwen35GGUFResidentModelRunner(StagedAdapterDelegation):
                 } if bound_kv_sessions else {}),
             )
         except NotImplementedError:
+            # Named capability miss (KV binding or slot layout); the packed or
+            # serial route decodes these rows instead.
+            self._fallback_reasons["native_rows_capability_miss"] += 1
             return False
         except MemoryAdmissionRefused:
             # Workspace could not back this step; decode via packed/serial
