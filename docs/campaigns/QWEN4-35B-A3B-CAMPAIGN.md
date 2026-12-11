@@ -25,7 +25,7 @@ Targets at the 3,669-token prose prompt unless stated:
 | Prefill tok/s | 1,746–1,852 | 2,835 (Gufo) | 3,509 (Crucible) | ≥ 3,000 |
 | Decode tok/s, MTP | 52.0 code (1.15× AR); 30.4–39.5 general (0.68–0.88×) | 79.0 (Loom) | 91.0 (Halogen) | ≥ 90 |
 | Decode tok/s, AR | 44.3–46.9 | — | 69.9 (Halogen) | ≥ 60 |
-| Aggregate decode at C8 | not measured | — | 234.8 (Ciru MTP-3) | ≥ 200 |
+| Aggregate decode at C8 | 49.0–49.7 (C2 35.7–36.8, C4 40.0–41.0) | — | 234.8 (Ciru MTP-3) | ≥ 200 |
 | Production profile | passing (2026-12-11) | — | — | default, gate pass |
 
 The 175,533-token code prompt is the long-context check. The top engines hold
@@ -101,6 +101,12 @@ What the table means:
 - **The top decode rows are drafted.** Ciru, Loom, Gufo, Crucible and Halogen
   all run MTP or DFlash2. Our 45 tok/s is AR. The MTP head is on disk; the
   missing piece is the 35B contract.
+- **What is adoptable.** The per-engine mechanisms, the gap decomposition and
+  the ranked adopt list are in
+  [QWEN4-35B-EXTERNAL-MECHANISMS.md](../QWEN4-35B-EXTERNAL-MECHANISMS.md). The
+  short version: Gufo's kernel mechanisms (MIT), the long-context serving
+  batch, and the MTP draft cost/acceptance come first; the external weight
+  formats do not.
 
 ## 4. Current state
 
@@ -188,9 +194,13 @@ and `hipengine serve`.
    direct launches per token; fuse Q8 pack8, gated-residual up/down and norm
    where the shapes are fixed. Check: dispatches/token and idle time down,
    decode +10%.
-3. **Concurrency.** Add a C2/C4/C8/C16 wave harness and measure the server.
-   Target ≥ 200 tok/s at C8 and ≥ 180 at C16. The site's eight-slot and
-   sixteen-slot rows show what the serving layer can do.
+3. **Concurrency.** The 2026-12-12 wave measures C2 35.7–36.8, C4 40.0–41.0
+   and C8 49.0–49.7, against a 44.3–46.9 single-stream. The aggregate scales
+   only 1.09× from one stream to eight. The opt-in AR batch is width 4 at
+   `max_sequence_length <= 2048` and MTP rows do not join it; the 3k-token wave
+   prompts exceed the envelope. Next: extend the long-context batch and batch
+   MTP rows. Target ≥ 200 tok/s at C8 and ≥ 180 at C16. The external 8–16-slot
+   rows are the class.
 
 ### Lane B — prefill kernels, in gap order
 
