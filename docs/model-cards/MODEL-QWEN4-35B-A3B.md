@@ -101,10 +101,11 @@ The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3
 
 ## Open gaps
 
-- MTP: the sidecar contract and the layer-level draft forward are ported
-  (block 40, merged hyper-connection down/inject rows split at 256). End-to-end
-  MTP generation, its draft acceptance rate, and the decode speedup are not
-  measured yet; plain decoding is unaffected.
+- MTP: the sidecar contract, provider registration, and end-to-end generation
+  are ported (block 40, merged hyper-connection down/inject rows split at 256).
+  A 16-token smoke accepted 9 of 21 draft candidates; the canonical decode
+  speed and the model-quality gate are not measured yet. Plain decoding is
+  unaffected.
 - Vision: the mmproj was not exercised.
 - `hip_gfx1100`: not exercised.
 - Concurrency: the C2/C4/C8/C16 wave has not been measured.

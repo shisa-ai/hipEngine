@@ -39,7 +39,7 @@ long-context rows yet; that is a campaign item, not a claim.
 | --- | --- |
 | Host | AMD Ryzen AI Max+ 395 / Radeon 8060S, `gfx1151`, 125 GiB visible, kernel 7.3.1-1-cachyos |
 | Model | unsloth/Qwen4-35B-A3B-GGUF, UD-Q4_K_XL (revision `baa46a43`), 35.4 GiB in two shards |
-| Draft | `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GiB) beside the target; admitted by the 35B MTP layout, end-to-end decode pending |
+| Draft | `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GiB) beside the target; admitted by the 35B MTP layout; end-to-end generation works (9/21 candidates in a 16-token smoke), speed pending |
 | Vision | `mmproj-BF16.gguf`; out of scope for this campaign |
 | Profiles | `strict` reference, `production` passing, `fast` alias for the same selections |
 | Backend | `hip_gfx1151` |
@@ -175,9 +175,11 @@ and `hipengine serve`.
    `blk.40.nextn.hc_head_{norm,down,up}`, and the merged
    `hc_{attn,ffn}_down_inject` rows (260×8192 = 256 low-rank rows plus 4 inject
    rows) are split at 256 into the slots the runtime binds. The loader
-   auto-detects the layout; the layer-level GPU draft forward passes. Remaining:
-   end-to-end MTP generation, speed, and the gate. Check: greedy parity with AR
-   on the canonical 12 cases; decode ≥ 1.5× AR.
+   auto-detects the layout; the layer-level GPU draft forward passes and the
+   provider is registered for the 35B plan key. A 16-token `LLM.generate` smoke
+   accepted 9 of 21 draft candidates across 6 cycles. Remaining: MTP speed and
+   the gate. Check: greedy parity with AR on the canonical 12 cases; decode
+   ≥ 1.5× AR.
 2. **One graph per token and fusion.** Collapse the 81 graph launches and 185
    direct launches per token; fuse Q8 pack8, gated-residual up/down and norm
    where the shapes are fixed. Check: dispatches/token and idle time down,
