@@ -52,7 +52,6 @@ def _bind(monkeypatch, profile_name, *, runner_handle=None):
 @pytest.mark.parametrize("profile_name,expected", [
     (ExecutionProfile.PRODUCTION, True),
     (ExecutionProfile.STRICT, False),
-    (ExecutionProfile.BATCH_INVARIANT, False),
 ])
 def test_the_binder_publishes_the_plan_decision_and_writes_no_switch(
         monkeypatch, profile_name, expected):

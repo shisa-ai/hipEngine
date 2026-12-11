@@ -6,8 +6,10 @@ from hipengine.generation import qwen4_exp_profiles as profiles
 from tests.test_unit_qwen4exp_q4_dp4a_owner_transport import _resolve, _bind
 
 
-@pytest.mark.parametrize('quant', profiles.QWEN4_EXP_QUANTS)
-@pytest.mark.parametrize('profile', list(ExecutionProfile))
+@pytest.mark.parametrize('quant,profile', sorted(
+    (key.quant, key.profile) for key in profiles._wanted_keys()
+    if not (key.profile is ExecutionProfile.PRODUCTION
+            and key.quant in profiles._WITHHELD_PRODUCTION)))
 def test_profiles_do_not_write_environment(monkeypatch, quant, profile):
     resolved = _resolve(profile, quant=quant)
     before = dict(os.environ)

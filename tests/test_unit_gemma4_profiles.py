@@ -264,15 +264,14 @@ def test_rebinding_strict_clears_prior_production_prefill_request(monkeypatch):
     assert generator.prefill_attention_variants is None
 
 
-def test_batch_invariant_is_not_registered_and_falls_back_to_strict() -> None:
+def test_batch_invariant_is_not_registered_and_is_refused() -> None:
+    from hipengine.execution_profiles import MissingRuntimeProfilePlanError
+
     _registered()
-    resolved = resolve_runtime_profile(
-        model=GEMMA4_GGUF_MODEL,
-        backend=GEMMA4_GGUF_BACKEND,
-        quant=GEMMA4_GGUF_QUANT,
-        profile=ExecutionProfile.BATCH_INVARIANT
-        if hasattr(ExecutionProfile, "BATCH_INVARIANT")
-        else "batch_invariant",
-    )
-    assert resolved.fell_back_to_strict is True
-    assert resolved.source_profile is ExecutionProfile.STRICT
+    with pytest.raises(MissingRuntimeProfilePlanError, match="no batch_invariant execution-profile plan"):
+        resolve_runtime_profile(
+            model=GEMMA4_GGUF_MODEL,
+            backend=GEMMA4_GGUF_BACKEND,
+            quant=GEMMA4_GGUF_QUANT,
+            profile=ExecutionProfile.BATCH_INVARIANT,
+        )

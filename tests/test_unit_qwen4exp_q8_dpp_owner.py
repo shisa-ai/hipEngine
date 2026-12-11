@@ -42,7 +42,7 @@ def test_unbound_default_ignores_retired_dpp_input(monkeypatch, raw):
     assert '_raw_env_value' not in inspect.getsource(linear._q8_dpp_reduction_raw)
 
 
-@pytest.mark.parametrize('profile', ['strict', 'production', 'batch_invariant'])
+@pytest.mark.parametrize('profile', ['strict', 'production'])
 def test_profiles_publish_enabled_dpp_without_process_writes(monkeypatch, profile):
     import os
     from hipengine.execution_profiles import resolve_runtime_profile

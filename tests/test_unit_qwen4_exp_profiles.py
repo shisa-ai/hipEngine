@@ -171,20 +171,17 @@ def _selection_map(resolved):
 
 
 def _enable_historical_q4km_plan_for_structure_test():
-    """Inspect quarantined implementation structure, never certify its arithmetic."""
-    from dataclasses import replace
+    """The Q4_K_M production plan resolves to its own binder."""
     from hipengine import execution_profiles as profiles
 
     key = profiles.RuntimeProfileKey(
         QWEN4_EXP_MODEL, QWEN4_EXP_BACKEND, "gguf_q4_k_m", ExecutionProfile.PRODUCTION
     )
     plan = profiles._RUNTIME_PROFILE_PLANS[key]
-    assert plan.qualification_failure is not None
-    assert _resolve(ExecutionProfile.PRODUCTION).fell_back_to_strict
-    profiles.register_runtime_profile_plan(
-        model=key.model, backend=key.backend, quant=key.quant, profile=key.profile,
-        plan=replace(plan, qualification_failure=None), replace=True,
-    )
+    # The plan is no longer withheld (its 2026-09-30 failure was a retired
+    # strict-KL gate), so it resolves to its own production binder.
+    assert plan.qualification_failure is None
+    assert not _resolve(ExecutionProfile.PRODUCTION).fell_back_to_strict
 
 
 def test_historical_q4km_manifest_structure_not_qualification() -> None:
@@ -1167,7 +1164,6 @@ def _dp2_pair_admitted(monkeypatch, decision: bool, *, layer: int = 24, rows: in
 @pytest.mark.parametrize("profile,quant,enabled", [
     (ExecutionProfile.PRODUCTION, "gguf_ud_q4_k_xl", True),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", False),
-    (ExecutionProfile.BATCH_INVARIANT, "gguf_ud_q4_k_xl", False),
     (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", False),
     (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", False),
 ])
@@ -1232,9 +1228,8 @@ def test_dp2_pair_binding_reaches_a_runner_built_after_the_bind():
     (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", "quad"),
     # This plan falls back to the strict binder, whose selections keep the
     # single-head parent.
-    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", "parent"),
+    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", "quad"),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", "parent"),
-    (ExecutionProfile.BATCH_INVARIANT, "gguf_ud_q4_k_xl", "parent"),
 ])
 def test_qsa_prefill_head_mode_follows_the_binder_scope(profile, quant, expected):
     """The binder publishes the retired switch's own scope, not a manifest row.
@@ -1254,8 +1249,7 @@ def test_qsa_prefill_head_mode_follows_the_binder_scope(profile, quant, expected
     assert "HIPENGINE_QWEN4_EXP_QSA_HEAD_PAIR" not in os.environ
 
 
-@pytest.mark.parametrize('profile', [ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION,
-                                     ExecutionProfile.BATCH_INVARIANT])
+@pytest.mark.parametrize('profile', [ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION])
 def test_raw_prefill_profile_policy_ignores_ambient_and_reaches_late_runner(monkeypatch, profile):
     from hipengine.runtime.qwen4_exp_runner import RawPrefillPolicy
     from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
@@ -1333,11 +1327,10 @@ def test_no_plan_declares_the_diagnostic_pair_leaf():
 
 @pytest.mark.parametrize("profile,quant,enabled", [
     (ExecutionProfile.PRODUCTION, "gguf_ud_q4_k_xl", True),
-    # This plan falls back to the strict binder, which binds the parent leg.
-    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", False),
+    # The Q4_K_M production plan rides the same Q8 raw-MMQ lane.
+    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", True),
     (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", True),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", False),
-    (ExecutionProfile.BATCH_INVARIANT, "gguf_ud_q4_k_xl", False),
 ])
 def test_token64_dense_leg_follows_the_q8_mmq_prefill_lane(profile, quant, enabled):
     """The leg rides the profile's Q8 raw-MMQ lane, not a process-wide switch."""
@@ -1355,11 +1348,10 @@ def test_token64_dense_leg_follows_the_q8_mmq_prefill_lane(profile, quant, enabl
 
 @pytest.mark.parametrize("profile,quant,enabled", [
     (ExecutionProfile.PRODUCTION, "gguf_ud_q4_k_xl", True),
-    # This plan falls back to the strict binder, which binds the scalar parents.
-    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", False),
+    # The Q4_K_M production plan rides the same Q8 MMQ lane.
+    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", True),
     (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", True),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", False),
-    (ExecutionProfile.BATCH_INVARIANT, "gguf_ud_q4_k_xl", False),
 ])
 def test_mmq_vector_children_follow_the_q8_mmq_lane(profile, quant, enabled):
     """Both children ride the profile's lane, not a process-wide switch."""
@@ -1591,21 +1583,26 @@ def test_fast_carries_the_production_plan_until_a_route_lands_in_it() -> None:
     assert _selection_map(fast) == _selection_map(production)
 
 
-def test_fast_is_opt_in_and_registered_only_for_the_in_envelope_quant() -> None:
-    from hipengine.execution_profiles import resolve_default_execution_profile
+def test_fast_is_opt_in_and_registered_only_for_the_ud_lane_quants() -> None:
+    from hipengine.execution_profiles import (
+        MissingRuntimeProfilePlanError,
+        resolve_default_execution_profile,
+    )
 
     register_gfx1151_kernels(replace=True)
     register_qwen4_exp_gfx1151_profiles()
-    for quant in QWEN4_EXP_QUANTS:
+    for quant in (*QWEN4_EXP_QUANTS, QWEN4_35B_A3B_QUANT):
         assert (
             resolve_default_execution_profile(
                 model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant
             )
-            is (ExecutionProfile.STRICT if quant == "gguf_q4_k_m" else ExecutionProfile.PRODUCTION)
+            is (ExecutionProfile.STRICT if quant == QWEN4_35B_A3B_QUANT
+                else ExecutionProfile.PRODUCTION)
         )
-    unregistered = _resolve(ExecutionProfile.FAST, quant="gguf_q4_k_m")
-    assert unregistered.fell_back_to_strict
-    assert unregistered.source_profile is ExecutionProfile.STRICT
+    assert _resolve(ExecutionProfile.FAST, quant=QWEN4_35B_A3B_QUANT).source_profile is (
+        ExecutionProfile.FAST)
+    with pytest.raises(MissingRuntimeProfilePlanError, match="no fast execution-profile plan"):
+        _resolve(ExecutionProfile.FAST, quant="gguf_q4_k_m")
 
 
 def test_dense_f16_projection_binding_is_runner_owned() -> None:
@@ -1623,8 +1620,8 @@ def test_dense_f16_projection_binding_is_runner_owned() -> None:
                 ("f32", "f16_wmma_f32_hidden_f32_out"))
     assert first.dense_f16_gemm_variants == expected
     assert first.runner.dense_f16_gemm_variants == expected
-    assert dict(second.runner.dense_f16_gemm_variants) == {
-        "bf16": "f32_hidden_f32_out", "f32": "f32_hidden_f32_out"}
+    # Strict selects the scalar parent, which reroutes nothing.
+    assert second.runner.dense_f16_gemm_variants == ()
     clone = SimpleNamespace()
     _inherit_lane_decisions(first, clone)
     assert clone.dense_f16_gemm_variants == expected
@@ -1777,8 +1774,9 @@ def test_production_binder_publishes_the_f16_routes_and_strict_retracts_them() -
     other.binder(other_owner, other)
     assert other_owner.gr_wide is False
     assert other_owner.runner.gr_wide is False
-    assert other.fell_back_to_strict
-    assert other_owner.gdn_colwarps_layers == other_owner.runner.gdn_colwarps_layers == ""
+    assert not other.fell_back_to_strict
+    q4km_layers = ",".join(map(str, range(27, 48)))
+    assert other_owner.gdn_colwarps_layers == other_owner.runner.gdn_colwarps_layers == q4km_layers
     assert owner.gdn_colwarps_layers == all_layers
 
     production.binder(owner, production)

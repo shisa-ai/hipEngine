@@ -6,12 +6,13 @@ worklog entry, no README or CHANGELOG edit. Grep here before trying a
 mechanism. See [`../docs/OPTIMIZATION.md`](../docs/OPTIMIZATION.md) §6.
 
 Columns: **Gate** is the operator-gate result (`pass`, `fail`, or `n/a`).
-**Decision** is `kept`, `rejected (speed)`, `rejected (quality)`, or
-`re-screen`. `re-screen` marks a candidate rejected only by the strict-relative
+**Decision** is `kept` (with the profile it landed in), `rejected (speed)`,
+`rejected (quality)`, or `re-screen`. `re-screen` marks a candidate rejected only by the strict-relative
 KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-11 | Qwen4-35B-A3B / 8060S | Whole prefill + decode | Flash-Next UD production lane on the Qwen4 strict plan (routed F16 experts, WMMA QSA prefill, F16 router, dense-wide, F16 dense GEMM, row-split GDN) | prefill 3.0-3.6x strict (1,451-1,839 tok/s), decode +2-4%; gold NLL -0.0032 overall, mixed_ja_en +0.028 | n/a (Flash-Next kernels) | kept (fast); production withheld on the mixed_ja_en category | `benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate.json` |
 | 2026-12-05 | Qwen4-35B-A3B / 8060S | Recurrence (GDN) prefill | Four-lane FP32 split of each state column | GDN kernel −25% (19.3 → 14.4 ms); 4K prefill −1.6% | pass (rel L2 2.9e-7) | re-screen | `qwen4-35b-a3b@cd86b0e2d` |
 | 2026-12-05 | Qwen4-35B-A3B / 8060S | Gated-residual up prefill | Rank-256 integer WMMA | 4K prefill −6.5% | n/a | re-screen | `qwen4-35b-a3b@f757b68e7` |
 | 2026-12-05 | Qwen4-35B-A3B / 8060S | Expert down (Q6_K) prefill | Block-local FP16 accumulation every 64 inputs | kernel 23.2 → 9.6 ms; 4K prefill −4.5% | n/a | re-screen | `qwen4-35b-a3b@4c3d7ff43` |
@@ -22,4 +23,4 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 | 2026-12-04 | Qwen4-35B-A3B / 8060S | Dense Q8 prefill | In-kernel integer matrix path (IU8) | 4K prefill 10.91 → 9.86 s | n/a | re-screen | `qwen4-35b-a3b@90b9245df` |
 | 2026-12-04 | Qwen4-35B-A3B / 8060S | Dense Q8 prefill | LDS-staged FP32 | neutral | n/a | rejected (speed) | `qwen4-35b-a3b@90b9245df` |
 | 2026-12-04 | Qwen4-35B-A3B / 8060S | Dense Q8 + recurrence prefill | Flash-Next dense-wide Q8; tiled recurrence | faster (not quantified) | n/a | re-screen | `qwen4-35b-a3b@464615429` |
-| 2026-12-04 | Qwen4-35B-A3B / 8060S | Routed experts prefill | Flash-Next routed F16 WMMA | faster (not quantified) | n/a | re-screen | `qwen4-35b-a3b@921e1fd90` |
+| 2026-12-04 | Qwen4-35B-A3B / 8060S | Routed experts prefill | Flash-Next routed F16 WMMA | faster (not quantified); now part of the 2026-12-11 UD lane row | n/a | kept (fast) | `qwen4-35b-a3b@921e1fd90` |

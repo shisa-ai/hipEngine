@@ -1,8 +1,10 @@
-"""Qwen4-35B-A3B's UD layout resolves to its own quant key and strict-only plans.
+"""Qwen4-35B-A3B resolves to its own plan key and inherits the UD production lane.
 
-Auto selection matches a header's tensor inventory to one storage layout. The
-Qwen4-35B-A3B layout must not select the Flash-Next plans, whose production
-routes were certified on other tensor types and shapes.
+Auto selection reads the geometry from the header. The Qwen4-35B-A3B key has
+its own strict plan (its exact shape-specific routes), and its production plan
+is the family's UD production lane applied on top of that strict plan. That
+plan failed one category of the model-quality gate on 2026-12-11, so it is
+withheld as production and runs as the opt-in fast profile.
 """
 from __future__ import annotations
 
@@ -51,7 +53,7 @@ def test_flash_next_inventory_keeps_its_quant(monkeypatch) -> None:
     assert llm.resolved_quant == "gguf_ud_q4_k_xl"
 
 
-def _assert_qwen4_layout_selects_strict_arithmetic():
+def _assert_qwen4_layout_inherits_the_ud_production_plan():
     from hipengine.generation.qwen4_exp_profiles import register_qwen4_exp_gfx1151_profiles
     from hipengine.kernels import backends
 
@@ -59,45 +61,46 @@ def _assert_qwen4_layout_selects_strict_arithmetic():
     backends.selected_device_arches = lambda **kwargs: ("gfx1151",)
     register_qwen4_exp_gfx1151_profiles()
 
-    def engine(**kwargs):
-        llm = LLM("/renamed/model.gguf", backend="hip_gfx1151", quant=QWEN4_35B_A3B_UD_Q4_K_XL, **kwargs)
+    def engine(quant=QWEN4_35B_A3B_UD_Q4_K_XL, **kwargs):
+        llm = LLM("/renamed/model.gguf", backend="hip_gfx1151", quant=quant, **kwargs)
         llm._weight_index = SimpleNamespace(path=Path("/x"), architecture="qwen4exp", metadata={}, tensors=())
         llm._model_plugin = QWEN4_EXP_GGUF
         return llm
 
-    # The recorded production failure selects the strict profile by default.
-    assert engine().resolved_execution_profile == "strict"
-    strict = engine(execution_profile="strict")
-    assert strict.resolved_execution_profile == "strict"
-    assert strict.execution_profile_fell_back_to_strict is False
-
     def selected(engine_object):
-        return [
-            (row["layer"], row["scope"], row["selected_variant"])
+        return {
+            (row["layer"], row["scope"]): row["selected_variant"]
             for row in engine_object.execution_profile_manifest["selections"]
-        ]
+        }
 
-    # Naming another profile runs the strict plan and says so.
-    for named in ("production", "batch_invariant", "fast"):
-        fell_back = engine(execution_profile=named)
-        assert fell_back.resolved_execution_profile == named
-        assert fell_back.execution_profile_fell_back_to_strict is True
-        assert selected(fell_back) == selected(strict)
-        if named == "production":
-            assert "routed-f16-rejected.json" in fell_back.execution_profile_qualification_failure
+    # The production plan is withheld: no profile named runs strict, and a
+    # named production request is refused with the gate evidence.
+    default = engine()
+    assert default.resolved_execution_profile == "strict"
+    with pytest.raises(Exception, match="withheld: model-quality gate failed.*quality-gate.json"):
+        _ = engine(execution_profile="production").resolved_execution_profile
+    strict = engine(execution_profile="strict")
+    fast = engine(execution_profile="fast")
+    assert fast.resolved_execution_profile == "fast"
+    assert fast.execution_profile_fell_back_to_strict is False
+    assert set(selected(fast)) == set(selected(strict))
 
-    # Flash-Next's UD layout keeps its certified production default.
-    flash_next = LLM("/renamed/model.gguf", backend="hip_gfx1151", quant="gguf_ud_q4_k_xl")
-    flash_next._weight_index = SimpleNamespace(
-        path=Path("/x"), architecture="qwen4exp", metadata={}, tensors=()
-    )
-    flash_next._model_plugin = QWEN4_EXP_GGUF
-    assert flash_next.resolved_execution_profile == "production"
-    assert flash_next.execution_profile_fell_back_to_strict is False
-    assert selected(flash_next) != selected(strict)
+    # The UD lane's routed F16 experts and WMMA attention run on top of the
+    # Qwen4 exact plan, with the same choices as Flash-Next's UD production.
+    changed = {key for key, variant in selected(fast).items() if variant != selected(strict)[key]}
+    assert ("moe_linear", "prefill_rows_ge64_exact_grouped_q4_gate_up") in changed
+    assert selected(fast)[("qsa_sparse_attention", "prefill_h256_page256_sparse_rows_ge16")] == (
+        "wmma_f16_masked_prefill_f32")
+    flash_next = engine(quant="gguf_ud_q4_k_xl", execution_profile="production")
+    for key in changed:
+        assert selected(fast)[key] == selected(flash_next)[key], key
+
+    # batch_invariant has no plan: it is refused, not run as strict.
+    with pytest.raises(Exception, match="no batch_invariant execution-profile plan"):
+        _ = engine(execution_profile="batch_invariant").resolved_execution_profile
 
 
-def test_qwen4_layout_selects_strict_arithmetic() -> None:
+def test_qwen4_layout_inherits_the_ud_production_plan() -> None:
     import subprocess
     import sys
 
@@ -106,7 +109,7 @@ def test_qwen4_layout_selects_strict_arithmetic() -> None:
             sys.executable,
             "-c",
             "import runpy, pytest; ns = runpy.run_path(" + repr(__file__) + "); "
-            "ns['_assert_qwen4_layout_selects_strict_arithmetic']()",
+            "ns['_assert_qwen4_layout_inherits_the_ud_production_plan']()",
         ],
         check=True,
         timeout=60,

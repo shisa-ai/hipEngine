@@ -48,10 +48,13 @@ from hipengine.loading.qwen4_exp_gguf import QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B
 QWEN4_EXP_MODEL = "qwen4_exp_gguf"
 QWEN4_EXP_BACKEND = "hip_gfx1151"
 QWEN4_EXP_QUANTS = ("gguf_q4_k_m", "gguf_ud_q4_k_xl")
-#: Qwen4-35B-A3B's UD-Q4_K_XL storage layout: strict only until a production
-#: route is certified on its own tensor types and shapes.
+#: Plan key for the Qwen4-35B-A3B geometry. Its plans are the Flash-Next UD
+#: plans re-expressed on its own scopes: the strict plan adds its exact
+#: shape-specific routes, and production takes the UD production lane.
 QWEN4_35B_A3B_QUANT = QWEN4_35B_A3B_UD_Q4_K_XL
-QWEN4_35B_A3B_STRICT_ONLY_QUANTS = (QWEN4_35B_A3B_QUANT,)
+#: Quants the binder runs on the UD production lane (arithmetic recovery plus
+#: the F16-operand route composition) rather than the integer Q4_K_M lane.
+UD_LANE_QUANTS = ("gguf_ud_q4_k_xl", QWEN4_35B_A3B_QUANT)
 PRODUCTION_MOE_PREFILL_ENV = "HIPENGINE_QWEN4_EXP_PRODUCTION_MOE_PREFILL"
 Q8_MMQ_PREFILL_ENV = "HIPENGINE_QWEN4_EXP_Q8_MMQ_PREFILL"
 Q8_WMMA_LAYERS_ENV = "HIPENGINE_QWEN4_EXP_Q8_WMMA_LAYERS"
@@ -62,7 +65,7 @@ Q8_WMMA_LAYERS_ENV = "HIPENGINE_QWEN4_EXP_Q8_WMMA_LAYERS"
 # arithmetic-recovery plan. The complete composition passes the calibrated
 # production envelope against strict, and every route keeps its strict
 # fallback.
-F16_ROUTE_QUANTS = ("gguf_ud_q4_k_xl",)
+F16_ROUTE_QUANTS = ("gguf_ud_q4_k_xl", QWEN4_35B_A3B_QUANT)
 # The opt-in fast profile is where a reduced-precision route lands before its
 # production gate. It carries no route beyond the production plan at present.
 FAST_QUANTS = F16_ROUTE_QUANTS
@@ -287,6 +290,7 @@ _DENSE_WIDE_TAIL_EVIDENCE = (
 
 _DENSE_F16_GEMM_SCOPE = "prefill_rows_ge64_n_ge16_k_multiple32_dense_projection"
 _DENSE_BF16_K2048_ROWTILE8_SCOPE = "prefill_rows_512_4096_k2048_dense_bf16"
+_DENSE_F16_GEMM_PARENT = "f32_hidden_f32_out"
 
 
 def _dense_f16_gemm_selections(*, production: bool) -> tuple[VariantSelection, ...]:
@@ -632,7 +636,7 @@ _ORDERED_V1 = "strict_ordered_three_pass_spans"
 _ORDERED_V2 = "strict_ordered_three_pass_v2_spans"
 
 
-def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
+def _qwen4_35b_exact_selections() -> tuple[VariantSelection, ...]:
     replacements = {
         "ungrouped_prefill_rows_ge64_q5k_gate_up": _GROUPED_ROW4,
         _ORDERED_SCOPE: _ORDERED_V1,
@@ -728,6 +732,65 @@ def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
         _selection("linear", "qwen4exp_single_row_vocab_projection",
                    Q6_VOCAB_FIXED_DECODE_VARIANT, "vocab_pack8_gemv_f32_f32_out", "gguf_q6_k",
                    evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q6-head-fixed.json"),
+    )
+
+
+#: Flash-Next UD production scopes that name Flash-Next's own GDN head
+#: geometry (hv48). Qwen4-35B-A3B selects its serial GDN owner on its own hv32
+#: scope, so these rows would only shadow that choice.
+_FLASH_NEXT_ONLY_PRODUCTION_SCOPES = frozenset({
+    _GDN_NARROW_SCOPE,
+    "prefill_rows_gt4096_serial_gdn_hk16_hv48_d128",
+})
+
+
+def _ud_production_overrides(
+    *, gdn_prefill_variant: str | None = None,
+) -> dict[tuple[str, str], VariantSelection]:
+    """The UD production plan's choices that differ from its strict plan."""
+
+    strict = {(row.layer, row.scope): row for row in _strict_selections(recovery=True)}
+    return {
+        (row.layer, row.scope): row
+        for row in _f16_route_selections(gdn_prefill_variant=gdn_prefill_variant)
+        if row.scope not in _FLASH_NEXT_ONLY_PRODUCTION_SCOPES
+        and row.selected_variant != strict[(row.layer, row.scope)].selected_variant
+    }
+
+
+def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
+    """Qwen4-35B-A3B exact routes plus the strict rows of every UD production scope.
+
+    The production plan may only select scopes the strict plan declares, so a
+    UD production scope that the exact plan does not name enters here with the
+    UD strict plan's own selection.
+    """
+
+    exact = _qwen4_35b_exact_selections()
+    named = {(row.layer, row.scope) for row in exact}
+    ud_strict = {(row.layer, row.scope): row for row in _strict_selections(recovery=True)}
+    return exact + tuple(
+        ud_strict[key] for key in _ud_production_overrides() if key not in named
+    )
+
+
+def _qwen4_35b_production_selections(
+    *, gdn_prefill_variant: str | None = None,
+) -> tuple[VariantSelection, ...]:
+    """The UD production lane on Qwen4-35B-A3B's own strict plan.
+
+    Every scope the UD production plan changes relative to its strict plan
+    takes the production choice; every other scope keeps the Qwen4-35B exact
+    route. A new model in the family inherits the family's production plan:
+    the routes' dispatch-time guards decide which shapes they cover.
+    """
+
+    overrides = _ud_production_overrides(gdn_prefill_variant=gdn_prefill_variant)
+    # Every production row falls back to this plan's own strict selection.
+    return tuple(
+        replace(overrides.get((row.layer, row.scope), row),
+                strict_fallback_variant=row.selected_variant)
+        for row in _qwen4_35b_strict_selections()
     )
 
 
@@ -1333,7 +1396,7 @@ def _gdn_colwarps_prefill_enabled(
 
     if not production:
         return False
-    if quant == "gguf_ud_q4_k_xl" and _GDN_COLWARPS_PREFILL_FLAG in recovery_flags:
+    if quant in UD_LANE_QUANTS and _GDN_COLWARPS_PREFILL_FLAG in recovery_flags:
         return False
     return True
 
@@ -1373,7 +1436,7 @@ def _publish_q4_layers(generator: Any, *, production: bool) -> None:
 def _publish_q4_prefill(generator: Any, *, production: bool, quant: str | None) -> None:
     """Publish the plain-Q4 prefill choice after the existing UD recovery."""
     enabled = production and not (
-        quant == 'gguf_ud_q4_k_xl' and 'Q4_IU8_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
+        quant in UD_LANE_QUANTS and 'Q4_IU8_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_Q4_IU8_PREFILL', '1' if enabled else '0')
     generator.q4_iu8_prefill_enabled = enabled
     runner = getattr(generator, 'runner', None)
@@ -1413,7 +1476,7 @@ def _publish_gr_iu8(generator: Any, *, production: bool, quant: str | None) -> N
     from hipengine.runtime.qwen4_exp_runner import GRIU8Policy
     def enabled(flag):
         return production and not (
-            quant == 'gguf_ud_q4_k_xl' and flag in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
+            quant in UD_LANE_QUANTS and flag in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
     policy = GRIU8Policy(enabled('GR_IU8'), enabled('GR_IU8_DOWN'))
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_GR_IU8', '1' if policy.up else '0')
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_GR_IU8_DOWN', '1' if policy.down else '0')
@@ -1426,7 +1489,7 @@ def _publish_gr_iu8(generator: Any, *, production: bool, quant: str | None) -> N
 def _publish_selected_q8_down(generator: Any, *, production: bool, quant: str | None) -> None:
     """Publish the gate after the UD recovery and restoration decisions."""
     enabled = production
-    if production and quant == 'gguf_ud_q4_k_xl':
+    if production and quant in UD_LANE_QUANTS:
         flag = 'Q8_0_SELECTED_WMMA_DOWN'
         if flag in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS:
             enabled = False
@@ -1443,7 +1506,7 @@ def _publish_flash_prefill(generator: Any, *, production: bool, quant: str | Non
     """Publish the effective pair after the UD arithmetic-recovery decision."""
     from hipengine.runtime.qwen4_exp_runner import QSAFlashPrefillPolicy
     enabled = production and not (
-        quant == 'gguf_ud_q4_k_xl' and 'QSA_FLASH_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
+        quant in UD_LANE_QUANTS and 'QSA_FLASH_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
     layers = ','.join(map(str, PRODUCTION_QSA_FLASH_PREFILL_LAYERS)) if production else ''
     policy = QSAFlashPrefillPolicy(enabled, layers)
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_QSA_FLASH_PREFILL', '1' if enabled else '0')
@@ -1568,7 +1631,7 @@ def _bind(
         # Sparse PLE mmap reads must not trigger sequential readahead. The
         # mapping owns the hint across remaps; explicit full-table warming
         # temporarily restores sequential access.
-        qualified = production and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl"
+        qualified = production and resolved.manifest.get("quant") in UD_LANE_QUANTS
         mode = "random" if qualified else "normal"
         table.configure_mapping_access(mode)
     _publish_production_moe_prefill(generator, production)
@@ -1607,7 +1670,7 @@ def _bind(
         production
         and resolved.profile is ExecutionProfile.PRODUCTION
         and not resolved.fell_back_to_strict
-        and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl"
+        and resolved.manifest.get("quant") in UD_LANE_QUANTS
     )
     # The token64 dense leg follows the Q8 raw-MMQ prefill lane the profile
     # already binds: production (and the fast route that shares this binder)
@@ -1805,7 +1868,7 @@ def _bind(
     # parent stays ahead of it inside its own gate.
     gdn_peer_prefill_layers = (
         ",".join(map(str, PRODUCTION_GDN_PEER_PREFILL_LAYERS))
-        if production and resolved.manifest.get("quant") != "gguf_ud_q4_k_xl"
+        if production and resolved.manifest.get("quant") not in UD_LANE_QUANTS
         else None
     )
     # Profile choices publish directly on generator/runner owners.
@@ -1816,14 +1879,18 @@ def _bind(
     generator.dense_wide_tail_variant = (
         next(row["selected_variant"] for row in resolved.manifest["selections"]
              if row["scope"] == _DENSE_WIDE_TAIL_SCOPE)
-        if production and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl"
+        if production and resolved.manifest.get("quant") in UD_LANE_QUANTS
         else _DENSE_WIDE_TAIL_PARENT
     )
+    # One reroute per registry quant; the dispatcher reads the last. A row
+    # that selects the scalar parent reroutes nothing, so it is not published:
+    # it cannot shadow another scope's route for the same quant.
     generator.dense_f16_gemm_variants = tuple(
         (row["registry_quant"], row["selected_variant"])
         for row in resolved.manifest["selections"]
         if (row["scope"].startswith(_DENSE_F16_GEMM_SCOPE + "_")
             or row["scope"] == _DENSE_BF16_K2048_ROWTILE8_SCOPE)
+        and row["selected_variant"] != _DENSE_F16_GEMM_PARENT
     )
     generator.dense_f16_pair_enabled = dp2_pair_enabled
     generator.dense_mmq_token64_enabled = dense_mmq_token64_enabled
@@ -1989,7 +2056,7 @@ def _bind(
         runner.q8_down_bundle_prefill = q8_down_bundle_prefill
         runner.q8_down_register = q8_down_register
         runner.q8_mapped_down = q8_mapped_down
-    if production and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl":
+    if production and resolved.manifest.get("quant") in UD_LANE_QUANTS:
         _publish_q4_dp4a_decode(
             generator, False, q4_dp4a_decode_layers)
         _publish_production_moe_prefill(generator, False)
@@ -2082,7 +2149,7 @@ def _bind(
     _publish_q8_down_variant(
         generator,
         PRODUCTION_Q8_QSA_RESTORED_FLAGS["Q8_DOWN_VARIANT"]
-        if production and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl"
+        if production and resolved.manifest.get("quant") in UD_LANE_QUANTS
         else _Q8_DOWN_WMMA_VARIANT,
     )
     if production:
@@ -2093,6 +2160,19 @@ def _bind(
         )
         if callable(configure):
             configure()
+
+
+#: Production plans withheld on a model-quality gate failure
+#: (EXECUTION-PROFILES section 4.2). A withheld plan is never the default and a
+#: named request for it is refused; its routes stay available as ``fast``.
+_WITHHELD_PRODUCTION = {
+    QWEN4_35B_A3B_QUANT: (
+        "model-quality gate failed on 2026-12-11: category mixed_ja_en "
+        "dNLL +0.0282 > 0.02 (overall -0.0032 and retrieval 16/16 pass), "
+        "benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate.json. "
+        "Its routes run as the fast profile; scripts/quality_gate.py clears it"
+    ),
+}
 
 
 def _strict_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
@@ -2106,6 +2186,8 @@ def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None
 def _plan_selections(
     quant: str, *, gdn_prefill_variant: str | None = None,
 ) -> tuple[VariantSelection, ...]:
+    if quant == QWEN4_35B_A3B_QUANT:
+        return _qwen4_35b_production_selections(gdn_prefill_variant=gdn_prefill_variant)
     if quant in F16_ROUTE_QUANTS:
         return _f16_route_selections(gdn_prefill_variant=gdn_prefill_variant)
     return _production_selections(
@@ -2120,8 +2202,7 @@ def _wanted_keys() -> set[RuntimeProfileKey]:
         for quant in QWEN4_EXP_QUANTS
         for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION)
     } | {_key(quant, ExecutionProfile.FAST) for quant in FAST_QUANTS} | {
-        _key(quant, profile)
-        for quant in QWEN4_35B_A3B_STRICT_ONLY_QUANTS
+        _key(QWEN4_35B_A3B_QUANT, profile)
         for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION)
     }
 
@@ -2181,16 +2262,19 @@ def register_qwen4_exp_gfx1151_profiles(
         return False
     if existing & wanted:
         raise RuntimeError("Qwen4Exp gfx1151 profile registry is partially populated")
-    for quant in QWEN4_EXP_QUANTS:
+    strict_plans = {
+        quant: _strict_selections(recovery=quant == "gguf_ud_q4_k_xl")
+        for quant in QWEN4_EXP_QUANTS
+    }
+    strict_plans[QWEN4_35B_A3B_QUANT] = _qwen4_35b_strict_selections()
+    for quant, strict_selections in strict_plans.items():
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
             backend=QWEN4_EXP_BACKEND,
             quant=quant,
             profile=ExecutionProfile.STRICT,
             plan=RuntimeProfilePlan(
-                selections=_strict_selections(
-                    recovery=quant == "gguf_ud_q4_k_xl",
-                ),
+                selections=strict_selections,
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",
                 binder=_strict_binder,
@@ -2208,33 +2292,8 @@ def register_qwen4_exp_gfx1151_profiles(
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",
                 binder=_production_binder,
-                qualification_failure=(
-                    "Numerical envelope failed: "
-                    "benchmarks/results/2026-09-30-qwen4exp-gdn-multicolumn-q4km/gate.json"
-                    if quant == "gguf_q4_k_m" else None
-                ),
+                qualification_failure=_WITHHELD_PRODUCTION.get(quant),
             ),
-        )
-    # Record the observed production failure so an omitted profile selects
-    # the Qwen4 strict manifest rather than bypassing the binder entirely.
-    for quant in QWEN4_35B_A3B_STRICT_ONLY_QUANTS:
-        strict_plan = RuntimeProfilePlan(
-            selections=_qwen4_35b_strict_selections(),
-            kv_policy="paged_bf16_qsa_index_f32",
-            graph_policy="request_owned_exact_moe_graph_c1",
-            binder=_strict_binder,
-        )
-        register_runtime_profile_plan(
-            model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant,
-            profile=ExecutionProfile.STRICT, plan=strict_plan,
-        )
-        register_runtime_profile_plan(
-            model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant,
-            profile=ExecutionProfile.PRODUCTION,
-            plan=replace(strict_plan, qualification_failure=(
-                "Routed F16 expert prefill failed the numerical envelope: "
-                "benchmarks/results/2026-12-04-gfx1151-qwen4-routed-f16-rejected.json"
-            )),
         )
     for quant in FAST_QUANTS:
         register_runtime_profile_plan(
@@ -2271,7 +2330,7 @@ __all__ = [
     "QWEN4_EXP_MODEL",
     "QWEN4_EXP_QUANTS",
     "QWEN4_35B_A3B_QUANT",
-    "QWEN4_35B_A3B_STRICT_ONLY_QUANTS",
+    "UD_LANE_QUANTS",
     "qwen4_exp_gfx1151_profiles_registered",
     "register_qwen4_exp_gfx1151_profiles",
 ]

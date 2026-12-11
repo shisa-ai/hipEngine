@@ -442,8 +442,6 @@ def _decode_rows(resolved):
         # comment for the artifacts.
         (ExecutionProfile.PRODUCTION, DECODE_ATTENTION_FLASH_LONG),
         (ExecutionProfile.STRICT, DECODE_ATTENTION_PLAIN),
-        # batch_invariant is deliberately unregistered: it falls back to strict.
-        (ExecutionProfile.BATCH_INVARIANT, DECODE_ATTENTION_PLAIN),
     ],
 )
 def test_the_profile_selects_the_scoped_decode_route(profile, expected) -> None:
@@ -469,7 +467,6 @@ def test_the_binder_binds_the_selected_decode_variant(
     for profile, expected in (
         (ExecutionProfile.PRODUCTION, (DECODE_ATTENTION_FLASH_LONG,)),
         (ExecutionProfile.STRICT, (DECODE_ATTENTION_PLAIN,)),
-        (ExecutionProfile.BATCH_INVARIANT, (DECODE_ATTENTION_PLAIN,)),
     ):
         resolved = _resolved(profile)
         generator = SimpleNamespace()

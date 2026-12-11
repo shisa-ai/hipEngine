@@ -27,7 +27,7 @@ def test_unbound_default_ignores_retired_family_input(monkeypatch, raw):
     assert 'EXACT_EXPERT_GRID' not in inspect.getsource(runtime.resolve_expert_grid_policy)
 
 
-@pytest.mark.parametrize('profile', ['strict', 'production', 'batch_invariant'])
+@pytest.mark.parametrize('profile', ['strict', 'production'])
 def test_profiles_publish_both_families_without_process_writes(monkeypatch, profile):
     import os
     from hipengine.execution_profiles import resolve_runtime_profile

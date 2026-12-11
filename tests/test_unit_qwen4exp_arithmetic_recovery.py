@@ -97,20 +97,21 @@ def test_ud_profile_recovers_arithmetic_but_keeps_exact_owners(monkeypatch):
                    for variant in variants)
 
 
-def test_failed_q4km_profile_binding_uses_strict(monkeypatch):
+def test_q4km_production_binds_its_integer_lane_without_process_writes(monkeypatch):
     monkeypatch.setattr(os, "environ", os.environ.copy())
     profile = resolve("gguf_q4_k_m")
     generator = SimpleNamespace()
     profile.binder(generator, profile)
-    assert profile.fell_back_to_strict
-    assert generator.q8_mmq_prefill_enabled is False
+    assert not profile.fell_back_to_strict
+    assert profile.binder.__name__ == "_production_binder"
+    assert generator.q8_mmq_prefill_enabled is True
     assert "HIPENGINE_QWEN4_EXP_Q8_MMQ_PREFILL" not in os.environ
-    assert generator.q8_selected_down_enabled is False
+    assert generator.q8_selected_down_enabled is True
     assert "HIPENGINE_QWEN4_EXP_Q8_0_SELECTED_WMMA_DOWN" not in os.environ
 
 
 def test_production_ud_owner_and_quarantined_q4km_binding(monkeypatch):
-    """UD keeps its row-split owner; failed Q4_K_M uses strict serial recurrence."""
+    """UD keeps its row-split owner; Q4_K_M runs its multi-column tiled owner."""
     from hipengine.kernels.registry import resolve as resolve_kernel
 
     monkeypatch.setattr(os, "environ", os.environ.copy())
@@ -138,18 +139,14 @@ def test_production_ud_owner_and_quarantined_q4km_binding(monkeypatch):
     ]
     assert "qwen4exp_gdn_tiled16_multi_prefill" not in recovery_gdn, recovery_gdn
 
-    # The failed Q4_K_M composition is quarantined, so its tiled owner cannot run.
+    # The Q4_K_M production plan runs its own multi-column tiled owner.
     other = resolve("gguf_q4_k_m")
     other_owner = SimpleNamespace()
     other.binder(other_owner, other)
-    assert other.fell_back_to_strict
-    assert other_owner.gdn_colwarps_prefill is False
+    assert not other.fell_back_to_strict
+    assert other_owner.gdn_colwarps_prefill is True
+    assert other_owner.gdn_tile16_variant == "qwen4exp_gdn_tiled16_multi_prefill"
     assert "HIPENGINE_QWEN4_EXP_GDN_COLWARPS_PREFILL" not in os.environ
-    # The quarantine is the closed gate plus an unbound owner, so no tiled leaf
-    # can be selected even if a diagnostic names one.
-    assert other_owner.gdn_tile16_variant is None
-    assert not any("tiled16" in row["selected_variant"]
-                   for row in other.manifest["selections"])
     # UD declares the composition route as well as decode and serial fallback.
     # The checked serial owner covers 2-4096 rows; wide remains above4096.
     recovery_scopes = {row["scope"]: row["selected_variant"]

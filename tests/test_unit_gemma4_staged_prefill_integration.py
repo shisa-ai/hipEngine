@@ -835,8 +835,6 @@ def _exact_prefill_rows(resolved):
     [
         (ExecutionProfile.PRODUCTION, EXACT_PREFILL_ATTENTION_STAGED),
         (ExecutionProfile.STRICT, EXACT_PREFILL_ATTENTION_PLAIN),
-        # batch_invariant is deliberately unregistered: it falls back to strict.
-        (ExecutionProfile.BATCH_INVARIANT, EXACT_PREFILL_ATTENTION_PLAIN),
     ],
 )
 def test_the_profile_selects_the_scoped_prefill_route(profile, expected) -> None:
@@ -862,7 +860,6 @@ def test_the_binder_binds_the_selected_prefill_variant(
     for profile, expected in (
         (ExecutionProfile.PRODUCTION, (EXACT_PREFILL_ATTENTION_STAGED,)),
         (ExecutionProfile.STRICT, (EXACT_PREFILL_ATTENTION_PLAIN,)),
-        (ExecutionProfile.BATCH_INVARIANT, (EXACT_PREFILL_ATTENTION_PLAIN,)),
     ):
         resolved = _resolved(profile)
         generator = SimpleNamespace()

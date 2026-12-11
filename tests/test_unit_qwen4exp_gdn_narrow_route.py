@@ -89,10 +89,10 @@ def test_ud_manifest_binder_and_outside_parent():
 @pytest.mark.parametrize("profile,quant,expected,binder,fell_back", [
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", None, "_strict_binder", False),
     (ExecutionProfile.STRICT, "gguf_q4_k_m", None, "_strict_binder", False),
-    # The Q4_K_M production plan fails its qualification envelope and resolves
-    # through the strict binder, so the executed scope publishes the parent
-    # even though the requested profile label is production.
-    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", None, "_strict_binder", True),
+    # The Q4_K_M production plan declares no narrow scope, so its production
+    # binder keeps the wide serial owner.
+    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", "qwen4exp_sigmoid_wave_norm_prefill",
+     "_production_binder", False),
 ])
 def test_other_profiles_do_not_admit_narrow(profile, quant, expected, binder, fell_back, monkeypatch):
     import os

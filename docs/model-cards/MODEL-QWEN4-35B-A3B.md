@@ -5,7 +5,8 @@ owns: Qwen4-35B-A3B model support: the GGUF contract, what runs on gfx1151, comp
 # Qwen4-35B-A3B on hipEngine
 
 Qwen4-35B-A3B text generation runs through `hipengine.LLM` and `hipengine serve`
-on the `hip_gfx1151` backend with strict arithmetic.
+on the `hip_gfx1151` backend. The default is strict arithmetic; the opt-in `fast`
+profile prefills about 3x faster.
 
 Qwen4 shares the `qwen4exp` GGUF architecture with Qwen3.8-Flash-Next at a
 second declared geometry (40 layers, hidden size 2048, 256 experts with 8
@@ -23,8 +24,11 @@ Unsloth `UD-Q4_K_XL` from `unsloth/Qwen4-35B-A3B-GGUF` (revision `baa46a43`):
 - shard 2: the n-gram table only (`per_layer_token_embd.weight`, IQ4_NL)
 - optional: a Q8 MTP head and a BF16 vision encoder
 
-Auto selection resolves this storage layout to the quant key
-`gguf_qwen4_35b_a3b_ud_q4_k_xl` from the tensor inventory.
+Auto selection resolves this artifact to the plan key
+`gguf_qwen4_35b_a3b_ud_q4_k_xl` from its geometry (the hidden size of
+`token_embd.weight`), not from a tensor-inventory digest. Another Qwen4-35B-A3B
+quantization gets the same plans; the routes' dispatch guards decide which
+tensor types they cover.
 
 ## What was exercised
 
@@ -45,9 +49,27 @@ The default is strict. It uses exact grouped Q5_K/Q6_K expert projections,
 exact sparse attention on eligible 256-token pages in prefill, and ordered
 sparse attention in request-owned single-sequence decode. The shared serving
 batch has its own decode attention path.
-Naming `production`, `batch_invariant`, or `fast` resolves to strict and reports
-`fell_back_to_strict`. The routed F16 production candidate failed the numerical
-gate.
+
+`fast` is Qwen3.8-Flash-Next's UD production lane on top of the strict plan:
+routed F16 expert prefill, WMMA sparse attention prefill, the F16 router, the
+dense-wide and F16 dense projections, and the row-split recurrence. Measured
+2026-12-11 on the 8060S (canonical AR fixture, compact capture, 4 samples per
+arm, alternating arms):
+
+| Case | Strict prefill tok/s | Fast prefill tok/s | Strict decode tok/s | Fast decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| code, 512 | 506 | 1,839 | 45.2 | 46.1 |
+| general_en, 1,024 | 505 | 1,739 | 42.6 | 44.1 |
+| code, 4,096 | 480 | 1,451 | 44.1 | 45.1 |
+| mixed_ja_en, 4,096 | 488 | 1,498 | 44.1 | 45.1 |
+
+`fast` is not the production default because it failed one check of the
+model-quality gate (`scripts/quality_gate.py`,
+`benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate.json`): its
+gold-text NLL is 0.0032 nats/token *lower* than strict overall and retrieval
+matches (16/16), but the mixed Japanese/English category is +0.028 against a
+0.02 limit (two prompts, 266 tokens). Naming `production` is refused with that
+evidence; `batch_invariant` has no plan and is refused.
 
 Passing `quant="gguf_ud_q4_k_xl"` (the Qwen3.8-Flash-Next layout) for a Qwen4
 file is refused: that plan was certified on another geometry's shapes.
@@ -79,4 +101,7 @@ The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3
   is unaffected and an explicit speculative request fails by name.
 - Vision: the mmproj was not exercised.
 - `hip_gfx1100`: not exercised.
-- No production plan for Qwen4's tensor layout.
+- Production default: the `fast` lane needs the mixed Japanese/English
+  regression located (bisect its routes with `scripts/quality_gate.py
+  --reference strict --candidate fast`) or a lead decision on the
+  per-category limit.
