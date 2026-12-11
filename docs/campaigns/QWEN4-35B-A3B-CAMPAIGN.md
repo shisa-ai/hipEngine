@@ -20,11 +20,11 @@ artifact. Strict-relative KL and top-1 are diagnostics, not the bar.
 
 Targets at the 3,669-token prose prompt unless stated:
 
-| Metric | Current `fast` | Same-file best (Gufo/Loom) | Best 3,669-token external | Campaign target |
+| Metric | Current `production` | Same-file best (Gufo/Loom) | Best 3,669-token external | Campaign target |
 | --- | ---: | ---: | ---: | ---: |
 | Prefill tok/s | 1,746–1,852 | 2,835 (Gufo) | 3,509 (Crucible) | ≥ 3,000 |
-| Decode tok/s, MTP | — (AR 45.1–46.1) | 79.0 (Loom) | 91.0 (Halogen) | ≥ 90 |
-| Decode tok/s, AR | 45.1–46.1 | — | 69.9 (Halogen) | ≥ 60 |
+| Decode tok/s, MTP | 52.0 code (1.15× AR); 30.4–39.5 general (0.68–0.88×) | 79.0 (Loom) | 91.0 (Halogen) | ≥ 90 |
+| Decode tok/s, AR | 44.3–46.9 | — | 69.9 (Halogen) | ≥ 60 |
 | Aggregate decode at C8 | not measured | — | 234.8 (Ciru MTP-3) | ≥ 200 |
 | Production profile | passing (2026-12-11) | — | — | default, gate pass |
 
@@ -177,9 +177,13 @@ and `hipengine serve`.
    rows) are split at 256 into the slots the runtime binds. The loader
    auto-detects the layout; the layer-level GPU draft forward passes and the
    provider is registered for the 35B plan key. A 16-token `LLM.generate` smoke
-   accepted 9 of 21 draft candidates across 6 cycles. Remaining: MTP speed and
-   the gate. Check: greedy parity with AR on the canonical 12 cases; decode
-   ≥ 1.5× AR.
+   accepted 9 of 21 draft candidates across 6 cycles. The 10-prompt economics
+   is a diagnostic: overall 0.90× AR, code 1.15×, general_en 0.88×, general_ja
+   0.68×, mixed_ja_en 0.84×; acceptance 53.6%. Only 3 of 10 greedy outputs match
+   AR, because the verifier runs prefill-shaped kernels. The Q8 draft is the
+   cost and the mismatch; MTP stays opt-in. Next: a Q4 sidecar matching the
+   target's expert quant, then re-measure and gate. Check: greedy parity with AR
+   on the canonical 12 cases; decode ≥ 1.5× AR.
 2. **One graph per token and fusion.** Collapse the 81 graph launches and 185
    direct launches per token; fuse Q8 pack8, gated-residual up/down and norm
    where the shapes are fixed. Check: dispatches/token and idle time down,

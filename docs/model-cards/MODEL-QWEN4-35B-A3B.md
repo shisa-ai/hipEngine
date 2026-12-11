@@ -103,9 +103,10 @@ The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3
 
 - MTP: the sidecar contract, provider registration, and end-to-end generation
   are ported (block 40, merged hyper-connection down/inject rows split at 256).
-  A 16-token smoke accepted 9 of 21 draft candidates; the canonical decode
-  speed and the model-quality gate are not measured yet. Plain decoding is
-  unaffected.
+  The 10-prompt economics measures 0.90x AR overall (code 1.15x, general_ja
+  0.68x) with 53.6% acceptance; the Q8 draft is the cost. MTP stays opt-in; a
+  Q4 sidecar matching the target's expert quant and the model-quality gate are
+  the next steps. Plain decoding is unaffected.
 - Vision: the mmproj was not exercised.
 - `hip_gfx1100`: not exercised.
 - Concurrency: the C2/C4/C8/C16 wave has not been measured.
