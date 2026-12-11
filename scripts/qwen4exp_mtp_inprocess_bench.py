@@ -188,7 +188,7 @@ def main(argv=None) -> int:
     from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
     from hipengine.generation.qwen4_exp_mtp import Qwen4ExpMTPTextProvider
     from hipengine.generation.qwen4_exp_profiles import (
-        QWEN4_EXP_BACKEND, QWEN4_EXP_MODEL, QWEN4_EXP_QUANTS,
+        QWEN4_EXP_BACKEND, QWEN4_EXP_MODEL,
         register_qwen4_exp_gfx1151_profiles,
     )
     from hipengine.generation.registry import GenerationRequest
@@ -200,15 +200,17 @@ def main(argv=None) -> int:
     register_gfx1151_kernels(replace=True)
     register_qwen4_exp_gfx1151_profiles()
     index = load_gguf_index(discover_gguf_files(args.model_root)[0])
+    plugin = resolve_model(index.architecture or "")
+    quant = plugin.resolve_default_quant(index, model_path=str(args.model_root))
     profile = resolve_runtime_profile(
-        model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=QWEN4_EXP_QUANTS[1],
+        model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant,
         profile=ExecutionProfile(args.execution_profile))
     command = [sys.executable, str(Path(__file__).resolve()), *(sys.argv[1:] if argv is None else argv)]
     source = source_snapshot()
     host = _host_metadata()
     provenance = collect_artifact_provenance(
         repo_root=ROOT, configured_backend=QWEN4_EXP_BACKEND, resolved_backend=QWEN4_EXP_BACKEND,
-        model_path=args.model_root, quant=QWEN4_EXP_QUANTS[1], kv_dtype="bf16",
+        model_path=args.model_root, quant=quant, kv_dtype="bf16",
         command=command, build_profile=args.execution_profile,
         timing_protocol="whole-request synchronized wall; true AR and MTP in alternating order",
         warmups=args.warmups, repetitions=args.repetitions,
@@ -219,7 +221,7 @@ def main(argv=None) -> int:
     )
     generator = profile.construct_generator(lambda: Qwen4ExpGGUFTextGenerator(
         model_path=args.model_root, weight_index=index,
-        model_plugin=resolve_model(index.architecture or ""), backend=QWEN4_EXP_BACKEND,
+        model_plugin=plugin, backend=QWEN4_EXP_BACKEND,
         max_sequence_length=args.max_sequence_length, prefill_chunk_size=args.prefill_chunk_size))
     rows = []
     try:
