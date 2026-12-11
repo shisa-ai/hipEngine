@@ -49,6 +49,12 @@ lives in
 | WHIRL | [tsaipifong/whirl-llm](https://github.com/tsaipifong/whirl-llm) | Radeon 8060S (`gfx1151`) or R9700 (`gfx1201`), Windows 11 | Its own MXFP4 GGUFs | Zip download, run | Apache-2.0 | Zero-install Windows HIP, with three explicit numerics modes. |
 | Kyojin | [Yamz-Labs/kyojin](https://github.com/Yamz-Labs/kyojin) | Strix Halo only (`gfx1151`), one 128 GB mini PC | Own EXL3 packs | Source build, published HF packs | MIT | 300B-class MoE models on one APU, with quality and long-context reports to match. |
 | Lucebox | [Luce-Org/lucebox](https://github.com/Luce-Org/lucebox) · [lucebox.com](https://www.lucebox.com/) | AMD RDNA (`gfx1201`/`gfx1151`) and NVIDIA; separate CUDA and HIP builds | Its own checkpoints and quants | Source build | Apache-2.0 | Heterogeneous execution across a discrete card, an iGPU, and SSD. |
+| Loom (HRX) | [ROCm/hrx-system](https://github.com/ROCm/hrx-system) · [docs](https://rocm.github.io/hrx-system/loom/) | AMD GPUs (`gfx1151` qualified); CPU, Vulkan and XDNA paths | `.loom` model packages over GGUF checkpoints | PyPI `hrx-loom`, source build | Apache-2.0 | A compiler and runtime for native model programs, with shared serving and per-model packages. |
+| Crucible | [jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo) | Strix Halo only (`gfx1151`) | EXL3 and FP8 checkpoints | Install script, source build, Docker | Apache-2.0 | Zero-Python EXL3/FP8 serving with exact MTP/DFlash2 and a tiered conversation cache. |
+| FastAsFuck | [Cheblan/fastasfuck](https://github.com/Cheblan/fastasfuck) | Strix Halo only (`gfx1151`), Arch Linux | Own `weights.faf` packs plus an n-gram table | Container image | AGPL-3.0 | Multi-agent throughput, suffix drafting, and 1M-context serving. |
+| MBufo | [dardeaw/MBufo](https://github.com/dardeaw/MBufo) | Strix Halo (`gfx1151`) GPU and NPU | GGUF; K-quants, IQ4, MXFP4, ROCmFP4 | Source build | MIT | Fair high-concurrency serving with a mixed prefill/decode batch and a multi-model router. |
+| libosmos | [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) | Strix Halo only (`gfx1151`), 128 GB | Own packs over GGUF weights plus an Engram table | Installer script, source build | MIT | Big-model and multi-agent serving with a paged KV pool and SSD expert streaming. |
+| PaoAI | [HF model page](https://huggingface.co/PaoAI/Qwen4-35B-A3B-PaoAI-STRIX-GGUF) · image `ghcr.io/guevae2/paoai-engine` | Strix Halo (`gfx1151`) | Own STRIX quant tiers plus PLE shards | Container image | Engine source private; weights Apache-2.0 | Qwen4-35B-A3B 1M-context serving with per-tier quant selection and MTP. |
 | QEngine | [bpx03/QEngine](https://github.com/bpx03/QEngine) | NVIDIA RTX 3090 (`sm_86`), Linux; two or three cards for Flash-Next | INT4 checkpoints and converted Flash-Next weights | Source build or container image | PolyForm Noncommercial 1.0.0 | Model-specific multi-GPU serving over PCIe, with MTP and conversation caching. |
 | NInfer | [Neroued/ninfer](https://github.com/Neroued/ninfer) | One NVIDIA RTX 5090 (`sm_120a`) | Own `.ninfer` artifacts | Source build only | Apache-2.0 | Single-GPU residency and long-context reuse behind a deliberately small product boundary. |
 | Infernix | [Wallawalla47/Infernix](https://github.com/Wallawalla47/Infernix) | One NVIDIA RTX 50-series GPU (tuned on the 5090) | Own `.infernix` artifacts, plus NInfer `.ninfer` | Source build, release zip | Apache-2.0 | Flash-Next on one 32 GB card, with a prefix cache built for Qwen's linear-attention layers. |
@@ -519,6 +525,183 @@ Limits that matter for comparison:
 - Its most interesting configuration needs both device classes present.
 - A company-led project: the repository is open, and the site carries the
   benchmark write-ups and the community channels.
+
+### Loom (HRX)
+
+[`ROCm/hrx-system`](https://github.com/ROCm/hrx-system) —
+[docs](https://rocm.github.io/hrx-system/loom/), Apache-2.0. Loom is a language
+and compiler for native programs on CPUs, GPUs and NPUs; `loom-serve` is the
+inference server built on it. `hrx-loom` ships on PyPI.
+
+A model package (`.loom` programs plus a `model.json` card) supplies its own
+implementation; Loom supplies execution, batching, residency, scheduling and
+HTTP. Packages can load unmodified GGUF checkpoints and can be changed while
+the server is running.
+
+Strengths:
+
+- **A real model/engine boundary.** The model owns its kernels and program;
+  the server owns serving. Adding a model means supplying a package, not
+  editing a dispatcher.
+- **JIT specialization at microsecond scale.** The compiler can specialize on
+  shapes and target capabilities ahead of time or inside the process, which is
+  how a package can carry per-model kernels without a build step per device.
+- **A shared serving layer**: multiple models in one process, 1M-context
+  packages, MTP and DFlash2 drafting, and up to 64 pending requests.
+- **AMD-native without ROCm.** Native AMD access goes through `libamdf` and the
+  OS drivers; the same runtime also has CPU and Vulkan paths.
+
+The Qwen4-35B-A3B ecosystem uses Loom packages directly: Ciru MASTERCLASS v6.0
+is a 0-ULP-lossless Qwen4 package for Loom with MTP-3 and DFlash2 drafters,
+and the Loom Qwen4 package is the `loom-fun` UD-Q4_K_XL conversion. Their
+speed and exactness claims are author-reported.
+
+Limits that matter for comparison:
+
+- Tech preview: interfaces and target coverage are still moving, and it is not
+  an official ROCm component.
+- The model package is the entry point. An arbitrary GGUF needs a package,
+  not just a file path.
+- Its strongest numbers come from packages tuned for one model and one APU.
+
+### Crucible
+
+[`jaedync/crucible-strix-halo`](https://github.com/jaedync/crucible-strix-halo)
+— Apache-2.0, C++20, zero Python at serving time. Strix Halo (`gfx1151`) only.
+
+A server plus per-family ROCm/HIP plugins for EXL3 and FP8 checkpoints. The
+Qwen4-35B-A3B plugin runs 4.08/5.05 bpw EXL3 or FP8 at 1M context.
+
+Strengths:
+
+- **Exact speculation with two drafters.** MTP and DFlash2 both verify every
+  draft token against the target; the project publishes its batch-exactness
+  limits.
+- **A complete serving surface**: OpenAI Chat, Responses and Anthropic
+  Messages, streaming, tools, reasoning effort, vision, LoRA, and up to 16
+  sessions.
+- **A tiered conversation cache** in memory and on SSD, so a resumed session
+  does not re-prefill.
+- **Per-family plugins** (`libcrucible_*.so`) rather than one kernel set for
+  every architecture.
+
+Limits that matter for comparison:
+
+- Research software for one GPU architecture, with EXL3/FP8 packs rather than
+  arbitrary GGUF.
+- The server listens on localhost without TLS or a key; a public bind needs a
+  key.
+- Its published Qwen4 rows use its own EXL3/FP8 packs, not the unsloth
+  UD-Q4_K_XL file.
+
+### FastAsFuck
+
+[`Cheblan/fastasfuck`](https://github.com/Cheblan/fastasfuck) — AGPL-3.0, Arch
+Linux, Strix Halo (`gfx1151`). Container image only.
+
+A high-throughput engine for multi-agent coding loads. It runs Qwen4-35B-A3B
+and Qwen3.8-Flash-Next from its own `weights.faf` packs plus an n-gram table,
+with 1M context for the 35B.
+
+Strengths:
+
+- **Concurrency is the design target.** The published Qwen4 row is 167.6 tok/s
+  aggregate at four slots (author-reported), with a DRR GPU arbiter that yields
+  between prefill quanta and decode batches.
+- **Suffix drafting for agentic edits**, which reuses text already in the
+  conversation instead of only a model draft head.
+- **Both agent protocols**: OpenAI Responses over HTTP and WebSocket, and
+  Anthropic Messages.
+- **Bit-identity claims** for AR versus MTP and across repeats, with SHA-256
+  evidence in its release tables.
+
+Limits that matter for comparison:
+
+- One OS and one APU; its packs are its own format.
+- Container-only distribution.
+- The published numbers are author-reported and use its own `P02_SweetSpot`
+  pack, not the unsloth file.
+
+### MBufo
+
+[`dardeaw/MBufo`](https://github.com/dardeaw/MBufo) — MIT, C++, Strix Halo
+(`gfx1151`) GPU and NPU. A Gufo derivative, heavily rewritten.
+
+A high-concurrency server with a built-in multi-model router (22 GPU and 9 NPU
+models), GGUF loading across K-quants, IQ4, MXFP4 and ROCmFP4, and blocked
+INT8/4-bit KV layouts.
+
+Strengths:
+
+- **One mixed prefill/decode batch.** A prefill chunk and the due decode rows
+  advance in one pass over the weights, which cuts the token gap under load and
+  keeps short requests from waiting behind a long prefill.
+- **A fairness scheduler** with shortest-remaining-time prefill, decode-priority
+  preemption and near-done gating, all measured against starvation.
+- **KV compression as a first-class choice**: F16, blocked Q8, K8V4 and K4V4
+  with published bytes per position and session sizes.
+- **Speculation across families**: MTP, DFlash and DSpark, with per-family
+  acceptance reporting.
+
+Limits that matter for comparison:
+
+- Strix Halo only, and the model surface is its own curated list plus the
+  router's supported families.
+- A large, fast-moving surface; its published comparisons mix releases.
+- The engine is a derivative of Gufo, so kernel lineage is shared but the
+  serving layer is not.
+
+### libosmos
+
+[`mrsirg97-rgb/libosmos`](https://github.com/mrsirg97-rgb/libosmos) — MIT,
+C/HIP with a little C++, no Python at runtime. Strix Halo (`gfx1151`), 128 GB.
+
+An engine for large models on one unified-memory host: dense layers and hot
+experts stay in GPU memory, cold experts stream from SSD over `O_DIRECT`, and
+all requests share one paged GPU KV pool.
+
+Strengths:
+
+- **A paged KV pool sized to the workload**, not `N × max_context`, which is
+  what lets several agents run at 512K–1M context without OOM.
+- **Determinism as a stated contract**: the same prompt gives the same tokens
+  across 1–8 streams, plain or drafted, at any memory budget.
+- **A complete agent-facing server**: OpenAI chat, tool parsing, prefix reuse,
+  RAM/SSD conversation slots, loop detection and Prometheus metrics.
+- **Pack-level tuning** for Qwen4-35B-A3B: FP8, UD-Q4_K_M and GSQ-RCO packs,
+  each with an inline MTP head and a BF16 Engram table.
+
+Limits that matter for comparison:
+
+- One host class and its own packs; an arbitrary GGUF needs a pack.
+- Source build or installer rather than a package manager.
+- The published rates are author-reported.
+
+### PaoAI
+
+[`PaoAI/Qwen4-35B-A3B-PaoAI-STRIX-GGUF`](https://huggingface.co/PaoAI/Qwen4-35B-A3B-PaoAI-STRIX-GGUF)
+— the engine image is `ghcr.io/guevae2/paoai-engine:2.1.0`; the engine source
+is private, and the weights are Apache-2.0. Strix Halo (`gfx1151`).
+
+A closed engine paired with a public four-tier Qwen4-35B-A3B quant family
+(`STRIX-Q4/Q5/Q6/Q8-1.0`) plus shared PLE shards for 32/64/128 GB machines and
+an optional vision projector.
+
+Strengths:
+
+- **One model, four memory tiers**, each with a published 4×4096 KLD against
+  BF16 and a same-top-1 rate, so the quality/size trade is explicit.
+- **Full 1M context on the 35B**, with MTP and a 65K draft list, and a needle
+  result at every context tier.
+- **A 32 GB path** (`STRIX-Q4-1.0` + `PLE-IQ4_NL`) and a 128 GB path, on the
+  same engine.
+
+Limits that matter for comparison:
+
+- The engine is closed source; only its behavior and its packs can be
+  inspected.
+- One GPU architecture and one model family.
+- Its speed and KLD rows are author-reported.
 
 ## NVIDIA-focused engines
 

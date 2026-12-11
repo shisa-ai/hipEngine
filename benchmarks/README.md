@@ -19,6 +19,15 @@ Paired 4K/128 results with identical greedy outputs: [fused recurrent projection
 
 [Earlier kernel A/B results](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
+### Same-host external reference (not measured by hipEngine)
+
+[strix.jreb.nl](https://strix.jreb.nl/) compares Qwen4-35B-A3B on the same host.
+Author-reported leaders on the 175,533-token code prompt: Ciru MASTERCLASS
+v6.0 DFlash2 168.4 decode / 4,367 prefill, Loom UD-Q4_K_XL DFlash2 118.1 /
+3,855, Gufo 0.41.0 UD-Q4_K_XL DFlash2 117.0 / 3,222, llama.cpp 1.1.1
+UD-Q4_K_XL AR 21.6 / 341. Same-file target: Gufo/Loom on UD-Q4_K_XL; the
+others use their own packs.
+
 ### Qwen4 vs. Qwen3.6 public streaming
 
 | Model and quantization | Time to first token (s) | Streaming decode (tok/s) |

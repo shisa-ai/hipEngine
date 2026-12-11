@@ -92,7 +92,7 @@ engine pairing rather than of the Qwen4 support. The remaining gap is not
 diagnosed. For three chat-formatted prompts (effort low, high, off), the greedy
 continuation text is the same in both engines up to the end-of-turn token.
 
-The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3b-ud-q4_k_xl--radeon-8060s-desktop) measures the strict path against llama.cpp HIP on the same shards. The timings are diagnostic; the runs did not establish cross-engine output equivalence.
+The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3b-ud-q4_k_xl--radeon-8060s-desktop) measures the strict path against llama.cpp HIP on the same shards. The timings are diagnostic; the runs did not establish cross-engine output equivalence. The current same-host engine set (Ciru, Loom, Gufo, Crucible, Halogen, FastAsFuck, libosmos, llama.cpp) and the speed plan are in the [Qwen4 campaign](../campaigns/QWEN4-35B-A3B-CAMPAIGN.md).
 
 ## Open gaps
 
