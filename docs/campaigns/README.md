@@ -27,7 +27,7 @@ handoff and is more detailed than this board.
 
 | Branch | State |
 | --- | --- |
-| `origin/inkling2-mini` | 363 commits not on `main`, last updated 2026-12-11. Inkling2-mini GGUF execution and production gate rows, with its own campaign docs. Synced with `main` on 2026-12-11; merging the branch into `main` is still undecided. |
+| `origin/inkling2-mini` | 363 commits not on `main` at the sync, branch last updated 2026-12-11. Inkling2-mini GGUF execution and production gate rows, with its own campaign docs. Merging the branch into `main` is still undecided. |
 | `muse-glimmer` (worktree `../hipEngine-muse-glimmer`) | 8 commits not on `main` (DFlash exact-greedy, P6 measurements), plus uncommitted loader/runner edits. About 1,600 commits behind `main`. See [`MUSE-GLIMMER.md`](MUSE-GLIMMER.md). |
 | `loom` | One commit not on `main`: AMD Loom research and a kernel-replacement feasibility check (`docs/reference/LOOM.md`). |
 
