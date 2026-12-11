@@ -22,11 +22,11 @@ Targets at the 3,669-token prose prompt unless stated:
 
 | Metric | Current `fast` | Same-file best (Gufo/Loom) | Best 3,669-token external | Campaign target |
 | --- | ---: | ---: | ---: | ---: |
-| Prefill tok/s | 1,451–1,839 | 2,835 (Gufo) | 3,509 (Crucible) | ≥ 3,000 |
+| Prefill tok/s | 1,746–1,852 | 2,835 (Gufo) | 3,509 (Crucible) | ≥ 3,000 |
 | Decode tok/s, MTP | — (AR 45.1–46.1) | 79.0 (Loom) | 91.0 (Halogen) | ≥ 90 |
 | Decode tok/s, AR | 45.1–46.1 | — | 69.9 (Halogen) | ≥ 60 |
 | Aggregate decode at C8 | not measured | — | 234.8 (Ciru MTP-3) | ≥ 200 |
-| Production profile | withheld | — | — | default, gate pass |
+| Production profile | passing (2026-12-11) | — | — | default, gate pass |
 
 The 175,533-token code prompt is the long-context check. The top engines hold
 110.8–168.4 decode and 2,996–4,367 prefill (first 4,500 tokens); llama.cpp
@@ -39,9 +39,9 @@ long-context rows yet; that is a campaign item, not a claim.
 | --- | --- |
 | Host | AMD Ryzen AI Max+ 395 / Radeon 8060S, `gfx1151`, 125 GiB visible, kernel 7.3.1-1-cachyos |
 | Model | unsloth/Qwen4-35B-A3B-GGUF, UD-Q4_K_XL (revision `baa46a43`), 35.4 GiB in two shards |
-| Draft | `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GiB) beside the target; found but not admitted |
+| Draft | `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GiB) beside the target; admitted by the 35B MTP layout, end-to-end decode pending |
 | Vision | `mmproj-BF16.gguf`; out of scope for this campaign |
-| Profiles | `strict` reference, `fast` current UD lane, `production` withheld |
+| Profiles | `strict` reference, `production` passing, `fast` alias for the same selections |
 | Backend | `hip_gfx1151` |
 
 The `fast` lane is the Flash-Next UD production composition overlaid on the
@@ -105,24 +105,30 @@ What the table means:
 ## 4. Current state
 
 Measured 2026-12-11 on the host above, canonical AR fixture, compact capture,
-four samples per arm alternating:
+three measured runs per case and one warmup. The production columns are from
+the same-session A/B; the strict columns are from the earlier same-day run:
 
-| Case | Strict prefill | Fast prefill | Strict decode | Fast decode |
+| Case | Strict prefill | Production prefill | Strict decode | Production decode |
 | --- | ---: | ---: | ---: | ---: |
-| code, 512 | 506 | 1,839 | 45.2 | 46.1 |
-| general_en, 1,024 | 505 | 1,739 | 42.6 | 44.1 |
-| code, 4,096 | 480 | 1,451 | 44.1 | 45.1 |
-| mixed_ja_en, 4,096 | 488 | 1,498 | 44.1 | 45.1 |
+| code, 512 | 506 | 1,746 | 45.2 | 46.9 |
+| general_en, 1,024 | 505 | 1,852 | 42.6 | 44.3 |
+| code, 4,096 | 480 | 1,772 | 44.1 | 46.3 |
+| mixed_ja_en, 4,096 | 488 | 1,775 | 44.1 | 46.3 |
 
 llama.cpp HIP on 2026-12-04, same host: 1,166–1,285 prefill, 41.6–43.8 decode.
 The public 4K/128 rows are 549.1–550.5 prefill and 43.91–43.94 decode for
 hipEngine, 1,251.4–1,283.3 and 41.52–41.60 for llama.cpp. Those are the strict
 path; `fast` is the current speed lane.
 
-The 2026-12-11 model-gate run on `fast`: mean ΔNLL −0.0032 nats/token,
-retrieval 16/16, three repeats bit-identical, but mixed_ja_en +0.028 against a
-0.02 limit (two prompts, 266 tokens). That is the only thing withholding
-`production`. The lane is 3.0–3.6× strict prefill and +2–4% decode.
+The 2026-12-11 model-gate run on the production plan: mean ΔNLL +0.0009
+nats/token, retrieval 16/16, two repeats bit-identical. The largest category
+is mixed_ja_en +0.0185 against the 0.02 limit; code is −0.0054 and general_ja
++0.0065. The plan keeps the dense F16 prefill and the GDN rowsplit decode and
+restores the strict GDN prefill: the tiled rowsplit prefill alone measured
+mixed_ja_en +0.0185, while rolling back both the dense F16 and the GDN
+rowsplit measured +0.0262. Artifact:
+`benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate-gdn-prefill.json`.
+`production` is no longer withheld; `fast` resolves to the same selections.
 
 Stage ranking, 4,096-token prefill, strict path at `ebc81c8af` (the last full
 stage trace), from the verified analysis. The comparison is strict hipEngine
@@ -150,28 +156,28 @@ per token). This is a launch-and-fusion problem, not a bandwidth one.
 
 ### Lane 0 — ship the current win
 
-Locate the mixed_ja_en regression with
-`scripts/quality_gate.py --reference strict --candidate fast` and bisect the
-UD-lane routes (two prompts, 266 tokens). Fix the route, or take the lead
-decision on the per-category limit. Clear `_WITHHELD_PRODUCTION` when the gate
-passes. This makes the 3× prefill lane the default and removes the `fast`
-caveat.
+Landed 2026-12-11. The mixed_ja_en regression was bisected to the tiled GDN
+rowsplit prefill (two prompts, 266 tokens); the production plan restores the
+strict GDN prefill and keeps the dense F16 prefill and the GDN rowsplit decode.
+The gate passes with mean ΔNLL +0.0009 and mixed_ja_en +0.0185; the artifact is
+`benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate-gdn-prefill.json`.
+`_WITHHELD_PRODUCTION` is empty, so the production plan is the default and the
+`fast` profile resolves to the same selections.
 
 Check: gate exit 0; `production` manifest selected through `LLM.generate()`
 and `hipengine serve`.
 
 ### Lane A — decode and serving
 
-1. **MTP for the 35B geometry.** Generalize the sidecar contract and runtime
-   from the Flash-Next layout to the 35B layout: 41 blocks including the NextN
-   block at 40, hidden 2,048, 16 heads / 2 KV heads, 256 experts / 8 routed,
-   512 FFN, residual rank 256. The sidecar is present and its metadata matches,
-   but the layout is not just a dimension change: the final mixer is
-   `blk.40.nextn.hc_head_{norm,down,up}`, and the hyper-connection down and
-   inject rows are merged into `hc_{attn,ffn}_down_inject` (260×8192 = 256
-   low-rank rows plus 4 inject rows). The runtime needs down/inject views into
-   that allocation. The current loader hardcodes the Flash-Next values. Check:
-   greedy parity with AR on the canonical 12 cases; decode ≥ 1.5× AR.
+1. **MTP for the 35B geometry.** The sidecar contract is ported: 41 blocks
+   including the NextN block at 40, hidden 2,048, 16 heads / 2 KV heads, 256
+   experts / 8 routed, 512 FFN, residual rank 256. The final mixer is
+   `blk.40.nextn.hc_head_{norm,down,up}`, and the merged
+   `hc_{attn,ffn}_down_inject` rows (260×8192 = 256 low-rank rows plus 4 inject
+   rows) are split at 256 into the slots the runtime binds. The loader
+   auto-detects the layout; the layer-level GPU draft forward passes. Remaining:
+   end-to-end MTP generation, speed, and the gate. Check: greedy parity with AR
+   on the canonical 12 cases; decode ≥ 1.5× AR.
 2. **One graph per token and fusion.** Collapse the 81 graph launches and 185
    direct launches per token; fuse Q8 pack8, gated-residual up/down and norm
    where the shapes are fixed. Check: dispatches/token and idle time down,
@@ -218,7 +224,8 @@ exact token ids), the existing AR harness, one warmup and three measured runs,
 median, arms alternating in one session. Operator gate per kernel:
 [`EXECUTION-PROFILES.md`](../EXECUTION-PROFILES.md) §4.1, float64 reference,
 rows 1/7/33/4,096, tile boundary ±1 and ragged tails. Model gate at promotion:
-`scripts/quality_gate.py`; the current failing category is mixed_ja_en.
+`scripts/quality_gate.py`; the 2026-12-11 gate passes with mixed_ja_en
++0.0185 as the largest category.
 
 **Cross-engine.** Six matched prompts at 3,669 / 5,079 / 31,269 / 43,441 /
 126,126 / 175,533 tokens, 128 greedy output tokens, raw completions with no

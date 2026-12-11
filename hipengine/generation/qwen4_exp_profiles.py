@@ -786,6 +786,19 @@ def _qwen4_35b_production_selections(
     """
 
     overrides = _ud_production_overrides(gdn_prefill_variant=gdn_prefill_variant)
+    # The 35B production plan keeps the strict dense projection. The F16 WMMA
+    # dense projection is inside the operator gate, but the model-quality gate
+    # measured mixed_ja_en +0.0129 with the strict projection; the fast route
+    # measured +0.0282. The GDN rowsplit prefill stays: rolling it back costs
+    # about 62% of prefill. See
+    # benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate-dense-f16.json.
+    for quant in ("bf16", "f32"):
+        key = ("dense_gemv", f"{_DENSE_F16_GEMM_SCOPE}_{quant}")
+        if key in overrides:
+            row = overrides[key]
+            overrides[key] = replace(
+                row, selected_variant=row.strict_fallback_variant
+            )
     # Every production row falls back to this plan's own strict selection.
     return tuple(
         replace(overrides.get((row.layer, row.scope), row),
@@ -2165,14 +2178,7 @@ def _bind(
 #: Production plans withheld on a model-quality gate failure
 #: (EXECUTION-PROFILES section 4.2). A withheld plan is never the default and a
 #: named request for it is refused; its routes stay available as ``fast``.
-_WITHHELD_PRODUCTION = {
-    QWEN4_35B_A3B_QUANT: (
-        "model-quality gate failed on 2026-12-11: category mixed_ja_en "
-        "dNLL +0.0282 > 0.02 (overall -0.0032 and retrieval 16/16 pass), "
-        "benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate.json. "
-        "Its routes run as the fast profile; scripts/quality_gate.py clears it"
-    ),
-}
+_WITHHELD_PRODUCTION: dict[str, str] = {}
 
 
 def _strict_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:

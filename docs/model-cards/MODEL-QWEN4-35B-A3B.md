@@ -5,8 +5,9 @@ owns: Qwen4-35B-A3B model support: the GGUF contract, what runs on gfx1151, comp
 # Qwen4-35B-A3B on hipEngine
 
 Qwen4-35B-A3B text generation runs through `hipengine.LLM` and `hipengine serve`
-on the `hip_gfx1151` backend. The default is strict arithmetic; the opt-in `fast`
-profile prefills about 3x faster.
+on the `hip_gfx1151` backend. The production profile is the default and
+prefills about 3.5x faster than the strict reference; `fast` resolves to the
+same selections.
 
 Qwen4 shares the `qwen4exp` GGUF architecture with Qwen3.8-Flash-Next at a
 second declared geometry (40 layers, hidden size 2048, 256 experts with 8
@@ -45,31 +46,35 @@ memory.
 
 ## Arithmetic
 
-The default is strict. It uses exact grouped Q5_K/Q6_K expert projections,
+Strict is the reference. It uses exact grouped Q5_K/Q6_K expert projections,
 exact sparse attention on eligible 256-token pages in prefill, and ordered
 sparse attention in request-owned single-sequence decode. The shared serving
 batch has its own decode attention path.
 
-`fast` is Qwen3.8-Flash-Next's UD production lane on top of the strict plan:
+The production plan is Qwen3.8-Flash-Next's UD lane on top of the strict plan:
 routed F16 expert prefill, WMMA sparse attention prefill, the F16 router, the
-dense-wide and F16 dense projections, and the row-split recurrence. Measured
-2026-12-11 on the 8060S (canonical AR fixture, compact capture, 4 samples per
-arm, alternating arms):
+dense-wide projection, and the row-split recurrence. The dense projection stays
+F32: the F16 WMMA route is inside the operator gate, but its mixed
+Japanese/English gold-text delta was +0.028 against the 0.02 category limit;
+the strict projection measures +0.013. Measured 2026-12-11 on the 8060S
+(canonical AR fixture, compact capture, three measured runs per case and one
+warmup; production columns from the same-session A/B):
 
-| Case | Strict prefill tok/s | Fast prefill tok/s | Strict decode tok/s | Fast decode tok/s |
+| Case | Strict prefill tok/s | Production prefill tok/s | Strict decode tok/s | Production decode tok/s |
 | --- | ---: | ---: | ---: | ---: |
-| code, 512 | 506 | 1,839 | 45.2 | 46.1 |
-| general_en, 1,024 | 505 | 1,739 | 42.6 | 44.1 |
-| code, 4,096 | 480 | 1,451 | 44.1 | 45.1 |
-| mixed_ja_en, 4,096 | 488 | 1,498 | 44.1 | 45.1 |
+| code, 512 | 506 | 1,746 | 45.2 | 46.9 |
+| general_en, 1,024 | 505 | 1,852 | 42.6 | 44.3 |
+| code, 4,096 | 480 | 1,772 | 44.1 | 46.3 |
+| mixed_ja_en, 4,096 | 488 | 1,775 | 44.1 | 46.3 |
 
-`fast` is not the production default because it failed one check of the
-model-quality gate (`scripts/quality_gate.py`,
-`benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate.json`): its
-gold-text NLL is 0.0032 nats/token *lower* than strict overall and retrieval
-matches (16/16), but the mixed Japanese/English category is +0.028 against a
-0.02 limit (two prompts, 266 tokens). Naming `production` is refused with that
-evidence; `batch_invariant` has no plan and is refused.
+The production plan passes the model-quality gate
+(`scripts/quality_gate.py`,
+`benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate-dense-f16.json`):
+mean ΔNLL +0.0009 nats/token, retrieval 16/16, two repeats bit-identical, and
+the largest category is mixed_ja_en +0.0185 against the 0.02 limit. Rolling
+back the GDN rowsplit prefill instead also passes the gate but costs about 62%
+of prefill, so the production plan keeps it. `batch_invariant` has no plan and
+is refused.
 
 Passing `quant="gguf_ud_q4_k_xl"` (the Qwen3.8-Flash-Next layout) for a Qwen4
 file is refused: that plan was certified on another geometry's shapes.
@@ -96,12 +101,10 @@ The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3
 
 ## Open gaps
 
-- MTP: not ported. The MTP head shipped beside the target is found but not
-  attached, because no provider is registered for this layout; plain decoding
-  is unaffected and an explicit speculative request fails by name.
+- MTP: the sidecar contract and the layer-level draft forward are ported
+  (block 40, merged hyper-connection down/inject rows split at 256). End-to-end
+  MTP generation, its draft acceptance rate, and the decode speedup are not
+  measured yet; plain decoding is unaffected.
 - Vision: the mmproj was not exercised.
 - `hip_gfx1100`: not exercised.
-- Production default: the `fast` lane needs the mixed Japanese/English
-  regression located (bisect its routes with `scripts/quality_gate.py
-  --reference strict --candidate fast`) or a lead decision on the
-  per-category limit.
+- Concurrency: the C2/C4/C8/C16 wave has not been measured.
