@@ -66,6 +66,33 @@ def _router_name(text, visit):
     return text.weights.names[f"layers.{visit.weight_layer}.mlp.gate.weight"].name
 
 
+def test_short_device_routes_keep_each_rows_hidden_input():
+    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+                     max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        text = llm._get_text_generator().model
+        owner = text.projection
+        rt = get_hip_runtime()
+        rng = np.random.default_rng(53)
+        for quant in (Q.NVFP4, Q.Q5_K):
+            visit = next(v for v in text.plan.visits
+                         if text.mapping.layers[v.weight_layer].gate_up.weight.ggml_type == quant)
+            for rows in (2, 3, 5, 8):
+                hidden = rng.normal(0, .1, (rows, 2304)).astype(np.float32)
+                source = owner.upload_scratch('_input', hidden)
+                logits, _ = owner.project_router_logits_ptr(_router_name(text, visit), rows, source)
+                route = owner.device_routes(visit, logits, rows)
+                result = owner.project_experts_device_routes(visit, hidden_ptr=source, route=route)
+                actual = np.empty_like(hidden)
+                rt.memcpy(actual.ctypes.data, result, actual.nbytes, Copy.DEVICE_TO_HOST)
+                ids = np.empty((rows, route['top_k']), np.int32)
+                mix = np.empty(ids.shape, np.float32)
+                for host, name in ((ids, 'ids'), (mix, 'mix')):
+                    rt.memcpy(host.ctypes.data, route[name], host.nbytes, Copy.DEVICE_TO_HOST)
+                expected = np.stack([owner.project_experts_mixed(visit, i, m, h).copy()
+                                     for i, m, h in zip(ids, mix, hidden, strict=True)])
+                np.testing.assert_array_equal(actual, expected)
+
+
 def test_prompt_block_routes_on_the_device_like_the_host(monkeypatch):
     model = _skip_unless_runnable()
     monkeypatch.setenv("HIPENGINE_INKLING2_RESIDENT_DECODE", "1")

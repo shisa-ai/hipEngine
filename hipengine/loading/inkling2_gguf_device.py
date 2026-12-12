@@ -1057,11 +1057,15 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                routes, experts, gn, gm, routes_per_input=k)
                     else:
                         hidden_rep = self._scratch("_device_route_hidden_rep", routes * gn * 4).ptr
-                        if getattr(self, "_replicate", None) is None:
-                            for i in range(routes):
-                                self.copy_device(hidden_rep + i * gn * 4, int(hidden_ptr), gn * 4)
-                        else:
-                            self._replicate(int(hidden_ptr), hidden_rep, gn, routes)
+                        row_bytes = gn * 4
+                        for row in range(routes // k):
+                            src = int(hidden_ptr) + row * row_bytes
+                            dst = hidden_rep + row * k * row_bytes
+                            if getattr(self, "_replicate", None) is None:
+                                for i in range(k):
+                                    self.copy_device(dst + i * row_bytes, src, row_bytes)
+                            else:
+                                self._replicate(src, dst, gn, k)
                         self._selected_launches[gate_q](hidden_rep, gate_weight.ptr, interim, ids_ptr, gate_scales,
                                                        routes, experts, gn, gm)
                     self._activation(interim, active, routes, dn, mapping.gate_cap, mapping.up_cap)

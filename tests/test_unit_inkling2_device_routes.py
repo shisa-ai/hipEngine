@@ -133,6 +133,10 @@ def test_device_route_experts_replicate_the_row_in_one_launch_without_a_shared_p
     assert copies == []
     assert calls[0] == ("replicate", 0x7000, 0xB000, 2304, 8)
     assert calls[1] == ("selected", 0xB000, 0x1000, 0xA000, 0x3000, 0, 8, 128, 2304, 2304)
+    calls.clear()
+    projection.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route={**route, 'routes': 16})
+    assert calls[:2] == [('replicate', 0x7000 + i * 2304 * 4, 0xB000 + i * 8 * 2304 * 4, 2304, 8)
+                         for i in range(2)]
 
 
 def test_device_route_experts_copy_per_route_when_nothing_else_is_registered():
@@ -146,6 +150,12 @@ def test_device_route_experts_copy_per_route_when_nothing_else_is_registered():
                "top_k": 8, "experts": 128, "routes": 8})
     assert copies == [(0xB000 + index * row, 0x7000, row) for index in range(8)]
     assert calls[0][0] == "selected" and calls[0][1] == 0xB000
+    copies.clear()
+    projection.project_experts_device_routes(
+        _visit(), hidden_ptr=0x7000,
+        route={'ids': 0x3000, 'mix': 0x4000, 'top_k': 8, 'experts': 128, 'routes': 16,
+               'gate_scales': 0, 'down_scales': 0})
+    assert copies == [(0xB000 + i * row, 0x7000 + (i // 8) * row, row) for i in range(16)]
 
 
 def test_device_route_experts_need_the_selected_kernels_for_every_bank():
