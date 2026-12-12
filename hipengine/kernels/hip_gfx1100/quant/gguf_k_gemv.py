@@ -8,13 +8,13 @@ from pathlib import Path
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime, capture_stream
 from hipengine.kernels import launch_census
+from hipengine.kernels.registry import KernelKey, register
 
 
 def _ambient(stream):
     """Resolve a launch stream: 0/None means the ambient (capture) stream, else the caller's."""
     return capture_stream() if not stream else stream
 
-from hipengine.kernels.registry import KernelKey, register
 
 _SOURCE = Path(__file__).with_name("gguf_k_gemv.hip")
 
