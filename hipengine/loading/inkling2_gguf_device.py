@@ -678,6 +678,21 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             self._matrices[key] = self._upload(data), (outputs, tensor.shape[1]), packed
         return self._matrices[key]
 
+    def new_sampler(self):
+        """Keep cached seeds and scratch scoped to a single request."""
+        from hipengine.kernels.hip_gfx1100.sampling.sampler import build_sampler
+        from hipengine.runtime.native_sampler import NativeSamplerWorkspace
+
+        return NativeSamplerWorkspace(runtime=self._runtime, vocab_size=self._vocab, sampler_library=build_sampler())
+
+    def sample_capped(self, sampler, scores, request, state):
+        """Use the original NumPy softcap so near-tie filtering sees identical logits."""
+        with self._lock:
+            if self._closed or scores.shape != (self._vocab,):
+                raise ValueError('Inkling sampling requires an open owner and one unpadded row')
+            ptr = self.upload_scratch('_output', scores)
+            return sampler.sample(ptr, request, state)
+
     def greedy_head(self, hidden, cap):
         """Return a decisive token, or the original raw logits for exact host softcapping."""
         with self._lock:

@@ -24,8 +24,12 @@ class _Row:
     session: object = None
     logits: object = None
     output: GenerationOutput | None = None
+    sampler: object = None
 
     def release(self):
+        if self.sampler is not None:
+            self.sampler.close()
+            self.sampler = None
         session, self.session = self.session, None
         if session is not None:
             session.close()
@@ -81,7 +85,14 @@ class Inkling2ResidentRunner:
     def reserve_admission(self, request):
         row = self.rows[request.request_id]
         if row.request.max_tokens and row.session is None:
-            row.session = self.generator.model.session(len(row.prompt) + row.request.max_tokens - 1)
+            model = self.generator.model
+            row.session = model.session(len(row.prompt) + row.request.max_tokens - 1)
+            if getattr(model, 'resident_decode', False):
+                plan = plan_sampler(row.request, native_gpu_available=True)
+                # Bounded top-k was slower than host selection on the packed head.
+                if (plan.mode is SamplingMode.GPU_SAMPLE and not plan.active_processors
+                        and not row.request.top_k and not row.request.logprobs and not row.request.top_logprobs):
+                    row.sampler = model.projection.new_sampler()
 
     def rollback_admission(self, request):
         self.rows[request.request_id].release()
@@ -135,6 +146,9 @@ class Inkling2ResidentRunner:
         if isinstance(row.logits, int):
             token, mode = row.logits, SamplingMode.GREEDY_FAST
             row.sampling.observe(token)
+        elif row.sampler is not None:
+            sampled = self.generator.model.projection.sample_capped(row.sampler, row.logits, row.request, row.sampling)
+            token, mode = sampled.token_id, sampled.mode
         else:
             sampled = select_token(row.logits, row.request, row.sampling)
             token, mode = sampled.token_id, sampled.mode

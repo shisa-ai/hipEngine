@@ -197,6 +197,20 @@ def test_the_production_decode_takes_the_ffn_residual_in_the_output_convolution(
         llm.close()
 
 
+@pytest.mark.parametrize('top_k,mode', [(0, 'gpu_sample'), (40, 'host_logits_sample')])
+def test_production_sampling_route_and_repeatability(route_environment, top_k, mode):
+    with closing(_open(_skip_unless_runnable())) as llm:
+        if not _shipped(llm):
+            pytest.skip('test requires the Inkling production route')
+        ids = llm.tokenize(PROMPT)
+        params = SamplingParams(temperature=.8, top_k=top_k, top_p=.95, seed=71, max_tokens=16, ignore_eos=True)
+        a, = llm.generate_detailed(ids, params)
+        b, = llm.generate_detailed(ids, params)
+        assert a.finish_details.sampler_mode == b.finish_details.sampler_mode == mode
+        assert len(a.generated_token_ids) == 16
+        assert a.generated_token_ids == b.generated_token_ids
+
+
 def test_production_decode_groups_q8_attention(route_environment):
     with closing(_open(_skip_unless_runnable())) as llm:
         if not _shipped(llm):
