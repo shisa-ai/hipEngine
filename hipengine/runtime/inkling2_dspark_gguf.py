@@ -15,4 +15,5 @@ def open_inkling2_dspark_gguf(target, draft_path, *, backend, runtime, blas):
     draft = Inkling2DSpark(target, weights, weights.config)
     with Inkling2DSparkDeviceProjections(weights, backend=backend, runtime=runtime, blas=blas) as projection:
         draft.project = partial(projection.project, pinned=True)
+        draft.project_many = partial(projection.project_many, pinned=True)
         yield draft

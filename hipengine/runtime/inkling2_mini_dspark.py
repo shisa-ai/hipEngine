@@ -85,6 +85,12 @@ class Inkling2DSparkSession:
         if self.kv is not None:
             self.kv.close()
 
+    def _project_many(self, rows, *names):
+        grouped = getattr(self.model, 'project_many', None)
+        if grouped is not None:
+            return grouped(names, rows)
+        return tuple(self.model.project(name, rows) for name in names)
+
     def append(self, features):
         """Project one committed token's target taps, preserving their logical order."""
         self._append_context(np.stack([features[i] for i in self.model.taps]))
@@ -109,10 +115,10 @@ class Inkling2DSparkSession:
             prefix = f"layers.{layer}."
             context = _rms(mixed[..., layer, :], eps) * read(prefix + "dflare_norm.weight")
             a = prefix + "self_attn."
-            k = m.project(a + "k_proj_ctx.weight", context).reshape(shape)
-            k = _rms(k, eps) * read(a + "k_norm_ctx.weight")
+            k, v = self._project_many(context, a + "k_proj_ctx.weight", a + "v_proj_ctx.weight")
+            k = _rms(k.reshape(shape), eps) * read(a + "k_norm_ctx.weight")
             k = apply_rope_neox(k, cos, sin)
-            v = m.project(a + "v_proj_ctx.weight", context).reshape(shape)
+            v = v.reshape(shape)
             if self.kv is not None:
                 for i in range(count):
                     self.kv.append(layer, self.position + i, k[i], v[i])
@@ -145,9 +151,10 @@ class Inkling2DSparkSession:
             prefix = f"layers.{layer}."
             a = prefix + "self_attn."
             x = _rms(h, eps) * read(prefix + "input_layernorm.weight")
-            q = m.project(a + "q_proj.weight", x).reshape(-1, nh, dim)
-            k = m.project(a + "k_proj.weight", x).reshape(-1, nk, dim)
-            v = m.project(a + "v_proj.weight", x).reshape(-1, nk, dim)
+            q, k, v = self._project_many(x, a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight")
+            q = q.reshape(-1, nh, dim)
+            k = k.reshape(-1, nk, dim)
+            v = v.reshape(-1, nk, dim)
             q = apply_rope_neox(_rms(q, eps) * read(a + "q_norm.weight"), cos, sin)
             k = apply_rope_neox(_rms(k, eps) * read(a + "k_norm.weight"), cos, sin)
             # All draft rows see the entire noise block and the same target prefix window.
@@ -162,8 +169,7 @@ class Inkling2DSparkSession:
             out = out.reshape(len(h), nh * dim)
             h = h + m.project(a + "o_proj.weight", out)
             x = _rms(h, eps) * read(prefix + "post_attention_layernorm.weight")
-            g = m.project(prefix + "mlp.gate_proj.weight", x)
-            u = m.project(prefix + "mlp.up_proj.weight", x)
+            g, u = self._project_many(x, prefix + "mlp.gate_proj.weight", prefix + "mlp.up_proj.weight")
             h = h + m.project(prefix + "mlp.down_proj.weight", g * _sigmoid(g) * u)
         h = _rms(h[1:], eps) * read("norm.weight")
         tcfg = m.target.config

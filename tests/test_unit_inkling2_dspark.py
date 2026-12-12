@@ -108,7 +108,14 @@ def test_prompt_context_block_matches_serial_after_wrap_and_rejects_overflow():
     model = SimpleNamespace(cfg=cfg, kv_factory=None, taps=(5, 1), fuse=rng.random((3, 2), dtype=np.float32),
                             weights=SimpleNamespace(dense=lambda name: np.ones(4, np.float32)),
                             project=lambda name, x: x + ('v_proj' in name))
-    serial, batch = (Inkling2DSparkSession(model, 10) for _ in range(2))
+    groups = []
+
+    def grouped(names, x):
+        groups.append(names)
+        return tuple(model.project(name, x) for name in names)
+
+    serial = Inkling2DSparkSession(model, 10)
+    batch = Inkling2DSparkSession(SimpleNamespace(**vars(model), project_many=grouped), 10)
     for count in (2, 8):
         features = {i: rng.random((count, 4), dtype=np.float32) for i in (1, 5)}
         for j in range(count):
@@ -121,6 +128,8 @@ def test_prompt_context_block_matches_serial_after_wrap_and_rejects_overflow():
     with pytest.raises(ValueError, match='capacity'):
         batch.append_block(features)
     assert batch.position == 10
+    assert groups == [(f'layers.{i}.self_attn.k_proj_ctx.weight', f'layers.{i}.self_attn.v_proj_ctx.weight')
+                      for i in (0, 1, 0, 1)]
 
 
 def test_markov_head_carries_state_and_adds_target_unembed_correction_before_softcap():
