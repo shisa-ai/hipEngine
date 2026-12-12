@@ -36,7 +36,7 @@ def _skip_unless_runnable() -> str:
     return model
 
 
-@pytest.mark.parametrize("profile", ["strict", "fast"])
+@pytest.mark.parametrize("profile", ["strict", "fast", "production"])
 def test_batched_prompts_match_single_prompts_and_decode_together(profile):
     model = _skip_unless_runnable()
     params = SamplingParams(**PARAMS)
@@ -48,9 +48,9 @@ def test_batched_prompts_match_single_prompts_and_decode_together(profile):
             widths = []
             decode_rows = text.decode_rows
 
-            def counted(rows, _decode_rows=decode_rows, _widths=widths):
+            def counted(rows, _decode_rows=decode_rows, _widths=widths, **kwargs):
                 _widths.append(len(rows))
-                return _decode_rows(rows)
+                return _decode_rows(rows, **kwargs)
 
             text.decode_rows = counted
             try:
