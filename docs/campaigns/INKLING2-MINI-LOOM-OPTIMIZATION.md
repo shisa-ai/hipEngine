@@ -6,6 +6,21 @@ owns: Inkling 2 Mini performance campaign: same-checkpoint Loom comparison, exte
 
 **Goal:** Match or beat Loom on the same Strix Halo host, using the exact same Inkling 2 Mini checkpoint and workload. Start with ordinary text generation. Measure drafting separately, and do not count it as a speedup unless it preserves the declared output contract. Packed hipEngine generation runs on the pinned `gfx1151` file. The [ordinary same-host comparison](../../worklog/entries/20261122T053851.330818Z-lhl-inkling2-mini-e5e1c9.md) found a gap, not output parity. Use the [GGUF implementation plan](INKLING2-MINI-GGUF-EXECUTION.md) for the current code paths, source comparison, prioritized experiments and tests.
 
+## Resume on Strix Halo (2026-12-12)
+
+**Next: measure ordinary generation against Loom on `gfx1151` (tasks #25 and #27).** The [handoff](../../worklog/entries/20261212T064046.649502Z-lhl-inkling2-mini-7c8bfb.md) records six open tasks. The W7900 work covered decode fusion, shared projections, device attention inputs, prefill, FP16 KV evaluation and four-stream serving. Single-download token selection (#13) and speculative verification, drafting and commit (#22–24) missed the speed targets. Keep drafting off for this comparison. See the [experiment ledger](../../benchmarks/EXPERIMENTS.md) before repeating a trial.
+
+1. Check GPU activity and `free -h`. The previous host lacked space for the target alone. Allow room for both servers, caches and scratch. Use the [TheRock environment](../ENVS.md) and repeat the [dispatch probe](../../worklog/entries/20261212T062214.866063Z-lhl-inkling2-mini-c72ce0.md) on an idle GPU before loading either model. HIP graphs ran; native AQL and PM4 submission were unavailable.
+2. Use the primary lane below and [fixed-backing Loom setup][loom-local]. Confirm both servers render the same 47- and 575-token inputs. Disable prompt reuse. Set the two base URLs without `/v1`, a common model ID and a JSONL file with `id` and `messages` per prompt.
+3. Run the [streaming driver](../../scripts/inkling2_ordinary_pairs.py). It alternates order, so ten repetitions give five per order. Check errors, warmups and actual token counts, then split `records` by prompt, engine and `order` rather than using the pooled summary. Apply the [completion criteria](#measurement-and-completion) before expanding the matrix.
+
+```bash
+python3 scripts/inkling2_ordinary_pairs.py \
+  --server "hipengine=$HIPENGINE_URL" --server "loom=$LOOM_URL" \
+  --model "$MODEL_ID" --prompts "$PROMPTS" --max-tokens 128 \
+  --temperature 0 --warmup 1 --reps 10 --output ordinary-strix.json
+```
+
 ## Comparison lanes
 
 | Lane | Checkpoint and platform | What it answers |
@@ -34,7 +49,7 @@ owns: Inkling 2 Mini performance campaign: same-checkpoint Loom comparison, exte
 
 ## Execution order
 
-These are the original milestones. Packed public generation (stage 1) now runs on both layouts. Stages 2–5 are partly implemented; take new assignments from the [GGUF implementation plan](INKLING2-MINI-GGUF-EXECUTION.md#work-queue-ordered-by-expected-impact), not from the original bring-up checklist.
+These are the original milestones. Packed public generation (stage 1) now runs on both layouts. Use the handoff above for current assignments and the [GGUF implementation plan](INKLING2-MINI-GGUF-EXECUTION.md#work-queue-ordered-by-expected-impact) for technical background.
 
 | Stage | Work | Advance when |
 | --- | --- | --- |
@@ -53,7 +68,7 @@ Stages 2–4 may move in priority based on the first complete profile. Reuse exi
 3. **Establish correctness before interpreting speed.** Check known answers and identical rendered IDs; capture generated IDs where available, streamed text, finish state, and actual token counts. If free-running results diverge, localize the first difference with teacher-forced logits and routing, and distinguish near-ties from errors in scales, cache ownership, token selection, or rendering. Compare routed values on fixed expert IDs and compare independently selected top-eight experts and scores. Test strict fixtures, production numerical gates where arithmetic changes, cache wrap, request isolation, and provisional rollback. Label output drift or timing-boundary differences instead of treating those cells as output-preserving wins.
 4. **Declare match per metric.** Use at least five warmed paired samples per cell, repeated in reverse engine order, with an idle GPU. For decode/prefill throughput and four-stream aggregate throughput, a match is at least 97% of Loom's median; for time to first streamed text and end-to-end latency it is at most 103%. A beat is a greater-than-3% improvement in both orders for the named metric. Require the match bound in both orders for the campaign's ordinary workloads; if baseline noise exceeds the band, mark the cell inconclusive and collect more evidence before calling it. Publish regressions alongside wins and do not roll a diagnostic into the scoreboard.
 
-Record exact commands, profiles and manifests, correctness checks, samples, and rejected alternatives in immutable worklog entries. Follow [Optimization and Evidence Rules](../OPTIMIZATION.md), [Execution Profiles](../EXECUTION-PROFILES.md), and [Benchmark Protocol](../BENCHMARK.md) for implementation, promotion, and any benchmark publication. This campaign changes no runtime defaults.
+Record comparison commands, profiles, manifests, correctness checks and samples with the results. Log rejected alternatives in the [experiment ledger](../../benchmarks/EXPERIMENTS.md). Follow [Optimization and Evidence Rules](../OPTIMIZATION.md), [Execution Profiles](../EXECUTION-PROFILES.md), and [Benchmark Protocol](../BENCHMARK.md) for implementation, promotion, and any benchmark publication. This campaign changes no runtime defaults.
 
 [loom]: https://huggingface.co/loom-fun/unsloth-Inkling-2-Mini-loom/tree/277f099b5003b725e099d48caa1a2c0db1f9b650
 [loom-card]: https://huggingface.co/loom-fun/unsloth-Inkling-2-Mini-loom/blob/277f099b5003b725e099d48caa1a2c0db1f9b650/README.md
