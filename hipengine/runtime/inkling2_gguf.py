@@ -595,7 +595,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                         count = saved
                 # DSpark reads visit inputs after any prelude restore, not visit outputs.
                 if boundary in boundaries:
-                    captured[boundary] = np.empty(hidden, np.float32)
+                    captured[boundary] = np.empty(hidden if rows == 1 else (rows, hidden), np.float32)
                     projection.download(at('h'), captured[boundary])
                 stack, names = at(working), norm_names(visit)
                 if layer:
@@ -727,6 +727,21 @@ class Inkling2GGUFText(Inkling2TextReference):
             blocks = np.empty((count, rows, hidden), np.float32)
             projection.download(stack, blocks)
         return result, [np.ascontiguousarray(block) for block in blocks]
+
+    def prefill_with_taps(self, session, tokens, boundaries, captured, *, logits):
+        """Collect prompt features for DSpark while scoring only the final row."""
+        if session._undo is not None:
+            raise RuntimeError('Resident draft capture requires a committed session')
+        h = np.ascontiguousarray(session._embed_block(tokens), dtype=np.float32)
+        rows, blocks = self._resident_body(session, h, limit=None, recording=None,
+                                           boundaries=boundaries, captured=captured)
+        session.position += len(rows)
+        captured[len(self.plan.visits)] = session._output_hidden(rows, blocks)
+        if not logits:
+            return None
+        # Match ordinary prefill's single-row reduction, not the batched draft features.
+        hidden = session._output_hidden(rows[-1], [block[-1] for block in blocks])
+        return self.cap_logits(self.project_logits(hidden))
 
     def decode_with_taps(self, session, token, boundaries, captured):
         """Advance a committed serial target row and collect the draft's features."""

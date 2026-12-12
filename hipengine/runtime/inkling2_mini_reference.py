@@ -255,14 +255,17 @@ class Inkling2TextSession:
         return self._step_block(tokens, logits=logits, capture=capture, last_only=True)
 
     def _step_block(self, tokens, *, logits, capture, last_only):
+        h = self._embed_block(tokens)
+        return self._forward(h, len(h), logits=logits, capture=capture, last_only=last_only)
+
+    def _embed_block(self, tokens):
         tokens = tuple(tokens)
         if not tokens or self.position + len(tokens) > self.capacity:
             raise ValueError("Inkling 2 block exceeds session capacity or is empty")
         c, w = self.model.config, self.model.weights
         if any(not 0 <= token < c["vocab_size"] for token in tokens):
             raise ValueError("Inkling 2 block contains an out-of-range token")
-        h = _rms(w.dense("embed.weight", list(tokens)), c["rms_norm_eps"]) * w.dense("embed_norm.weight")
-        return self._forward(h, len(tokens), logits=logits, capture=capture, last_only=last_only)
+        return _rms(w.dense("embed.weight", list(tokens)), c["rms_norm_eps"]) * w.dense("embed_norm.weight")
 
     @contextmanager
     def provisional_block(self, tokens, *, capture=None):

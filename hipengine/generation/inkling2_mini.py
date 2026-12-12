@@ -209,6 +209,8 @@ class Inkling2ReferenceGenerator:
             return len(generated) == request.max_tokens
         if session is not None:
             taps = frozenset(drafter.taps) if draft is not None else ()
+            resident_taps = (draft is not None and not packed and getattr(self.model, 'resident_decode', False)
+                             and getattr(self.model, 'resident_block', None))
 
             def advance(token, **options):
                 if draft is None:
@@ -219,8 +221,7 @@ class Inkling2ReferenceGenerator:
                     if boundary in taps:
                         captured[boundary] = hidden
 
-                if (not options and not packed and getattr(self.model, 'resident_decode', False)
-                        and getattr(self.model, 'resident_block', None) and hasattr(self.model, 'decode_with_taps')):
+                if not options and resident_taps and hasattr(self.model, 'decode_with_taps'):
                     result = self.model.decode_with_taps(session, token, taps, captured)
                 else:
                     result = session.step(token, capture=capture, **options)
@@ -247,7 +248,11 @@ class Inkling2ReferenceGenerator:
                         if boundary in taps:
                             captured[boundary] = hidden
 
-                    logits = session.prefill_block(block, logits=final, capture=capture_block)
+                    prefill = getattr(self.model, 'prefill_with_taps', None) if resident_taps else None
+                    if prefill is not None:
+                        logits = prefill(session, block, taps, captured, logits=final)
+                    else:
+                        logits = session.prefill_block(block, logits=final, capture=capture_block)
                     for i in range(len(block)):
                         raise_if_generation_deadline_expired(request)
                         draft.append({boundary: hidden[i] for boundary, hidden in captured.items()})

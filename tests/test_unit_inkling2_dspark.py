@@ -12,6 +12,32 @@ from hipengine.runtime.inkling2_gguf import Inkling2GGUFText
 from hipengine.runtime.inkling2_mini_dspark import Inkling2DSparkSession, markov_step
 
 
+@pytest.mark.parametrize('logits', [False, True])
+def test_resident_draft_prompt_captures_all_rows_but_scores_last_separately(logits):
+    model = Inkling2GGUFText.__new__(Inkling2GGUFText)
+    model.plan = SimpleNamespace(visits=(0, 1, 2))
+    model.project_logits = model.cap_logits = lambda x: x
+    rows = np.arange(6, dtype=np.float32).reshape(3, 2)
+    session = SimpleNamespace(position=7, _undo=None, _embed_block=lambda tokens: rows,
+                              _output_hidden=lambda row, blocks: row + (10 if row.ndim == 2 else 1))
+
+    def body(owner, h, *, limit, recording, boundaries, captured):
+        assert owner is session and recording is limit is None and boundaries == {1, 3}
+        captured[1] = h.copy()
+        return h, [h]
+
+    model._resident_body = body
+    captured = {}
+    scores = model.prefill_with_taps(session, (0, 1, 2), {1, 3}, captured, logits=logits)
+    assert session.position == 10
+    np.testing.assert_array_equal(captured[1], rows)
+    np.testing.assert_array_equal(captured[3], rows + 10)
+    if logits:
+        np.testing.assert_array_equal(scores, rows[-1] + 1)
+    else:
+        assert scores is None
+
+
 def test_resident_draft_capture_commits_one_row_and_includes_final_norm():
     model = Inkling2GGUFText.__new__(Inkling2GGUFText)
     model.plan = SimpleNamespace(visits=(0, 1, 2))
