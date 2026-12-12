@@ -2,7 +2,6 @@
 
 import ctypes
 from functools import lru_cache
-from math import sqrt
 from pathlib import Path
 
 import numpy as np
@@ -108,7 +107,15 @@ def launch_residual_update(a, b, h, stack, row_out, query, out, rows, blocks, qu
            "residual update")
 
 
+def launch_greedy(raw, scratch, vocab, cap, *, stream=None, target_arch=None):
+    """Write the token or -1 for host review into 4 + 16 * ceil(vocab/256) bytes."""
+    _check(_build('greedy', target_arch, 2, 1, 1)(raw, scratch, vocab, cap,
+                                                  capture_stream() if stream is None else stream),
+           'guarded greedy selection')
+
+
 for _backend in ("hip_gfx1100", "hip_gfx1151"):
+    register(KernelKey(_backend, 'inkling2_residual', 'inkling2_mixed', 'greedy'), launch_greedy)
     for _variant, _launch in (("row_rms", launch_row_rms), ("row_norm_mul", launch_row_norm_mul),
                               ("row_add", launch_row_add), ("residual_read", launch_residual_read),
                               ("residual_update", launch_residual_update),

@@ -7,7 +7,7 @@ from tokenizers.decoders import DecodeStream
 from hipengine.generation.batch_scheduler import GeneratedToken
 from hipengine.generation.deadline import generation_deadline_expired
 from hipengine.generation.registry import FinishDetails, GenerationOutput, GenerationStreamChunk
-from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
+from hipengine.generation.sampling import RowSamplingState, SamplingMode, plan_sampler, row_seed_for_index, select_token
 
 
 @dataclass(slots=True)
@@ -120,14 +120,24 @@ class Inkling2ResidentRunner:
             if row.computed != len(row.prompt) or row.session is None:
                 raise RuntimeError(f"Inkling 2 request {rid} is not prefilled")
         stepped = [row for row in rows if row.generated]
-        logits = self.generator.model.decode_rows([(row.session, row.generated[-1]) for row in stepped])
+        greedy = getattr(self.generator.model, 'decode_greedy', None)
+        if (len(stepped) == 1 and greedy is not None
+                and plan_sampler(stepped[0].request).mode is SamplingMode.GREEDY_FAST
+                and stepped[0].sampling.peek_forced_token() is None):
+            logits = self.generator.model.decode_rows([(stepped[0].session, stepped[0].generated[-1])], greedy=True)
+        else:
+            logits = self.generator.model.decode_rows([(row.session, row.generated[-1]) for row in stepped])
         for row, scores in zip(stepped, logits, strict=True):
             row.logits = scores
         return tuple(self._decode(rid, row) for rid, row in zip(work.request_ids, rows, strict=True))
 
     def _decode(self, rid, row):
-        sampled = select_token(row.logits, row.request, row.sampling)
-        token = sampled.token_id
+        if isinstance(row.logits, int):
+            token, mode = row.logits, SamplingMode.GREEDY_FAST
+            row.sampling.observe(token)
+        else:
+            sampled = select_token(row.logits, row.request, row.sampling)
+            token, mode = sampled.token_id, sampled.mode
         row.generated.append(token)
         stop = token in row.request.stop_token_ids or (not row.request.ignore_eos and token == row.request.eos_token_id)
         sequence = next((seq for seq in row.request.stop_token_sequences
@@ -140,7 +150,7 @@ class Inkling2ResidentRunner:
         if stop or sequence or at_limit:
             finish = FinishDetails(reason=reason, eos_token_id=token if stop else None, stop_sequence=sequence,
                                    length_limit=row.request.max_tokens if reason == "length" else None,
-                                   sampler_mode=str(sampled.mode.value), phase="decode")
+                                   sampler_mode=str(mode.value), phase="decode")
             row.output = self._output(row, finish)
             if not row.output.text.startswith(row.published):
                 raise RuntimeError("Inkling 2 resident incremental decode disagrees with full decoding")

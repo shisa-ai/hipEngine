@@ -1,6 +1,60 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+// Keep the runner-up to detect ties introduced by host vs device tanhf rounding.
+struct InklingTop {
+    float best, second;
+    int id, invalid;
+};
+
+__device__ InklingTop merge_top(InklingTop a, InklingTop b) {
+    if (b.best > a.best || (b.best == a.best && b.id < a.id)) {
+        InklingTop tmp = a; a = b; b = tmp;
+    }
+    a.second = fmaxf(a.second, b.best);
+    a.invalid |= b.invalid;
+    return a;
+}
+
+template<bool Final>
+__global__ void inkling2_greedy(const float* raw, int n, float cap, InklingTop* partial, int* result) {
+    __shared__ InklingTop tile[256];
+    const int t = threadIdx.x;
+    InklingTop v = {-INFINITY, -INFINITY, INT_MAX, 0};
+    if constexpr (Final) {
+        for (int i = t; i < n; i += 256) v = merge_top(v, partial[i]);
+    } else {
+        const int i = blockIdx.x * 256 + t;
+        if (i < n) {
+            const float x = raw[i];
+            v = {cap > 0 ? cap * tanhf(x / cap) : x, -INFINITY, i, !isfinite(x)};
+        }
+    }
+    tile[t] = v;
+    for (int d = 128; d; d >>= 1) {
+        __syncthreads();
+        if (t < d) tile[t] = merge_top(tile[t], tile[t + d]);
+    }
+    if (!t) {
+        if constexpr (Final) {
+            const InklingTop top = tile[0];
+            const bool ambiguous = cap > 0 && top.best - top.second <= 32.f * 0x1p-23f * cap;
+            *result = top.invalid || ambiguous ? -1 : top.id;
+        } else partial[blockIdx.x] = tile[0];
+    }
+}
+
+extern "C" int hipengine_inkling2_greedy(const float* raw, int* result, int n, float cap, hipStream_t stream) {
+    if (!raw || !result || n <= 0) return hipErrorInvalidValue;
+    const int blocks = 1 + (n - 1) / 256;
+    auto partial = reinterpret_cast<InklingTop*>(result + 1);
+    inkling2_greedy<false><<<blocks, 256, 0, stream>>>(raw, n, cap, partial, result);
+    const auto err = hipGetLastError();
+    if (err != hipSuccess) return err;
+    inkling2_greedy<true><<<1, 256, 0, stream>>>(raw, blocks, cap, partial, result);
+    return hipGetLastError();
+}
+
 // Row-wise reductions over a hidden width, plus the residual-stack read.
 // Every kernel uses the same fixed tree, so repeated runs are bit-identical.
 

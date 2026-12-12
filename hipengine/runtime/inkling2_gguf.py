@@ -457,7 +457,10 @@ class Inkling2GGUFText(Inkling2TextReference):
         attention = session.attention
         for visit in list(attention.positions):
             attention.positions[visit] = session.position + 1
-        at = lambda name: state["base"] + state["offsets"][name]
+
+        def at(name):
+            return state["base"] + state["offsets"][name]
+
         hidden = h.shape[1]
         result = np.empty((1, hidden), np.float32)
         self.projection.download(at("h"), result)
@@ -720,8 +723,22 @@ class Inkling2GGUFText(Inkling2TextReference):
             projection.download(stack, blocks)
         return result, [np.ascontiguousarray(block) for block in blocks]
 
-    def decode_rows(self, rows):
+    def decode_greedy(self, session, token):
+        """Advance one committed resident row; return a token or capped host scores."""
+        if (not getattr(self, 'resident_decode', False) or not self.resident_block
+                or self.projection.optional_residual_kernel('greedy') is None or session._undo is not None):
+            return session.step(token)
+        h = session._embed_step(token, None)
+        rows, blocks = self.resident_block(session, np.ascontiguousarray(h[None, :], dtype=np.float32))
+        session.position += 1
+        hidden = session._output_hidden(rows[0], [block[0] for block in blocks])
+        result = self.projection.greedy_head(hidden, self.config['final_logit_softcapping'])
+        return result if isinstance(result, int) else self.cap_logits(result)
+
+    def decode_rows(self, rows, *, greedy=False):
         """Advance each visit in lockstep without sharing request state or scalar math."""
+        if greedy and len(rows) == 1 and self.projection is not None:
+            return (self.decode_greedy(*rows[0]),)
         if len(rows) <= 1 or self.projection is None:
             return tuple(session.step(token) for session, token in rows)
         with ExitStack() as owned:

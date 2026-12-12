@@ -156,17 +156,17 @@ def install_step_timer(model_class, steps):
     """Fill ``steps`` from ``model_class.decode_rows``; return it."""
     original = model_class.decode_rows
 
-    def timed(self, rows):
+    def timed(self, rows, **kwargs):
         if not rows:
             steps.prompt_done_at = time.perf_counter()
-            return original(self, rows)
+            return original(self, rows, **kwargs)
         counter = CallCounter(HipRuntime) if steps.count_calls else None
         if counter is not None:
             counter.start()
         before = [getattr(self, name, 0) for name in GRAPH_COUNTERS]
         started = time.perf_counter()
         try:
-            return original(self, rows)
+            return original(self, rows, **kwargs)
         finally:
             steps.finished.append(time.perf_counter())
             steps.started.append(started)

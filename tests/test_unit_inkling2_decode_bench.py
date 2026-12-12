@@ -125,8 +125,8 @@ def test_stream_once_rejects_a_window_without_a_decode_step():
 
 def test_install_step_timer_records_real_steps_and_skips_the_first_tick():
     class Model:
-        def decode_rows(self, rows):
-            return [len(rows)]
+        def decode_rows(self, rows, *, greedy=False):
+            return [42 if greedy else len(rows)]
 
     steps = bench.DecodeSteps()
     model = Model()
@@ -137,7 +137,7 @@ def test_install_step_timer_records_real_steps_and_skips_the_first_tick():
     assert len(steps.started) == 1 and steps.finished[0] >= steps.started[0]
     assert steps.calls == []
     steps.count_calls = True
-    model.decode_rows([(1, 2)])
+    assert model.decode_rows([(1, 2)], greedy=True) == [42]
     assert steps.calls == [{}]
     from hipengine.core.hip import HipRuntime
     assert "wrapped" not in HipRuntime.stream_synchronize.__name__

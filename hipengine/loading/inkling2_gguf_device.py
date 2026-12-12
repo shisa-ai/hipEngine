@@ -245,7 +245,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             self._residual = {variant: partial(resolve(backend=key.backend, layer=key.layer, quant=key.quant,
                                                        variant=variant), target_arch=self._target_arch)
                               for variant, key in keys.items()}
-            for variant, name in (("residual_update", "update"), ("row_norm_mul_group", "norm_group")):
+            for variant, name in (("residual_update", "update"), ("row_norm_mul_group", "norm_group"),
+                                  ("greedy", "greedy")):
                 fused = KernelKey(backend, "inkling2_residual", "inkling2_mixed", variant)
                 if is_registered(fused):
                     self._residual[name] = partial(resolve(backend=fused.backend, layer=fused.layer,
@@ -676,6 +677,27 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             outputs = data.shape[0] if limit is None else limit
             self._matrices[key] = self._upload(data), (outputs, tensor.shape[1]), packed
         return self._matrices[key]
+
+    def greedy_head(self, hidden, cap):
+        """Return a decisive token, or the original raw logits for exact host softcapping."""
+        with self._lock:
+            if self._closed or hidden.shape != (self._head.shape[1],):
+                raise ValueError('Inkling greedy head requires an open owner and one hidden row')
+            matrix = self._matrix(self._head.name, self._vocab)
+            x = np.ascontiguousarray(hidden, dtype=np.float32)
+            token = np.empty(1, np.int32)
+            inp = self._scratch('_input', x.nbytes).ptr
+            size = 4 + 16 * ((self._vocab + 255) // 256)
+            scratch = self._scratch('_output', size + self._vocab * 4).ptr
+            raw = scratch + size
+            with self._transfer.exchange(inp, scratch, x, token, pinned=True):
+                self._launch_projection(inp, raw, 1, 1, matrix, None)
+                self.residual_kernel('greedy')(raw, scratch, self._vocab, cap)
+            if token[0] >= 0:
+                return int(token[0])
+            logits = np.empty(self._vocab, np.float32)
+            self.download(raw, logits)
+            return logits
 
     def project_decode_head(self, hidden):
         """Share a packed head across independent rows and hide physical padding."""
