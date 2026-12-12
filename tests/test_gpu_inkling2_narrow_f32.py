@@ -76,8 +76,8 @@ def test_narrow_f32_gemm_matches_the_fp64_product(rows, n, m):
     assert np.isnan(actual[rows:]).all()
 
 
-@pytest.mark.parametrize("rows", [1, 4, 8])
-@pytest.mark.parametrize("n,m", SHAPES[:4])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("n,m", SHAPES[:4] + [(64, 2304)])
 def test_small_rows_matches_serial_gemv_on_near_ties(rows, n, m):
     _backend()
     rt = get_hip_runtime()
@@ -129,7 +129,7 @@ def _route(owner, rows, outputs, inputs=2304):
     launches = {"narrow": Mock(side_effect=lambda src, w, dst, rows, n, m: serves(rows, n, m)),
                 "gemv": Mock(), "gemm": Mock()}
     saved = owner._narrow_f32, owner._blas, owner._small_rows
-    small = Mock(side_effect=lambda src, w, dst, rows, n, m: rows in (1, 4, 8))
+    small = Mock(side_effect=lambda src, w, dst, rows, n, m: rows in (1, 2, 3, 4, 8))
     if owner._small_rows is not None:
         owner._small_rows = small
     # An owner without the kernel keeps going without it.
@@ -173,8 +173,12 @@ def test_prompt_rows_take_the_narrow_kernel_where_it_is_faster():
         # An input count the kernel cannot step, or another count of outputs, stays on rocBLAS.
         assert _route(narrow, 1024, 64, inputs=2000) == "gemm"
         assert _route(narrow, 1024, 256) == "gemm"
-        # Below the kernel's rows a projection of 64 outputs goes a row at a time: two calls for two rows.
-        saved = narrow._narrow_f32, narrow._blas
+        for rows in (2, 3, 4):
+            assert _route(narrow, rows, 64, inputs=4608) == 'small'
+            assert _route(narrow, rows, 2304, inputs=64) == 'small'
+        # Without the shared kernel, each row takes a separate GEMV.
+        saved = narrow._narrow_f32, narrow._blas, narrow._small_rows
+        narrow._small_rows = None
         narrow._narrow_f32, narrow._blas = Mock(return_value=True), Mock()
         try:
             narrow._launch_projection(0, 0, 3, 2, (Mock(ptr=1), (64, 2304), None), None)
@@ -185,7 +189,7 @@ def test_prompt_rows_take_the_narrow_kernel_where_it_is_faster():
             narrow._blas.sgemv_rowmajor_nt.assert_not_called()
             assert narrow._blas.sgemm_rowmajor_nt.call_count == 1
         finally:
-            narrow._narrow_f32, narrow._blas = saved
+            narrow._narrow_f32, narrow._blas, narrow._small_rows = saved
     with pytest.raises(ValueError, match="unknown Inkling narrow FP32 kernel"):
         Inkling2GGUFDeviceProjections(Inkling2GGUFWeights(Mock(info=_file(False))), narrow_f32="no_such_kernel",
                                       **options)

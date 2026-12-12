@@ -952,8 +952,9 @@ of the current one. The products and sums stay FP32; only the order of the sum
 differs from rocBLAS.
 The Inkling GGUF projections take it under `fast` and `production` from two
 rows for 24 and 32 outputs and from nine for 64 and 128. Below those thresholds,
-`dense_gemv/f32/small_rows` shares each weight across one, four or eight rows
-with a 256-thread block per output. Other short batches use serial rocBLAS
+`dense_gemv/f32/small_rows` handles one to four rows or eight rows with a
+256-thread block per output. It also shares 64 → 2,304 controller weights
+across two to four rows. Other short batches use serial rocBLAS
 matrix-vector products. `strict` uses rocBLAS. Correctness test:
 `tests/test_gpu_inkling2_narrow_f32.py`.
 

@@ -160,6 +160,8 @@ __global__ void small_rows_kernel(const float* x, const float* w, float* y, int 
 
 extern "C" int hipengine_small_rows(const float* x, const float* w, float* y, int rows, int k, int m, hipStream_t s) {
     if (rows == 1) small_rows_kernel<1><<<m,256,0,s>>>(x,w,y,k,m);
+    else if (rows == 2) small_rows_kernel<2><<<m,256,0,s>>>(x,w,y,k,m);
+    else if (rows == 3) small_rows_kernel<3><<<m,256,0,s>>>(x,w,y,k,m);
     else if (rows == 4) small_rows_kernel<4><<<m,256,0,s>>>(x,w,y,k,m);
     else if (rows == 8) small_rows_kernel<8><<<m,256,0,s>>>(x,w,y,k,m);
     else return hipErrorInvalidValue;

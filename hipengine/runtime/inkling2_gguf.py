@@ -769,7 +769,13 @@ class Inkling2GGUFText(Inkling2TextReference):
         return tuple(self.cap_logits(row) for row in self.projection.project_decode_head(hidden))
 
     def _project_decode_controllers(self, inputs):
-        # Keep the scalar vectors and their down/forget/gain dependencies.
+        if 2 <= len(inputs) <= 4 and self.projection.supports_shared_decode(
+                self.weights.names[name].name for down, pair, _ in inputs[0] for name in (down, *pair)):
+            # All cursors are on the same visit. Stack each controller independently.
+            chains = [(group[0][0], group[0][1], np.stack([x for _, _, x in group]))
+                      for group in zip(*inputs, strict=True)]
+            controls = self.project_chains(chains)
+            return [tuple((forget[i], gain[i]) for forget, gain in controls) for i in range(len(inputs))]
         outputs = iter(self.project_chains(chain for chains in inputs for chain in chains))
         return [tuple(next(outputs) for _ in chains) for chains in inputs]
 
@@ -838,10 +844,12 @@ class Inkling2GGUFText(Inkling2TextReference):
                                     top_k=layer.top_k, route_scale=self.mapping.route_scale)
 
     def _feed_forward_decode_rows(self, visit, inputs):
-        # One exchange contains separate vector inputs, so the projection
-        # owner still launches the per-row GEMV, not FP32 GEMM.
         name = f"layers.{visit.weight_layer}.mlp.gate.weight"
-        scores = self.project_groups((((name,), hidden) for hidden, _ in inputs))
+        if 2 <= len(inputs) <= 4 and self.projection.supports_shared_decode((self.weights.names[name].name,)):
+            hidden_rows = np.stack([hidden for hidden, _ in inputs])
+            scores = ((row,) for row in self.project(name, hidden_rows))
+        else:
+            scores = self.project_groups((((name,), hidden) for hidden, _ in inputs))
         jobs = [(*self._select_routes(visit, logits), hidden, transform)
                 for (hidden, transform), (logits,) in zip(inputs, scores, strict=True)]
         if self.projection.supports_device_activation:

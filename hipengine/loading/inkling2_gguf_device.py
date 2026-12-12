@@ -714,6 +714,16 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             self.download(raw, logits)
             return logits
 
+    def supports_shared_decode(self, names):
+        """Only group matrices with the serial GEMV reduction order."""
+        if self._small_rows is None or self._narrow_f32 is None:
+            return False
+        for name in names:
+            tensor = self._tensors[name]
+            if tensor.ggml_type == Q.Q8_0 or tensor.shape not in ((64, 4608), (2304, 64), (128, 2304)):
+                return False
+        return True
+
     def project_decode_head(self, hidden):
         """Share a packed head across independent rows and hide physical padding."""
         if hidden.ndim != 2 or not len(hidden) or hidden.shape[1] != self._head.shape[1]:
@@ -818,7 +828,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         weight, (m, n), packed = matrix
         if not packed:
             if self._narrow_f32 is not None:
-                if (self._small_rows is not None and rows < _NARROW_F32_MIN_ROWS.get(m, 0)
+                if (self._small_rows is not None and (rows < _NARROW_F32_MIN_ROWS.get(m, 0)
+                                                      or (2 <= rows <= 4 and (n, m) == (64, 2304)))
                         and self._small_rows(src, weight.ptr, dst, rows, n, m)):
                     return
                 if rows >= _NARROW_F32_MIN_ROWS.get(m, rows + 1) and self._narrow_f32(src, weight.ptr, dst, rows, n, m):
