@@ -8,7 +8,30 @@ from hipengine.generation import GenerationRequest
 from hipengine.generation.inkling2_gguf import Inkling2GGUFGenerator
 from hipengine.generation.inkling2_mini import Inkling2ReferenceGenerator
 
+from hipengine.runtime.inkling2_gguf import Inkling2GGUFText
 from hipengine.runtime.inkling2_mini_dspark import Inkling2DSparkSession, markov_step
+
+
+def test_resident_draft_capture_commits_one_row_and_includes_final_norm():
+    model = Inkling2GGUFText.__new__(Inkling2GGUFText)
+    model.plan = SimpleNamespace(visits=(0, 1, 2))
+    model.project_logits = model.cap_logits = lambda x: x
+    session = SimpleNamespace(position=7, _undo=None, _embed_step=lambda token, embedding: np.ones(2, np.float32),
+                              _output_hidden=lambda row, blocks: row + blocks[0])
+
+    def body(owner, rows, *, limit, recording, boundaries, captured):
+        assert owner is session and limit is recording is None
+        assert boundaries == {1, 3}
+        captured[1] = rows[0].copy()
+        return rows * 2, [rows * 3]
+
+    model._resident_body = body
+    captured = {}
+    scores = model.decode_with_taps(session, 9, {1, 3}, captured)
+    assert session.position == 8 and set(captured) == {1, 3}
+    np.testing.assert_array_equal(captured[1], [1, 1])
+    np.testing.assert_array_equal(captured[3], [5, 5])
+    np.testing.assert_array_equal(scores, captured[3])
 
 
 @pytest.mark.parametrize('combine,count,expected_calls', [(True, 1, 1), (False, 1, 2), (True, 2, 3)])

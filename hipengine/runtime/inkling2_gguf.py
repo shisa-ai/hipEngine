@@ -506,7 +506,7 @@ class Inkling2GGUFText(Inkling2TextReference):
         self._query_rows = rows
         return self._query_bank_ptr
 
-    def _resident_body(self, session, h, *, limit, recording):
+    def _resident_body(self, session, h, *, limit, recording, boundaries=(), captured=None):
         c, w, tensors = self.config, self.weights, self.weights.names
         projection, eps = self.projection, c["rms_norm_eps"]
         rows, hidden = h.shape
@@ -578,7 +578,7 @@ class Inkling2GGUFText(Inkling2TextReference):
             else:
                 projection.upload(at("h"), h)
             count, working, saved, previous = 0, "stack", None, None
-            for visit in visits:
+            for boundary, visit in enumerate(visits):
                 layer = visit.weight_layer
                 if layer == loop_start:
                     if saved is None:
@@ -593,6 +593,10 @@ class Inkling2GGUFText(Inkling2TextReference):
                         working = "previous" if working == "stack" else "stack"
                         projection.copy_device(at(working), at("snapshot"), saved * row)
                         count = saved
+                # DSpark reads visit inputs after any prelude restore, not visit outputs.
+                if boundary in boundaries:
+                    captured[boundary] = np.empty(hidden, np.float32)
+                    projection.download(at('h'), captured[boundary])
                 stack, names = at(working), norm_names(visit)
                 if layer:
                     qrows = self._query_rows[(visit.state_slot, "attn")]
@@ -723,6 +727,18 @@ class Inkling2GGUFText(Inkling2TextReference):
             blocks = np.empty((count, rows, hidden), np.float32)
             projection.download(stack, blocks)
         return result, [np.ascontiguousarray(block) for block in blocks]
+
+    def decode_with_taps(self, session, token, boundaries, captured):
+        """Advance a committed serial target row and collect the draft's features."""
+        if session._undo is not None:
+            raise RuntimeError('Resident draft capture requires a committed session')
+        h = session._embed_step(token, None)
+        rows, blocks = self._resident_body(session, np.ascontiguousarray(h[None, :], dtype=np.float32),
+                                           limit=None, recording=None, boundaries=boundaries, captured=captured)
+        session.position += 1
+        hidden = session._output_hidden(rows[0], [block[0] for block in blocks])
+        captured[len(self.plan.visits)] = hidden
+        return self.cap_logits(self.project_logits(hidden))
 
     def decode_greedy(self, session, token):
         """Advance one committed resident row; return a token or capped host scores."""

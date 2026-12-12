@@ -219,7 +219,11 @@ class Inkling2ReferenceGenerator:
                     if boundary in taps:
                         captured[boundary] = hidden
 
-                result = session.step(token, capture=capture, **options)
+                if (not options and not packed and getattr(self.model, 'resident_decode', False)
+                        and getattr(self.model, 'resident_block', None) and hasattr(self.model, 'decode_with_taps')):
+                    result = self.model.decode_with_taps(session, token, taps, captured)
+                else:
+                    result = session.step(token, capture=capture, **options)
                 draft.append(captured)
                 return result
 
