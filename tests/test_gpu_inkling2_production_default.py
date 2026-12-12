@@ -71,6 +71,25 @@ def _shipped(llm) -> bool:
     return llm.resolved_backend in PRODUCTION_BACKENDS
 
 
+def test_short_prompt_device_route_boundary(route_environment, monkeypatch):
+    with closing(_open(_skip_unless_runnable())) as llm:
+        if not _shipped(llm):
+            pytest.skip('requires the shipped production profile')
+        owner = llm._get_text_generator().model.projection
+        route = owner.device_routes
+        seen = []
+
+        def observe(visit, logits_ptr, rows=1):
+            seen.append(rows)
+            return route(visit, logits_ptr, rows)
+
+        monkeypatch.setattr(owner, 'device_routes', observe)
+        for width in (2, 3, 4, 8):
+            seen.clear()
+            llm.generate_detailed(llm.tokenize(PROMPT)[:width], SamplingParams(temperature=0, max_tokens=1))
+            assert (width in seen) == (width <= 3)
+
+
 def test_omitted_profile_runs_the_production_plan(route_environment):
     model = _skip_unless_runnable()
     llm = _open(model)
