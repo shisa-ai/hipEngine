@@ -47,6 +47,17 @@ def test_one_resident_row_takes_the_decode_route_with_its_own_scratch():
     assert seen["kwargs"]["scores"] == kwargs["scores"] and seen["kwargs"]["gain_out"] == kwargs["gain_out"]
 
 
+@pytest.mark.parametrize("captured", [False, True])
+def test_resident_decode_uploads_only_the_eager_header(captured):
+    attention = _attention(None, Mock())
+    attention.transfer = Mock()
+    if captured:
+        attention.capture_headers = [0x200000, 0x200008]
+    attention.step_block_resident(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 1)
+    uploads = attention.transfer.enqueue_upload.call_args_list
+    assert [call.args[1].nbytes for call in uploads] == ([] if captured else [8])
+
+
 def test_blocks_and_owners_without_the_decode_route_keep_the_block_kernel():
     block, decode = Mock(), Mock()
     attention = _attention(block, decode)

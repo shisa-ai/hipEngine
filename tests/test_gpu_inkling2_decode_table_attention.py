@@ -64,6 +64,12 @@ def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq
                                           offset(s, sink), offset(g, logits), out, t, rel_width, 1)
 
             for i in range(n):
+                # Mask alternate slots after wrap, then leave only the zero-valued sink.
+                if i in (n - 2, n - 1):
+                    mask = (np.arange(capacity) % 2 if i == n - 2 else np.ones(capacity)).astype(np.uint8)
+                    for state in (control, decoded):
+                        ptr = state.banks[0][2].evict_mask.ptr
+                        runtime.memcpy(ptr, mask.ctypes.data, mask.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
                 step(control, i, outs[0].ptr)
                 step(decoded, i, outs[1].ptr)
                 runtime.stream_synchronize(0)
@@ -71,6 +77,7 @@ def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq
                 for out, host in zip(outs, (expected, actual), strict=True):
                     runtime.memcpy(host.ctypes.data, out.ptr, host.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
                 np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+            np.testing.assert_array_equal(actual, 0.0)
             # Both owners stand after the last row (position n - 1 plus one row).
             assert decoded.positions[0] == control.positions[0] == n
         finally:
