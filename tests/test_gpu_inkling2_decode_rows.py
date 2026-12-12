@@ -12,6 +12,7 @@ import os
 from contextlib import closing
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from hipengine import LLM, SamplingParams
@@ -34,6 +35,34 @@ def _skip_unless_runnable() -> str:
     if not model or not Path(model).is_file():
         pytest.skip("HIPENGINE_INKLING2_MINI_GGUF must point at the Inkling 2 GGUF model")
     return model
+
+
+@pytest.mark.parametrize('profile', ['fast', 'production'])
+def test_experts_match_independent_rows_at_each_overlap(monkeypatch, profile):
+    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile=profile,
+                     max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        text = llm._get_text_generator().model
+        owner = text.projection
+        visit = next(v for v in text.plan.visits if text.mapping.layers[v.weight_layer].gate_up.weight.shape[0] >= 32)
+        width = text.mapping.layers[visit.weight_layer].gate_up.weight.shape[-1]
+        rng = np.random.default_rng(71)
+        calls = []
+        plan = owner._plan_counted_gate
+
+        def counted(bank, inputs, **kwargs):
+            calls.append(len(inputs))
+            return plan(bank, inputs, **kwargs)
+
+        monkeypatch.setattr(owner, '_plan_counted_gate', counted)
+        for rows in (2, 3, 4):
+            for stride in (8, 4, 0):  # disjoint, adjacent rows share four, identical
+                jobs = [(np.arange(8, dtype=np.int32) + i * stride, rng.random(8, dtype=np.float32),
+                         rng.normal(0, .1, width).astype(np.float32), None) for i in range(rows)]
+                expected = [owner.project_experts_mixed(visit, *job[:3]).copy() for job in jobs]
+                calls.clear()
+                actual = owner.project_experts_mixed_rows(visit, jobs)
+                assert calls == ([rows] if profile == 'fast' else [])
+                np.testing.assert_array_equal(np.stack(actual).view(np.uint32), np.stack(expected).view(np.uint32))
 
 
 @pytest.mark.parametrize("profile", ["strict", "fast", "production"])

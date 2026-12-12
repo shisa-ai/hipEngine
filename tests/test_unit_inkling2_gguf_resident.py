@@ -54,6 +54,47 @@ def _generator():
     return inner, calls, sessions
 
 
+@pytest.mark.parametrize('reason', ['disconnect', 'timeout'])
+def test_refill_after_interrupted_prefill_keeps_sibling_state(monkeypatch, reason):
+    inner, _, sessions = _generator()
+    config = EngineLoopConfig(max_active_requests=2, max_prefill_chunk_tokens=3,
+                              round_prefill_token_budget=6, prefix_cache='off', speculative_mtp_serving='off')
+    expired = False
+    monkeypatch.setattr('hipengine.generation.engine_loop.generation_deadline_expired',
+                        lambda deadline: expired and deadline is not None)
+
+    def request(token, length, outputs, deadline=None):
+        return GenerationRequest(prompts=((token,) * length,), max_tokens=outputs, temperature=0.,
+                                 top_p=1., ignore_eos=True, deadline_at=deadline)
+
+    with closing(SubmitPollTextGenerator(inner, config=config)) as driver:
+        interrupted = driver.submit_detailed(request(1, 9, 2, 1e12))
+        sibling = driver.submit_detailed(request(8, 2, 9))
+        driver.poll(max_ticks=1)
+        assert len(sessions) == 2 and not any(s.closed for s in sessions)
+        if reason == 'timeout':
+            expired = True
+            driver.poll(max_ticks=1)
+        else:
+            driver.abort_submission(interrupted, reason=reason)
+        assert sessions[0].closed and not sessions[1].closed
+        refill = driver.submit_detailed(request(4, 1, 2))
+        driver.poll(max_ticks=1)
+        # Admission reuses the free slot even when decode takes priority over prefill.
+        assert len(sessions) == 3 and not sessions[1].closed and not sessions[2].closed
+        for _ in range(16):
+            if driver.generation_complete(refill):
+                break
+            driver.poll(max_ticks=1)
+        assert driver.take_result(refill)[0].generated_token_ids == (5, 6)
+        for _ in range(12):
+            if driver.generation_complete(sibling):
+                break
+            driver.poll(max_ticks=1)
+        assert driver.take_result(sibling)[0].generated_token_ids == (10, 8, 9) * 3
+        assert len(sessions) == 3 and all(s.closed for s in sessions)
+
+
 def test_inkling_gguf_resident_prefill_yields_and_cancel_does_not_close_sibling():
     inner, calls, sessions = _generator()
     params = dict(max_tokens=2, temperature=0.0, top_p=1.0, ignore_eos=True)
