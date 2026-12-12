@@ -37,6 +37,7 @@ class Inkling2DSpark:
         self.target = model
         self.kv_factory = None
         self.combine_draft_head = False
+        self.greedy_head = None
         self.weights = weights
         self.taps = tuple(self.cfg["target_layer_ids"])
         if (self.cfg["markov_head_type"] != "rnn_hidden" or self.cfg.get("q_bias") or self.cfg.get("o_bias")
@@ -164,7 +165,14 @@ class Inkling2DSparkSession:
             joint = m.project("markov_head.rnn_proj.weight", np.concatenate((state, token, hidden, self.context))) + joint_b
             state, latent = _markov_update(state, joint)
             correction = m.project("markov_head.hidden_out.weight", latent) + out_b
-            raw = unembed(hidden + correction) if base is None else base[i] + unembed(correction)
+            if base is None:
+                corrected = hidden + correction
+                raw = unembed(corrected) if m.greedy_head is None else m.greedy_head(corrected, cap)
+                if isinstance(raw, int):
+                    return (raw,)
+                # Close scores need the original host softcap and first-index tie break.
+            else:
+                raw = base[i] + unembed(correction)
             logits = cap * np.tanh(raw / cap)
             previous = int(np.argmax(logits))
             ids.append(previous)

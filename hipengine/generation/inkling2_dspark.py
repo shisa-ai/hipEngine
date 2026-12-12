@@ -39,6 +39,8 @@ def _build_provider(*, target_generator, config, backend):
             target, config.draft_model, backend=backend, runtime=projection._runtime, blas=projection._blas,
         ))
         draft.combine_draft_head = target_generator.combine_draft_head
+        if draft.combine_draft_head and projection.optional_residual_kernel('greedy') is not None:
+            draft.greedy_head = projection.greedy_head
         max_candidates = draft.cfg["block_size"] - 1
         if config.candidate_budget > max_candidates:
             raise ValueError(f"Inkling DSpark candidate budget {config.candidate_budget} exceeds sidecar limit {max_candidates}")

@@ -61,7 +61,8 @@ def test_resident_draft_capture_commits_one_row_and_includes_final_norm():
 
 
 @pytest.mark.parametrize('combine,count,expected_calls', [(True, 1, 1), (False, 1, 2), (True, 2, 3)])
-def test_draft_head_projects_corrected_hidden_once_only_at_depth_one(combine, count, expected_calls):
+@pytest.mark.parametrize('selection', ['host', 'device', 'fallback'])
+def test_draft_head_projects_corrected_hidden_once_only_at_depth_one(combine, count, expected_calls, selection):
     cfg = dict(block_size=3, num_hidden_layers=0, num_attention_heads=1, num_key_value_heads=1,
                head_dim=2, rope_theta=10000., rms_norm_eps=1e-6, markov_rank=1)
     head = np.array([[1, 0], [0, 1], [10, 10]], np.float32)
@@ -84,9 +85,17 @@ def test_draft_head_projects_corrected_hidden_once_only_at_depth_one(combine, co
                              config=dict(rms_norm_eps=1e-6, unpadded_vocab_size=2, final_logit_softcapping=30.))
     model = SimpleNamespace(weights=weights, target=target, cfg=cfg, kv_factory=None, combine_draft_head=combine,
                             project=lambda name, x: np.zeros(3 if 'rnn_proj' in name else 2, np.float32))
+    def greedy(x, cap):
+        assert combine and count == 1 and cap == 30.
+        calls.append(x)
+        return 0 if selection == 'device' else np.array([1000., 1001.], np.float32)
+
+    model.greedy_head = None if selection == 'host' else greedy
     session = Inkling2DSparkSession(model, 8)
     session.context = np.zeros(2, np.float32)
-    assert session.propose(0, count) == (1,) * count
+    # Saturated logits tie after softcapping, so host fallback must pick the first ID.
+    expected = 0 if combine and count == 1 and selection != 'host' else 1
+    assert session.propose(0, count) == (expected,) * count
     assert len(calls) == expected_calls
     if expected_calls == 1:
         np.testing.assert_allclose(calls[0], np.ones(2) / np.sqrt(1 + 1e-6) + [-2., 1.], atol=1e-6)
