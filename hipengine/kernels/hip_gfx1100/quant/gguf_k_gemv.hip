@@ -1945,16 +1945,14 @@ __global__ void gguf_k_selected_silu_prefill_out_kernel(
 }
 
 template <typename scalar_t, typename out_t, int qtype>
-__launch_bounds__(256, 2)
-__global__ void gguf_k_pack8_prefill_out_kernel(
+__device__ __forceinline__ void pack8_project(
     const scalar_t* __restrict__ x,
     const uint8_t* __restrict__ qweight,
     out_t* __restrict__ out,
     int rows,
     int in_features,
     int out_features,
-    int out_packed) {
-  const int out_pack = blockIdx.x;
+    int out_packed, int out_pack) {
   const int row = blockIdx.y;
   const int tid = threadIdx.x;
   if (out_pack >= out_packed || row >= rows) return;
@@ -2018,6 +2016,40 @@ __global__ void gguf_k_pack8_prefill_out_kernel(
     store_output<out_t>(out, out_base + 6, r6);
     store_output<out_t>(out, out_base + 7, r7);
   }
+}
+
+template <typename scalar_t, typename out_t, int qtype>
+__launch_bounds__(256, 2)
+__global__ void gguf_k_pack8_prefill_out_kernel(
+    const scalar_t* x, const uint8_t* qweight, out_t* out,
+    int rows, int in_features, int out_features, int out_packed) {
+  pack8_project<scalar_t, out_t, qtype>(x, qweight, out, rows, in_features, out_features, out_packed, blockIdx.x);
+}
+
+struct Pack8Projection {
+  const float* x;
+  const uint8_t* w;
+  float* y;
+  int packs;
+};
+
+__launch_bounds__(128)
+__global__ void gguf_q8_0_group4_pack8_kernel(
+    Pack8Projection a, Pack8Projection b, Pack8Projection c, Pack8Projection d, int width) {
+  int i = blockIdx.x;
+  if (i >= a.packs) {
+    i -= a.packs;
+    a = b;
+    if (i >= b.packs) {
+      i -= b.packs;
+      a = c;
+      if (i >= c.packs) {
+        i -= c.packs;
+        a = d;
+      }
+    }
+  }
+  pack8_project<float, float, 8>(a.x, a.w, a.y, 1, width, 8 * a.packs, a.packs, i);
 }
 
 // gguf_k_pack8_prefill_out_kernel for ROWS rows at once: one block owns eight
@@ -5649,6 +5681,18 @@ static int launch_q8_0_iu8_wmma_prefill_f32_f32(
 }
 
 }  // namespace
+
+extern "C" int hipengine_gguf_q8_0_group4_pack8_f32_f32_out(
+    const float* x0, const uint8_t* w0, float* y0, int m0,
+    const float* x1, const uint8_t* w1, float* y1, int m1,
+    const float* x2, const uint8_t* w2, float* y2, int m2,
+    const float* x3, const uint8_t* w3, float* y3, int m3, int width, hipStream_t stream) {
+  const int blocks = m0 / 8 + m1 / 8 + m2 / 8 + m3 / 8;
+  gguf_q8_0_group4_pack8_kernel<<<blocks, 128, 0, stream>>>(
+      Pack8Projection{x0, w0, y0, m0 / 8}, Pack8Projection{x1, w1, y1, m1 / 8},
+      Pack8Projection{x2, w2, y2, m2 / 8}, Pack8Projection{x3, w3, y3, m3 / 8}, width);
+  return static_cast<int>(hipGetLastError());
+}
 
 extern "C" int hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32(
     const void* x,

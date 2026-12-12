@@ -197,6 +197,23 @@ def test_the_production_decode_takes_the_ffn_residual_in_the_output_convolution(
         llm.close()
 
 
+def test_production_decode_groups_q8_attention(route_environment):
+    with closing(_open(_skip_unless_runnable())) as llm:
+        if not _shipped(llm):
+            pytest.skip("test requires the Inkling production route")
+        projection = llm._get_text_generator().model.projection
+        grouped = projection._q8_group
+        calls = []
+
+        def count(projections, width):
+            calls.append(len(projections))
+            return grouped(projections, width)
+
+        projection._q8_group = count
+        assert len(_generate(llm, tokens=8)) == 8
+        assert set(calls) == {4}
+
+
 def test_production_decode_fuses_nvfp4_gate_up_and_situ(route_environment):
     with closing(_open(_skip_unless_runnable())) as llm:
         if not _shipped(llm):

@@ -109,6 +109,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._q8_decode = (self._bind_packed(Q.Q8_0, resolve(backend=decode.backend, layer=decode.layer,
                                                            quant=decode.quant, variant=decode.variant))
                            if is_registered(decode) else None)
+        grouped = KernelKey(backend, "linear", "gguf_q8_0", "group4_pack8_f32_f32_out")
+        self._q8_group = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=grouped.layer,
+                                                          quant=grouped.quant, variant=grouped.variant))
+                          if self._q8_decode and is_registered(grouped) else None)
         # `wide_dense` names the tile a prompt block's Q8_0 projections take, or None for the exact kernel.
         self.wide_dense = wide_dense
         if wide_dense is not None and wide_dense not in _WIDE_DENSE_MIN_ROWS:
@@ -560,15 +564,27 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         query_bytes = rows * prep.nh * prep.dim * item
         kv_bytes = rows * prep.nkv * prep.dim * item
         alpha, floor = prep.logscale or (0.0, 1)
-        projected = []
+        projected, projections = [], []
         for (index, _, consumers), group in zip(plan.groups, matrices, strict=True):
             src = sources[0 if index is None else index]
             for matrix, consume in zip(group, consumers, strict=True):
-                self._launch_projection(src, cursor, rows, 2, matrix, None)
-                if consume is not None:
-                    consume(cursor, (rows, matrix[1][0]))
+                projections.append((src, matrix, cursor, consume))
                 projected.append(cursor)
                 cursor += rows * matrix[1][0] * item
+        # Outputs are disjoint; the static convolutions consume only their own K or V.
+        grouped = []
+        if rows == 1 and self._q8_group is not None:
+            grouped = [(src, weight.ptr, dst, m) for src, (weight, (m, n), packed), dst, _ in projections
+                       if packed == Q.Q8_0 and n == plan.hidden and m >= _Q8_DECODE_MIN_OUTPUTS and not m % 8]
+        done = set()
+        if len(grouped) == 4:
+            self._q8_group(grouped, plan.hidden)
+            done = {dst for _, _, dst, _ in grouped}
+        for src, matrix, dst, consume in projections:
+            if dst not in done:
+                self._launch_projection(src, dst, rows, 2, matrix, None)
+            if consume is not None:
+                consume(dst, (rows, matrix[1][0]))
         if plan.convolve is not None:
             plan.convolve(projected)
         query = cursor

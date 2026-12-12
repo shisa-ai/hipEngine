@@ -323,6 +323,17 @@ def _make_unequal_wave32x2_wrapper(
     return wrapper
 
 
+def gguf_q8_0_group4_pack8_f32_f32_out(projections, width, *, library, runtime, stream=0):
+    """Four independent single-row projections with the same reduction as pack8."""
+    if len(projections) != 4 or width <= 0 or width % 32:
+        raise ValueError('group4 requires four Q8_0 projections and block-aligned input')
+    if any(not (x and w and y) or m <= 0 or m % 8 for x, w, y, m in projections):
+        raise ValueError('group4 requires valid pointers and complete output packs')
+    fn = _cached_fn(library, 'hipengine_gguf_q8_0_group4_pack8_f32_f32_out',
+                    [_VOID, _VOID, _VOID, ctypes.c_int] * 4 + [ctypes.c_int, _VOID])
+    _check_launch(runtime, fn(*(arg for group in projections for arg in group), width, _ambient(stream)))
+
+
 def _make_pack8_wrapper(quant: str, symbol: str):
     def wrapper(*args, **kwargs) -> None:
         _launch(quant, symbol, *args, require_pack8=True, **kwargs)
@@ -2040,6 +2051,7 @@ _WRAPPERS = {
         "dual_gemv_f32_f32_out": gguf_q8_0_dual_gemv_f32_f32_out,
         "dual_gemv_bf16_bf16_out": gguf_q8_0_dual_gemv_bf16_bf16_out,
         "pack8_gemv_f32_f32_out": gguf_q8_0_pack8_gemv_f32_f32_out,
+        "group4_pack8_f32_f32_out": gguf_q8_0_group4_pack8_f32_f32_out,
         "pack8_gemv_bf16_f32_out": gguf_q8_0_pack8_gemv_bf16_f32_out,
         "pack8_gemv_bf16_bf16_out": gguf_q8_0_pack8_gemv_bf16_bf16_out,
         "exact_prefill_tile8x2_bf16_bf16_out": gguf_q8_0_exact_prefill_tile8x2_bf16_bf16_out,
