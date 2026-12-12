@@ -269,15 +269,15 @@ class Inkling2GGUFText(Inkling2TextReference):
         if state:
             self._discard_capture(state, state.get("session"))
 
-    def _graph_step(self, session, h):
+    def _graph_step(self, session, h, *, boundaries=(), captured=None):
         state = getattr(self, "_graph_state", None)
-        if state is not None and state.get("session") is not session:
-            # Decode sessions own their KV banks; a graph baked for another session is unusable.
+        # Both the session's KV banks and the selected visit copies are baked into the graph.
+        if state is not None and (state.get('session') is not session or state.get('boundaries', ()) != boundaries):
             self._drop_graph_state()
             state = None
         if state is not None:
             if session.position + 1 <= self._graph_floor():
-                return self._replay_graph(session, h, state)
+                return self._replay_graph(session, h, state, captured=captured)
             # Past the log-scale floor the clip factors differ; retire the graph. This session then
             # stays eager (the floor test below refuses it); a later session starts below the floor
             # and records its own.
@@ -290,7 +290,7 @@ class Inkling2GGUFText(Inkling2TextReference):
             # Without KV state there is nothing to record against. Past the log-scale floor the
             # clip factors differ from the position the recorded kernels carry.
             return None
-        return self._capture_graph(session, h)
+        return self._capture_graph(session, h, boundaries=boundaries, captured=captured)
 
     def release_session(self, session):
         """Let go of a decode graph recorded against a session that is closing.
@@ -303,18 +303,18 @@ class Inkling2GGUFText(Inkling2TextReference):
         if state is not None and state.get("session") is session:
             self._drop_graph_state()
 
-    def _capture_graph(self, session, h):
+    def _capture_graph(self, session, h, *, boundaries=(), captured=None):
         """Record the whole decode step; the current step itself runs eagerly.
 
         The recording pass executes nothing, so every lazily uploaded weight must
         already be resident. The eager pass below does that (and produces this
         step's result); the recorded graph serves subsequent steps.
         """
-        eager = self._resident_body(session, h, limit=None, recording=None)
+        eager = self._resident_body(session, h, limit=None, recording=None, boundaries=boundaries, captured=captured)
         state = None
         try:
             started = time.perf_counter()
-            state = self._record_graph(session, h)
+            state = self._record_graph(session, h, boundaries)
             self._graph_capture_seconds += time.perf_counter() - started
             self._graph_captures += 1
         except Exception as exc:
@@ -377,7 +377,7 @@ class Inkling2GGUFText(Inkling2TextReference):
             except Exception:
                 pass
 
-    def _record_graph(self, session, h):
+    def _record_graph(self, session, h, boundaries):
         import ctypes as _ctypes
         import mmap
 
@@ -385,7 +385,7 @@ class Inkling2GGUFText(Inkling2TextReference):
         attention = getattr(session, "attention", None)
         if attention is None:
             raise RuntimeError("decode graph requires session attention state")
-        state = {"session": session, "runtime": rt}
+        state = {"session": session, "runtime": rt, "boundaries": boundaries}
         visits = self.plan.visits
         slots = 1 + max(v.state_slot for v in visits)
         geometry = attention.geometry
@@ -415,7 +415,7 @@ class Inkling2GGUFText(Inkling2TextReference):
         state["stream"] = rt.stream_create(nonblocking=True)
         attention.capture_headers = [headers.ptr + slot * 8 for slot in range(slots)]
         try:
-            self._resident_body(session, h, limit=None, recording=state)
+            self._resident_body(session, h, limit=None, recording=state, boundaries=boundaries)
         except BaseException:
             set_capture_stream(None)
             try:
@@ -446,7 +446,7 @@ class Inkling2GGUFText(Inkling2TextReference):
         state["graph_object"] = graph
         return state["submission"]
 
-    def _replay_graph(self, session, h, state):
+    def _replay_graph(self, session, h, state, *, captured=None):
         import ctypes as _ctypes
 
         rt = state["runtime"]
@@ -462,6 +462,12 @@ class Inkling2GGUFText(Inkling2TextReference):
             return state["base"] + state["offsets"][name]
 
         hidden = h.shape[1]
+        if captured is not None:
+            visits = [i for i in state['boundaries'] if i < len(self.plan.visits)]
+            if visits:
+                taps = np.empty((len(visits), hidden), np.float32)
+                self.projection.download(at('taps'), taps)
+                captured.update(zip(visits, taps))
         result = np.empty((1, hidden), np.float32)
         self.projection.download(at("h"), result)
         count = state["count"]
@@ -555,6 +561,8 @@ class Inkling2GGUFText(Inkling2TextReference):
                    ("read", 4 * row), ("messages", 4 * row),
                    ("stack", capacity * row), ("previous", capacity * row), ("snapshot", capacity * row),
                    ("saved_h", row), ("previous_h", row), ("attention", attention_bytes))
+        if recording is not None and boundaries:
+            regions += (('taps', row * len(boundaries)),)
         offsets, extent = {}, 0
         for name, nbytes in regions:
             extent = (extent + 255) // 256 * 256
@@ -595,8 +603,11 @@ class Inkling2GGUFText(Inkling2TextReference):
                         count = saved
                 # DSpark reads visit inputs after any prelude restore, not visit outputs.
                 if boundary in boundaries:
-                    captured[boundary] = np.empty(hidden if rows == 1 else (rows, hidden), np.float32)
-                    projection.download(at('h'), captured[boundary])
+                    if recording is not None:
+                        projection.copy_device(at('taps') + boundaries.index(boundary) * row, at('h'), row)
+                    else:
+                        captured[boundary] = np.empty(hidden if rows == 1 else (rows, hidden), np.float32)
+                        projection.download(at('h'), captured[boundary])
                 stack, names = at(working), norm_names(visit)
                 if layer:
                     qrows = self._query_rows[(visit.state_slot, "attn")]
@@ -747,9 +758,13 @@ class Inkling2GGUFText(Inkling2TextReference):
         """Advance a committed serial target row and collect the draft's features."""
         if session._undo is not None:
             raise RuntimeError('Resident draft capture requires a committed session')
-        h = session._embed_step(token, None)
-        rows, blocks = self._resident_body(session, np.ascontiguousarray(h[None, :], dtype=np.float32),
-                                           limit=None, recording=None, boundaries=boundaries, captured=captured)
+        h = np.ascontiguousarray(session._embed_step(token, None)[None, :], dtype=np.float32)
+        result = None
+        if getattr(self, 'decode_graph', False):
+            result = self._graph_step(session, h, boundaries=tuple(sorted(boundaries)), captured=captured)
+        if result is None:
+            result = self._resident_body(session, h, limit=None, recording=None, boundaries=boundaries, captured=captured)
+        rows, blocks = result
         session.position += 1
         hidden = session._output_hidden(rows[0], [block[0] for block in blocks])
         captured[len(self.plan.visits)] = hidden

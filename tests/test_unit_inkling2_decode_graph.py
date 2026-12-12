@@ -33,7 +33,7 @@ def test_capture_is_offered_right_after_a_short_prompt():
     model._capture_graph = Mock(return_value="eager result")
     session = _session(46)
     assert model._graph_step(session, None) == "eager result"
-    model._capture_graph.assert_called_once_with(session, None)
+    model._capture_graph.assert_called_once_with(session, None, boundaries=(), captured=None)
 
 
 def test_capture_is_offered_once_every_window_is_saturated():
@@ -133,8 +133,58 @@ def _replay_state(submission):
     import numpy as np
 
     pin = np.zeros(4, np.float32)
-    return {"runtime": Mock(), "stream": 7, "pin_ptr": pin.ctypes.data, "base": 0x1000,
+    return {"runtime": Mock(), "stream": 7, "pin": pin, "pin_ptr": pin.ctypes.data, "base": 0x1000,
             "offsets": {"h": 0, "stack": 256}, "count": 1, "submission": submission}
+
+
+def test_draft_graph_replays_collect_fresh_visit_inputs_and_final_norm():
+    import numpy as np
+
+    model = _model()
+    model.decode_graph = True
+    model.plan = SimpleNamespace(visits=range(4))
+    model.project_logits = model.cap_logits = lambda x: x
+    session = _session(3)
+    session._undo = None
+    session.attention.positions = {0: 3, 1: 3}
+    session._embed_step = lambda token, embedding: np.full(4, token, np.float32)
+    session._output_hidden = lambda row, blocks: row + blocks[0]
+    state = _replay_state(Mock())
+    state.update(session=session, boundaries=(1, 3, 4))
+    state['offsets']['taps'] = 512
+    model._graph_state = state
+    model.projection = Mock()
+
+    def download(ptr, dst):
+        if ptr == state['base'] + 512:
+            dst[0] = session.position
+            dst[1] = session.position + 10
+        else:
+            dst.fill(2 if ptr == state['base'] else 3)
+
+    model.projection.download.side_effect = download
+    frames = []
+    for i in (3, 4):
+        frame = {}
+        result = model.decode_with_taps(session, 7, {3, 1, 4}, frame)
+        frames.append(frame)
+        np.testing.assert_array_equal(result, np.full(4, 5))
+        assert session.position == i + 1
+    for i, frame in enumerate(frames, 3):
+        assert set(frame) == {1, 3, 4}
+        for key, value in ((1, i), (3, i + 10), (4, 5)):
+            np.testing.assert_array_equal(frame[key], np.full(4, value))
+    assert model._graph_replays == 2
+
+
+def test_ordinary_decode_drops_a_tapped_graph_even_for_the_same_session():
+    model = _model()
+    session = _session(3)
+    model._graph_state = dict(session=session, boundaries=(1, 3, 4))
+    model._discard_capture = Mock()
+    model._capture_graph = Mock(return_value='ordinary')
+    assert model._graph_step(session, None) == 'ordinary'
+    model._discard_capture.assert_called_once()
 
 
 def test_replay_launches_through_the_submission_transport_and_counts_itself():
