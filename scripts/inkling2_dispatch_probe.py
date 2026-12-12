@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inkling 2 dispatch and bandwidth ceiling probe (gfx1100-class parts).
+"""Inkling 2 dispatch and bandwidth ceiling probe (gfx1100 and gfx1151).
 
 Measures three things on the current machine. Nothing here runs the model:
 
@@ -48,11 +48,18 @@ _Q8_BLOCK_BYTES = 34  # 2-byte fp16 scale + 32 int8 values
 _Q8_BLOCK_VALUES = 32
 
 
-def _probe_library(directory: Path) -> Path:
+def _probe_target() -> tuple[str, str]:
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+
+    arch = os.environ.get('HIPENGINE_PROBE_ARCH')
+    backend = f'hip_{arch}' if arch else resolve_backend(execution_device=True)
+    return backend, hip_target_arch_for_backend(backend)
+
+
+def _probe_library(directory: Path, arch: str) -> Path:
     source = directory / "probe.hip"
     source.write_text(_PROBE_SOURCE)
     output = directory / "probe.so"
-    arch = os.environ.get("HIPENGINE_PROBE_ARCH", "gfx1100")
     subprocess.check_call(
         ["hipcc", "-shared", "-fPIC", "-O2", f"--offload-arch={arch}", str(source), "-o", str(output)],
         stdout=subprocess.DEVNULL,
@@ -80,7 +87,14 @@ def main() -> int:
     parser.add_argument("--output", default=None, help="write JSON here instead of stdout")
     args = parser.parse_args()
 
+    from hipengine.kernels.backends import require_backend_device_compatibility
+
+    backend, arch = _probe_target()
+    require_backend_device_compatibility(backend)
     results: dict[str, object] = {
+        'backend': backend,
+        'gfx_arch': arch,
+        'HIP_FORCE_DEV_KERNARG': os.environ.get('HIP_FORCE_DEV_KERNARG'),
         "host": subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip(),
         "python": sys.version.split()[0],
         "machine": platform_info(),
@@ -91,7 +105,7 @@ def main() -> int:
 
     runtime = get_hip_runtime()
     with tempfile.TemporaryDirectory(prefix="inkling2-probe-") as tmp:
-        lib_path = _probe_library(Path(tmp))
+        lib_path = _probe_library(Path(tmp), arch)
         import ctypes
 
         probe = ctypes.CDLL(str(lib_path))
@@ -149,8 +163,8 @@ def main() -> int:
                         from hipengine.core.pm4.transport import create_graph_submission
 
                         submission = create_graph_submission(
-                            backend="hip_gfx1100",
-                            gfx_arch="gfx1100",
+                            backend=backend,
+                            gfx_arch=arch,
                             runtime=runtime,
                             graph=graph,
                             stream=stream,
@@ -208,8 +222,8 @@ def main() -> int:
         free(counter_buf)
 
     if not args.skip_gemv:
-        results["q8_0_gemv"] = q8_0_gemv_probe(args.gemv_reps, args.gemv_warmup)
-        results["nvfp4_8route_gemv"] = nvfp4_probe(args.gemv_reps, args.gemv_warmup)
+        results["q8_0_gemv"] = q8_0_gemv_probe(args.gemv_reps, args.gemv_warmup, target_arch=arch)
+        results["nvfp4_8route_gemv"] = nvfp4_probe(args.gemv_reps, args.gemv_warmup, target_arch=arch)
 
     text = json.dumps(results, indent=2)
     if args.output:
@@ -222,7 +236,7 @@ def main() -> int:
 _NVFP4_BYTES_PER_WEIGHT = 36 / 64  # 4 bytes fp8 scale per 64 values + 32 bytes of packed nibbles
 
 
-def nvfp4_probe(reps: int, warmup: int = 30) -> dict[str, object]:
+def nvfp4_probe(reps: int, warmup: int = 30, *, target_arch: str) -> dict[str, object]:
     """Time the eight-route NVFP4 selected-projection decode kernels.
 
     Reads only the eight selected experts' weights, matching the expert
@@ -231,9 +245,7 @@ def nvfp4_probe(reps: int, warmup: int = 30) -> dict[str, object]:
     """
     from hipengine.core.memory import copy_host_to_device, free, host_array_ptr, malloc
     from hipengine.kernels.hip_gfx1100.quant.gguf_nvfp4_gemv import _launch_selected
-    from hipengine.kernels.backends import hip_target_arch_for_backend
 
-    target_arch = hip_target_arch_for_backend("hip_gfx1100")
     rng = np.random.default_rng(0)
     shapes = {
         "gate_up_2304x2304": (2304, 2304),
@@ -306,9 +318,12 @@ def check(runtime, err):
 
 
 
-def q8_0_gemv_probe(reps: int, warmup: int = 30) -> dict[str, object]:
+def q8_0_gemv_probe(reps: int, warmup: int = 30, *, target_arch: str) -> dict[str, object]:
     from hipengine.core.memory import copy_host_to_device, free, host_array_ptr, malloc
-    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import gguf_q8_0_gemv_f32_f32_out
+    from functools import partial
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import build_gguf_k_gemv, gguf_q8_0_gemv_f32_f32_out
+
+    gemv = partial(gguf_q8_0_gemv_f32_f32_out, library=build_gguf_k_gemv(target_arch=target_arch))
 
     shapes = [(2304, 2304), (3072, 3072), (2304, 200704)]
     report = {}
@@ -327,14 +342,14 @@ def q8_0_gemv_probe(reps: int, warmup: int = 30) -> dict[str, object]:
             copy_host_to_device(x_buf, host_array_ptr(x), x.nbytes)
             # Warm up enough to ramp GPU clocks out of idle.
             for _ in range(warmup):
-                gguf_q8_0_gemv_f32_f32_out(x_buf.ptr, w_buf.ptr, o_buf.ptr, 1, in_features, out_features)
+                gemv(x_buf.ptr, w_buf.ptr, o_buf.ptr, 1, in_features, out_features)
             from hipengine.core.hip import get_hip_runtime
 
             runtime = get_hip_runtime()
             runtime.stream_synchronize(0)
             start = time.perf_counter()
             for _ in range(reps):
-                gguf_q8_0_gemv_f32_f32_out(x_buf.ptr, w_buf.ptr, o_buf.ptr, 1, in_features, out_features)
+                gemv(x_buf.ptr, w_buf.ptr, o_buf.ptr, 1, in_features, out_features)
             runtime.stream_synchronize(0)
             elapsed = time.perf_counter() - start
         finally:

@@ -1092,8 +1092,13 @@ shell wrappers), `HIPCC` (router micro-benchmarks), `COMPILER_VERSION_FILE`
 (Qwen3.5 0.8B rerank scripts), `MODEL_ROOT`, `FIXTURE_DIR`, `ROOT`, `REPS`,
 `CHUNK` (script and test fixture locations and repeat counts), `DF2_FWD_BS`
 (DFlash2 drafter test), `QWEN4EXP_DUMP_GEOM`, `QWEN4EXP_DUMP_PATH`
-(full-attention launch probe), `HIPENGINE_PROBE_ARCH` (Inkling 2 dispatch and bandwidth probe: gfx target for the probe's own `hipcc` build, default `gfx1100`), and `SECONDS` (the shell's own elapsed-time
+(full-attention launch probe), `HIPENGINE_PROBE_ARCH` (Inkling 2 dispatch and
+bandwidth probe: optional gfx target for compilation and graph submission,
+defaults to the execution device), and `SECONDS` (the shell's own elapsed-time
 counter).
+
+The Inkling 2 probe records `HIP_FORCE_DEV_KERNARG` from the HIP runtime
+environment. Run separate processes with `0` and `1` to compare settings.
 
 ## Third-party environment variables
 
