@@ -8,7 +8,39 @@ from hipengine.generation import GenerationRequest
 from hipengine.generation.inkling2_gguf import Inkling2GGUFGenerator
 from hipengine.generation.inkling2_mini import Inkling2ReferenceGenerator
 
-from hipengine.runtime.inkling2_mini_dspark import markov_step
+from hipengine.runtime.inkling2_mini_dspark import Inkling2DSparkSession, markov_step
+
+
+@pytest.mark.parametrize('combine,count,expected_calls', [(True, 1, 1), (False, 1, 2), (True, 2, 3)])
+def test_draft_head_projects_corrected_hidden_once_only_at_depth_one(combine, count, expected_calls):
+    cfg = dict(block_size=3, num_hidden_layers=0, num_attention_heads=1, num_key_value_heads=1,
+               head_dim=2, rope_theta=10000., rms_norm_eps=1e-6, markov_rank=1)
+    head = np.array([[1, 0], [0, 1], [10, 10]], np.float32)
+    calls = []
+
+    def project(name, x, *, limit):
+        assert name == 'unembed.weight' and limit == 2
+        calls.append(x)
+        return x @ head[:limit].T
+
+    def dense(name, *args):
+        if name == 'markov_head.hidden_out.bias':
+            return np.array([-2., 1.], np.float32)
+        if name == 'markov_head.rnn_proj.bias':
+            return np.zeros(3, np.float32)
+        return np.ones(2, np.float32)
+
+    weights = SimpleNamespace(dense=dense)
+    target = SimpleNamespace(weights=weights, project=project,
+                             config=dict(rms_norm_eps=1e-6, unpadded_vocab_size=2, final_logit_softcapping=30.))
+    model = SimpleNamespace(weights=weights, target=target, cfg=cfg, kv_factory=None, combine_draft_head=combine,
+                            project=lambda name, x: np.zeros(3 if 'rnn_proj' in name else 2, np.float32))
+    session = Inkling2DSparkSession(model, 8)
+    session.context = np.zeros(2, np.float32)
+    assert session.propose(0, count) == (1,) * count
+    assert len(calls) == expected_calls
+    if expected_calls == 1:
+        np.testing.assert_allclose(calls[0], np.ones(2) / np.sqrt(1 + 1e-6) + [-2., 1.], atol=1e-6)
 
 
 def test_markov_head_carries_state_and_adds_target_unembed_correction_before_softcap():

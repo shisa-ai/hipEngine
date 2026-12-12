@@ -38,6 +38,7 @@ def _build_provider(*, target_generator, config, backend):
         draft = owner.enter_context(open_inkling2_dspark_gguf(
             target, config.draft_model, backend=backend, runtime=projection._runtime, blas=projection._blas,
         ))
+        draft.combine_draft_head = target_generator.combine_draft_head
         max_candidates = draft.cfg["block_size"] - 1
         if config.candidate_budget > max_candidates:
             raise ValueError(f"Inkling DSpark candidate budget {config.candidate_budget} exceeds sidecar limit {max_candidates}")

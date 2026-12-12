@@ -147,6 +147,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         self.model_path = reader.path
         self.prefill_block_width, self.engine_loop_config_defaults = self.prefill_schedule(fast)
         self._draft_provider = None
+        self.combine_draft_head = production
         runtime = get_hip_runtime()
         arch = hip_target_arch_for_backend(backend)
 

@@ -36,6 +36,7 @@ class Inkling2DSpark:
         self.cfg = config
         self.target = model
         self.kv_factory = None
+        self.combine_draft_head = False
         self.weights = weights
         self.taps = tuple(self.cfg["target_layer_ids"])
         if (self.cfg["markov_head_type"] != "rnn_hidden" or self.cfg.get("q_bias") or self.cfg.get("o_bias")
@@ -150,19 +151,21 @@ class Inkling2DSparkSession:
         def unembed(rows):
             return m.target.project("unembed.weight", rows, limit=tcfg["unpadded_vocab_size"])
 
-        base = unembed(h)
+        # The target verifies every proposal. Only reassociate the draft projection at depth one.
+        base = None if count == 1 and m.combine_draft_head else unembed(h)
         joint_b = read("markov_head.rnn_proj.bias")
         out_b = read("markov_head.hidden_out.bias")
         state = np.zeros(c["markov_rank"], dtype=np.float32)
         cap = tcfg["final_logit_softcapping"]
         ids = []
         previous = anchor
-        for hidden, raw in zip(h, base):
+        for i, hidden in enumerate(h):
             token = read("markov_head.markov_w1.weight", previous)
             joint = m.project("markov_head.rnn_proj.weight", np.concatenate((state, token, hidden, self.context))) + joint_b
             state, latent = _markov_update(state, joint)
-            correction = unembed(m.project("markov_head.hidden_out.weight", latent) + out_b)
-            logits = cap * np.tanh((raw + correction) / cap)
+            correction = m.project("markov_head.hidden_out.weight", latent) + out_b
+            raw = unembed(hidden + correction) if base is None else base[i] + unembed(correction)
+            logits = cap * np.tanh(raw / cap)
             previous = int(np.argmax(logits))
             ids.append(previous)
         return tuple(ids)
