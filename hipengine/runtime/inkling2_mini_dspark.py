@@ -87,28 +87,46 @@ class Inkling2DSparkSession:
 
     def append(self, features):
         """Project one committed token's target taps, preserving their logical order."""
-        if self.position >= self.capacity:
-            raise ValueError("Inkling 2 DSpark context capacity exceeded")
+        self._append_context(np.stack([features[i] for i in self.model.taps]))
+
+    def append_block(self, features):
+        """Project committed prompt rows together, in [token, tap, hidden] order."""
+        self._append_context(np.stack([features[i] for i in self.model.taps], axis=1))
+
+    def _append_context(self, features):
+        block = features.ndim == 3
+        count = len(features) if block else 1
+        end = self.position + count
+        if not count or end > self.capacity:
+            raise ValueError("Inkling 2 DSpark context capacity exceeded or empty block")
         m, c = self.model, self.model.cfg
         read, eps = m.weights.dense, c["rms_norm_eps"]
-        mixed = m.fuse @ np.stack([features[i] for i in m.taps])
-        cos, sin = rope_tables_neox(np.array([self.position]), c["head_dim"], c["rope_theta"])
-        shape = (c["num_key_value_heads"], c["head_dim"])
+        mixed = m.fuse @ features
+        positions = np.arange(self.position, end)
+        cos, sin = rope_tables_neox(positions, c["head_dim"], c["rope_theta"])
+        shape = (count, c["num_key_value_heads"], c["head_dim"])
         for layer in range(c["num_hidden_layers"]):
             prefix = f"layers.{layer}."
-            context = _rms(mixed[layer], eps) * read(prefix + "dflare_norm.weight")
+            context = _rms(mixed[..., layer, :], eps) * read(prefix + "dflare_norm.weight")
             a = prefix + "self_attn."
             k = m.project(a + "k_proj_ctx.weight", context).reshape(shape)
             k = _rms(k, eps) * read(a + "k_norm_ctx.weight")
-            k = apply_rope_neox(k[None], cos, sin)[0]
+            k = apply_rope_neox(k, cos, sin)
             v = m.project(a + "v_proj_ctx.weight", context).reshape(shape)
-            if self.kv is None:
-                slot = self.position % len(self.keys[layer])
-                self.keys[layer][slot], self.values[layer][slot] = k, v
+            if self.kv is not None:
+                for i in range(count):
+                    self.kv.append(layer, self.position + i, k[i], v[i])
+            elif block:
+                # A block can wrap the local cache more than once. Write each slot only once.
+                size = len(self.keys[layer])
+                slots = positions[-size:] % size
+                self.keys[layer][slots], self.values[layer][slots] = k[-size:], v[-size:]
             else:
-                self.kv.append(layer, self.position, k, v)
-        self.context = _rms(mixed[-1], eps) * read("markov_head.dflare_norm.weight")
-        self.position += 1
+                slot = self.position % len(self.keys[layer])
+                self.keys[layer][slot], self.values[layer][slot] = k[0], v[0]
+        last = mixed[-1] if block else mixed
+        self.context = _rms(last[-1], eps) * read("markov_head.dflare_norm.weight")
+        self.position = end
 
     def propose(self, anchor, count):
         """Predict up to block_size-1 tokens without mutating committed context."""

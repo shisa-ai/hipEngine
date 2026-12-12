@@ -101,6 +101,28 @@ def test_draft_head_projects_corrected_hidden_once_only_at_depth_one(combine, co
         np.testing.assert_allclose(calls[0], np.ones(2) / np.sqrt(1 + 1e-6) + [-2., 1.], atol=1e-6)
 
 
+def test_prompt_context_block_matches_serial_after_wrap_and_rejects_overflow():
+    cfg = dict(num_hidden_layers=2, num_key_value_heads=1, head_dim=4, local_layer_ids=(0,),
+               sliding_window_size=3, rope_theta=10000., rms_norm_eps=1e-6)
+    rng = np.random.default_rng(27)
+    model = SimpleNamespace(cfg=cfg, kv_factory=None, taps=(5, 1), fuse=rng.random((3, 2), dtype=np.float32),
+                            weights=SimpleNamespace(dense=lambda name: np.ones(4, np.float32)),
+                            project=lambda name, x: x + ('v_proj' in name))
+    serial, batch = (Inkling2DSparkSession(model, 10) for _ in range(2))
+    for count in (2, 8):
+        features = {i: rng.random((count, 4), dtype=np.float32) for i in (1, 5)}
+        for j in range(count):
+            serial.append({i: x[j] for i, x in features.items()})
+        batch.append_block(features)
+        assert batch.position == serial.position
+        np.testing.assert_array_equal(batch.context, serial.context)
+        for x, y in zip(batch.keys + batch.values, serial.keys + serial.values):
+            np.testing.assert_array_equal(x[:batch.position], y[:serial.position])
+    with pytest.raises(ValueError, match='capacity'):
+        batch.append_block(features)
+    assert batch.position == 10
+
+
 def test_markov_head_carries_state_and_adds_target_unembed_correction_before_softcap():
     state = np.array([0.5], dtype=np.float32)
     latent = np.arctanh(0.75)

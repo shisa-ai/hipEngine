@@ -253,9 +253,15 @@ class Inkling2ReferenceGenerator:
                         logits = prefill(session, block, taps, captured, logits=final)
                     else:
                         logits = session.prefill_block(block, logits=final, capture=capture_block)
-                    for i in range(len(block)):
-                        raise_if_generation_deadline_expired(request)
-                        draft.append({boundary: hidden[i] for boundary, hidden in captured.items()})
+                    append_block = getattr(draft, 'append_block', None) if prefill is not None else None
+                    if append_block is not None:
+                        for offset in range(0, len(block), 128):
+                            raise_if_generation_deadline_expired(request)
+                            append_block({b: h[offset:offset + 128] for b, h in captured.items()})
+                    else:
+                        for i in range(len(block)):
+                            raise_if_generation_deadline_expired(request)
+                            draft.append({boundary: hidden[i] for boundary, hidden in captured.items()})
             state = RowSamplingState(prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row)
             if packed:
                 proposed, accepted, blocks = self._verify_packed(
