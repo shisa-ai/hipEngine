@@ -7,6 +7,26 @@ from hipengine.loading.gguf import GGUFModelInfo, GGUFTensorInfo, MissingGGUFTen
 from hipengine.quant.gguf import GGMLQuantizationType as Q
 
 
+@pytest.mark.parametrize('rows,outputs,expected', [
+    (1, 48, 'single'), (2, 48, 'multi'), (7, 48, 'multi'), (1, 47, 'scalar'), (3, 49, 'scalar'),
+])
+def test_draft_q8_projection_uses_only_aligned_tiles(rows, outputs, expected):
+    from hipengine.loading.inkling2_dspark_gguf_device import Inkling2DSparkDeviceProjections
+
+    owner = Inkling2DSparkDeviceProjections.__new__(Inkling2DSparkDeviceProjections)
+    owner._runtime = owner._library = object()
+    calls = []
+    owner._q8 = lambda *a, **kw: calls.append('scalar')
+    owner._q8_single = lambda *a, **kw: calls.append('single')
+    owner._q8_multi = lambda *a, **kw: calls.append('multi')
+    matrix = SimpleNamespace(ptr=2), (outputs, 32), Q.Q8_0
+    owner._launch_projection(1, 3, rows, 2, matrix, None)
+    assert calls == [expected]
+    owner._q8_single = owner._q8_multi = None
+    owner._launch_projection(1, 3, rows, 2, matrix, None)
+    assert calls[-1] == 'scalar'
+
+
 def draft():
     metadata = {
         "general.architecture": "dflash", **{f"dflash.{k}": v for k, v in {

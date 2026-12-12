@@ -34,9 +34,14 @@ def test_inkling_dspark_keeps_q8_projections_packed_and_releases_them():
     blas = Rocblas.load()
     try:
         with Inkling2DSparkDeviceProjections(weights, runtime=get_hip_runtime(), blas=blas, backend=backend) as owner:
-            for shape in ((32,), (4, 32)):
+            for shape in ((32,), (2, 32), (4, 32), (7, 32)):
                 x = rng.normal(size=shape).astype(np.float32)
-                np.testing.assert_allclose(owner.project("ctx", x), x @ unpacked.T, rtol=2e-5, atol=3e-6)
+                actual = owner.project("ctx", x)
+                np.testing.assert_allclose(actual, x.astype(np.float64) @ unpacked.T, rtol=2e-5, atol=3e-6)
+                single, multi = owner._q8_single, owner._q8_multi
+                owner._q8_single = owner._q8_multi = None
+                np.testing.assert_array_equal(actual, owner.project("ctx", x))
+                owner._q8_single, owner._q8_multi = single, multi
                 np.testing.assert_allclose(owner.project("recurrent", x), x @ dense.T, rtol=2e-5, atol=3e-6)
             ptr, shape, packed = owner._matrix("ctx", None)
             assert shape == (48, 32) and packed == Q.Q8_0 and ptr.nbytes == q8.nbytes

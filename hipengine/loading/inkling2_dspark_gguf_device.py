@@ -19,6 +19,10 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
         load_backend_kernel_package(backend)
         self._arch = hip_target_arch_for_backend(backend)
         self._q8 = resolve(backend=backend, layer="linear", quant="gguf_q8_0", variant="gemv_f32_f32_out")
+        self._q8_single = resolve(backend=backend, layer="linear", quant="gguf_q8_0",
+                                  variant="pack8_gemv_f32_f32_out", missing="none")
+        self._q8_multi = resolve(backend=backend, layer="linear", quant="gguf_q8_0",
+                                 variant="coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out", missing="none")
         self._library = None
 
     def _matrix(self, name, limit, *, preserve_bf16=False):
@@ -45,6 +49,8 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
         if packed == Q.Q8_0:
             if self._library is None:
                 self._library = build_gguf_k_gemv(target_arch=self._arch)
-            self._q8(src, weight.ptr, dst, rows, n, m, library=self._library, runtime=self._runtime)
+            tiled = self._q8_single if rows == 1 else self._q8_multi
+            launch = tiled if m % 8 == 0 and tiled is not None else self._q8
+            launch(src, weight.ptr, dst, rows, n, m, library=self._library, runtime=self._runtime)
         else:
             super()._launch_projection(src, dst, rows, ndim, matrix, native_bf16)
