@@ -1,5 +1,7 @@
 """CPU tests for the Inkling server check's readiness and request parsing (no server, no GPU)."""
 
+import io
+
 import pytest
 
 from scripts import inkling2_serve_check as check
@@ -25,6 +27,34 @@ def test_readiness_gives_up_with_the_log_path(monkeypatch):
     monkeypatch.setattr(check.time, "perf_counter", ticks.__next__)
     with pytest.raises(RuntimeError, match="did not become ready in 60 s; its log is server.log"):
         check.wait_until_ready("http://x", check.Path("server.log"), seconds=60)
+
+
+def test_stream_skips_role_frame_and_checks_final_usage(monkeypatch):
+    frames = [
+        {'choices': [{'delta': {'role': 'assistant'}}]},
+        {'choices': [{'delta': {'content': 'Hi'}, 'hipengine': {'tokens': {'streamed_tokens': 1}}}]},
+        {'choices': [{'delta': {}, 'hipengine': {'generated_token_ids': [7]}}]},
+        {'choices': [], 'usage': {'prompt_tokens': 4, 'completion_tokens': 1}},
+    ]
+
+    def response(*args, **kwargs):
+        data = ''.join('data: ' + check.json.dumps(frame) + '\n\n' for frame in frames)
+        return io.BytesIO((data + 'data: [DONE]\n\n').encode())
+
+    monkeypatch.setattr(check.urllib.request, 'urlopen', response)
+    row = check.stream_completion('http://x', 'inkling', 'Hello', 1)
+    assert row['text'] == 'Hi' and row['generated_token_ids'] == [7]
+    assert row['mean_inter_token_s'] is None
+    frames[-1]['usage']['completion_tokens'] = 2
+    with pytest.raises(RuntimeError, match='usage'):
+        check.stream_completion('http://x', 'inkling', 'Hello', 1)
+
+
+def test_common_window_counts_delivered_tokens_not_frames():
+    rows = [[(1., 1), (2., 2), (3., 4), (4., 5)], [(2., 1), (3., 2), (5., 3)]]
+    assert check.common_window(rows) == {'seconds': 2., 'tokens': 4, 'aggregate_tok_s': 2.}
+    with pytest.raises(ValueError, match='overlap'):
+        check.common_window([[(1., 1)], [(2., 1)]])
 
 
 def test_completion_times_the_round_trip_and_reads_usage(monkeypatch):

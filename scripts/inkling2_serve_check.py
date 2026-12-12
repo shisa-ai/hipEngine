@@ -13,11 +13,15 @@ profile default and for serving changes; ``scripts/inkling2_decode_bench.py`` ti
 
     python scripts/inkling2_serve_check.py MODEL --backend hip_gfx1100 --output out.json
     python scripts/inkling2_serve_check.py MODEL --backend hip_gfx1100 --execution-profile strict
+
+With --stream, compare generated IDs to serial streams and report token delivery over the
+intersection of first-to-last text intervals. The cohort wall clock still includes prefill.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import os
@@ -42,6 +46,10 @@ def environment() -> dict[str, object]:
     return {name: value for name, value in sorted(os.environ.items()) if name.startswith("HIPENGINE_")}
 
 
+def protocol(args):
+    return 'http_stream_common_window_v1' if args.stream else PROTOCOL
+
+
 def provenance(model: Path, args) -> dict:
     from hipengine.benchmark.provenance import collect_artifact_provenance
 
@@ -57,7 +65,7 @@ def provenance(model: Path, args) -> dict:
         kv_dtype="fp32",
         command=[sys.argv[0], *sys.argv[1:]],
         environment=environment(),
-        timing_protocol=PROTOCOL,
+        timing_protocol=protocol(args),
         warmups=1,
         repetitions=args.reps,
         hipcc_version=hipcc_version,
@@ -82,6 +90,54 @@ def completion(base: str, model: str, prompt: str, max_tokens: int) -> dict:
             "prompt_tokens": usage.get("prompt_tokens"), "text": reply["choices"][0]["message"]["content"]}
 
 
+def common_window(rows):
+    """Count cumulative token increments received in (latest first text, earliest last text]."""
+    start = max(row[0][0] for row in rows)
+    end = min(row[-1][0] for row in rows)
+    if end <= start:
+        raise ValueError('no common decode overlap')
+    count = sum(n - prior for row in rows for (_, prior), (t, n) in zip(row, row[1:]) if start < t <= end)
+    return {'seconds': end - start, 'tokens': count, 'aggregate_tok_s': count / (end - start)}
+
+
+def stream_completion(base, model, prompt, max_tokens):
+    body = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'max_tokens': max_tokens,
+            'temperature': 0, 'stream': True, 'stream_options': {'include_usage': True, 'include_hipengine': True}}
+    req = urllib.request.Request(base + '/v1/chat/completions', data=json.dumps(body).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    events, text, ids, usage = [], [], None, None
+    started = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=900) as response:
+        for line in response:
+            if not line.startswith(b'data:'):
+                continue
+            data = line[5:].strip()
+            if data == b'[DONE]':
+                break
+            now = time.perf_counter()
+            frame = json.loads(data)
+            if frame.get('usage'):
+                usage = frame['usage']
+            for choice in frame['choices']:
+                info = choice.get('hipengine', {})
+                delta = choice['delta']
+                piece = delta.get('content') or delta.get('reasoning_content')
+                if piece:
+                    text.append(piece)
+                    events.append((now, info['tokens']['streamed_tokens']))
+                if 'generated_token_ids' in info:
+                    ids = info['generated_token_ids']
+        else:
+            raise RuntimeError('incomplete stream')
+    if not events or not ids or not usage or len(ids) != usage['completion_tokens']:
+        raise RuntimeError('missing text or inconsistent stream usage')
+    return {'seconds': time.perf_counter() - started, 'completion_tokens': len(ids), 'text': ''.join(text),
+            'generated_token_ids': ids, 'prompt_tokens': usage['prompt_tokens'], 'events': events,
+            'first_text_s': events[0][0] - started, 'mean_inter_token_s': (
+                (events[-1][0] - events[0][0]) / (events[-1][1] - events[0][1])
+                if events[-1][1] > events[0][1] else None)}
+
+
 def wait_until_ready(base: str, log_path: Path, seconds: float = 600.0) -> None:
     deadline = time.perf_counter() + seconds
     while time.perf_counter() < deadline:
@@ -102,12 +158,15 @@ def main(argv=None) -> int:
     parser.add_argument("--execution-profile", default=None,
                         help="profile the server is started with; omitted takes the shipped default")
     parser.add_argument("--port", type=int, default=8791)
+    parser.add_argument('--stream', action='store_true', help='measure streaming token delivery and serial parity')
     parser.add_argument("--streams", type=int, default=4, help="requests posted together in the last round")
     parser.add_argument("--reps", type=int, default=3, help="single requests after the warm one")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--prompt", default=PROMPT)
     parser.add_argument("--output", type=Path, default=None, help="write the summary JSON here")
     args = parser.parse_args(argv)
+    if min(args.streams, args.reps, args.max_tokens) < 1:
+        parser.error('streams, reps and max-tokens must be positive')
     model = args.model.expanduser()
     if not model.is_file():
         raise SystemExit(f"model not found: {model}")
@@ -125,20 +184,21 @@ def main(argv=None) -> int:
         try:
             wait_until_ready(base, log_path)
             served = _request(base, "GET", "/v1/models")["data"][0]
-            completion(base, served["id"], args.prompt, 8)
-            single = [completion(base, served["id"], args.prompt, args.max_tokens) for _ in range(args.reps)]
-            results = [None] * args.streams
+            request = stream_completion if args.stream else completion
+            request(base, served['id'], args.prompt, 8)
+            single = [request(base, served['id'], args.prompt, args.max_tokens) for _ in range(args.reps)]
+            barrier = threading.Barrier(args.streams + 1, timeout=30)
 
-            def one(index: int) -> None:
-                results[index] = completion(base, served["id"], args.prompt, args.max_tokens)
+            def one():
+                barrier.wait()
+                return request(base, served['id'], args.prompt, args.max_tokens)
 
-            threads = [threading.Thread(target=one, args=(index,)) for index in range(args.streams)]
-            started = time.perf_counter()
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            wall = time.perf_counter() - started
+            with ThreadPoolExecutor(max_workers=args.streams) as pool:
+                futures = [pool.submit(one) for _ in range(args.streams)]
+                started = time.perf_counter()
+                barrier.wait()
+                results = [future.result() for future in futures]
+                wall = time.perf_counter() - started
         finally:
             server.terminate()
             try:
@@ -159,18 +219,22 @@ def main(argv=None) -> int:
         "max_tokens": args.max_tokens,
         "reps": args.reps,
         "streams": args.streams,
-        "timing_protocol": PROTOCOL,
+        "timing_protocol": protocol(args),
         "single": single,
         "concurrent": {"wall_seconds": wall, "requests": results, "output_tokens": tokens,
                        "aggregate_tok_s": tokens / wall if wall else None},
         "environment": environment(),
         "provenance": provenance(model, args),
     }
+    if args.stream:
+        result['concurrent']['common_window'] = common_window([row['events'] for row in results])
+        result['matches_serial'] = all(row[key] == single[0][key] for row in single + results
+                                       for key in ('text', 'generated_token_ids'))
     text = json.dumps(result, indent=1, ensure_ascii=False)
     if args.output is not None:
         args.output.write_text(text + "\n", encoding="utf-8")
     print(text, flush=True)
-    return 0
+    return 0 if result.get('matches_serial', True) else 1
 
 
 if __name__ == "__main__":
