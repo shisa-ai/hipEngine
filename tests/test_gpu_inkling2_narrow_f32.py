@@ -25,6 +25,7 @@ from hipengine.kernels.hip_gfx1100.linear.narrow_f32_gemm import (
     NARROW_F32_VARIANT,
     narrow_f32_gemm,
     serves,
+    small_rows,
 )
 from hipengine.loading.inkling2_gguf import Inkling2GGUFWeights
 from hipengine.loading.inkling2_gguf_device import Q, _NARROW_F32_MIN_ROWS, Inkling2GGUFDeviceProjections
@@ -75,6 +76,36 @@ def test_narrow_f32_gemm_matches_the_fp64_product(rows, n, m):
     assert np.isnan(actual[rows:]).all()
 
 
+@pytest.mark.parametrize("rows", [1, 4, 8])
+@pytest.mark.parametrize("n,m", SHAPES[:4])
+def test_small_rows_matches_serial_gemv_on_near_ties(rows, n, m):
+    _backend()
+    rt = get_hip_runtime()
+    rng = np.random.default_rng(rows + n + m)
+    x = rng.standard_normal((rows, n), dtype=np.float32)
+    w = rng.standard_normal((m, n), dtype=np.float32) * 0.01
+    w[1::2] = w[::2]
+    w[1::2, 0] += 1e-7
+    actual, expected = (np.empty((rows, m), np.float32) for _ in range(2))
+    with closing(Rocblas.load()) as blas:
+        src, weight, dst = (rt.malloc(a.nbytes) for a in (x, w, actual))
+        try:
+            for ptr, a in ((src, x), (weight, w)):
+                rt.memcpy(ptr, a.ctypes.data, a.nbytes, Copy.HOST_TO_DEVICE)
+            for i in range(rows):
+                blas.sgemv_rowmajor_nt(src + i * x.strides[0], weight, dst + i * expected.strides[0],
+                                       in_features=n, out_features=m)
+            rt.memcpy(expected.ctypes.data, dst, expected.nbytes, Copy.DEVICE_TO_HOST)
+            rt.memset(dst, 0, actual.nbytes)
+            assert small_rows(src, weight, dst, rows, n, m)
+            rt.memcpy(actual.ctypes.data, dst, actual.nbytes, Copy.DEVICE_TO_HOST)
+        finally:
+            for ptr in (src, weight, dst):
+                rt.free(ptr)
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_allclose(actual, x.astype(np.float64) @ w.astype(np.float64).T, atol=2e-6, rtol=1e-5)
+
+
 def test_narrow_f32_gemm_leaves_other_shapes_to_the_caller():
     """One row, another count of outputs, or an input count the step cannot divide: no launch, False."""
     _backend()
@@ -97,19 +128,24 @@ def _route(owner, rows, outputs, inputs=2304):
     # The narrow launch answers as the real one does about the shape.
     launches = {"narrow": Mock(side_effect=lambda src, w, dst, rows, n, m: serves(rows, n, m)),
                 "gemv": Mock(), "gemm": Mock()}
-    saved = owner._narrow_f32, owner._blas
+    saved = owner._narrow_f32, owner._blas, owner._small_rows
+    small = Mock(side_effect=lambda src, w, dst, rows, n, m: rows in (1, 4, 8))
+    if owner._small_rows is not None:
+        owner._small_rows = small
     # An owner without the kernel keeps going without it.
     owner._narrow_f32 = launches["narrow"] if owner._narrow_f32 is not None else None
     owner._blas = Mock(sgemv_rowmajor_nt=launches["gemv"], sgemm_rowmajor_nt=launches["gemm"])
     try:
         owner._launch_projection(0, 0, rows, 2, (Mock(ptr=1), (outputs, inputs), None), None)
     finally:
-        owner._narrow_f32, owner._blas = saved
+        owner._narrow_f32, owner._blas, owner._small_rows = saved
     # A narrow launch that declines the shape is not a route: what ran last is.
     taken = [name for name in ("gemm", "gemv") if launches[name].called]
     if not taken and launches["narrow"].called:
         assert serves(*launches["narrow"].call_args.args[3:]), "a declined shape must fall through"
         taken = ["narrow"]
+    if not taken and small.called:
+        taken = ['small']
     assert len(taken) == 1, taken
     return taken[0]
 
@@ -128,8 +164,9 @@ def test_prompt_rows_take_the_narrow_kernel_where_it_is_faster():
             start = _NARROW_F32_MIN_ROWS[outputs]
             assert _route(narrow, start, outputs) == "narrow"
             assert _route(narrow, 1024, outputs) == "narrow"
-            # Below the kernel's rows, one row or a row at a time.
-            assert _route(narrow, start - 1, outputs) == "gemv"
+            assert _route(narrow, start - 1, outputs) == 'small'
+            assert _route(narrow, 1, outputs) == 'small'
+            assert _route(narrow, 4, outputs) == ('small' if start > 4 else 'narrow')
             assert _route(plain, 1024, outputs) == "gemm"
             assert _route(plain, 1, outputs) == "gemv"
             assert _route(plain, 9, outputs) == "gemm"

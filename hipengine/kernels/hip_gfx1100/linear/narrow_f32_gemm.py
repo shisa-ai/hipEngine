@@ -26,8 +26,7 @@ NARROW_F32_VARIANT = "narrow_f32_f32_out"
 _SYMBOLS = {24: "hipengine_narrow_f32_m24_f32_out", 32: "hipengine_narrow_f32_m32_f32_out",
             64: "hipengine_narrow_f32_m64_f32_out", 128: "hipengine_narrow_f32_m128_f32_out"}
 _K_MULTIPLE = {24: 128, 32: 128, 64: 64, 128: 32}
-# One row keeps the caller's matrix-vector product, which moves each weight once for the row
-# (W7900, 4,608 inputs to 64 outputs: 20 us a row against 63 us for the kernel on any rows).
+# The prompt kernel declines single rows; the small_rows variant handles decode.
 MIN_ROWS = 2
 
 
@@ -98,5 +97,24 @@ def narrow_f32_gemm(x_ptr: int, weight_ptr: int, out_ptr: int, rows: int, in_fea
     return True
 
 
+@lru_cache(maxsize=1)
+def _small_symbol():
+    fn = build_narrow_f32_gemm(load=True).hipengine_small_rows
+    fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def small_rows(x, weight, out, rows, k, m, *, stream=None):
+    """Share a narrow weight matrix across complete decode rows, or decline the shape."""
+    if rows not in (1, 4, 8) or k <= 0 or m not in _SYMBOLS:
+        return False
+    err = _small_symbol()(x, weight, out, rows, k, m, capture_stream() if stream is None else stream)
+    if err != HIP_SUCCESS:
+        raise RuntimeError(f'small rows HIP error {err}')
+    return True
+
+
 for _backend in ("hip_gfx1100", "hip_gfx1151"):
+    register(KernelKey(_backend, 'dense_gemv', 'f32', 'small_rows'), small_rows)
     register(KernelKey(_backend, "dense_gemv", "f32", NARROW_F32_VARIANT), narrow_f32_gemm)

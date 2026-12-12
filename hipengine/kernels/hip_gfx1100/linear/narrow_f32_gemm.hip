@@ -128,7 +128,43 @@ int launch(const void* x, const void* w, void* out, int64_t rows, int64_t k, hip
     return hipGetLastError();
 }
 
+// One block per output. Share the weight load across rows, keeping the
+// serial GEMV's 256 partial sums and two wave reductions for each row.
+template <int R>
+__global__ void small_rows_kernel(const float* x, const float* w, float* y, int k, int m) {
+    const int t = threadIdx.x, j = blockIdx.x;
+    float a[R] = {};
+    for (int i = t; i < k; i += 256) {
+        float weight = w[j * k + i];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) a[r] += x[r * k + i] * weight;
+    }
+    __shared__ float partial[R][8];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        for (int d = 16; d; d >>= 1) a[r] += __shfl_down(a[r], d, 32);
+        if (!(t & 31)) partial[r][t / 32] = a[r];
+    }
+    __syncthreads();
+    if (t < 32) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float sum = t < 8 ? partial[r][t] : 0.f;
+            for (int d = 4; d; d >>= 1) sum += __shfl_down(sum, d, 32);
+            if (!t) y[r * m + j] = sum;
+        }
+    }
+}
+
 }  // namespace
+
+extern "C" int hipengine_small_rows(const float* x, const float* w, float* y, int rows, int k, int m, hipStream_t s) {
+    if (rows == 1) small_rows_kernel<1><<<m,256,0,s>>>(x,w,y,k,m);
+    else if (rows == 4) small_rows_kernel<4><<<m,256,0,s>>>(x,w,y,k,m);
+    else if (rows == 8) small_rows_kernel<8><<<m,256,0,s>>>(x,w,y,k,m);
+    else return hipErrorInvalidValue;
+    return hipGetLastError();
+}
 
 #define INKLING2_NARROW_ENTRY(name, M, MP, R, WAVES, T)                                                             \
     extern "C" int name(const void* x, const void* w, void* out, int64_t rows, int64_t k, hipStream_t stream) { \

@@ -129,6 +129,9 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         narrow = KernelKey(backend, "dense_gemv", "f32", narrow_f32 or NARROW_F32_VARIANT)
         self._narrow_f32 = (resolve(backend=narrow.backend, layer=narrow.layer, quant=narrow.quant, variant=narrow.variant)
                             if narrow_f32 and is_registered(narrow) else None)
+        small = KernelKey(backend, "dense_gemv", "f32", "small_rows")
+        self._small_rows = (resolve(backend=backend, layer=small.layer, quant=small.quant, variant=small.variant)
+                            if narrow_f32 and is_registered(small) else None)
         self._head = weights.mapping.root["output.weight"]
         self._vocab = weights.mapping.vocab_size
         padded = (self._vocab + 7) // 8 * 8
@@ -778,6 +781,9 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         weight, (m, n), packed = matrix
         if not packed:
             if self._narrow_f32 is not None:
+                if (self._small_rows is not None and rows < _NARROW_F32_MIN_ROWS.get(m, 0)
+                        and self._small_rows(src, weight.ptr, dst, rows, n, m)):
+                    return
                 if rows >= _NARROW_F32_MIN_ROWS.get(m, rows + 1) and self._narrow_f32(src, weight.ptr, dst, rows, n, m):
                     return
                 if 1 < rows <= max(_NARROW_F32_MIN_ROWS.values()) and m in _NARROW_F32_MIN_ROWS:
