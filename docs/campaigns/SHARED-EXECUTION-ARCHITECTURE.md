@@ -21,7 +21,14 @@ using the provisional two-row milestones of 30 and 24 ms.
 - [x] Recalculate the depth-one budget: 26.23 ms to break even, 24.91 ms for 3% more throughput, including state updates.
 - [x] Profile and rank remaining costs by recoverable time (see below).
 - [ ] Inventory reusable primitives and their consumers across families.
-- [ ] Make small-window timings and parity checks reproducible.
+- [x] Make small-window timings and parity checks reproducible.
+
+`OPENBLAS_NUM_THREADS=1 python -m scripts.inkling2_window_bench MODEL DRAFT`
+on epyc (W7900, production, `cef85a4c7`) matched all 9,072 greedy decisions
+across 18 prompts, three repetitions and widths 2–8. Median suite means in
+width order: 35.13, 43.17, 51.04, 61.52, 65.74, 69.90 and 67.72 ms per
+full window, including the vocabulary head. The final partial window checks
+parity only. These are teacher-forced continuations, not committed tokens.
 
 ### W7900 trace priorities (4d98bc822)
 
