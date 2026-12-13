@@ -20,7 +20,7 @@ using the provisional two-row milestones of 30 and 24 ms.
 - [x] Refresh ordinary, speculative, prefill-to-first-token and four-stream [baselines](../../worklog/entries/20261213T121047.336854Z-lhl-inkling2-mini-c19179.md).
 - [x] Recalculate the depth-one budget: 26.23 ms to break even, 24.91 ms for 3% more throughput, including state updates.
 - [x] Profile and rank remaining costs by recoverable time (see below).
-- [ ] Inventory reusable primitives and their consumers across families.
+- [x] Inventory reusable primitives and their consumers across families (below).
 - [x] Make small-window timings and parity checks reproducible.
 
 `OPENBLAS_NUM_THREADS=1 python -m scripts.inkling2_window_bench MODEL DRAFT`
@@ -50,6 +50,15 @@ work and synchronization, not just launch overhead or guaranteed savings.
    decisions matched. These were correct continuations, not rejection tests.
 3. **Then revisit attention and fusion.** Pair attention took 1.92 ms. Measure
    long contexts separately before extrapolating this short-context ranking.
+
+### Reuse boundaries
+
+| Work | Existing implementation and consumers | Boundary |
+| --- | --- | --- |
+| Dense rows | `quant/gguf_k_gemv.py` registers the Q8_0 four-row tile used by Inkling target, DSpark and `runtime/hy4_weights.py`. `linear/narrow_f32_gemm.py:small_rows` accepts 1–4 or 8 rows for supported shapes. | Resolve by geometry and registry key. Retain the general projection for other widths. |
+| Routing | Inkling uses `laguna_sigmoid_correction_topk_f32` and `gguf_nvfp4_selected_wmma.py:launch_route_schedule`. Hy4's `_expert_pair_map` retains original route indices and uses −1 for an unmatched partner. | Use the host pairing rule as an oracle, not as a device-to-host synchronization point. Keep each family's scale and mixing order. |
+| Capture | Qwen GGUF NextN and PARO verification use `speculative/graph_stage.py:SpecGraphStageCache`. Inkling ordinary graphs name live session storage. | Reuse provider stage bindings for speculative work. Ordinary graph lifetime follows the session, not a speculative cache eviction policy. |
+| Commit | `generation/qwen35_gguf_mtp2.py` uses `SpecCycleTransaction` and `SpeculativeStateJournal`. Inkling `provisional_block` already owns an undo operation. | Share cycle accounting. Keep convolution and rolling-cache restore in the family; do not journal a mutation twice. |
 
 ## B. Execute small windows
 
