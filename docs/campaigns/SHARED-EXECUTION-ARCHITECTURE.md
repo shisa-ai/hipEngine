@@ -145,7 +145,7 @@ On clean `d11fc124a`, the same W7900 profile and quality commands as in phase D 
 
 - [x] Size matrix tiles to available resources. Keep eight waves per 256-column grouped expert tile. [Four waves per 128 columns](../../benchmarks/EXPERIMENTS.md) covered the same 64 rows but increased median paired time to first text by 0.77% on the W7900.
 - [x] Evaluate persistent grouped expert execution. Keep one workgroup per tile. [Looping over live groups](../../benchmarks/EXPERIMENTS.md) increased median paired time to first text by 2.12% on the W7900.
-- [ ] Fuse matrix input preparation.
+- [x] Fuse matrix input preparation. Keep activation and FP16 conversion separate. The [fused prototype](../../benchmarks/EXPERIMENTS.md) matched both FP16 parts, but the latency result changed direction with execution order at three of five prompt lengths.
 - [ ] Improve long-context attention.
 - [ ] Reuse weights across requests.
 - [x] Optimize four-stream throughput and per-request latency. [Independent graph replay](../../worklog/entries/20261213T122122.848412Z-lhl-inkling2-mini-8167a1.md) raised HTTP throughput from 24.55 to 46.80 tok/s. Use it as the control for cross-request weight reuse.
