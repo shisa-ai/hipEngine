@@ -120,29 +120,31 @@ def test_wave_block_attention_matches_the_tiled_kernel(rows, capacity, nq, nk, r
     assert results["positions"] == [n] * 3           # every owner stands after the last row
 
 
-def test_wave_block_attention_matches_float64_causal_attention():
-    """Without a wrap the blocks are the causal attention over the lag table, the sinks and the gate."""
-    nq, nk, rel_width, rows = 24, 8, 32, 130
-    dim, extent, n, arrays = _inputs(rows, 1024, nq, nk, rel_width, seed=99, count=150)
+@pytest.mark.parametrize('rows,capacity,count', [(130, 1024, 150), *((r, 9, 29) for r in range(2, 9))])
+def test_wave_block_attention_matches_float64_causal_attention(rows, capacity, count):
+    """Each query sees only its own causal window, even when a block crosses the ring boundary."""
+    nq, nk, rel_width = 24, 8, 32
+    dim, extent, n, arrays = _inputs(rows, capacity, nq, nk, rel_width, seed=99, count=count)
     query, key, value, sink, rel, table, logits = arrays
-    blocks = _blocks_of(rows, n)
-    results = _run({"tiled": "table_sigmoid", "waves": "table_waves"}, 1024, nq, nk, dim, extent, arrays, blocks,
+    blocks = [(i, min(i + rows, n)) for i in range(0, n, rows)] if capacity < n else _blocks_of(rows, n)
+    results = _run({"tiled": "table_sigmoid", "waves": "table_waves"}, capacity, nq, nk, dim, extent, arrays, blocks,
                    rel_width)
     groups = nq // nk
     for (i, j), expected, actual in zip(blocks, results["tiled"], results["waves"], strict=True):
         for r in range(i, j):
             # The query heads of one KV head share its keys.
             qh = query[r].reshape(nk, groups, dim).astype(np.float64)
-            kh = key[:r + 1].reshape(r + 1, nk, dim).astype(np.float64).transpose(1, 0, 2)
+            first = max(0, r + 1 - capacity)
+            kh = key[first:r + 1].astype(np.float64).transpose(1, 0, 2)
             score = np.einsum("hgd,htd->hgt", qh, kh) / np.sqrt(dim)
             bias = rel[r].astype(np.float64) @ table.astype(np.float64).T
-            lag = r - np.arange(r + 1)
+            lag = r - np.arange(first, r + 1)
             score[:, :, lag < extent] += bias.reshape(nk, groups, extent)[:, :, lag[lag < extent]]
             joined = np.concatenate((score, sink[r].reshape(nk, groups, 1).astype(np.float64)), axis=-1)
             joined -= joined.max(axis=-1, keepdims=True)
             probability = np.exp(joined)
             probability /= probability.sum(axis=-1, keepdims=True)
-            vh = value[:r + 1].reshape(r + 1, nk, dim).astype(np.float64).transpose(1, 0, 2)
+            vh = value[first:r + 1].astype(np.float64).transpose(1, 0, 2)
             out = np.einsum("hgt,htd->hgd", probability[..., :-1], vh).reshape(nq, dim)
             out *= 1.0 / (1.0 + np.exp(-logits[r].reshape(nq, dim).astype(np.float64)))
             np.testing.assert_allclose(actual[r - i], out, rtol=1e-4, atol=2e-6)
