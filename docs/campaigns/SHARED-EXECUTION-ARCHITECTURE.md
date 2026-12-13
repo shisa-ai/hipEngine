@@ -125,7 +125,7 @@ tokens. All three production runs agreed.
 - [x] Extend existing speculative transaction ownership. [Shared prefix decisions](../../worklog/entries/20261213T144208.054754Z-lhl-inkling2-mini-92a744.md) give the packed target one absolute rollback boundary. Inkling still owns its physical undo records. GGUF DSpark remains serial.
 - [x] [Stage provisional KV](../../worklog/entries/20261213T144931.983942Z-lhl-inkling2-mini-94cf40.md) without full-cache copies. Save only overwritten live slots. Repeated slots and chunked reductions keep serial undo.
 - [x] [Commit or restore exact convolution history](../../worklog/entries/20261213T145728.537716Z-lhl-inkling2-mini-93b5dd.md). Provisional K/V blocks now snapshot each history once and replay accepted rows only on partial rollback. In-place static convolution retains its per-row undo.
-- [ ] Track position and acceptance on device.
+- [x] Track position and acceptance on device. The [shared DFlash acceptance kernel](../../benchmarks/EXPERIMENTS.md) returned the correct committed position and context length on all 312 paired blocks. Keep the host decision while top IDs and rollback are host-owned. Timings reversed with execution order at both depths. This test did not move physical commit to the GPU.
 - [x] [Test rejection, partial acceptance, wrap and cancellation](../../worklog/entries/20261213T150816.724042Z-lhl-inkling2-mini-350cc6.md). Changing the rejected suffix at fixed width preserved continuation logits. Eager blocks now use fresh position headers after graph replay.
 
 ## F. Keep DSpark on device
