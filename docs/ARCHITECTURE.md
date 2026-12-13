@@ -135,6 +135,17 @@ owner instead of acquiring a second undo journal. Inkling uses `provisional_pref
 to pass the first rejected position to that owner. Cancellation rejects the
 whole window, even if the verifier already selected a prefix.
 
+For [Inkling GGUF](campaigns/SHARED-EXECUTION-ARCHITECTURE.md), each committed
+session owns its decode graph and history. `decode_rows` replays independent
+sessions in sequence before sharing a supported vocabulary projection. A
+scratch allocation change invalidates graphs that captured the old addresses.
+Explicit DSpark requests use serial target verification. The draft consumes
+borrowed graph features synchronously, stores committed context in per-session
+rings and keeps proposal rows in scratch. The host supplies token embeddings
+and reviews ambiguous vocabulary scores. The experimental packed verifier
+uses the family undo journal; advancing a device cursor alone cannot restore
+convolution history.
+
 ## What is shared, and what is not
 
 - **KV:** shared pools, resource claims, prefix ownership and `KVLiveSpans` are
