@@ -35,6 +35,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 <!-- BEGIN GENERATED: top -->
 | Document | Status | Owns |
 | --- | --- | --- |
+| [`ANALYSIS-DUODISCOVER.md`](ANALYSIS-DUODISCOVER.md) | current | Research assessment of DuoDiscover for hipEngine, including proxy drift, search costs and limits of the evidence. |
 | [`ANALYSIS-OPTIMIZATION-GAP.md`](ANALYSIS-OPTIMIZATION-GAP.md) | current | Verified analysis of why hipEngine trails llama.cpp and Gufo on Qwen4-35B-A3B gfx1151 prefill, why the agent optimization loop stopped closing the gap, and the recommended technical and process changes. |
 | [`API.md`](API.md) | current | OpenAI-compatible server usage, endpoint support, request/response semantics, and current limitations. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | current | Architecture navigation, production subsystem ownership, dependency boundaries, and the distinction between kernel selection and request lifecycle. |
@@ -74,7 +75,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | Directory | Contents | Files |
 | --- | --- | --- |
 | [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 54 |
-| [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 79 |
+| [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 80 |
 | [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 12 |
 | [`archive/`](archive/) | History: superseded documents and closed proposals. Read only for a specific past decision; nothing here binds. | 26 |
 <!-- END GENERATED: sections -->
