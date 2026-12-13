@@ -2070,7 +2070,12 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     if replace or not is_registered(gate_up_key):
         register(gate_up_key, hy4_expert_gate_up_super, replace=replace)
 
-    from hipengine.kernels.hip_gfx1151.attention.hy4_value import full_strided_value
+    from hipengine.kernels.hip_gfx1151.attention.hy4_value import full_scores, full_strided_value, half_scores
+
+    for variant, product in (('strided_fp32', full_scores), ('strided_fp16_acc32', half_scores)):
+        score_key = KernelKey(_capability('BACKEND'), 'attention_score', 'fp32', variant)
+        if replace or not is_registered(score_key):
+            register(score_key, product, replace=replace)
 
     value_key = KernelKey(_capability("BACKEND"), "attention_value", "fp32", "full_strided_solution")
     if replace or not is_registered(value_key):

@@ -396,6 +396,42 @@ def test_sink_softmax_rows_matches_reference(pos0, tokens, window, rows):
 
 # ---------------------------------------------------- strided attention
 
+@pytest.mark.parametrize('tokens', [1, 7, 33, 63, 64, 65, 127, 128, 129, 512, 4096])
+def test_hy4_half_scores(tokens):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.rocblas import get_rocblas
+    from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_scores
+    from hipengine.runtime.hy4_attention import _score_rectangles
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    heads, dim = 3, 576
+    seq = tokens if tokens <= 512 else 97
+    query = rng.standard_normal((tokens, heads, dim), dtype=np.float32)
+    keys = rng.standard_normal((seq, dim), dtype=np.float32)
+    scores = np.full((heads, tokens, seq), np.nan, np.float32)
+    ptrs = []
+    try:
+        for array in (query, keys, scores, np.empty(query.size + keys.size, np.float16)):
+            ptrs.append(_upload(array, runtime)[0])
+        q, k, out, scratch = ptrs
+        rectangles = list(_score_rectangles(tokens, seq, 0, 0))
+        half_scores(get_rocblas(), q, k, out, tokens, heads, dim, seq, rectangles, scratch, runtime)
+        got = _download(out, scores.shape, np.float32, runtime)
+        ref = query.astype(np.float64).transpose(1, 0, 2) @ keys.astype(np.float64).T
+        for start, count, prefix in rectangles:
+            rest = np.s_[:, start:start + count, prefix:]
+            assert np.isnan(got[rest]).all()
+            got[rest] = ref[rest] = 0
+        assert np.isfinite(got).all()
+        delta = got - ref
+        rel = np.linalg.norm(delta) / np.linalg.norm(ref)
+        print(tokens, 'relative L2', rel, 'max abs', np.max(np.abs(delta)))
+        assert rel <= 2e-3
+    finally:
+        _release(runtime, *ptrs)
+
+
 @pytest.mark.parametrize("tokens,pos0,ring", [(9, 141, 0), (128, 0, 128), (193, 11, 0), (129, 150, 256)])
 def test_strided_batched_attention_matches_reference(tokens, pos0, ring):
     """The rocBLAS strided call reads token-major queries and writes token-major values."""

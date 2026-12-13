@@ -62,7 +62,8 @@ def _score_rectangles(tokens, seq, pos0, ring_rows):
 
 
 def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, head_dim, kv_rank,
-                      seq, pos0, window, ring_rows, scale, *, runtime=None, library=None, value_product=None):
+                      seq, pos0, window, ring_rows, scale, *, runtime=None, library=None, value_product=None,
+                      score_product=None, score_scratch=None):
     """Score, normalize and aggregate one chunk with every operand on the device.
 
     query is token-major [tokens, heads, head_dim]; the rocBLAS leading
@@ -80,14 +81,11 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
     else:
         # Tile only the output rectangle, not the dot-product reduction. Keep
         # the full score strides: the softmax overwrites skipped future keys.
-        for start, count, prefix in _score_rectangles(tokens, seq, pos0, ring_rows):
-            blas.sgemm_strided_batched(
-                keys, query + start * heads * head_dim * 4, scores + start * seq * 4,
-                m=prefix, n=count, k=head_dim,
-                lda=head_dim, ldb=heads * head_dim, ldc=seq,
-                stride_a=0, stride_b=head_dim, stride_c=tokens * seq,
-                batch=heads, trans_a=True, trans_b=False,
-            )
+        if score_product is None:
+            from hipengine.kernels.hip_gfx1151.attention.hy4_value import full_scores
+            score_product = full_scores
+        score_product(blas, query, keys, scores, tokens, heads, head_dim, seq,
+                      _score_rectangles(tokens, seq, pos0, ring_rows), score_scratch, runtime)
     hy4_sink_softmax_rows(scores, sinks, tokens, heads, seq, pos0, window, ring_rows, scale,
                           runtime=runtime, library=library)
     if tokens == 1:

@@ -1,11 +1,13 @@
-"""FP32 value product for a full Hy4 prefill block on gfx1151."""
+"""Hy4 attention score and value products on gfx1151."""
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 
 from hipengine.core.rocblas import (
     ROCBLAS_DATATYPE_F32_R, ROCBLAS_GEMM_ALGO_SOLUTION_INDEX,
-    ROCBLAS_OPERATION_NONE, RocblasError,
+    ROCBLAS_OPERATION_NONE, ROCBLAS_OPERATION_TRANSPOSE, ROCBLAS_DATATYPE_F16_R,
+    ROCBLAS_GEMM_ALGO_STANDARD, RocblasError,
 )
 
 
@@ -14,6 +16,47 @@ from hipengine.core.rocblas import (
 _SOLUTIONS = {32: -628, 64: -629}
 _BUILD = '5.6.0.8d1ae90e'
 _CHECK_SOLUTION_INDEX = 0x8
+
+
+def full_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime):
+    """FP32 reference with token-major queries and head-major score output."""
+    for start, count, prefix in rectangles:
+        blas.sgemm_strided_batched(
+            keys, query + start * heads * dim * 4, scores + start * seq * 4,
+            m=prefix, n=count, k=dim, lda=dim, ldb=heads * dim, ldc=seq,
+            stride_a=0, stride_b=dim, stride_c=tokens * seq,
+            batch=heads, trans_a=True, trans_b=False,
+        )
+
+
+@lru_cache(maxsize=1)
+def _cast_library():
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import build_gguf_q8_0_dense_wide
+    return build_gguf_q8_0_dense_wide()
+
+
+def half_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime):
+    """Cast only the score operands. Accumulators, output and persistent KV stay FP32."""
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
+
+    qh = scratch
+    kh = qh + 2 * tokens * heads * dim
+    library = _cast_library()
+    f32_to_f16(query, qh, tokens * heads * dim, library=library, runtime=runtime)
+    f32_to_f16(keys, kh, seq * dim, library=library, runtime=runtime)
+    blas.set_stream(0)
+    one, zero = ctypes.c_float(1), ctypes.c_float(0)
+    f16, f32 = ROCBLAS_DATATYPE_F16_R, ROCBLAS_DATATYPE_F32_R
+    for start, count, prefix in rectangles:
+        out = scores + start * seq * 4
+        status = blas.library.rocblas_gemm_strided_batched_ex(
+            blas.handle, ROCBLAS_OPERATION_TRANSPOSE, ROCBLAS_OPERATION_NONE,
+            prefix, count, dim, ctypes.byref(one), kh, f16, dim, 0,
+            qh + start * heads * dim * 2, f16, heads * dim, dim, ctypes.byref(zero),
+            out, f32, seq, tokens * seq, out, f32, seq, tokens * seq,
+            heads, f32, ROCBLAS_GEMM_ALGO_STANDARD, 0, 0)
+        if status:
+            raise RocblasError(status, 'Hy4 FP16 score product failed')
 
 
 def full_strided_value(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq):

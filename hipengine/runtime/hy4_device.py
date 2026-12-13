@@ -218,6 +218,8 @@ class Hy4DeviceSession:
         other_bytes = {
             "ids": routes * 8, "pairs": routes * 12, "eng_token": rows * 4, "tokens": rows * 4,
         }
+        if getattr(self.w, '_half_scores', None) is not None and rows > 1:
+            other_bytes['score_scratch'] = 2 * (rows * heads + self.capacity) * self._rank
         self._expert_rows_max = 0
         if self.w._expert_grouped_i8 is not None:
             # Scratch for the grouped expert path: tiles of 16 compact rows, at
@@ -590,7 +592,8 @@ class Hy4DeviceSession:
         else:
             strided_attention(self._blas, buf["query"], self._keys[i], buf["scores"], buf["v"],
                               self._c(i, "attn_sinks.weight"), count, heads, self._rank, c.kv_rank, seq, pos0,
-                              window, ring_rows, scale, runtime=self.runtime, value_product=w._value_product)
+                              window, ring_rows, scale, runtime=self.runtime, value_product=w._value_product,
+                              score_product=getattr(w, '_half_scores', None), score_scratch=buf.get('score_scratch'))
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
         ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]

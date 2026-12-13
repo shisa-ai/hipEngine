@@ -89,6 +89,8 @@ class Hy4GGUFGenerator:
                         self.weights._head_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_HEAD)
                         self.weights._head_panel_planes = 1
+                        self.weights._half_scores = resolve(
+                            backend=self.backend, layer='attention_score', quant='fp32', variant='strided_fp16_acc32')
                     self._owner = owner.pop_all()
             self.max_sequence_length = capacity
             return capacity
@@ -253,6 +255,8 @@ def register_hy4_profiles():
                                      _STRICT_PANEL if fast else None, registry_quant='gguf_q8_0')
         head = VariantSelection('linear', 'head_panel_prefill', _SINGLE_HEAD if fast else _STRICT_HEAD,
                                 _STRICT_HEAD if fast else None, registry_quant='gguf_q8_0')
+        scores = VariantSelection('attention_score', 'prefill', 'strided_fp16_acc32' if fast else 'strided_fp32',
+                                  'strided_fp32' if fast else None, registry_quant='fp32')
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(selection, head), kv_policy='latent_fp32', graph_policy='eager',
+            selections=(selection, head, scores), kv_policy='latent_fp32', graph_policy='eager',
             factory=make_hy4_gfx1151, binder=_bind_single_panel if fast else None))
