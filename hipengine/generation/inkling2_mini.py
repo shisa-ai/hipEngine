@@ -322,13 +322,9 @@ class Inkling2ReferenceGenerator:
             tokens = (anchor, *candidates[:remaining - 1])
             captured = {}
 
-            def capture(boundary, hidden):
-                if boundary in taps:
-                    captured[boundary] = hidden
-
             matched = 0
             done = False
-            with session.provisional_block(tokens, capture=capture) as (scores, keep):
+            with session.provisional_block(tokens, boundaries=taps, captured=captured) as (scores, keep):
                 blocks += 1
                 for i, candidate in enumerate(candidates):
                     pending = sample(scores[i])

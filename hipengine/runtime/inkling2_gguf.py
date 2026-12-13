@@ -151,6 +151,7 @@ class Inkling2GGUFText(Inkling2TextReference):
         projection = self.projection
         nh, nkv, dim = self.head_shape(visit)
         conv, slot, pos = session.convolution, visit.state_slot, session.position
+        undo = session._undo
         dynamic, rows, ksize = not visit.is_local, len(inputs[0]), c["sconv_kernel_size"]
         rel_width = tensors[attn + "wr_du.weight"].shape[0] // nh
 
@@ -181,22 +182,23 @@ class Inkling2GGUFText(Inkling2TextReference):
 
             def convolve(projected):
                 conv.apply_dynamic(slot, "k", static_taps("k"), nkv, (projected[4], (rows, nkv * dim)),
-                                   (projected[5], (rows, nkv * ksize)))
+                                   (projected[5], (rows, nkv * ksize)), position=pos, undo=undo)
                 conv.apply_dynamic(slot, "v", static_taps("v"), nkv, (projected[6], (rows, nkv * dim)),
-                                   (projected[7], (rows, nkv * ksize)))
+                                   (projected[7], (rows, nkv * ksize)), position=pos, undo=undo)
 
             value_index = 6
         elif not distinct:
             # Without loop controllers one normalized input feeds every attention projection.
             groups = ((0, query + names("wk_dv.weight", "wv_dv.weight"), query_none + (
-                partial(conv.apply_static, slot, "k", kv_taps("k"), position=pos),
-                partial(conv.apply_static, slot, "v", kv_taps("v"), position=pos))),)
+                partial(conv.apply_static, slot, "k", kv_taps("k"), position=pos, undo=undo),
+                partial(conv.apply_static, slot, "v", kv_taps("v"), position=pos, undo=undo))),)
             value_index = 5
         else:
             groups = ((group[0], query, query_none), (group[1], names("wk_dv.weight"),
-                                                       (partial(conv.apply_static, slot, "k", kv_taps("k"), position=pos),)),
+                                                       (partial(conv.apply_static, slot, "k", kv_taps("k"),
+                                                                position=pos, undo=undo),)),
                       (group[2], names("wv_dv.weight"),
-                       (partial(conv.apply_static, slot, "v", kv_taps("v"), position=pos),)))
+                       (partial(conv.apply_static, slot, "v", kv_taps("v"), position=pos, undo=undo),)))
             value_index = 5
         if sources is not None:
             # The caller already normalized or blended its rows and keeps them resident.
@@ -218,7 +220,8 @@ class Inkling2GGUFText(Inkling2TextReference):
         table = coefficient("rel_logits_proj.proj", w.dense(attn + "rel_logits_proj.proj").T, ":lag")
 
         def attend(q, k, v, rel, sink, gate, out):
-            session.attention.step_block_resident(slot, pos, q, k, v, rel, sink, gate, out, table, rel_width, rows)
+            session.attention.step_block_resident(slot, pos, q, k, v, rel, sink, gate, out, table, rel_width, rows,
+                                                  undo=undo)
 
         return SimpleNamespace(
             rows=rows, hidden=inputs[0].shape[1], position=pos, eps=c["rms_norm_eps"], sources=sources,
@@ -234,7 +237,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                 query=0, relative=1, sink=2, gate=3, key=4, value=value_index),
             output=(*names("wo_ud.weight"),
                     partial(conv.apply_static, slot, "attn_sconv", w.dense(layer + ".attn_sconv.weight")[:, 0, ::-1],
-                            position=pos)),
+                            position=pos, undo=undo)),
             device=device)
 
     def _resident_controllers(self, controllers, *, norm_weights, eps):
@@ -699,10 +702,10 @@ class Inkling2GGUFText(Inkling2TextReference):
                 conv_residual = (rows == 1 and getattr(convolution, "launch_residual", None) is not None)
                 if conv_residual:
                     transform = partial(convolution.apply_static_residual, visit.state_slot, "mlp_sconv", taps,
-                                        residual=a, out=at("h"), position=session.position)
+                                        residual=a, out=at("h"), position=session.position, undo=session._undo)
                 else:
                     transform = partial(convolution.apply_static, visit.state_slot, "mlp_sconv", taps,
-                                        position=session.position)
+                                        position=session.position, undo=session._undo)
                 # Short blocks build their expert tiles without a host exchange.
                 if (1 <= rows <= 8 and getattr(projection, "device_routes_supported", lambda v: False)(visit)):
                     logits_ptr, _ = projection.project_router_logits_ptr(
@@ -737,6 +740,24 @@ class Inkling2GGUFText(Inkling2TextReference):
             blocks = np.empty((count, rows, hidden), np.float32)
             projection.download(stack, blocks)
         return result, [np.ascontiguousarray(block) for block in blocks]
+
+    def verify_with_taps(self, session, tokens, boundaries, captured):
+        """Score provisional rows without recording a graph or committing rejected state."""
+        if session._undo is None:
+            raise RuntimeError('Resident verification requires a provisional session')
+        if (not getattr(self, 'resident_decode', False) or not self.resident_block
+                or session.convolution.launch_commit is None
+                or not 2 <= len(tokens) <= 8 or any(len(tokens) > g[0] for g in session.attention.geometry)):
+            return None
+        h = np.ascontiguousarray(session._embed_block(tokens), dtype=np.float32)
+        rows, blocks = self._resident_body(session, h, limit=None, recording=None,
+                                           boundaries=boundaries, captured=captured)
+        session.position += len(rows)
+        hidden = session._output_hidden(rows, blocks)
+        final = len(self.plan.visits)
+        if final in boundaries:
+            captured[final] = hidden
+        return self.cap_logits(self.project_logits(hidden))
 
     def prefill_with_taps(self, session, tokens, boundaries, captured, *, logits):
         """Collect prompt features for DSpark while scoring only the final row."""

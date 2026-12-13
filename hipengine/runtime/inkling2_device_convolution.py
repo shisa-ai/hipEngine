@@ -47,11 +47,12 @@ class Inkling2DeviceConvolutionTaps:
 
 class Inkling2DeviceConvolution:
     def __init__(self, *, runtime, launch, channels, width, launch_block=None, launch_dynamic=None,
-                 launch_residual=None, tap_cache=None):
+                 launch_residual=None, launch_commit=None, tap_cache=None):
         if channels <= 0 or width <= 0:
             raise ValueError("Inkling 2 convolution geometry must be positive")
         self.rt, self.launch, self.launch_block = runtime, launch, launch_block
         self.launch_dynamic = launch_dynamic
+        self.launch_commit = launch_commit
         # Convolves one row and adds the residual that follows it, into an output of its own.
         self.launch_residual = launch_residual
         self.channels, self.width = channels, width
@@ -222,7 +223,19 @@ class Inkling2DeviceConvolution:
     def _static_tap_ptr(self, visit, name, taps):
         return self._tap_cache.pointer(visit, name, taps)
 
-    def apply_dynamic(self, visit, name, taps, heads, projected, dynamic):
+    def _save_block(self, undo, position, history, ptr, rows, channels):
+        # Both static and dynamic histories store raw inputs, not convolution outputs.
+        saved = undo.snapshot(self.rt, history.ptr, history.nbytes)
+        inputs = undo.snapshot(self.rt, ptr, rows * channels * 4)
+
+        def restore(keep):
+            self.rt.memcpy(history.ptr, saved.ptr, saved.nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
+            if keep:
+                self.launch_commit(history.ptr, inputs.ptr, channels, self.width, keep)
+
+        undo.block(position, rows, restore)
+
+    def apply_dynamic(self, visit, name, taps, heads, projected, dynamic, *, position=0, undo=None):
         """Convolve a resident projection in place using compact per-head tap deltas."""
         ptr, shape = projected
         delta_ptr, delta_shape = dynamic
@@ -234,6 +247,11 @@ class Inkling2DeviceConvolution:
         channels = shape[-1]
         history = self._history(visit, name, (channels,), taps)
         rows = 1 if len(shape) == 1 else shape[0]
+        if undo is not None:
+            if rows == 1:
+                self._snapshot(history, position, undo)
+            else:
+                self._save_block(undo, position, history, ptr, rows, channels)
         # Rows read the rows before them, so a block convolves into its own buffer and is copied back.
         out = self._conv_output(rows * channels * 4) if rows > 1 else None
         self.launch_dynamic(history.ptr, ptr, self._static_tap_ptr(visit, name, taps), delta_ptr,
@@ -268,7 +286,9 @@ class Inkling2DeviceConvolution:
         tap_ptr = self._static_tap_ptr(visit, name, taps)
         scale = self._scale(False)
         rows = 1 if len(shape) == 1 else shape[0]
-        if rows > 1 and undo is None and self.launch_block is not None:
+        if rows > 1 and self.launch_block is not None and (undo is None or self.launch_commit is not None):
+            if undo is not None:
+                self._save_block(undo, position, history, ptr, rows, channels)
             out = self._conv_output(rows * channels * 4)
             self.launch_block(history.ptr, ptr, tap_ptr, out.ptr, channels, self.width, scale, rows)
             self._copy_back(ptr, out.ptr, rows * channels * 4)

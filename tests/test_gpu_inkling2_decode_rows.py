@@ -110,6 +110,47 @@ def test_provisional_target_continues_from_only_the_accepted_prefix():
                     assert actual.argmax() == independent.argmax()
 
 
+def test_resident_verification_keeps_only_the_selected_target_rows(monkeypatch):
+    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+                     max_sequence_length=4096, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        text = llm._get_text_generator().model
+        if not text.resident_decode:
+            pytest.skip('requires resident execution')
+        prompt = llm.tokenize(PROMPTS[0])
+        tokens = (llm.tokenize(PROMPTS[1]) * 9)[:9]
+        taps = (0, 3, len(text.plan.visits))
+        resident = text._resident_body
+        widths = []
+
+        def observe(session, h, **kwargs):
+            if session._undo is not None:
+                widths.append(len(h))
+            return resident(session, h, **kwargs)
+
+        monkeypatch.setattr(text, '_resident_body', observe)
+        with closing(text.session(4096)) as live, closing(text.session(4096)) as control:
+            start = text.config['sliding_window_size'] - 1
+            for s in (live, control):
+                s.prefill_block((prompt * start)[:start], logits=False)
+            for n, keep in ((1, 0), (2, 0), (5, 3), (8, 8), (9, 0)):
+                widths.clear()
+                captured, expected = {}, {}
+                with live.provisional_block(tokens[:n], boundaries=taps, captured=captured) as (scores, accept):
+                    accept(keep)
+                assert widths == ([n] if 2 <= n <= 8 else [])
+                with control.provisional_block(tokens[:n], capture=expected.__setitem__) as (reference, _):
+                    np.testing.assert_allclose(scores, reference, atol=1e-4, rtol=1e-5)
+                    np.testing.assert_array_equal(scores.argmax(axis=1), reference.argmax(axis=1))
+                    assert set(captured) == set(taps)
+                    for tap in taps:
+                        np.testing.assert_allclose(captured[tap], expected[tap], atol=1e-4, rtol=1e-5)
+                if keep:
+                    control.prefill_block(tokens[:keep], logits=False)
+                assert live.position == control.position
+                assert live.attention.positions == control.attention.positions
+                np.testing.assert_allclose(live.step(prompt[0]), control.step(prompt[0]), atol=1e-4, rtol=1e-5)
+
+
 def test_eager_block_after_graph_replay_uses_current_position():
     with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
                      max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:

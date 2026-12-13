@@ -275,7 +275,8 @@ class Inkling2DeviceAttention:
         self.positions[visit] = position + rows
         return result
 
-    def step_block_resident(self, visit, position, query, key, value, rel, sink, gate, out, table, rel_width, rows):
+    def step_block_resident(self, visit, position, query, key, value, rel, sink, gate, out, table, rel_width, rows,
+                            *, undo=None):
         """Block attention over device-resident inputs, with the relative bias read from a lag table.
 
         The caller owns the stream: nothing here fences, so later launches on stream zero
@@ -293,6 +294,11 @@ class Inkling2DeviceAttention:
             raise ValueError("invalid Inkling 2 attention block row count")
         if visit not in self.banks:
             self.banks[visit] = self._make_bank(cap, nk, d)
+        if undo is not None:
+            if recording or rows > cap:
+                raise ValueError('Provisional resident attention needs distinct slots outside graph capture')
+            for pos in range(position, position + rows):
+                self._record_slot(undo, visit, pos)
         keys, values, spans = self.banks[visit]
         live = min(position + rows, cap)
         headers = getattr(self, "capture_headers", None)

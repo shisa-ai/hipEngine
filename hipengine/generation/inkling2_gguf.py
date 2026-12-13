@@ -172,6 +172,8 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         conv = primitive("inkling2_short_conv", "default")
         conv_block = primitive("inkling2_short_conv", "block")
         conv_dynamic = primitive("inkling2_short_conv", "projected_dynamic")
+        commit = KernelKey(backend, 'inkling2_short_conv', INKLING2_MINI.default_quant, 'commit')
+        conv_commit = primitive('inkling2_short_conv', 'commit') if fast and is_registered(commit) else None
         # The FFN output convolution of a decode row with the step's residual add, where registered.
         conv_residual = None
         residual = KernelKey(backend, "inkling2_short_conv", INKLING2_MINI.default_quant, "residual")
@@ -201,7 +203,8 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
             owned.callback(tap_cache.close)
             model.convolution_factory = lambda: Inkling2DeviceConvolution(
                 runtime=runtime, launch=conv, launch_block=conv_block, launch_dynamic=conv_dynamic,
-                launch_residual=conv_residual, channels=channels, width=m.conv_taps, tap_cache=tap_cache)
+                launch_residual=conv_residual, launch_commit=conv_commit, channels=channels, width=m.conv_taps,
+                tap_cache=tap_cache)
             self._owned = owned.pop_all()
 
     @property

@@ -198,8 +198,9 @@ def test_packed_verifier_commits_matching_prefix_and_emits_replacement_once():
             return scores(token) if logits else None
 
         @contextmanager
-        def provisional_block(self, tokens, *, capture):
-            capture(0, np.array(tokens))
+        def provisional_block(self, tokens, *, boundaries, captured):
+            assert boundaries == {0}
+            captured[0] = np.array(tokens)
 
             def keep(n):
                 commits.append(n)

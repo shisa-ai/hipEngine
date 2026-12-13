@@ -8,6 +8,43 @@ from hipengine.runtime.inkling2_device_convolution import Inkling2DeviceConvolut
 from hipengine.runtime.inkling2_mini_reference import _VisitState
 
 
+@pytest.mark.parametrize('keep', [0, 1, 3, 5, 7])
+def test_resident_convolution_restores_prefix_from_original_inputs(keep):
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError as exc:
+        pytest.skip(f'HIP unavailable: {exc}')
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.core.memory import free, malloc
+    from hipengine.kernels.backends import resolve_backend
+    from hipengine.kernels.hip_gfx1100.quant import inkling2_short_conv as conv
+    from hipengine.runtime.inkling2_undo import Inkling2UndoJournal
+
+    if resolve_backend('auto', execution_device=True) != 'hip_gfx1100':
+        pytest.skip('test requires gfx1100')
+    rt = get_hip_runtime()
+    data = np.random.default_rng(51).normal(size=(10, 131)).astype(np.float32)
+    taps = np.ones((131, 4), np.float32)
+    with closing(Inkling2DeviceConvolution(runtime=rt, channels=131, width=4, launch=conv.launch_short_conv,
+                                          launch_block=conv.launch_short_conv_block,
+                                          launch_commit=conv.launch_short_conv_commit)) as owner:
+        for x in data[:3]:
+            owner.step(0, 'k', x, taps)
+        stage = malloc(data[3:].nbytes, runtime=rt)
+        journal = Inkling2UndoJournal()
+        try:
+            rt.memcpy(stage.ptr, data[3:].ctypes.data, stage.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            owner.apply_static(0, 'k', taps, stage.ptr, data[3:].shape, position=3, undo=journal)
+            rt.memset(stage.ptr, 0, stage.nbytes)
+        finally:
+            journal.finish(3 + keep)
+            free(stage, runtime=rt)
+        actual = np.empty_like(taps)
+        rt.memcpy(actual.ctypes.data, owner.histories[0, 'k'].ptr, actual.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        expected = np.vstack([np.zeros_like(data[:1]), data[:3 + keep]])[-4:][::-1].T
+        np.testing.assert_array_equal(actual.view('u4'), expected.view('u4'))
+
+
 def test_static_block_convolution_uses_one_launch_and_preserves_history():
     try:
         ctypes.CDLL("libamdhip64.so")

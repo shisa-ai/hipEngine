@@ -269,7 +269,7 @@ class Inkling2TextSession:
         return _rms(w.dense("embed.weight", list(tokens)), c["rms_norm_eps"]) * w.dense("embed_norm.weight")
 
     @contextmanager
-    def provisional_block(self, tokens, *, capture=None):
+    def provisional_block(self, tokens, *, capture=None, boundaries=(), captured=None):
         """Stage a block and commit only the prefix selected by the verifier."""
         if self._undo is not None:
             raise RuntimeError("Inkling 2 already has a provisional block")
@@ -285,6 +285,19 @@ class Inkling2TextSession:
 
         with provisional_prefix(self.position, len(tokens), finish) as keep:
             self._undo = journal
+            verify = getattr(self.model, 'verify_with_taps', None)
+            if captured is not None:
+                if capture is not None:
+                    raise ValueError('Choose either a capture callback or selected boundaries')
+                if verify is not None:
+                    scores = verify(self, tokens, boundaries, captured)
+                    if scores is not None:
+                        yield scores, keep
+                        return
+
+                def capture(boundary, hidden):
+                    if boundary in boundaries:
+                        captured[boundary] = hidden
             yield self.step_block(tokens, capture=capture), keep
 
     def _traverse(self, h, capture, *, stage_experts=False):

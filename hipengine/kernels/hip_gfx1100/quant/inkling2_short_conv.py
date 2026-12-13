@@ -57,6 +57,22 @@ def launch_short_conv_block(history, x, taps, out, channels, width, scale, rows,
 
 
 @lru_cache(maxsize=2)
+def _commit_symbol(target_arch):
+    launch = _build(target_arch).hipengine_inkling2_short_conv_commit
+    launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    launch.restype = ctypes.c_int
+    return launch
+
+
+def launch_short_conv_commit(history, x, channels, width, rows, *, stream=None, target_arch=None):
+    """Advance a restored history with the accepted input rows, without recomputing outputs."""
+    status = _commit_symbol(target_arch)(history, x, channels, width, rows,
+                                         capture_stream() if stream is None else stream)
+    if status != HIP_SUCCESS:
+        raise HipError(status, 'Inkling 2 short convolution prefix commit failed')
+
+
+@lru_cache(maxsize=2)
 def _dynamic_symbol(target_arch):
     launch = _build(target_arch).hipengine_inkling2_short_conv_dynamic
     launch.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4 + [ctypes.c_float, ctypes.c_void_p]
@@ -118,5 +134,6 @@ def _serial_symbol(kind, target_arch):
 for _backend in ("hip_gfx1100", "hip_gfx1151"):
     register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "default"), launch_short_conv)
     register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "block"), launch_short_conv_block)
+    register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "commit"), launch_short_conv_commit)
     register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "projected_dynamic"), launch_short_conv_dynamic)
     register(KernelKey(_backend, "inkling2_short_conv", "inkling2_mixed", "residual"), launch_short_conv_residual)

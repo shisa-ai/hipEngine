@@ -182,6 +182,15 @@ extern "C" int hipengine_inkling2_short_conv_block(float* history, const float* 
     return hipGetLastError();
 }
 
+extern "C" int hipengine_inkling2_short_conv_commit(float* history, const float* input, int channels, int width,
+                                                   int rows, hipStream_t stream) {
+    if (!history || !input || channels <= 0 || width <= 0 || width > kMaxWidth || rows <= 0)
+        return hipErrorInvalidValue;
+    hipLaunchKernelGGL(short_conv_commit, dim3((channels - 1) / 128 + 1), dim3(128), 0, stream, history, input,
+                       channels, width, rows);
+    return hipGetLastError();
+}
+
 // A null `output` leaves the result in the input, which one row may do.
 extern "C" int hipengine_inkling2_short_conv_dynamic(float* history, const float* input, const float* fixed,
                                                      const float* dynamic, float* output, int heads, int dim,
