@@ -135,7 +135,7 @@ tokens. All three production runs agreed.
 - [ ] Keep draft attention and residual arithmetic resident.
 - [ ] Keep the recurrent head and vocabulary selection resident.
 - [ ] Accept and commit on device.
-- [ ] Evaluate adaptive depth against observed costs and acceptance.
+- [x] Evaluate adaptive depth against observed costs and acceptance. [Align packed prompt scoring with serial DSpark](../../worklog/entries/20261213T190024.663127Z-lhl-inkling2-mini-86c878.md). Reject adaptive depth: 14.527 and 14.370 seconds versus 10.531 and 10.465 for ordinary generation, with identical IDs.
 
 ## G. Improve prefill and concurrent throughput
 

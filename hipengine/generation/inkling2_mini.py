@@ -209,7 +209,8 @@ class Inkling2ReferenceGenerator:
             return len(generated) == request.max_tokens
         if session is not None:
             taps = frozenset(drafter.taps) if draft is not None else ()
-            resident_taps = (draft is not None and not packed and getattr(self.model, 'resident_decode', False)
+            # Verification starts after prefill. Both modes must sample the same first target row.
+            resident_taps = (draft is not None and getattr(self.model, 'resident_decode', False)
                              and getattr(self.model, 'resident_block', None))
 
             def advance(token, **options):

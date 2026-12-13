@@ -182,6 +182,30 @@ def test_serial_verification_drops_failed_suffix_and_only_commits_target_tokens(
     assert baseline.generated_token_ids == output.generated_token_ids
 
 
+@pytest.mark.parametrize('packed', [False, True])
+def test_verification_mode_does_not_change_resident_prompt_or_first_token(packed):
+    seen = []
+
+    def prefill(session, tokens, taps, captured, *, logits):
+        assert logits and taps == {0}
+        captured[0] = np.array(tokens)
+        return np.array([0., 1., 0.], dtype=np.float32)
+
+    gen = Inkling2ReferenceGenerator.__new__(Inkling2ReferenceGenerator)
+    gen.packed_verification = packed
+    gen.prefill_block_width = 8
+    gen.model = SimpleNamespace(session=lambda _: SimpleNamespace(), resident_decode=True,
+                                resident_block=True, prefill_with_taps=prefill)
+    gen.max_sequence_length, gen.eos_token_id = 8, 2
+    gen.detokenize = str
+    draft = SimpleNamespace(append_block=lambda f: seen.extend(f[0]))
+    drafter = SimpleNamespace(taps=(0,), cfg={'block_size': 2}, session=lambda _: draft)
+    request = GenerationRequest(prompts=((0, 1, 0),), max_tokens=1, temperature=0, top_p=1, ignore_eos=False)
+    output, = gen._generate_batch(request, drafter=drafter)
+    assert output.generated_token_ids == (1,)
+    assert seen == [0, 1, 0]
+
+
 def test_packed_verifier_commits_matching_prefix_and_emits_replacement_once():
     target_tokens, draft_tokens, commits = [], [], []
 
