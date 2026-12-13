@@ -117,7 +117,7 @@ tokens. All three production runs agreed.
 - [x] Fuse attention preparation, convolution and KV updates. [Committed decode](../../worklog/entries/20261213T154202.277102Z-lhl-inkling2-mini-0434fd.md) improved W7900 throughput in all 18 pairs with identical IDs. Provisional rows retain separate rollback-aware operations.
 - [x] Fuse output projection and downstream preparation. [Q8_0 projection and static convolution](../../worklog/entries/20261213T162635.251975Z-lhl-inkling2-mini-bf4768.md) improved all 18 W7900 pairs with identical IDs. The residual reduction still needs the whole row.
 - [x] Evaluate persistent kernel groups. Keep the current NVFP4 decode gate/up kernel. [Persistent groups](../../benchmarks/EXPERIMENTS.md) reused the activation across output columns but reduced median paired throughput by 3.424% on the W7900.
-- [ ] Evaluate device-driven execution schedules.
+- [x] Evaluate device-driven execution schedules. Keep device routing and grouped scheduling for eligible prompt blocks. On epyc’s W7900 at `e09fa78d0`, `schedule_ab.py MODEL` used production `stream_detailed` on UD-Q4_K_M, eight greedy outputs, three warmed pairs per order. Against the host-routed fallback, median first-token latency fell 30.22–32.59% at 192 tokens, 44.69–45.60% at 575 and 43.04–43.06% at 2,057. All IDs matched. These gains include avoiding host staging. The device built 48, 48 and 96 schedules respectively. Neither arm used device scheduling at 191 tokens, where both took over 500 ms versus under 200 ms at 192 with device scheduling. Investigate the threshold in phase G.
 - [ ] Fuse vocabulary projection and token selection.
 
 ## E. Commit provisional state
