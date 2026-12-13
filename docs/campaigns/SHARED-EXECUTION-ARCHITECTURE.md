@@ -55,7 +55,7 @@ work and synchronization, not just launch overhead or guaranteed savings.
 
 | Work | Existing implementation and consumers | Boundary |
 | --- | --- | --- |
-| Dense rows | `quant/gguf_k_gemv.py` registers the Q8_0 four-row tile used by Inkling target, DSpark and `runtime/hy4_weights.py`. `linear/narrow_f32_gemm.py:small_rows` accepts 1–4 or 8 rows for supported shapes. | Resolve by geometry and registry key. Retain the general projection for other widths. |
+| Dense rows | `quant/gguf_k_gemv.py` registers the Q8_0 four-row tile used by Inkling target, DSpark and `runtime/hy4_weights.py`. `linear/narrow_f32_gemm.py:small_rows` accepts 1–8 rows for supported shapes. | Resolve by geometry and registry key. Retain the general projection for other widths. |
 | Routing | Inkling uses `laguna_sigmoid_correction_topk_f32` and `gguf_nvfp4_selected_wmma.py:launch_route_schedule`. Hy4's `_expert_pair_map` retains original route indices and uses −1 for an unmatched partner. | Use the host pairing rule as an oracle, not as a device-to-host synchronization point. Keep each family's scale and mixing order. |
 | Capture | Qwen GGUF NextN and PARO verification use `speculative/graph_stage.py:SpecGraphStageCache`. Inkling ordinary graphs name live session storage. | Reuse provider stage bindings for speculative work. Ordinary graph lifetime follows the session, not a speculative cache eviction policy. |
 | Commit | `generation/qwen35_gguf_mtp2.py` uses `SpecCycleTransaction` and `SpeculativeStateJournal`. Inkling `provisional_block` already owns an undo operation. | Share cycle accounting. Keep convolution and rolling-cache restore in the family; do not journal a mutation twice. |
@@ -113,7 +113,7 @@ for request latency.
 
 ## E. Commit provisional state
 
-- [ ] Extend existing speculative transaction ownership.
+- [x] Extend existing speculative transaction ownership. [Shared prefix decisions](../../worklog/entries/20261213T144208.054754Z-lhl-inkling2-mini-92a744.md) give the packed target one absolute rollback boundary. Inkling still owns its physical undo records. GGUF DSpark remains serial.
 - [ ] Stage provisional KV without full-cache copies.
 - [ ] Commit or restore exact convolution history.
 - [ ] Track position and acceptance on device.

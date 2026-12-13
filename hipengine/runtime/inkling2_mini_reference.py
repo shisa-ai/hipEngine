@@ -16,6 +16,7 @@ from hipengine.kernels.cpu_reference.inkling2_mini import _sigmoid, routed_feed_
 from hipengine.loading.inkling2_mini import Inkling2TextWeights
 from hipengine.models.inkling2_mini import Inkling2Visit, Inkling2VisitPlan
 from hipengine.runtime.inkling2_undo import Inkling2UndoJournal
+from hipengine.speculative.transaction import provisional_prefix
 
 
 def _rms(x, eps=1e-6):
@@ -273,28 +274,18 @@ class Inkling2TextSession:
         if self._undo is not None:
             raise RuntimeError("Inkling 2 already has a provisional block")
         tokens = tuple(tokens)
-        start = self.position
-        retained = 0
-        journal = self._undo = Inkling2UndoJournal()
+        journal = Inkling2UndoJournal()
 
-        def keep(count):
-            nonlocal retained
-            if not isinstance(count, int) or not 0 <= count <= len(tokens):
-                raise ValueError("invalid Inkling 2 accepted block prefix")
-            retained = count
-
-        try:
-            scores = self.step_block(tokens, capture=capture)
-            yield scores, keep
-        except BaseException:
-            retained = 0
-            raise
-        finally:
+        def finish(first_rejected):
             try:
-                journal.finish(start + retained)
+                journal.finish(first_rejected)
             finally:
                 self._undo = None
-                self.position = start + retained
+                self.position = first_rejected
+
+        with provisional_prefix(self.position, len(tokens), finish) as keep:
+            self._undo = journal
+            yield self.step_block(tokens, capture=capture), keep
 
     def _traverse(self, h, capture, *, stage_experts=False):
         blocks = []

@@ -328,7 +328,7 @@ def test_capture_points_are_not_visit_exit_states():
     assert not np.allclose(seen[len(visits)], raw_final)
 
 
-@pytest.mark.parametrize("keep", [0, 1, 3])
+@pytest.mark.parametrize("keep", [0, 1, 3, 5])
 def test_provisional_block_rolls_back_rejected_suffix_across_multiple_wraps(keep):
     model = Inkling2TextReference(_config(), TinyWeights())
     serial, packed = model.session(10), model.session(10)
