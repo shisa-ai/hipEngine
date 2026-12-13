@@ -115,7 +115,7 @@ for request latency.
 
 - [x] Extend existing speculative transaction ownership. [Shared prefix decisions](../../worklog/entries/20261213T144208.054754Z-lhl-inkling2-mini-92a744.md) give the packed target one absolute rollback boundary. Inkling still owns its physical undo records. GGUF DSpark remains serial.
 - [x] [Stage provisional KV](../../worklog/entries/20261213T144931.983942Z-lhl-inkling2-mini-94cf40.md) without full-cache copies. Save only overwritten live slots. Repeated slots and chunked reductions keep serial undo.
-- [ ] Commit or restore exact convolution history.
+- [x] [Commit or restore exact convolution history](../../worklog/entries/20261213T145728.537716Z-lhl-inkling2-mini-93b5dd.md). Provisional K/V blocks now snapshot each history once and replay accepted rows only on partial rollback. In-place static convolution retains its per-row undo.
 - [ ] Track position and acceptance on device.
 - [ ] Test rejection, partial acceptance, wrap and cancellation.
 

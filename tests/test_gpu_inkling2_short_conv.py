@@ -90,6 +90,56 @@ def test_kv_block_convolution_matches_scalar_across_chunks(dynamic):
         np.testing.assert_array_equal(np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32))
 
 
+@pytest.mark.parametrize('dynamic', [False, True])
+@pytest.mark.parametrize('keep', [0, 1, 3, 5, 7])
+def test_provisional_kv_convolution_preserves_accepted_history(dynamic, keep):
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError as exc:
+        pytest.skip(f'HIP unavailable: {exc}')
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.backends import resolve_backend
+    from hipengine.kernels.hip_gfx1100.quant import inkling2_short_conv as conv
+    from hipengine.runtime.inkling2_undo import Inkling2UndoJournal
+
+    if resolve_backend('auto', execution_device=True) != 'hip_gfx1100':
+        pytest.skip('test requires gfx1100')
+    rng = np.random.default_rng(66)
+    inputs = [rng.standard_normal((15, 137), dtype=np.float32) for _ in range(2)]
+    taps = [rng.standard_normal(((15,) if dynamic else ()) + (137, 3), dtype=np.float32)[..., ::-1]
+            for _ in range(2)]
+    options = dict(runtime=get_hip_runtime(), launch=conv.launch_short_conv, channels=137, width=3)
+    calls = []
+
+    def block(*args, **kwargs):
+        calls.append(args[-1])
+        conv.launch_short_conv_block(*args, **kwargs)
+
+    def run(owner, i, j, position, undo=None):
+        return owner.step_kv(0, *(x[i:j] for x in inputs), *(t[i:j] if dynamic else t for t in taps),
+                             dynamic=dynamic, position=position, undo=undo)
+
+    with (closing(Inkling2DeviceConvolution(**options)) as serial,
+          closing(Inkling2DeviceConvolution(**options, launch_block=block)) as batch):
+        for owner in (serial, batch):
+            run(owner, 0, 4, 0)
+        calls.clear()
+        expected = run(serial, 4, 11, 4, journal := Inkling2UndoJournal())
+        journal.finish(4 + keep)
+        journal = Inkling2UndoJournal()
+        try:
+            actual = run(batch, 4, 11, 4, journal)
+            assert calls == [7, 7]
+            np.testing.assert_array_equal(np.asarray(actual).view('u4'), np.asarray(expected).view('u4'))
+            for x in (*inputs, *taps):
+                if x.ndim == 3 or x.shape[0] == 15:
+                    x[4:11] = np.nan
+        finally:
+            journal.finish(4 + keep)
+        want, got = (run(owner, 11, 15, 4 + keep) for owner in (serial, batch))
+        np.testing.assert_array_equal(np.asarray(got).view('u4'), np.asarray(want).view('u4'))
+
+
 @pytest.mark.parametrize("heads,dim,width", [(1, 33, 1), (3, 67, 3), (8, 128, 4)])
 def test_projected_dynamic_convolution_matches_expanded_taps(heads, dim, width):
     try:

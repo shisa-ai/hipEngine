@@ -122,8 +122,8 @@ class Inkling2DeviceConvolution:
         if k.ndim == 2:
             if k.shape != v.shape or not len(k):
                 raise ValueError("Inkling 2 K/V convolution block shapes differ or are empty")
-            if undo is None and self.launch_block is not None:
-                return self._step_kv_block(visit, k, v, kt, vt, dynamic)
+            if self.launch_block is not None and (undo is None or len(k) > 1):
+                return self._step_kv_block(visit, k, v, kt, vt, dynamic, position=position, undo=undo)
             pair = [self.step_kv(visit, kr, vr, kt[i] if dynamic else kt, vt[i] if dynamic else vt,
                                  dynamic=dynamic, position=position + i, undo=undo)
                     for i, (kr, vr) in enumerate(zip(k, v, strict=True))]
@@ -143,7 +143,7 @@ class Inkling2DeviceConvolution:
             self.launch(vh.ptr, vptr, vptr + v.size * out.itemsize, self.out + kbytes, v.size, self.width, scale)
         return out[:k.size], out[k.size:]
 
-    def _step_kv_block(self, visit, k, v, kt, vt, dynamic):
+    def _step_kv_block(self, visit, k, v, kt, vt, dynamic, *, position=0, undo=None):
         rows, channels = k.shape
         tap_shape = ((rows,) if dynamic else ()) + (channels, self.width)
         if kt.shape != tap_shape or vt.shape != tap_shape:
@@ -151,6 +151,20 @@ class Inkling2DeviceConvolution:
         kh = self._history(visit, "k", (channels,), kt[0] if dynamic else kt)
         vh = self._history(visit, "v", (channels,), vt[0] if dynamic else vt)
         active = np.concatenate((k.ravel(), kt.ravel(), v.ravel(), vt.ravel()), dtype=np.float32)
+        if undo is not None:
+            saved = [(h.ptr, undo.snapshot(self.rt, h.ptr, h.nbytes)) for h in (kh, vh)]
+            # The packed input owns its data even after the caller reuses the source rows.
+            keys, key_taps, values, value_taps = np.split(active, (k.size, k.size + kt.size, k.size + kt.size + v.size))
+
+            def restore(keep):
+                for ptr, snapshot in saved:
+                    self.rt.memcpy(ptr, snapshot.ptr, snapshot.nbytes, HipMemcpyKind.DEVICE_TO_DEVICE)
+                if keep:
+                    taps = [a.reshape(tap_shape) for a in (key_taps, value_taps)]
+                    self._step_kv_block(visit, keys.reshape(rows, channels)[:keep], values.reshape(rows, channels)[:keep],
+                                        *(a[:keep] if dynamic else a for a in taps), dynamic)
+
+            undo.block(position, rows, restore)
         result = np.empty((2, rows, channels), dtype=np.float32)
         need = active.nbytes + result.nbytes
         scratch = self._reserve_block_scratch(need)
