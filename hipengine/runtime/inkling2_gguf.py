@@ -420,13 +420,14 @@ class Inkling2GGUFText(Inkling2TextReference):
                 rt.stream_end_capture(state["stream"])
             except Exception:
                 pass
-            attention.capture_headers = None
             self._discard_capture(state, session)
             raise
+        finally:
+            # Replay owns the recorded pointers. Eager blocks need fresh position headers.
+            attention.capture_headers = None
         set_capture_stream(None)
         graph = rt.stream_end_capture(state["stream"])
         if not graph:
-            attention.capture_headers = None
             self._discard_capture(state, session)
             raise RuntimeError("decode graph capture returned no graph")
         self._graph_submission(state, graph)

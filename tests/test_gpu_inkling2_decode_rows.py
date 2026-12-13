@@ -65,6 +65,70 @@ def test_experts_match_independent_rows_at_each_overlap(monkeypatch, profile):
                 np.testing.assert_array_equal(np.stack(actual).view(np.uint32), np.stack(expected).view(np.uint32))
 
 
+def test_provisional_target_continues_from_only_the_accepted_prefix():
+    """Changing the rejected suffix must not change the next logits at the same projection width."""
+    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+                     max_sequence_length=4096, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        text = llm._get_text_generator().model
+        width = text.config['sliding_window_size']
+        prompt = llm.tokenize(PROMPTS[0])
+        proposed = tuple(llm.tokenize(PROMPTS[3])[:5])
+        continuation = llm.tokenize(PROMPTS[1])[:3]
+        assert len(proposed) == 5 and len(continuation) == 3
+        start = 2 * width - 2
+        assert start + 4 * len(continuation) + 3 + len(proposed) <= 4096
+        with (closing(text.session(4096)) as live, closing(text.session(4096)) as control,
+              closing(text.session(4096)) as prefix):
+            for session in (live, control, prefix):
+                for offset in range(0, start, 512):
+                    count = min(512, start - offset)
+                    session.prefill_block((prompt * count)[:count], logits=False)
+            # Repeated rejection and cancellation must not leak any writes into the next trial.
+            for keep in (0, None, 3, 5):
+                before = control.position
+                if keep is None:
+                    with pytest.raises(GeneratorExit):
+                        with live.provisional_block(proposed) as (_, accept):
+                            accept(2)
+                            raise GeneratorExit
+                else:
+                    with live.provisional_block(proposed) as (_, accept):
+                        accept(keep)
+                    if keep:
+                        # Hold the projection width fixed: shorter tiles can round differently.
+                        alternate = proposed[:keep] + tuple((t + 1) % text.config['vocab_size'] for t in proposed[keep:])
+                        with control.provisional_block(alternate) as (_, commit):
+                            commit(keep)
+                        prefix.step_block(proposed[:keep])
+                assert live.position == control.position == prefix.position == before + (keep or 0)
+                assert live.attention.positions == control.attention.positions == prefix.attention.positions
+                assert live._undo is None
+                for token in continuation:
+                    actual, expected, independent = (s.step(token) for s in (live, control, prefix))
+                    np.testing.assert_array_equal(actual.view('u4'), expected.view('u4'))
+                    np.testing.assert_allclose(actual, independent, atol=1e-4, rtol=1e-5)
+                    assert actual.argmax() == independent.argmax()
+
+
+def test_eager_block_after_graph_replay_uses_current_position():
+    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+                     max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        text = llm._get_text_generator().model
+        if not text.decode_graph or not text.resident_decode:
+            pytest.skip('requires resident graph replay')
+        prompt = llm.tokenize(PROMPTS[0])
+        block = llm.tokenize(PROMPTS[1])[:3]
+        with closing(text.session(256)) as live, closing(text.session(256)) as control:
+            for session in (live, control):
+                session.prefill_block(prompt, logits=False)
+                session.step(prompt[0])
+                session.step(prompt[1])
+                assert id(session) in text._graphs
+            text.release_session(control)
+            np.testing.assert_array_equal(live.step_block(block), control.step_block(block))
+            np.testing.assert_array_equal(live.step(prompt[2]), control.step(prompt[2]))
+
+
 def test_neighbor_prefill_grows_scratch_between_graph_steps():
     model = _skip_unless_runnable()
     with closing(LLM(model=model, backend='hip_gfx1100', execution_profile='production', max_sequence_length=256,
@@ -77,6 +141,7 @@ def test_neighbor_prefill_grows_scratch_between_graph_steps():
             token = int(live.prefill_block(prompt).argmax())
             first = live.step(token)
             old = text._graphs[id(live)]
+            assert live.attention.capture_headers is None
             with closing(text.session(256)) as neighbor:
                 neighbor.prefill_block((prompt * 128)[:128])
             assert text.projection.scratch_generation > old['scratch_generation']

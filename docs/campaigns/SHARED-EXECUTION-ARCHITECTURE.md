@@ -117,7 +117,7 @@ for request latency.
 - [x] [Stage provisional KV](../../worklog/entries/20261213T144931.983942Z-lhl-inkling2-mini-94cf40.md) without full-cache copies. Save only overwritten live slots. Repeated slots and chunked reductions keep serial undo.
 - [x] [Commit or restore exact convolution history](../../worklog/entries/20261213T145728.537716Z-lhl-inkling2-mini-93b5dd.md). Provisional K/V blocks now snapshot each history once and replay accepted rows only on partial rollback. In-place static convolution retains its per-row undo.
 - [ ] Track position and acceptance on device.
-- [ ] Test rejection, partial acceptance, wrap and cancellation.
+- [x] [Test rejection, partial acceptance, wrap and cancellation](../../worklog/entries/20261213T150816.724042Z-lhl-inkling2-mini-350cc6.md). Changing the rejected suffix at fixed width preserved continuation logits. Eager blocks now use fresh position headers after graph replay.
 
 ## F. Keep DSpark on device
 
