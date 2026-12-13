@@ -43,9 +43,10 @@ _WIDE_DENSE_MIN_ROWS = {"dense_wide64x128_f32_f32_out": 64, "dense_wide64x128_re
 _WIDE_DENSE_NARROW_MIN_ROWS = {"dense_wide64x128_f32_f32_out": 384, "dense_wide64x128_residual_f32_f32_out": 512,
                                "dense_wide64x128_residual_w_f32_f32_out": 512}
 _WIDE_DENSE_WIDE_OUTPUTS = 1024
-# The grouped WMMA expert projection runs from this many token rows. Below it the FP32 tiles are
-# as fast or faster: a block of 192 rows puts about twelve routes on each of 128 experts.
+# Host grouping has a higher crossover. Resident blocks avoid staging and use the grouped
+# projection as soon as the dedicated one-to-eight-row kernels stop handling the request.
 _WMMA_MIN_ROWS = 192
+_DEVICE_WMMA_MIN_ROWS = 9
 _WMMA_GROUP_ROWS = 64
 # The rows from which a prompt block's F32 projection of few outputs takes the narrow FP32 kernel, by
 # outputs; below them a row at a time takes the matrix-vector product. W7900, rocBLAS then the kernel,
@@ -1476,7 +1477,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
 
     def block_device_routes_supported(self, visit, rows):
         """True when a prompt block can select its routes and build its schedule on the device."""
-        return (self._wmma is not None and rows >= _WMMA_MIN_ROWS and self.device_routes_enabled()
+        return (self._wmma is not None and rows >= _DEVICE_WMMA_MIN_ROWS and self.device_routes_enabled()
                 and self.device_routes_supported(visit) and self._wmma_banks(visit))
 
     def project_experts_block_device_routes(self, visit, *, rows, router, hidden_ptr, out_ptr, transform_output=None):
@@ -1495,7 +1496,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             ge, gm, gn = gate.weight.shape
             de, dm, dn = down.weight.shape
             gate_q, down_q = Q(gate.weight.ggml_type), Q(down.weight.ggml_type)
-            if (self._wmma is None or rows < _WMMA_MIN_ROWS or not (gm == 2 * dn and dm == gn and de == ge)
+            if (self._wmma is None or rows < _DEVICE_WMMA_MIN_ROWS or not (gm == 2 * dn and dm == gn and de == ge)
                     or gn % 64 or dn % 64 or gm % 32 or dm % 32
                     or gate_q not in self._wmma_by_quant or down_q not in self._wmma_by_quant):
                 raise ValueError("Inkling GGUF device-routed expert blocks need the grouped WMMA projection "

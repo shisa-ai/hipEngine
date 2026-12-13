@@ -308,6 +308,7 @@ def register_inkling2_gguf_profiles():
     resident_evidence = "worklog/entries/20261124T093241.447865Z-lhl-inkling2-mini-4b3cf8.md"
     wave_evidence = "worklog/entries/20261125T112427.985223Z-lhl-inkling2-mini-207009.md"
     wmma_evidence = "worklog/entries/20261125T030054.604272Z-lhl-inkling2-mini-1863be.md"
+    schedule_evidence = 'worklog/entries/20261213T171458.018080Z-lhl-inkling2-mini-5ad2b6.md'
     production_evidence = "worklog/entries/20261125T144054.580076Z-lhl-inkling2-mini-6a7d16.md"
     situ_evidence = "worklog/entries/20261204T071027.162952Z-lhl-inkling2-mini-432454.md"
     window_evidence = "worklog/entries/20261213T131125.892130Z-lhl-inkling2-mini-fb4be6.md"
@@ -333,6 +334,9 @@ def register_inkling2_gguf_profiles():
          DOWN_MIX_VARIANT),
         ("moe_linear", "two_to_four_decode_rows_top8_nvfp4_split_down_n1152_m2304", strict, counted_split_q8,
          counted_split_q8_evidence, strict),
+        *(("moe_linear", f"resident_block_9_to_191_rows_top8_{bank}", fallback, wmma, schedule_evidence, wmma)
+          for bank, fallback in (("nvfp4_gate_n2304_m2304", tile_shared), ("nvfp4_split_down_n1152_m2304", tile),
+                                 ("q5_k_gate_n2304_m2304", tile_shared), ("q8_0_split_down_n1152_m2304", tile))),
         ("moe_linear", "prompt_block_ge_192_rows_top8_nvfp4_gate_n2304_m2304", tile_shared, wmma, wmma_evidence, wmma),
         ("moe_linear", "prompt_block_ge_192_rows_top8_nvfp4_split_down_n1152_m2304", tile, wmma, wmma_evidence, wmma),
         ("moe_linear", "prompt_block_ge_192_rows_top8_q5_k_gate_n2304_m2304", tile_shared, wmma, mixed_evidence, wmma),
@@ -373,7 +377,7 @@ def register_inkling2_gguf_profiles():
             evidence_artifact = situ_evidence
         elif production == DOWN_MIX_VARIANT:
             evidence_artifact = "worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md"
-        elif reduced_evidence in (window_evidence, decode_kv_evidence, post_evidence):
+        elif reduced_evidence in (window_evidence, decode_kv_evidence, post_evidence, schedule_evidence):
             evidence_artifact = reduced_evidence
         return VariantSelection(layer, name, production, exact, evidence_artifact, registry_quant=registry_quant)
 

@@ -78,7 +78,12 @@ def test_short_prompt_device_route_boundary(route_environment, monkeypatch):
         owner = llm._get_text_generator().model.projection
         route = owner.device_routes
         tiled = owner._shared_tiled_launches[Q.NVFP4]
-        seen, grouped = [], []
+        schedule = owner._device_schedule
+        seen, grouped, scheduled = [], [], []
+
+        def observe_schedule(routes):
+            scheduled.append(routes['routes'] // routes['top_k'])
+            return schedule(routes)
 
         def observe_tiles(*args, **kwargs):
             grouped.append(args[6] // kwargs['routes_per_input'])
@@ -90,15 +95,17 @@ def test_short_prompt_device_route_boundary(route_environment, monkeypatch):
 
         monkeypatch.setattr(owner, 'device_routes', observe)
         monkeypatch.setitem(owner._shared_tiled_launches, Q.NVFP4, observe_tiles)
-        for width in range(1, 10):
+        monkeypatch.setattr(owner, '_device_schedule', observe_schedule)
+        for width in (*range(1, 10), 16):
             seen.clear()
             grouped.clear()
-            prompt = llm.tokenize(PROMPT)[:width]
+            scheduled.clear()
+            prompt = (llm.tokenize(PROMPT) * 2)[:width]
             assert len(prompt) == width
             llm.generate(prompt, SamplingParams(temperature=0, max_tokens=1))
-            assert (width in seen) == (width <= 8)
-            if width <= 8:
-                assert (width in grouped) == (width > 1)
+            assert width in seen
+            assert (width in grouped) == (1 < width <= 8)
+            assert (width in scheduled) == (width >= 9)
 
 
 def test_omitted_profile_runs_the_production_plan(route_environment):

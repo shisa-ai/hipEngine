@@ -1,13 +1,11 @@
 """A prompt block of the resident Inkling GGUF traversal selects its routes on the device.
 
-With the fast profile, the resident traversal and device routes, a block of 192 or more rows has
+With the fast profile, the resident traversal and device routes, a block of nine or more rows has
 its router logits projected on the device, its routes selected there and its grouped schedule built
 there, so its expert stage downloads nothing and uploads nothing. Its mix scales are the host
 router's, a row's routes in expert order, and the rows it writes are bitwise those of the
-host-routed block given the same routes and scales. Only visits whose experts are raw NVFP4 take
-it; a mixed-quantization file keeps other layouts in some layers. The model is a multi-gigabyte
-local file, so this test runs only when ``HIPENGINE_INKLING2_MINI_GGUF`` points at it and a HIP
-runtime loads.
+host-routed grouped block given the same routes and scales. Eligible mixed banks also use it.
+This test requires a HIP runtime and ``HIPENGINE_INKLING2_MINI_GGUF`` pointing to the model.
 """
 
 from __future__ import annotations
@@ -103,14 +101,16 @@ def test_prompt_block_routes_on_the_device_like_the_host(monkeypatch):
         projection = text.projection
         visit = text.plan.visits[0]
         assert projection._wmma_banks(visit)
-        assert projection.block_device_routes_supported(visit, 192)
-        assert not projection.block_device_routes_supported(visit, 191)
+        assert not projection.block_device_routes_supported(visit, 8)
+        for count in (9, 47, 191, 192):
+            assert projection.block_device_routes_supported(visit, count)
         # Every layer of this file is read by the grouped kernel: NVFP4, and in the last four layers
         # Q5_K gate/up with Q8_0 down.
         assert not [item for item in text.plan.visits if not projection._wmma_banks(item)]
         mixed = [item for item in text.plan.visits
                  if Q(text.mapping.layers[item.weight_layer].gate_up.weight.ggml_type) is Q.Q5_K]
         assert mixed and Q(text.mapping.layers[mixed[0].weight_layer].down.weight.ggml_type) is Q.Q8_0
+        assert projection.block_device_routes_supported(mixed[0], 9)
         assert projection.block_device_routes_supported(mixed[0], 192)
 
         width = text.mapping.layers[0].gate_up.weight.shape[2]
@@ -162,8 +162,7 @@ def test_prompt_block_routes_on_the_device_like_the_host(monkeypatch):
             rt.free(hidden_buffer)
             rt.free(result_buffer)
 
-        # Through the public route a long prompt reaches the device-routed block once per visit of
-        # every full block whose experts are raw NVFP4, and never for the other visits or the tail.
+        # Count each eligible visit, including a partial final block.
         calls = []
 
         def counted(item, **kwargs):
@@ -177,16 +176,16 @@ def test_prompt_block_routes_on_the_device_like_the_host(monkeypatch):
         finally:
             projection.project_experts_block_device_routes = real_block
         wmma_visits = [item.weight_layer for item in text.plan.visits if projection._wmma_banks(item)]
-        # Every block of at least 192 rows: the full ones of the profile's width, and the tail when
+        # Every block of at least nine rows: the full ones of the profile's width, and the tail when
         # it is wide enough.
         from hipengine.generation.inkling2_gguf import Inkling2GGUFGenerator
 
         tokens, width = len(llm.tokenize(PROMPT)), Inkling2GGUFGenerator.fast_prefill_block_width
         assert width > 192
         tail = tokens % width
-        sizes = ({width} if tokens >= width else set()) | ({tail} if tail >= 192 else set())
+        sizes = ({width} if tokens >= width else set()) | ({tail} if tail >= 9 else set())
         assert calls and {count for _, count in calls} == sizes
-        assert len(calls) == len(wmma_visits) * (tokens // width + (tail >= 192))
+        assert len(calls) == len(wmma_visits) * (tokens // width + (tail >= 9))
         assert sorted(layer for layer, _ in calls) == sorted(wmma_visits * (len(calls) // len(wmma_visits)))
         assert out.telemetry.diagnostics["execution_path"] == "inkling2_gguf_packed_hip"
         # The same prompt with host-routed blocks gives the same greedy tokens.

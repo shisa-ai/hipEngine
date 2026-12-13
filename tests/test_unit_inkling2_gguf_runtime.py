@@ -203,6 +203,11 @@ def test_inkling_gguf_production_plan_names_the_gated_route_and_keeps_f32_expert
     window = (experts, 'short_block_top8_nvfp4_shared_gate_n2304_m2304')
     assert shipped[window]['selected_variant'] == 'selected_tile4_shared_input_f32_f32_out'
     assert shipped[window]['strict_fallback_variant'] == exact[window]['selected_variant']
+    for bank in ('nvfp4_gate_n2304_m2304', 'nvfp4_split_down_n1152_m2304',
+                 'q5_k_gate_n2304_m2304', 'q8_0_split_down_n1152_m2304'):
+        scope = (experts, f'resident_block_9_to_191_rows_top8_{bank}')
+        assert shipped[scope]['selected_variant'] == reduced[scope]['selected_variant'] == 'selected_wmma_f16_parts_f32_out'
+        assert shipped[scope]['strict_fallback_variant'] == exact[scope]['selected_variant']
     # The eager decode attention stays the ordered split; the resident single-token visit names its own.
     assert shipped[(attention, "decode_live_ge_513")]["selected_variant"] == "split"
     post = ('linear', 'resident_decode_q8_0_post_conv')
