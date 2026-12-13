@@ -38,7 +38,7 @@ class Hy4GGUFGenerator:
         self._lock = RLock()
         self._owner = None
         self._closed = False
-        self._dense_single = False
+        self._single_plane_panels = False
         self._template = None
         if self.tokenizer.chat_template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -80,12 +80,15 @@ class Hy4GGUFGenerator:
                     self.engram = owner.enter_context(EngramRowReader(path, tensor, self.model.config.engram))
                     self.weights = Hy4Weights(self.model, self.backend)
                     owner.callback(self.weights.close)
-                    if self._dense_single:
+                    if self._single_plane_panels:
                         from hipengine.kernels.registry import resolve
 
                         self.weights._dense_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_PANEL)
                         self.weights._dense_panel_planes = 1
+                        self.weights._head_panel_gemm = resolve(
+                            backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_HEAD)
+                        self.weights._head_panel_planes = 1
                     self._owner = owner.pop_all()
             self.max_sequence_length = capacity
             return capacity
@@ -225,10 +228,12 @@ register_text_generator(model="hy4_gguf", backend="hip_gfx1151", quant="gguf_q4_
 
 _STRICT_PANEL = 'dense_panel_i8_wmma_prefill_f32_f32'
 _SINGLE_PANEL = 'dense_panel_single_i8_wmma_prefill_f32_f32'
+_STRICT_HEAD = 'head_panel_i8_wmma_prefill_f32_f32'
+_SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
 
 
 def _bind_single_panel(generator, resolution):
-    generator._dense_single = True
+    generator._single_plane_panels = True
 
 
 def register_hy4_profiles():
@@ -246,6 +251,8 @@ def register_hy4_profiles():
         fast = profile is ExecutionProfile.FAST
         selection = VariantSelection('linear', 'dense_panel_prefill', _SINGLE_PANEL if fast else _STRICT_PANEL,
                                      _STRICT_PANEL if fast else None, registry_quant='gguf_q8_0')
+        head = VariantSelection('linear', 'head_panel_prefill', _SINGLE_HEAD if fast else _STRICT_HEAD,
+                                _STRICT_HEAD if fast else None, registry_quant='gguf_q8_0')
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(selection,), kv_policy='latent_fp32', graph_policy='eager',
+            selections=(selection, head), kv_policy='latent_fp32', graph_policy='eager',
             factory=make_hy4_gfx1151, binder=_bind_single_panel if fast else None))

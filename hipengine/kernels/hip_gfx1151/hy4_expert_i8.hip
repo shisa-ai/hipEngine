@@ -346,11 +346,11 @@ int gemm_entry(const int8_t* planes, const float* da, const float* xsum, const u
                const int32_t* tile_expert, const int32_t* tile_row0, const int32_t* tile_cnt, const int32_t* out_row,
                float* out, int rows, int n, int k, int tiles, int planes_n, hipStream_t stream) {
   if (!planes || !da || !qweight || !tile_expert || !tile_row0 || !tile_cnt || !out || rows <= 0 || n <= 0 ||
-      k <= 0 || (k & 63) || tiles <= 0 || (tiles & 1) || (planes_n != 2 && planes_n != 3 && !(Q8 && Panel && !PerHead && planes_n == 1)) ||
+      k <= 0 || (k & 63) || tiles <= 0 || (tiles & 1) || (planes_n != 2 && planes_n != 3 && !(Q8 && Panel && planes_n == 1)) ||
       (!Q8 && !xsum) || (Panel && (n & 15))) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  if constexpr (Q8 && Panel && !PerHead) {
+  if constexpr (Q8 && Panel) {
     if (planes_n == 1) {
       return launch_gemm<1, Q8, Panel, PerHead>(planes, da, nullptr, qweight, tile_expert, tile_row0,
                                                 tile_cnt, out_row, out, rows, n, k, tiles, stream);

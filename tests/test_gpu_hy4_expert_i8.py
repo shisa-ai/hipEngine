@@ -327,8 +327,9 @@ def test_gpu_hy4_shared_scale_dense_projection(k):
             free(allocation, runtime=rt)
 
 
+@pytest.mark.parametrize('tokens', [1, 7, 15, 16, 17, 31, 32, 33, 37, 512, 4096])
 @pytest.mark.parametrize("k,n", [(192, 48), (512, 16)])
-def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_reference(k, n):
+def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_reference(k, n, tokens):
     """Expert = head: token-major [tokens, heads, k] input, raw Q8_0 [heads][n][k] weights."""
     from hipengine.core.hip import get_hip_runtime
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
@@ -339,7 +340,7 @@ def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_refere
     from hipengine.runtime.hy4_expert_plan import TILE, expert_tile_plan
     from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
 
-    heads, tokens = 9, 37  # three tiles per head, the last partial; 27 tiles padded to 28
+    heads = 9 if tokens == 37 else 3
     rng = np.random.default_rng(20261126 + k)
     weights = rng.standard_normal((heads * n, k)).astype(np.float32)
     raw = _q8_0_pack(weights)
@@ -347,8 +348,9 @@ def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_refere
     src = rng.standard_normal((tokens, heads, k)).astype(np.float32)
     expected = np.stack([src[:, h].astype(np.float64) @ ref[h].T for h in range(heads)], axis=1)  # [tokens, heads, n]
     plan = expert_tile_plan(np.broadcast_to(np.arange(heads, dtype=np.int64), (tokens, heads)))
-    assert plan["tiles"] == 28 and plan["tile_cnt"].tolist()[:3] == [16, 16, 5]
-    col = (np.repeat(plan["tile_expert"][:27], TILE) * k).astype(np.int32)
+    if tokens == 37:
+        assert plan["tiles"] == 28 and plan["tile_cnt"].tolist()[:3] == [16, 16, 5]
+    col = (np.repeat(plan["tile_expert"], TILE) * k).astype(np.int32)
 
     runtime = get_hip_runtime()
     library = build_hy4_expert_i8()
@@ -382,6 +384,23 @@ def test_gpu_hy4_expert_i8_per_head_q8_projection_matches_the_dequantized_refere
         assert np.isfinite(got).all()
         rel = np.abs(got - expected.reshape(tokens * heads, n)).max() / scale
         assert rel <= 3e-6, rel
+
+        blocks = src.reshape(tokens, heads, -1, 32)
+        d = np.abs(blocks).max(axis=-1, keepdims=True) / np.float32(127)
+        inv = np.divide(1, d, out=np.zeros_like(d), where=d != 0)
+        quant = np.rint(blocks * inv).clip(-127, 127).astype(np.float64) * d
+        expected = np.stack([quant[:, h].reshape(tokens, k) @ ref[h].T for h in range(heads)], axis=1)
+        hy4_expert_stage_i8(sp, maps['row_src'], maps['rowmask'], planes_p, da, xs, rows, k, 1,
+                            col_map=cm, pitch=heads * k, runtime=runtime, library=library)
+        single = _upload(np.full(got.shape, np.nan, np.float32), runtime, allocations)
+        hy4_head_panel_q8_i8(planes_p, da, packed, maps['tile_expert'], maps['tile_row0'], maps['tile_cnt'],
+                             maps['row_route'], single, rows, n, k, tiles, 1, runtime=runtime, library=library)
+        result = _download(single, got.shape, np.float32, runtime)
+        assert np.isfinite(result).all()
+        delta = result - expected.reshape(got.shape)
+        error = np.linalg.norm(delta) / np.linalg.norm(expected)
+        print(tokens, k, 'relative L2', error, 'max abs', np.max(np.abs(delta)))
+        assert error <= 1e-5
     finally:
         from hipengine.core.memory import free
 

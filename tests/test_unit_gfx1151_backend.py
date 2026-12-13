@@ -348,6 +348,7 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "dense_panel_single_i8_wmma_prefill_f32_f32"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "dense_panel_i8_wmma_prefill_f32_f32"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_panel_i8_wmma_prefill_f32_f32"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "head_panel_single_i8_wmma_prefill_f32_f32"),
         KernelKey(
             "hip_gfx1151", "linear", "gguf_q8_0",
             "staged_f32_bm128_bn64_bk32",

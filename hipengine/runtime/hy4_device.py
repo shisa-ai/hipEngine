@@ -425,14 +425,16 @@ class Hy4DeviceSession:
             self._head_cm_uploaded = cm_key
         plan = base
         library = w._expert_i8_library
-        hy4_expert_stage_i8(src, buf["head_rs"], buf["head_rm"], buf["head_planes"], buf["head_da"], buf["head_xs"],
-                            plan["rows"], k, EXPERT_I8_PLANES, col_map=buf[cm_name], pitch=heads * k,
-                            runtime=runtime, library=library)
         packed = w._head_panels.get(ptr)
+        planes = EXPERT_I8_PLANES
         if packed is not None:
             gemm, ptr = w._head_panel_gemm, packed
+            planes = getattr(w, '_head_panel_planes', EXPERT_I8_PLANES)
+        hy4_expert_stage_i8(src, buf["head_rs"], buf["head_rm"], buf["head_planes"], buf["head_da"], buf["head_xs"],
+                            plan["rows"], k, planes, col_map=buf[cm_name], pitch=heads * k,
+                            runtime=runtime, library=library)
         gemm(buf["head_planes"], buf["head_da"], ptr, buf["head_te"], buf["head_tr"], buf["head_tc"], buf["head_rr"],
-             dst, plan["rows"], n, k, plan["tiles"], EXPERT_I8_PLANES, runtime=runtime, library=library)
+             dst, plan["rows"], n, k, plan["tiles"], planes, runtime=runtime, library=library)
         return True
 
     def _decode_launch(self, qtype, n):
