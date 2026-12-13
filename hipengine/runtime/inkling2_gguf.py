@@ -280,7 +280,7 @@ class Inkling2GGUFText(Inkling2TextReference):
             _, state = self._graphs.popitem()
             self._discard_capture(state, state['session'])
 
-    def _graph_step(self, session, h, *, boundaries=(), captured=None):
+    def _graph_step(self, session, h, *, boundaries=(), captured=None, resident_taps=None):
         # Graphs retain their session's KV pointers and counter. A neighbor's prefill
         # can replace shared projection scratch, invalidating previously captured addresses.
         state = self._graphs.get(id(session))
@@ -288,6 +288,9 @@ class Inkling2GGUFText(Inkling2TextReference):
             if (state.get('boundaries', ()) == boundaries and session.position + 1 <= self._graph_floor()
                     and state['next_position'] == session.position
                     and state['scratch_generation'] == self.projection.scratch_generation):
+                if resident_taps is not None:
+                    resident_taps.append(state['base'] + state['offsets']['taps'])
+                    captured = None
                 result = self._replay_graph(session, h, state, captured=captured)
                 state['next_position'] += 1
                 return result
@@ -783,20 +786,26 @@ class Inkling2GGUFText(Inkling2TextReference):
         hidden = session._output_hidden(rows[-1], [block[-1] for block in blocks])
         return self.cap_logits(self.project_logits(hidden))
 
-    def decode_with_taps(self, session, token, boundaries, captured):
+    def decode_with_taps(self, session, token, boundaries, captured, *, consume=None):
         """Advance a committed serial target row and collect the draft's features."""
         if session._undo is not None:
             raise RuntimeError('Resident draft capture requires a committed session')
         h = np.ascontiguousarray(session._embed_step(token, None)[None, :], dtype=np.float32)
+        resident = [] if consume is not None and len(boundaries) > 1 else None
         result = None
         if getattr(self, 'decode_graph', False):
-            result = self._graph_step(session, h, boundaries=tuple(sorted(boundaries)), captured=captured)
+            result = self._graph_step(session, h, boundaries=tuple(sorted(boundaries)), captured=captured,
+                                      resident_taps=resident)
         if result is None:
             result = self._resident_body(session, h, limit=None, recording=None, boundaries=boundaries, captured=captured)
         rows, blocks = result
         session.position += 1
         hidden = session._output_hidden(rows[0], [block[0] for block in blocks])
-        captured[len(self.plan.visits)] = hidden
+        if resident:
+            # Borrow only until the next replay or graph release. Eager capture uses host taps.
+            consume(resident[0], hidden)
+        else:
+            captured[len(self.plan.visits)] = hidden
         return self.cap_logits(self.project_logits(hidden))
 
     def _decode_hidden(self, session, token):

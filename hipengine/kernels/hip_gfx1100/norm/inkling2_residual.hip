@@ -85,6 +85,38 @@ __device__ __forceinline__ float inverse_root(float sum, int width, float eps) {
 
 }  // namespace
 
+// Three graph visit inputs plus the target's final normalized hidden row.
+// Produce three context rows and one recurrent row, each with its own gain.
+__global__ void inkling2_draft_mix(const float* taps, const float* last, const float* weights,
+                                   const float* gain, float* out, float eps) {
+    const int row = blockIdx.x;
+    float values[9], sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int i = j * kThreads + threadIdx.x;
+        float x = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) x += weights[4 * row + k] * taps[2304 * k + i];
+        x += weights[4 * row + 3] * last[i];
+        values[j] = x;
+        sum += x * x;
+    }
+    __shared__ float shared[8];
+    const float denom = sqrtf(block_sum(sum, shared) / 2304.0f + eps);
+    #pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int i = row * 2304 + j * kThreads + threadIdx.x;
+        out[i] = (values[j] / denom) * gain[i];
+    }
+}
+
+extern "C" int hipengine_inkling2_draft_mix(const float* taps, const float* last, const float* weights,
+                                           const float* gain, float* out, float eps, hipStream_t stream) {
+    if (!taps || !last || !weights || !gain || !out || !(eps > 0)) return hipErrorInvalidValue;
+    hipLaunchKernelGGL(inkling2_draft_mix, dim3(4), dim3(kThreads), 0, stream, taps, last, weights, gain, out, eps);
+    return hipGetLastError();
+}
+
 // out = x / sqrt(mean(x * x) + eps), one block per row. `out` may alias `x`.
 __global__ void inkling2_row_rms(const float* x, float* out, int rows, int width, float eps) {
     __shared__ float shared[8];

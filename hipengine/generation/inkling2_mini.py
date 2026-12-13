@@ -223,7 +223,12 @@ class Inkling2ReferenceGenerator:
                         captured[boundary] = hidden
 
                 if not options and resident_taps and hasattr(self.model, 'decode_with_taps'):
-                    result = self.model.decode_with_taps(session, token, taps, captured)
+                    if getattr(drafter, 'project_taps', None) is not None:
+                        result = self.model.decode_with_taps(session, token, taps, captured, consume=draft.append_resident)
+                        if not captured:
+                            return result
+                    else:
+                        result = self.model.decode_with_taps(session, token, taps, captured)
                 else:
                     result = session.step(token, capture=capture, **options)
                 draft.append(captured)

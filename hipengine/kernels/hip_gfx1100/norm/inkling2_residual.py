@@ -114,7 +114,15 @@ def launch_greedy(raw, scratch, vocab, cap, *, stream=None, target_arch=None):
            'guarded greedy selection')
 
 
+def launch_draft_mix(taps, last, weights, gain, out, eps, *, stream=None, target_arch=None):
+    """Mix four 2304-wide target rows and apply per-output RMS normalization and gain."""
+    _check(_build('draft_mix', target_arch, 5, 0, 1)(taps, last, weights, gain, out, eps,
+                                                     capture_stream() if stream is None else stream),
+           'draft feature mixing')
+
+
 for _backend in ("hip_gfx1100", "hip_gfx1151"):
+    register(KernelKey(_backend, 'inkling2_residual', 'inkling2_mixed', 'draft_mix_4x2304'), launch_draft_mix)
     register(KernelKey(_backend, 'inkling2_residual', 'inkling2_mixed', 'greedy'), launch_greedy)
     for _variant, _launch in (("row_rms", launch_row_rms), ("row_norm_mul", launch_row_norm_mul),
                               ("row_add", launch_row_add), ("residual_read", launch_residual_read),

@@ -130,8 +130,8 @@ tokens. All three production runs agreed.
 
 ## F. Keep DSpark on device
 
-- [ ] Consume resident target features.
-- [ ] Mix and normalize features on device.
+- [x] Consume resident target features. Serial DSpark borrows three visit rows during replay and uploads the final normalized row. Eager capture and prompt blocks retain the host path.
+- [x] Mix and normalize features on device. [Replay feature mixing](../../worklog/entries/20261213T191757.294135Z-lhl-inkling2-mini-793a29.md) reduced median time across 18 prompts from 12.431 to 12.308 seconds on W7900. All proposals and generated IDs matched.
 - [ ] Keep draft attention and residual arithmetic resident.
 - [ ] Keep the recurrent head and vocabulary selection resident.
 - [ ] Accept and commit on device.

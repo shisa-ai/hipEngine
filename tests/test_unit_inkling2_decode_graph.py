@@ -179,6 +179,17 @@ def test_draft_graph_replays_collect_fresh_visit_inputs_and_final_norm():
             np.testing.assert_array_equal(frame[key], np.full(4, value))
     assert model._graph_replays == 2
 
+    consume = Mock()
+    frame = {}
+    model.projection.download.reset_mock()
+    model.decode_with_taps(session, 7, {1, 3, 4}, frame, consume=consume)
+    assert not frame and session.position == 6
+    assert model.projection.download.call_count == 2  # h and stack only
+    consume.assert_called_once()
+    ptr, hidden = consume.call_args.args
+    assert ptr == state['base'] + 512
+    np.testing.assert_array_equal(hidden, np.full(4, 5))
+
 
 def test_ordinary_decode_drops_a_tapped_graph_even_for_the_same_session():
     model = _model()

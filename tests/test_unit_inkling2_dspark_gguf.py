@@ -27,6 +27,19 @@ def test_draft_q8_projection_uses_only_aligned_tiles(rows, outputs, expected):
     assert calls[-1] == 'scalar'
 
 
+@pytest.mark.parametrize('width,shape,available,expected', [
+    (2304, (4, 4), True, True), (2304, (4, 4), False, False), (2304, (3, 4), True, False),
+    (2304, (4, 5), True, False), (2048, (4, 4), True, False), (3072, (4, 4), True, False),
+])
+def test_draft_tap_projector_requires_supported_layout(width, shape, available, expected):
+    from hipengine.loading.inkling2_dspark_gguf_device import Inkling2DSparkDeviceProjections
+
+    owner = Inkling2DSparkDeviceProjections.__new__(Inkling2DSparkDeviceProjections)
+    owner._mix = object() if available else None
+    owner._weights = SimpleNamespace(config=dict(hidden_size=width, num_key_value_heads=8, head_dim=128))
+    assert callable(owner.tap_projector(np.zeros(shape, np.float32))) is expected
+
+
 def draft():
     metadata = {
         "general.architecture": "dflash", **{f"dflash.{k}": v for k, v in {

@@ -22,6 +22,34 @@ def _device():
     return get_hip_runtime(), hip_target_arch_for_backend(backend)
 
 
+def test_draft_mix_matches_float64():
+    runtime, arch = _device()
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.core.memory import free, malloc
+    from hipengine.kernels.hip_gfx1100.norm.inkling2_residual import launch_draft_mix
+
+    rng = np.random.default_rng(39)
+    taps = rng.normal(size=(4, 2304)).astype('f')
+    weights = rng.uniform(size=(4, 4)).astype('f')
+    gains = rng.uniform(size=taps.shape).astype('f')
+    out = np.empty_like(taps)
+    buffers = []
+    try:
+        for data in (taps, weights, gains, out):
+            buffers.append(malloc(data.nbytes, runtime=runtime))
+            if data is not out:
+                runtime.memcpy(buffers[-1].ptr, data.ctypes.data, data.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        x, w, g, dst = (b.ptr for b in buffers)
+        launch_draft_mix(x, x + taps[:3].nbytes, w, g, dst, 1e-6, target_arch=arch)
+        runtime.memcpy(out.ctypes.data, dst, out.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        mixed = weights.astype('d') @ taps
+        expected = mixed / np.sqrt((mixed ** 2).mean(axis=1, keepdims=True) + 1e-6) * gains
+        np.testing.assert_allclose(out, expected, atol=2e-6, rtol=3e-6)
+    finally:
+        for buf in buffers:
+            free(buf, runtime=runtime)
+
+
 @pytest.mark.parametrize("rows,width", [(1, 2304), (3, 2304), (64, 2304), (7, 384)])
 def test_row_kernels_match_the_host_normalization(rows, width):
     runtime, arch = _device()

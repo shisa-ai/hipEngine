@@ -24,6 +24,61 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
         self._q8_multi = resolve(backend=backend, layer="linear", quant="gguf_q8_0",
                                  variant="coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out", missing="none")
         self._library = None
+        self._mix = resolve(backend=backend, layer='inkling2_residual', quant='inkling2_mixed',
+                            variant='draft_mix_4x2304', missing='none')
+        self._mix_weights = None
+
+    def tap_projector(self, fuse):
+        """Bind the four-row kernel only when both target and draft geometry match."""
+        cfg = self._weights.config
+        if self._mix is None or fuse.shape != (4, 4) or cfg['hidden_size'] != 2304:
+            return None
+        fuse = np.ascontiguousarray(fuse, dtype=np.float32)
+        width = cfg['num_key_value_heads'] * cfg['head_dim']
+        names = [f'layers.{i}.self_attn.{kind}_proj_ctx.weight' for i in range(3) for kind in ('k', 'v')]
+
+        def project(taps, hidden):
+            last = np.ascontiguousarray(hidden, dtype=np.float32)
+            if last.shape != (2304,):
+                raise ValueError('Invalid DSpark final target row')
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError('DSpark projection owner is closed')
+                if self._mix_weights is None:
+                    read = self._weights.dense
+                    gains = [read(f'layers.{i}.dflare_norm.weight') for i in range(3)]
+                    gains.append(read('markov_head.dflare_norm.weight'))
+                    data = np.concatenate([fuse.ravel(), np.stack(gains).ravel()]).astype(np.float32)
+                    buf = malloc(data.nbytes, runtime=self._runtime)
+                    try:
+                        self._runtime.memcpy(buf.ptr, data.ctypes.data, data.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+                    except BaseException:
+                        free(buf, runtime=self._runtime)
+                        raise
+                    self._mix_weights = buf
+                matrices = [self._matrix(name, None) for name in names]
+                src = self._scratch('_input', last.nbytes).ptr
+                out = np.empty(2304 + 6 * width, np.float32)
+                # [three normalized inputs | recurrent row | interleaved K/V pairs]
+                base = self._scratch('_output', 3 * last.nbytes + out.nbytes).ptr
+                dst = base + 3 * last.nbytes
+                weights = self._mix_weights.ptr
+                with self._transfer.exchange(src, dst, last, out, pinned=True):
+                    self._mix(taps, src, weights, weights + fuse.nbytes, base, cfg['rms_norm_eps'],
+                              target_arch=self._arch)
+                    for j, matrix in enumerate(matrices):
+                        self._launch_projection(base + (j // 2) * last.nbytes, dst + last.nbytes + j * width * 4,
+                                                1, 1, matrix, None)
+                return out[:2304], out[2304:].reshape(3, 2, width)
+
+        return project
+
+    def close(self):
+        with self._lock:
+            if self._mix_weights is not None:
+                free(self._mix_weights, runtime=self._runtime)
+                self._mix_weights = None
+            super().close()
 
     def _matrix(self, name, limit, *, preserve_bf16=False):
         tensor = self._weights.names[name]

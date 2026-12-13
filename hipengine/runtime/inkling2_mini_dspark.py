@@ -38,6 +38,7 @@ class Inkling2DSpark:
         self.kv_factory = None
         self.combine_draft_head = False
         self.greedy_head = None
+        self.project_taps = None
         self.weights = weights
         self.taps = tuple(self.cfg["target_layer_ids"])
         if (self.cfg["markov_head_type"] != "rnn_hidden" or self.cfg.get("q_bias") or self.cfg.get("o_bias")
@@ -99,23 +100,33 @@ class Inkling2DSparkSession:
         """Project committed prompt rows together, in [token, tap, hidden] order."""
         self._append_context(np.stack([features[i] for i in self.model.taps], axis=1))
 
-    def _append_context(self, features):
-        block = features.ndim == 3
+    def append_resident(self, taps, hidden):
+        """Consume the borrowed graph pointer synchronously, before the next replay."""
+        if self.position >= self.capacity:
+            raise ValueError('Inkling 2 DSpark context capacity exceeded')
+        self._append_context(None, projected=self.model.project_taps(taps, hidden))
+
+    def _append_context(self, features, *, projected=None):
+        block = features is not None and features.ndim == 3
         count = len(features) if block else 1
         end = self.position + count
         if not count or end > self.capacity:
             raise ValueError("Inkling 2 DSpark context capacity exceeded or empty block")
         m, c = self.model, self.model.cfg
         read, eps = m.weights.dense, c["rms_norm_eps"]
-        mixed = m.fuse @ features
+        if projected is None:
+            mixed = m.fuse @ features
         positions = np.arange(self.position, end)
         cos, sin = rope_tables_neox(positions, c["head_dim"], c["rope_theta"])
         shape = (count, c["num_key_value_heads"], c["head_dim"])
         for layer in range(c["num_hidden_layers"]):
             prefix = f"layers.{layer}."
-            context = _rms(mixed[..., layer, :], eps) * read(prefix + "dflare_norm.weight")
             a = prefix + "self_attn."
-            k, v = self._project_many(context, a + "k_proj_ctx.weight", a + "v_proj_ctx.weight")
+            if projected is None:
+                context = _rms(mixed[..., layer, :], eps) * read(prefix + "dflare_norm.weight")
+                k, v = self._project_many(context, a + "k_proj_ctx.weight", a + "v_proj_ctx.weight")
+            else:
+                k, v = projected[1][layer]
             k = _rms(k.reshape(shape), eps) * read(a + "k_norm_ctx.weight")
             k = apply_rope_neox(k, cos, sin)
             v = v.reshape(shape)
@@ -130,8 +141,11 @@ class Inkling2DSparkSession:
             else:
                 slot = self.position % len(self.keys[layer])
                 self.keys[layer][slot], self.values[layer][slot] = k[0], v[0]
-        last = mixed[-1] if block else mixed
-        self.context = _rms(last[-1], eps) * read("markov_head.dflare_norm.weight")
+        if projected is None:
+            last = mixed[-1] if block else mixed
+            self.context = _rms(last[-1], eps) * read("markov_head.dflare_norm.weight")
+        else:
+            self.context = projected[0]
         self.position = end
 
     def propose(self, anchor, count):
