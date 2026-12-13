@@ -303,7 +303,7 @@ def _bind_fast_prefill(generator, resolution):
 
 
 def register_hy4_profiles():
-    """Keep the original three-plane projection unless fast is requested."""
+    """Production and fast share the qualified device prefill plan."""
     from hipengine.execution_profiles import (
         ExecutionProfile, RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
         register_runtime_profile_plan, registered_runtime_profile_keys,
@@ -311,10 +311,10 @@ def register_hy4_profiles():
 
     identity = dict(model='hy4_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
     existing = set(registered_runtime_profile_keys())
-    for profile in (ExecutionProfile.STRICT, ExecutionProfile.FAST):
+    for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST):
         if RuntimeProfileKey(**identity, profile=profile) in existing:
             continue
-        fast = profile is ExecutionProfile.FAST
+        fast = profile is not ExecutionProfile.STRICT
         selection = VariantSelection('linear', 'dense_panel_prefill', _SINGLE_PANEL if fast else _STRICT_PANEL,
                                      _STRICT_PANEL if fast else None, registry_quant='gguf_q8_0')
         head = VariantSelection('linear', 'head_panel_prefill', _SINGLE_HEAD if fast else _STRICT_HEAD,

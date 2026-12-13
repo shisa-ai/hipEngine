@@ -11,6 +11,24 @@ from hipengine.generation import hy4_gguf
 from hipengine.generation.registry import GenerationRequest
 
 
+def test_hy4_default_selects_qualified_prefill_without_strict_fallback():
+    from hipengine.execution_profiles import ExecutionProfile, resolve_default_execution_profile, resolve_runtime_profile
+    from hipengine.generation import register_builtin_generators
+
+    register_builtin_generators()
+    key = dict(model='hy4_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
+    assert resolve_default_execution_profile(**key) is ExecutionProfile.PRODUCTION
+    production = resolve_runtime_profile(**key, profile='production')
+    fast = resolve_runtime_profile(**key, profile='fast')
+    strict = resolve_runtime_profile(**key, profile='strict')
+    assert not production.fell_back_to_strict
+    assert production.binder is fast.binder and production.binder is not None
+    assert production.factory is fast.factory
+    assert dict(production.manifest, execution_profile='fast') == fast.manifest
+    assert production.strict_manifest_sha256 == strict.manifest_sha256
+    assert strict.binder is None and strict.manifest['selections'] != production.manifest['selections']
+
+
 class FakeSession:
     """Records construction and release; yields a fixed token."""
 

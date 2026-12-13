@@ -76,17 +76,23 @@ def _four_token_prefix(llm, prompt):
     return short
 
 
-@pytest.mark.parametrize('profile', ['strict', 'fast'])
-def test_hy4_forcing_tracks_public_generation(hy4_model, profile):
+@pytest.mark.parametrize('profile', ['strict', 'fast', None])
+def test_hy4_forcing_tracks_public_generation(hy4_model, profile, monkeypatch):
     from contextlib import closing
     from scripts.quality_gate import teacher_force
 
     path, _ = hy4_model
+    monkeypatch.delenv('HIPENGINE_EXECUTION_PROFILE', raising=False)
     with closing(LLM(path, backend='hip_gfx1151', max_sequence_length=20480,
                      execution_profile=profile, max_active_requests=1)) as llm:
         llm.prepare()
         gen = llm._get_text_generator()
-        assert gen.execution_profile == profile and not gen.execution_profile_fell_back_to_strict
+        assert gen.execution_profile == (profile or 'production')
+        assert not gen.execution_profile_fell_back_to_strict
+        if profile is None:
+            assert gen.weights._dense_panel_planes == gen.weights._head_panel_planes == 1
+            assert gen.weights._half_scores is not None
+            assert gen.weights._expert_super is not None
         runner = gen.runner
         params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True, seed=12345)
         ids = list(llm.tokenize('Test prefill and decode. ' * 160))
