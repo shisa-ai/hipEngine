@@ -15,7 +15,7 @@ def _library(arch):
                      profile='decode', target_arch=arch, output_name='inkling2_draft.so')
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=10)
 def _symbol(arch, name, pointers, ints, floats):
     fn = getattr(_library(arch), 'hipengine_draft_' + name)
     fn.argtypes = ([ctypes.c_void_p] * pointers + [ctypes.c_int] * ints + [ctypes.c_float] * floats
@@ -54,7 +54,13 @@ def launch_latent(x, bias, count, *, target_arch):
     _check(fn(x, bias, count, capture_stream()), 'latent activation')
 
 
+def launch_update(state, joint, bias, rank, *, target_arch):
+    fn = _symbol(target_arch, 'update', 3, 1, 0)
+    _check(fn(state, joint, bias, rank, capture_stream()), 'recurrent update')
+
+
 for _backend in ('hip_gfx1100', 'hip_gfx1151'):
+    register(KernelKey(_backend, 'inkling2_draft', 'inkling2_mixed', 'update'), launch_update)
     register(KernelKey(_backend, 'inkling2_draft', 'inkling2_mixed', 'latent'), launch_latent)
     for _variant, _fn in (('ring128', launch_ring), ('rotate128', launch_rotate), ('silu', launch_silu)):
         register(KernelKey(_backend, 'inkling2_draft', 'inkling2_mixed', _variant), _fn)

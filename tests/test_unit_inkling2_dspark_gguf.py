@@ -54,6 +54,25 @@ def test_draft_transformer_requires_registered_ops_and_supported_head_width(dim,
     assert callable(owner.transformer()) is expected
 
 
+def test_resident_chain_feeds_back_reviewed_token_and_skips_final_state_update():
+    from hipengine.loading.inkling2_dspark_gguf_device import Inkling2DSparkDeviceProjections
+
+    owner = Inkling2DSparkDeviceProjections.__new__(Inkling2DSparkDeviceProjections)
+    uploads, copies, updates = [], [], []
+    owner._weights = SimpleNamespace(dense=lambda name, token: np.full(2, token, np.float32))
+    owner._transfer = SimpleNamespace(enqueue_upload=lambda ptr, row: uploads.append((ptr, row.tolist())))
+    owner._runtime = SimpleNamespace(memcpy_async=lambda dst, src, size, *args: copies.append((dst, src, size)))
+    owner._correct = lambda *args, advance: updates.append(advance)
+    decisions = iter([np.array([1000., 1001.], np.float32), 2, 1])
+    result = owner._chain(lambda *args: next(decisions), 30., 100, 200, 300, 400, 3, 4, 2)
+    assert result == (0, 2, 1)
+    assert uploads == [(108, [0., 0.]), (108, [2., 2.])]
+    assert copies == [(116, 200, 16), (116, 216, 16), (116, 232, 16)]
+    assert updates == [True, True, False]
+    owner._update = None
+    assert owner.proposal_chain(object(), 30.) is None
+
+
 def draft():
     metadata = {
         "general.architecture": "dflash", **{f"dflash.{k}": v for k, v in {

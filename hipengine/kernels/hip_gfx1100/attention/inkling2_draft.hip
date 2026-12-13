@@ -64,6 +64,14 @@ __global__ void rotate_heads(float* x, const float* gain, const float* tables, i
     }
 }
 
+__global__ void recurrent_update(float* state, const float* joint, const float* bias, int rank) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= rank) return;
+    const float gate = 1.f / (1.f + expf(-(joint[i] + bias[i])));
+    const float candidate = tanhf(joint[rank + i] + bias[rank + i]);
+    state[i] = candidate + gate * (state[i] - candidate);
+}
+
 __global__ void latent_bias(float* x, const float* bias, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) x[i] = tanhf(x[i] + bias[i]);
@@ -86,6 +94,12 @@ extern "C" int hipengine_draft_ring(const float* q, const float* k, const float*
 extern "C" int hipengine_draft_rotate(float* x, const float* gain, const float* tables, int rows,
                                      int heads, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(rotate_heads, dim3(rows * heads), dim3(32), 0, stream, x, gain, tables, rows, heads, eps);
+    return hipGetLastError();
+}
+
+extern "C" int hipengine_draft_update(float* state, const float* joint, const float* bias, int rank,
+                                      hipStream_t stream) {
+    hipLaunchKernelGGL(recurrent_update, dim3((rank + 255) / 256), dim3(256), 0, stream, state, joint, bias, rank);
     return hipGetLastError();
 }
 

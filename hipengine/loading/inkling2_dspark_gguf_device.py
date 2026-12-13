@@ -35,6 +35,8 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
         self._vectors = {}
         self._latent = resolve(backend=backend, layer='inkling2_draft', quant='inkling2_mixed',
                                variant='latent', missing='none')
+        self._update = resolve(backend=backend, layer='inkling2_draft', quant='inkling2_mixed',
+                               variant='update', missing='none')
         self._body_ops = {}
         for layer, variants in (('inkling2_residual', ('row_add', 'row_norm_mul')),
                                 ('inkling2_draft', ('ring128', 'rotate128', 'silu'))):
@@ -66,13 +68,20 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
             return None
         return partial(self._transform, select=select)
 
-    def _correct(self, joint, latent, corrected, width, rank):
+    def proposal_chain(self, select, cap):
+        if self._update is None or self.single_proposal(select) is None:
+            return None
+        return partial(self._transform, select=select, cap=cap)
+
+    def _correct(self, joint, latent, corrected, width, rank, *, advance=False):
         # A single proposal never reads the updated state. Only the last third
         # of the joint projection contributes to the vocabulary scores.
         name = 'markov_head.rnn_proj.weight'
         weight, (outputs, inputs), packed = self._matrix(name, None)
-        if packed == Q.Q8_0:
+        if advance or packed == Q.Q8_0:
             self._launch_projection(joint, latent, 1, 1, (weight, (outputs, inputs), packed), None)
+            if advance:
+                self._update(joint, latent, self._vector('markov_head.rnn_proj.bias'), rank, target_arch=self._arch)
             latent += 2 * rank * 4
         else:
             self._blas.sgemv_rowmajor_nt(joint, weight.ptr + 2 * rank * inputs * 4, latent,
@@ -85,7 +94,20 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
         add(corrected, self._vector('markov_head.hidden_out.bias'), corrected, 1, width)
         add(joint + 2 * rank * 4, corrected, corrected, 1, width)
 
-    def _transform(self, cache, position, hidden, cos, sin, *, select=None, anchor=None, context=None):
+    def _chain(self, select, cap, joint, normalized, latent, corrected, count, width, rank):
+        ids = []
+        for i in range(count):
+            if i:
+                token = self._weights.dense('markov_head.markov_w1.weight', ids[-1])
+                self._transfer.enqueue_upload(joint + rank * 4, token)
+            self._runtime.memcpy_async(joint + 2 * rank * 4, normalized + i * width * 4, width * 4,
+                                       HipMemcpyKind.DEVICE_TO_DEVICE, 0)
+            self._correct(joint, latent, corrected, width, rank, advance=i + 1 < count)
+            raw = select(corrected, width)
+            ids.append(raw if isinstance(raw, int) else int(np.argmax(cap * np.tanh(raw / cap))))
+        return tuple(ids)
+
+    def _transform(self, cache, position, hidden, cos, sin, *, select=None, anchor=None, context=None, cap=None):
         """Keep anchor and noise rows resident until the final normalized proposal rows."""
         cfg = self._weights.config
         rows, width = hidden.shape
@@ -100,8 +122,8 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
         parts = [hidden.ravel(), cos.ravel(), sin.ravel()]
         rank = cfg['markov_rank']
         if select is not None:
-            if rows != 2 or context.shape != (width,):
-                raise ValueError('Resident draft head requires one proposal and one context row')
+            if (rows != 2 and cap is None) or context.shape != (width,):
+                raise ValueError('Invalid resident draft head context or proposal count')
             token = self._weights.dense('markov_head.markov_w1.weight', anchor)
             parts.extend((np.zeros(rank, 'f'), token, np.empty(width, 'f'), context))
         data = np.concatenate(parts).astype(np.float32, copy=False)
@@ -125,7 +147,7 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
                 normalized = x
             else:
                 joint = tables + 2 * rows * 128 * 4
-                normalized = joint + 2 * rank * 4
+                normalized = joint + 2 * rank * 4 if cap is None else k
                 self._transfer.enqueue_upload(h, data)
                 exchange = nullcontext()
             with exchange:
@@ -149,6 +171,8 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
                     project(prefix + 'mlp.down_proj', gate, x)
                     add(h, x, h, rows, width)
                 norm(h + width * 4, self._vector('norm.weight'), normalized, rows - 1, width, eps)
+                if cap is not None:
+                    return self._chain(select, cap, joint, normalized, x, q, rows - 1, width, rank)
                 if select is not None:
                     self._correct(joint, x, q, width, rank)
                     return select(q, width)
