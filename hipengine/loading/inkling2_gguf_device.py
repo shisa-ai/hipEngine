@@ -756,6 +756,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                 return False
         return True
 
+    @property
+    def supports_shared_head(self):
+        return bool(self._tiled_head_rows)
+
     def project_decode_head(self, hidden):
         """Share a packed head across independent rows and hide physical padding."""
         if hidden.ndim != 2 or not len(hidden) or hidden.shape[1] != self._head.shape[1]:

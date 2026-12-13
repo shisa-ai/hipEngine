@@ -247,6 +247,12 @@ def test_batched_prompts_match_single_prompts_and_decode_together(profile):
             widths = []
             replay_widths = set()
             decode_rows = text.decode_rows
+            project = text.projection.project_decode_head
+            shared_widths = []
+
+            def shared(hidden):
+                shared_widths.append(len(hidden))
+                return project(hidden)
 
             def counted(rows, _decode_rows=decode_rows, _widths=widths, **kwargs):
                 _widths.append(len(rows))
@@ -257,10 +263,12 @@ def test_batched_prompts_match_single_prompts_and_decode_together(profile):
                 return result
 
             text.decode_rows = counted
+            text.projection.project_decode_head = shared
             try:
                 together = llm.generate_detailed(list(PROMPTS[:rows]), params)
             finally:
                 text.decode_rows = decode_rows
+                text.projection.project_decode_head = project
             assert [out.generated_token_ids for out in together] == [
                 out.generated_token_ids for out in alone[:rows]]
             assert all(out.telemetry.diagnostics["execution_path"] == "inkling2_gguf_packed_hip"
@@ -268,5 +276,7 @@ def test_batched_prompts_match_single_prompts_and_decode_together(profile):
             assert not text._graphs
             if profile == 'production' and text.decode_graph and text.resident_decode:
                 assert rows in replay_widths
+                if text.projection.supports_shared_head:
+                    assert rows in shared_widths
             # Admission can stagger the first steps before the whole cohort is active.
             assert rows in widths and max(widths) == rows

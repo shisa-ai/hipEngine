@@ -330,6 +330,7 @@ def test_committed_cohort_runs_resident_steps_in_request_order():
     model = _model()
     model.decode_graph = model.resident_decode = True
     model.resident_block = Mock()
+    model.projection.supports_shared_head = False
     rows = [(SimpleNamespace(_undo=None, step=lambda t: t * 2), i) for i in (9, 2, 7)]
     assert model.decode_rows(rows) == (18, 4, 14)
 

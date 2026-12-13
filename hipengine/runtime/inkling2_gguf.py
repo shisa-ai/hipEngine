@@ -799,15 +799,18 @@ class Inkling2GGUFText(Inkling2TextReference):
         captured[len(self.plan.visits)] = hidden
         return self.cap_logits(self.project_logits(hidden))
 
+    def _decode_hidden(self, session, token):
+        h = session._embed_step(token, None)
+        rows, blocks = self.resident_block(session, np.ascontiguousarray(h[None, :], dtype=np.float32))
+        session.position += 1
+        return session._output_hidden(rows[0], [block[0] for block in blocks])
+
     def decode_greedy(self, session, token):
         """Advance one committed resident row; return a token or capped host scores."""
         if (not getattr(self, 'resident_decode', False) or not self.resident_block
                 or self.projection.optional_residual_kernel('greedy') is None or session._undo is not None):
             return session.step(token)
-        h = session._embed_step(token, None)
-        rows, blocks = self.resident_block(session, np.ascontiguousarray(h[None, :], dtype=np.float32))
-        session.position += 1
-        hidden = session._output_hidden(rows[0], [block[0] for block in blocks])
+        hidden = self._decode_hidden(session, token)
         result = self.projection.greedy_head(hidden, self.config['final_logit_softcapping'])
         return result if isinstance(result, int) else self.cap_logits(result)
 
@@ -815,11 +818,15 @@ class Inkling2GGUFText(Inkling2TextReference):
         """Advance independent sessions, staging visits together on the non-graph path."""
         if greedy and len(rows) == 1 and self.projection is not None:
             return (self.decode_greedy(*rows[0]),)
-        # Replay synchronizes before the next row borrows the same scratch.
-        if (len(rows) <= 1 or self.projection is None or
-                (self.decode_graph and self.resident_decode and self.resident_block
-                 and all(session._undo is None for session, _ in rows))):
+        if len(rows) <= 1 or self.projection is None:
             return tuple(session.step(token) for session, token in rows)
+        if (self.decode_graph and self.resident_decode and self.resident_block
+                and all(session._undo is None for session, _ in rows)):
+            if not self.projection.supports_shared_head:
+                return tuple(session.step(token) for session, token in rows)
+            # Each replay finishes before the next borrows scratch. Only the final projection is shared.
+            hidden = np.stack([self._decode_hidden(session, token) for session, token in rows])
+            return tuple(self.cap_logits(row) for row in self.projection.project_decode_head(hidden))
         with ExitStack() as owned:
             cursors = [owned.enter_context(closing(session.stage_decode(token))) for session, token in rows]
             pending = [next(cursor) for cursor in cursors]
