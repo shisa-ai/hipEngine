@@ -703,7 +703,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                     transform = partial(convolution.apply_static, visit.state_slot, "mlp_sconv", taps,
                                         position=session.position)
                 # Short blocks avoid a host exchange; wider blocks benefit from tiled expert projections.
-                if (1 <= rows <= 3 and getattr(projection, "device_routes_supported", lambda v: False)(visit)):
+                if (1 <= rows <= 5 and getattr(projection, "device_routes_supported", lambda v: False)(visit)):
                     logits_ptr, _ = projection.project_router_logits_ptr(
                         tensors[f"layers.{layer}.mlp.gate.weight"].name, rows, normalized)
                     route = projection.device_routes(visit, logits_ptr, rows)

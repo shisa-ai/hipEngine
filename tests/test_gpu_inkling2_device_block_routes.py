@@ -76,7 +76,7 @@ def test_short_device_routes_keep_each_rows_hidden_input():
         for quant in (Q.NVFP4, Q.Q5_K):
             visit = next(v for v in text.plan.visits
                          if text.mapping.layers[v.weight_layer].gate_up.weight.ggml_type == quant)
-            for rows in (2, 3, 5, 8):
+            for rows in range(2, 9):
                 hidden = rng.normal(0, .1, (rows, 2304)).astype(np.float32)
                 source = owner.upload_scratch('_input', hidden)
                 logits, _ = owner.project_router_logits_ptr(_router_name(text, visit), rows, source)

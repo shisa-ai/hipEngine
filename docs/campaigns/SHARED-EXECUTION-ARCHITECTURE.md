@@ -62,7 +62,7 @@ work and synchronization, not just launch overhead or guaranteed savings.
 
 ## B. Execute small windows
 
-- [ ] Schedule two to eight rows with reusable scratch.
+- [x] Schedule two to eight causal rows with reusable scratch (`fd0e34eec`). [Route on device through five rows](../../worklog/entries/20261213T125719.352954Z-lhl-inkling2-mini-bf92f1.md), then use tiled projections for six to eight.
 - [ ] Share quantized dense weights across rows.
 - [ ] Project controllers and routers over small windows.
 - [ ] Test multi-query attention with causal and independent rows.

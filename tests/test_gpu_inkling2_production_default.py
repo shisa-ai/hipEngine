@@ -90,12 +90,12 @@ def test_short_prompt_device_route_boundary(route_environment, monkeypatch):
 
         monkeypatch.setattr(owner, 'device_routes', observe)
         monkeypatch.setitem(owner._shared_situ_launches, Q.NVFP4, observe_activation)
-        for width in (2, 3, 4, 8):
+        for width in range(2, 9):
             seen.clear()
             activated.clear()
             llm.generate_detailed(llm.tokenize(PROMPT)[:width], SamplingParams(temperature=0, max_tokens=1))
-            assert (width in seen) == (width <= 3)
-            assert (width in activated) == (width <= 3)
+            assert (width in seen) == (width <= 5)
+            assert (width in activated) == (width <= 5)
 
 
 def test_omitted_profile_runs_the_production_plan(route_environment):
