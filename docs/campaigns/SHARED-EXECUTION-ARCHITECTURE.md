@@ -17,8 +17,8 @@ using the provisional two-row milestones of 30 and 24 ms.
 
 ## A. Establish controls
 
-- [ ] Refresh ordinary, speculative, prefill and four-stream baselines.
-- [ ] Recalculate speculative break-even costs from matched proposals and wall time.
+- [x] Refresh ordinary, speculative, prefill-to-first-token and four-stream [baselines](../../worklog/entries/20261213T121047.336854Z-lhl-inkling2-mini-c19179.md).
+- [x] Recalculate the depth-one budget: 26.23 ms to break even, 24.91 ms for 3% more throughput, including state updates.
 - [ ] Profile and rank remaining costs by recoverable time.
 - [ ] Inventory reusable primitives and their consumers across families.
 - [ ] Make small-window timings and parity checks reproducible.
