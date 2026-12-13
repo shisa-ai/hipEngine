@@ -10,7 +10,9 @@ import numpy as np
 from hipengine.core.hip import HipMemcpyKind, capture_stream
 from hipengine.core.memory import free, malloc
 from hipengine.kernels.backends import hip_target_arch_for_backend, load_backend_kernel_package
-from hipengine.kernels.hip_gfx1100.moe.inkling2_route_tiles import launch_route_ids_i32
+from hipengine.kernels.hip_gfx1100.moe.inkling2_route_tiles import (
+    build_inkling2_route_tiles, launch_route_ids_i32, launch_route_tiles,
+)
 from hipengine.kernels.hip_gfx1100.moe.laguna_router import laguna_sigmoid_correction_topk_f32
 from hipengine.kernels.hip_gfx1100.quant import (  # noqa: F401
     gguf_nvfp4_gemv, gguf_nvfp4_q8_dot, gguf_q8_0_dense_wide, inkling2_experts,
@@ -100,6 +102,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._route_scale_cache: dict[str, int] = {}
         self._route_buffer_handles = []
         self._route_state = None
+        self._tile_library = None
         self._schedule_state = None
         prefill = KernelKey(backend, "linear", "gguf_q8_0", "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out")
         self._q8_prefill = (self._bind_packed(Q.Q8_0, resolve(backend=prefill.backend, layer=prefill.layer,
@@ -1019,7 +1022,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             launch_route_ids_i32(state["ids64"], routes, down_table or None,
                                  state["down_scales"] if down_table else None,
                                  state["ids32"], stream=capture_stream())
-            return {"ids": state["ids32"], "mix": state["scaled"],
+            return {"ids": state["ids32"], "ids64": state["ids64"], "mix": state["scaled"],
                     "gate_scales": state["gate_scales"] if gate_table else 0,
                     "down_scales": state["down_scales"] if down_table else 0,
                     "top_k": top_k, "experts": experts, "routes": routes}
@@ -1046,14 +1049,27 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             if out_ptr is None:
                 out_ptr = self._scratch("_device_route_out", routes // k * dm * 4).ptr
             out_ptr = int(out_ptr)
-            interim = self._scratch("_device_route_interim", routes * gm * 4 + routes * dn * 4).ptr
+            grouped = (k < routes <= 8 * k and route.get('ids64') and experts <= 1024
+                       and gate_q in self._shared_tiled_launches and down_q in self._tiled_launches)
+            # One padded [expert, route x 4] record per selection plus the device count.
+            extra = (5 * routes + 1) * 4 if grouped else 0
+            interim = self._scratch("_device_route_interim", routes * (gm + dn) * 4 + extra).ptr
             if gate_q in self._selected_launches and down_q in self._selected_launches:
                 if self._activation is None:
                     raise RuntimeError("device route projection requires the split activation")
                 active = interim + routes * gm * 4
                 gate_scales = int(route["gate_scales"] or 0)
                 fused = self._shared_situ_launches.get(gate_q) if routes <= 8 * k else None
-                if fused is not None:
+                if grouped:
+                    records = active + routes * dn * 4
+                    if self._tile_library is None:
+                        self._tile_library = build_inkling2_route_tiles(load=True)
+                    launch_route_tiles(route['ids64'], routes, experts, 4, None, None, records,
+                                       records + 5 * routes * 4, routes, library=self._tile_library, runtime=self._runtime)
+                    self._shared_tiled_launches[gate_q](int(hidden_ptr), gate_weight.ptr, interim, records,
+                                                       gate_scales, routes, routes, experts, gn, gm, routes_per_input=k)
+                    self._activation(interim, active, routes, dn, mapping.gate_cap, mapping.up_cap)
+                elif fused is not None:
                     fused(int(hidden_ptr), gate_weight.ptr, active, ids_ptr, gate_scales, routes, experts, gn, dn,
                           mapping.gate_cap, mapping.up_cap, routes_per_input=k)
                 else:
@@ -1076,8 +1092,13 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                         self._selected_launches[gate_q](hidden_rep, gate_weight.ptr, interim, ids_ptr, gate_scales,
                                                        routes, experts, gn, gm)
                     self._activation(interim, active, routes, dn, mapping.gate_cap, mapping.up_cap)
-                self._selected_launches[down_q](active, down_weight.ptr, interim, ids_ptr,
-                                                int(route["down_scales"] or 0), routes, experts, dn, dm)
+                down_scales = int(route["down_scales"] or 0)
+                if grouped:
+                    self._tiled_launches[down_q](active, down_weight.ptr, interim, records, down_scales,
+                                                 routes, routes, experts, dn, dm)
+                else:
+                    self._selected_launches[down_q](active, down_weight.ptr, interim, ids_ptr, down_scales,
+                                                    routes, experts, dn, dm)
             else:
                 raise ValueError(f"device route projection does not support {gate_q.name} gate/up and "
                                  f"{down_q.name} down expert banks")

@@ -194,7 +194,7 @@ def test_inkling_gguf_production_plan_names_the_gated_route_and_keeps_f32_expert
     assert shipped[(experts, shared)]["selected_variant"] == "selected_shared_situ_f32_f32_out"
     assert shipped[(experts, shared)]["strict_fallback_variant"] == exact[(experts, shared)]["selected_variant"]
     window = (experts, 'short_block_top8_nvfp4_shared_gate_n2304_m2304')
-    assert shipped[window]['selected_variant'] == 'selected_shared_situ_f32_f32_out'
+    assert shipped[window]['selected_variant'] == 'selected_tile4_shared_input_f32_f32_out'
     assert shipped[window]['strict_fallback_variant'] == exact[window]['selected_variant']
     # The eager decode attention stays the ordered split; the resident single-token visit names its own.
     assert shipped[(attention, "decode_live_ge_513")]["selected_variant"] == "split"

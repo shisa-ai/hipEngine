@@ -307,7 +307,7 @@ def register_inkling2_gguf_profiles():
     wmma_evidence = "worklog/entries/20261125T030054.604272Z-lhl-inkling2-mini-1863be.md"
     production_evidence = "worklog/entries/20261125T144054.580076Z-lhl-inkling2-mini-6a7d16.md"
     situ_evidence = "worklog/entries/20261204T071027.162952Z-lhl-inkling2-mini-432454.md"
-    window_evidence = "worklog/entries/20261213T124735.418153Z-lhl-inkling2-mini-56b79f.md"
+    window_evidence = "worklog/entries/20261213T131125.892130Z-lhl-inkling2-mini-fb4be6.md"
     tile_shared = "selected_tile4_shared_input_f32_f32_out"
     tile = "selected_tile4_f32_f32_out"
     wmma = "selected_wmma_f16_parts_f32_out"
@@ -320,8 +320,8 @@ def register_inkling2_gguf_profiles():
         ("moe_linear", scope, strict, "selected_q8_dot_f32_f32_out", evidence, strict),
         ("moe_linear", "single_token_top8_nvfp4_shared_gate_n1152_or_2304_m2304", strict, shared_q8,
          shared_q8_evidence, SHARED_SITU_VARIANT),
-        ("moe_linear", "short_block_top8_nvfp4_shared_gate_n2304_m2304", strict, SHARED_SITU_VARIANT,
-         window_evidence, SHARED_SITU_VARIANT),
+        ("moe_linear", "short_block_top8_nvfp4_shared_gate_n2304_m2304", strict, tile_shared,
+         window_evidence, tile_shared),
         ("moe_linear", "two_to_four_decode_rows_top8_nvfp4_gate_n1152_or_2304_m2304", strict, counted_q8,
          counted_q8_evidence, strict),
         ("moe_linear", "single_token_top8_nvfp4_split_down_n1152_m2304", strict, split_q8, split_q8_evidence, strict),
@@ -361,7 +361,9 @@ def register_inkling2_gguf_profiles():
             return VariantSelection(layer, name, reduced, exact, reduced_evidence, registry_quant=registry_quant)
         evidence_artifact = production_evidence if production != exact else None
         if production == SHARED_SITU_VARIANT:
-            evidence_artifact = reduced_evidence if reduced == production else situ_evidence
+            evidence_artifact = situ_evidence
+        elif reduced_evidence == window_evidence:
+            evidence_artifact = window_evidence
         return VariantSelection(layer, name, production, exact, evidence_artifact, registry_quant=registry_quant)
 
     registered = registered_runtime_profile_keys()

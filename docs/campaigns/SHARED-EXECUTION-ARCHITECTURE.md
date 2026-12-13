@@ -62,7 +62,7 @@ work and synchronization, not just launch overhead or guaranteed savings.
 
 ## B. Execute small windows
 
-- [x] Schedule two to eight causal rows with reusable scratch (`fd0e34eec`). [Route on device through five rows](../../worklog/entries/20261213T125719.352954Z-lhl-inkling2-mini-bf92f1.md), then use tiled projections for six to eight.
+- [x] Schedule two to eight causal rows with reusable scratch (`fd0e34eec`). Device-built tiles replace the [five-row cutoff](../../worklog/entries/20261213T125719.352954Z-lhl-inkling2-mini-bf92f1.md).
 - [ ] Share quantized dense weights across rows.
 - [ ] Project controllers and routers over small windows.
 - [ ] Test multi-query attention with causal and independent rows.
@@ -71,8 +71,8 @@ work and synchronization, not just launch overhead or guaranteed savings.
 
 ## C. Reuse expert weights
 
-- [ ] Group routes on device with bounded workspace.
-- [ ] Reuse duplicate expert weights across rows.
+- [x] [Group routes on device](../../worklog/entries/20261213T131125.892130Z-lhl-inkling2-mini-fb4be6.md) with one record per selection and a device count.
+- [x] Reuse duplicate expert weights across up to four selections per tile. Gate and down projections share the schedule. The ordered mix matched independent rows.
 - [ ] Evaluate small-row NVFP4, Q8_0 and Q5_K execution separately.
 - [x] Fuse gate and up projections with activation. [Short NVFP4 blocks](../../worklog/entries/20261213T124735.418153Z-lhl-inkling2-mini-56b79f.md) scored two rows in 33.55 ms and three in 40.91 ms. The two-row target still exceeds the budget.
 - [ ] Fuse down projection and weighted accumulation.

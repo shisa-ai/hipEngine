@@ -77,25 +77,28 @@ def test_short_prompt_device_route_boundary(route_environment, monkeypatch):
             pytest.skip('requires the shipped production profile')
         owner = llm._get_text_generator().model.projection
         route = owner.device_routes
-        fused = owner._shared_situ_launches[Q.NVFP4]
-        seen, activated = [], []
+        tiled = owner._shared_tiled_launches[Q.NVFP4]
+        seen, grouped = [], []
 
-        def observe_activation(*args, **kwargs):
-            activated.append(args[5] // kwargs['routes_per_input'])
-            return fused(*args, **kwargs)
+        def observe_tiles(*args, **kwargs):
+            grouped.append(args[6] // kwargs['routes_per_input'])
+            return tiled(*args, **kwargs)
 
         def observe(visit, logits_ptr, rows=1):
             seen.append(rows)
             return route(visit, logits_ptr, rows)
 
         monkeypatch.setattr(owner, 'device_routes', observe)
-        monkeypatch.setitem(owner._shared_situ_launches, Q.NVFP4, observe_activation)
-        for width in range(2, 9):
+        monkeypatch.setitem(owner._shared_tiled_launches, Q.NVFP4, observe_tiles)
+        for width in range(1, 10):
             seen.clear()
-            activated.clear()
-            llm.generate_detailed(llm.tokenize(PROMPT)[:width], SamplingParams(temperature=0, max_tokens=1))
-            assert (width in seen) == (width <= 5)
-            assert (width in activated) == (width <= 5)
+            grouped.clear()
+            prompt = llm.tokenize(PROMPT)[:width]
+            assert len(prompt) == width
+            llm.generate(prompt, SamplingParams(temperature=0, max_tokens=1))
+            assert (width in seen) == (width <= 8)
+            if width <= 8:
+                assert (width in grouped) == (width > 1)
 
 
 def test_omitted_profile_runs_the_production_plan(route_environment):

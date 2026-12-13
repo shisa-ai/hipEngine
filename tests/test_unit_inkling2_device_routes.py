@@ -136,6 +136,30 @@ def test_device_route_experts_use_the_selected_f32_kernels_with_the_route_scales
     assert projection.device_routes_supported(_visit()) is True
 
 
+def test_grouped_routes_share_one_bounded_schedule_and_require_both_tiles(monkeypatch):
+    from hipengine.loading import inkling2_gguf_device as module
+    from hipengine.quant.gguf import GGMLQuantizationType as Q
+
+    owner, calls, copies = _routed_projection()
+    owner._tile_library = object()
+    owner._runtime = object()
+    owner._shared_tiled_launches = {Q.NVFP4: lambda *a, **kw: calls.append(('gate', *a, kw))}
+    owner._tiled_launches = {Q.NVFP4: lambda *a: calls.append(('down', *a))}
+    monkeypatch.setattr(module, 'launch_route_tiles', lambda *a, **kw: calls.append(('tiles', *a)))
+    route = dict(ids=1, ids64=2, mix=3, gate_scales=4, down_scales=5, top_k=8, experts=128, routes=64)
+    owner.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route=route)
+    records = 0xA000 + 64 * (2304 + 1152) * 4
+    assert calls[0] == ('tiles', 2, 64, 128, 4, None, None, records, records + 64 * 20, 64)
+    assert [c[0] for c in calls] == ['tiles', 'gate', 'activation', 'down', 'mix']
+    assert calls[1][4:8] == (records, 4, 64, 64)
+    assert calls[3][4:8] == (records, 5, 64, 64)
+    assert not copies
+    owner._tiled_launches.clear()
+    calls.clear()
+    owner.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route=route)
+    assert [c[0] for c in calls] == ['shared', 'activation', 'selected', 'mix']
+
+
 def test_small_windows_fuse_gate_up_and_activation_and_keep_wide_fallback():
     from hipengine.quant.gguf import GGMLQuantizationType as Q
 
