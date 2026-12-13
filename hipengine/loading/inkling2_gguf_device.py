@@ -1052,7 +1052,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                     raise RuntimeError("device route projection requires the split activation")
                 active = interim + routes * gm * 4
                 gate_scales = int(route["gate_scales"] or 0)
-                fused = self._shared_situ_launches.get(gate_q) if routes == k else None
+                fused = self._shared_situ_launches.get(gate_q) if routes <= 8 * k else None
                 if fused is not None:
                     fused(int(hidden_ptr), gate_weight.ptr, active, ids_ptr, gate_scales, routes, experts, gn, dn,
                           mapping.gate_cap, mapping.up_cap, routes_per_input=k)

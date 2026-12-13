@@ -136,7 +136,7 @@ def test_device_route_experts_use_the_selected_f32_kernels_with_the_route_scales
     assert projection.device_routes_supported(_visit()) is True
 
 
-def test_single_row_fuses_gate_up_and_activation_but_multiple_rows_keep_the_chain():
+def test_small_windows_fuse_gate_up_and_activation_and_keep_wide_fallback():
     from hipengine.quant.gguf import GGMLQuantizationType as Q
 
     projection, calls, copies = _routed_projection()
@@ -152,9 +152,11 @@ def test_single_row_fuses_gate_up_and_activation_but_multiple_rows_keep_the_chai
         ("selected", active, 0x2000, 0xA000, 0x3000, 0x6000, 8, 128, 1152, 2304),
         ("mix", 0xA000, 0x4000, 0x9000, 8, 2304, {"tokens": 1}),
     ]
-    calls.clear()
-    projection.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route={**route, "routes": 16})
-    assert [call[0] for call in calls] == ["shared", "activation", "selected", "mix"]
+    for rows in (2, 3, 5, 8, 9):
+        calls.clear()
+        projection.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route={**route, 'routes': 8 * rows})
+        expected = ['situ'] if rows <= 8 else ['shared', 'activation']
+        assert [call[0] for call in calls] == [*expected, 'selected', 'mix']
 
 
 def test_device_route_experts_replicate_the_row_in_one_launch_without_a_shared_projection():

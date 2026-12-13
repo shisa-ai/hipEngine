@@ -74,7 +74,7 @@ work and synchronization, not just launch overhead or guaranteed savings.
 - [ ] Group routes on device with bounded workspace.
 - [ ] Reuse duplicate expert weights across rows.
 - [ ] Evaluate small-row NVFP4, Q8_0 and Q5_K execution separately.
-- [ ] Fuse gate and up projections with activation.
+- [x] Fuse gate and up projections with activation. [Short NVFP4 blocks](../../worklog/entries/20261213T124735.418153Z-lhl-inkling2-mini-56b79f.md) scored two rows in 33.55 ms and three in 40.91 ms. The two-row target still exceeds the budget.
 - [ ] Fuse down projection and weighted accumulation.
 - [ ] Compare packed layouts and register reuse.
 
