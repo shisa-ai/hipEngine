@@ -144,7 +144,7 @@ tokens. All three production runs agreed.
 On clean `d11fc124a`, the same W7900 profile and quality commands as in phase D passed. Both plans scored 9/12 on tasks and 16 on retrieval. Across 4,030 gold tokens the mean production minus strict negative log likelihood was −0.00005754. Top choices agreed 99.98% of the time, and three production runs agreed exactly.
 
 - [x] Size matrix tiles to available resources. Keep eight waves per 256-column grouped expert tile. [Four waves per 128 columns](../../benchmarks/EXPERIMENTS.md) covered the same 64 rows but increased median paired time to first text by 0.77% on the W7900.
-- [ ] Evaluate persistent grouped expert execution.
+- [x] Evaluate persistent grouped expert execution. Keep one workgroup per tile. [Looping over live groups](../../benchmarks/EXPERIMENTS.md) increased median paired time to first text by 2.12% on the W7900.
 - [ ] Fuse matrix input preparation.
 - [ ] Improve long-context attention.
 - [ ] Reuse weights across requests.
