@@ -146,7 +146,7 @@ On clean `d11fc124a`, the same W7900 profile and quality commands as in phase D 
 - [x] Size matrix tiles to available resources. Keep eight waves per 256-column grouped expert tile. [Four waves per 128 columns](../../benchmarks/EXPERIMENTS.md) covered the same 64 rows but increased median paired time to first text by 0.77% on the W7900.
 - [x] Evaluate persistent grouped expert execution. Keep one workgroup per tile. [Looping over live groups](../../benchmarks/EXPERIMENTS.md) increased median paired time to first text by 2.12% on the W7900.
 - [x] Fuse matrix input preparation. Keep activation and FP16 conversion separate. The [fused prototype](../../benchmarks/EXPERIMENTS.md) matched both FP16 parts, but the latency result changed direction with execution order at three of five prompt lengths.
-- [ ] Improve long-context attention.
+- [x] Improve long-context attention. [Parallel value reduction](../../worklog/entries/20261213T180535.162942Z-lhl-inkling2-mini-bae260.md) saved 5.335–5.379 ms per token at 2,057 prompt tokens on epyc’s W7900. All 18 pairs matched IDs. On clean `8d22902ad`, the phase D commands passed all six profile checks and all five quality checks. Both profiles scored 9/12 on tasks and 16/16 on retrieval. Production minus strict mean negative log likelihood was −0.00005754 nats per token across 4,030 gold tokens. Three production runs agreed exactly.
 - [ ] Reuse weights across requests.
 - [x] Optimize four-stream throughput and per-request latency. [Independent graph replay](../../worklog/entries/20261213T122122.848412Z-lhl-inkling2-mini-8167a1.md) raised HTTP throughput from 24.55 to 46.80 tok/s. Use it as the control for cross-request weight reuse.
 
