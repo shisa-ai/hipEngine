@@ -71,6 +71,38 @@ def _shipped(llm) -> bool:
     return llm.resolved_backend in PRODUCTION_BACKENDS
 
 
+def test_long_decode_uses_chunked_values_on_public_route(route_environment, monkeypatch):
+    with closing(_open(_skip_unless_runnable(), max_sequence_length=1024)) as llm:
+        if not _shipped(llm):
+            pytest.skip('requires the shipped production profile')
+        model = llm._get_text_generator().model
+        factory = model.attention_factory
+        calls = []
+
+        def observe(cap):
+            owner = factory(cap)
+            launch = owner.decode_chunked
+
+            def chunk(*args, **kwargs):
+                calls.append((getattr(owner, 'capture_headers', None) is not None, kwargs['partial']))
+                return launch(*args, **kwargs)
+
+            owner.decode_chunked = chunk
+            return owner
+
+        monkeypatch.setattr(model, 'attention_factory', observe)
+        prompt = llm.tokenize(PROMPT) * 32
+        for depth in (47, 575):
+            calls.clear()
+            assert len(prompt) >= depth
+            llm.generate(prompt[:depth], SamplingParams(temperature=0, max_tokens=8, ignore_eos=True))
+            if depth == 47:
+                assert not calls
+            else:
+                assert {recording for recording, _ in calls} == {False, True}
+                assert all(ptr for _, ptr in calls)
+
+
 def test_short_prompt_device_route_boundary(route_environment, monkeypatch):
     with closing(_open(_skip_unless_runnable())) as llm:
         if not _shipped(llm):

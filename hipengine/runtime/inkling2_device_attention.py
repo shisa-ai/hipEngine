@@ -23,12 +23,13 @@ _VALUE_CHUNK = 64
 
 class Inkling2DeviceAttention:
     def __init__(self, *, runtime, launch, write, geometry, split=None, split_chunked=None, block=None,
-                 block_sigmoid=None, device=None, block_table=None, decode_table=None):
+                 block_sigmoid=None, device=None, block_table=None, decode_table=None, decode_chunked=None):
         self.rt, self.launch, self.write = runtime, launch, write
         self.split, self.split_chunked, self.block = split, split_chunked, block
         self.block_sigmoid = block_sigmoid
         self.block_table = block_table
         self.decode_table = decode_table
+        self.decode_chunked = decode_chunked
         self.gain = 0
         self._block_scratch = None
         self.scores = self.value_partials = 0
@@ -320,9 +321,16 @@ class Inkling2DeviceAttention:
             # One row is decode: scores from the lag table under a fixed grid, then the values.
             if not self.scores:
                 self._reserve_scores()
-            self.decode_table(query, keys, values, rel, sink, out, spans, nq, nk, d, extent, key, value, rows,
-                              gain=gate, table=table, rel_width=rel_width, scores=self.scores,
-                              gain_out=self._gain_buffer(), prepare_kv=prepare_kv)
+            # Capture fixes the route, not the live count. Size partials for the largest replay.
+            decode = self.decode_table
+            scratch = {}
+            if self.decode_chunked is not None and live >= _CHUNKED_MIN_LIVE:
+                self._reserve_value_partials()
+                decode = self.decode_chunked
+                scratch['partial'] = self.value_partials
+            decode(query, keys, values, rel, sink, out, spans, nq, nk, d, extent, key, value, rows,
+                   gain=gate, table=table, rel_width=rel_width, scores=self.scores,
+                   gain_out=self._gain_buffer(), prepare_kv=prepare_kv, **scratch)
         else:
             self.block_table(query, keys, values, rel, sink, out, spans, nq, nk, d, extent, key, value, rows,
                              gain=gate, table=table, rel_width=rel_width)

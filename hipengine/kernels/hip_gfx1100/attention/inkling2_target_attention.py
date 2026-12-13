@@ -202,17 +202,24 @@ def _build_decode_scores(target_arch):
 @lru_cache(maxsize=2)
 def _build_decode_values(target_arch):
     fn = _split_library(target_arch).hipengine_inkling2_decode_values
-    fn.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+    fn.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
     fn.restype = ctypes.c_int
     return fn
 
 
+def launch_decode_table_chunked(*args, partial, **kwargs):
+    """Use one FP32 vector and two scalars per head and 64 capacity slots, including on graph replay."""
+    if not partial:
+        raise ValueError('Chunked decode requires value scratch')
+    launch_decode_table_attention(*args, partial=partial, **kwargs)
+
+
 def launch_decode_table_attention(q, k, v, rel, sink, out, spans, nq, nk, dim, extent, block_k, block_v, rows,
                                   *, gain, table, rel_width, scores, gain_out, prepare_kv=None, stream=None,
-                                  target_arch=None):
+                                  target_arch=None, partial=0):
     """One-row attention over device-resident inputs with the bias read from a lag table.
 
-    Bit-exact with ``launch_attention_block_table_sigmoid`` at one row: the same score tree and
+    Without partials, bit-exact with ``launch_attention_block_table_sigmoid``: the same score tree and
     table dot, the same slot-order online-softmax chain and gain. The row's K/V is committed
     before attention instead of after; that slot held no live key. ``scores`` takes
     ``heads * capacity`` floats and ``gain_out`` ``heads * dim``.
@@ -234,7 +241,7 @@ def launch_decode_table_attention(q, k, v, rel, sink, out, spans, nq, nk, dim, e
     if status != HIP_SUCCESS:
         raise HipError(status, "Inkling 2 decode table attention scores failed")
     status = _build_decode_values(target_arch)(
-        v, scores, sink, out, *pointers, gain_out, nq, nk, dim, capacity, resolved)
+        v, scores, sink, out, *pointers, gain_out, partial, nq, nk, dim, capacity, resolved)
     if status != HIP_SUCCESS:
         raise HipError(status, "Inkling 2 decode table attention values failed")
 
@@ -242,6 +249,8 @@ def launch_decode_table_attention(q, k, v, rel, sink, out, spans, nq, nk, dim, e
 for _backend in ("hip_gfx1100", "hip_gfx1151"):
     register(KernelKey(_backend, "inkling2_target_attention", "inkling2_mixed", "decode_table_sigmoid"),
              launch_decode_table_attention)
+    register(KernelKey(_backend, 'inkling2_target_attention', 'inkling2_mixed', 'decode_table_chunked'),
+             launch_decode_table_chunked)
     register(KernelKey(_backend, "inkling2_target_attention", "inkling2_mixed", "block"), launch_attention_block)
     register(KernelKey(_backend, "inkling2_target_attention", "inkling2_mixed", "block_sigmoid"),
              launch_attention_block_sigmoid)

@@ -168,6 +168,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
             block_table = primitive("inkling2_target_attention",
                                     "block_table_waves" if is_registered(waves) else "block_table_sigmoid")
         decode_table = primitive("inkling2_target_attention", "decode_table_sigmoid") if fast else None
+        decode_chunked = primitive('inkling2_target_attention', 'decode_table_chunked') if production else None
         write = primitive("inkling2_target_kv_write", "default")
         conv = primitive("inkling2_short_conv", "default")
         conv_block = primitive("inkling2_short_conv", "block")
@@ -195,7 +196,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
             model.attention_factory = lambda cap: Inkling2DeviceAttention(
                 runtime=runtime, launch=attn, split=split, split_chunked=split_chunked, block=block,
                 block_sigmoid=block_sigmoid, block_table=block_table, decode_table=decode_table, write=write,
-                geometry=[
+                decode_chunked=decode_chunked, geometry=[
                     (min(cap, m.sliding_window) if v.is_local else cap, *model.head_shape(v),
                      m.sliding_window if v.is_local else m.relative_extent) for v in visits
                 ])
@@ -359,6 +360,8 @@ def register_inkling2_gguf_profiles():
          post_evidence, 'pack8_conv_f32_f32_out'),
         ("inkling2_target_attention", "resident_single_token_relative_bias", "split", "split", None,
          "decode_table_sigmoid"),
+        ('inkling2_target_attention', 'resident_single_token_live_ge_513_at_capture_or_eager', 'split', 'split',
+         None, 'decode_table_chunked'),
     )
     def selection(profile, layer, name, exact, reduced, reduced_evidence, production):
         """One scope's selection under a profile; every non-strict one names its strict fallback."""
@@ -375,6 +378,8 @@ def register_inkling2_gguf_profiles():
         evidence_artifact = production_evidence if production != exact else None
         if production == SHARED_SITU_VARIANT:
             evidence_artifact = situ_evidence
+        elif production == 'decode_table_chunked':
+            evidence_artifact = 'worklog/entries/20261213T180535.162942Z-lhl-inkling2-mini-bae260.md'
         elif production == DOWN_MIX_VARIANT:
             evidence_artifact = "worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md"
         elif reduced_evidence in (window_evidence, decode_kv_evidence, post_evidence, schedule_evidence):

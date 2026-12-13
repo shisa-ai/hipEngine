@@ -218,6 +218,9 @@ def test_inkling_gguf_production_plan_names_the_gated_route_and_keeps_f32_expert
     assert shipped[prep]['strict_fallback_variant'] == 'host_clip'
     resident = (attention, "resident_single_token_relative_bias")
     assert shipped[resident]["selected_variant"] == "decode_table_sigmoid"
+    long_decode = (attention, 'resident_single_token_live_ge_513_at_capture_or_eager')
+    assert shipped[long_decode]['selected_variant'] == 'decode_table_chunked'
+    assert shipped[long_decode]['strict_fallback_variant'] == exact[long_decode]['selected_variant'] == 'split'
     assert shipped[resident]["strict_fallback_variant"] == exact[resident]["selected_variant"] == "split"
     for layer_scope in (
         (attention, "resident_block_relative_bias"),

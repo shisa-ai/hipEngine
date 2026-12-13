@@ -172,6 +172,18 @@ __global__ void split_merge_values(const float* partial, const float* sink, floa
         out[i] = gain ? __fmul_rn(result, gain[i]) : result;
     }
 }
+
+int chunked_values(const float* v, const float* scores, const float* sink, float* out,
+                   const int32_t* offsets, const int32_t* count, const int32_t* positions,
+                   const uint8_t* evicted, const int32_t* row, const float* gain, float* partial,
+                   int nq, int nk, int dim, int stride, hipStream_t stream) {
+    const int splits = 1 + (stride - 1) / value_chunk;
+    hipLaunchKernelGGL(split_chunk_values, dim3(splits, nq), dim3(128), 0, stream,
+                       v, scores, partial, offsets, count, positions, evicted, row, nq, nk, dim, stride, splits);
+    if (auto status = hipGetLastError()) return status;
+    hipLaunchKernelGGL(split_merge_values, dim3(nq), dim3(128), 0, stream, partial, sink, out, gain, dim, splits);
+    return hipGetLastError();
+}
 }  // namespace
 
 extern "C" int hipengine_inkling2_split_chunked_attention(
@@ -185,12 +197,8 @@ extern "C" int hipengine_inkling2_split_chunked_attention(
     hipLaunchKernelGGL(split_scores, dim3(1 + (live - 1) / 4, nq), dim3(128), 0, 0,
                        q, k, bias, scores, offsets, count, positions, evicted, row, nq, nk, dim, extent, live);
     if (auto status = hipGetLastError()) return status;
-    const int splits = 1 + (live - 1) / value_chunk;
-    hipLaunchKernelGGL(split_chunk_values, dim3(splits, nq), dim3(128), 0, 0,
-                       v, scores, partial, offsets, count, positions, evicted, row, nq, nk, dim, live, splits);
-    if (auto status = hipGetLastError()) return status;
-    hipLaunchKernelGGL(split_merge_values, dim3(nq), dim3(128), 0, 0, partial, sink, out, gain, dim, splits);
-    return hipGetLastError();
+    return chunked_values(v, scores, sink, out, offsets, count, positions, evicted, row, gain, partial,
+                          nq, nk, dim, live, nullptr);
 }
 
 extern "C" int hipengine_inkling2_split_attention(
@@ -357,10 +365,14 @@ extern "C" int hipengine_inkling2_decode_table_scores(
 extern "C" int hipengine_inkling2_decode_values(
     const float* value, const float* scores, const float* sink, float* out, const int32_t* offsets,
     const int32_t* count, const int32_t* positions, const uint8_t* evicted, const int32_t* row,
-    const float* gain, int nq, int nk, int dim, int stride, hipStream_t stream) {
+    const float* gain, float* partial, int nq, int nk, int dim, int stride, hipStream_t stream) {
     if (!value || !scores || !sink || !out || nq <= 0 || nk <= 0 || nq % nk || dim <= 0 || dim > 128 ||
         stride <= 0) {
         return hipErrorInvalidValue;
+    }
+    if (partial) {
+        return chunked_values(value, scores, sink, out, offsets, count, positions, evicted, row, gain, partial,
+                              nq, nk, dim, stride, stream);
     }
     hipLaunchKernelGGL(decode_values, dim3(nq), dim3(128), 0, stream,
                        value, scores, sink, out, offsets, count, positions, evicted, row, gain, nq, nk, dim, stride);
