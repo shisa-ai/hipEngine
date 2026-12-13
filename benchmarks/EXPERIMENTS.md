@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-13 | Hy4 Flash Q4_K_M / 8060S | Dense Q8 prefill | One int8 activation plane per 32 inputs in `fast` | p512 172.72 → 213.37 tok/s; decode 13.65 → 13.64 | pass (rel L2 1.78e-7) | kept | [comparison](../worklog/entries/20261213T122204.962356Z-lhl-hy4-single-panel-4fd7be.md) |
 | 2026-12-05 | Qwen4-35B-A3B / 8060S | Recurrence (GDN) prefill | Four-lane FP32 split of each state column | GDN kernel −25% (19.3 → 14.4 ms); 4K prefill −1.6% | pass (rel L2 2.9e-7) | re-screen | `qwen4-35b-a3b@cd86b0e2d` |
 | 2026-12-05 | Qwen4-35B-A3B / 8060S | Gated-residual up prefill | Rank-256 integer WMMA | 4K prefill −6.5% | n/a | re-screen | `qwen4-35b-a3b@f757b68e7` |
 | 2026-12-05 | Qwen4-35B-A3B / 8060S | Expert down (Q6_K) prefill | Block-local FP16 accumulation every 64 inputs | kernel 23.2 → 9.6 ms; 4K prefill −4.5% | n/a | re-screen | `qwen4-35b-a3b@4c3d7ff43` |

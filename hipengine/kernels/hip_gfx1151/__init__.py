@@ -2081,7 +2081,13 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     if replace or not is_registered(grouped_q8_key):
         register(grouped_q8_key, hy4_expert_gemm_q8_i8, replace=replace)
 
-    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_dense_panel_q8_i8, hy4_head_panel_q8_i8
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        hy4_dense_panel_q8_i8, hy4_dense_panel_q8_single, hy4_head_panel_q8_i8,
+    )
+
+    single_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_single_i8_wmma_prefill_f32_f32")
+    if replace or not is_registered(single_key):
+        register(single_key, hy4_dense_panel_q8_single, replace=replace)
 
     panel_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_i8_wmma_prefill_f32_f32")
     if replace or not is_registered(panel_key):

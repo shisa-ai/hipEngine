@@ -168,6 +168,53 @@ def test_gpu_hy4_expert_i8_wrappers_reject_geometry_they_do_not_support(case):
             free(allocation, runtime=runtime)
 
 
+@pytest.mark.parametrize('live', [1, 7, 15, 16, 17, 31, 32, 33, 127, 128, 129, 512, 4096])
+def test_hy4_single_plane_q8(live):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        hy4_dense_panel_q8_single, hy4_expert_stage_i8, hy4_pack_dense_panel,
+    )
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
+
+    rows, n, k = (live + 31) // 32 * 32, 48, 3072 if live == 512 else 192
+    rng = np.random.default_rng(327 + live)
+    x = rng.standard_normal((rows, k), dtype=np.float32)
+    x[0, :32] = 0
+    raw = _q8_0_pack(rng.standard_normal((n, k), dtype=np.float32))
+    blocks = x[:live].reshape(live, -1, 32)
+    d = np.abs(blocks).max(axis=2, keepdims=True) / np.float32(127)
+    inv = np.divide(1, d, out=np.zeros_like(d), where=d != 0)
+    q = np.rint(blocks * inv).clip(-127, 127)
+    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).astype(np.float64)
+    ref = (q.astype(np.float64) * d).reshape(live, k) @ weights.T
+    rt, allocations = get_hip_runtime(), []
+    try:
+        def put(a): return _upload(a, rt, allocations)
+        def alloc(shape, dtype): return _alloc(shape, dtype, rt, allocations)
+        packed = alloc(raw.shape, np.uint8)
+        hy4_pack_dense_panel(put(raw), packed, n, k, runtime=rt)
+        planes = alloc((rows, k), np.int8)
+        da, xs = [alloc((rows, k // 32), np.float32) for _ in range(2)]
+        mask = put((np.arange(rows) < live).astype(np.int32))
+        hy4_expert_stage_i8(put(x), None, mask, planes, da, xs, rows, k, 1, runtime=rt)
+        starts = np.arange(0, rows, 16, dtype=np.int32)
+        out = put(np.full((rows, n), np.nan, np.float32))
+        hy4_dense_panel_q8_single(planes, da, packed, put(np.zeros_like(starts)), put(starts),
+                                  put(np.clip(live - starts, 0, 16)), None, out, rows, n, k,
+                                  len(starts), 1, runtime=rt)
+        got = _download(out, (rows, n), np.float32, rt)
+        assert np.isfinite(got[:live]).all() and np.isnan(got[live:]).all()
+        delta = got[:live] - ref
+        rel = np.linalg.norm(delta) / np.linalg.norm(ref)
+        print(live, 'relative L2', rel, 'max abs', np.max(np.abs(delta)))
+        assert rel <= 1e-5
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
 @pytest.mark.parametrize('k,force_sliced', [(192, False), (2112, True)])
 def test_gpu_hy4_dense_panel_preserves_q8_projection_bits(k, force_sliced):
     from hipengine.core.hip import get_hip_runtime

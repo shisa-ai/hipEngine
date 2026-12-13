@@ -361,16 +361,18 @@ class Hy4DeviceSession:
             self._dense_plan_ready = True
         opts = dict(runtime=self.runtime, library=self.w._expert_i8_library)
         panel_ptr = self.w._dense_panels.get(ptr)
+        planes = EXPERT_I8_PLANES
         if panel_ptr is not None:
             gemm, ptr = self.w._dense_panel_gemm, panel_ptr
+            planes = getattr(self.w, '_dense_panel_planes', EXPERT_I8_PLANES)
             # Use the same encoding for stage and GEMM. Smaller chunks and the
             # feed-forward down projection keep the independently scaled planes.
-            if rows == HY4_PREFILL_ROWS and (n, k) in ((16384, 3072), (3072, 16384), (3072, 8192)):
+            if planes == 3 and rows == HY4_PREFILL_ROWS and (n, k) in ((16384, 3072), (3072, 16384), (3072, 8192)):
                 opts['shared_scale'] = True
         hy4_expert_stage_i8(src, None, buf['dense_mask'], buf['head_planes'], buf['head_da'], buf['head_xs'],
-                            rows, k, EXPERT_I8_PLANES, **opts)
+                            rows, k, planes, **opts)
         gemm(buf['head_planes'], buf['head_da'], ptr, buf['dense_te'], buf['dense_tr'], buf['dense_tc'], None,
-             dst, rows, n, k, rows // EXPERT_TILE, EXPERT_I8_PLANES, **opts)
+             dst, rows, n, k, rows // EXPERT_TILE, planes, **opts)
         return True
 
     def _dense_group(self, names, src, dsts, rows):

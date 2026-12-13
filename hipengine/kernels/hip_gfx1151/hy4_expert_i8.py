@@ -81,6 +81,15 @@ def hy4_dense_panel_q8_i8(planes, da, qweight, te, tr, tc, out_row, out, rows, n
     (runtime or get_hip_runtime()).check(fn(planes, da, qweight, te, tr, tc, out_row or 0, out, rows, n, k, tiles, planes_n, stream))
 
 
+def hy4_dense_panel_q8_single(planes, da, qweight, te, tr, tc, out_row, out, rows, n, k, tiles, planes_n,
+                              *, stream=0, library=None, runtime=None):
+    """Dense Q8_0 with symmetric int8 activations and one FP32 scale per 32 inputs."""
+    if planes_n != 1:
+        raise ValueError('single-plane Q8 requires exactly one activation plane')
+    hy4_dense_panel_q8_i8(planes, da, qweight, te, tr, tc, out_row, out, rows, n, k, tiles, planes_n,
+                          stream=stream, library=library, runtime=runtime)
+
+
 def hy4_head_panel_q8_i8(planes, da, qweight, te, tr, tc, out_row, out, rows, n, k, tiles, planes_n,
                          *, stream=0, library=None, runtime=None):
     """Project rows through panel-packed Q8 matrices indexed by the tile's head."""
