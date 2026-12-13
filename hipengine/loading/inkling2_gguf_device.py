@@ -959,17 +959,17 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         return ptr
 
     def _route_buffers(self, rows, top_k, experts):
-        state = self._route_state
-        need = rows * top_k
-        if state is not None and state["routes"] >= need and state["experts"] == experts:
-            return state
-        if state is not None:
-            for buf in state["buffers"]:
-                free(buf, runtime=self._runtime)
-        capacity = max(need, 8)
+        old = self._route_state
+        # Router scores scale with rows, not selections: a smaller top-k can
+        # need more score storage even when the route count fits.
+        if (old is not None and old['experts'] == experts and old['rows'] >= rows
+                and old['routes'] >= rows * top_k):
+            return old
+        row_capacity = max(rows, 8)
+        capacity = row_capacity * top_k
         sizes = {
-            "routing": rows * experts * 4,
-            "selection": rows * experts * 4,
+            "routing": row_capacity * experts * 4,
+            "selection": row_capacity * experts * 4,
             "ids64": capacity * 8,
             "ids32": capacity * 4,
             "norm": capacity * 4,
@@ -977,14 +977,21 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             "gate_scales": capacity * 4,
             "down_scales": capacity * 4,
         }
-        buffers = {}
-        state = {"routes": capacity, "experts": experts, "buffers": []}
-        for name, nbytes in sizes.items():
-            buf = malloc(nbytes, runtime=self._runtime)
-            buffers[name] = buf
-            state["buffers"].append(buf)
-        state.update({name: buf.ptr for name, buf in buffers.items()})
+        state = {'rows': row_capacity, 'routes': capacity, 'experts': experts, 'buffers': []}
+        try:
+            for name, nbytes in sizes.items():
+                buf = malloc(nbytes, runtime=self._runtime)
+                state['buffers'].append(buf)
+                state[name] = buf.ptr
+        except BaseException:
+            for buf in state['buffers']:
+                free(buf, runtime=self._runtime)
+            raise
         self._route_state = state
+        if old is not None:
+            self.scratch_generation += 1
+            for buf in old['buffers']:
+                free(buf, runtime=self._runtime)
         return state
 
     def device_routes(self, visit, logits_ptr, rows=1):

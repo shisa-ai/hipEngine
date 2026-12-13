@@ -19,6 +19,39 @@ def _projection(*, requested=True, fast=True):
     return projection
 
 
+def test_route_scratch_covers_rows_and_routes_and_survives_failed_growth(monkeypatch):
+    from types import SimpleNamespace
+    from hipengine.loading import inkling2_gguf_device as module
+
+    owner = _projection()
+    owner._runtime = owner._route_state = None
+    owner.scratch_generation = 0
+    live = {}
+
+    def allocate(size, runtime):
+        if len(live) == 10:
+            raise MemoryError
+        buf = SimpleNamespace(ptr=len(live), nbytes=size)
+        live[buf.ptr] = buf
+        return buf
+
+    monkeypatch.setattr(module, 'malloc', allocate)
+    monkeypatch.setattr(module, 'free', lambda buf, runtime: live.pop(buf.ptr))
+    initial = owner._route_buffers(1, 8, 128)
+    for rows in range(2, 9):
+        assert owner._route_buffers(rows, 8, 128) is initial
+    assert live[initial['routing']].nbytes >= 8 * 128 * 4
+    assert live[initial['ids64']].nbytes >= 8 * 8 * 8
+    with pytest.raises(MemoryError):
+        owner._route_buffers(9, 4, 128)
+    assert owner._route_state is initial and len(live) == 8
+    assert owner.scratch_generation == 0
+    monkeypatch.setattr(module, 'malloc', lambda size, runtime: SimpleNamespace(ptr=100, nbytes=size))
+    larger = owner._route_buffers(9, 4, 128)
+    assert larger is not initial and not live
+    assert owner.scratch_generation == 1
+
+
 def test_device_routes_are_inert_without_the_fast_expert_chain():
     # The strict profile has no shared Q8 dot and no split activation. Selecting routes on the
     # device there reached a kernel that is None and failed mid-generation with a TypeError.
