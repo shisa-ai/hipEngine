@@ -1,5 +1,5 @@
 import ctypes
-from contextlib import closing
+from contextlib import closing, nullcontext
 
 import numpy as np
 import pytest
@@ -46,6 +46,62 @@ def test_committed_attention_block_sees_causal_kv_before_ring_commit(capacity):
         assert staged_extents == [min(extent, capacity, end) for _, end in blocks]
         reference[:-1] *= gain[:-1].reshape(-1, nq, dim)
         np.testing.assert_array_equal(np.asarray(actual).view(np.uint32), reference.view(np.uint32))
+
+
+@pytest.mark.parametrize('capacity,start,rows,keep', [
+    (9, 0, 5, 0), (9, 7, 5, 1), (9, 16, 5, 3), (9, 16, 5, 5), (3, 4, 5, 2), (32, 14, 3, 1),
+    (9, 16, 9, 0), (9, 16, 5, None), (520, 509, 3, 1), (520, 510, 3, 1),
+])
+def test_provisional_attention_restores_only_rejected_slots(capacity, start, rows, keep):
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError as exc:
+        pytest.skip(f'HIP unavailable: {exc}')
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.backends import resolve_backend
+    from hipengine.kernels.hip_gfx1100.attention import inkling2_target_attention as attn
+    from hipengine.runtime.inkling2_undo import Inkling2UndoJournal
+    from hipengine.speculative.transaction import provisional_prefix
+
+    if resolve_backend('auto', execution_device=True) != 'hip_gfx1100':
+        pytest.skip('test requires gfx1100')
+    options = dict(runtime=get_hip_runtime(), geometry=[(capacity, 4, 2, 67, 15)],
+                   launch=attn.launch_tiled_attention, write=attn.launch_cache_write,
+                   split=attn.launch_split_attention, split_chunked=attn.launch_split_chunked_attention)
+    rng = np.random.default_rng(77)
+    arrays = [rng.standard_normal((start + rows + 3, *s), dtype=np.float32)
+              for s in ((4, 67), (2, 67), (2, 67), (4, 15), (4,))]
+    calls = []
+
+    def block(*args, **kwargs):
+        calls.append(args[-1])
+        attn.launch_attention_block(*args, **kwargs)
+
+    with (closing(Inkling2DeviceAttention(**options)) as serial,
+          closing(Inkling2DeviceAttention(**options, block=block)) as batch):
+        for i in range(start):
+            for owner in (serial, batch):
+                owner.step(0, i, *(a[i] for a in arrays))
+        window = [a[start:start + rows] for a in arrays]
+        for owner in (serial, batch):
+            journal = Inkling2UndoJournal()
+            cancellation = pytest.raises(GeneratorExit) if keep is None else nullcontext()
+            with cancellation, provisional_prefix(start, rows, journal.finish) as accept:
+                result = owner.step_block(0, start, *window, undo=journal)
+                if owner is serial:
+                    expected = result
+                else:
+                    np.testing.assert_array_equal(result.view(np.uint32), expected.view(np.uint32))
+                if keep is None:
+                    accept(2)
+                    raise GeneratorExit
+                accept(keep)
+            assert owner.positions[0] == start + (keep or 0)
+        assert calls == ([rows] if rows <= capacity and start + rows < 513 else [])
+        for i in range(3):
+            row = [a[start + rows + i] for a in arrays]
+            want, got = (owner.step(0, start + (keep or 0) + i, *row) for owner in (serial, batch))
+            np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
 
 
 @pytest.mark.parametrize("capacity", [3, 17])

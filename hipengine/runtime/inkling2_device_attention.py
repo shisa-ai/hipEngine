@@ -128,6 +128,16 @@ class Inkling2DeviceAttention:
         finally:
             self._borrowed_output = False
 
+    def _record_slot(self, undo, visit, position):
+        cap, _, nk, d, _ = self.geometry[visit]
+        undo.before(position, self.positions.__setitem__, visit, position)
+        if position >= cap:
+            keys, values, spans = self.banks[visit]
+            slot = position % cap
+            for ptr in (keys, values):
+                undo.device(position, self.rt, ptr + slot * nk * d * 4, nk * d * 4)
+            undo.device(position, self.rt, spans.token_positions.ptr + slot * 4, 4)
+
     def step(self, visit, position, q, key, value, bias, sink, *, undo=None, gain=None, projection=None, _resident=False):
         if self.closed or self._borrowed_output:
             raise RuntimeError("Inkling 2 attention state is closed or still has a borrowed output")
@@ -151,13 +161,8 @@ class Inkling2DeviceAttention:
         if visit not in self.banks:
             self.banks[visit] = self._make_bank(cap, nk, d)
         keys, values, spans = self.banks[visit]
-        slot = position % cap
         if undo is not None:
-            undo.before(position, self.positions.__setitem__, visit, position)
-            if position >= cap:
-                for ptr in (keys, values):
-                    undo.device(position, self.rt, ptr + slot * nk * d * 4, nk * d * 4)
-                undo.device(position, self.rt, spans.token_positions.ptr + slot * 4, 4)
+            self._record_slot(undo, visit, position)
         self.staging[:2].view(np.int32)[:] = (live, position)
         # No live key is farther away than live - 1 in this ring.
         extent = min(extent, live)
@@ -219,9 +224,13 @@ class Inkling2DeviceAttention:
             gain, block = gate_logits, self.block_sigmoid
         if gain is not None and gain.shape != (rows, nq * d):
             raise ValueError("invalid Inkling 2 attention block gain shape")
-        if block is None or undo is not None:
-            if projection is not None:
-                raise ValueError("Inkling 2 projected block attention requires committed block dispatch")
+        # A repeated slot needs its intermediate value for partial acceptance.
+        # Keep the serial path there and for the chunked reduction's distinct arithmetic.
+        if projection is not None and (block is None or undo is not None):
+            raise ValueError("Inkling 2 projected block attention requires committed block dispatch")
+        live = min(position + rows, cap)
+        chunked = self.split_chunked is not None and live >= _CHUNKED_MIN_LIVE
+        if block is None or (undo is not None and (rows > cap or chunked)):
             return np.stack([self.step(visit, position + i, *a, undo=undo, gain=None if gain is None else gain[i])
                              for i, a in enumerate(zip(*arrays, strict=True))])
         if visit not in self.banks:
@@ -229,7 +238,6 @@ class Inkling2DeviceAttention:
         keys, values, spans = self.banks[visit]
         # The farthest lag in this block cannot exceed either the final row's
         # absolute position or the live ring length minus one.
-        live = min(position + rows, cap)
         extent = min(extent, live)
         arrays = q, key, value, bias[..., :extent], sink
         if gain is not None:
@@ -256,6 +264,9 @@ class Inkling2DeviceAttention:
             dst, result, consume = out, np.empty((rows, nq, d), dtype=np.float32), None
         else:
             dst, result, consume = projection
+        if undo is not None:
+            for pos in range(position, position + rows):
+                self._record_slot(undo, visit, pos)
         with self.transfer.exchange(inp, dst, host, result, pinned=True):
             block(query, keys, values, rel, sinks, out, spans, nq, nk, d, extent, block_k, block_v, rows,
                   gain=gain_ptr)
