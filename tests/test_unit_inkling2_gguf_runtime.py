@@ -201,6 +201,9 @@ def test_inkling_gguf_production_plan_names_the_gated_route_and_keeps_f32_expert
     assert shipped[window]['strict_fallback_variant'] == exact[window]['selected_variant']
     # The eager decode attention stays the ordered split; the resident single-token visit names its own.
     assert shipped[(attention, "decode_live_ge_513")]["selected_variant"] == "split"
+    prep = ('inkling2_attention_prepare', 'resident_decode_kv')
+    assert shipped[prep]['selected_variant'] == reduced[prep]['selected_variant'] == 'decode_kv'
+    assert shipped[prep]['strict_fallback_variant'] == 'host_clip'
     resident = (attention, "resident_single_token_relative_bias")
     assert shipped[resident]["selected_variant"] == "decode_table_sigmoid"
     assert shipped[resident]["strict_fallback_variant"] == exact[resident]["selected_variant"] == "split"

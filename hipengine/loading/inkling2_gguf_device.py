@@ -234,10 +234,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             self._controller_project = partial(resolve(backend=project.backend, layer=project.layer,
                                                        quant=project.quant, variant=project.variant),
                                                target_arch=self._target_arch)
-        self._prepare_clip = self._prepare_rms = self._prepare_group = None
+        self._prepare_clip = self._prepare_rms = self._prepare_group = self._prepare_decode_kv = None
         if fast_controllers:
             for variant, name in (("clip", "_prepare_clip"), ("rms", "_prepare_rms"),
-                                  ("group", "_prepare_group")):
+                                  ("group", "_prepare_group"), ('decode_kv', '_prepare_decode_kv')):
                 key = KernelKey(backend, "inkling2_attention_prepare", "inkling2_mixed", variant)
                 if is_registered(key):
                     setattr(self, name, partial(resolve(backend=backend, layer=key.layer, quant=key.quant,
@@ -595,15 +595,27 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         for src, matrix, dst, consume in projections:
             if dst not in done:
                 self._launch_projection(src, dst, rows, 2, matrix, None)
-            if consume is not None:
+            if consume is not None and plan.decode_inputs is None:
                 consume(dst, (rows, matrix[1][0]))
-        if plan.convolve is not None:
+        if plan.convolve is not None and plan.decode_inputs is None:
             plan.convolve(projected)
         query = cursor
         key, value = query + query_bytes, query + query_bytes + kv_bytes
         rel = value + kv_bytes
         scaled = dict(first=plan.position + 1, target_arch=self._target_arch)
-        if self._prepare_group is not None:
+        prepare_kv = None
+        if plan.decode_inputs is not None:
+            # Delay preparation until attention has selected the current replay header and live spans.
+            deltas = ((projected[prep.key + 1], projected[prep.value + 1]) if plan.convolve is not None
+                      else (None, None))
+            prepare_kv = partial(self._prepare_decode_kv, query=projected[prep.query], query_out=query,
+                                 query_scale=prep.clip, heads=prep.nh, threshold=prep.threshold, alpha=alpha,
+                                 floor=floor, logscale=prep.logscale is not None, key=projected[prep.key],
+                                 value=projected[prep.value], kv_heads=prep.nkv, eps=prep.eps,
+                                 relative=projected[prep.relative], relative_out=rel, relative_scale=prep.rel_scale,
+                                 relative_threshold=prep.rel_threshold, relative_width=prep.rel_width,
+                                 dim=prep.dim, deltas=deltas, **scaled, **plan.decode_inputs)
+        elif self._prepare_group is not None:
             # One launch for the four steps; each part is the separate kernel's arithmetic.
             self._prepare_group(projected[prep.query], query, prep.clip, prep.nh, prep.threshold,
                                 alpha=alpha, floor=floor, logscale=prep.logscale is not None, **scaled,
@@ -624,7 +636,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                prep.rel_threshold, alpha=alpha, floor=floor, logscale=prep.logscale is not None,
                                **scaled)
         attended = rel + rows * prep.nh * prep.rel_width * item
-        plan.attend(query, key, value, rel, projected[prep.sink], projected[prep.gate], attended)
+        plan.attend(query, key, value, rel, projected[prep.sink], projected[prep.gate], attended,
+                    prepare_kv=prepare_kv)
         result = attended + query_bytes if result_ptr is None else result_ptr
         self._launch_projection(attended, result, rows, 2, output, None)
         if plan.output[1] is not None:

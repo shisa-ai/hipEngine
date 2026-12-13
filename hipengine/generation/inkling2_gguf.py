@@ -311,6 +311,7 @@ def register_inkling2_gguf_profiles():
     production_evidence = "worklog/entries/20261125T144054.580076Z-lhl-inkling2-mini-6a7d16.md"
     situ_evidence = "worklog/entries/20261204T071027.162952Z-lhl-inkling2-mini-432454.md"
     window_evidence = "worklog/entries/20261213T131125.892130Z-lhl-inkling2-mini-fb4be6.md"
+    decode_kv_evidence = 'worklog/entries/20261213T154202.277102Z-lhl-inkling2-mini-0434fd.md'
     tile_shared = "selected_tile4_shared_input_f32_f32_out"
     tile = "selected_tile4_f32_f32_out"
     wmma = "selected_wmma_f16_parts_f32_out"
@@ -348,6 +349,7 @@ def register_inkling2_gguf_profiles():
         ("inkling2_target_attention", "resident_block_relative_bias", "block_sigmoid", "block_table_waves",
          wave_evidence, "block_table_waves"),
         ("inkling2_attention_prepare", "resident_block_inputs", "host_clip", "clip", resident_evidence, "clip"),
+        ('inkling2_attention_prepare', 'resident_decode_kv', 'host_clip', 'decode_kv', decode_kv_evidence, 'decode_kv'),
         ("inkling2_target_attention", "resident_single_token_relative_bias", "split", "split", None,
          "decode_table_sigmoid"),
     )
@@ -368,8 +370,8 @@ def register_inkling2_gguf_profiles():
             evidence_artifact = situ_evidence
         elif production == DOWN_MIX_VARIANT:
             evidence_artifact = "worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md"
-        elif reduced_evidence == window_evidence:
-            evidence_artifact = window_evidence
+        elif reduced_evidence in (window_evidence, decode_kv_evidence):
+            evidence_artifact = reduced_evidence
         return VariantSelection(layer, name, production, exact, evidence_artifact, registry_quant=registry_quant)
 
     registered = registered_runtime_profile_keys()

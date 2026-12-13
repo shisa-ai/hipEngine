@@ -82,7 +82,37 @@ def launch_prepare_group(query, query_out, query_scale, query_heads, query_thres
         raise HipError(status, "Inkling 2 attention preparation group failed")
 
 
+@lru_cache(maxsize=2)
+def _decode_symbol(target_arch):
+    launch = _library(target_arch).hipengine_inkling2_attention_prepare_decode_kv
+    p, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    launch.argtypes = ([p] * 3 + [i, f, f, ctypes.c_double, i] + [p] * 4 + [i, f] + [p] * 3
+                       + [f, i, i, i] + [p] * 6 + [i, f] + [p] * 5 + [i, p])
+    launch.restype = ctypes.c_int
+    return launch
+
+
+def launch_prepare_decode_kv(keys, values, spans, *, query, query_out, query_scale, heads, threshold,
+                             alpha, floor, first, key, value, kv_heads, eps, relative, relative_out,
+                             relative_scale, relative_threshold, relative_width, dim, logscale, histories,
+                             fixed, deltas, taps, scale, stream=None, target_arch=None):
+    """Prepare one committed row and write K/V through its live span before decode scoring."""
+    from hipengine.kernels.hip_gfx1100.attention.inkling2_target_attention import _span_pointers
+
+    kh, vh = histories
+    kt, vt = fixed
+    kd, vd = deltas
+    status = _decode_symbol(target_arch)(
+        query, query_out, query_scale, heads, threshold, alpha, floor, first, key, keys, value, values,
+        kv_heads, eps, relative, relative_out, relative_scale, relative_threshold, relative_width, dim,
+        int(logscale), kh, vh, kt, vt, kd, vd, taps, scale, *_span_pointers(spans), spans.max_live_count,
+        capture_stream() if stream is None else stream)
+    if status != HIP_SUCCESS:
+        raise HipError(status, 'Inkling 2 decode preparation and KV update failed')
+
+
 for _backend in ("hip_gfx1100", "hip_gfx1151"):
+    register(KernelKey(_backend, 'inkling2_attention_prepare', 'inkling2_mixed', 'decode_kv'), launch_prepare_decode_kv)
     register(KernelKey(_backend, "inkling2_attention_prepare", "inkling2_mixed", "host_clip"), clip_rows)
     register(KernelKey(_backend, "inkling2_attention_prepare", "inkling2_mixed", "group"), launch_prepare_group)
     register(KernelKey(_backend, "inkling2_attention_prepare", "inkling2_mixed", "clip"), launch_prepare_clip)

@@ -151,6 +151,33 @@ def test_resident_verification_keeps_only_the_selected_target_rows(monkeypatch):
                 np.testing.assert_allclose(live.step(prompt[0]), control.step(prompt[0]), atol=1e-4, rtol=1e-5)
 
 
+def test_decode_preparation_matches_separate_kv_writes_across_wrap(monkeypatch):
+    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+                     max_sequence_length=2048, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        text = llm._get_text_generator().model
+        owner = text.projection
+        launch = owner._prepare_decode_kv
+        assert launch is not None
+        calls = set()
+
+        def observed(*args, **kwargs):
+            calls.add(bool(kwargs['deltas'][0]))
+            return launch(*args, **kwargs)
+
+        prompt = llm.tokenize(PROMPTS[0])
+        start = text.config['sliding_window_size'] - 2
+        with closing(text.session(2048)) as live, closing(text.session(2048)) as control:
+            for session in (live, control):
+                session.prefill_block((prompt * start)[:start], logits=False)
+            for token in prompt[:5]:
+                monkeypatch.setattr(owner, '_prepare_decode_kv', None)
+                expected = control.step(token)
+                monkeypatch.setattr(owner, '_prepare_decode_kv', observed)
+                np.testing.assert_array_equal(live.step(token).view('u4'), expected.view('u4'))
+            assert calls == {False, True}
+            assert live.attention.positions == control.attention.positions
+
+
 def test_eager_block_after_graph_replay_uses_current_position():
     with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
                      max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:

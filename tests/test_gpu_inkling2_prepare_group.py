@@ -78,3 +78,70 @@ def test_prepare_group_equals_the_four_separate_launches(rows, logscale):
         np.testing.assert_array_equal(many.view(np.uint32), one.view(np.uint32))
     # The group is not a copy of its input: the query rows come out clipped and scaled.
     assert not np.array_equal(grouped[0], sources[0])
+
+
+@pytest.mark.parametrize('dynamic,taps,masked', [(False, 2, False), (True, 4, False), (True, 16, True)])
+def test_decode_kv_uses_mapped_slot_and_advances_histories(dynamic, taps, masked):
+    from hipengine.core.device import Device
+    from hipengine.core.dtype import DType
+    from hipengine.core.hip import HipMemcpyKind as Copy
+    from hipengine.core.tensor import Tensor
+    from hipengine.kernels.hip_gfx1100.norm.inkling2_attention_prepare import launch_prepare_decode_kv
+    from hipengine.kvcache.spans import KVLiveSpans
+    from hipengine.runtime.inkling2_mini_reference import _clip, _rms
+
+    arch = _available()
+    rt = get_hip_runtime()
+    rng = np.random.default_rng(432)
+    nq, nk, dim, rel = 6, 2, 67, 11
+    scale = 1 / np.sqrt((2 if dynamic else 1) * taps + 1)
+    with ExitStack() as owned:
+        def upload(data):
+            ptr = rt.malloc(data.nbytes)
+            owned.callback(rt.free, ptr)
+            rt.memcpy(ptr, data.ctypes.data, data.nbytes, Copy.HOST_TO_DEVICE)
+            return ptr
+
+        def read(ptr, template):
+            result = np.empty_like(template)
+            rt.memcpy(result.ctypes.data, ptr, result.nbytes, Copy.DEVICE_TO_HOST)
+            return result
+
+        def tensor(values, dtype=DType.INT32):
+            data = np.array(values, np.uint8 if dtype == DType.BOOL else np.int32)
+            return Tensor(upload(data), data.shape, dtype, Device('hip'))
+
+        spans = KVLiveSpans(base_offsets=tensor([1, 2, 0]), live_counts=tensor([3]), max_live_count=3,
+                            token_positions=tensor([6, 4, 5]), evict_mask=tensor([0, masked, 0], DType.BOOL),
+                            row_positions=tensor([7]), storage_dtype=DType.FP32)
+        q, r, k, v = [rng.standard_normal(shape, dtype=np.float32)
+                      for shape in ((nq, dim), (nq, rel), (nk, dim), (nk, dim))]
+        histories = [rng.standard_normal((nk, dim, taps), dtype=np.float32) for _ in range(2)]
+        fixed = [rng.standard_normal(h.shape, dtype=np.float32) for h in histories]
+        delta = [rng.standard_normal((nk, 1, taps), dtype=np.float32) for _ in histories]
+        hp = tuple(map(upload, histories))
+        bank = np.full((3, nk, dim), -77, np.float32)
+        keys, values = upload(bank), upload(bank)
+        qo, ro = upload(np.zeros_like(q)), upload(np.zeros_like(r))
+        launch_prepare_decode_kv(keys, values, spans, query=upload(q), query_out=qo, query_scale=0,
+                                 heads=nq, threshold=2., alpha=0., floor=8., first=8, key=upload(k),
+                                 value=upload(v), kv_heads=nk, eps=1e-6, relative=upload(r), relative_out=ro,
+                                 relative_scale=0, relative_threshold=1., relative_width=rel, dim=dim,
+                                 logscale=False, histories=hp, fixed=tuple(map(upload, fixed)),
+                                 deltas=tuple(map(upload, delta)) if dynamic else (0, 0), taps=taps,
+                                 scale=scale, target_arch=arch)
+        np.testing.assert_allclose(read(qo, q), _clip(q.astype(float), 2.), atol=2e-6)
+        np.testing.assert_allclose(read(ro, r), _clip(r.astype(float), 1.), atol=2e-6)
+        positions = read(spans.token_positions.ptr, np.empty(3, np.int32))
+        np.testing.assert_array_equal(positions, [6, 4 if masked else 7, 5])
+        for i, (x, ptr) in enumerate(((k, keys), (v, values))):
+            history = np.concatenate((x[..., None], histories[i][..., :-1]), axis=-1)
+            np.testing.assert_array_equal(read(hp[i], history), history)
+            expected = bank.copy()
+            if not masked:
+                weights = fixed[i].astype(float) + (delta[i] if dynamic else 0)
+                convolved = (x + (history * weights).sum(axis=-1)) * scale
+                expected[2] = _rms(convolved) if i else _clip(convolved, 2.)
+            actual = read(ptr, bank)
+            np.testing.assert_array_equal(actual[:2], bank[:2])
+            np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=3e-6)

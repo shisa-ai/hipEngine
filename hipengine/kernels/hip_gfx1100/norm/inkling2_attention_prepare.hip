@@ -80,18 +80,68 @@ extern "C" int hipengine_inkling2_attention_prepare_rms(const float* x, float* o
     return hipGetLastError();
 }
 
+struct DecodeKV {
+    float *kh, *vh;
+    const float *kt, *vt, *kd, *vd;
+    int taps;
+    float scale;
+    const int32_t *offsets, *count;
+    int32_t* positions;
+    const uint8_t* evicted;
+    const int32_t* position;
+    int capacity;
+};
+
+// Each lane owns its channels, including the history shift. Match short_conv's newest-first sum.
+__device__ __forceinline__ float convolve_head(const DecodeKV& kv, bool key, const float* x,
+                                               int head, int dim, int lane, float* values) {
+    float* history = key ? kv.kh : kv.vh;
+    const float* fixed = key ? kv.kt : kv.vt;
+    const float* delta = key ? kv.kd : kv.vd;
+    float squares[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int col = lane + 32 * g;
+        float value = 0;
+        if (col < dim) {
+            const int ch = head * dim + col;
+            float* h = history + ch * kv.taps;
+            const float input = x[ch];
+            float carry = input, sum = 0;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                if (i >= kv.taps) break;
+                const float previous = h[i];
+                h[i] = carry;
+                float tap = fixed[ch * kv.taps + i];
+                if (delta) tap += delta[head * kv.taps + i];
+                sum += carry * tap;
+                carry = previous;
+            }
+            value = (input + sum) * kv.scale;
+        }
+        values[g] = value;
+        squares[g] = __fmul_rn(value, value);
+    }
+    float total = (squares[0] + squares[2]) + (squares[1] + squares[3]);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2) total += __shfl_down(total, offset, 32);
+    return __shfl(total, 0);
+}
+
 // The four preparation steps of an attention row as one launch, block 4 * row + part:
 //   0 query clip (its scale, the log position scale), 1 key clip, 2 value RMS norm,
 //   3 relative clip (its scale and width, the log position scale). Every part is the arithmetic of
 // the kernel above for that tensor, with the log position scale only when `logscale` is set.
+template<bool decode>
 __global__ void inkling2_prepare_group(
         const float* q, float* q_out, const float* q_scale, int q_heads, float q_threshold, float alpha,
         double floor, int first, const float* k, float* k_out, int k_heads, float k_threshold,
         const float* v, float* v_out, int v_heads, float eps, const float* r, float* r_out,
-        const float* r_scale, int r_heads, float r_threshold, int r_dim, int dim, int logscale) {
+        const float* r_scale, int r_heads, float r_threshold, int r_dim, int dim, int logscale, DecodeKV kv) {
     const int lane = threadIdx.x % 32;
     const int waves = blockDim.x / 32;
-    const int row = blockIdx.x / 4;
+    const int row = decode ? 0 : blockIdx.x / 4;
     const int part = blockIdx.x % 4;
     const float* x;
     float* out;
@@ -118,10 +168,20 @@ __global__ void inkling2_prepare_group(
         const double position = first + row;
         factor_s = (float)(1.0 + (double)alpha * log(fmax(1.0, position / floor)));
     }
-    for (int head = threadIdx.x / 32; head < heads; head += waves) {
+    const int start = (decode ? blockIdx.x / 4 * waves : 0) + threadIdx.x / 32;
+    for (int head = start; head < heads; head += decode ? heads : waves) {
         const size_t base = (size_t(row) * heads + head) * width;
-        float w[4];
-        const float total = wave_square_sum(x + base, scale ? scale + head * width : nullptr, lane, width, w);
+        float w[4], total;
+        if (decode && (part == 1 || part == 2)) {
+            total = convolve_head(kv, part == 1, x, head, dim, lane, w);
+            // An evicted slot suppresses the cache write, not the convolution history update.
+            const int slot = *kv.position % kv.capacity;
+            if (slot >= *kv.count || kv.evicted[slot]) return;
+            out += size_t(kv.offsets[slot]) * heads * dim;
+            if (part == 1 && head == 0 && lane == 0) kv.positions[slot] = *kv.position;
+        } else {
+            total = wave_square_sum(x + base, scale ? scale + head * width : nullptr, lane, width, w);
+        }
         if (clip) {
             const float factor = __fmul_rn(fminf(1.0f, threshold / (sqrtf(total) + 1e-6f)), factor_s);
             #pragma unroll
@@ -144,8 +204,26 @@ extern "C" int hipengine_inkling2_attention_prepare_group(
     if (!q || !q_out || !k || !k_out || !v || !v_out || !r || !r_out || rows <= 0 || dim <= 0 || dim > 128
             || r_dim <= 0 || r_dim > 128 || q_heads <= 0 || k_heads <= 0 || v_heads <= 0 || r_heads <= 0)
         return hipErrorInvalidValue;
-    hipLaunchKernelGGL(inkling2_prepare_group, dim3(4 * rows), dim3(128), 0, stream, q, q_out, q_scale, q_heads,
+    hipLaunchKernelGGL((inkling2_prepare_group<false>), dim3(4 * rows), dim3(128), 0, stream, q, q_out, q_scale, q_heads,
                        q_threshold, alpha, floor, first, k, k_out, k_heads, k_threshold, v, v_out, v_heads, eps,
-                       r, r_out, r_scale, r_heads, r_threshold, r_dim, dim, logscale);
+                       r, r_out, r_scale, r_heads, r_threshold, r_dim, dim, logscale, DecodeKV{});
+    return hipGetLastError();
+}
+
+extern "C" int hipengine_inkling2_attention_prepare_decode_kv(
+        const float* q, float* q_out, const float* q_scale, int nq, float threshold, float alpha,
+        double floor, int first, const float* k, float* keys, const float* v, float* values, int nk, float eps,
+        const float* r, float* r_out, const float* r_scale, float r_threshold, int r_dim, int dim, int logscale,
+        float* kh, float* vh, const float* kt, const float* vt, const float* kd, const float* vd, int taps,
+        float scale, const int32_t* offsets, const int32_t* count, int32_t* positions, const uint8_t* evicted,
+        const int32_t* position, int capacity, hipStream_t stream) {
+    if (!q || !q_out || !k || !keys || !v || !values || !r || !r_out || dim <= 0 || dim > 128 ||
+        r_dim <= 0 || r_dim > 128 || nk <= 0 || nq < nk || nq % nk || !kh || !vh || !kt || !vt ||
+        bool(kd) != bool(vd) || taps <= 0 || taps > 16 || capacity <= 0 || !offsets || !count ||
+        !positions || !evicted || !position) return hipErrorInvalidValue;
+    DecodeKV kv{kh, vh, kt, vt, kd, vd, taps, scale, offsets, count, positions, evicted, position, capacity};
+    hipLaunchKernelGGL((inkling2_prepare_group<true>), dim3(4 * ((nq + 3) / 4)), dim3(128), 0, stream,
+                       q, q_out, q_scale, nq, threshold, alpha, floor, first, k, keys, nk, threshold, v, values,
+                       nk, eps, r, r_out, r_scale, nq, r_threshold, r_dim, dim, logscale, kv);
     return hipGetLastError();
 }

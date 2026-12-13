@@ -276,7 +276,7 @@ class Inkling2DeviceAttention:
         return result
 
     def step_block_resident(self, visit, position, query, key, value, rel, sink, gate, out, table, rel_width, rows,
-                            *, undo=None):
+                            *, undo=None, prepare_kv=None):
         """Block attention over device-resident inputs, with the relative bias read from a lag table.
 
         The caller owns the stream: nothing here fences, so later launches on stream zero
@@ -286,6 +286,8 @@ class Inkling2DeviceAttention:
             raise RuntimeError("Inkling 2 attention state is closed or still has a borrowed output")
         if self.block_table is None and not (rows == 1 and self.decode_table is not None):
             raise RuntimeError("Inkling 2 resident block attention requires the lag-table kernel")
+        if prepare_kv is not None and (rows != 1 or self.decode_table is None or undo is not None):
+            raise ValueError('Fused KV preparation requires a single committed decode row')
         recording = getattr(self, "capture_headers", None) is not None
         if not recording and position != self.positions.get(visit, 0):
             raise ValueError("Inkling 2 attention position must advance in order")
@@ -320,7 +322,7 @@ class Inkling2DeviceAttention:
                 self._reserve_scores()
             self.decode_table(query, keys, values, rel, sink, out, spans, nq, nk, d, extent, key, value, rows,
                               gain=gate, table=table, rel_width=rel_width, scores=self.scores,
-                              gain_out=self._gain_buffer())
+                              gain_out=self._gain_buffer(), prepare_kv=prepare_kv)
         else:
             self.block_table(query, keys, values, rel, sink, out, spans, nq, nk, d, extent, key, value, rows,
                              gain=gate, table=table, rel_width=rel_width)

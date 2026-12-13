@@ -208,7 +208,8 @@ def _build_decode_values(target_arch):
 
 
 def launch_decode_table_attention(q, k, v, rel, sink, out, spans, nq, nk, dim, extent, block_k, block_v, rows,
-                                  *, gain, table, rel_width, scores, gain_out, stream=None, target_arch=None):
+                                  *, gain, table, rel_width, scores, gain_out, prepare_kv=None, stream=None,
+                                  target_arch=None):
     """One-row attention over device-resident inputs with the bias read from a lag table.
 
     Bit-exact with ``launch_attention_block_table_sigmoid`` at one row: the same score tree and
@@ -221,7 +222,10 @@ def launch_decode_table_attention(q, k, v, rel, sink, out, spans, nq, nk, dim, e
     if not scores or not gain_out or not table:
         raise ValueError("invalid Inkling 2 decode table attention scratch or lag table")
     resolved = capture_stream() if stream is None else stream
-    launch_cache_write(block_k, block_v, k, v, spans, nk * dim, stream=resolved, target_arch=target_arch)
+    if prepare_kv is None:
+        launch_cache_write(block_k, block_v, k, v, spans, nk * dim, stream=resolved, target_arch=target_arch)
+    else:
+        prepare_kv(k, v, spans, stream=resolved)
     pointers = _span_pointers(spans)
     capacity = spans.max_live_count
     status = _build_decode_scores(target_arch)(

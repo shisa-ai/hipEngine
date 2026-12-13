@@ -95,6 +95,13 @@ class Inkling2DeviceConvolution:
             raise ValueError("Inkling 2 convolution history geometry changed")
         return history
 
+    def decode_kv_inputs(self, visit, kt, vt, *, dynamic):
+        """Borrow this visit's live histories and immutable taps for one committed row."""
+        histories = tuple(self._history(visit, name, (len(taps),), taps).ptr
+                          for name, taps in (('k', kt), ('v', vt)))
+        fixed = self._static_tap_ptr(visit, 'k', kt), self._static_tap_ptr(visit, 'v', vt)
+        return dict(histories=histories, fixed=fixed, taps=self.width, scale=self._scale(dynamic))
+
     def _snapshot(self, history, position, undo):
         if undo is not None:
             undo.device(position, self.rt, history.ptr, history.nbytes)

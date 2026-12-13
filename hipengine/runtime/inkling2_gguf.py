@@ -219,14 +219,20 @@ class Inkling2GGUFText(Inkling2TextReference):
             norm_tensors = tuple(tensors[layer + "." + name + ".weight"].name for name in norm_names)
         table = coefficient("rel_logits_proj.proj", w.dense(attn + "rel_logits_proj.proj").T, ":lag")
 
-        def attend(q, k, v, rel, sink, gate, out):
+        def attend(q, k, v, rel, sink, gate, out, *, prepare_kv=None):
             session.attention.step_block_resident(slot, pos, q, k, v, rel, sink, gate, out, table, rel_width, rows,
-                                                  undo=undo)
+                                                  undo=undo, prepare_kv=prepare_kv)
+
+        decode_inputs = None
+        if (rows == 1 and undo is None and device is not None and ksize <= 16
+                and projection._prepare_decode_kv is not None and session.attention.decode_table is not None):
+            taps = static_taps if dynamic else kv_taps
+            decode_inputs = conv.decode_kv_inputs(slot, taps('k'), taps('v'), dynamic=dynamic)
 
         return SimpleNamespace(
             rows=rows, hidden=inputs[0].shape[1], position=pos, eps=c["rms_norm_eps"], sources=sources,
             controllers=controllers, norm_weights=norm_weights, norm_names=norm_tensors, groups=groups,
-            convolve=convolve, attend=attend,
+            convolve=convolve, attend=attend, decode_inputs=decode_inputs,
             prepare=SimpleNamespace(
                 nh=nh, nkv=nkv, dim=dim, rel_width=rel_width, eps=c["rms_norm_eps"],
                 clip=coefficient("q_l2_clip.scale", w.dense(attn + "q_l2_clip.scale")),
