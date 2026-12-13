@@ -139,7 +139,7 @@ for request latency.
 
 ## H. Validate and hand off
 
-- [ ] Run production operator and model-quality gates.
+- [x] Run production operator and model-quality gates. The [NVFP4 operator](../../worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md) passed its float64 and bitwise checks. `scripts/inkling2_profile_gate.py` passed all six checks at `15b7f9e73` (9/12 tasks in each profile, no regressions). At `908eba9bc`, `scripts/quality_gate.py --model MODEL --backend hip_gfx1100 --output REPORT` on epyc's W7900 scored 4,030 gold tokens across 14 items for mainline UD-Q4_K_M. Production minus strict mean negative log-likelihood was −0.00000176 nats/token. Every category passed, both profiles retrieved 16/16 answers, and all three production runs gave identical finite logits. Rerun after arithmetic changes.
 - [ ] Confirm public generation and serving dispatch.
 - [ ] Run regression tests for shared consumers.
 - [ ] Update architecture and campaign documentation.
