@@ -20,8 +20,8 @@ the report lists them under ``not_covered``.
 The arms are built the way ``hipengine.LLM`` builds them (same quant and
 profile resolution), and teacher forcing drives the generator's single-request
 runner: ``reset()``, ``prefill(ids)`` and ``step(token)``, each returning a
-result with full-vocabulary ``logits``. A model whose generator has no such
-runner is refused by name.
+result with full-vocabulary ``logits``. Inkling GGUF uses a fresh text session
+per item and its profile's prompt block width instead.
 
 Example (gfx1151, about 10 minutes for both arms on a 35B-A3B MoE)::
 
@@ -35,6 +35,7 @@ Exit status: 0 pass, 1 fail, 2 usage or capability error.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -333,19 +334,58 @@ def forcing_runner(generator: Any) -> Any:
     return runner
 
 
+def _inkling_session_api(generator: Any) -> bool:
+    from hipengine.generation.inkling2_gguf import Inkling2GGUFGenerator
+
+    return isinstance(generator, Inkling2GGUFGenerator)
+
+
+def _inkling_prompt(messages: Sequence[Mapping[str, Any]]) -> str:
+    from scripts.inkling2_gguf_task_check import _PREFIX, _SUFFIX
+
+    if (len(messages) != 1 or messages[0].get('role') != 'user'
+            or not isinstance(messages[0].get('content'), str)):
+        raise GateError('Inkling quality prompts require a single user text message')
+    return _PREFIX + messages[0]['content'] + _SUFFIX
+
+
+def _force_session(generator: Any, prompt: Sequence[int], gold: Sequence[int]) -> Trajectory:
+    if not prompt or not gold:
+        raise GateError('empty prompt or gold sequence')
+    length = len(prompt) + len(gold)
+    if length > generator.max_sequence_length:
+        raise GateError(f'prompt and gold need {length} tokens, exceeding context {generator.max_sequence_length}')
+    trajectory = Trajectory()
+    width = generator.prefill_block_width
+    with closing(generator.model.session(length - 1)) as session:
+        for start in range(0, len(prompt), width):
+            block = prompt[start:start + width]
+            final = start + len(block) == len(prompt)
+            if len(block) == 1:
+                scores = session.step(block[0], logits=final)
+            else:
+                scores = session.prefill_block(block, logits=final)
+        trajectory.add(scores, gold[0])
+        for previous, target in zip(gold[:-1], gold[1:]):
+            trajectory.add(session.step(previous), target)
+    return trajectory
+
+
 def encode_items(generator: Any, gold: Sequence[GoldItem], retrieval: Sequence[GoldItem]
                  ) -> tuple[list[dict[str, Any]], dict[str, list[list[int]]]]:
-    tokenizer = generator.tokenizer
-    render = getattr(generator, "render_chat_prompt", None)
-    if not callable(render):
+    inkling = _inkling_session_api(generator)
+    if not inkling and not callable(getattr(generator, 'render_chat_prompt', None)):
         raise GateError(f"{type(generator).__name__} has no render_chat_prompt")
+    tokenize = generator.tokenize if inkling else generator.tokenizer.encode
 
     def encode(text: str) -> list[int]:
-        return [int(t) for t in tokenizer.encode(text)]
+        return [int(t) for t in tokenize(text)]
 
     encoded, spans = [], {}
     for item in (*gold, *retrieval):
-        prompt = encode(render(list(item.messages), enable_thinking=False))
+        text = (_inkling_prompt(item.messages) if inkling else
+                generator.render_chat_prompt(list(item.messages), enable_thinking=False))
+        prompt = encode(text)
         if item.is_retrieval:
             gold_ids, spans[item.id] = retrieval_gold_tokens(encode, item.answers)
         else:
@@ -357,11 +397,13 @@ def encode_items(generator: Any, gold: Sequence[GoldItem], retrieval: Sequence[G
 
 def run_arm(generator: Any, items: Sequence[Mapping[str, Any]], *, label: str
             ) -> dict[str, Trajectory]:
-    runner = forcing_runner(generator)
+    runner = None if _inkling_session_api(generator) else forcing_runner(generator)
     out = {}
     for item in items:
         started = time.perf_counter()
-        out[item["id"]] = teacher_force(runner, item["prompt_ids"], item["gold_ids"])
+        prompt, gold = item['prompt_ids'], item['gold_ids']
+        out[item['id']] = (_force_session(generator, prompt, gold) if runner is None else
+                           teacher_force(runner, prompt, gold))
         print(f"[{label}] {item['id']}: {len(item['prompt_ids'])} prompt + "
               f"{len(item['gold_ids'])} gold tokens, "
               f"nll {_mean(out[item['id']].nll):.4f} ({time.perf_counter() - started:.1f}s)",
