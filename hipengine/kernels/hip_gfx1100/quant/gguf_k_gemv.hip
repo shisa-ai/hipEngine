@@ -1944,7 +1944,7 @@ __global__ void gguf_k_selected_silu_prefill_out_kernel(
   }
 }
 
-template <typename scalar_t, typename out_t, int qtype>
+template <typename scalar_t, typename out_t, int qtype, bool convolve = false>
 __device__ __forceinline__ void pack8_project(
     const scalar_t* __restrict__ x,
     const uint8_t* __restrict__ qweight,
@@ -1952,7 +1952,8 @@ __device__ __forceinline__ void pack8_project(
     int rows,
     int in_features,
     int out_features,
-    int out_packed, int out_pack) {
+    int out_packed, int out_pack, float* history = nullptr, const float* taps = nullptr,
+    int width = 0, float scale = 0) {
   const int row = blockIdx.y;
   const int tid = threadIdx.x;
   if (out_pack >= out_packed || row >= rows) return;
@@ -2005,7 +2006,24 @@ __device__ __forceinline__ void pack8_project(
 
   GGUF_K_PACK8_REDUCE(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
                       r0, r1, r2, r3, r4, r5, r6, r7);
-  if (tid == 0) {
+  if constexpr (convolve) {
+    // One lane per channel sums the four wave partials in the original order.
+    if (tid >= 8) return;
+    float raw = 0;
+    for (int g = 0; g < 4; ++g) raw += xchg[g * 8 + tid];
+    const int ch = out_col + tid;
+    float carry = raw, sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      if (j >= width) break;
+      const size_t k = size_t(ch) * width + j;
+      const float previous = history[k];
+      history[k] = carry;
+      sum += carry * taps[k];
+      carry = previous;
+    }
+    out[ch] = (raw + sum) * scale;
+  } else if (tid == 0) {
     const int64_t out_base = static_cast<int64_t>(row) * out_features + out_col;
     store_output<out_t>(out, out_base + 0, r0);
     store_output<out_t>(out, out_base + 1, r1);
@@ -2016,6 +2034,12 @@ __device__ __forceinline__ void pack8_project(
     store_output<out_t>(out, out_base + 6, r6);
     store_output<out_t>(out, out_base + 7, r7);
   }
+}
+
+__global__ __launch_bounds__(128) void gguf_q8_0_pack8_conv(
+    const float* x, const uint8_t* w, float* y, float* history, const float* taps,
+    int n, int m, int width, float scale) {
+  pack8_project<float, float, 8, true>(x, w, y, 1, n, m, m / 8, blockIdx.x, history, taps, width, scale);
 }
 
 template <typename scalar_t, typename out_t, int qtype>
@@ -5681,6 +5705,15 @@ static int launch_q8_0_iu8_wmma_prefill_f32_f32(
 }
 
 }  // namespace
+
+extern "C" int hipengine_gguf_q8_0_pack8_conv_f32_f32_out(
+    const float* x, const uint8_t* w, float* y, float* history, const float* taps,
+    int n, int m, int width, float scale, hipStream_t stream) {
+  if (!x || !w || !y || !history || !taps || n <= 0 || n % 32 || m <= 0 || m % 8 || width <= 0 || width > 16)
+    return hipErrorInvalidValue;
+  gguf_q8_0_pack8_conv<<<m / 8, 128, 0, stream>>>(x, w, y, history, taps, n, m, width, scale);
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_gguf_q8_0_group4_pack8_f32_f32_out(
     const float* x0, const uint8_t* w0, float* y0, int m0,

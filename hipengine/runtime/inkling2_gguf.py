@@ -229,6 +229,9 @@ class Inkling2GGUFText(Inkling2TextReference):
             taps = static_taps if dynamic else kv_taps
             decode_inputs = conv.decode_kv_inputs(slot, taps('k'), taps('v'), dynamic=dynamic)
 
+        post_taps = w.dense(layer + '.attn_sconv.weight')[:, 0, ::-1]
+        post_inputs = (partial(conv.static_inputs, slot, 'attn_sconv', post_taps)
+                       if rows == 1 and device is not None and undo is None and ksize <= 16 else None)
         return SimpleNamespace(
             rows=rows, hidden=inputs[0].shape[1], position=pos, eps=c["rms_norm_eps"], sources=sources,
             controllers=controllers, norm_weights=norm_weights, norm_names=norm_tensors, groups=groups,
@@ -241,9 +244,9 @@ class Inkling2GGUFText(Inkling2TextReference):
                 rel_threshold=c["rel_l2_clip_threshold"],
                 logscale=None if visit.is_local else (c["log_scaling_alpha"], c["log_scaling_n_floor"]),
                 query=0, relative=1, sink=2, gate=3, key=4, value=value_index),
+            post_inputs=post_inputs,
             output=(*names("wo_ud.weight"),
-                    partial(conv.apply_static, slot, "attn_sconv", w.dense(layer + ".attn_sconv.weight")[:, 0, ::-1],
-                            position=pos, undo=undo)),
+                    partial(conv.apply_static, slot, "attn_sconv", post_taps, position=pos, undo=undo)),
             device=device)
 
     def _resident_controllers(self, controllers, *, norm_weights, eps):

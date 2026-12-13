@@ -157,7 +157,13 @@ def test_decode_preparation_matches_separate_kv_writes_across_wrap(monkeypatch):
         text = llm._get_text_generator().model
         owner = text.projection
         launch = owner._prepare_decode_kv
-        assert launch is not None
+        post = owner._q8_post
+        assert launch is not None and post is not None
+        histories = set()
+
+        def projected(x, weight, out, history, *args):
+            histories.add(history)
+            return post(x, weight, out, history, *args)
         calls = set()
 
         def observed(*args, **kwargs):
@@ -171,10 +177,14 @@ def test_decode_preparation_matches_separate_kv_writes_across_wrap(monkeypatch):
                 session.prefill_block((prompt * start)[:start], logits=False)
             for token in prompt[:5]:
                 monkeypatch.setattr(owner, '_prepare_decode_kv', None)
+                monkeypatch.setattr(owner, '_q8_post', None)
                 expected = control.step(token)
                 monkeypatch.setattr(owner, '_prepare_decode_kv', observed)
+                monkeypatch.setattr(owner, '_q8_post', projected)
                 np.testing.assert_array_equal(live.step(token).view('u4'), expected.view('u4'))
             assert calls == {False, True}
+            assert histories == {buf.ptr for (_, key), buf in live.convolution.histories.items()
+                                 if key == 'attn_sconv'} and histories
             assert live.attention.positions == control.attention.positions
 
 

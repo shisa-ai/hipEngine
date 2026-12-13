@@ -102,6 +102,11 @@ class Inkling2DeviceConvolution:
         fixed = self._static_tap_ptr(visit, 'k', kt), self._static_tap_ptr(visit, 'v', vt)
         return dict(histories=histories, fixed=fixed, taps=self.width, scale=self._scale(dynamic))
 
+    def static_inputs(self, visit, name, taps):
+        """Borrow state for a committed projection with a static convolution epilogue."""
+        history = self._history(visit, name, (len(taps),), taps)
+        return history.ptr, self._static_tap_ptr(visit, name, taps), self.width, self._scale(False)
+
     def _snapshot(self, history, position, undo):
         if undo is not None:
             undo.device(position, self.rt, history.ptr, history.nbytes)

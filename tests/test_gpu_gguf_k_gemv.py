@@ -380,6 +380,43 @@ def test_q8_0_gr_up_sigmoid_mean_is_bit_exact_to_primitive_chain() -> None:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize('width', [1, 4, 16])
+def test_q8_0_pack8_static_convolution(width):
+    from contextlib import ExitStack
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import gguf_q8_0_pack8_conv_f32_f32_out
+
+    rt = get_hip_runtime()
+    rng = np.random.default_rng(87)
+    m, n = 64, 256
+    weights = make_q8_0_weight(m, n)
+    blocks = weights.reshape(m, -1, 34)
+    dense = (blocks[..., :2].view(np.float16).astype(float) * blocks[..., 2:].view(np.int8)).reshape(m, n)
+    taps, history = rng.standard_normal((2, m, width), dtype=np.float32)
+    x = rng.standard_normal(n, dtype=np.float32)
+    scale = (width + 1) ** -0.5
+    with ExitStack() as stack:
+        def upload(a):
+            ptr = rt.malloc(a.nbytes)
+            stack.callback(rt.free, ptr)
+            rt.memcpy(ptr, a.ctypes.data, a.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            return ptr
+
+        result = np.zeros(m, np.float32)
+        out, h = upload(result), upload(history)
+        gguf_q8_0_pack8_conv_f32_f32_out(upload(x), upload(weights), out, h, upload(taps), n, m, width,
+                                         scale, library=build_gguf_k_gemv(load=True), runtime=rt)
+        actual = np.empty_like(history)
+        rt.memcpy(actual.ctypes.data, h, actual.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        rt.memcpy(result.ctypes.data, out, result.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+    raw = dense @ x
+    expected = np.column_stack((raw, history[:, :-1]))
+    np.testing.assert_array_equal(actual[:, 1:], history[:, :-1])
+    np.testing.assert_allclose(actual[:, 0], raw, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(result, (raw + (expected * taps).sum(axis=1)) * scale, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 def test_q8_0_pack8_f32_matches_scalar_gemv_bits() -> None:
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import (

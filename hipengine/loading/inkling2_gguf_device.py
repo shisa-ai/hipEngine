@@ -112,6 +112,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._q8_decode = (self._bind_packed(Q.Q8_0, resolve(backend=decode.backend, layer=decode.layer,
                                                            quant=decode.quant, variant=decode.variant))
                            if is_registered(decode) else None)
+        post = KernelKey(backend, 'linear', 'gguf_q8_0', 'pack8_conv_f32_f32_out')
+        self._q8_post = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=post.layer,
+                                                         quant=post.quant, variant=post.variant))
+                         if self._q8_decode and is_registered(post) else None)
         grouped = KernelKey(backend, "linear", "gguf_q8_0", "group4_pack8_f32_f32_out")
         self._q8_group = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=grouped.layer,
                                                           quant=grouped.quant, variant=grouped.variant))
@@ -639,6 +643,12 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         plan.attend(query, key, value, rel, projected[prep.sink], projected[prep.gate], attended,
                     prepare_kv=prepare_kv)
         result = attended + query_bytes if result_ptr is None else result_ptr
+        weight, (m, n), packed = output
+        if (plan.post_inputs is not None and self._q8_post is not None and packed == Q.Q8_0
+                and m == plan.hidden and m >= _Q8_DECODE_MIN_OUTPUTS and not m % 8 and not n % 32):
+            history, taps, width, scale = plan.post_inputs()
+            self._q8_post(attended, weight.ptr, result, history, taps, n, m, width, scale)
+            return result
         self._launch_projection(attended, result, rows, 2, output, None)
         if plan.output[1] is not None:
             plan.output[1](result, (rows, output[1][0]))
