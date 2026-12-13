@@ -104,9 +104,9 @@ for request latency.
 
 ## D. Reduce kernel boundaries
 
-On epyc’s W7900, clean `ff1a9e09f` passed all six checks in
+On epyc’s W7900, clean revisions `ff1a9e09f` and `302eeb7cb` each passed all six checks in
 `scripts/inkling2_profile_gate.py MODEL --backend hip_gfx1100 --candidate production --json REPORT`.
-Both profiles scored 9/12 with no task regressions. For the same UD-Q4_K_M file,
+Both profiles scored 9/12 with no task regressions on either revision. For the same UD-Q4_K_M file,
 `scripts/quality_gate.py --model MODEL --backend hip_gfx1100 --output REPORT`
 resolved `gguf_inkling2` automatically. Production and strict used different
 plans. Mean production minus strict negative log likelihood was −0.00000176
@@ -116,7 +116,7 @@ tokens. All three production runs agreed.
 - [x] Fuse residual, normalization and controller preparation. Keep the existing residual update, grouped input norms and fused controller projections. At `3429878c0`, `prep_stream.py MODEL` used `scripts/inkling2_decode_bench.py` on epyc’s W7900 (production UD-Q4_K_M, 128 outputs, three pairs per order). Against disabling those three operations together, median decode rose 25.07–25.35% at 47 prompt tokens, 20.50–20.56% at 575 and 17.49–17.61% at 2,057. All 18 pairs improved with identical IDs and at least 126 graph replays per run. All 57 residual and controller GPU tests passed. These are combined gains over the unfused control, not a new speedup.
 - [x] Fuse attention preparation, convolution and KV updates. [Committed decode](../../worklog/entries/20261213T154202.277102Z-lhl-inkling2-mini-0434fd.md) improved W7900 throughput in all 18 pairs with identical IDs. Provisional rows retain separate rollback-aware operations.
 - [x] Fuse output projection and downstream preparation. [Q8_0 projection and static convolution](../../worklog/entries/20261213T162635.251975Z-lhl-inkling2-mini-bf4768.md) improved all 18 W7900 pairs with identical IDs. The residual reduction still needs the whole row.
-- [ ] Evaluate persistent kernel groups.
+- [x] Evaluate persistent kernel groups. Keep the current NVFP4 decode gate/up kernel. [Persistent groups](../../benchmarks/EXPERIMENTS.md) reused the activation across output columns but reduced median paired throughput by 3.424% on the W7900.
 - [ ] Evaluate device-driven execution schedules.
 - [ ] Fuse vocabulary projection and token selection.
 
