@@ -13,6 +13,7 @@ from hipengine.kernels.registry import KernelKey, register
 
 
 SHARED_SITU_VARIANT = "selected_shared_situ_f32_f32_out"
+DOWN_MIX_VARIANT = "selected_top8_down_mix_f32_f32_out"
 
 
 def _ambient(stream):
@@ -97,6 +98,21 @@ def _launch_shared_situ(x, weight, output, ids, scales, routes, experts, in_feat
 
 
 @lru_cache(maxsize=None)
+def _down_mix(target_arch):
+    fn = _library(target_arch).hipengine_gguf_nvfp4_selected_top8_down_mix_f32_f32_out
+    fn.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int, ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _launch_down_mix(x, weight, output, ids, scales, mix, experts, *, target_arch, stream=0):
+    """Project eight 1152-wide routes and mix them into one 2304-wide row."""
+    status = _down_mix(target_arch)(x, weight, output, ids, scales, mix, experts, _ambient(stream))
+    if status != HIP_SUCCESS:
+        raise HipError(status, "GGUF NVFP4 top-eight down projection and mix failed")
+
+
+@lru_cache(maxsize=None)
 def _tiled(target_arch, shared):
     layout = "_shared_input" if shared else ""
     fn = getattr(_library(target_arch), f"hipengine_gguf_nvfp4_selected_tile4{layout}_f32_f32_out")
@@ -129,6 +145,8 @@ for _backend in ("hip_gfx1100", "hip_gfx1151"):
     for _fp4, _name in ((False, "selected_shared"), (True, "selected_shared_register_fp4")):
         register(KernelKey(_backend, "moe_linear", "gguf_nvfp4", f"{_name}_f32_f32_out"),
                  partial(_launch_shared_selected, target_arch=_arch, register_fp4=_fp4))
+    register(KernelKey(_backend, "moe_linear", "gguf_nvfp4", DOWN_MIX_VARIANT),
+             partial(_launch_down_mix, target_arch=_arch))
     register(KernelKey(_backend, "moe_linear", "gguf_nvfp4", SHARED_SITU_VARIANT),
              partial(_launch_shared_situ, target_arch=_arch))
     register(KernelKey(_backend, "moe_linear", "gguf_nvfp4", "selected_tile4_f32_f32_out"),

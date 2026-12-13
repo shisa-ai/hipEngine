@@ -23,7 +23,7 @@ from hipengine.kernels.hip_gfx1100.norm import (  # noqa: F401
     inkling2_residual,
 )
 from hipengine.kernels.hip_gfx1100.quant import inkling2_short_conv  # noqa: F401
-from hipengine.kernels.hip_gfx1100.quant.gguf_nvfp4_gemv import SHARED_SITU_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_nvfp4_gemv import DOWN_MIX_VARIANT, SHARED_SITU_VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.gguf import GGUFReader
 from hipengine.loading.inkling2_gguf import Inkling2GGUFWeights
@@ -324,7 +324,8 @@ def register_inkling2_gguf_profiles():
          window_evidence, tile_shared),
         ("moe_linear", "two_to_four_decode_rows_top8_nvfp4_gate_n1152_or_2304_m2304", strict, counted_q8,
          counted_q8_evidence, strict),
-        ("moe_linear", "single_token_top8_nvfp4_split_down_n1152_m2304", strict, split_q8, split_q8_evidence, strict),
+        ("moe_linear", "single_token_top8_nvfp4_split_down_n1152_m2304", strict, split_q8, split_q8_evidence,
+         DOWN_MIX_VARIANT),
         ("moe_linear", "two_to_four_decode_rows_top8_nvfp4_split_down_n1152_m2304", strict, counted_split_q8,
          counted_split_q8_evidence, strict),
         ("moe_linear", "prompt_block_ge_192_rows_top8_nvfp4_gate_n2304_m2304", tile_shared, wmma, wmma_evidence, wmma),
@@ -362,6 +363,8 @@ def register_inkling2_gguf_profiles():
         evidence_artifact = production_evidence if production != exact else None
         if production == SHARED_SITU_VARIANT:
             evidence_artifact = situ_evidence
+        elif production == DOWN_MIX_VARIANT:
+            evidence_artifact = "worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md"
         elif reduced_evidence == window_evidence:
             evidence_artifact = window_evidence
         return VariantSelection(layer, name, production, exact, evidence_artifact, registry_quant=registry_quant)

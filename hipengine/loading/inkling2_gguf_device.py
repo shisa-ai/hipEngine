@@ -156,6 +156,11 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         # row is not copied once per route. Banks without it replicate the row in one launch.
         self._shared_selected_launches = {}
         self._shared_situ_launches = {}
+        self._down_mix_launches = {}
+        down_mix = KernelKey(backend, "moe_linear", "gguf_nvfp4", gguf_nvfp4_gemv.DOWN_MIX_VARIANT)
+        if fast_experts and is_registered(down_mix):
+            self._down_mix_launches[Q.NVFP4] = resolve(backend=backend, layer=down_mix.layer,
+                                                       quant=down_mix.quant, variant=down_mix.variant)
         self._replicate = None
         shared = KernelKey(backend, "moe_linear", "gguf_nvfp4", "selected_shared_register_fp4_f32_f32_out")
         if is_registered(shared):
@@ -1093,7 +1098,11 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                                        routes, experts, gn, gm)
                     self._activation(interim, active, routes, dn, mapping.gate_cap, mapping.up_cap)
                 down_scales = int(route["down_scales"] or 0)
-                if grouped:
+                down_mix = (self._down_mix_launches.get(down_q)
+                            if routes == k == 8 and dn == 1152 and dm == 2304 else None)
+                if down_mix is not None:
+                    down_mix(active, down_weight.ptr, out_ptr, ids_ptr, down_scales, mix_ptr, experts)
+                elif grouped:
                     self._tiled_launches[down_q](active, down_weight.ptr, interim, records, down_scales,
                                                  routes, routes, experts, dn, dm)
                 else:
@@ -1102,7 +1111,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             else:
                 raise ValueError(f"device route projection does not support {gate_q.name} gate/up and "
                                  f"{down_q.name} down expert banks")
-            self._mix(interim, mix_ptr, out_ptr, k, dm, tokens=routes // k)
+            if down_mix is None:
+                self._mix(interim, mix_ptr, out_ptr, k, dm, tokens=routes // k)
             if transform_output is not None:
                 rows = routes // k
                 transform_output(int(out_ptr), (dm,) if rows == 1 else (rows, dm))

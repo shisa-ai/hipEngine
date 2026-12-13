@@ -75,7 +75,7 @@ work and synchronization, not just launch overhead or guaranteed savings.
 - [x] Reuse duplicate expert weights across up to four selections per tile. Gate and down projections share the schedule. The ordered mix matched independent rows.
 - [x] Evaluate small-row NVFP4, Q8_0 and Q5_K execution separately (below).
 - [x] Fuse gate and up projections with activation. [Short NVFP4 blocks](../../worklog/entries/20261213T124735.418153Z-lhl-inkling2-mini-56b79f.md) scored two rows in 33.55 ms and three in 40.91 ms. The two-row target still exceeds the budget.
-- [ ] Fuse down projection and weighted accumulation.
+- [x] [Fuse NVFP4 down projection and weighted accumulation](../../worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md) for one token and eight routes. Decode gained 3.11–4.68% in paired W7900 runs. Multi-row windows retain grouped projection and a separate mix.
 - [ ] Compare packed layouts and register reuse.
 
 ### Expert projections at `40a0d2e4f`

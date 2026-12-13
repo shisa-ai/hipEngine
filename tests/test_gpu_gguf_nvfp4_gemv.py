@@ -60,6 +60,54 @@ def test_nvfp4_projects_raw_gguf_rows(batch, columns, nout, outer):
     assert np.max((np.exp(ref_logp) * (ref_logp - gpu_logp)).sum(axis=-1)) <= 0.05
 
 
+@pytest.mark.parametrize('scaled', [False, True])
+def test_top8_down_mix_preserves_order_and_scale(scaled):
+    from contextlib import ExitStack
+    from hipengine.kernels.hip_gfx1100.quant import gguf_nvfp4_gemv as nv
+
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError as exc:
+        pytest.skip(f'HIP runtime unavailable: {exc}')
+    backend = resolve_backend('auto', execution_device=True)
+    if backend not in ('hip_gfx1100', 'hip_gfx1151'):
+        pytest.skip('requires gfx1100 or gfx1151')
+    key = dict(backend=backend, layer='moe_linear', quant='gguf_nvfp4')
+    fused = resolve(**key, variant=nv.DOWN_MIX_VARIANT)
+    selected = resolve(**key, variant='selected_register_fp4_f32_f32_out')
+    rng = np.random.default_rng(53)
+    raw = rng.integers(0, 256, (3, 2304, 18, 36), dtype=np.uint8)
+    ids = np.array([2, 1, 0, 2, 0, 1, 1, 2], np.int32)
+    x = rng.standard_normal((8, 1152), dtype=np.float32)
+    mix = rng.uniform(-1, 1, 8).astype(np.float32)
+    scales = rng.uniform(-1, 1, 8).astype(np.float32) if scaled else np.ones(8, np.float32)
+    down = np.empty((8, 2304), np.float32)
+    actual = np.empty(2304, np.float32)
+    rt = get_hip_runtime()
+    with ExitStack() as stack:
+        def upload(a):
+            ptr = rt.malloc(a.nbytes)
+            stack.callback(rt.free, ptr)
+            rt.memcpy(ptr, a.ctypes.data, a.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            return ptr
+
+        xp, wp, ip, mp, tmp, out = map(upload, (x, raw, ids, mix, down, actual))
+        sp = upload(scales) if scaled else 0
+        selected(xp, wp, tmp, ip, sp, 8, 3, 1152, 2304)
+        rt.memcpy(down.ctypes.data, tmp, down.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        fused(xp, wp, out, ip, sp, mp, 3)
+        rt.memcpy(actual.ctypes.data, out, actual.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+    expected = np.zeros_like(actual)
+    dense = dequantize_gguf_data(raw.reshape(-1, 18 * 36), GGMLQuantizationType.NVFP4)
+    dense = dense.reshape(3, 2304, 1152).astype(np.float64)
+    ref = np.zeros(2304, np.float64)
+    for i, expert in enumerate(ids):
+        expected += down[i] * mix[i]
+        ref += (dense[expert] @ x[i]) * scales[i] * mix[i]
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    assert np.linalg.norm(actual - ref) / np.linalg.norm(ref) < 1e-6
+
+
 @pytest.mark.parametrize("out_features", [19, 2304])
 def test_selected_nvfp4_exactly_matches_scalar_launches(out_features):
     try:

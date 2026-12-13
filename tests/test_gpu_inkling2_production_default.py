@@ -258,6 +258,27 @@ def test_production_decode_groups_q8_attention(route_environment):
         assert set(calls) == {4}
 
 
+def test_production_down_mix_matches_unfused_decode(route_environment, monkeypatch):
+    with closing(_open(_skip_unless_runnable())) as llm:
+        if not _shipped(llm):
+            pytest.skip('requires production device routes')
+        model = llm._get_text_generator().model
+        launches = model.projection._down_mix_launches
+        fused = launches[Q.NVFP4]
+        calls = []
+
+        def observe(*args):
+            calls.append(args[-1])
+            return fused(*args)
+
+        monkeypatch.setitem(launches, Q.NVFP4, observe)
+        params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+        actual = llm.generate(llm.tokenize(PROMPT), params)
+        assert calls and model._graph_replays > 0
+        monkeypatch.delitem(launches, Q.NVFP4)
+        assert actual == llm.generate(llm.tokenize(PROMPT), params)
+
+
 def test_production_decode_fuses_nvfp4_gate_up_and_situ(route_environment):
     with closing(_open(_skip_unless_runnable())) as llm:
         if not _shipped(llm):

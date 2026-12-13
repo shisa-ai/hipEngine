@@ -106,6 +106,7 @@ def _routed_projection():
     projection._shared_selected_launches = {
         Q.NVFP4: lambda *args, **kwargs: calls.append(("shared", *args, kwargs["routes_per_input"]))}
     projection._shared_situ_launches = {}
+    projection._down_mix_launches = {}
     projection._replicate = lambda *args: calls.append(("replicate", *args))
     projection._activation = lambda *args: calls.append(("activation", *args))
     projection._mix = lambda *args, **kwargs: calls.append(("mix", *args, kwargs))
@@ -158,6 +159,22 @@ def test_grouped_routes_share_one_bounded_schedule_and_require_both_tiles(monkey
     calls.clear()
     owner.project_experts_device_routes(_visit(), hidden_ptr=0x7000, route=route)
     assert [c[0] for c in calls] == ['shared', 'activation', 'selected', 'mix']
+
+
+@pytest.mark.parametrize('k', [4, 7, 8, 9])
+def test_down_mix_requires_top_eight_and_runs_before_transform(k):
+    from hipengine.quant.gguf import GGMLQuantizationType as Q
+
+    owner, calls, _ = _routed_projection()
+    owner._down_mix_launches[Q.NVFP4] = lambda *args: calls.append(('down_mix', *args))
+    route = dict(ids=1, mix=2, gate_scales=3, down_scales=4, routes=k, top_k=k, experts=128)
+    owner.project_experts_device_routes(_visit(), hidden_ptr=5, route=route,
+                                        transform_output=lambda *args: calls.append(('transform', *args)))
+    assert calls[-1] == ('transform', 0x9000, (2304,))
+    if k == 8:
+        assert calls[2:-1] == [('down_mix', 0xA000 + k * 2304 * 4, 0x2000, 0x9000, 1, 4, 2, 128)]
+    else:
+        assert [c[0] for c in calls[2:-1]] == ['selected', 'mix']
 
 
 def test_small_windows_fuse_gate_up_and_activation_and_keep_wide_fallback():

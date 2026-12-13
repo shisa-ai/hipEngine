@@ -183,13 +183,16 @@ def test_inkling_gguf_production_plan_names_the_gated_route_and_keeps_f32_expert
     for scope in (
         "single_token_top8_nvfp4_n1152_or_2304_m2304",
         "two_to_four_decode_rows_top8_nvfp4_gate_n1152_or_2304_m2304",
-        "single_token_top8_nvfp4_split_down_n1152_m2304",
         "two_to_four_decode_rows_top8_nvfp4_split_down_n1152_m2304",
     ):
         # Every decode path keeps the selected F32 kernel: the Q8-dot chain of `fast` failed the envelope.
         assert "q8" not in shipped[(experts, scope)]["selected_variant"]
         assert shipped[(experts, scope)]["selected_variant"] == exact[(experts, scope)]["selected_variant"]
         assert "q8_dot" in reduced[(experts, scope)]["selected_variant"]
+    down = (experts, 'single_token_top8_nvfp4_split_down_n1152_m2304')
+    assert shipped[down]['selected_variant'] == 'selected_top8_down_mix_f32_f32_out'
+    assert shipped[down]['strict_fallback_variant'] == exact[down]['selected_variant']
+    assert 'q8_dot' in reduced[down]['selected_variant']
     shared = "single_token_top8_nvfp4_shared_gate_n1152_or_2304_m2304"
     assert shipped[(experts, shared)]["selected_variant"] == "selected_shared_situ_f32_f32_out"
     assert shipped[(experts, shared)]["strict_fallback_variant"] == exact[(experts, shared)]["selected_variant"]
