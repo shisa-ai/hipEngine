@@ -6,6 +6,9 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
+from typing import NamedTuple
+
+import numpy as np
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -25,6 +28,55 @@ def _raise_template_error(message):
     raise ValueError(message)
 
 
+class _Prediction(NamedTuple):
+    logits: np.ndarray
+
+
+class Hy4ForcingRunner:
+    """One teacher-forced request, sharing the generator's weights and prefill schedule."""
+
+    def __init__(self, generator):
+        self.generator = generator
+        self._session = None
+
+    def reset(self):
+        with self.generator._lock:
+            session, self._session = self._session, None
+            close = getattr(session, 'close', None)
+            if close is not None:
+                close()
+
+    def prefill(self, ids):
+        return self.prefill_for_scoring(ids, steps=self.generator.max_sequence_length - len(ids))
+
+    def prefill_for_scoring(self, ids, *, steps):
+        g = self.generator
+        with g._lock:
+            self.reset()
+            if not ids or any(not 0 <= token < g.model.config.vocab for token in ids):
+                raise ValueError('Hy4 needs a nonempty prompt with valid token IDs')
+            needed = len(ids) + steps
+            if steps < 0 or needed > g.max_sequence_length:
+                raise ValueError('Hy4 scoring request exceeds context capacity')
+            g.prepare()
+            self._session = g._make_session(needed, len(ids))
+            try:
+                return _Prediction(g._prefill(self._session, ids, check=None))
+            except BaseException:
+                self.reset()
+                raise
+
+    def step(self, token):
+        with self.generator._lock:
+            if self._session is None:
+                raise RuntimeError('Hy4 scoring requires prefill before step')
+            try:
+                return _Prediction(self._session.step(token))
+            except BaseException:
+                self.reset()
+                raise
+
+
 class Hy4GGUFGenerator:
     server_plain_ar_max_active_requests = 1
 
@@ -36,6 +88,7 @@ class Hy4GGUFGenerator:
         self._check_capacity(self.max_sequence_length)
         self.tokenizer = Hy4GGUFTokenizer.from_gguf_info(weight_index)
         self._lock = RLock()
+        self.runner = Hy4ForcingRunner(self)
         self._owner = None
         self._closed = False
         self._fast_prefill = False
@@ -138,6 +191,19 @@ class Hy4GGUFGenerator:
         with self._lock:
             return [self._row(request, i) for i in range(len(request.prompts))]
 
+    def _prefill(self, session, ids, *, check):
+        chunk_rows = getattr(self.weights, 'prefill_rows', 1)
+        if chunk_rows == 1:
+            for i, token in enumerate(ids):
+                if check is not None:
+                    check()
+                logits = session.step(token, logits=i == len(ids) - 1)
+        else:
+            for start in range(0, len(ids), chunk_rows):
+                chunk = ids[start:start + chunk_rows]
+                logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
+        return logits
+
     def _row(self, request, row):
         ids = request.prompt_token_ids(row, self.tokenize)
         if not ids or any(not 0 <= t < self.model.config.vocab for t in ids):
@@ -153,18 +219,7 @@ class Hy4GGUFGenerator:
         self.prepare()
         session = self._make_session(needed, len(ids))
         try:
-            chunk_rows = getattr(self.weights, "prefill_rows", 1)
-            if chunk_rows == 1:
-                for i, token in enumerate(ids):
-                    raise_if_generation_deadline_expired(request)
-                    logits = session.step(token, logits=i == len(ids) - 1)
-            else:
-                def check():
-                    raise_if_generation_deadline_expired(request)
-
-                for start in range(0, len(ids), chunk_rows):
-                    chunk = ids[start:start + chunk_rows]
-                    logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
+            logits = self._prefill(session, ids, check=lambda: raise_if_generation_deadline_expired(request))
             state = RowSamplingState(
                 prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row,
                 stop_token_sequences=request.stop_token_sequences,
@@ -224,6 +279,7 @@ class Hy4GGUFGenerator:
     def close(self):
         with self._lock:
             self._closed = True
+            self.runner.reset()
             if self._owner is not None:
                 owner, self._owner = self._owner, None
                 owner.close()

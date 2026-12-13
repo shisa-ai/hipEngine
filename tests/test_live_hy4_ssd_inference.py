@@ -76,6 +76,46 @@ def _four_token_prefix(llm, prompt):
     return short
 
 
+@pytest.mark.parametrize('profile', ['strict', 'fast'])
+def test_hy4_forcing_tracks_public_generation(hy4_model, profile):
+    from contextlib import closing
+    from scripts.quality_gate import teacher_force
+
+    path, _ = hy4_model
+    with closing(LLM(path, backend='hip_gfx1151', max_sequence_length=20480,
+                     execution_profile=profile, max_active_requests=1)) as llm:
+        llm.prepare()
+        gen = llm._get_text_generator()
+        assert gen.execution_profile == profile and not gen.execution_profile_fell_back_to_strict
+        runner = gen.runner
+        params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True, seed=12345)
+        ids = list(llm.tokenize('Test prefill and decode. ' * 160))
+        assert len(ids) >= 513
+        for length in (31, 33, 513):
+            prompt = ids[:length]
+            text, = llm.generate(prompt, params)
+            out, = llm.generate_detailed(prompt, params)
+            assert out.finish_details.sampler_mode == 'greedy_fast' and out.text == text
+            expected = list(out.generated_token_ids)
+            first = teacher_force(runner, prompt, expected)
+            assert first.finite and first.argmax == expected
+            session = runner._session
+            assert isinstance(session, hy4_gguf.Hy4DeviceSession)
+            assert session.position == session.capacity == length + len(expected) - 1
+            runner.prefill_for_scoring(ids[4:11], steps=1)
+            assert session._closed
+            runner.reset()  # abandon the shorter request before its first decode
+            second = teacher_force(runner, prompt, expected)
+            assert second.row_sha256 == first.row_sha256
+        # The same prompt crosses the sparse boundary only when enough tokens follow.
+        bound = hy4_gguf.sparse_limit(gen.model.config)
+        runner.prefill_for_scoring(ids[:7], steps=bound - 7)
+        assert isinstance(runner._session, hy4_gguf.Hy4DeviceSession)
+        runner.prefill_for_scoring(ids[:7], steps=bound - 6)
+        assert isinstance(runner._session, Hy4Session)
+    assert runner._session is None
+
+
 def test_hy4_device_session_public_route(hy4_model, monkeypatch):
     """The default route keeps activations on the device and still reads Engram row by row."""
     path, offsets = hy4_model
