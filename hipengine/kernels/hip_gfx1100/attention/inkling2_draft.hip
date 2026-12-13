@@ -64,6 +64,11 @@ __global__ void rotate_heads(float* x, const float* gain, const float* tables, i
     }
 }
 
+__global__ void latent_bias(float* x, const float* bias, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) x[i] = tanhf(x[i] + bias[i]);
+}
+
 __global__ void gated_silu(float* gate, const float* up, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) gate[i] = gate[i] / (1.f + expf(-gate[i])) * up[i];
@@ -81,6 +86,11 @@ extern "C" int hipengine_draft_ring(const float* q, const float* k, const float*
 extern "C" int hipengine_draft_rotate(float* x, const float* gain, const float* tables, int rows,
                                      int heads, float eps, hipStream_t stream) {
     hipLaunchKernelGGL(rotate_heads, dim3(rows * heads), dim3(32), 0, stream, x, gain, tables, rows, heads, eps);
+    return hipGetLastError();
+}
+
+extern "C" int hipengine_draft_latent(float* x, const float* bias, int count, hipStream_t stream) {
+    hipLaunchKernelGGL(latent_bias, dim3((count + 255) / 256), dim3(256), 0, stream, x, bias, count);
     return hipGetLastError();
 }
 

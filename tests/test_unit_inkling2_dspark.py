@@ -101,6 +101,26 @@ def test_draft_head_projects_corrected_hidden_once_only_at_depth_one(combine, co
         np.testing.assert_allclose(calls[0], np.ones(2) / np.sqrt(1 + 1e-6) + [-2., 1.], atol=1e-6)
 
 
+@pytest.mark.parametrize('decision,expected', [(1, 1), (np.array([1000., 1001.], np.float32), 0)])
+def test_resident_single_proposal_preserves_softcap_tie_break(decision, expected):
+    cfg = dict(block_size=3, num_hidden_layers=0, num_key_value_heads=1, head_dim=2, rope_theta=10000.)
+    weights = SimpleNamespace(dense=lambda *args: np.ones(2, np.float32))
+    target = SimpleNamespace(weights=weights, config=dict(rms_norm_eps=1e-6, final_logit_softcapping=30.))
+    model = SimpleNamespace(cfg=cfg, weights=weights, target=target, kv_factory=None,
+                            draft_body=lambda *a: pytest.fail('unexpected host head'))
+    session = Inkling2DSparkSession(model, 8)
+    session.context = np.array([1., 2.], np.float32)
+
+    def single(cache, position, h, cos, sin, *, anchor, context):
+        assert anchor == 4 and position == 0 and context is session.context
+        assert h.shape == (2, 2)
+        return decision
+
+    model.single_proposal = single
+    assert session.propose(4, 1) == (expected,)
+    assert session.position == 0
+
+
 def test_prompt_context_block_matches_serial_after_wrap_and_rejects_overflow():
     cfg = dict(num_hidden_layers=2, num_key_value_heads=1, head_dim=4, local_layer_ids=(0,),
                sliding_window_size=3, rope_theta=10000., rms_norm_eps=1e-6)

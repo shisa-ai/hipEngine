@@ -37,6 +37,7 @@ class Inkling2DSpark:
         self.target = model
         self.kv_factory = None
         self.draft_body = None
+        self.single_proposal = None
         self.combine_draft_head = False
         self.greedy_head = None
         self.project_taps = None
@@ -164,6 +165,12 @@ class Inkling2DSparkSession:
         h = np.vstack((first, np.broadcast_to(read("mask_embed"), (count, first.size))))
         cos, sin = rope_tables_neox(np.arange(self.position, self.position + len(h)), c['head_dim'], c['rope_theta'])
         body = getattr(m, 'draft_body', None)
+        if body is not None and count == 1 and m.single_proposal is not None:
+            raw = m.single_proposal(self.kv, self.position, h, cos, sin, anchor=anchor, context=self.context)
+            if isinstance(raw, int):
+                return (raw,)
+            cap = m.target.config['final_logit_softcapping']
+            return (int(np.argmax(cap * np.tanh(raw / cap))),)
         if body is not None:
             h = body(self.kv, self.position, h, cos, sin)
         else:

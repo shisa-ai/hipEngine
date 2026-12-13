@@ -1,5 +1,6 @@
 """Resident packed projections for the Inkling DSpark GGUF drafter."""
 
+from contextlib import nullcontext
 from functools import partial
 
 import numpy as np
@@ -32,6 +33,8 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
                             variant='draft_mix_4x2304', missing='none')
         self._mix_weights = None
         self._vectors = {}
+        self._latent = resolve(backend=backend, layer='inkling2_draft', quant='inkling2_mixed',
+                               variant='latent', missing='none')
         self._body_ops = {}
         for layer, variants in (('inkling2_residual', ('row_add', 'row_norm_mul')),
                                 ('inkling2_draft', ('ring128', 'rotate128', 'silu'))):
@@ -58,7 +61,31 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
             return None
         return self._transform
 
-    def _transform(self, cache, position, hidden, cos, sin):
+    def single_proposal(self, select):
+        if self._latent is None or self.transformer() is None:
+            return None
+        return partial(self._transform, select=select)
+
+    def _correct(self, joint, latent, corrected, width, rank):
+        # A single proposal never reads the updated state. Only the last third
+        # of the joint projection contributes to the vocabulary scores.
+        name = 'markov_head.rnn_proj.weight'
+        weight, (outputs, inputs), packed = self._matrix(name, None)
+        if packed == Q.Q8_0:
+            self._launch_projection(joint, latent, 1, 1, (weight, (outputs, inputs), packed), None)
+            latent += 2 * rank * 4
+        else:
+            self._blas.sgemv_rowmajor_nt(joint, weight.ptr + 2 * rank * inputs * 4, latent,
+                                        in_features=inputs, out_features=rank)
+        bias = self._vector('markov_head.rnn_proj.bias') + 2 * rank * 4
+        self._latent(latent, bias, rank, target_arch=self._arch)
+        matrix = self._matrix('markov_head.hidden_out.weight', None)
+        self._launch_projection(latent, corrected, 1, 1, matrix, None)
+        add = self._body_ops['row_add']
+        add(corrected, self._vector('markov_head.hidden_out.bias'), corrected, 1, width)
+        add(joint + 2 * rank * 4, corrected, corrected, 1, width)
+
+    def _transform(self, cache, position, hidden, cos, sin, *, select=None, anchor=None, context=None):
         """Keep anchor and noise rows resident until the final normalized proposal rows."""
         cfg = self._weights.config
         rows, width = hidden.shape
@@ -70,8 +97,14 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
         eps = cfg['rms_norm_eps']
         norm, add, rotate, attention, silu = (self._body_ops[k] for k in
                                              ('row_norm_mul', 'row_add', 'rotate128', 'ring128', 'silu'))
-        data = np.concatenate((hidden.ravel(), cos.ravel(), sin.ravel())).astype(np.float32, copy=False)
-        result = np.empty((rows - 1, width), np.float32)
+        parts = [hidden.ravel(), cos.ravel(), sin.ravel()]
+        rank = cfg['markov_rank']
+        if select is not None:
+            if rows != 2 or context.shape != (width,):
+                raise ValueError('Resident draft head requires one proposal and one context row')
+            token = self._weights.dense('markov_head.markov_w1.weight', anchor)
+            parts.extend((np.zeros(rank, 'f'), token, np.empty(width, 'f'), context))
+        data = np.concatenate(parts).astype(np.float32, copy=False)
 
         def project(name, src, dst):
             self._launch_projection(src, dst, rows, 2, self._matrix(name + '.weight', None), None)
@@ -82,11 +115,20 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
             h = self._scratch('_input', data.nbytes).ptr
             tables = h + rows * width * 4
             # Attention and MLP use disjoint lifetimes after projecting attention output into x.
-            stride = rows * max(width, nq * 128, inner) * 4
+            stride = max(rows * max(width, nq * 128, inner), 3 * rank) * 4
             base = self._scratch('_output', 5 * stride).ptr
             x, q, k, v, out = (base + i * stride for i in range(5))
             gate, up = q, k
-            with self._transfer.exchange(h, x, data, result, pinned=True):
+            if select is None:
+                result = np.empty((rows - 1, width), np.float32)
+                exchange = self._transfer.exchange(h, x, data, result, pinned=True)
+                normalized = x
+            else:
+                joint = tables + 2 * rows * 128 * 4
+                normalized = joint + 2 * rank * 4
+                self._transfer.enqueue_upload(h, data)
+                exchange = nullcontext()
+            with exchange:
                 for i in range(cfg['num_hidden_layers']):
                     prefix = f'layers.{i}.'
                     a = prefix + 'self_attn.'
@@ -106,7 +148,10 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
                     silu(gate, up, rows * inner)
                     project(prefix + 'mlp.down_proj', gate, x)
                     add(h, x, h, rows, width)
-                norm(h + width * 4, self._vector('norm.weight'), x, rows - 1, width, eps)
+                norm(h + width * 4, self._vector('norm.weight'), normalized, rows - 1, width, eps)
+                if select is not None:
+                    self._correct(joint, x, q, width, rank)
+                    return select(q, width)
             return result
 
     def tap_projector(self, fuse):

@@ -22,4 +22,7 @@ def open_inkling2_dspark_gguf(target, draft_path, *, backend, runtime, blas, res
             draft.draft_body = projection.transformer()
             if draft.draft_body is not None:
                 draft.kv_factory = partial(Inkling2DeviceDraftKV, runtime=runtime, attend=None)
+                if target.projection.optional_residual_kernel('greedy') is not None:
+                    select = partial(target.projection.greedy_head_device, cap=target.config['final_logit_softcapping'])
+                    draft.single_proposal = projection.single_proposal(select)
         yield draft

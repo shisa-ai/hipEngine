@@ -725,26 +725,43 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             ptr = self.upload_scratch('_output', scores)
             return sampler.sample(ptr, request, state)
 
+    def greedy_head_device(self, ptr, width, cap):
+        """Consume a borrowed hidden row before returning to its owner."""
+        with self._lock:
+            if self._closed or not ptr or width != self._head.shape[1]:
+                raise ValueError('Inkling greedy head requires an open owner and one hidden row')
+            return self._greedy_head(ptr, cap)
+
     def greedy_head(self, hidden, cap):
         """Return a decisive token, or the original raw logits for exact host softcapping."""
         with self._lock:
             if self._closed or hidden.shape != (self._head.shape[1],):
                 raise ValueError('Inkling greedy head requires an open owner and one hidden row')
-            matrix = self._matrix(self._head.name, self._vocab)
             x = np.ascontiguousarray(hidden, dtype=np.float32)
-            token = np.empty(1, np.int32)
-            inp = self._scratch('_input', x.nbytes).ptr
-            size = 4 + 16 * ((self._vocab + 255) // 256)
-            scratch = self._scratch('_output', size + self._vocab * 4).ptr
-            raw = scratch + size
-            with self._transfer.exchange(inp, scratch, x, token, pinned=True):
-                self._launch_projection(inp, raw, 1, 1, matrix, None)
-                self.residual_kernel('greedy')(raw, scratch, self._vocab, cap)
-            if token[0] >= 0:
-                return int(token[0])
-            logits = np.empty(self._vocab, np.float32)
-            self.download(raw, logits)
-            return logits
+            return self._greedy_head(self._scratch('_input', x.nbytes).ptr, cap, x)
+
+    def _greedy_head(self, inp, cap, host=None):
+        matrix = self._matrix(self._head.name, self._vocab)
+        token = np.empty(1, np.int32)
+        size = 4 + 16 * ((self._vocab + 255) // 256)
+        scratch = self._scratch('_output', size + self._vocab * 4).ptr
+        raw = scratch + size
+
+        def select():
+            self._launch_projection(inp, raw, 1, 1, matrix, None)
+            self.residual_kernel('greedy')(raw, scratch, self._vocab, cap)
+
+        if host is None:
+            select()
+            self.download(scratch, token)
+        else:
+            with self._transfer.exchange(inp, scratch, host, token, pinned=True):
+                select()
+        if token[0] >= 0:
+            return int(token[0])
+        logits = np.empty(self._vocab, np.float32)
+        self.download(raw, logits)
+        return logits
 
     def supports_shared_decode(self, names):
         """Only group matrices with the serial GEMV reduction order."""

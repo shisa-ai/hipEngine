@@ -5,6 +5,33 @@ import numpy as np
 import pytest
 
 
+def test_draft_latent_bias_matches_float64():
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError:
+        pytest.skip('HIP required')
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+    from hipengine.kernels.hip_gfx1100.attention.inkling2_draft import launch_latent
+
+    backend = resolve_backend('auto', execution_device=True)
+    if backend not in ('hip_gfx1100', 'hip_gfx1151'):
+        pytest.skip('RDNA3 required')
+    rt = get_hip_runtime()
+    for rank in (127, 256, 513):
+        x, bias = np.random.default_rng(rank).normal(size=(2, rank)).astype('f')
+        expected = np.tanh(x.astype('d') + bias)
+        buf = rt.malloc(2 * x.nbytes)
+        try:
+            rt.memcpy(buf, x.ctypes.data, x.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            rt.memcpy(buf + x.nbytes, bias.ctypes.data, x.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            launch_latent(buf, buf + x.nbytes, rank, target_arch=hip_target_arch_for_backend(backend))
+            rt.memcpy(x.ctypes.data, buf, x.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            np.testing.assert_allclose(x, expected, atol=2e-7, rtol=1e-6)
+        finally:
+            rt.free(buf)
+
+
 def test_guarded_greedy():
     try:
         ctypes.CDLL('libamdhip64.so')
