@@ -134,7 +134,7 @@ tokens. All three production runs agreed.
 - [x] Mix and normalize features on device. [Replay feature mixing](../../worklog/entries/20261213T191757.294135Z-lhl-inkling2-mini-793a29.md) reduced median time across 18 prompts from 12.431 to 12.308 seconds on W7900. All proposals and generated IDs matched.
 - [x] Keep draft attention and residual arithmetic resident. [The resident transformer](../../worklog/entries/20261213T192807.001697Z-lhl-inkling2-mini-b0d7cc.md) cut median depth-one DSpark suite time by 5.78% on W7900. Outputs and acceptance matched at depths one, two and seven.
 - [x] Keep the recurrent head and vocabulary selection resident. [Single proposals](../../worklog/entries/20261213T193333.106897Z-lhl-inkling2-mini-6f6594.md) skip the unused state update. [Longer chains](../../worklog/entries/20261213T194110.618424Z-lhl-inkling2-mini-1bcd05.md) reduced median DSpark time by 9.83% at depth two and 18.03% at depth seven. The host supplies the next token embedding and reviews close scores.
-- [ ] Accept and commit on device.
+- [ ] Accept and commit on device. The phase E experiment updated the logical cursor only. `Inkling2UndoJournal.finish` still dispatches host callbacks to restore overwritten slots and replay accepted convolution rows. A cursor update alone cannot commit that state.
 - [x] Evaluate adaptive depth against observed costs and acceptance. [Align packed prompt scoring with serial DSpark](../../worklog/entries/20261213T190024.663127Z-lhl-inkling2-mini-86c878.md). Reject adaptive depth: 14.527 and 14.370 seconds versus 10.531 and 10.465 for ordinary generation, with identical IDs.
 
 ## G. Improve prefill and concurrent throughput
@@ -154,7 +154,7 @@ On clean `d11fc124a`, the same W7900 profile and quality commands as in phase D 
 
 - [x] Run production operator and model-quality gates. The [NVFP4 operator](../../worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md) passed its float64 and bitwise checks. `scripts/inkling2_profile_gate.py` passed all six checks at `15b7f9e73` (9/12 tasks in each profile, no regressions). At `908eba9bc`, `scripts/quality_gate.py --model MODEL --backend hip_gfx1100 --output REPORT` on epyc's W7900 scored 4,030 gold tokens across 14 items for mainline UD-Q4_K_M. Production minus strict mean negative log-likelihood was −0.00000176 nats/token. Every category passed, both profiles retrieved 16/16 answers, and all three production runs gave identical finite logits. Rerun after arithmetic changes.
 - [ ] Confirm public generation and serving dispatch.
-- [ ] Run regression tests for shared consumers.
+- [x] Run regression tests for shared consumers. On clean `97c4c6572`, `OPENBLAS_NUM_THREADS=1 uv run pytest --durations=2` passed 29,565 tests with 117 skips and seven warnings. The phase D commands passed all six profile checks and all five quality checks on epyc’s W7900. Production did not fall back to strict. All 25 public requests matched their captured chains and reversed scheduling preserved logits. Both profiles scored 9/12 on tasks and 16/16 on retrieval. Mean production minus strict negative log likelihood was −0.00005754 across 4,030 gold tokens. Three production runs agreed exactly.
 - [ ] Update architecture and campaign documentation.
 - [ ] Commit validated units and synchronize the branch.
 - [ ] Document matched Strix Halo comparisons and hardware-specific work still needed.
