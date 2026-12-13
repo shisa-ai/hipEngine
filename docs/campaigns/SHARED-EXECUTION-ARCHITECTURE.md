@@ -141,7 +141,9 @@ tokens. All three production runs agreed.
 
 [Resident prompt scheduling](../../worklog/entries/20261213T171458.018080Z-lhl-inkling2-mini-5ad2b6.md) now uses grouped expert kernels from nine rows. On the W7900 this cut time to first text by 31.72–32.02% at 47 tokens and 53.25–54.53% at 191. The host grouping threshold stays at 192. This changes dispatch, not matrix tile geometry.
 
-- [ ] Size matrix tiles to available resources.
+On clean `d11fc124a`, the same W7900 profile and quality commands as in phase D passed. Both plans scored 9/12 on tasks and 16 on retrieval. Across 4,030 gold tokens the mean production minus strict negative log likelihood was −0.00005754. Top choices agreed 99.98% of the time, and three production runs agreed exactly.
+
+- [x] Size matrix tiles to available resources. Keep eight waves per 256-column grouped expert tile. [Four waves per 128 columns](../../benchmarks/EXPERIMENTS.md) covered the same 64 rows but increased median paired time to first text by 0.77% on the W7900.
 - [ ] Evaluate persistent grouped expert execution.
 - [ ] Fuse matrix input preparation.
 - [ ] Improve long-context attention.
