@@ -73,10 +73,34 @@ work and synchronization, not just launch overhead or guaranteed savings.
 
 - [x] [Group routes on device](../../worklog/entries/20261213T131125.892130Z-lhl-inkling2-mini-fb4be6.md) with one record per selection and a device count.
 - [x] Reuse duplicate expert weights across up to four selections per tile. Gate and down projections share the schedule. The ordered mix matched independent rows.
-- [ ] Evaluate small-row NVFP4, Q8_0 and Q5_K execution separately.
+- [x] Evaluate small-row NVFP4, Q8_0 and Q5_K execution separately (below).
 - [x] Fuse gate and up projections with activation. [Short NVFP4 blocks](../../worklog/entries/20261213T124735.418153Z-lhl-inkling2-mini-56b79f.md) scored two rows in 33.55 ms and three in 40.91 ms. The two-row target still exceeds the budget.
 - [ ] Fuse down projection and weighted accumulation.
 - [ ] Compare packed layouts and register reuse.
+
+### Expert projections at `40a0d2e4f`
+
+Keep grouping for all three formats. On epyc's W7900, the grouped median
+beat individual routes for every width from two through eight in both orders.
+The only loss in 168 pairs was one two-row Q5_K gate (481.13 → 482.91 µs).
+All 84 output comparisons were bit-exact. The clean production profile passed
+all six checks in `scripts/inkling2_profile_gate.py` with 9/12 tasks correct
+and no regressions, matching `2614a1a8d`.
+
+| Projection | Two rows, individual → grouped (µs) | Eight rows (µs) |
+| --- | --- | --- |
+| NVFP4 gate/up | 196.59 → 131.95 | 699.76 → 357.03 |
+| NVFP4 down | 114.10 → 76.94 | 337.78 → 160.24 |
+| Q5_K gate/up | 496.89 → 463.16 | 2069.68 → 1212.35 |
+| Q8_0 down | 136.41 → 108.53 | 574.10 → 289.62 |
+
+`PYTHONPATH=. OPENBLAS_NUM_THREADS=1 .venv/bin/python /tmp/shared-exec.iE4wKu4s/formats.py MODEL`
+sampled the first three distinct banks per projection during `LLM.generate`
+on mainline UD-Q4_K_M. Each cell takes the median across banks and orders
+of five-batch medians (40 launches per HIP event interval). These repeated
+kernel timings exclude schedule construction and input replication. Use the
+[paired public measurements](../../worklog/entries/20261213T131125.892130Z-lhl-inkling2-mini-fb4be6.md)
+for request latency.
 
 ## D. Reduce kernel boundaries
 
