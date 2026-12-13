@@ -107,7 +107,7 @@ def _small_symbol():
 
 def small_rows(x, weight, out, rows, k, m, *, stream=None):
     """Share a narrow weight matrix across complete decode rows, or decline the shape."""
-    if rows not in (1, 2, 3, 4, 8) or k <= 0 or (m not in _SYMBOLS and (k, m) != (64, 2304)):
+    if not 1 <= rows <= 8 or k <= 0 or (m not in _SYMBOLS and (k, m) != (64, 2304)):
         return False
     err = _small_symbol()(x, weight, out, rows, k, m, capture_stream() if stream is None else stream)
     if err != HIP_SUCCESS:

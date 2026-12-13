@@ -163,6 +163,9 @@ extern "C" int hipengine_small_rows(const float* x, const float* w, float* y, in
     else if (rows == 2) small_rows_kernel<2><<<m,256,0,s>>>(x,w,y,k,m);
     else if (rows == 3) small_rows_kernel<3><<<m,256,0,s>>>(x,w,y,k,m);
     else if (rows == 4) small_rows_kernel<4><<<m,256,0,s>>>(x,w,y,k,m);
+    else if (rows == 5) small_rows_kernel<5><<<m,256,0,s>>>(x,w,y,k,m);
+    else if (rows == 6) small_rows_kernel<6><<<m,256,0,s>>>(x,w,y,k,m);
+    else if (rows == 7) small_rows_kernel<7><<<m,256,0,s>>>(x,w,y,k,m);
     else if (rows == 8) small_rows_kernel<8><<<m,256,0,s>>>(x,w,y,k,m);
     else return hipErrorInvalidValue;
     return hipGetLastError();

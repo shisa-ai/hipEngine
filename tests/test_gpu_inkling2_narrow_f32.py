@@ -76,7 +76,7 @@ def test_narrow_f32_gemm_matches_the_fp64_product(rows, n, m):
     assert np.isnan(actual[rows:]).all()
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("rows", range(1, 9))
 @pytest.mark.parametrize("n,m", SHAPES[:4] + [(64, 2304)])
 def test_small_rows_matches_serial_gemv_on_near_ties(rows, n, m):
     _backend()
@@ -129,7 +129,7 @@ def _route(owner, rows, outputs, inputs=2304):
     launches = {"narrow": Mock(side_effect=lambda src, w, dst, rows, n, m: serves(rows, n, m)),
                 "gemv": Mock(), "gemm": Mock()}
     saved = owner._narrow_f32, owner._blas, owner._small_rows
-    small = Mock(side_effect=lambda src, w, dst, rows, n, m: rows in (1, 2, 3, 4, 8))
+    small = Mock(side_effect=lambda src, w, dst, rows, n, m: 1 <= rows <= 8)
     if owner._small_rows is not None:
         owner._small_rows = small
     # An owner without the kernel keeps going without it.
@@ -173,9 +173,12 @@ def test_prompt_rows_take_the_narrow_kernel_where_it_is_faster():
         # An input count the kernel cannot step, or another count of outputs, stays on rocBLAS.
         assert _route(narrow, 1024, 64, inputs=2000) == "gemm"
         assert _route(narrow, 1024, 256) == "gemm"
-        for rows in (2, 3, 4):
+        for rows in range(2, 9):
             assert _route(narrow, rows, 64, inputs=4608) == 'small'
-            assert _route(narrow, rows, 2304, inputs=64) == 'small'
+            assert _route(narrow, rows, 128) == 'small'
+            assert _route(narrow, rows, 2304, inputs=64) == ('small' if rows <= 4 else 'gemm')
+        for rows in (0, 9, 17):
+            assert not small_rows(0, 0, 0, rows, 4608, 64)
         # Without the shared kernel, each row takes a separate GEMV.
         saved = narrow._narrow_f32, narrow._blas, narrow._small_rows
         narrow._small_rows = None
