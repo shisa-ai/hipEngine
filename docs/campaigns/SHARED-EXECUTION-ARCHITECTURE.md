@@ -76,7 +76,7 @@ work and synchronization, not just launch overhead or guaranteed savings.
 - [x] Evaluate small-row NVFP4, Q8_0 and Q5_K execution separately (below).
 - [x] Fuse gate and up projections with activation. [Short NVFP4 blocks](../../worklog/entries/20261213T124735.418153Z-lhl-inkling2-mini-56b79f.md) scored two rows in 33.55 ms and three in 40.91 ms. The two-row target still exceeds the budget.
 - [x] [Fuse NVFP4 down projection and weighted accumulation](../../worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md) for one token and eight routes. Decode gained 3.11–4.68% in paired W7900 runs. Multi-row windows retain grouped projection and a separate mix.
-- [ ] Compare packed layouts and register reuse.
+- [x] Compare packed layouts and register reuse. Keep native NVFP4 blocks and eight outputs per wave for the wide grouped down projection. Separating scales did not reduce median request time. Four outputs saved less than 1% overall and lost in one order at eight rows. See `layout_public.py` in [Experiments](../../benchmarks/EXPERIMENTS.md).
 
 ### Expert projections at `40a0d2e4f`
 
