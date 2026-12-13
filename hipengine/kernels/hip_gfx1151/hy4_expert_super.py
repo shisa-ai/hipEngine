@@ -13,12 +13,16 @@ _GEMM_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 5 + (ctypes.c_void_p,)
 _GATE_UP_ARGS = (ctypes.c_void_p,) * 9 + (ctypes.c_int,) * 4 + (ctypes.c_float, ctypes.c_void_p)
 
 
-def build_hy4_expert_super():
-    return build_hip(sources=[Path(__file__).with_suffix('.hip')], family='hy4_expert_super', target_arch='gfx1151')
+def build_hy4_expert_super(*, single_part=False):
+    return build_hip(sources=[Path(__file__).with_suffix('.hip')], family='hy4_expert_super', target_arch='gfx1151',
+                     extra_flags=('-DHY4_SINGLE_PART',) if single_part else ())
 
 
 def hy4_expert_stage_super(x, row_map, rowmask, parts, scale, sums, rows, k, *, stream=0, library=None, runtime=None):
-    """Split gathered FP32 inputs into two FP16 parts with one power-of-two scale per 256 values.
+    """Stage one or two FP16 parts with one power-of-two scale per 256 values.
+
+    Pass the same library to staging and projection. Single-part builds need
+    only two bytes per input for parts; both builds keep the split sums.
 
     For ``rows`` padded rows and ``k`` input columns (a multiple of 256),
     ``parts``, ``scale``, ``sums`` take 4, 4/256 and 32/256 bytes per element.

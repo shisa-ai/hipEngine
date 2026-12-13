@@ -38,7 +38,7 @@ class Hy4GGUFGenerator:
         self._lock = RLock()
         self._owner = None
         self._closed = False
-        self._single_plane_panels = False
+        self._fast_prefill = False
         self._template = None
         if self.tokenizer.chat_template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -80,8 +80,16 @@ class Hy4GGUFGenerator:
                     self.engram = owner.enter_context(EngramRowReader(path, tensor, self.model.config.engram))
                     self.weights = Hy4Weights(self.model, self.backend)
                     owner.callback(self.weights.close)
-                    if self._single_plane_panels:
+                    if self._fast_prefill:
+                        from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super
                         from hipengine.kernels.registry import resolve
+
+                        if self.weights._expert_super is not None:
+                            self.weights._expert_super_library = build_hy4_expert_super(single_part=True)
+                            self.weights._expert_super = resolve(
+                                backend=self.backend, layer='linear', quant='gguf_q4_k', variant='single_part_superblock_f32')
+                            self.weights._expert_gate_up = resolve(
+                                backend=self.backend, layer='moe_gate_up', quant='gguf_q4_k', variant='single_part_swiglu_f32')
 
                         self.weights._dense_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_PANEL)
@@ -234,8 +242,8 @@ _STRICT_HEAD = 'head_panel_i8_wmma_prefill_f32_f32'
 _SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
 
 
-def _bind_single_panel(generator, resolution):
-    generator._single_plane_panels = True
+def _bind_fast_prefill(generator, resolution):
+    generator._fast_prefill = True
 
 
 def register_hy4_profiles():
@@ -257,6 +265,14 @@ def register_hy4_profiles():
                                 _STRICT_HEAD if fast else None, registry_quant='gguf_q8_0')
         scores = VariantSelection('attention_score', 'prefill', 'strided_fp16_acc32' if fast else 'strided_fp32',
                                   'strided_fp32' if fast else None, registry_quant='fp32')
+        experts = tuple(
+            VariantSelection(layer, 'expert_prefill', single if fast else strict,
+                             strict if fast else None, registry_quant='gguf_q4_k')
+            for layer, single, strict in (
+                ('linear', 'single_part_superblock_f32', 'grouped_superblock_wmma_prefill_f32_f32'),
+                ('moe_gate_up', 'single_part_swiglu_f32', 'grouped_superblock_swiglu_f32'),
+            )
+        )
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(selection, head, scores), kv_policy='latent_fp32', graph_policy='eager',
-            factory=make_hy4_gfx1151, binder=_bind_single_panel if fast else None))
+            selections=(selection, head, scores, *experts), kv_policy='latent_fp32', graph_policy='eager',
+            factory=make_hy4_gfx1151, binder=_bind_fast_prefill if fast else None))

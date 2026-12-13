@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-13 | Hy4 Flash Q4_K_M / 8060S | Routed Q4_K prefill | One FP16 activation component in `fast` | p512 228.64 → 263.69 tok/s; reverse order 263.13 | pass (rel L2 5.60e-4) | kept | [comparison](../worklog/entries/20261213T130233.341460Z-lhl-hy4-single-expert-0dd087.md) |
 | 2026-12-13 | Hy4 Flash Q4_K_M / 8060S | Attention scores | FP16 operands with FP32 accumulation and output in `fast` | p512 220.07 → 228.64 tok/s; reverse order 228.27 | pass (rel L2 2.99e-4) | kept | [comparison](../worklog/entries/20261213T124905.040281Z-lhl-hy4-half-score-0f4be6.md) |
 | 2026-12-13 | Hy4 Flash Q4_K_M / 8060S | Per-head Q8 prefill | Single-plane int8 activations in `fast` | p512 213.96 → 220.07 tok/s; reverse order 219.64 | pass (rel L2 8.23e-8) | kept | [comparison](../worklog/entries/20261213T123700.520756Z-lhl-hy4-head-single-e6729d.md) |
 | 2026-12-13 | Hy4 Flash Q4_K_M / 8060S | Dense Q8 prefill | One int8 activation plane per 32 inputs in `fast` | p512 172.72 → 213.37 tok/s; decode 13.65 → 13.64 | pass (rel L2 1.78e-7) | kept | [comparison](../worklog/entries/20261213T122204.962356Z-lhl-hy4-single-panel-4fd7be.md) |

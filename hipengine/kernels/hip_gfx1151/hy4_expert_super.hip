@@ -11,6 +11,14 @@ using u4 = uint32_t __attribute__((ext_vector_type(4)));
 using f8 = float __attribute__((ext_vector_type(8)));
 
 namespace {
+// Stage and both projections are built together so their strides agree.
+#ifdef HY4_SINGLE_PART
+constexpr bool residual = false;
+#else
+constexpr bool residual = true;
+#endif
+constexpr int part_stride = residual ? 64 : 32;
+
 // One wave per (compact row, superblock). Normalize by a power of two:
 // |v| < 512, |sum32(v)| <= 16384. Both the high and scaled residual parts
 // of an activation or a sum fit in a half. The sum is formed before casting.
@@ -49,9 +57,9 @@ __global__ void stage_super(const float *__restrict__ x, const int *__restrict__
   for (int j = 0; j < 8; ++j) {
     const float val = v[j] * inv;
     const _Float16 hi = (_Float16)val, lo = (_Float16)((val - (float)hi) * 4096.f);
-    _Float16 *dst = parts + (((int64_t)sb * 8 + j) * rows + row) * 64 + lane;
+    _Float16 *dst = parts + (((int64_t)sb * 8 + j) * rows + row) * part_stride + lane;
     dst[0] = hi;
-    dst[32] = lo;
+    if constexpr (residual) dst[32] = lo;
     float su = val;
 #pragma unroll
     for (int m = 16; m; m >>= 1)
@@ -109,9 +117,9 @@ __device__ __forceinline__ void project(const _Float16 *__restrict__ parts, cons
         const h16 wb = __builtin_convertvector((w1 >> (p * 4)) & (uint8_t)15, h16) * sc;
 #pragma unroll
         for (int g = 0; g < Groups; ++g) {
-          const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * 64);
+          const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * part_stride);
           hi[g] = dot(a[1], wb, dot(a[0], wa, hi[g]));
-          lo[g] = dot(a[3], wb, dot(a[2], wa, lo[g]));
+          if constexpr (residual) lo[g] = dot(a[3], wb, dot(a[2], wa, lo[g]));
         }
       }
     }
@@ -131,7 +139,7 @@ __device__ __forceinline__ void project(const _Float16 *__restrict__ parts, cons
 #pragma unroll
       for (int s = 0; s < 8; ++s) {
         const float ad = __shfl(ar, 2 * s, 32);
-        const float core = fmaf(0x1p-12f, lo[g][s], hi[g][s]);
+        const float core = residual ? fmaf(0x1p-12f, lo[g][s], hi[g][s]) : hi[g][s];
         acc[g][s] = fmaf(ad, fmaf((float)d, core, -(float)dm * correction[s]), acc[g][s]);
       }
     }
@@ -222,11 +230,11 @@ __device__ __forceinline__ void gate_up_tile(const _Float16 *parts, const float 
         }
 #pragma unroll
         for (int g = 0; g < Groups; ++g) {
-          const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * 64);
+          const h16 *a = reinterpret_cast<const h16 *>(parts + (((int64_t)sb * 8 + j) * rows + ra + 8 * g) * part_stride);
 #pragma unroll
           for (int b = 0; b < 2; ++b) {
             hi[b][g] = dot(a[1], wb[b], dot(a[0], wa[b], hi[b][g]));
-            lo[b][g] = dot(a[3], wb[b], dot(a[2], wa[b], lo[b][g]));
+            if constexpr (residual) lo[b][g] = dot(a[3], wb[b], dot(a[2], wa[b], lo[b][g]));
           }
         }
       }
@@ -249,7 +257,7 @@ __device__ __forceinline__ void gate_up_tile(const _Float16 *parts, const float 
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
           const float ad = __shfl(ar, 2 * s, 32);
-          const float core = fmaf(0x1p-12f, lo[b][g][s], hi[b][g][s]);
+          const float core = residual ? fmaf(0x1p-12f, lo[b][g][s], hi[b][g][s]) : hi[b][g][s];
           acc[b][g][s] = fmaf(ad, fmaf((float)d[b], core, -(float)dm[b] * correction[s]), acc[b][g][s]);
         }
       }

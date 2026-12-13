@@ -88,6 +88,74 @@ def test_q4_superblock_projection_matches_fp64_and_preserves_padding(gather, sca
             free(allocation, runtime=rt)
 
 
+@pytest.mark.parametrize('live', [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 512, 4096])
+def test_single_part_experts(live):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.backends import load_backend_kernel_package
+    from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super, hy4_expert_stage_super
+    from hipengine.kernels.registry import resolve
+
+    load_backend_kernel_package('hip_gfx1151')
+    project = resolve(backend='hip_gfx1151', layer='linear', quant='gguf_q4_k', variant='single_part_superblock_f32')
+    fused = resolve(backend='hip_gfx1151', layer='moe_gate_up', quant='gguf_q4_k', variant='single_part_swiglu_f32')
+    rng = np.random.default_rng(431 + live)
+    n, k = 39, 1536 if live == 512 else 512
+    ids = rng.integers(0, 3, size=(live, 1))
+    plan = expert_tile_plan(ids)
+    rows, tiles = plan['rows'], plan['tiles']
+    x = rng.standard_normal((live, k), dtype=np.float32) / np.float32(32)
+    valid = plan['rowmask'].astype(bool)
+    rt, allocations = get_hip_runtime(), []
+    opts = dict(runtime=rt, library=build_hy4_expert_super(single_part=True))
+    def put(a): return _upload(a, rt, allocations)
+    def buf(shape, dtype): return _alloc(shape, dtype, rt, allocations)
+    try:
+        te, tr, tc, rs, mask, route = (put(plan[key]) for key in (
+            'tile_expert', 'tile_row0', 'tile_cnt', 'row_src', 'rowmask', 'row_route'))
+        parts, scale, sums = buf((rows, k), np.float16), buf((rows, k//256), np.float32), buf((rows, k//256, 16), np.float16)
+        hy4_expert_stage_super(put(x), rs, mask, parts, scale, sums, rows, k, **opts)
+        refs, weights = [], []
+        for _ in range(2):
+            raw, w = _q4_k_pack(rng, 3, n, k)
+            weights.append(put(raw))
+            ref = np.empty((live, n), np.float64)
+            for expert in range(3):
+                pick = ids[:, 0] == expert
+                ref[pick] = x[pick].astype(np.float64) @ w[expert].T
+            refs.append(ref)
+        def check(out, expected, scatter):
+            got = _download(out, (rows + 2, n), np.float32, rt)
+            assert np.isnan(got[[0, -1]]).all()
+            if scatter:
+                assert np.isnan(got[1 + live:]).all()
+                y = got[1:1 + live]
+            else:
+                assert np.isnan(got[1:-1][~valid]).all()
+                y = got[1:-1][valid]
+                expected = expected[plan['row_route'][valid]]
+            assert np.isfinite(y).all()
+            delta = y - expected
+            rel = np.linalg.norm(delta) / np.linalg.norm(expected)
+            print(live, 'relative L2', rel, 'max abs', np.max(np.abs(delta)))
+            assert rel <= 2e-3
+        for paired in (False, True):
+            out = put(np.full((rows + 2, n), np.nan, np.float32))
+            project(parts, scale, sums, weights[0], te, tr, tc, route, out + n*4, rows, n, k, tiles,
+                    pair_tiles=paired, **opts)
+            check(out, refs[0], True)
+        for limit in (0., 2.5):
+            out = put(np.full((rows + 2, n), np.nan, np.float32))
+            fused(parts, scale, sums, *weights, te, tr, tc, out + n*4, rows, n, k, tiles, limit, **opts)
+            g, u = refs
+            if limit:
+                g, u = np.minimum(g, limit), np.clip(u, -limit, limit)
+            check(out, g / (1 + np.exp(-g)) * u, False)
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
 @pytest.mark.parametrize('limit', [0., 2.5])
 def test_superblock_gate_up_matches_separate_projections(limit):
     from hipengine.core.hip import get_hip_runtime

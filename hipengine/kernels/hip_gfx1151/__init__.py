@@ -2069,6 +2069,13 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     gate_up_key = KernelKey(_capability("BACKEND"), "moe_gate_up", "gguf_q4_k", "grouped_superblock_swiglu_f32")
     if replace or not is_registered(gate_up_key):
         register(gate_up_key, hy4_expert_gate_up_super, replace=replace)
+    for layer, variant, launcher in (
+        ('linear', 'single_part_superblock_f32', hy4_expert_gemm_super),
+        ('moe_gate_up', 'single_part_swiglu_f32', hy4_expert_gate_up_super),
+    ):
+        key = KernelKey(_capability('BACKEND'), layer, 'gguf_q4_k', variant)
+        if replace or not is_registered(key):
+            register(key, launcher, replace=replace)
 
     from hipengine.kernels.hip_gfx1151.attention.hy4_value import full_scores, full_strided_value, half_scores
 
