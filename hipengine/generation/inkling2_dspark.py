@@ -37,10 +37,9 @@ def _build_provider(*, target_generator, config, backend):
     with ExitStack() as owner:
         draft = owner.enter_context(open_inkling2_dspark_gguf(
             target, config.draft_model, backend=backend, runtime=projection._runtime, blas=projection._blas,
+            resident=target_generator.combine_draft_head,
         ))
         draft.combine_draft_head = target_generator.combine_draft_head
-        if draft.combine_draft_head:
-            draft.project_taps = draft.tap_projector
         if draft.combine_draft_head and projection.optional_residual_kernel('greedy') is not None:
             draft.greedy_head = projection.greedy_head
         max_candidates = draft.cfg["block_size"] - 1

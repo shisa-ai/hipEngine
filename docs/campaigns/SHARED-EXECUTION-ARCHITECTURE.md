@@ -132,7 +132,7 @@ tokens. All three production runs agreed.
 
 - [x] Consume resident target features. Serial DSpark borrows three visit rows during replay and uploads the final normalized row. Eager capture and prompt blocks retain the host path.
 - [x] Mix and normalize features on device. [Replay feature mixing](../../worklog/entries/20261213T191757.294135Z-lhl-inkling2-mini-793a29.md) reduced median time across 18 prompts from 12.431 to 12.308 seconds on W7900. All proposals and generated IDs matched.
-- [ ] Keep draft attention and residual arithmetic resident.
+- [x] Keep draft attention and residual arithmetic resident. [The resident transformer](../../worklog/entries/20261213T192807.001697Z-lhl-inkling2-mini-b0d7cc.md) cut median depth-one DSpark suite time by 5.78% on W7900. Outputs and acceptance matched at depths one, two and seven.
 - [ ] Keep the recurrent head and vocabulary selection resident.
 - [ ] Accept and commit on device.
 - [x] Evaluate adaptive depth against observed costs and acceptance. [Align packed prompt scoring with serial DSpark](../../worklog/entries/20261213T190024.663127Z-lhl-inkling2-mini-86c878.md). Reject adaptive depth: 14.527 and 14.370 seconds versus 10.531 and 10.465 for ordinary generation, with identical IDs.

@@ -36,6 +36,7 @@ class Inkling2DSpark:
         self.cfg = config
         self.target = model
         self.kv_factory = None
+        self.draft_body = None
         self.combine_draft_head = False
         self.greedy_head = None
         self.project_taps = None
@@ -130,7 +131,9 @@ class Inkling2DSparkSession:
             k = _rms(k.reshape(shape), eps) * read(a + "k_norm_ctx.weight")
             k = apply_rope_neox(k, cos, sin)
             v = v.reshape(shape)
-            if self.kv is not None:
+            if self.kv is not None and block and hasattr(self.kv, 'append_block'):
+                self.kv.append_block(layer, self.position, k, v)
+            elif self.kv is not None:
                 for i in range(count):
                     self.kv.append(layer, self.position + i, k[i], v[i])
             elif block:
@@ -153,14 +156,24 @@ class Inkling2DSparkSession:
         m, c = self.model, self.model.cfg
         if self.context is None or not 0 < count < c["block_size"]:
             raise ValueError("Inkling 2 DSpark needs target context and a valid draft block size")
-        read, eps = m.weights.dense, c["rms_norm_eps"]
+        read = m.weights.dense
         target_read = m.target.weights.dense
         teps = m.target.config["rms_norm_eps"]
         # The anchor is the next token selected by the target, not yet cached.
         first = _rms(target_read("embed.weight", anchor), teps) * target_read("embed_norm.weight")
         h = np.vstack((first, np.broadcast_to(read("mask_embed"), (count, first.size))))
+        cos, sin = rope_tables_neox(np.arange(self.position, self.position + len(h)), c['head_dim'], c['rope_theta'])
+        body = getattr(m, 'draft_body', None)
+        if body is not None:
+            h = body(self.kv, self.position, h, cos, sin)
+        else:
+            h = self._host_body(h, cos, sin)
+        return self._head(anchor, h)
+
+    def _host_body(self, h, cos, sin):
+        m, c = self.model, self.model.cfg
+        read, eps = m.weights.dense, c['rms_norm_eps']
         nh, nk, dim = (c[k] for k in ("num_attention_heads", "num_key_value_heads", "head_dim"))
-        cos, sin = rope_tables_neox(np.arange(self.position, self.position + len(h)), dim, c["rope_theta"])
         for layer in range(c["num_hidden_layers"]):
             prefix = f"layers.{layer}."
             a = prefix + "self_attn."
@@ -185,7 +198,12 @@ class Inkling2DSparkSession:
             x = _rms(h, eps) * read(prefix + "post_attention_layernorm.weight")
             g, u = self._project_many(x, prefix + "mlp.gate_proj.weight", prefix + "mlp.up_proj.weight")
             h = h + m.project(prefix + "mlp.down_proj.weight", g * _sigmoid(g) * u)
-        h = _rms(h[1:], eps) * read("norm.weight")
+        return _rms(h[1:], eps) * read("norm.weight")
+
+    def _head(self, anchor, h):
+        m, c = self.model, self.model.cfg
+        count = len(h)
+        read = m.weights.dense
         tcfg = m.target.config
         def unembed(rows):
             return m.target.project("unembed.weight", rows, limit=tcfg["unpadded_vocab_size"])

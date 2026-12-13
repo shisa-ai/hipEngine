@@ -1,10 +1,14 @@
 """Resident packed projections for the Inkling DSpark GGUF drafter."""
 
+from functools import partial
+
 import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind
 from hipengine.core.memory import free, malloc
 from hipengine.kernels.backends import hip_target_arch_for_backend, load_backend_kernel_package
+from hipengine.kernels.hip_gfx1100.attention import inkling2_draft  # noqa: F401
+from hipengine.kernels.hip_gfx1100.norm import inkling2_residual  # noqa: F401
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import build_gguf_k_gemv
 from hipengine.kernels.registry import resolve
 from hipengine.loading.inkling2_device_dense import Inkling2DeviceDense
@@ -27,6 +31,83 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
         self._mix = resolve(backend=backend, layer='inkling2_residual', quant='inkling2_mixed',
                             variant='draft_mix_4x2304', missing='none')
         self._mix_weights = None
+        self._vectors = {}
+        self._body_ops = {}
+        for layer, variants in (('inkling2_residual', ('row_add', 'row_norm_mul')),
+                                ('inkling2_draft', ('ring128', 'rotate128', 'silu'))):
+            for variant in variants:
+                op = resolve(backend=backend, layer=layer, quant='inkling2_mixed', variant=variant, missing='none')
+                if op is not None:
+                    self._body_ops[variant] = partial(op, target_arch=self._arch)
+
+    def _vector(self, name):
+        if name not in self._vectors:
+            data = np.ascontiguousarray(self._weights.dense(name), dtype=np.float32)
+            buf = malloc(data.nbytes, runtime=self._runtime)
+            try:
+                self._runtime.memcpy(buf.ptr, data.ctypes.data, data.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            except BaseException:
+                free(buf, runtime=self._runtime)
+                raise
+            self._vectors[name] = buf
+        return self._vectors[name].ptr
+
+    def transformer(self):
+        cfg = self._weights.config
+        if cfg['head_dim'] != 128 or len(self._body_ops) != 5:
+            return None
+        return self._transform
+
+    def _transform(self, cache, position, hidden, cos, sin):
+        """Keep anchor and noise rows resident until the final normalized proposal rows."""
+        cfg = self._weights.config
+        rows, width = hidden.shape
+        nq, nk = cfg['num_attention_heads'], cfg['num_key_value_heads']
+        if (width != cfg['hidden_size'] or not 2 <= rows <= cfg['block_size'] or cache.shape != (nk, 128)
+                or cos.shape != (rows, 128) or sin.shape != cos.shape):
+            raise ValueError('Invalid Inkling draft transformer geometry')
+        inner = self._weights.names['layers.0.mlp.gate_proj.weight'].shape[0]
+        eps = cfg['rms_norm_eps']
+        norm, add, rotate, attention, silu = (self._body_ops[k] for k in
+                                             ('row_norm_mul', 'row_add', 'rotate128', 'ring128', 'silu'))
+        data = np.concatenate((hidden.ravel(), cos.ravel(), sin.ravel())).astype(np.float32, copy=False)
+        result = np.empty((rows - 1, width), np.float32)
+
+        def project(name, src, dst):
+            self._launch_projection(src, dst, rows, 2, self._matrix(name + '.weight', None), None)
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('DSpark projection owner is closed')
+            h = self._scratch('_input', data.nbytes).ptr
+            tables = h + rows * width * 4
+            # Attention and MLP use disjoint lifetimes after projecting attention output into x.
+            stride = rows * max(width, nq * 128, inner) * 4
+            base = self._scratch('_output', 5 * stride).ptr
+            x, q, k, v, out = (base + i * stride for i in range(5))
+            gate, up = q, k
+            with self._transfer.exchange(h, x, data, result, pinned=True):
+                for i in range(cfg['num_hidden_layers']):
+                    prefix = f'layers.{i}.'
+                    a = prefix + 'self_attn.'
+                    start = max(0, position - cfg['sliding_window_size'] + 1) if i in cfg['local_layer_ids'] else 0
+                    kp, vp, length = cache.resident_prefix(i, start, position)
+                    norm(h, self._vector(prefix + 'input_layernorm.weight'), x, rows, width, eps)
+                    for name, dst in zip('qkv', (q, k, v)):
+                        project(a + name + '_proj', x, dst)
+                    rotate(q, self._vector(a + 'q_norm.weight'), tables, rows, nq, eps)
+                    rotate(k, self._vector(a + 'k_norm.weight'), tables, rows, nk, eps)
+                    attention(q, k, v, kp, vp, out, rows, start, position, length, nq, nk)
+                    project(a + 'o_proj', out, x)
+                    add(h, x, h, rows, width)
+                    norm(h, self._vector(prefix + 'post_attention_layernorm.weight'), x, rows, width, eps)
+                    project(prefix + 'mlp.gate_proj', x, gate)
+                    project(prefix + 'mlp.up_proj', x, up)
+                    silu(gate, up, rows * inner)
+                    project(prefix + 'mlp.down_proj', gate, x)
+                    add(h, x, h, rows, width)
+                norm(h + width * 4, self._vector('norm.weight'), x, rows - 1, width, eps)
+            return result
 
     def tap_projector(self, fuse):
         """Bind the four-row kernel only when both target and draft geometry match."""
@@ -75,6 +156,8 @@ class Inkling2DSparkDeviceProjections(Inkling2DeviceDense):
 
     def close(self):
         with self._lock:
+            for name in tuple(self._vectors):
+                free(self._vectors.pop(name), runtime=self._runtime)
             if self._mix_weights is not None:
                 free(self._mix_weights, runtime=self._runtime)
                 self._mix_weights = None

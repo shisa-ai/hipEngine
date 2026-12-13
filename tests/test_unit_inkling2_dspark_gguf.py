@@ -40,6 +40,20 @@ def test_draft_tap_projector_requires_supported_layout(width, shape, available, 
     assert callable(owner.tap_projector(np.zeros(shape, np.float32))) is expected
 
 
+@pytest.mark.parametrize('dim,missing,expected', [
+    (128, None, True), (128, 'ring128', False), (128, 'row_add', False), (128, 'rotate128', False),
+    (128, 'row_norm_mul', False), (128, 'silu', False), (64, None, False), (256, None, False),
+])
+def test_draft_transformer_requires_registered_ops_and_supported_head_width(dim, missing, expected):
+    from hipengine.loading.inkling2_dspark_gguf_device import Inkling2DSparkDeviceProjections
+
+    owner = Inkling2DSparkDeviceProjections.__new__(Inkling2DSparkDeviceProjections)
+    owner._weights = SimpleNamespace(config=dict(head_dim=dim))
+    names = ('row_norm_mul', 'row_add', 'rotate128', 'ring128', 'silu')
+    owner._body_ops = {name: object() for name in names if name != missing}
+    assert callable(owner.transformer()) is expected
+
+
 def draft():
     metadata = {
         "general.architecture": "dflash", **{f"dflash.{k}": v for k, v in {
