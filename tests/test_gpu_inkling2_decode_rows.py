@@ -65,6 +65,33 @@ def test_experts_match_independent_rows_at_each_overlap(monkeypatch, profile):
                 np.testing.assert_array_equal(np.stack(actual).view(np.uint32), np.stack(expected).view(np.uint32))
 
 
+def test_neighbor_prefill_grows_scratch_between_graph_steps():
+    model = _skip_unless_runnable()
+    with closing(LLM(model=model, backend='hip_gfx1100', execution_profile='production', max_sequence_length=256,
+                     prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        text = llm._get_text_generator().model
+        if not text.decode_graph or not text.resident_decode:
+            pytest.skip('requires resident graph replay')
+        prompt = llm.tokenize(PROMPTS[0])
+        with closing(text.session(256)) as live:
+            token = int(live.prefill_block(prompt).argmax())
+            first = live.step(token)
+            old = text._graphs[id(live)]
+            with closing(text.session(256)) as neighbor:
+                neighbor.prefill_block((prompt * 128)[:128])
+            assert text.projection.scratch_generation > old['scratch_generation']
+            second = live.step(int(first.argmax()))
+            assert text._graphs[id(live)] is not old
+            third = live.step(int(second.argmax()))
+        with closing(text.session(256)) as isolated:
+            token = int(isolated.prefill_block(prompt).argmax())
+            for expected in (first, second, third):
+                actual = isolated.step(token)
+                np.testing.assert_array_equal(actual, expected)
+                token = int(actual.argmax())
+        assert not text._graphs
+
+
 @pytest.mark.parametrize("profile", ["strict", "fast", "production"])
 def test_batched_prompts_match_single_prompts_and_decode_together(profile):
     model = _skip_unless_runnable()
@@ -75,11 +102,16 @@ def test_batched_prompts_match_single_prompts_and_decode_together(profile):
         alone = [llm.generate_detailed([prompt], params)[0] for prompt in PROMPTS]
         for rows in (2, 3, 4):
             widths = []
+            replay_widths = set()
             decode_rows = text.decode_rows
 
             def counted(rows, _decode_rows=decode_rows, _widths=widths, **kwargs):
                 _widths.append(len(rows))
-                return _decode_rows(rows, **kwargs)
+                before = text._graph_replays
+                result = _decode_rows(rows, **kwargs)
+                if rows and text._graph_replays - before == len(rows):
+                    replay_widths.add(len(rows))
+                return result
 
             text.decode_rows = counted
             try:
@@ -90,5 +122,8 @@ def test_batched_prompts_match_single_prompts_and_decode_together(profile):
                 out.generated_token_ids for out in alone[:rows]]
             assert all(out.telemetry.diagnostics["execution_path"] == "inkling2_gguf_packed_hip"
                        for out in together)
-            # Every row asks for the same number of tokens, so each decode step advances all of them.
+            assert not text._graphs
+            if profile == 'production' and text.decode_graph and text.resident_decode:
+                assert rows in replay_widths
+            # Admission can stagger the first steps before the whole cohort is active.
             assert rows in widths and max(widths) == rows

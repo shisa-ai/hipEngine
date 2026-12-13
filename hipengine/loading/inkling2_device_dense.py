@@ -23,6 +23,7 @@ class Inkling2DeviceDense:
         self._lock = RLock() if lock is None else lock
         self._matrices = {}
         self._input = self._output = None
+        self.scratch_generation = 0
         self._transfer = Inkling2ActivationTransfer(runtime)
         self._closed = False
 
@@ -49,6 +50,7 @@ class Inkling2DeviceDense:
         if old is not None and old.nbytes >= nbytes:
             return old
         if old is not None:
+            self.scratch_generation += 1
             free(old, runtime=self._runtime)
             setattr(self, name, None)
         buf = malloc(nbytes, runtime=self._runtime)

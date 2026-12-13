@@ -11,6 +11,20 @@ def _dense(calls):
     return Inkling2DeviceDense(None, runtime=None, blas=blas)
 
 
+def test_scratch_generation_changes_only_when_an_address_can_go_stale(monkeypatch):
+    from hipengine.loading import inkling2_device_dense as module
+
+    monkeypatch.setattr(module, 'malloc', lambda n, runtime: SimpleNamespace(nbytes=n))
+    monkeypatch.setattr(module, 'free', lambda buf, runtime: None)
+    dense = _dense([])
+    first = dense._scratch('_input', 64)
+    assert dense._scratch('_input', 32) is first
+    assert dense._scratch('_input', 64) is first
+    assert dense.scratch_generation == 0
+    assert dense._scratch('_input', 128) is not first
+    assert dense.scratch_generation == 1
+
+
 def test_one_resident_row_goes_through_the_matrix_vector_entry():
     # Resident plans always describe their rows as a 2-D block. rocBLAS's GEMM entry answers a
     # one-row block with a 64x64-tile Tensile kernel: 143 us against 12 us for GEMV on gfx1100.

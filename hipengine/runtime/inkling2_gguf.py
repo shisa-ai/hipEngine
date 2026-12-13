@@ -120,7 +120,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                                          else None)
             self.resident_attention = self._resident_attention if projection.supports_resident_attention else None
             self.resident_block = self._resident_block if projection.supports_resident_block else None
-        self._graph_state = None
+        self._graphs = {}
         self._graph_disabled = False
         self._graph_replays = 0
         self._graph_captures = 0
@@ -263,26 +263,23 @@ class Inkling2GGUFText(Inkling2TextReference):
         return int(self.config.get("log_scaling_n_floor", 8192))
 
     def _drop_graph_state(self):
-        """Release the recorded graph and everything it holds. Calling it twice touches nothing."""
-        state = getattr(self, "_graph_state", None)
-        self._graph_state = None
-        if state:
-            self._discard_capture(state, state.get("session"))
+        """Release all remaining session graphs before closing shared storage."""
+        while self._graphs:
+            _, state = self._graphs.popitem()
+            self._discard_capture(state, state['session'])
 
     def _graph_step(self, session, h, *, boundaries=(), captured=None):
-        state = getattr(self, "_graph_state", None)
-        # Both the session's KV banks and the selected visit copies are baked into the graph.
-        if state is not None and (state.get('session') is not session or state.get('boundaries', ()) != boundaries):
-            self._drop_graph_state()
-            state = None
+        # Graphs retain their session's KV pointers and counter. A neighbor's prefill
+        # can replace shared projection scratch, invalidating previously captured addresses.
+        state = self._graphs.get(id(session))
         if state is not None:
-            if session.position + 1 <= self._graph_floor():
-                return self._replay_graph(session, h, state, captured=captured)
-            # Past the log-scale floor the clip factors differ; retire the graph. This session then
-            # stays eager (the floor test below refuses it); a later session starts below the floor
-            # and records its own.
-            self._drop_graph_state()
-            return None
+            if (state.get('boundaries', ()) == boundaries and session.position + 1 <= self._graph_floor()
+                    and state['next_position'] == session.position
+                    and state['scratch_generation'] == self.projection.scratch_generation):
+                result = self._replay_graph(session, h, state, captured=captured)
+                state['next_position'] += 1
+                return result
+            self.release_session(session)
         if getattr(self, "_graph_disabled", False):
             return None
         attention = getattr(session, "attention", None)
@@ -299,9 +296,9 @@ class Inkling2GGUFText(Inkling2TextReference):
         while the runtime still lists it as pinned, and a later allocation on the same addresses
         is read through the stale mapping.
         """
-        state = getattr(self, "_graph_state", None)
-        if state is not None and state.get("session") is session:
-            self._drop_graph_state()
+        state = self._graphs.pop(id(session), None)
+        if state is not None:
+            self._discard_capture(state, session)
 
     def _capture_graph(self, session, h, *, boundaries=(), captured=None):
         """Record the whole decode step; the current step itself runs eagerly.
@@ -324,7 +321,8 @@ class Inkling2GGUFText(Inkling2TextReference):
             self._graph_disabled = True
             self._discard_capture(state, session)
             return eager
-        self._graph_state = state
+        state.update(next_position=session.position + 1, scratch_generation=self.projection.scratch_generation)
+        self._graphs[id(session)] = state
         return eager
 
     def _discard_capture(self, state, session):
@@ -783,10 +781,13 @@ class Inkling2GGUFText(Inkling2TextReference):
         return result if isinstance(result, int) else self.cap_logits(result)
 
     def decode_rows(self, rows, *, greedy=False):
-        """Advance each visit in lockstep without sharing request state or scalar math."""
+        """Advance independent sessions, staging visits together on the non-graph path."""
         if greedy and len(rows) == 1 and self.projection is not None:
             return (self.decode_greedy(*rows[0]),)
-        if len(rows) <= 1 or self.projection is None:
+        # Replay synchronizes before the next row borrows the same scratch.
+        if (len(rows) <= 1 or self.projection is None or
+                (self.decode_graph and self.resident_decode and self.resident_block
+                 and all(session._undo is None for session, _ in rows))):
             return tuple(session.step(token) for session, token in rows)
         with ExitStack() as owned:
             cursors = [owned.enter_context(closing(session.stage_decode(token))) for session, token in rows]

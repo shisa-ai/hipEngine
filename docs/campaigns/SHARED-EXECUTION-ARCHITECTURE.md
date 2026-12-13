@@ -95,7 +95,7 @@ work and synchronization, not just launch overhead or guaranteed savings.
 - [ ] Fuse matrix input preparation.
 - [ ] Improve long-context attention.
 - [ ] Reuse weights across requests.
-- [ ] Optimize four-stream throughput and per-request latency.
+- [x] Optimize four-stream throughput and per-request latency. [Independent graph replay](../../worklog/entries/20261213T122122.848412Z-lhl-inkling2-mini-8167a1.md) raised HTTP throughput from 24.55 to 46.80 tok/s. Use it as the control for cross-request weight reuse.
 
 ## H. Validate and hand off
 

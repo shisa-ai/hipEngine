@@ -20,6 +20,8 @@ def _session(position, geometry=UNSATURATED):
 def _model():
     model = Inkling2GGUFText.__new__(Inkling2GGUFText)
     model.config = {"log_scaling_n_floor": 8192}
+    model._graphs = {}
+    model.projection = SimpleNamespace(scratch_generation=0)
     model._graph_replays = 0
     model._graph_captures = 0
     model._graph_capture_seconds = 0.0
@@ -152,8 +154,9 @@ def test_draft_graph_replays_collect_fresh_visit_inputs_and_final_norm():
     state = _replay_state(Mock())
     state.update(session=session, boundaries=(1, 3, 4))
     state['offsets']['taps'] = 512
-    model._graph_state = state
-    model.projection = Mock()
+    model._graphs[id(session)] = state
+    model.projection = Mock(scratch_generation=0)
+    state.update(next_position=3, scratch_generation=0)
 
     def download(ptr, dst):
         if ptr == state['base'] + 512:
@@ -180,7 +183,7 @@ def test_draft_graph_replays_collect_fresh_visit_inputs_and_final_norm():
 def test_ordinary_decode_drops_a_tapped_graph_even_for_the_same_session():
     model = _model()
     session = _session(3)
-    model._graph_state = dict(session=session, boundaries=(1, 3, 4))
+    model._graphs[id(session)] = dict(session=session, boundaries=(1, 3, 4))
     model._discard_capture = Mock()
     model._capture_graph = Mock(return_value='ordinary')
     assert model._graph_step(session, None) == 'ordinary'
@@ -247,10 +250,10 @@ def test_session_close_releases_the_graph_recorded_against_it(monkeypatch):
     session.attention.capture_headers = [0x10, 0x18]
     pin = mmap.mmap(-1, mmap.PAGESIZE)
     rt, submission = Mock(), Mock()
-    model._graph_state = {"session": session, "runtime": rt, "stream": 7, "graph_object": 0x1234, "pin": pin,
-                          "pin_ptr": 0x5000, "counter": "c", "headers": "h", "caps": "p", "submission": submission}
+    model._graphs[id(session)] = dict(session=session, runtime=rt, stream=7, graph_object=0x1234, pin=pin,
+                                      pin_ptr=0x5000, counter='c', headers='h', caps='p', submission=submission)
     model.release_session(session)
-    assert model._graph_state is None and session.attention.capture_headers is None
+    assert not model._graphs and session.attention.capture_headers is None
     submission.close.assert_called_once()
     rt.graph_destroy.assert_called_once_with(0x1234)
     rt.stream_destroy.assert_called_once_with(7)
@@ -260,8 +263,10 @@ def test_session_close_releases_the_graph_recorded_against_it(monkeypatch):
         pin[0] = b"\0"
     # Releasing again, or for another session, touches nothing.
     model.release_session(session)
-    model._graph_state = {"session": _session(5), "runtime": rt}
+    other = _session(5)
+    model._graphs[id(other)] = {'session': other, 'runtime': rt}
     model.release_session(session)
+    assert id(other) in model._graphs
     assert rt.host_unregister.call_count == 1 and rt.stream_destroy.call_count == 1
 
 
@@ -288,21 +293,45 @@ def test_closing_a_session_tells_its_model_before_the_attention_state_goes():
 def test_the_floor_retires_one_sessions_graph_and_not_the_next_ones():
     model = _model()
     session = _session(8192)
-    dropped = []
-
-    def drop():
-        dropped.append(1)
-        model._graph_state = None
-
-    model._drop_graph_state = drop
-    model._graph_state = {"session": session}
+    model._discard_capture = Mock()
+    model._graphs[id(session)] = dict(session=session, next_position=8192, scratch_generation=0)
     assert model._graph_step(session, None) is None
-    assert dropped == [1] and not getattr(model, "_graph_disabled", False)
+    model._discard_capture.assert_called_once()
+    assert not model._graphs and not getattr(model, '_graph_disabled', False)
     # The same session stays eager; it is past the floor.
     model._capture_graph = Mock(return_value="recorded")
     assert model._graph_step(session, None) is None
     model._capture_graph.assert_not_called()
     assert model._graph_step(_session(46), None) == "recorded"
+
+
+def test_interleaved_sessions_replay_independently_and_reject_stale_scratch():
+    model = _model()
+    model._resident_body = Mock(return_value='eager')
+    model._record_graph = lambda s, h, boundaries: dict(session=s, boundaries=boundaries)
+    model._replay_graph = lambda s, h, state, **kw: state['session']
+    a, b = _session(2), _session(8)
+    for session in (a, b):
+        assert model._graph_step(session, None) == 'eager'
+        session.position += 1
+    for session in (b, a):
+        assert model._graph_step(session, None) is session
+        session.position += 1
+    a.position += 1
+    assert model._graph_step(a, None) == 'eager'
+    model.projection.scratch_generation += 1
+    assert model._graph_step(b, None) == 'eager'
+    assert len(model._graphs) == 2
+    model._drop_graph_state()
+    assert not model._graphs
+
+
+def test_committed_cohort_runs_resident_steps_in_request_order():
+    model = _model()
+    model.decode_graph = model.resident_decode = True
+    model.resident_block = Mock()
+    rows = [(SimpleNamespace(_undo=None, step=lambda t: t * 2), i) for i in (9, 2, 7)]
+    assert model.decode_rows(rows) == (18, 4, 14)
 
 
 def test_generator_close_drops_a_graph_before_the_owned_resources():
