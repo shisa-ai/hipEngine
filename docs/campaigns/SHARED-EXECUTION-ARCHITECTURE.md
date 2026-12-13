@@ -19,9 +19,30 @@ using the provisional two-row milestones of 30 and 24 ms.
 
 - [x] Refresh ordinary, speculative, prefill-to-first-token and four-stream [baselines](../../worklog/entries/20261213T121047.336854Z-lhl-inkling2-mini-c19179.md).
 - [x] Recalculate the depth-one budget: 26.23 ms to break even, 24.91 ms for 3% more throughput, including state updates.
-- [ ] Profile and rank remaining costs by recoverable time.
+- [x] Profile and rank remaining costs by recoverable time (see below).
 - [ ] Inventory reusable primitives and their consumers across families.
 - [ ] Make small-window timings and parity checks reproducible.
+
+### W7900 trace priorities (4d98bc822)
+
+`rocprofv3 --marker-trace --kernel-trace --memory-copy-trace --hip-runtime-trace`
+on epyc, production, eight warmed steps each. Medians include profiler overhead.
+Kernel breakdowns are means. Time outside kernels and copies includes host
+work and synchronization, not just launch overhead or guaranteed savings.
+
+1. **Remove host staging from concurrent decode first.** Four distinct public
+   requests in `LLM.generate_detailed` took 154.88 ms per full step untraced.
+   Traced `decode_rows` took 169.67 ms with 3,161 kernels (40.53 ms), 578 copies
+   (5.99 ms) and 123.08 ms outside both. Compare independent resident rows
+   against staged cursors before fusing them. Output IDs matched across runs.
+2. **Reduce expert reads and dense work.** NVFP4 kernels took 20.25 ms per
+   four-row step. For causal pairs after a 47-token prompt, the two largest
+   NVFP4 kernels took 6.64 and 3.50 ms, the largest Q8 projection 4.44 ms.
+   The pair took 38.53 ms with 2,121 kernels (27.65 ms) and eight copies
+   (0.15 ms). Even the kernel sum exceeds the 24.91 ms budget. All target
+   decisions matched. These were correct continuations, not rejection tests.
+3. **Then revisit attention and fusion.** Pair attention took 1.92 ms. Measure
+   long contexts separately before extrapolating this short-context ranking.
 
 ## B. Execute small windows
 
