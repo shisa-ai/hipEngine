@@ -5,10 +5,13 @@ __device__ float dot4(float4 a, float4 b) { return (a.x * b.x + a.z * b.z) + (a.
 
 // One block per (query head, 64 logical slots). Each half-wave computes a
 // 128-channel dot and its 16-channel relative bias. Only partials leave LDS.
+template<bool HeadsFirst>
 __global__ void lag_partial(const float* q, const float* k, const float* v, const float* rel, const float* table,
                             const int* slots, const int* live, const int* pos, const unsigned char* mask,
                             const int* row, float* tmp, int group, int nk, int extent, int splits) {
-    int h = blockIdx.y, t = threadIdx.x, lane = t % 16, kh = h / group, base = blockIdx.x * 64;
+    const int h = HeadsFirst ? blockIdx.x : blockIdx.y;
+    const int split = HeadsFirst ? blockIdx.y : blockIdx.x;
+    int t = threadIdx.x, lane = t % 16, kh = h / group, base = split * 64;
     __shared__ float score[64], weight[64], reduce[2];
     __shared__ int offset[64];
     const float4* query = (const float4*)(q + h * 128);
@@ -64,7 +67,7 @@ __global__ void lag_partial(const float* q, const float* k, const float* v, cons
         if (off >= 0)
             val = fmaf(weight[i], v[off + t], val);
     }
-    float* dst = tmp + (h * splits + blockIdx.x) * 130;
+    float* dst = tmp + (h * splits + split) * 130;
     dst[t] = val;
     if (t < 2)
         dst[128 + t] = reduce[t];
@@ -117,8 +120,14 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
         (uintptr_t(q) | uintptr_t(k)) % 16 || int64_t(cap) * nk > INT32_MAX / 128)
         return hipErrorInvalidValue;
     int splits = 1 + (cap - 1) / 64;
-    lag_partial<<<dim3(splits, h), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask, row, tmp, h / nk,
-                                                     nk, extent, splits);
+    // On long banks, adjacent blocks reuse the same 64 keys across grouped heads.
+    // Keep the short-window schedule and respect the grid's Y dimension limit.
+    if (cap > 1024 && splits <= 65535)
+        lag_partial<true><<<dim3(h, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
+                                                               row, tmp, h / nk, nk, extent, splits);
+    else
+        lag_partial<false><<<dim3(splits, h), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
+                                                                row, tmp, h / nk, nk, extent, splits);
     if (auto err = hipGetLastError())
         return err;
     lag_merge<<<h, 128, 0, stream>>>(tmp, s, g, out, splits);

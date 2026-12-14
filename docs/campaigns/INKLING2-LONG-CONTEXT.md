@@ -46,8 +46,8 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 
 ## D. Share grouped-query work
 
-- [ ] Measure reuse across query heads sharing a KV head.
-- [ ] Measure parallel partial reduction and split scheduling across lengths.
+- [x] [Schedule grouped query heads together](../../worklog/entries/20261214T104504.583623Z-lhl-inkling2-mini-54f608.md) on the same 64 slots for banks larger than 1,024 slots. At 32K, FP32 decode rose from 19.884 to 41.186 tok/s with identical output IDs.
+- [x] Compare both grid orders for the parallel 64-slot partials and gated merge. The integrated change won all four pairs at each of 8K, 16K and 32K. Median paired changes at 47, 575 and 2,057 stayed within 0.1%.
 
 ## E. Improve long prefill
 
