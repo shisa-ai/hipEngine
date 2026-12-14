@@ -14,14 +14,15 @@ UNSATURATED = ((1024, 24, 8, 128, 1024), (4096, 24, 8, 128, 8192))
 
 
 def _session(position, geometry=UNSATURATED):
-    return SimpleNamespace(position=position, attention=SimpleNamespace(geometry=tuple(geometry), capture_headers=None))
+    attention = SimpleNamespace(geometry=tuple(geometry), capture_headers=None, decode_table=None)
+    return SimpleNamespace(position=position, attention=attention, _undo=None)
 
 
 def _model():
     model = Inkling2GGUFText.__new__(Inkling2GGUFText)
-    model.config = {"log_scaling_n_floor": 8192}
+    model.config = {"log_scaling_n_floor": 8192, "sconv_kernel_size": 4}
     model._graphs = {}
-    model.projection = SimpleNamespace(scratch_generation=0)
+    model.projection = SimpleNamespace(scratch_generation=0, _prepare_decode_kv=None)
     model._graph_replays = 0
     model._graph_captures = 0
     model._graph_capture_seconds = 0.0
@@ -45,7 +46,21 @@ def test_capture_is_offered_once_every_window_is_saturated():
     assert model._graph_step(session, None) == "eager result"
 
 
-def test_capture_is_refused_past_the_log_scale_floor():
+def test_fused_decode_can_capture_and_replay_across_the_log_scale_floor():
+    model = _model()
+    model.projection._prepare_decode_kv = Mock()
+    model._resident_body = Mock(return_value='eager')
+    model._record_graph = lambda s, h, boundaries: dict(session=s, boundaries=boundaries)
+    model._replay_graph = Mock(return_value='replayed')
+    for position in (8191, 8192, 10101):
+        session = _session(position, ((16384, 24, 8, 128, 8192),))
+        session.attention.decode_table = Mock()
+        assert model._graph_step(session, None) == 'eager'
+        session.position += 1
+        assert model._graph_step(session, None) == 'replayed'
+
+
+def test_separate_preparation_refuses_capture_past_the_log_scale_floor():
     # The clip kernels bake the position they were recorded with; the factor is 1 only below it.
     model = _model()
     model._capture_graph = Mock()

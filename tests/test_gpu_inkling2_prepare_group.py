@@ -80,8 +80,10 @@ def test_prepare_group_equals_the_four_separate_launches(rows, logscale):
     assert not np.array_equal(grouped[0], sources[0])
 
 
-@pytest.mark.parametrize('dynamic,taps,masked', [(False, 2, False), (True, 4, False), (True, 16, True)])
-def test_decode_kv_uses_mapped_slot_and_advances_histories(dynamic, taps, masked):
+@pytest.mark.parametrize('dynamic,taps,masked,position', [
+    (False, 2, False, 7), (True, 4, False, 7), (True, 16, True, 10), (True, 4, False, 16003),
+])
+def test_decode_kv_uses_mapped_slot_and_advances_histories(dynamic, taps, masked, position):
     from hipengine.core.device import Device
     from hipengine.core.dtype import DType
     from hipengine.core.hip import HipMemcpyKind as Copy
@@ -113,7 +115,7 @@ def test_decode_kv_uses_mapped_slot_and_advances_histories(dynamic, taps, masked
 
         spans = KVLiveSpans(base_offsets=tensor([1, 2, 0]), live_counts=tensor([3]), max_live_count=3,
                             token_positions=tensor([6, 4, 5]), evict_mask=tensor([0, masked, 0], DType.BOOL),
-                            row_positions=tensor([7]), storage_dtype=DType.FP32)
+                            row_positions=tensor([position]), storage_dtype=DType.FP32)
         q, r, k, v = [rng.standard_normal(shape, dtype=np.float32)
                       for shape in ((nq, dim), (nq, rel), (nk, dim), (nk, dim))]
         histories = [rng.standard_normal((nk, dim, taps), dtype=np.float32) for _ in range(2)]
@@ -124,16 +126,18 @@ def test_decode_kv_uses_mapped_slot_and_advances_histories(dynamic, taps, masked
         keys, values = upload(bank), upload(bank)
         qo, ro = upload(np.zeros_like(q)), upload(np.zeros_like(r))
         launch_prepare_decode_kv(keys, values, spans, query=upload(q), query_out=qo, query_scale=0,
-                                 heads=nq, threshold=2., alpha=0., floor=8., first=8, key=upload(k),
+                                 heads=nq, threshold=2., alpha=0.1, floor=8., first=8, key=upload(k),
                                  value=upload(v), kv_heads=nk, eps=1e-6, relative=upload(r), relative_out=ro,
                                  relative_scale=0, relative_threshold=1., relative_width=rel, dim=dim,
-                                 logscale=False, histories=hp, fixed=tuple(map(upload, fixed)),
+                                 logscale=dynamic, histories=hp, fixed=tuple(map(upload, fixed)),
                                  deltas=tuple(map(upload, delta)) if dynamic else (0, 0), taps=taps,
                                  scale=scale, target_arch=arch)
-        np.testing.assert_allclose(read(qo, q), _clip(q.astype(float), 2.), atol=2e-6)
-        np.testing.assert_allclose(read(ro, r), _clip(r.astype(float), 1.), atol=2e-6)
+        # The recorded first stays at 8. A replay must use the live, zero-based header instead.
+        factor = 1 + 0.1 * np.log(max(1, (position + 1) / 8)) if dynamic else 1.
+        np.testing.assert_allclose(read(qo, q), _clip(q.astype(float), 2.) * factor, atol=2e-6)
+        np.testing.assert_allclose(read(ro, r), _clip(r.astype(float), 1.) * factor, atol=2e-6)
         positions = read(spans.token_positions.ptr, np.empty(3, np.int32))
-        np.testing.assert_array_equal(positions, [6, 4 if masked else 7, 5])
+        np.testing.assert_array_equal(positions, [6, 4 if masked else position, 5])
         for i, (x, ptr) in enumerate(((k, keys), (v, values))):
             history = np.concatenate((x[..., None], histories[i][..., :-1]), axis=-1)
             np.testing.assert_array_equal(read(hp[i], history), history)

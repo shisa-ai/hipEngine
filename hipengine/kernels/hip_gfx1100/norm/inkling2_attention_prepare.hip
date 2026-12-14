@@ -165,7 +165,8 @@ __global__ void inkling2_prepare_group(
             break;
     }
     if (scaled) {
-        const double position = first + row;
+        // Graph replay advances the zero-based KV header, not the captured first row.
+        const double position = decode ? double(*kv.position) + 1.0 : double(first + row);
         factor_s = (float)(1.0 + (double)alpha * log(fmax(1.0, position / floor)));
     }
     const int start = (decode ? blockIdx.x / 4 * waves : 0) + threadIdx.x / 32;

@@ -30,8 +30,8 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 | 16,384 | 13.7733 (13.7451–13.7873) | 37.8758 (37.8534–37.9116) | 0.000 |
 | 32,768 | 35.4157 (35.3955–35.4677) | 25.7128 (25.6768–25.7566) | 0.000 |
 
-- [ ] Compute query and relative scaling from the live position. Test below, at and past the floor, including a nonaligned crossing.
-- [ ] Verify eager parity, actual graph reuse, isolation, fallbacks and long-context throughput.
+- [x] Compute query and relative scaling from the live position. The fused kernel reads the zero-based KV header and adds one. Separate preparation still uses the captured scalar and retires at the floor.
+- [x] Verify eager parity, graph reuse, isolation, fallbacks and throughput. With 8,171 and 9,157 prompt tokens, all 40 logit rows per request matched eager execution bit for bit, including 39 replays each. The W7900 trace covered 1,152 fused preparation launches at 2,057, 8,160 and 8,192 tokens. At 8,192 tokens, six paired production streams with 128 greedy outputs matched baseline IDs. Median paired throughput rose 2.66% with eager first and 3.09% with replay first.
 
 ## B. Fuse attention for single-token decode
 

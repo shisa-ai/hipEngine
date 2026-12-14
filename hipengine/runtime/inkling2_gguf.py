@@ -224,8 +224,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                                                   undo=undo, prepare_kv=prepare_kv)
 
         decode_inputs = None
-        if (rows == 1 and undo is None and device is not None and ksize <= 16
-                and projection._prepare_decode_kv is not None and session.attention.decode_table is not None):
+        if rows == 1 and device is not None and self._uses_decode_kv(session):
             taps = static_taps if dynamic else kv_taps
             decode_inputs = conv.decode_kv_inputs(slot, taps('k'), taps('v'), dynamic=dynamic)
 
@@ -269,10 +268,10 @@ class Inkling2GGUFText(Inkling2TextReference):
                 return handled
         return self._resident_body(session, h, limit=limit, recording=None)
 
-    # ---- whole-token graph capture (opt-in; see HIPENGINE_INKLING2_DECODE_GRAPH) ----
-
-    def _graph_floor(self):
-        return int(self.config.get("log_scaling_n_floor", 8192))
+    def _uses_decode_kv(self, session):
+        # Only fused KV preparation reads the live position for query and relative scaling.
+        return (self.config['sconv_kernel_size'] <= 16 and session._undo is None
+                and self.projection._prepare_decode_kv is not None and session.attention.decode_table is not None)
 
     def _drop_graph_state(self):
         """Release all remaining session graphs before closing shared storage."""
@@ -283,9 +282,12 @@ class Inkling2GGUFText(Inkling2TextReference):
     def _graph_step(self, session, h, *, boundaries=(), captured=None, resident_taps=None):
         # Graphs retain their session's KV pointers and counter. A neighbor's prefill
         # can replace shared projection scratch, invalidating previously captured addresses.
+        attention = getattr(session, 'attention', None)
+        can_record = bool(getattr(attention, 'geometry', None)) and (
+            session.position + 1 <= self.config['log_scaling_n_floor'] or self._uses_decode_kv(session))
         state = self._graphs.get(id(session))
         if state is not None:
-            if (state.get('boundaries', ()) == boundaries and session.position + 1 <= self._graph_floor()
+            if (can_record and state.get('boundaries', ()) == boundaries
                     and state['next_position'] == session.position
                     and state['scratch_generation'] == self.projection.scratch_generation):
                 if resident_taps is not None:
@@ -295,12 +297,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                 state['next_position'] += 1
                 return result
             self.release_session(session)
-        if getattr(self, "_graph_disabled", False):
-            return None
-        attention = getattr(session, "attention", None)
-        if not getattr(attention, "geometry", None) or session.position + 1 > self._graph_floor():
-            # Without KV state there is nothing to record against. Past the log-scale floor the
-            # clip factors differ from the position the recorded kernels carry.
+        if not can_record or getattr(self, "_graph_disabled", False):
             return None
         return self._capture_graph(session, h, boundaries=boundaries, captured=captured)
 

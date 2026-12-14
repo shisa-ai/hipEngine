@@ -188,6 +188,26 @@ def test_decode_preparation_matches_separate_kv_writes_across_wrap(monkeypatch):
             assert live.attention.positions == control.attention.positions
 
 
+def test_graph_replay_matches_eager_across_log_scale_floor(monkeypatch):
+    with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
+                     max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
+        text = llm._get_text_generator().model
+        prompt = llm.tokenize(PROMPTS[3])
+        # Exercise the real position-dependent factor without an 8K prefill in the regression suite.
+        monkeypatch.setitem(text.config, 'log_scaling_n_floor', len(prompt) + 2)
+        with closing(text.session(256)) as live, closing(text.session(256)) as eager:
+            for session in (live, eager):
+                session.prefill_block(prompt, logits=False)
+            before = text._graph_replays
+            for token in prompt[:6]:
+                with monkeypatch.context() as control:
+                    control.setattr(text, 'decode_graph', False)
+                    expected = eager.step(token)
+                np.testing.assert_array_equal(live.step(token).view('u4'), expected.view('u4'))
+            assert text._graph_replays - before == 5
+            assert live.attention.positions == eager.attention.positions
+
+
 def test_eager_block_after_graph_replay_uses_current_position():
     with closing(LLM(model=_skip_unless_runnable(), backend='hip_gfx1100', execution_profile='production',
                      max_sequence_length=256, prefix_cache='off', speculative_mtp_serving='off')) as llm:
