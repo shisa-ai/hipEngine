@@ -35,9 +35,9 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 
 ## B. Fuse attention for single-token decode
 
-- [ ] Combine scores, relative bias, softmax, sinks, values and output gating without a full score buffer. Check against float64.
-- [ ] Use `KVLiveSpans`, preserve primitive fallbacks and validate masked, wrapped and partial windows through public dispatch.
-- [ ] Compare kernel traces and end-to-end performance, including short contexts.
+- [x] [Fused lag-table decode](../../worklog/entries/20261214T090217.345989Z-lhl-inkling2-mini-16b5da.md) emits one partial per head and 64 keys. The merge counts the sink once and applies the gate. Float64 and both production gates passed.
+- [x] Test `KVLiveSpans` with masked, wrapped and partial windows. Public generation selects the fused route for aligned 128-wide heads with 16 relative channels at 513 or more live slots. Other shapes retain the primitive fallback.
+- [x] At 8,192 tokens, attention fell from 4.701 to 3.442 ms/token. Median paired decode throughput improved by 3.65%, 5.64% and 6.48% at 575, 2,057 and 8,192 tokens. At 47 tokens both arms used the original kernel.
 
 ## C. Evaluate native FP16 KV
 

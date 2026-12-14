@@ -23,13 +23,15 @@ _VALUE_CHUNK = 64
 
 class Inkling2DeviceAttention:
     def __init__(self, *, runtime, launch, write, geometry, split=None, split_chunked=None, block=None,
-                 block_sigmoid=None, device=None, block_table=None, decode_table=None, decode_chunked=None):
+                 block_sigmoid=None, device=None, block_table=None, decode_table=None, decode_chunked=None,
+                 decode_flash=None):
         self.rt, self.launch, self.write = runtime, launch, write
         self.split, self.split_chunked, self.block = split, split_chunked, block
         self.block_sigmoid = block_sigmoid
         self.block_table = block_table
         self.decode_table = decode_table
         self.decode_chunked = decode_chunked
+        self.decode_flash = decode_flash
         self.gain = 0
         self._block_scratch = None
         self.scores = self.value_partials = 0
@@ -318,9 +320,6 @@ class Inkling2DeviceAttention:
         spans = replace(spans, live_counts=Tensor(header, (1,), DType.INT32, self.device),
                         row_positions=Tensor(header + 4, (1,), DType.INT32, self.device))
         if rows == 1 and self.decode_table is not None:
-            # One row is decode: scores from the lag table under a fixed grid, then the values.
-            if not self.scores:
-                self._reserve_scores()
             # Capture fixes the route, not the live count. Size partials for the largest replay.
             decode = self.decode_table
             scratch = {}
@@ -328,9 +327,13 @@ class Inkling2DeviceAttention:
                 self._reserve_value_partials()
                 decode = self.decode_chunked
                 scratch['partial'] = self.value_partials
+                if self.decode_flash is not None and d == 128 and rel_width == 16 and not (query | keys) % 16:
+                    decode = self.decode_flash
+            if decode is not self.decode_flash:
+                self._reserve_scores()
+                scratch.update(scores=self.scores, gain_out=self._gain_buffer())
             decode(query, keys, values, rel, sink, out, spans, nq, nk, d, extent, key, value, rows,
-                   gain=gate, table=table, rel_width=rel_width, scores=self.scores,
-                   gain_out=self._gain_buffer(), prepare_kv=prepare_kv, **scratch)
+                   gain=gate, table=table, rel_width=rel_width, prepare_kv=prepare_kv, **scratch)
         else:
             self.block_table(query, keys, values, rel, sink, out, spans, nq, nk, d, extent, key, value, rows,
                              gain=gate, table=table, rel_width=rel_width)

@@ -26,7 +26,7 @@ def _device():
 
 @pytest.mark.parametrize("capacity,nq,nk,dim,extent,rel_width", [
     (7, 4, 2, 67, 15, 5), (33, 24, 8, 128, 33, 16), (64, 3, 3, 128, 32, 1), (5, 6, 2, 16, 9, 32),
-    (130, 8, 4, 96, 64, 7), (519, 4, 2, 67, 39, 7)])
+    (130, 8, 4, 96, 64, 7), (519, 4, 2, 67, 39, 7), (521, 6, 2, 128, 57, 16)])
 def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq, nk, dim, extent, rel_width):
     runtime, arch = _device()
     from hipengine.core.hip import HipMemcpyKind
@@ -48,7 +48,8 @@ def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq
         closing(Inkling2DeviceAttention(**owner)) as control,
         closing(Inkling2DeviceAttention(
             **owner, decode_table=partial(attn.launch_decode_table_attention, target_arch=arch),
-            decode_chunked=partial(attn.launch_decode_table_chunked, target_arch=arch))) as decoded,
+            decode_chunked=partial(attn.launch_decode_table_chunked, target_arch=arch),
+            decode_flash=partial(attn.launch_decode_table_flash, target_arch=arch))) as decoded,
     ):
         buffers = [malloc(array.nbytes, runtime=runtime) for array in (query, key, value, rel, sink, logits, table)]
         outs = [malloc(query[0].nbytes, runtime=runtime) for _ in range(2)]
@@ -77,6 +78,21 @@ def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq
                 expected, actual = (np.empty((nq, dim), np.float32) for _ in range(2))
                 for out, host in zip(outs, (expected, actual), strict=True):
                     runtime.memcpy(host.ctypes.data, out.ptr, host.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+                if dim == 128 and rel_width == 16 and i in (512, capacity, n - 3):
+                    # Independent float64 oracle before and after wrap. Map logical lags
+                    # to their original token rows rather than copying the device ring.
+                    start = max(0, i + 1 - capacity)
+                    lag = np.arange(i - start, -1, -1)
+                    for head in range(nq):
+                        kv = head // (nq // nk)
+                        scores = key[start:i + 1, kv].astype(float) @ query[i, head] / np.sqrt(dim)
+                        scores[lag < extent] += table[lag[lag < extent]].astype(float) @ rel[i, head]
+                        high = max(scores.max(), sink[i, head])
+                        weights = np.exp(scores - high)
+                        reference = weights @ value[start:i + 1, kv] / (weights.sum() + np.exp(sink[i, head] - high))
+                        gate = logits[i].reshape(nq, dim)[head].astype(float)
+                        np.testing.assert_allclose(actual[head], reference / (1 + np.exp(-gate)),
+                                                   atol=2e-6, rtol=1e-5)
                 if min(i + 1, capacity) >= 513:
                     assert decoded.value_partials
                     np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=1e-5)

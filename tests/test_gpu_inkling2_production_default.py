@@ -81,13 +81,13 @@ def test_long_decode_uses_chunked_values_on_public_route(route_environment, monk
 
         def observe(cap):
             owner = factory(cap)
-            launch = owner.decode_chunked
+            launch = owner.decode_flash
 
             def chunk(*args, **kwargs):
                 calls.append((getattr(owner, 'capture_headers', None) is not None, kwargs['partial']))
                 return launch(*args, **kwargs)
 
-            owner.decode_chunked = chunk
+            owner.decode_flash = chunk
             return owner
 
         monkeypatch.setattr(model, 'attention_factory', observe)

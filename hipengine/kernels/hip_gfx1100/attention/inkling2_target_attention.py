@@ -207,6 +207,35 @@ def _build_decode_values(target_arch):
     return fn
 
 
+@lru_cache(maxsize=2)
+def _build_flash(target_arch):
+    path = Path(__file__).with_name('inkling2_flash_decode.hip')
+    lib = build_hip(sources=[path], family='inkling2_flash_decode', profile='decode', target_arch=target_arch,
+                    output_name='inkling2_flash_decode.so')
+    fn = lib.hipengine_inkling2_flash_decode
+    fn.argtypes = [ctypes.c_void_p] * 14 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def launch_decode_table_flash(q, k, v, rel, sink, out, spans, nq, nk, dim, extent, block_k, block_v, rows,
+                              *, gain, table, rel_width, partial, prepare_kv=None, stream=None, target_arch=None):
+    """Fuse lag-table scores and values, emitting 130 FP32 partials per head and 64 slots."""
+    if (rows != 1 or dim != 128 or rel_width != 16 or nk <= 0 or nq <= 0 or nq % nk or extent <= 0
+            or not all((q, k, v, rel, sink, out, gain, table, partial)) or (q | k) % 16):
+        raise ValueError('Invalid Inkling flash decode geometry or buffers')
+    pointers = _span_pointers(spans)
+    resolved = capture_stream() if stream is None else stream
+    if prepare_kv is None:
+        launch_cache_write(block_k, block_v, k, v, spans, nk * dim, stream=resolved, target_arch=target_arch)
+    else:
+        prepare_kv(k, v, spans, stream=resolved)
+    status = _build_flash(target_arch)(q, k, v, rel, sink, gain, table, *pointers, out, partial, nq, nk,
+                                       spans.max_live_count, extent, rel_width, resolved)
+    if status != HIP_SUCCESS:
+        raise HipError(status, 'Inkling flash decode failed')
+
+
 def launch_decode_table_chunked(*args, partial, **kwargs):
     """Use one FP32 vector and two scalars per head and 64 capacity slots, including on graph replay."""
     if not partial:
@@ -249,6 +278,8 @@ def launch_decode_table_attention(q, k, v, rel, sink, out, spans, nq, nk, dim, e
 for _backend in ("hip_gfx1100", "hip_gfx1151"):
     register(KernelKey(_backend, "inkling2_target_attention", "inkling2_mixed", "decode_table_sigmoid"),
              launch_decode_table_attention)
+    register(KernelKey(_backend, 'inkling2_target_attention', 'inkling2_mixed', 'decode_table_flash'),
+             launch_decode_table_flash)
     register(KernelKey(_backend, 'inkling2_target_attention', 'inkling2_mixed', 'decode_table_chunked'),
              launch_decode_table_chunked)
     register(KernelKey(_backend, "inkling2_target_attention", "inkling2_mixed", "block"), launch_attention_block)
