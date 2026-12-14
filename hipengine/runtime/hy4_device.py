@@ -408,6 +408,18 @@ class Hy4DeviceSession:
         return True
 
     def _dense_group(self, names, src, dsts, rows):
+        # Gate/up and query/gate share an input. The middle KV projection can
+        # be too narrow for panels and still runs independently.
+        launch = getattr(self.w, '_decode_panel', None)
+        if rows == 1 and launch is not None and self.position >= self._prompt_length and len(names) >= 2:
+            first, (n, k), _, _ = self.w._device[names[0]]
+            last, (m, width), _, _ = self.w._device[names[-1]]
+            panels = self.w._dense_panels
+            if (k == width and first in panels and last in panels
+                    and self._bytes.get('head_planes', 0) >= k // 32 * 36):
+                launch(src, panels[first], self._buf['head_planes'], dsts[0], n, k,
+                       pair=(panels[last], dsts[-1], m), runtime=self.runtime, library=self.w._expert_i8_library)
+                names, dsts = names[1:-1], dsts[1:-1]
         for name, dst in zip(names, dsts, strict=True):
             self._dense(name, src, dst, rows)
 

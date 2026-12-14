@@ -232,6 +232,15 @@ def test_hy4_decode_panel_q8(k):
         error = np.linalg.norm(got[:-1] - ref) / np.linalg.norm(ref)
         print(k, 'relative L2', error, 'max abs', np.max(np.abs(got[:-1] - ref)))
         assert error <= 1e-5
+        # Split the same three panels into unequal projections, with independent output guards.
+        left = _upload(np.full(17, np.nan, np.float32), rt, allocations)
+        right = _upload(np.full(33, np.nan, np.float32), rt, allocations)
+        hy4_decode_panel_q8(_upload(x, rt, allocations), packed, scratch, left, 16, k,
+                            pair=(packed + raw.nbytes // 3, right, 32), runtime=rt)
+        for ptr, expected in ((left, got[:16]), (right, got[16:48])):
+            result = _download(ptr, (len(expected) + 1,), np.float32, rt)
+            assert np.isnan(result[-1])
+            np.testing.assert_array_equal(result[:-1], expected)
     finally:
         for allocation in reversed(allocations):
             free(allocation, runtime=rt)

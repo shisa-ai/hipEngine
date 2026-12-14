@@ -530,11 +530,17 @@ extern "C" int hipengine_hy4_decode_q4(const float* x, const int64_t* ids, const
 }
 
 __global__ void hy4_decode_panel(const i32x4* codes, const float* scales, const uint8_t* panels,
-                                 float* out, int nb) {
+                                 float* out, int nb, int split, const uint8_t* second, float* other) {
+  int index = blockIdx.x;
+  if (index >= split) {
+    index -= split;
+    panels = second;
+    out = other;
+  }
   // One block per panel. Each half-wave reads 16 bytes from each of 16 columns.
   __shared__ float partial[8][16];
   const int wave = threadIdx.x / 32, col = threadIdx.x & 15, side = (threadIdx.x >> 4) & 1;
-  const uint8_t* panel = panels + (int64_t)blockIdx.x * nb * 544;
+  const uint8_t* panel = panels + (int64_t)index * nb * 544;
   float sum = 0.f;
 #pragma unroll 4
   for (int b = wave; b < nb; b += 8) {
@@ -554,19 +560,22 @@ __global__ void hy4_decode_panel(const i32x4* codes, const float* scales, const 
     float total = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) total += partial[i][col];
-    out[blockIdx.x * 16 + col] = total;
+    out[index * 16 + col] = total;
   }
 }
 
 extern "C" int hipengine_hy4_decode_panel_q8(const float* x, const uint8_t* panels, int8_t* scratch,
-                                             float* out, int n, int k, hipStream_t stream) {
-  if (!x || !panels || !scratch || !out || n <= 0 || n % 16 || k <= 0 || k % 64 || k / 32 > 65535)
+                                             float* out, int n, int k, const uint8_t* second, float* other,
+                                             int m, hipStream_t stream) {
+  if (!x || !panels || !scratch || !out || n <= 0 || n % 16 || k <= 0 || k % 64 || k / 32 > 65535 ||
+      m < 0 || m % 16 || (m && (!second || !other)))
     return hipErrorInvalidValue;
   float* scales = reinterpret_cast<float*>(scratch + k);
   hy4_decode_stage<<<(k + 127) / 128, 128, 0, stream>>>(x, scratch, scales, k / 32);
   const auto status = hipGetLastError();
   if (status != hipSuccess) return status;
-  hy4_decode_panel<<<n / 16, 256, 0, stream>>>(reinterpret_cast<const i32x4*>(scratch), scales, panels, out, k / 32);
+  hy4_decode_panel<<<n / 16 + m / 16, 256, 0, stream>>>(reinterpret_cast<const i32x4*>(scratch), scales,
+                                                       panels, out, k / 32, n / 16, second, other);
   return hipGetLastError();
 }
 

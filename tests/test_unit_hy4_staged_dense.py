@@ -20,6 +20,21 @@ def test_decode_panel_preserves_prompt_tail_and_requires_scratch(pos, packed, si
     assert calls == ([(3, 5, 4, 2, 16, 64)] if want else [])
 
 
+@pytest.mark.parametrize('pos,size,paired', [(2, 72, False), (3, 71, False), (5, 72, True)])
+def test_decode_group_pairs_outer_panels_only_after_prompt(pos, size, paired):
+    s = object.__new__(mod.Hy4DeviceSession)
+    calls = []
+    s.position, s._prompt_length, s.runtime = pos, 3, object()
+    s._buf, s._bytes = {'head_planes': 4}, {'head_planes': size}
+    s.w = SimpleNamespace(_device={i: (i, (i * 16, 64), None, 0) for i in (1, 2, 3)},
+                          _dense_panels={1: 11, 3: 13}, _expert_i8_library=object(),
+                          _decode_panel=lambda *args, **kw: calls.append((args, kw['pair'])))
+    s._dense = lambda name, src, dst, rows: calls.append((name, dst))
+    s._dense_group((1, 2, 3), 7, (21, 22, 23), 1)
+    assert calls == ([((7, 11, 4, 21, 16, 64), (13, 23, 48)), (2, 22)] if paired else
+                     [(1, 21), (2, 22), (3, 23)])
+
+
 @pytest.mark.parametrize('rows,k,n,want', [(127, 3072, 1024, False), (128, 3072, 1024, True),
                                            (224, 3072, 1536, True), (225, 3072, 1536, False),
                                            (512, 3072, 576, False), (512, 16384, 3072, True)])

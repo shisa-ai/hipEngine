@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-14 | Hy4 Flash Q4_K_M / 8060S | Dense Q8 decode | Share activation conversion and grid across projection pairs | p512, 33 outputs: 15.32 → 15.48 tok/s; prefill 261.70 → 261.63 | pass (exact projection and output IDs) | kept | [comparison](../worklog/entries/20261214T225048.447253Z-lhl-hy4-pair-34d39c.md) |
 | 2026-12-14 | Hy4 Flash Q4_K_M / 8060S | Dense Q8 decode | Store scales after all codes in each panel | p512, 33 outputs: 15.21 → 15.34 tok/s; prefill 261.89 → 262.32 | pass (identical output IDs, relative L2 below 1.38e-7) | kept | [comparison](../worklog/entries/20261214T224026.772537Z-lhl-hy4-panel-layout-76677e.md) |
 | 2026-12-14 | Hy4 Flash Q4_K_M / 8060S | Sparse attention | Rank completed groups and gather keys on device | p2048, 33 outputs: 6.03 → 14.38 tok/s; prefill 26.69 → 199.47; first difference at output 31 | pass (selection, mask and gather) | kept | [comparison](../worklog/entries/20261214T200526.122507Z-lhl-hy4-device-sparse-badc1d.md) |
 | 2026-12-14 | Hy4 Flash Q4_K_M / 8060S | Routed Q4_K decode | Signed dot products on raw weights in `fast` | p512, 33 outputs: 14.87 → 15.24 tok/s; prefill 262.54 → 262.94 | pass (relative L2 below 8.64e-8) | kept | [comparison](../worklog/entries/20261214T195814.858222Z-lhl-hy4-routed-dot-80d801.md) |

@@ -70,11 +70,12 @@ def hy4_decode_q4(x, ids, w, out, rows, routes, experts, k, n, *, scratch, strea
     (runtime or get_hip_runtime()).check(fn(x, ids, w, out, scratch, rows, routes, experts, n, stream))
 
 
-def hy4_decode_panel_q8(x, packed, scratch, out, n, k, *, stream=0, library=None, runtime=None):
-    """Project one FP32 row using 36 bytes of aligned scratch per 32 inputs."""
-    args = (ctypes.c_void_p,) * 2 + _PACK_ARGS
+def hy4_decode_panel_q8(x, packed, scratch, out, n, k, *, pair=None, stream=0, library=None, runtime=None):
+    """Project one row, optionally sharing its codes with a second (panel, output, width)."""
+    second, other, m = (None, None, 0) if pair is None else pair
+    args = (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 2 + (ctypes.c_void_p,) * 2 + (ctypes.c_int, ctypes.c_void_p)
     fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_decode_panel_q8', args, ctypes.c_int)
-    (runtime or get_hip_runtime()).check(fn(x, packed, scratch, out, n, k, stream))
+    (runtime or get_hip_runtime()).check(fn(x, packed, scratch, out, n, k, second, other, m, stream))
 
 
 def hy4_pack_dense_panel(src, dst, n, k, *, stream=0, library=None, runtime=None):
