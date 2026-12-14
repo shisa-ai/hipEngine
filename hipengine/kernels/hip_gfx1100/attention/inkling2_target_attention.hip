@@ -256,8 +256,9 @@ __global__ __launch_bounds__(kWavesPerBlock * 32) void inkling2_target_attention
     const int key_lane = lane / kLanesPerKey;   // the key this lane serves in a pass
     const int chunk = lane % kLanesPerKey;      // its sixteen columns
     const int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const int kh = index % nk, r = index / nk;
-    if (r >= rows) return;
+    // Neighboring waves walk the same KV head for adjacent causal rows.
+    const int kh = index / rows, r = index % rows;
+    if (kh >= nk) return;
     const int base = *row;
     const int position = base + r;
     const int live = min(*count, position + 1);

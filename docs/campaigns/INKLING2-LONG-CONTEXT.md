@@ -52,7 +52,7 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 ## E. Improve long prefill
 
 - [x] Profile prefill separately from decode. On epyc’s W7900, `rocprofv3 --kernel-trace --marker-trace` around production `prefill_block` calls for the 32K mainline UD-Q4_K_M prompt showed `inkling2_target_attention_waves` growing from 174.54 ms at offset 1,024 to 1,056.79 ms at offset 31,744. It accounted for 69.91% of summed kernel time in the final 1,024-token block. The largest expert kernel took 215.92 ms there.
-- [ ] Test the highest-impact changes against production and check nonaligned chunk boundaries.
+- [x] [Group adjacent rows by KV head](../../worklog/entries/20261214T112249.573944Z-lhl-inkling2-mini-7a024d.md). Median paired prefill time fell 2.51% at 32K and 1.07% at 16,397. All eight output IDs matched across 20 pairs, including partial chunks at 575, 2,057 and 16,397 tokens.
 
 ## F. Validate and compare
 
