@@ -12,10 +12,35 @@ def test_hy4_bench_refuses_cached_or_partial_rows():
     timing = dict(prompt_n=2, cache_n=0, predicted_n=3, prompt_ms=10, predicted_ms=20)
     response = dict(tokens_evaluated=2, timings=timing, tokens=[3, 4, 5])
     assert completion_row(response, [1, 2], 3) == ([3, 4, 5], .01, .02)
+    with pytest.raises(ValueError, match='complete uncached'):
+        completion_row(dict(response, truncated=True), [1, 2], 3)
     for key in ('prompt_n', 'cache_n', 'predicted_n'):
         altered = dict(response, timings={**timing, key: timing[key] + 1})
         with pytest.raises(ValueError, match='complete uncached'):
             completion_row(altered, [1, 2], 3)
+
+
+def test_hy4_stream_windows_count_transitions_and_require_final_result():
+    import json
+
+    def event(**fields):
+        return b'data: ' + json.dumps(fields).encode() + b'\n'
+
+    events = [event(tokens=[n], stop=False, tokens_predicted=n, timings={'predicted_ms': (n - 1) * 10})
+              for n in range(1, 5)]
+    final = event(tokens=[], stop=True, tokens_evaluated=2,
+                  timings=dict(prompt_n=2, cache_n=0, predicted_n=4, prompt_ms=42, predicted_ms=35))
+    result, marks = hy4_ar_bench.stream_completion([*events, final], 2)
+    assert completion_row(result, [12, 13], 4) == ([1, 2, 3, 4], .042, .035)
+    windows = hy4_ar_bench.decode_windows(marks, 3, .035, 2)
+    assert [w['transitions'] for w in windows] == [2, 1]
+    assert [w['seconds'] for w in windows] == pytest.approx([.02, .015])
+    with pytest.raises(ValueError):
+        hy4_ar_bench.stream_completion(events, 2)
+    with pytest.raises(ValueError):
+        hy4_ar_bench.stream_completion([events[0], events[2], final], 2)
+    with pytest.raises(ValueError):
+        hy4_ar_bench.decode_windows({}, 3, .035, 2)
 
 
 def test_hy4_bench_exact_ab_requires_logits_and_output_identity():
