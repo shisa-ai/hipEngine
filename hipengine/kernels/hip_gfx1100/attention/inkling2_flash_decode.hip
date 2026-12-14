@@ -4,7 +4,7 @@ namespace {
 __device__ float dot4(float4 a, float4 b) { return (a.x * b.x + a.z * b.z) + (a.y * b.y + a.w * b.w); }
 
 // Each block reads a 64-slot tile once for HEADS adjacent queries of one KV head.
-// Keep the per-head dot, softmax and value reduction order independent of HEADS.
+// The grouped path divides the value reduction among four waves.
 template<bool HeadsFirst, int HEADS = 1>
 __global__ void lag_partial(const float* q, const float* k, const float* v, const float* rel, const float* table,
                             const int* slots, const int* live, const int* pos, const unsigned char* mask,
@@ -77,6 +77,38 @@ __global__ void lag_partial(const float* q, const float* k, const float* v, cons
         }
     }
     __syncthreads();
+    if constexpr (HEADS == 3) {
+        // Each wave owns 16 keys and four channels per lane.
+        using Pack = float __attribute__((ext_vector_type(4)));
+        __shared__ float parts[HEADS][4][128];
+        const int wave = t / 32, column = (t % 32) * 4;
+        Pack acc[HEADS] = {};
+#pragma unroll 4
+        for (int i = wave; i < 64; i += 4) {
+            const int off = offset[i];
+            if (off < 0) continue;
+            const Pack values = *reinterpret_cast<const Pack*>(v + off + column);
+#pragma unroll
+            for (int a = 0; a < HEADS; ++a) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    acc[a][c] = fmaf(weight[a][i], values[c], acc[a][c]);
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < HEADS; ++a) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) parts[a][wave][column + c] = acc[a][c];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int a = 0; a < HEADS; ++a) {
+            float* dst = tmp + ((h + a) * splits + split) * 130;
+            dst[t] = (parts[a][0][t] + parts[a][1][t]) + (parts[a][2][t] + parts[a][3][t]);
+            if (t < 2) dst[128 + t] = reduce[a][t];
+        }
+        return;
+    }
     float val[HEADS] = {};
 #pragma unroll 8
     for (int i = 0; i < 64; ++i) {
@@ -144,7 +176,7 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
     int splits = 1 + (cap - 1) / 64;
     // Share long-bank loads within a block for 3:1 groups, across blocks otherwise.
     // Keep the short-window schedule and respect the grid's Y dimension limit.
-    if (cap > 1024 && splits <= 65535 && h / nk == 3)
+    if (cap > 1024 && splits <= 65535 && h / nk == 3 && uintptr_t(v) % 16 == 0)
         lag_partial<true, 3><<<dim3(nk, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
                                                                   row, tmp, 3, nk, extent, splits, cap);
     else if (cap > 1024 && splits <= 65535)
