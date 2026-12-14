@@ -322,13 +322,9 @@ class Qwen4ExpBatchQsaIndexState:
             raise ValueError(
                 f"max_positions {capacity} holds no complete {ratio}-token index block"
             )
-        if complete_blocks < budget:
-            # ``topk_expand_rows_f32_i64`` requires score_stride >= budget, so a
-            # narrower index space could not even be scanned by the selection.
-            raise ValueError(
-                f"max_positions {capacity} gives {complete_blocks} complete index "
-                f"blocks, fewer than the selection budget {budget}"
-            )
+        # Short slots are dense-only. select_active_device rejects rows with
+        # <= budget complete blocks before launching top-k, so its score
+        # stride requirement applies only to slots that can become sparse.
         if total_positions - 1 > _QSA_INDEX_MAX_PHYSICAL_POSITION:
             raise ValueError(
                 f"total physical positions {total_positions} exceed the int32 "
