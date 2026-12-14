@@ -1604,6 +1604,24 @@ def test_fast_is_opt_in_and_registered_only_for_the_ud_lane_quants() -> None:
         _resolve(ExecutionProfile.FAST, quant="gguf_q4_k_m")
 
 
+def test_qwen4_35b_wmma_attention_is_fast_only():
+    from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST):
+        plan = _resolve(profile, quant=QWEN4_35B_A3B_QUANT)
+        owner = SimpleNamespace(runner=SimpleNamespace())
+        plan.binder(owner, plan)
+        expected = profile is ExecutionProfile.FAST
+        for runner in (owner.runner, _inherit_lane_decisions(owner, SimpleNamespace())):
+            assert runner.qsa_wmma_enabled is expected
+        for key in (("qsa_sparse_attention", "prefill_h256_page256_sparse_rows_ge16"),
+                    ("paged_attn_decode", "qwen4exp_multirow_dense_qsa")):
+            variant = _selection_map(plan)[key]["selected_variant"]
+            assert (variant == "wmma_f16_masked_prefill_f32") is expected
+
+
 def test_bf16_wmma_is_scoped_to_fast_ple_and_indexer_shapes():
     from hipengine.runtime import gguf_linear as gl
 

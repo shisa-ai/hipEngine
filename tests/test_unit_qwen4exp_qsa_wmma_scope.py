@@ -8,6 +8,17 @@ from hipengine.runtime import qwen4_exp_runner as runtime
 from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
 
 
+@pytest.mark.parametrize('heads,rows,expected', [
+    (16, 1, False), (16, 511, False), (16, 512, True), (16, 513, True),
+    (16, 4089, True), (24, 33, True), (12, 1024, False),
+])
+def test_wmma_scope_uses_chunk_not_total_context(heads, rows, expected):
+    assert runtime.qsa_wmma_geometry_supported(
+        query_heads=heads, kv_heads=2, head_dim=256, compression_ratio=4,
+        context_tokens=8192, query_rows=rows,
+    ) is expected
+
+
 def test_scope_is_local_nested_and_restores_on_error(monkeypatch):
     monkeypatch.setenv("HIPENGINE_QWEN4_EXP_QSA_WMMA", "1")
     a, b = SimpleNamespace(qsa_wmma_enabled=True), SimpleNamespace(qsa_wmma_enabled=False)

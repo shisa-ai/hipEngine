@@ -1,7 +1,7 @@
-// WMMA masked prefill attention for Qwen4Exp QSA layers (24 query heads of
+// WMMA masked prefill attention for Qwen4Exp QSA layers (16 or 24 query heads of
 // 256 dims over two KV heads, four-token selection blocks).
 //
-// WmmaCausalAttentionKernel and its lane helpers are ported unchanged from
+// WmmaCausalAttentionKernel and its lane helpers are adapted from
 // gufo v0.12.0 (commit 88090afb, MIT License, Copyright (c) 2026 gufo
 // contributors), src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp.
 // The two kernels after it are hipEngine's: gufo keeps an F16 K/V cache and
@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace {
 
@@ -98,10 +99,7 @@ __device__ __forceinline__ __attribute__((convergent)) void SyncLds() {
 // selection: keys at or past the query's incomplete tail block are always
 // visible, earlier blocks only when their bit is set.
 constexpr std::uint32_t kWmmaHeadDim = 256;
-constexpr std::uint32_t kWmmaQueryHeads = 24;
 constexpr std::uint32_t kWmmaKvHeads = 2;
-constexpr std::uint32_t kWmmaGqa = kWmmaQueryHeads / kWmmaKvHeads;
-constexpr std::uint32_t kWmmaAttnWidth = kWmmaQueryHeads * kWmmaHeadDim;
 constexpr std::uint32_t kWmmaKvWidth = kWmmaKvHeads * kWmmaHeadDim;
 constexpr std::uint32_t kWmmaHeads = 2;  // query heads per block, divides GQA
 // Sixteen queries keep the causal-tail accumulator in registers.
@@ -116,13 +114,13 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
 
 /// Two row layouts share the kernel. The dense window packs 16 queries x 2
 /// heads (a row block is 16 queries of one head, grid.y over head pairs).
-/// The sparse window packs four queries x twelve heads into three row
+/// The sparse window packs four queries x eight or twelve heads into two or three row
 /// blocks without padding, with adjacent blocks covering both KV heads: the key
 /// tiles are gathered from the union of the block's query selections and
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
-         bool kLateV = false>
+         std::uint32_t kQueryHeads, bool kLateV = false>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -131,13 +129,15 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     std::uint32_t first_query_group = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
+  constexpr std::uint32_t kWmmaGqa = kQueryHeads / kWmmaKvHeads;
+  constexpr std::uint32_t kWmmaAttnWidth = kQueryHeads * kWmmaHeadDim;
   constexpr std::uint32_t ratio = kWmmaRatio;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
   constexpr std::uint32_t kRowBlocks = kPackHeads
                                            ? (kQueryRows * kWmmaGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || kQueryRows * kWmmaGqa == 48,
-                "four queries pack twelve heads into three tiles");
+  static_assert(!kPackHeads || kQueryRows * kWmmaGqa == kRowBlocks * 16,
+                "packed queries fill complete tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
   constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
@@ -145,7 +145,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == (kPackHeads ? 3 : 2), "two waves per S tile");
+  static_assert(kSTiles == 2 || kSTiles == 3, "two waves per S tile");
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
                 "16-row WMMA tiles");
@@ -788,14 +788,14 @@ extern "C" int hipengine_qwen4_exp_qsa_wmma_selection_mask(
   return static_cast<int>(hipGetLastError());
 }
 
-/// out[row][24 heads][256] for `rows` queries at absolute positions
+/// out[row][query_heads][256] for `rows` queries at absolute positions
 /// start_position.., FP32 queries and output, contiguous F16 K/V rows.
 /// `mask` null runs the dense causal window; otherwise each query sees its
 /// masked blocks plus its own incomplete tail block.
 extern "C" int hipengine_qwen4_exp_qsa_wmma_attention_f32(
     const float* query, const void* k_f16, const void* v_f16, const void* mask,
     std::int64_t mask_words, float* out, std::int64_t rows,
-    std::int64_t start_position, hipStream_t stream) {
+    std::int64_t start_position, std::int64_t query_heads, hipStream_t stream) {
   if (!query || !k_f16 || !v_f16 || !out || rows <= 0 || start_position < 0 ||
       (mask != nullptr &&
        (mask_words <= 0 ||
@@ -806,22 +806,28 @@ extern "C" int hipengine_qwen4_exp_qsa_wmma_attention_f32(
   const auto start = static_cast<std::uint32_t>(start_position);
   const auto* k = static_cast<const __half*>(k_f16);
   const auto* v = static_cast<const __half*>(v_f16);
-  if (mask != nullptr) {
-    constexpr std::uint32_t kPackedQueries = 4;
-    const dim3 grid((n_tokens + kPackedQueries - 1) / kPackedQueries,
-                    kWmmaKvHeads);
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true>), grid,
-        dim3(kThreads), 0, stream, query, nullptr, k, v,
-        static_cast<const std::uint32_t*>(mask),
-        static_cast<std::uint32_t>(mask_words), out, start, n_tokens, 0u);
-  } else {
-    const dim3 grid((n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows,
-                    kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false>), grid,
-        dim3(kThreads), 0, stream, query, nullptr, k, v, nullptr, 0u, out,
-        start, n_tokens, 0u);
-  }
+  const auto launch = [&](auto heads) {
+    constexpr unsigned qh = decltype(heads)::value;
+    if (mask != nullptr) {
+      constexpr std::uint32_t kPackedQueries = 4;
+      const dim3 grid((n_tokens + kPackedQueries - 1) / kPackedQueries,
+                      kWmmaKvHeads);
+      hipLaunchKernelGGL(
+          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, qh>), grid,
+          dim3(kThreads), 0, stream, query, nullptr, k, v,
+          static_cast<const std::uint32_t*>(mask),
+          static_cast<std::uint32_t>(mask_words), out, start, n_tokens, 0u);
+    } else {
+      const dim3 grid((n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows,
+                      qh / kWmmaHeads);
+      hipLaunchKernelGGL(
+          (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, qh>), grid,
+          dim3(kThreads), 0, stream, query, nullptr, k, v, nullptr, 0u, out,
+          start, n_tokens, 0u);
+    }
+  };
+  if (query_heads == 16) launch(std::integral_constant<unsigned, 16>{});
+  else if (query_heads == 24) launch(std::integral_constant<unsigned, 24>{});
+  else return static_cast<int>(hipErrorInvalidValue);
   return static_cast<int>(hipGetLastError());
 }

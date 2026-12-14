@@ -2211,7 +2211,13 @@ def _plan_selections(
                 replace(row, selected_variant="f16_wmma_f32_hidden_f32_out")
                 if row.scope in _BF16_PROJECTION_SCOPES else row for row in rows
             )
-        return rows
+        # All-length 16-head WMMA failed mixed-language gold NLL. Keep the
+        # scalar production route until the wide-chunk policy passes the
+        # quality_gate.py and task checks on the production composition.
+        return tuple(
+            replace(row, selected_variant=row.strict_fallback_variant)
+            if row.selected_variant == _QSA_WMMA_VARIANT else row for row in rows
+        )
     if quant in F16_ROUTE_QUANTS:
         return _f16_route_selections(gdn_prefill_variant=gdn_prefill_variant)
     return _production_selections(

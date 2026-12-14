@@ -3407,6 +3407,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             head_dim=head_dim,
             compression_ratio=index_state.compression_ratio,
             context_tokens=start + count,
+            query_rows=count,
         )
     )
     if qsa_wmma:
@@ -3442,6 +3443,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 scratch.wmma_k_f16.ptr,
                 scratch.wmma_v_f16.ptr,
                 scratch.context.ptr,
+                query_heads=query_heads,
                 rows=dense_rows,
                 start_position=start,
                 stream=stream,
@@ -3661,6 +3663,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 scratch.wmma_k_f16.ptr,
                 scratch.wmma_v_f16.ptr,
                 scratch.context.ptr + dense_rows * q_width * DType.FP32.itemsize,
+                query_heads=query_heads,
                 rows=sparse_rows,
                 start_position=start + dense_rows,
                 mask_ptr=scratch.wmma_mask.ptr,
