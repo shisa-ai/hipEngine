@@ -17,7 +17,19 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 
 ## A. Keep graph replay past the scaling threshold
 
-- [ ] Record the clean `3914dc996` baseline with `scripts/inkling2_decode_bench.py` at all six depths below.
+- [x] Record the `3914dc996` runtime baseline. The run started clean. At report time the checklist commit `e5e474e25` and three test edits were present. No runtime or benchmark code changed.
+
+`python scripts/inkling2_decode_bench.py MODEL --backend hip_gfx1100 --execution-profile production --max-sequence-length 33024 --prompt-tokens 47 575 2057 8192 16384 32768 --output-tokens 128 --warmup 1 --reps 3` on epyc’s W7900 used packed HIP with FP32 KV. All three runs at each depth gave identical IDs. These are local controls, not paired HTTP measurements.
+
+| Prompt | First text, median s (range) | Decode, median tok/s (range) | Replays per step |
+| ---: | ---: | ---: | ---: |
+| 47 | 0.1180 (0.1174–0.1181) | 56.0762 (56.0258–56.2340) | 0.992 |
+| 575 | 0.3620 (0.3611–0.3629) | 52.4554 (52.3810–52.4950) | 0.992 |
+| 2,057 | 1.3761 (1.3677–1.3776) | 49.7927 (49.6907–50.0643) | 0.992 |
+| 8,192 | 5.9126 (5.8942–5.9211) | 44.2394 (44.1814–44.3268) | 0.000 |
+| 16,384 | 13.7733 (13.7451–13.7873) | 37.8758 (37.8534–37.9116) | 0.000 |
+| 32,768 | 35.4157 (35.3955–35.4677) | 25.7128 (25.6768–25.7566) | 0.000 |
+
 - [ ] Compute query and relative scaling from the live position. Test below, at and past the floor, including a nonaligned crossing.
 - [ ] Verify eager parity, actual graph reuse, isolation, fallbacks and long-context throughput.
 
