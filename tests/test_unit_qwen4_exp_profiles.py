@@ -1604,7 +1604,7 @@ def test_fast_is_opt_in_and_registered_only_for_the_ud_lane_quants() -> None:
         _resolve(ExecutionProfile.FAST, quant="gguf_q4_k_m")
 
 
-def test_wide_bf16_projection_is_scoped_to_fast_and_ple_shapes():
+def test_bf16_wmma_is_scoped_to_fast_ple_and_indexer_shapes():
     from hipengine.runtime import gguf_linear as gl
 
     register_gfx1151_kernels(replace=True)
@@ -1623,7 +1623,7 @@ def test_wide_bf16_projection_is_scoped_to_fast_and_ple_shapes():
                     expected = 'f32_hidden_f32_out'
                     if 512 <= rows <= 4096:
                         expected = 'k2048_rowtile8_col2_f32_hidden_f32_out'
-                        if profile is ExecutionProfile.FAST and cols >= 2048:
+                        if profile is ExecutionProfile.FAST:
                             expected = 'f16_wmma_f32_hidden_f32_out'
                     assert chosen.key.variant == expected
 

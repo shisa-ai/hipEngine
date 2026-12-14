@@ -290,6 +290,8 @@ _DENSE_WIDE_TAIL_EVIDENCE = (
 
 _DENSE_F16_GEMM_SCOPE = "prefill_rows_ge64_n_ge16_k_multiple32_dense_projection"
 _PLE_WIDE_SCOPE = "prefill_rows_512_4096_k2048_n2048_or_8192_dense_bf16"
+_INDEXER_SCOPE = "prefill_rows_512_4096_k2048_n128_or_512_dense_bf16"
+_BF16_PROJECTION_SCOPES = {_PLE_WIDE_SCOPE: "bf16_wide", _INDEXER_SCOPE: "bf16_indexer"}
 _DENSE_BF16_K2048_ROWTILE8_SCOPE = "prefill_rows_512_4096_k2048_dense_bf16"
 _DENSE_F16_GEMM_PARENT = "f32_hidden_f32_out"
 
@@ -685,8 +687,9 @@ def _qwen4_35b_exact_selections() -> tuple[VariantSelection, ...]:
         _selection("qsa_sparse_attention", "prefill_h256_page256_q16_kv2_quad_stride2051_rows_ge1024",
                    QSA_HEAD_QUAD_SINGLE_EXP_VARIANT, _QSA_PREFILL_QUAD, "bf16_kv",
                    evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-qsa-single-exp.json"),
-        _selection("dense_gemv", _PLE_WIDE_SCOPE,
-                   DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT, DENSE_BF16_K2048_ROWTILE8_VARIANT, "bf16"),
+        *(_selection("dense_gemv", scope, DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
+                     DENSE_BF16_K2048_ROWTILE8_VARIANT, "bf16")
+          for scope in _BF16_PROJECTION_SCOPES),
         _selection("dense_gemv", _DENSE_BF16_K2048_ROWTILE8_SCOPE,
                    DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT, DENSE_BF16_K2048_ROWTILE8_VARIANT, "bf16",
                    evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-bf16-coltile.json"),
@@ -1898,7 +1901,7 @@ def _bind(
         if production and resolved.manifest.get("quant") in UD_LANE_QUANTS
         else _DENSE_WIDE_TAIL_PARENT
     )
-    # The wide K2048 override must not change narrow indexer projections.
+    # Keep wide and indexer K2048 overrides separate from the general route.
     # One general reroute per registry quant; the dispatcher reads the last. A row
     # that selects the scalar parent reroutes nothing, so it is not published:
     # it cannot shadow another scope's route for the same quant.
@@ -1909,9 +1912,10 @@ def _bind(
             or row["scope"] == _DENSE_BF16_K2048_ROWTILE8_SCOPE)
         and row["selected_variant"] != _DENSE_F16_GEMM_PARENT
     ) + tuple(
-        ("bf16_wide", row["selected_variant"])
+        (_BF16_PROJECTION_SCOPES[row["scope"]], row["selected_variant"])
         for row in resolved.manifest["selections"]
-        if row["scope"] == _PLE_WIDE_SCOPE and row["selected_variant"] == "f16_wmma_f32_hidden_f32_out"
+        if row["scope"] in _BF16_PROJECTION_SCOPES
+        and row["selected_variant"] == "f16_wmma_f32_hidden_f32_out"
     )
     generator.dense_f16_pair_enabled = dp2_pair_enabled
     generator.dense_mmq_token64_enabled = dense_mmq_token64_enabled
@@ -2205,7 +2209,7 @@ def _plan_selections(
         if fast:
             return tuple(
                 replace(row, selected_variant="f16_wmma_f32_hidden_f32_out")
-                if row.scope == _PLE_WIDE_SCOPE else row for row in rows
+                if row.scope in _BF16_PROJECTION_SCOPES else row for row in rows
             )
         return rows
     if quant in F16_ROUTE_QUANTS:
