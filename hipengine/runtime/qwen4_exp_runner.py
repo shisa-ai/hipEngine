@@ -173,6 +173,7 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_ple import (
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
+    _batch_rowtile_width,
     _invalidate_wide_f16_pair,
     _wide_f16_consumer_key,
     dense_f16_gemm_session,
@@ -7445,11 +7446,28 @@ def _qwen4_exp_selected_gemv_variant(quant_key: str) -> str:
     return "selected_gemv_bf16_bf16_out"
 
 
+def _batch_selected_pack8_variant(
+    *, backend: str, quant: str, rows: int, selected_rows: int, experts: int,
+) -> str | None:
+    """Only the physical AR step owns this route, not a same-size prefill."""
+    if not (2 <= rows <= 16 and rows == _batch_rowtile_width.get()
+            and selected_rows == 8 * rows and experts == 256):
+        return None
+    key = KernelKey(backend, "linear", quant, "selected_batch_pack8_bf16_bf16_out")
+    return key.variant if is_registered(key) else None
+
+
 def _qwen4_exp_selected_gate_decode_variant(
     *, backend: str, quant: str, rows: int, selected_rows: int,
     in_features: int, out_features: int, experts: int,
 ) -> str:
-    """Use the exact fixed-K leaf for the supported singleton gate/up shape."""
+    """Use the exact fixed-K singleton or packed batch gate/up leaf."""
+    if rows > 1 and (in_features, out_features) == (2048, 512):
+        batch = _batch_selected_pack8_variant(
+            backend=backend, quant=quant, rows=rows, selected_rows=selected_rows, experts=experts,
+        )
+        if batch is not None:
+            return batch
     if (rows, selected_rows, in_features, out_features, experts) == (1, 8, 2048, 512, 256):
         for variant in (Q5_GATE_DECODE_BLOCK_VARIANT, "selected_k2048_dpp_decode_bf16_bf16_out"):
             if is_registered(KernelKey(backend, "linear", quant, variant)):
@@ -7475,7 +7493,13 @@ def _qwen4_exp_selected_down_decode_variant(
     *, backend: str, quant: str, rows: int, selected_rows: int, in_features: int,
     out_features: int, experts: int, published: frozenset[str],
 ) -> str:
-    """Select the exact singleton down projection for this geometry."""
+    """Select the exact singleton or packed batch down projection."""
+    if rows > 1 and (in_features, out_features) == (512, 2048):
+        batch = _batch_selected_pack8_variant(
+            backend=backend, quant=quant, rows=rows, selected_rows=selected_rows, experts=experts,
+        )
+        if batch is not None:
+            return batch
     if (rows, in_features, out_features, experts) == (1, 512, 2048, 256) and quant in published:
         if selected_rows == 8:
             key = KernelKey(backend, "linear", quant, DOWN_K512_DECODE_BLOCK_VARIANT)

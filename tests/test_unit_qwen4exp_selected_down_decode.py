@@ -1,4 +1,4 @@
-"""The exact selected pack8 variant is scoped to the singleton down projection."""
+"""Check singleton and physical batch ownership of selected expert kernels."""
 
 from types import SimpleNamespace
 
@@ -18,10 +18,33 @@ from tests.test_unit_qwen4_exp_profiles import _resolve
 from tests.test_unit_qwen4exp_batch_expert_down_forwarding import _step
 from tests.test_unit_qwen4exp_batch_runner import _fake_runner, _install_step_fakes
 
+from hipengine.runtime.gguf_linear import batch_rowtile_session
+
 PARENT = "selected_gemv_bf16_bf16_out"
 PACK8 = "selected_pack8_gemv_bf16_bf16_out"
 BLOCK = "selected_k512_block_t32_decode_bf16_bf16_out"
 QUANTS = frozenset({"gguf_q5_k", "gguf_q6_k"})
+
+
+@pytest.mark.parametrize("rows", [2, 7, 16, 17])
+@pytest.mark.parametrize("gate", [True, False])
+def test_selected_batch_pack8_requires_matching_step(rows, gate):
+    register_gfx1151_kernels()
+    select = (runner._qwen4_exp_selected_gate_decode_variant if gate
+              else runner._qwen4_exp_selected_down_decode_variant)
+    args = dict(backend="hip_gfx1151", quant="gguf_q5_k" if gate else "gguf_q6_k",
+                rows=rows, selected_rows=8 * rows, in_features=2048 if gate else 512,
+                out_features=512 if gate else 2048, experts=256)
+    if not gate:
+        args["published"] = QUANTS
+    assert select(**args) == PARENT
+    with batch_rowtile_session(rows):
+        assert select(**args) == ("selected_batch_pack8_bf16_bf16_out" if rows <= 16 else PARENT)
+        for change in ({"selected_rows": rows * 4}, {"in_features": 1024}, {"experts": 512},
+                       {"backend": "unregistered"}, {"out_features": 1536}):
+            assert select(**(args | change)) == PARENT
+    with batch_rowtile_session(rows + 1):
+        assert select(**args) == PARENT
 
 
 @pytest.mark.parametrize("quant", sorted(QUANTS))

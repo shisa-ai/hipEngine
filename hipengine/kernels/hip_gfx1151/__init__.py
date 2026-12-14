@@ -2040,6 +2040,8 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         qwen4_exp_gr_down_k256_col2_dpp_decode,
         qwen4_exp_gr_up_mean_k256_dpp_decode,
         gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32,
+        gguf_q5_k_selected_pack8_gemv_bf16_bf16_out,
+        gguf_q6_k_selected_pack8_gemv_bf16_bf16_out,
         gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out,
         gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out,
         gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out,
@@ -2157,6 +2159,14 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         ("gguf_q6_k", gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out),
     ):
         key = KernelKey(_capability("BACKEND"), "linear", quant, DOWN_K512_DECODE_BLOCK_VARIANT)
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
+
+    for quant, launch in (
+        ("gguf_q5_k", gguf_q5_k_selected_pack8_gemv_bf16_bf16_out),
+        ("gguf_q6_k", gguf_q6_k_selected_pack8_gemv_bf16_bf16_out),
+    ):
+        key = KernelKey(_capability("BACKEND"), "linear", quant, "selected_batch_pack8_bf16_bf16_out")
         if replace or not is_registered(key):
             register(key, launch, replace=replace)
 
