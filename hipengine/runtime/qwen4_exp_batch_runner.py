@@ -91,6 +91,7 @@ from hipengine.kernels.registry import resolve
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     GGUF_OUTPUT_F32,
+    batch_rowtile_session,
     launch_gguf_linear,
 )
 from hipengine.runtime.moe_graph import MoeGraphCache
@@ -2253,7 +2254,7 @@ class Qwen4ExpGGUFBatchRunner:
         # slots' device state changes, so a failure poisons the rows: a retry
         # would append and advance on top of a half-applied step.
         try:
-            with _qwen4_exp_q8_tile_scope(self):
+            with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows):
                 return self._execute_step(
                     plan,
                     tokens,

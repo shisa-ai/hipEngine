@@ -1032,6 +1032,35 @@ _ROWS = [2, 3, 4, 8]
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("rows", [9, 13, 16])
+@pytest.mark.parametrize("quant", ["Q8_0", "Q6_K"])
+def test_split_f32_rowtile_matches_parent_and_float64(rows, quant):
+    from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv as kernels
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from hipengine.runtime.gguf_linear import _rowtile8_row_chunks
+    from tests.test_gpu_gguf_k_gemv import make_q6_k_weight, make_q8_0_weight
+
+    k, n = 2048, 32
+    maker = make_q6_k_weight if quant == "Q6_K" else make_q8_0_weight
+    weights = maker(n, k)
+    x = np.random.default_rng(rows).normal(size=(rows, k)).astype(np.float32)
+    parent = getattr(kernels, f"gguf_{quant.lower()}_prefill_f32_f32_out")
+    tile = getattr(kernels, f"gguf_{quant.lower()}_gemv_rowtile_f32_f32_out")
+
+    def split(src, weight, dst, count, width, cols, **kwargs):
+        for size, base in _rowtile8_row_chunks(count):
+            tile(src + base * width * 4, weight, dst + base * cols * 4,
+                 size, width, cols, **kwargs)
+
+    expected = x.astype(np.float64) @ dequantize_gguf_data(
+        weights, GGMLQuantizationType[quant]).astype(np.float64).T
+    got = _run(split, x, weights, np.empty((rows, n), np.float32))
+    ref = _run(parent, x, weights, np.empty_like(got))
+    np.testing.assert_array_equal(got.view(np.uint32), ref.view(np.uint32))
+    assert np.linalg.norm(got - expected) < 1e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize("rows", _ROWS)
 @pytest.mark.parametrize("in_f,out_f", _SHAPES)
 def test_q8_0_rowtile_bit_exact_and_oracle(rows, in_f, out_f) -> None:

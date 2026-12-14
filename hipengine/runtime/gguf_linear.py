@@ -3738,6 +3738,25 @@ def _q4_t16_dual_rowtile_silu_dispatch(
     return candidate if is_registered(candidate) else None
 
 
+_batch_rowtile_width: ContextVar[int] = ContextVar("batch_rowtile_width", default=0)
+
+
+@contextlib.contextmanager
+def batch_rowtile_session(rows: int) -> Iterator[None]:
+    """Bind the physical decode width, not an expert or prefill row count."""
+    token = _batch_rowtile_width.set(rows)
+    try:
+        yield
+    finally:
+        _batch_rowtile_width.reset(token)
+
+
+def _batch_rowtile_groups(rows: int) -> list[tuple[int, int]] | None:
+    if _ROWTILE_MAX_ROWS < rows <= 2 * _ROWTILE_MAX_ROWS and rows == _batch_rowtile_width.get():
+        return _rowtile8_row_chunks(rows)
+    return None
+
+
 def _rowtile_dispatch(
     dispatch: GGUFLinearDispatch,
     *,
@@ -6110,6 +6129,39 @@ def _launch_gguf_linear_impl(
         )
         _DISPATCH_RESOLVE_CACHE[cache_key] = cached
     abi, fn, dispatch_backend, layer, quant, variant = cached
+    # Only split the scalar F32 fallback. Keep specialized projections and
+    # explicit variants intact. Resolve children normally so telemetry and
+    # variant-scoped libraries describe the kernels that actually launch.
+    if (
+        f_rowtile and abi == "raw" and variant == "prefill_f32_f32_out"
+        and registered_variant is None and not threads and out_features % 8 == 0
+    ):
+        groups = _batch_rowtile_groups(rows)
+        if groups is not None:
+            parent = GGUFLinearDispatch(KernelKey(dispatch_backend, layer, quant, variant), abi)
+            child = _rowtile_dispatch(
+                parent, rows=groups[0][0], in_features=in_features, use_rowtile=True,
+            )
+            if child != parent and is_registered(child.key):
+                tile = resolve(
+                    backend=dispatch_backend, layer=layer, quant=quant, variant=child.key.variant,
+                )
+                tile_kwargs = {"stream": stream, "runtime": runtime}
+                tile_library = _variant_scoped_library(libraries, child.key)
+                if tile_library is not None:
+                    tile_kwargs["library"] = tile_library
+                _invalidate_wide_f16_pair()
+                for count, base in groups:
+                    _record_gguf_linear_dispatch(
+                        backend=dispatch_backend, layer=layer, quant=quant, variant=child.key.variant,
+                        abi=abi, rows=count, in_features=in_features, out_features=out_features,
+                        activation_dtype=activation_dtype, output_dtype=output_dtype,
+                    )
+                    _LAUNCH_ABI[abi](
+                        tile, weight, x_ptr + base * in_features * 4, out_ptr + base * out_features * 4,
+                        count, in_features, out_features, tile_kwargs,
+                    )
+                return
     iq_staged_variant = None
     if (
         abi == "raw"
