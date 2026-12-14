@@ -970,7 +970,7 @@ __global__ void hy4_f32_gemv_kernel(const float* __restrict__ x, const float* __
 // Cache row s holds absolute position s, or pos - ((pos - s) mod ring_rows) once
 // the ring has wrapped. v = (p @ keys[:, :kv_rank]) / (sum p + exp(sink - m)).
 // QN / VN are the float4 loads per lane for one key's score and value parts.
-template <int QN, int VN>
+template <int QN, int VN, bool FULL = false>
 __global__ void hy4_decode_attention_kernel(const float* __restrict__ q, const float* __restrict__ keys,
                                             const float* __restrict__ sinks, float* __restrict__ v, int seq,
                                             int pos, int window, int ring_rows, int kv_rank, int head_dim,
@@ -983,6 +983,7 @@ __global__ void hy4_decode_attention_kernel(const float* __restrict__ q, const f
   const int warp = tid >> 5;
   const int warps = blockDim.x >> 5;
   const int head = blockIdx.x;
+  if constexpr (FULL) head_dim = 576;
   const int n4 = head_dim / 4;
   const float* query = q + (int64_t)head * head_dim;
   const float4* query4 = reinterpret_cast<const float4*>(query);
@@ -1000,7 +1001,7 @@ __global__ void hy4_decode_attention_kernel(const float* __restrict__ q, const f
     for (int u = 0; u < 4; ++u) {
       const int s = s0 + u;
       const int a = wrapped ? pos - ((pos - s) % ring_rows) : s;
-      if (s < seq && a <= pos && (window <= 0 || pos - a < window)) {
+      if (s < seq && (FULL || (a <= pos && (window <= 0 || pos - a < window)))) {
         const float4* source = reinterpret_cast<const float4*>(keys + (int64_t)s * head_dim);
 #pragma unroll
         for (int t = 0; t < QN; ++t) key[u][t] = (lane + HY4_WAVE * t < n4) ? source[lane + HY4_WAVE * t] : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1010,7 +1011,7 @@ __global__ void hy4_decode_attention_kernel(const float* __restrict__ q, const f
     for (int u = 0; u < 4; ++u) {
       const int s = s0 + u;
       const int a = wrapped ? pos - ((pos - s) % ring_rows) : s;
-      const bool ok = s < seq && a <= pos && (window <= 0 || pos - a < window);
+      const bool ok = s < seq && (FULL || (a <= pos && (window <= 0 || pos - a < window)));
       float dot = 0.f;
       if (ok) {
 #pragma unroll
@@ -1028,14 +1029,17 @@ __global__ void hy4_decode_attention_kernel(const float* __restrict__ q, const f
   float maximum = sink;
   for (int w = 0; w < warps; ++w) maximum = fmaxf(maximum, warp_m[w]);
 
-  // Every lane of the warp sees the same scores, so this sum is already wave-wide.
-  float local_sum = 0.f;
-  for (int s = warp; s < seq; s += warps) {
-    const float value = scores[s] > -INFINITY ? expf(scores[s] - maximum) : 0.f;
-    scores[s] = value;
-    local_sum += value;
+  // Evaluate each exponential once. Keep the original strided FP32 sum order.
+  for (int s = tid; s < seq; s += blockDim.x) {
+    scores[s] = scores[s] > -INFINITY ? expf(scores[s] - maximum) : 0.f;
   }
-  if (lane == 0) warp_s[warp] = local_sum;
+  __syncthreads();
+  if (tid < warps) {
+    float local_sum = 0.f;
+#pragma unroll 8
+    for (int s = tid; s < seq; s += warps) local_sum += scores[s];
+    warp_s[tid] = local_sum;
+  }
   __syncthreads();
   float total = 0.f;
   for (int w = 0; w < warps; ++w) total += warp_s[w];
@@ -1134,6 +1138,10 @@ extern "C" int hipengine_hy4_decode_attention_f32(const float* q, const float* k
       || kv_rank <= 0 || kv_rank % 128 || kv_rank > HY4_ATTN_MAX_RANK || head_dim <= 0 || head_dim > 1024
       || head_dim % 4 || head_dim < kv_rank || (window && pos >= ring_rows && ring_rows != seq)) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (head_dim == 576 && kv_rank == 512 && seq - 1 <= pos && !window && !ring_rows) {
+    HY4_LAUNCH_1D((hy4_decode_attention_kernel<5, 4, true>), heads, HY4_ATTN_BLOCK,
+                  q, keys, sinks, v, seq, pos, window, ring_rows, kv_rank, head_dim, scale);
   }
   const int QN = (head_dim / 4 + HY4_WAVE - 1) / HY4_WAVE;
   const int VN = (kv_rank / 4 + HY4_WAVE - 1) / HY4_WAVE;

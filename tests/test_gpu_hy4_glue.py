@@ -672,19 +672,20 @@ def test_sparse_history_selection(pos, count):
 
 # ------------------------------------------------------ fused single-token attention
 
-@pytest.mark.parametrize("pos,window,rows", [(0, 0, 300), (37, 0, 300), (7, 64, 64), (700, 64, 64), (63, 64, 64)])
+@pytest.mark.parametrize("pos,window,rows", [(0, 0, 300), (37, 0, 300), (7, 64, 64), (700, 64, 64), (63, 64, 64),
+                                            (512, 0, 513), (2047, 0, 2048), (3101, 512, 1024)])
 def test_decode_attention_matches_reference(pos, window, rows):
     from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_decode_attention
     from hipengine.core.hip import get_hip_runtime
 
     runtime = get_hip_runtime()
     rng = _rng()
-    heads, head_dim, kv_rank = 7, 192, 128  # kv_rank must be a multiple of 128
+    heads, head_dim, kv_rank = (7, 576, 512) if rows >= 512 else (7, 192, 128)
     seq = min(pos + 1, rows) if window else pos + 1
     query = rng.standard_normal((heads, head_dim), dtype=np.float32)
     keys = rng.standard_normal((rows, head_dim), dtype=np.float32)
     sinks = rng.standard_normal(heads).astype(np.float32)
-    scale = np.float32(1 / np.sqrt(192))
+    scale = np.float32(1 / np.sqrt(head_dim))
     ptr, q_ptr, s_ptr, v_ptr = (_upload(a, runtime)[0] for a in (
         keys, query, sinks, np.full((heads, kv_rank), np.nan, np.float32)))
     hy4_decode_attention(q_ptr, ptr, s_ptr, v_ptr, heads, seq, pos, window, rows if window else 0, kv_rank,
@@ -696,8 +697,8 @@ def test_decode_attention_matches_reference(pos, window, rows):
                   if ((pos - (pos - s) % rows) if wrapped else s) <= pos
                   and (not window or pos - ((pos - (pos - s) % rows) if wrapped else s) < window)]
         # Reference sink attention written for any key count, including the single key at position 0.
-        chosen = keys[active]
-        scores = (query[h] @ chosen.T) * scale
+        chosen = keys[active].astype(np.float64)
+        scores = (query[h].astype(np.float64) @ chosen.T) * scale
         maximum = max(float(scores.max()), float(sinks[h]))
         probabilities = np.exp(scores - maximum)
         expected = (probabilities @ chosen[:, :kv_rank]) / (probabilities.sum() + np.exp(sinks[h] - maximum))
