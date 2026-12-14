@@ -93,6 +93,7 @@ class Hy4GGUFGenerator:
         self._closed = False
         self._fast_prefill = False
         self._fast_decode = False
+        self._fast_routes = False
         self._template = None
         if self.tokenizer.chat_template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -148,6 +149,9 @@ class Hy4GGUFGenerator:
                         self.weights._dense_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_PANEL)
                         self.weights._dense_panel_planes = 1
+                        if self._fast_routes:
+                            self.weights._decode_q4 = resolve(
+                                backend=self.backend, layer='linear', quant='gguf_q4_k', variant=_ROUTED_DECODE)
                         if self._fast_decode:
                             self.weights._decode_panel = resolve(
                                 backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_DECODE_PANEL)
@@ -304,11 +308,15 @@ _SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
 
 _DECODE_PANEL = 'dense_panel_dot4_decode_f32'
 _RAW_DECODE = 'pack8_gemv_f32_f32_out'
+_ROUTED_DECODE = 'selected_dot4_decode_f32'
+_RAW_ROUTES = 'selected_wavecol_uniform_fixed_gemv_f32_f32_out'
 
 
 def _bind_fast_prefill(generator, resolution):
     generator._fast_prefill = True
-    generator._fast_decode = any(s['selected_variant'] == _DECODE_PANEL for s in resolution.manifest['selections'])
+    variants = {s['selected_variant'] for s in resolution.manifest['selections']}
+    generator._fast_decode = _DECODE_PANEL in variants
+    generator._fast_routes = _ROUTED_DECODE in variants
 
 
 def register_hy4_profiles():
@@ -341,6 +349,9 @@ def register_hy4_profiles():
         decode = VariantSelection('linear', 'dense_decode',
                                   _DECODE_PANEL if profile is ExecutionProfile.FAST else _RAW_DECODE,
                                   _RAW_DECODE if fast else None, registry_quant='gguf_q8_0')
+        routes = VariantSelection('linear', 'expert_decode',
+                                  _ROUTED_DECODE if profile is ExecutionProfile.FAST else _RAW_ROUTES,
+                                  _RAW_ROUTES if fast else None, registry_quant='gguf_q4_k')
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(selection, head, scores, *experts, decode), kv_policy='latent_fp32', graph_policy='eager',
+            selections=(selection, head, scores, *experts, decode, routes), kv_policy='latent_fp32', graph_policy='eager',
             factory=make_hy4_gfx1151, binder=_bind_fast_prefill if fast else None))

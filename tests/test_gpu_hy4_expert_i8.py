@@ -168,6 +168,36 @@ def test_gpu_hy4_expert_i8_wrappers_reject_geometry_they_do_not_support(case):
             free(allocation, runtime=runtime)
 
 
+@pytest.mark.parametrize('rows', [1, 5])
+def test_hy4_decode_q4_routes(rows):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_decode_q4
+
+    rt, allocations = get_hip_runtime(), []
+    rng = np.random.default_rng(419)
+    k, n = 1536, 37
+    raw, w = _q4_k_pack(rng, 7, n, k)
+    ids = np.array([6, 2, 0, 2, 4], np.int64)
+    x = rng.standard_normal((rows, k // 32, 32), dtype=np.float32)
+    x[:, 0] = 0
+    d = np.abs(x).max(axis=-1, keepdims=True) / np.float32(127)
+    q = np.rint(x * np.divide(1, d, out=np.zeros_like(d), where=d != 0)).clip(-127, 127)
+    ref = (w[ids] @ (q.astype(np.float64) * d).reshape(rows, k, 1)).squeeze(-1)
+    try:
+        def put(a): return _upload(a, rt, allocations)
+        out = put(np.full((len(ids), n), np.nan, np.float32))
+        scratch = _alloc((rows, k // 32, 9), np.int32, rt, allocations)
+        hy4_decode_q4(put(x), put(ids), put(raw), out, rows, len(ids), 7, k, n, scratch=scratch, runtime=rt)
+        got = _download(out, ref.shape, np.float32, rt)
+        error = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+        print(rows, error, np.max(np.abs(got - ref)))
+        assert np.isfinite(got).all() and error <= 1e-5
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
 @pytest.mark.parametrize('k', [64, 192, 1024, 1536, 3072, 8192, 13824, 16384])
 def test_hy4_decode_panel_q8(k):
     from hipengine.core.hip import get_hip_runtime

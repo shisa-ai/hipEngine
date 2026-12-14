@@ -61,6 +61,15 @@ def hy4_expert_gemm_q4k_i8(planes, da, xsum, qweight, tile_expert, tile_row0, ti
     if status:
         runtime.check(status)
 
+def hy4_decode_q4(x, ids, w, out, rows, routes, experts, k, n, *, scratch, stream=0, library=None, runtime=None):
+    """Project a shared row or one row per route. Scratch holds 48 blocks of 36 bytes per row."""
+    if k != 1536:
+        raise ValueError('Hy4 routed dot4 requires 1536 input features')
+    args = (ctypes.c_void_p,) * 5 + (ctypes.c_int,) * 4 + (ctypes.c_void_p,)
+    fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_decode_q4', args, ctypes.c_int)
+    (runtime or get_hip_runtime()).check(fn(x, ids, w, out, scratch, rows, routes, experts, n, stream))
+
+
 def hy4_decode_panel_q8(x, packed, scratch, out, n, k, *, stream=0, library=None, runtime=None):
     """Project one FP32 row using 36 bytes of aligned scratch per 32 inputs."""
     args = (ctypes.c_void_p,) * 2 + _PACK_ARGS

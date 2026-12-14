@@ -29,8 +29,11 @@ def test_hy4_default_selects_qualified_prefill_without_strict_fallback():
         decode, = [s for s in plan.manifest['selections'] if s['scope'] == 'dense_decode']
         expected = 'dense_panel_dot4_decode_f32' if plan is fast else 'pack8_gemv_f32_f32_out'
         assert decode['selected_variant'] == expected
-    assert [s for s in production.manifest['selections'] if s['scope'] != 'dense_decode'] == [
-        s for s in fast.manifest['selections'] if s['scope'] != 'dense_decode']
+        expert, = [s for s in plan.manifest['selections'] if s['scope'] == 'expert_decode']
+        expected = 'selected_dot4_decode_f32' if plan is fast else 'selected_wavecol_uniform_fixed_gemv_f32_f32_out'
+        assert expert['selected_variant'] == expected
+    assert [s for s in production.manifest['selections'] if not s['scope'].endswith('_decode')] == [
+        s for s in fast.manifest['selections'] if not s['scope'].endswith('_decode')]
     assert production.strict_manifest_sha256 == strict.manifest_sha256
     assert strict.binder is None and strict.manifest['selections'] != production.manifest['selections']
 

@@ -479,6 +479,55 @@ __global__ void hy4_decode_stage(const float* x, int8_t* codes, float* scales, i
   if (!(i & 31)) scales[i / 32] = scale;
 }
 
+// Each half wave consumes a complete 144-byte superblock in two 64-byte
+// nibble loads plus its header. Each lane handles two groups of eight codes.
+__global__ void hy4_decode_q4(const int2* codes, const float* scales, const int64_t* ids,
+                              const i32x4* weights, float* out, int rows, int experts, int n) {
+  const int route = blockIdx.y, col = blockIdx.x * 4 + threadIdx.x / 32;
+  const int64_t expert = ids[route];
+  if (col >= n || expert < 0 || expert >= experts) return;
+  const int lane = threadIdx.x & 31, pair = (lane & 15) / 4, part = lane & 3;
+  const int row = rows == 1 ? 0 : route;
+  const i32x4* w = weights + (expert * n + col) * 54;
+  float sum = 0.f;
+#pragma unroll
+  for (int b = lane / 16; b < 6; b += 2) {
+    const i32x4 hdr = w[b * 9];
+    const int2 packed = reinterpret_cast<const int2*>(w + b * 9 + 1)[lane & 15];
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int j = pair * 2 + side;
+      const int index = row * 48 + b * 8 + j;
+      const int2 x = codes[index * 4 + part];
+      const int u = (packed.x >> (4 * side)) & 0x0f0f0f0f;
+      const int v = (packed.y >> (4 * side)) & 0x0f0f0f0f;
+      int dot = __builtin_amdgcn_sudot4(true, u, true, x.x, 0, false);
+      dot = __builtin_amdgcn_sudot4(true, v, true, x.y, dot, false);
+      int sx = __builtin_amdgcn_sudot4(true, 0x01010101, true, x.x, 0, false);
+      sx = __builtin_amdgcn_sudot4(true, 0x01010101, true, x.y, sx, false);
+      int d, m;
+      scale_min_k4(j, hdr, d, m);
+      sum += scales[index] * (f16lo(hdr) * (d * dot) - f16hi(hdr) * (m * sx));
+    }
+  }
+#pragma unroll
+  for (int offset = 16; offset; offset >>= 1) sum += __shfl_down(sum, offset);
+  if (!lane) out[(int64_t)route * n + col] = sum;
+}
+
+extern "C" int hipengine_hy4_decode_q4(const float* x, const int64_t* ids, const i32x4* w, float* out,
+                                      int8_t* scratch, int rows, int routes, int experts, int n, hipStream_t stream) {
+  if (!x || !ids || !w || !out || !scratch || routes <= 0 || routes > 65535 || (rows != 1 && rows != routes)
+      || experts <= 0 || n <= 0) return hipErrorInvalidValue;
+  float* scales = reinterpret_cast<float*>(scratch + rows * 1536);
+  hy4_decode_stage<<<rows * 12, 128, 0, stream>>>(x, scratch, scales, rows * 48);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  hy4_decode_q4<<<dim3((n - 1) / 4 + 1, routes), 128, 0, stream>>>(
+      reinterpret_cast<const int2*>(scratch), scales, ids, w, out, rows, experts, n);
+  return hipGetLastError();
+}
+
 __global__ void hy4_decode_panel(const i32x4* codes, const float* scales, const uint8_t* panels,
                                  float* out, int nb) {
   // One block per panel. Each half-wave reads 16 bytes from each of 16 columns.

@@ -2094,9 +2094,12 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         register(grouped_q8_key, hy4_expert_gemm_q8_i8, replace=replace)
 
     from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
-        hy4_decode_panel_q8, hy4_dense_panel_q8_i8, hy4_dense_panel_q8_single, hy4_head_panel_q8_i8,
+        hy4_decode_panel_q8, hy4_decode_q4, hy4_dense_panel_q8_i8, hy4_dense_panel_q8_single, hy4_head_panel_q8_i8,
     )
 
+    routed_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_dot4_decode_f32")
+    if replace or not is_registered(routed_key):
+        register(routed_key, hy4_decode_q4, replace=replace)
     decode_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_dot4_decode_f32")
     if replace or not is_registered(decode_key):
         register(decode_key, hy4_decode_panel_q8, replace=replace)

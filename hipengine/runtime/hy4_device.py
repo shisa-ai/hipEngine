@@ -452,11 +452,15 @@ class Hy4DeviceSession:
              dst, plan["rows"], n, k, plan["tiles"], planes, runtime=runtime, library=library)
         return True
 
-    def _decode_launch(self, qtype, n):
-        """The one-row-per-token expert launch the host decode path selects."""
+    def _decode_launch(self, qtype, n, k, rows):
+        """Borrow idle projection scratch for shared or route-specific inputs."""
+        dot = getattr(self.w, '_decode_q4', None)
+        if (dot is not None and qtype == Q.Q4_K and k == 1536
+                and self._bytes.get('head_planes', 0) >= rows * 48 * 36):
+            return dot, dict(library=self.w._expert_i8_library, scratch=self._buf['head_planes'])
         if qtype == Q.Q4_K and n % 8 == 0 and self.w._decode_wavecol is not None:
-            return self.w._decode_wavecol
-        return self.w._selected_launch(qtype, n)
+            return self.w._decode_wavecol, {}
+        return self.w._selected_launch(qtype, n), {}
 
     # -------------------------------------------------------------- public
 
@@ -712,8 +716,7 @@ class Hy4DeviceSession:
             if decode:
                 grouped = False
                 # Routes are already staged as int64 [top_k]; nothing crosses to the host.
-                launch = self._decode_launch(gate_q, n)
-                gate_opts = down_opts = {}
+                launch, gate_opts = self._decode_launch(gate_q, n, k, count)
                 gate_indices = down_indices = buf["ids"]
             else:
                 # Pairing needs the route map on the host: the one host read of a prefill chunk.
@@ -734,14 +737,15 @@ class Hy4DeviceSession:
                         down_launch, down_opts = launch, {}
                         down_indices = buf["ids"]
             if not grouped:
+                gate_opts = {'library': self._library(gate_q), **gate_opts}
                 for out, ptr in ((buf["eg"], gate_ptr), (buf["eu"], up_ptr)):
-                    launch(buf["z"], gate_indices, ptr, out, count, routes, experts, k, n, runtime=runtime,
-                           library=self._library(gate_q), **gate_opts)
+                    launch(buf["z"], gate_indices, ptr, out, count, routes, experts, k, n, runtime=runtime, **gate_opts)
                 hy4_swiglu(buf["eg"], buf["eu"], buf["act"], routes * n, c.clamps[i], runtime=runtime)
                 if decode:
-                    down_launch, down_opts, down_indices = self._decode_launch(down_q, n), {}, buf["ids"]
+                    down_launch, down_opts = self._decode_launch(down_q, n, n, routes)
+                down_opts = {'library': self._library(down_q), **down_opts}
                 down_launch(buf["act"], down_indices, down_ptr, buf["down"], routes, routes, experts, n, n,
-                            runtime=runtime, library=self._library(down_q), **down_opts)
+                            runtime=runtime, **down_opts)
             w._routed_sum(buf["down"], buf["route_w"], buf["sum"], count, c.top_k, n, runtime=runtime,
                           library=w._routed_sum_library)
             self._dense(p + "ffn_routed_up.weight", buf["sum"], buf["routed"], count)
