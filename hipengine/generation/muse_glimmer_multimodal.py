@@ -4,8 +4,6 @@ Placement matches the mtmd muse-glimmer handler and the captured oracle:
 ``<|image_start|>`` + n_out ``<|image|>`` placeholder rows + ``<|image_end|>``.
 The ATEM chat template renders ``<|patch|>`` for image content parts; that
 marker (or the mtmd default ``<__media__>``) is accepted as the media position.
-Bring-up tokenizes plain prompts as-is with BOS; full ATEM chat rendering is
-the P5 serving closure.
 """
 from __future__ import annotations
 

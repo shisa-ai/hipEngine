@@ -20,6 +20,9 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.chat.muse_glimmer import (
+    MuseGlimmerReasoningParser, MuseGlimmerToolParser, render_muse_glimmer_chat,
+)
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.registry import (
     DecodeState,
@@ -61,6 +64,8 @@ class MuseGlimmerGGUFGenerator:
     execution_profile: str | None = None
     vision_model_path: str | Path | None = None
     tokenizer: MuseGlimmerGGUFTokenizer = field(init=False)
+    chat_reasoning_parser: MuseGlimmerReasoningParser = field(init=False, repr=False)
+    chat_tool_parser: MuseGlimmerToolParser = field(default_factory=MuseGlimmerToolParser, init=False)
     max_prompt_tokens: int = field(init=False)
     _loaded: MuseGlimmerLoadedWeights | None = field(default=None, init=False, repr=False)
     _session: MuseGlimmerResidentSession | None = field(default=None, init=False, repr=False)
@@ -81,6 +86,12 @@ class MuseGlimmerGGUFGenerator:
     supports_stream_logprobs = False
     server_plain_ar_max_active_requests = 1
     chat_template_family = "muse-glimmer"
+    vision_prompt_marker = "<|patch|>"
+    vision_uses_chat_template = True
+    vision_media_input = "items"
+    model_owned_tool_grammar = True
+    chat_template_reasoning_strength = True
+    reasoning_parser_name = tool_parser_name = "muse_glimmer"
     execution_path = _MUSE_GLIMMER_RESIDENT_PATH
 
     def __post_init__(self) -> None:
@@ -93,6 +104,7 @@ class MuseGlimmerGGUFGenerator:
             else self._validate_context(self.context_length)
         )
         self.tokenizer = MuseGlimmerGGUFTokenizer.from_gguf_info(self.weight_index)
+        self.chat_reasoning_parser = MuseGlimmerReasoningParser(self.tokenizer)
         self.max_prompt_tokens = self.context_length
         if self.vision_model_path is not None:
             self.vision_model_path = Path(self.vision_model_path).expanduser().resolve()
@@ -277,6 +289,16 @@ class MuseGlimmerGGUFGenerator:
             if callable(loader):
                 loader(src / "drafter.kv", tokens[:drafter_rows] if drafter_rows else tokens[:0])
             return int(tokens.size)
+
+    def render_chat_prompt(
+        self, messages: Sequence[Any], *, tools=None, enable_thinking=True,
+        add_generation_prompt=True, reasoning_strength=None,
+    ) -> str:
+        # ATEM sizes reasoning rather than toggling it on/off.
+        return render_muse_glimmer_chat(
+            messages, tools=tools, reasoning_strength=reasoning_strength,
+            add_generation_prompt=add_generation_prompt,
+        )
 
     def tokenize(self, text: str) -> tuple[int, ...]:
         return tuple(self.tokenizer.encode(str(text), add_special_tokens=True))

@@ -1,0 +1,122 @@
+---
+status: current
+owns: Single-desktop comparison of standard and fidelity-checked optimization for Inkling Mini and Qwen4 across coding configurations.
+---
+# DUODISCOVER: paired optimization searches on gfx1151.local
+
+**Planned, not launched.** Does checking a cheap benchmark's predictions help
+one worker deliver a faster correct engine in the same active time? Does the
+size of that benefit depend on the coding configuration?
+
+| Inference workload | `gpt-6.3-astra` medium | `dsv4.1 1017` xhigh (optional) |
+|---|---|---|
+| Inkling Mini | A and B | A and B |
+| Qwen4 | A and B | A and B |
+
+Run four independent searches with Astra, eight total if the second configuration
+is included. Each cell is a separate matched pair. Freeze the procedure before
+scoring either workload. The [research note](../ANALYSIS-DUODISCOVER.md)
+explains the hypothesis. This pilot changes neither production policy nor the
+[standard loop](../OPTIMIZATION.md).
+
+## Freeze before launch
+
+The coordinator fills this record on `main` before either worker starts. Use
+the resulting commit as the common base and record its hash in both run logs.
+
+| Decision | To record |
+|---|---|
+| Target per workload | Profile the base. Choose one high-gap stage per inference model and fix its scope, files and objective across all workers on that workload. |
+| Workload | Model and shard checksums, quant, profile, prompt set, token counts, concurrency, seeds, primary end-to-end time in ms and timer boundaries. Reserve unseen prompts and nearby shapes for replay. |
+| Protocol | Exact host wrapper, public API, profiling, test and quality commands; warmups, cache policy, comparator and regression limits. Keep the evaluator outside the editable scope. |
+| Environment | Desktop memory, firmware, power, ROCm/compiler, image digest, OS, queues and background load. |
+| Resources | Verify exact provider/model IDs and reasoning settings. Fix tools, context, active time, intervention and outage rules across runs. Match token/spend caps within pairs and record any early stops. |
+| Decision threshold | Minimum worthwhile relative time saving and per-host repeatability floor from baseline runs, fixed before seeing candidates. |
+
+Calibrate repeated native and container baseline runs on the idle desktop.
+Use final replay warmups and compare median, spread and route. Resolve any
+systematic container difference beyond baseline noise. Obtain launch approval.
+
+## Independent searches
+
+Use `duodiscover/<workload>/<coder>/<arm>` branches from the frozen base.
+Proposed setup: fresh rootless Podman containers with one pinned image,
+read-only weights and private clones, build caches, scratch and agent sessions.
+Give workers the same task and evidence. Keep campaign notes, other branches
+and live findings out of worker context. Give only B the extra instructions.
+Log any crossover or human intervention.
+
+| Arm | Branch suffix | Instructions |
+|---|---|---|
+| A: control | `control` | Follow the frozen optimization playbook as usual. Existing screens and sweeps remain available. No mandatory proxy tracking. |
+| B: modified | `yardstick` | Follow the same playbook plus the search procedure below. Charge all replay design, tooling and calibration to B's budget. |
+
+Randomize pair order and the starting arm per pair. Alternate equal exclusive
+windows in ABBA or BAAB order. Stop inactive workers and release GPU allocations
+before handoff. No concurrent builds or coding-model inference on the desktop.
+Charge planning, model latency, compilation, failures and retries to active time;
+exclude only scheduled inactivity and agreed outages. Keep the same gap, pivot,
+operator, end-to-end and route checks in both arms. A sweep explores parameters
+within one mechanism; it does not reset the three-flat-iteration rule.
+
+### B only: test the benchmark as well as the code
+
+1. Choose a mechanism and a cheap replay together. State what traffic, shapes
+   and dispatch costs it preserves. Measure elapsed cost against full evaluation.
+2. Run bounded sweeps of legal variants. Check correctness before ranking.
+   Record candidate hash, replay version, score and time in local scratch.
+3. Confirm promising candidates on the real workload. For each sweep with
+   rejected but correct variants, randomly sample one for a full check as well.
+   Record the seed and any missed winners. Never keep a proxy-only gain.
+4. After each full check, compare rankings for matched snapshots under the same
+   replay and workload. Use the [noise and rank test](../ANALYSIS-DUODISCOVER.md#how-to-test-fidelity-without-adding-a-production-gate).
+   Keep untested results provisional. If a validated ranking fails with enough
+   evidence, stop using it. Rebuild and recalibrate or evaluate directly.
+   Report when the test lacked enough data or cost more than it saved.
+
+## Freeze and replay each pair natively
+
+At the deadline, each worker nominates one committed, end-to-end confirmed
+revision, or the unchanged base if none qualified. Record the exact hashes
+before revealing results. No tuning after freeze. The coordinator runs the
+same independent verification outside both search budgets.
+
+- On `gfx1151.local`, build and warm base, A and B separately. Use all six
+  orderings of the three builds once in randomized order, one measured run per
+  build per block. Save raw times locally and report medians and paired spread.
+- Repeat on the reserved inputs. Confirm the intended variant and fallback
+  reason through `LLM.generate()` or `hipengine serve`. Apply the same
+  [operator and model-quality checks](../EXECUTION-PROFILES.md) to both finalists.
+  Report failures or missing evidence separately. Neither qualifies as a win.
+- Compare within hosts. For each block compute `100 × (base_ms − arm_ms) / base_ms`
+  and B's advantage `100 × (A_ms − B_ms) / A_ms`. Report median block contrasts
+  and ranges per host. Never compare A on one machine with B on the other.
+
+Call a pilot advantage only if the faster finalist passes all checks, improves
+on base and beats the other eligible result beyond both preset thresholds on
+the desktop without a held-out regression beyond limits. If a finalist fails,
+report which arm delivered a usable change without claiming a speed comparison
+against invalid code. Optionally repeat on the second gfx1151 as a separate
+portability check. Report ties, missing data and host reversals explicitly.
+
+## Comparison report
+
+Write `docs/ANALYSIS-DUODISCOVER-RESULTS.md` on `main` after replay. Link it
+here. Include the frozen record, commands, hashes and a row per host, workload and coding configuration
+for base, A and B. Follow [benchmark policy](../BENCHMARK.md) for published results.
+
+Compare time to first confirmed gain, best confirmed time over active time,
+correct candidates per hour, failed attempts, full evaluations and total cost.
+Use the same passive timing records for both arms. Separate build, screening,
+full evaluation and other work; mark missing data unknown. For B include proxy
+cost ratio, resolved states, rank reversals, invalidations and missed winners.
+Explain which decisions changed because of the proxy and whether it paid back
+its setup cost. Recommend retaining, revising or dropping the extra process.
+
+If both coding configurations run, subtract Astra's median B advantage from
+DSV's for each workload in percentage points. Positive means B helped DSV more
+relative to its own control. Report absolute finalist times, tokens, cost and
+provider wait alongside that difference. Different reasoning settings prevent
+attributing it to model capability alone. One run per arm cannot separate luck
+from a repeatable effect. Repeat with fresh sessions and reversed order before
+generalizing to model tiers. Integrate solutions only after comparison.

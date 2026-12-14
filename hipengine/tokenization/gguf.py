@@ -360,7 +360,9 @@ class MuseGlimmerGGUFTokenizer(Qwen35GGUFTokenizer):
                 raise ValueError(
                     "Muse Glimmer tokenizer requests BOS insertion but has no BOS token ID"
                 )
-            ids.insert(0, self.bos_token_id)
+            # ATEM chat prompts already include the literal BOS marker.
+            if not ids or ids[0] != self.bos_token_id:
+                ids.insert(0, self.bos_token_id)
         return ids
 
 
