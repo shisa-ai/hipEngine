@@ -160,13 +160,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         split_chunked = primitive("inkling2_target_attention", "split_chunked") if reduced else None
         block = primitive("inkling2_target_attention", "block")
         block_sigmoid = primitive("inkling2_target_attention", "block_sigmoid") if fast else None
-        # One 32-lane group per (row, KV head) where the backend registers it. That launcher sends the
-        # shapes it does not take to the tiled kernel.
-        block_table = None
-        if fast:
-            waves = KernelKey(backend, "inkling2_target_attention", INKLING2_MINI.default_quant, "block_table_waves")
-            block_table = primitive("inkling2_target_attention",
-                                    "block_table_waves" if is_registered(waves) else "block_table_sigmoid")
+        block_table = primitive('inkling2_target_attention', 'block_table_wmma') if fast else None
         decode_table = primitive("inkling2_target_attention", "decode_table_sigmoid") if fast else None
         decode_chunked = primitive('inkling2_target_attention', 'decode_table_chunked') if production else None
         decode_flash = primitive('inkling2_target_attention', 'decode_table_flash') if production else None
@@ -308,7 +302,7 @@ def register_inkling2_gguf_profiles():
     gate_evidence = "worklog/entries/20261123T032340.215296Z-lhl-inkling2-mini-9e502e.md"
     controller_evidence = "worklog/entries/20261124T000430.839711Z-lhl-inkling2-mini-d2aa61.md"
     resident_evidence = "worklog/entries/20261124T093241.447865Z-lhl-inkling2-mini-4b3cf8.md"
-    wave_evidence = "worklog/entries/20261125T112427.985223Z-lhl-inkling2-mini-207009.md"
+    prefill_evidence = 'worklog/entries/20261214T164802.448095Z-lhl-inkling2-mini-803d25.md'
     wmma_evidence = "worklog/entries/20261125T030054.604272Z-lhl-inkling2-mini-1863be.md"
     schedule_evidence = 'worklog/entries/20261213T171458.018080Z-lhl-inkling2-mini-5ad2b6.md'
     production_evidence = "worklog/entries/20261125T144054.580076Z-lhl-inkling2-mini-6a7d16.md"
@@ -353,8 +347,8 @@ def register_inkling2_gguf_profiles():
          "block_sigmoid"),
         ("inkling2_controller", "committed_block_controllers", "host_blend_norm", "blend_norm", controller_evidence,
          "blend_norm"),
-        ("inkling2_target_attention", "resident_block_relative_bias", "block_sigmoid", "block_table_waves",
-         wave_evidence, "block_table_waves"),
+        ('inkling2_target_attention', 'resident_block_relative_bias', 'block_sigmoid', 'block_table_wmma',
+         prefill_evidence, 'block_table_wmma'),
         ("inkling2_attention_prepare", "resident_block_inputs", "host_clip", "clip", resident_evidence, "clip"),
         ('inkling2_attention_prepare', 'resident_decode_kv', 'host_clip', 'decode_kv', decode_kv_evidence, 'decode_kv'),
         ('linear', 'resident_decode_q8_0_post_conv', 'pack8_gemv_f32_f32_out', 'pack8_conv_f32_f32_out',
@@ -387,7 +381,8 @@ def register_inkling2_gguf_profiles():
             evidence_artifact = 'worklog/entries/20261213T180535.162942Z-lhl-inkling2-mini-bae260.md'
         elif production == DOWN_MIX_VARIANT:
             evidence_artifact = "worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md"
-        elif reduced_evidence in (window_evidence, decode_kv_evidence, post_evidence, schedule_evidence):
+        elif reduced_evidence in (window_evidence, decode_kv_evidence, post_evidence, schedule_evidence,
+                                  prefill_evidence):
             evidence_artifact = reduced_evidence
         return VariantSelection(layer, name, production, exact, evidence_artifact, registry_quant=registry_quant)
 

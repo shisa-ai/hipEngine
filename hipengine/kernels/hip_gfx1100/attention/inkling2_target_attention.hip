@@ -448,6 +448,106 @@ extern "C" int hipengine_inkling2_target_attention_block_table_sigmoid(
                                               table, rel_width, stream);
 }
 
+// Two waves share 16 keys and values across 32 causal rows of one query head.
+// Scan the union in logical time: a wrapped slot can supply both an old cached
+// key and a staged replacement, but only one is visible to any particular row.
+using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+using Float8 = float __attribute__((ext_vector_type(8)));
+
+__global__ __launch_bounds__(64) void inkling2_prefill_wmma(
+        const float* q, const float* k, const float* v, const float* rel, const float* sink, float* out,
+        const int32_t* offsets, const int32_t* count, const int32_t* positions, const uint8_t* evicted,
+        const int32_t* row, const float* gate, int nq, int nk, int extent, const float* block_k,
+        const float* block_v, int capacity, const float* table, int rel_width, int rows) {
+    const int tid = threadIdx.x, col = tid % 16, side = (tid / 16) % 2;
+    const int first = blockIdx.x * 32, r = first + (tid / 32) * 16 + col;
+    const int head = blockIdx.y, kh = head / (nq / nk);
+    const size_t h = size_t(min(r, rows - 1)) * nq + head;
+    const int base = *row, pos = base + r, end = base + min(first + 32, rows);
+    const int begin = max(0, base + first + 1 - capacity);
+    const int live = *count;
+    Half16 query[8];
+    Float8 acc[8] = {};
+    #pragma unroll
+    for (int d = 0; d < 128; ++d) query[d / 16][d % 16] = q[h * 128 + d];
+    float high = sink[h], sum = 1.f;
+    using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+    using Vec4 = float __attribute__((ext_vector_type(4)));
+    __shared__ Half4 keys[16][34], values[16][34];
+    __shared__ int times[16];
+    int slot = begin % capacity + tid / 4;
+    for (int t = begin; t < end; t += 16, slot += 16) {
+        if (slot >= capacity) slot -= capacity;
+        const int key = tid / 4, logical = t + key;
+        const bool staged = logical >= base;
+        const bool valid = logical < end && slot < live && !evicted[slot];
+        const size_t off = valid ? (size_t(staged ? logical - base : offsets[slot]) * nk + kh) * 128 : 0;
+        if (tid % 4 == 0) times[key] = valid ? (staged ? logical : positions[slot]) : -1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int pack = i * 4 + tid % 4;
+            const Vec4 kk = valid ? *reinterpret_cast<const Vec4*>((staged ? block_k : k) + off + pack * 4) : Vec4{};
+            const Vec4 vv = valid ? *reinterpret_cast<const Vec4*>((staged ? block_v : v) + off + pack * 4) : Vec4{};
+            keys[key][pack] = __builtin_convertvector(kk, Half4);
+            values[key][pack] = __builtin_convertvector(vv, Half4);
+        }
+        __syncthreads();
+        Float8 score = {};
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            Half16 frag;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) frag[i] = keys[col][d * 4 + i / 4][i % 4];
+            score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(frag, query[d], score);
+        }
+        float peak = high;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int index = 2 * j + side, stamp = times[index], lag = pos - stamp;
+            const int distance = pos - (t + index);
+            float s = -INFINITY;
+            if (stamp >= 0 && unsigned(distance) < unsigned(capacity) && unsigned(lag) < unsigned(capacity)) {
+                s = score[j] * rsqrtf(128.f);
+                if (lag < extent) {
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) s = fmaf(rel[h * 16 + i], table[lag * 16 + i], s);
+                }
+            }
+            score[j] = s;
+            peak = fmaxf(peak, s);
+        }
+        peak = fmaxf(peak, __shfl_xor(peak, 16));
+        const float scale = expf(high - peak);
+        high = peak;
+        Half16 prob;
+        float mass = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float p = expf(score[j] - peak);
+            mass += p;
+            const float other = __shfl_xor(p, 16);
+            prob[2 * j] = side ? other : p;
+            prob[2 * j + 1] = side ? p : other;
+        }
+        sum = sum * scale + (mass + __shfl_xor(mass, 16));
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            Half16 frag;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) frag[i] = values[i][d * 4 + col / 4][col % 4];
+            acc[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(frag, prob, acc[d] * scale);
+        }
+        __syncthreads();
+    }
+    if (r >= rows) return;
+    #pragma unroll
+    for (int i = 0; i < 64; ++i) {
+        const size_t dst = h * 128 + 2 * i + side;
+        const float g = gate ? gate[dst] : 0.f, z = expf(-fabsf(g));
+        out[dst] = (acc[i / 8][i % 8] / sum) * (gate ? (g >= 0 ? 1.f : z) / (1.f + z) : 1.f);
+    }
+}
+
 // The same inputs and results up to rounding, through one 32-lane group per (row, KV head).
 // Serves up to four query heads per KV head, 128-wide heads and a relative width that is a
 // multiple of four up to 32; other shapes are the caller's to send to the tiled kernel.
@@ -458,12 +558,15 @@ extern "C" int hipengine_inkling2_target_attention_block_waves(
         const float* q, float* k, float* v, const float* rel, const float* sink, float* out,
         const int32_t* offsets, const int32_t* count, int32_t* positions, const uint8_t* evicted,
         const int32_t* row, const float* block_k, const float* block_v, const float* gate, const float* table,
-        int nq, int nk, int dim, int extent, int rows, int capacity, int rel_width, hipStream_t stream) {
+        int nq, int nk, int dim, int extent, int rows, int capacity, int rel_width, int wmma, hipStream_t stream) {
     if (nq <= 0 || nk <= 0 || nq % nk || nq / nk > 4 || dim != kLanesPerKey * kColumnsPerLane ||
         extent <= 0 || rows <= 0 || rows > 65535 || capacity <= 0 || !table || rel_width <= 0 || rel_width > 32 ||
         rel_width % 4) return hipErrorInvalidValue;
     const dim3 grid(1 + (rows * nk - 1) / kWavesPerBlock), block(kWavesPerBlock * 32);
-    switch (nq / nk) {
+    if (wmma && rows >= 32 && capacity >= 16 && rel_width == 16 && nq <= 65535) {
+        hipLaunchKernelGGL(inkling2_prefill_wmma, dim3((rows + 31) / 32, nq), dim3(64), 0, stream,
+                           INKLING2_WAVES_ARGS);
+    } else switch (nq / nk) {
         case 1: hipLaunchKernelGGL((inkling2_target_attention_waves<1>), grid, block, 0, stream, INKLING2_WAVES_ARGS); break;
         case 2: hipLaunchKernelGGL((inkling2_target_attention_waves<2>), grid, block, 0, stream, INKLING2_WAVES_ARGS); break;
         case 3: hipLaunchKernelGGL((inkling2_target_attention_waves<3>), grid, block, 0, stream, INKLING2_WAVES_ARGS); break;

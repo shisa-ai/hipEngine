@@ -154,7 +154,7 @@ def launch_attention_block_table_sigmoid(q, k, v, rel, sink, out, spans, nq, nk,
 @lru_cache(maxsize=2)
 def _build_block_waves(target_arch):
     fn = _library(target_arch).hipengine_inkling2_target_attention_block_waves
-    fn.argtypes = [ctypes.c_void_p] * 15 + [ctypes.c_int] * 7 + [ctypes.c_void_p]
+    fn.argtypes = [ctypes.c_void_p] * 15 + [ctypes.c_int] * 8 + [ctypes.c_void_p]
     fn.restype = ctypes.c_int
     return fn
 
@@ -166,7 +166,7 @@ def waves_serve(nq, nk, dim, rel_width):
 
 
 def launch_attention_block_table_waves(q, k, v, rel, sink, out, spans, nq, nk, dim, extent, block_k, block_v, rows,
-                                       *, gain, table, rel_width, stream=None, target_arch=None):
+                                       *, gain, table, rel_width, stream=None, target_arch=None, wmma=False):
     """Block attention with one 32-lane group per (row, KV head), as `launch_attention_block_table_sigmoid`.
 
     Same inputs and results up to rounding for 128-wide heads with up to four query heads per KV
@@ -180,10 +180,15 @@ def launch_attention_block_table_waves(q, k, v, rel, sink, out, spans, nq, nk, d
                                                     stream=stream, target_arch=target_arch)
     pointers = (q, k, v, rel, sink, out, *_span_pointers(spans), block_k, block_v, gain)
     shape = (nq, nk, dim, extent, rows, spans.max_live_count)
-    status = _build_block_waves(target_arch)(*pointers, table, *shape, rel_width,
+    status = _build_block_waves(target_arch)(*pointers, table, *shape, rel_width, int(wmma),
                                              capture_stream() if stream is None else stream)
     if status != HIP_SUCCESS:
         raise HipError(status, "Inkling 2 wave block attention failed")
+
+
+def launch_attention_block_table_wmma(*args, **kwargs):
+    """Use shared KV tiles for long D128, relative-width-16 blocks; otherwise retain wave dispatch."""
+    return launch_attention_block_table_waves(*args, **kwargs, wmma=True)
 
 
 # Fixed grid of the decode scores kernel: each of its blocks serves 16 keys per pass, and a session
@@ -287,6 +292,8 @@ for _backend in ("hip_gfx1100", "hip_gfx1151"):
              launch_attention_block_sigmoid)
     register(KernelKey(_backend, "inkling2_target_attention", "inkling2_mixed", "block_table_sigmoid"),
              launch_attention_block_table_sigmoid)
+    register(KernelKey(_backend, 'inkling2_target_attention', 'inkling2_mixed', 'block_table_wmma'),
+             launch_attention_block_table_wmma)
     register(KernelKey(_backend, "inkling2_target_attention", "inkling2_mixed", "block_table_waves"),
              launch_attention_block_table_waves)
     register(KernelKey(_backend, "inkling2_target_kv_write", "inkling2_mixed", "default"), launch_cache_write)

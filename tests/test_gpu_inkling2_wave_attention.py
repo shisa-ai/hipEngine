@@ -1,4 +1,4 @@
-"""Inkling 2 block attention with one 32-lane group per (row, KV head) (HIP): the tiled kernel's results."""
+"""Inkling 2 wave and WMMA block attention against causal float64 and FP32 fallbacks."""
 
 import ctypes
 from contextlib import ExitStack, closing
@@ -121,14 +121,16 @@ def test_wave_block_attention_matches_the_tiled_kernel(rows, capacity, nq, nk, r
     assert results["positions"] == [n] * 3           # every owner stands after the last row
 
 
-@pytest.mark.parametrize('rows,capacity,count', [(130, 1024, 150), *((r, 9, 29) for r in range(2, 9))])
-def test_wave_block_attention_matches_float64_causal_attention(rows, capacity, count):
+@pytest.mark.parametrize('rows,capacity,count', [(130, 1024, 150), (37, 43, 121), (32, 16, 75), (31, 67, 97),
+                                                *((r, 9, 29) for r in range(2, 9))])
+@pytest.mark.parametrize('variant', ['table_waves', 'table_wmma'])
+def test_wave_block_attention_matches_float64_causal_attention(rows, capacity, count, variant):
     """Each query sees only its own causal window, even when a block crosses the ring boundary."""
-    nq, nk, rel_width = 24, 8, 32
+    nq, nk, rel_width = 24, 8, 16 if variant == 'table_wmma' else 32
     dim, extent, n, arrays = _inputs(rows, capacity, nq, nk, rel_width, seed=99, count=count)
     query, key, value, sink, rel, table, logits = arrays
     blocks = [(i, min(i + rows, n)) for i in range(0, n, rows)] if capacity < n else _blocks_of(rows, n)
-    results = _run({"tiled": "table_sigmoid", "waves": "table_waves"}, capacity, nq, nk, dim, extent, arrays, blocks,
+    results = _run({'tiled': 'table_sigmoid', 'waves': variant}, capacity, nq, nk, dim, extent, arrays, blocks,
                    rel_width)
     groups = nq // nk
     for (i, j), expected, actual in zip(blocks, results["tiled"], results["waves"], strict=True):
@@ -148,13 +150,20 @@ def test_wave_block_attention_matches_float64_causal_attention(rows, capacity, c
             vh = value[first:r + 1].astype(np.float64).transpose(1, 0, 2)
             out = np.einsum("hgt,htd->hgd", probability[..., :-1], vh).reshape(nq, dim)
             out *= 1.0 / (1.0 + np.exp(-logits[r].reshape(nq, dim).astype(np.float64)))
-            np.testing.assert_allclose(actual[r - i], out, rtol=1e-4, atol=2e-6)
+            if variant == 'table_wmma':
+                # FP16 products, FP32 accumulation and bias. Bound both total and peak error.
+                error = actual[r - i] - out
+                assert np.linalg.norm(error) < 0.002 * np.linalg.norm(out)
+                assert np.abs(error).max() < 0.003 * np.abs(out).max()
+            else:
+                np.testing.assert_allclose(actual[r - i], out, rtol=1e-4, atol=2e-6)
             np.testing.assert_allclose(expected[r - i], out, rtol=1e-4, atol=2e-6)
 
 
-def test_wave_block_attention_skips_evicted_slots_through_a_permuted_slot_map():
+@pytest.mark.parametrize('variant', ['table_waves', 'table_wmma'])
+def test_wave_block_attention_skips_evicted_slots_through_a_permuted_slot_map(variant):
     """Evicted slots are left out, and both kernels read the rows through the same slot map."""
-    nq, nk, rel_width, rows, capacity, dim = 24, 8, 32, 33, 64, 128
+    nq, nk, rel_width, rows, capacity, dim = 24, 8, 16 if variant == 'table_wmma' else 32, 33, 64, 128
     _, extent, n, arrays = _inputs(rows, capacity, nq, nk, rel_width, seed=4242)
     rng = np.random.default_rng(4711)
     offsets = rng.permutation(capacity).astype(np.int32)
@@ -171,11 +180,23 @@ def test_wave_block_attention_skips_evicted_slots_through_a_permuted_slot_map():
         runtime.memcpy(spans.base_offsets.ptr, offsets.ctypes.data, offsets.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
         runtime.memcpy(spans.evict_mask.ptr, evicted.ctypes.data, evicted.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
 
-    results = _run({"tiled": "table_sigmoid", "waves": "table_waves"}, capacity, nq, nk, dim, extent, arrays,
+    results = _run({'tiled': 'table_sigmoid', 'waves': variant}, capacity, nq, nk, dim, extent, arrays,
                    _blocks_of(rows, n), rel_width, prepare=prepare)
     for expected, actual in zip(results["tiled"], results["waves"], strict=True):
         assert np.isfinite(actual).all()
-        np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=5e-5)
+        if variant == 'table_wmma':
+            assert np.linalg.norm(actual - expected) < 0.002 * np.linalg.norm(expected)
+        else:
+            np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=5e-5)
+
+
+@pytest.mark.parametrize('rows,capacity,width', [(31, 64, 16), (32, 15, 16), (53, 71, 32)])
+def test_wmma_fallback_matches_waves_bit_for_bit(rows, capacity, width):
+    nq, nk = 6, 2
+    dim, extent, _, arrays = _inputs(rows, capacity, nq, nk, width, seed=131, count=rows)
+    result = _run({'base': 'table_waves', 'candidate': 'table_wmma'}, capacity, nq, nk, dim, extent,
+                  arrays, [(0, rows)], width)
+    np.testing.assert_array_equal(result['base'][0].view(np.uint32), result['candidate'][0].view(np.uint32))
 
 
 def test_unserved_shapes_take_the_tiled_kernel_bit_for_bit():

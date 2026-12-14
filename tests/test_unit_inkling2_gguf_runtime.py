@@ -225,8 +225,10 @@ def test_inkling_gguf_production_plan_names_the_gated_route_and_keeps_f32_expert
     assert shipped[flash]['strict_fallback_variant'] == exact[flash]['selected_variant'] == 'split'
     assert shipped[long_decode]['strict_fallback_variant'] == exact[long_decode]['selected_variant'] == 'split'
     assert shipped[resident]["strict_fallback_variant"] == exact[resident]["selected_variant"] == "split"
+    prefill = (attention, 'resident_block_relative_bias')
+    assert shipped[prefill]['selected_variant'] == reduced[prefill]['selected_variant'] == 'block_table_wmma'
+    assert shipped[prefill]['strict_fallback_variant'] == exact[prefill]['selected_variant'] == 'block_sigmoid'
     for layer_scope in (
-        (attention, "resident_block_relative_bias"),
         (attention, "committed_projected_prefill_gate"),
         ("inkling2_controller", "committed_block_controllers"),
         ("inkling2_attention_prepare", "resident_block_inputs"),
