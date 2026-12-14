@@ -27,7 +27,8 @@ def _device():
 @pytest.mark.parametrize("capacity,nq,nk,dim,extent,rel_width", [
     (7, 4, 2, 67, 15, 5), (33, 24, 8, 128, 33, 16), (64, 3, 3, 128, 32, 1), (5, 6, 2, 16, 9, 32),
     (130, 8, 4, 96, 64, 7), (519, 4, 2, 67, 39, 7), (521, 6, 2, 128, 57, 16),
-    (1024, 6, 2, 128, 57, 16), (1025, 6, 2, 128, 57, 16)])
+    (1024, 6, 2, 128, 57, 16), (1025, 6, 2, 128, 57, 16),
+    (1217, 3, 1, 128, 113, 16), (1089, 4, 2, 128, 67, 16)])
 def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq, nk, dim, extent, rel_width):
     runtime, arch = _device()
     from hipengine.core.hip import HipMemcpyKind

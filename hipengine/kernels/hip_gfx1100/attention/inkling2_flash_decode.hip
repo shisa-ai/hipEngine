@@ -3,74 +3,95 @@
 namespace {
 __device__ float dot4(float4 a, float4 b) { return (a.x * b.x + a.z * b.z) + (a.y * b.y + a.w * b.w); }
 
-// One block per (query head, 64 logical slots). Each half-wave computes a
-// 128-channel dot and its 16-channel relative bias. Only partials leave LDS.
-template<bool HeadsFirst>
+// Each block reads a 64-slot tile once for HEADS adjacent queries of one KV head.
+// Keep the per-head dot, softmax and value reduction order independent of HEADS.
+template<bool HeadsFirst, int HEADS = 1>
 __global__ void lag_partial(const float* q, const float* k, const float* v, const float* rel, const float* table,
                             const int* slots, const int* live, const int* pos, const unsigned char* mask,
                             const int* row, float* tmp, int group, int nk, int extent, int splits) {
-    const int h = HeadsFirst ? blockIdx.x : blockIdx.y;
+    const int h = (HeadsFirst ? blockIdx.x : blockIdx.y) * HEADS;
     const int split = HeadsFirst ? blockIdx.y : blockIdx.x;
     int t = threadIdx.x, lane = t % 16, kh = h / group, base = split * 64;
-    __shared__ float score[64], weight[64], reduce[2];
+    __shared__ float score[HEADS][64], weight[HEADS][64], reduce[HEADS][2];
     __shared__ int offset[64];
-    const float4* query = (const float4*)(q + h * 128);
-    float4 qa = query[lane], qb = query[16 + lane];
-    float r = rel[h * 16 + lane];
+    float4 qa[HEADS], qb[HEADS];
+    float r[HEADS];
+#pragma unroll
+    for (int a = 0; a < HEADS; ++a) {
+        const float4* query = (const float4*)(q + (h + a) * 128);
+        qa[a] = query[lane];
+        qb[a] = query[16 + lane];
+        r[a] = rel[(h + a) * 16 + lane];
+    }
 #pragma unroll
     for (int j = 0; j < 64; j += 8) {
         int i = j + t / 16, slot = base + i;
-        float s = -INFINITY;
+        float s[HEADS];
+#pragma unroll
+        for (int a = 0; a < HEADS; ++a) s[a] = -INFINITY;
         int off = -1;
         if (slot < *live && !mask[slot] && pos[slot] <= *row) {
             int lag = *row - pos[slot];
             off = (slots[slot] * nk + kh) * 128;
             const float4* key = (const float4*)(k + off);
-            float x = dot4(qa, key[lane]) + dot4(qb, key[lane + 16]);
-            float bias = lag < extent ? r * table[lag * 16 + lane] : 0;
+            const float4 ka = key[lane], kb = key[lane + 16];
+            const float coeff = lag < extent ? table[lag * 16 + lane] : 0.f;
 #pragma unroll
-            for (int d = 8; d; d /= 2) {
-                x += __shfl_down(x, d, 16);
-                bias += __shfl_down(bias, d, 16);
+            for (int a = 0; a < HEADS; ++a) {
+                float x = dot4(qa[a], ka) + dot4(qb[a], kb);
+                float bias = lag < extent ? r[a] * coeff : 0.f;
+#pragma unroll
+                for (int d = 8; d; d /= 2) {
+                    x += __shfl_down(x, d, 16);
+                    bias += __shfl_down(bias, d, 16);
+                }
+                s[a] = x * rsqrtf(128.f) + bias;
             }
-            s = x * rsqrtf(128.f) + bias;
         }
         if (!lane) {
-            score[i] = s;
+#pragma unroll
+            for (int a = 0; a < HEADS; ++a) score[a][i] = s[a];
             offset[i] = off;
         }
     }
     __syncthreads();
-    if (t < 32) {
-        float high = fmaxf(score[t], score[t + 32]);
+    // One wave per query head normalizes its weights.
+    if (t < HEADS * 32) {
+        const int head = t / 32, l = t % 32;
+        float high = fmaxf(score[head][l], score[head][l + 32]);
 #pragma unroll
         for (int d = 16; d; d /= 2)
             high = fmaxf(high, __shfl_xor(high, d, 32));
-        float a = offset[t] < 0 ? 0 : expf(score[t] - high),
-              b = offset[t + 32] < 0 ? 0 : expf(score[t + 32] - high);
-        weight[t] = a;
-        weight[t + 32] = b;
+        float a = offset[l] < 0 ? 0 : expf(score[head][l] - high),
+              b = offset[l + 32] < 0 ? 0 : expf(score[head][l + 32] - high);
+        weight[head][l] = a;
+        weight[head][l + 32] = b;
         float sum = a + b;
 #pragma unroll
         for (int d = 16; d; d /= 2)
             sum += __shfl_down(sum, d, 32);
-        if (!t) {
-            reduce[0] = high;
-            reduce[1] = sum;
+        if (!l) {
+            reduce[head][0] = high;
+            reduce[head][1] = sum;
         }
     }
     __syncthreads();
-    float val = 0;
+    float val[HEADS] = {};
 #pragma unroll 8
     for (int i = 0; i < 64; ++i) {
         int off = offset[i];
-        if (off >= 0)
-            val = fmaf(weight[i], v[off + t], val);
+        if (off >= 0) {
+            const float value = v[off + t];
+#pragma unroll
+            for (int a = 0; a < HEADS; ++a) val[a] = fmaf(weight[a][i], value, val[a]);
+        }
     }
-    float* dst = tmp + (h * splits + split) * 130;
-    dst[t] = val;
-    if (t < 2)
-        dst[128 + t] = reduce[t];
+#pragma unroll
+    for (int a = 0; a < HEADS; ++a) {
+        float* dst = tmp + ((h + a) * splits + split) * 130;
+        dst[t] = val[a];
+        if (t < 2) dst[128 + t] = reduce[a][t];
+    }
 }
 
 // Count the zero-valued sink once, including when every key is masked.
@@ -120,9 +141,12 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
         (uintptr_t(q) | uintptr_t(k)) % 16 || int64_t(cap) * nk > INT32_MAX / 128)
         return hipErrorInvalidValue;
     int splits = 1 + (cap - 1) / 64;
-    // On long banks, adjacent blocks reuse the same 64 keys across grouped heads.
+    // Share long-bank loads within a block for 3:1 groups, across blocks otherwise.
     // Keep the short-window schedule and respect the grid's Y dimension limit.
-    if (cap > 1024 && splits <= 65535)
+    if (cap > 1024 && splits <= 65535 && h / nk == 3)
+        lag_partial<true, 3><<<dim3(nk, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
+                                                                  row, tmp, 3, nk, extent, splits);
+    else if (cap > 1024 && splits <= 65535)
         lag_partial<true><<<dim3(h, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
                                                                row, tmp, h / nk, nk, extent, splits);
     else
