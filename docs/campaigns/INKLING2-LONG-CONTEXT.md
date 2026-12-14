@@ -79,4 +79,12 @@ Production hipEngine `cc13b310d` used FP32 KV. llama.cpp HIP `e1d0e16` used FP16
 
 Each engine repeated its own 128 output IDs at every depth. The last column uses zero-based indices. Where IDs diverged, the engines decoded different continuations. These timings do not establish equal answer quality. See the [commands, ranges and quality checks](../../benchmarks/results/2026-12-14-w7900-inkling2-long-context.json).
 
-At 32K, the difference in median first-text time accounts for about 90% of the difference in median total time. Next, test a prefill kernel that loads each KV tile once for multiple query rows. For decode, compare sharing values within a workgroup against the current grid order. Keep the FP32 fallback and recheck retrieval, wrap and isolation.
+At 32K, first-text latency accounted for about 90% of the total-time gap in this HTTP comparison, which predates tiled prefill.
+
+## G. Share KV tiles across prefill rows
+
+- [x] Keep `block_table_wmma` in production and fast. On epyc’s W7900, [three alternating production stream pairs per depth](../../worklog/entries/20261214T164802.448095Z-lhl-inkling2-mini-803d25.md) cut median prefill by 23.19% at 8K and 41.92% at 32K. `rocprofv3` recorded 240 `inkling2_prefill_wmma` launches across five 1,024-row blocks. Decode and FP32 cache storage did not change.
+- [x] On clean `a3acb148d`, `scripts/quality_gate.py --model MODEL --backend hip_gfx1100 --output REPORT` passed. Mean production minus strict negative log likelihood was −0.000170 nats/token over 4,030 tokens. Both retrieved 16/16 answers. Three production repeats were deterministic and finite. All 79 GPU attention tests passed, including float64 comparisons, wrap and evictions.
+- [x] `scripts/inkling2_profile_gate.py MODEL --backend hip_gfx1100 --candidate production --json REPORT` exited nonzero only because long-context median KL was 0.001027 versus 0.001. [Current policy](../EXECUTION-PROFILES.md) treats divergence from strict as diagnostic. Control, isolation, repeatability, all 25 public requests and task quality passed. The unit run had five failures also reproduced on `86f1cc910` (Gemma staging and Llama context sizing); HIP reported zero free bytes.
+
+Repeat the HTTP comparison before drawing a new conclusion about llama.cpp. For decode, compare sharing values within a workgroup against the current grid order.
