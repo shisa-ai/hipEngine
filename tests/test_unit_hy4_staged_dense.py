@@ -6,6 +6,20 @@ import pytest
 from hipengine.runtime import hy4_device as mod
 
 
+@pytest.mark.parametrize('pos,packed,size,want', [(2, True, 72, False), (3, True, 72, True),
+                                                  (5, False, 72, False), (5, True, 71, False)])
+def test_decode_panel_preserves_prompt_tail_and_requires_scratch(pos, packed, size, want):
+    calls = []
+    s = object.__new__(mod.Hy4DeviceSession)
+    s.position, s._prompt_length = pos, 3
+    s.runtime = object()
+    s._buf, s._bytes = {'head_planes': 4}, {'head_planes': size}
+    s.w = SimpleNamespace(_dense_panels={1: 5} if packed else {}, _expert_i8_library=object(),
+                          _decode_panel=lambda *args, **kw: calls.append(args))
+    assert s._decode_panel(1, 2, 3, 16, 64) is want
+    assert calls == ([(3, 5, 4, 2, 16, 64)] if want else [])
+
+
 @pytest.mark.parametrize('rows,k,n,want', [(127, 3072, 1024, False), (128, 3072, 1024, True),
                                            (224, 3072, 1536, True), (225, 3072, 1536, False),
                                            (512, 3072, 576, False), (512, 16384, 3072, True)])

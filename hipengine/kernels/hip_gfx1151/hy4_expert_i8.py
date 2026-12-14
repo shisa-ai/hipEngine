@@ -61,6 +61,13 @@ def hy4_expert_gemm_q4k_i8(planes, da, xsum, qweight, tile_expert, tile_row0, ti
     if status:
         runtime.check(status)
 
+def hy4_decode_panel_q8(x, packed, scratch, out, n, k, *, stream=0, library=None, runtime=None):
+    """Project one FP32 row using 36 bytes of aligned scratch per 32 inputs."""
+    args = (ctypes.c_void_p,) * 2 + _PACK_ARGS
+    fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_decode_panel_q8', args, ctypes.c_int)
+    (runtime or get_hip_runtime()).check(fn(x, packed, scratch, out, n, k, stream))
+
+
 def hy4_pack_dense_panel(src, dst, n, k, *, stream=0, library=None, runtime=None):
     """Pack one resident Q8 matrix; complete panels occupy exactly the raw byte count."""
     fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_pack_dense_panel', _PACK_ARGS, ctypes.c_int)

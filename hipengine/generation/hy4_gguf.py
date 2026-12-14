@@ -92,6 +92,7 @@ class Hy4GGUFGenerator:
         self._owner = None
         self._closed = False
         self._fast_prefill = False
+        self._fast_decode = False
         self._template = None
         if self.tokenizer.chat_template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -147,6 +148,9 @@ class Hy4GGUFGenerator:
                         self.weights._dense_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_PANEL)
                         self.weights._dense_panel_planes = 1
+                        if self._fast_decode:
+                            self.weights._decode_panel = resolve(
+                                backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_DECODE_PANEL)
                         self.weights._head_panel_gemm = resolve(
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_HEAD)
                         self.weights._head_panel_planes = 1
@@ -298,8 +302,13 @@ _STRICT_HEAD = 'head_panel_i8_wmma_prefill_f32_f32'
 _SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
 
 
+_DECODE_PANEL = 'dense_panel_dot4_decode_f32'
+_RAW_DECODE = 'pack8_gemv_f32_f32_out'
+
+
 def _bind_fast_prefill(generator, resolution):
     generator._fast_prefill = True
+    generator._fast_decode = any(s['selected_variant'] == _DECODE_PANEL for s in resolution.manifest['selections'])
 
 
 def register_hy4_profiles():
@@ -329,6 +338,9 @@ def register_hy4_profiles():
                 ('moe_gate_up', 'single_part_swiglu_f32', 'grouped_superblock_swiglu_f32'),
             )
         )
+        decode = VariantSelection('linear', 'dense_decode',
+                                  _DECODE_PANEL if profile is ExecutionProfile.FAST else _RAW_DECODE,
+                                  _RAW_DECODE if fast else None, registry_quant='gguf_q8_0')
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(selection, head, scores, *experts), kv_policy='latent_fp32', graph_policy='eager',
+            selections=(selection, head, scores, *experts, decode), kv_policy='latent_fp32', graph_policy='eager',
             factory=make_hy4_gfx1151, binder=_bind_fast_prefill if fast else None))

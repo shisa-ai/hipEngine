@@ -464,6 +464,62 @@ extern "C" int hipengine_hy4_head_panel_q8_i8(const int8_t* planes, const float*
 }
 
 // Each wave copies 16 adjacent output columns, one K block per column.
+// Singleton projection: one wave quantizes each 32-value input block once.
+// Codes precede scales so both half-wave reads are 16-byte aligned.
+__global__ void hy4_decode_stage(const float* x, int8_t* codes, float* scales, int nb) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i / 32 >= nb) return;
+  const float v = x[i];
+  float peak = fabsf(v);
+#pragma unroll
+  for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d));
+  const float scale = peak / 127.f;
+  const float inv = scale > 0.f ? 1.f / scale : 0.f;
+  codes[i] = max(-127, min(127, __float2int_rn(isfinite(inv) ? v * inv : v / scale)));
+  if (!(i & 31)) scales[i / 32] = scale;
+}
+
+__global__ void hy4_decode_panel(const i32x4* codes, const float* scales, const uint8_t* panels,
+                                 float* out, int nb) {
+  // One block per panel. Each half-wave reads 16 bytes from each of 16 columns.
+  __shared__ float partial[8][16];
+  const int wave = threadIdx.x / 32, col = threadIdx.x & 15, side = (threadIdx.x >> 4) & 1;
+  const uint8_t* panel = panels + (int64_t)blockIdx.x * nb * 544;
+  float sum = 0.f;
+#pragma unroll 4
+  for (int b = wave; b < nb; b += 8) {
+    const uint8_t* p = panel + b * 544;
+    const i32x4 w = reinterpret_cast<const i32x4*>(p)[threadIdx.x & 31];
+    const i32x4 x = codes[2 * b + side];
+    const float scale = scales[b] * (float)reinterpret_cast<const _Float16*>(p + 512)[col];
+    int dot = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dot = __builtin_amdgcn_sudot4(true, w[j], true, x[j], dot, false);
+    sum += scale * dot;
+  }
+  sum += __shfl_xor(sum, 16);
+  if (!side) partial[wave][col] = sum;
+  __syncthreads();
+  if (threadIdx.x < 16) {
+    float total = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) total += partial[i][col];
+    out[blockIdx.x * 16 + col] = total;
+  }
+}
+
+extern "C" int hipengine_hy4_decode_panel_q8(const float* x, const uint8_t* panels, int8_t* scratch,
+                                             float* out, int n, int k, hipStream_t stream) {
+  if (!x || !panels || !scratch || !out || n <= 0 || n % 16 || k <= 0 || k % 64 || k / 32 > 65535)
+    return hipErrorInvalidValue;
+  float* scales = reinterpret_cast<float*>(scratch + k);
+  hy4_decode_stage<<<(k + 127) / 128, 128, 0, stream>>>(x, scratch, scales, k / 32);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  hy4_decode_panel<<<n / 16, 256, 0, stream>>>(reinterpret_cast<const i32x4*>(scratch), scales, panels, out, k / 32);
+  return hipGetLastError();
+}
+
 __global__ void hy4_pack_dense_panel(const uint8_t* src, uint8_t* dst, int nb) {
   const int col = threadIdx.x & 15, half = threadIdx.x >> 4;
   const int panel = blockIdx.x, b = blockIdx.y;

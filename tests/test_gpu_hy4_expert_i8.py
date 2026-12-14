@@ -168,6 +168,40 @@ def test_gpu_hy4_expert_i8_wrappers_reject_geometry_they_do_not_support(case):
             free(allocation, runtime=runtime)
 
 
+@pytest.mark.parametrize('k', [64, 192, 1024, 1536, 3072, 8192, 13824, 16384])
+def test_hy4_decode_panel_q8(k):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import free
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_decode_panel_q8, hy4_pack_dense_panel
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from tests.test_gpu_qwen4exp_gr_iu8 import _q8_0_pack
+
+    rng = np.random.default_rng(k)
+    n = 48
+    x = rng.standard_normal((k // 32, 32), dtype=np.float32)
+    x[0] = 0
+    raw = _q8_0_pack(rng.standard_normal((n, k), dtype=np.float32))
+    weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).astype(np.float64)
+    d = np.abs(x).max(axis=1, keepdims=True) / np.float32(127)
+    q = np.rint(x * np.divide(1, d, out=np.zeros_like(d), where=d != 0)).clip(-127, 127)
+    ref = weights @ (q.astype(np.float64) * d).ravel()
+    rt, allocations = get_hip_runtime(), []
+    try:
+        packed = _alloc(raw.shape, np.uint8, rt, allocations)
+        hy4_pack_dense_panel(_upload(raw, rt, allocations), packed, n, k, runtime=rt)
+        scratch = _alloc((k // 32, 9), np.int32, rt, allocations)
+        out = _upload(np.full(n + 1, np.nan, np.float32), rt, allocations)
+        hy4_decode_panel_q8(_upload(x, rt, allocations), packed, scratch, out, n, k, runtime=rt)
+        got = _download(out, (n + 1,), np.float32, rt)
+        assert np.isnan(got[-1]) and np.isfinite(got[:-1]).all()
+        error = np.linalg.norm(got[:-1] - ref) / np.linalg.norm(ref)
+        print(k, 'relative L2', error, 'max abs', np.max(np.abs(got[:-1] - ref)))
+        assert error <= 1e-5
+    finally:
+        for allocation in reversed(allocations):
+            free(allocation, runtime=rt)
+
+
 @pytest.mark.parametrize('live', [1, 7, 15, 16, 17, 31, 32, 33, 127, 128, 129, 512, 4096])
 def test_hy4_single_plane_q8(live):
     from hipengine.core.hip import get_hip_runtime

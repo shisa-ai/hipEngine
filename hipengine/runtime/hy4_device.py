@@ -336,10 +336,23 @@ class Hy4DeviceSession:
         """Project `rows` device rows: dst = x @ name.T."""
         ptr, shape, qtype, _ = self.w._device[name]
         n, k = shape
+        if rows == 1 and self._decode_panel(ptr, dst, src, n, k):
+            return
         launch = self.w._dense_launch(qtype, rows, k, n)
         if launch is self.w._dense_iu8 and self._dense_staged(src, ptr, dst, rows, k, n):
             return
         launch(src, ptr, dst, rows, k, n, runtime=self.runtime, library=self._library(qtype))
+
+    def _decode_panel(self, ptr, dst, src, n, k):
+        launch = getattr(self.w, '_decode_panel', None)
+        if launch is None or self.position < self._prompt_length:
+            return False
+        packed = self.w._dense_panels.get(ptr)
+        if packed is None or self._bytes.get('head_planes', 0) < k // 32 * 36:
+            return False
+        launch(src, packed, self._buf['head_planes'], dst, n, k, runtime=self.runtime,
+               library=self.w._expert_i8_library)
+        return True
 
     def _dense_staged(self, src, ptr, dst, rows, k, n):
         """Stage activation planes once for all output columns of a wide projection."""
@@ -597,6 +610,8 @@ class Hy4DeviceSession:
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
         ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]
+        if count == 1 and self._decode_panel(ptr, buf['attn_out'], buf['vout'], n, k):
+            return
         launch = w._attention_output_launch(count, k, n)
         if launch is w._dense_iu8 and self._dense_staged(buf['vout'], ptr, buf['attn_out'], count, k, n):
             return

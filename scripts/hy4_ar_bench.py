@@ -107,7 +107,9 @@ def _instrument_session(cls, on_step, on_logits):
 
 @contextmanager
 def native(args):
-    llm = LLM(args.model, backend='hip_gfx1151', max_sequence_length=args.context, max_active_requests=1)
+    profile = getattr(args, 'execution_profile', None)
+    llm = LLM(args.model, backend='hip_gfx1151', max_sequence_length=args.context, max_active_requests=1,
+              **({'execution_profile': profile} if profile else {}))
     position = first_decode = None
     digest = None
     sessions = set()
@@ -135,7 +137,10 @@ def native(args):
         hy4_gguf.Hy4GGUFGenerator._make_session = host_session
     try:
         llm.prepare()
-        weights = llm._get_text_generator().weights
+        generator = llm._get_text_generator()
+        if profile and (generator.execution_profile != profile or generator.execution_profile_fell_back_to_strict):
+            raise RuntimeError(f'Hy4 did not select requested profile {profile}')
+        weights = generator.weights
         grouped = getattr(weights, '_selected', None)
         tiles = getattr(weights, '_dense_tiles', {})
         selected_tiles = getattr(weights, '_selected_tiles', {})
@@ -232,6 +237,8 @@ def native(args):
             return dict(output_ids=list(result.generated_token_ids), prefill_s=first_decode - start,
                         decode_s=end - first_decode, wall_s=end - start, sessions=sorted(sessions),
                         logits_sha256=digest.hexdigest() if digest is not None else None,
+                        execution_profile=getattr(generator, 'execution_profile', None),
+                        manifest_sha256=getattr(generator, 'execution_profile_manifest_sha256', None),
                         prefill_rows=weights.prefill_rows,
                         dense_tiles=sorted(name for name, _ in getattr(weights, '_dense_tiles', {}).values()),
                         selected_tiles=sorted(q.name for q in getattr(weights, '_selected_tiles', {})),
@@ -311,6 +318,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', choices=('hipengine', 'llama.cpp', *AB_ARMS), required=True)
     parser.add_argument('--model', type=Path, required=True, help='first GGUF shard')
+    parser.add_argument('--execution-profile', choices=('strict', 'production', 'fast'))
     parser.add_argument('--llama-server', type=Path)
     parser.add_argument('--llama-source-revision')
     parser.add_argument('--port', type=int, default=18784)
@@ -331,6 +339,8 @@ def main():
     if (args.repeats < 1 or args.outputs < 2 or args.batch < 1 or not depths or min(depths) < 1
             or len(set(depths)) != len(depths) or max(depths) + args.outputs > args.context):
         parser.error('require unique positive depths, positive batch/repeats and context >= depth + outputs >= 3')
+    if args.execution_profile and args.engine != 'hipengine':
+        parser.error('--execution-profile requires --engine hipengine')
     compare_arms = args.engine in AB_ARMS
     if compare_arms and args.repeats % 2:
         parser.error('A/B requires even repeats to balance order')
