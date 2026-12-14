@@ -1,3 +1,5 @@
+- **2026-12-14** — Inkling 2 Mini `UD-Q4_K_M` on `epyc` / Radeon Pro W7900: production HTTP decode at 32,768 prompt tokens and 128 greedy outputs rose from 41.12 to 46.50 tok/s (+13.07% across runs, not paired). The new run beat llama.cpp HIP by 5.33% in the median paired comparison. [Results](results/2026-12-14-w7900-inkling2-long-decode.json).
+
 - **2026-12-14** — Inkling 2 Mini `UD-Q4_K_M` on `epyc` / Radeon Pro W7900: standalone production decode after 32,768 prompt tokens rose from 25.71 to 41.64 tok/s (+61.96%) across the campaign, not an alternating A/B. The separate paired HTTP comparison measured 41.12 vs 44.30 tok/s for llama.cpp. [Final measurements](results/2026-12-14-w7900-inkling2-long-context.json) · [Baseline](../docs/campaigns/INKLING2-LONG-CONTEXT.md#a-keep-graph-replay-past-the-scaling-threshold).
 
 - **2026-12-04** — Inkling 2 Mini `UD-Q4_K_M` on `epyc` / Radeon Pro W7900: fusing NVFP4 gate/up and SITU increased single-stream production decode from 38.24 to 39.92 tok/s (+4.4%) after 575 prompt tokens, with identical greedy output and a passing production quality gate. [Matched A/B](results/2026-12-04-w7900-inkling2-mini-nvfp4-situ.json).

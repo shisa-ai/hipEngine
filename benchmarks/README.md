@@ -4,20 +4,20 @@ Last updated: **2026-12-14 UTC**
 
 ## Inkling 2 Mini decode — Radeon Pro W7900
 
-On `epyc` (`gfx1100`), hipEngine `cc13b310d` used production FP32 KV and llama.cpp HIP `e1d0e16` used FP16 KV. Both served the same mainline `UD-Q4_K_M` file.
+On `epyc` (`gfx1100`), hipEngine `425d533a4` decoded faster in all 24 pairs against llama.cpp HIP `e1d0e16`. Both served the same mainline `UD-Q4_K_M` file. hipEngine used production auto KV (FP16 prompt tiles on eight banks from 8K, FP32 elsewhere). llama.cpp used FP16 KV.
 
 | Prompt tokens | hipEngine HTTP (tok/s) | llama.cpp HTTP (tok/s) | Median paired difference |
 | ---: | ---: | ---: | ---: |
-| 47 | 54.66 | 50.33 | +8.55% |
-| 575 | 53.05 | 50.04 | +6.00% |
-| 2,057 | 51.65 | 49.05 | +5.29% |
-| 8,192 | 49.03 | 48.01 | +2.12% |
-| 16,384 | 46.06 | 46.77 | −1.33% |
-| 32,768 | 41.12 | 44.30 | −7.20% |
+| 47 | 53.75 | 49.97 | +7.42% |
+| 575 | 52.51 | 49.54 | +5.98% |
+| 2,057 | 51.88 | 48.77 | +6.39% |
+| 8,192 | 50.52 | 47.76 | +5.79% |
+| 16,384 | 49.07 | 46.53 | +5.54% |
+| 32,768 | 46.50 | 44.20 | +5.33% |
 
-One warmup, then four alternating pairs per depth. Median rates cover 127 intervals after first text, with 128 greedy outputs, no prefix reuse and no drafting. Each engine reproduced its own IDs. Only the 2,057 and 16,384 rows here matched across engines.
-[Commands, ranges and quality checks](results/2026-12-14-w7900-inkling2-long-context.json) ·
-[First text, total time and boundary cases](../docs/campaigns/INKLING2-LONG-CONTEXT.md#paired-http-results-on-epyc-2026-12-14).
+One warmup, then four alternating pairs per depth. Median rates cover 127 intervals after first text, with 128 greedy outputs, no prefix reuse and no drafting. Each engine reproduced its own IDs. Only the 16,384 row matched across engines. At 32,768 they differed from the first token.
+[Commands, ranges and quality checks](results/2026-12-14-w7900-inkling2-long-decode.json) ·
+[First text and total time](../docs/campaigns/INKLING2-LONG-CONTEXT.md#h-long-decode-results-on-epyc).
 
 ## Hy4 Flash Q4_K_M — ZBook
 

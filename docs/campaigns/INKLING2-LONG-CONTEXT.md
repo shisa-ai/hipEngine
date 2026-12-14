@@ -4,6 +4,8 @@ owns: Inkling 2 Mini long-context production optimization decisions and paired W
 ---
 # Inkling 2 Mini long-context execution on W7900
 
+**W7900 result:** [The final HTTP comparison](#h-long-decode-results-on-epyc) put hipEngine ahead at all six depths, including 16K and 32K. The earlier FP32 results below are controls.
+
 Compare production hipEngine with llama.cpp HIP on epyc using the same mainline
 UD-Q4_K_M, identical prompt IDs and 128 greedy output tokens. Disable prompt
 reuse and drafting. Report time to first text separately from prefill. Alternate
@@ -41,7 +43,7 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 
 ## C. Evaluate native FP16 KV
 
-- [x] Test vectorized FP16 key reads, coalesced value reads and writes, and deferred vector packing with FP32 accumulation. The experimental half-width journal passed wrap, partial acceptance, rollback, exact replay and float64 checks. Keep production KV in FP32.
+- [x] Test vectorized FP16 key reads, coalesced value reads and writes, and deferred vector packing with FP32 accumulation. The experimental half-width journal passed wrap, partial acceptance, rollback, exact replay and float64 checks. At this stage production kept FP32 KV. Section H supersedes that choice for long prompts.
 - [x] Compare [both storage experiments](../../benchmarks/EXPERIMENTS.md). On epyc’s W7900, `forced.py MODEL` scored the four English and Japanese retrieval prompts (7,279–15,897 tokens) with production mainline UD-Q4_K_M. All three paths retrieved 16/16 answers and agreed on all 91 forced top tokens. Native FP16 slowed prefill. Deferred conversion retained the FP32 allocation plus scratch and improved 32K decode by 3.49% after grid reordering. Revisit for longer generations or a design that releases the original storage.
 
 ## D. Share grouped-query work
@@ -59,7 +61,7 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 - [x] The targeted GPU tests passed. On clean `cc13b310d`, 29,577 unit tests passed, 117 skipped. `scripts/inkling2_profile_gate.py` passed all six checks, including 25 public requests. `scripts/quality_gate.py` passed on 4,030 gold tokens with 16/16 retrieval answers. HTTP reported packed HIP, FP32 KV and speculation off.
 - [x] At 47 and 575 tokens, hipEngine won all four decode pairs per depth.
 - [x] At 2,057 and across the 8,192 scaling boundary, hipEngine won all four decode pairs per depth.
-- [x] At 16,384 and 32,768, llama.cpp won all four decode pairs per depth. See the remaining gaps below.
+- [x] At 16,384 and 32,768, llama.cpp won all four decode pairs per depth against `cc13b310d`. Section H reports the subsequent reversal.
 - [x] Record the retained routes in `docs/KERNELS.md` and the measured results in `benchmarks/README.md`. The [handoff](../../worklog/entries/20261214T122733.455557Z-lhl-inkling2-mini-e68385.md) links the validation record and next experiments.
 
 ### Paired HTTP results on epyc, 2026-12-14
@@ -87,4 +89,22 @@ At 32K, first-text latency accounted for about 90% of the total-time gap in this
 - [x] On clean `a3acb148d`, `scripts/quality_gate.py --model MODEL --backend hip_gfx1100 --output REPORT` passed. Mean production minus strict negative log likelihood was −0.000170 nats/token over 4,030 tokens. Both retrieved 16/16 answers. Three production repeats were deterministic and finite. All 79 GPU attention tests passed, including float64 comparisons, wrap and evictions.
 - [x] `scripts/inkling2_profile_gate.py MODEL --backend hip_gfx1100 --candidate production --json REPORT` exited nonzero only because long-context median KL was 0.001027 versus 0.001. [Current policy](../EXECUTION-PROFILES.md) treats divergence from strict as diagnostic. Control, isolation, repeatability, all 25 public requests and task quality passed. The unit run had five failures also reproduced on `86f1cc910` (Gemma staging and Llama context sizing); HIP reported zero free bytes.
 
-Repeat the HTTP comparison before drawing a new conclusion about llama.cpp. For decode, compare sharing values within a workgroup against the current grid order.
+## H. Long decode results on epyc
+
+Production hipEngine `425d533a4` won all 24 measured decode pairs against llama.cpp HIP `e1d0e16` on the same W7900. The four paired gains ranged from 5.41% to 5.66% at 16K and from 4.63% to 5.75% at 32K. At 32K, the full request took 35.51% less time, mostly because text started sooner.
+
+| Prompt tokens | Decode tok/s, hipEngine / llama.cpp | Paired gain | First text (s) | Total (s) | First differing ID index |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 47 | 53.75 / 49.97 | +7.42% | 0.1272 / 0.1544 | 2.4892 / 2.6955 | 84 |
+| 575 | 52.51 / 49.54 | +5.98% | 0.3650 / 0.5220 | 2.7847 / 3.0847 | 58 |
+| 2,057 | 51.88 / 48.77 | +6.39% | 1.2359 / 1.5357 | 3.6822 / 4.1394 | 23 |
+| 8,192 | 50.52 / 47.76 | +5.79% | 4.6448 / 6.0084 | 7.1627 / 8.6695 | 96 |
+| 16,384 | 49.07 / 46.53 | +5.54% | 9.5301 / 13.0139 | 12.1197 / 15.7420 | identical |
+| 32,768 | 46.50 / 44.20 | +5.33% | 20.1211 / 32.5559 | 22.8481 / 35.4289 | 0 |
+
+The [benchmark artifact](../../benchmarks/results/2026-12-14-w7900-inkling2-long-decode.json) records both server commands, the shared prompt seed, ranges, hashes and standalone measurements. One warmup per engine preceded four alternating pairs at each depth. Each request used one stream, a 33,024-token context, no reuse or drafting and 128 greedy outputs. Rates cover 127 intervals from first text to stream close. Columns show medians in hipEngine / llama.cpp order. Gains are medians of paired ratios. Both engines repeated their own IDs. The zero-based divergence indices show where the continuations differed. This is not a cross-engine quality test.
+
+- [x] Share KV loads among three query heads and split value accumulation across four waves. Exclude stale keys when an evicted ring slot reopens. Reject the eight-stripe merge because it did not improve standalone production decode. See the [experiment ledger](../../benchmarks/EXPERIMENTS.md).
+- [x] Pack immutable 64-row prompt tiles on eight full-context banks after prefill at 8,192 tokens or more. Production auto KV retains FP32 for local rings, incomplete tiles and new writes. Explicit FP32 and speculative requests skip packing. This reduces read traffic, not allocated capacity. llama.cpp used FP16 KV on all 49 offloaded layers.
+- [x] Compare with explicit FP32 on the same runtime. [Alternating local requests](../../worklog/entries/20261214T215520.077372Z-lhl-inkling2-mini-bc657b.md) gained 2.84% at 16K and 6.16% at 32K with identical IDs across all 24 pairs. The 32K trace measured 1.736 ms per step for packed prefix reads and attention, with FP32 tails timed separately. Local 32K prefill reached 1,647 tok/s. Median sampled peak device use was 18.88 GiB.
+- [x] Check production against strict on the retained patch. All five quality checks passed over 4,030 gold tokens, including 16/16 retrieval answers. The retrieval prompts reached 15,897 tokens, not 32K. Strix Halo remains a separate validation task.
