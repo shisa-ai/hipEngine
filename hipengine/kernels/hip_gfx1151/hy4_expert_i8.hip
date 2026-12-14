@@ -238,14 +238,15 @@ __global__ __launch_bounds__(32) void hy4_expert_gemm_i8_kernel(
       i32x4 wj[2][2];
       if constexpr (Panel) {
         const int col = c * 8 + a_s;
-        const uint8_t* wb = wbase[c] + (int64_t)b0 * 544;
-        scol0 = (float)reinterpret_cast<const _Float16*>(wb + 512)[col];
-        scol1 = (float)reinterpret_cast<const _Float16*>(wb + 544 + 512)[col];
+        const uint8_t* wb = wbase[c] + (int64_t)b0 * 512;
+        const auto* scales = reinterpret_cast<const _Float16*>(wbase[c] + (int64_t)nb * 512) + b0 * 16;
+        scol0 = (float)scales[col];
+        scol1 = (float)scales[16 + col];
         ccol0 = ccol1 = 0.f;
         wj[0][0] = load_i8x16(wb + col * 16);
         wj[0][1] = load_i8x16(wb + 256 + col * 16);
-        wj[1][0] = load_i8x16(wb + 544 + col * 16);
-        wj[1][1] = load_i8x16(wb + 544 + 256 + col * 16);
+        wj[1][0] = load_i8x16(wb + 512 + col * 16);
+        wj[1][1] = load_i8x16(wb + 512 + 256 + col * 16);
       } else if constexpr (Q8) {
         // Q8_0: [d fp16][32 int8] per block; the two sub-blocks are 34 bytes apart
         const uint8_t* wb0 = wbase[c] + static_cast<int64_t>(b0) * 34;
@@ -537,10 +538,10 @@ __global__ void hy4_decode_panel(const i32x4* codes, const float* scales, const 
   float sum = 0.f;
 #pragma unroll 4
   for (int b = wave; b < nb; b += 8) {
-    const uint8_t* p = panel + b * 544;
+    const uint8_t* p = panel + b * 512;
     const i32x4 w = reinterpret_cast<const i32x4*>(p)[threadIdx.x & 31];
     const i32x4 x = codes[2 * b + side];
-    const float scale = scales[b] * (float)reinterpret_cast<const _Float16*>(p + 512)[col];
+    const float scale = scales[b] * (float)reinterpret_cast<const _Float16*>(panel + nb * 512)[b * 16 + col];
     int dot = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) dot = __builtin_amdgcn_sudot4(true, w[j], true, x[j], dot, false);
@@ -572,12 +573,14 @@ extern "C" int hipengine_hy4_decode_panel_q8(const float* x, const uint8_t* pane
 __global__ void hy4_pack_dense_panel(const uint8_t* src, uint8_t* dst, int nb) {
   const int col = threadIdx.x & 15, half = threadIdx.x >> 4;
   const int panel = blockIdx.x, b = blockIdx.y;
-  uint8_t* out = dst + ((int64_t)panel * nb + b) * 544;
+  // Keep the code blocks contiguous and append the 16 scales per block in K order.
+  uint8_t* base = dst + (int64_t)panel * nb * 544;
+  uint8_t* out = base + b * 512;
   const uint8_t* in = src + ((int64_t)(panel * 16 + col) * nb + b) * 34;
   uint4 codes;
   memcpy(&codes, in + 2 + half * 16, 16);
   reinterpret_cast<uint4*>(out)[half * 16 + col] = codes;
-  if (!half) memcpy(out + 512 + 2 * col, in, 2);
+  if (!half) memcpy(base + nb * 512 + b * 32 + 2 * col, in, 2);
 }
 
 extern "C" int hipengine_hy4_pack_dense_panel(const uint8_t* src, uint8_t* dst, int n, int k, hipStream_t stream) {

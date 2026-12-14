@@ -219,6 +219,11 @@ def test_hy4_decode_panel_q8(k):
     try:
         packed = _alloc(raw.shape, np.uint8, rt, allocations)
         hy4_pack_dense_panel(_upload(raw, rt, allocations), packed, n, k, runtime=rt)
+        blocks = raw.view(np.uint8).reshape(n // 16, 16, k // 32, 34)
+        panels = _download(packed, (n // 16, 16 * (k // 32) * 34), np.uint8, rt)
+        codes = blocks[..., 2:].reshape(n // 16, 16, k // 32, 2, 16).transpose(0, 2, 3, 1, 4)
+        np.testing.assert_array_equal(panels[:, :16 * k], codes.reshape(n // 16, -1))
+        np.testing.assert_array_equal(panels[:, 16 * k:], blocks[..., :2].transpose(0, 2, 1, 3).reshape(n // 16, -1))
         scratch = _alloc((k // 32, 9), np.int32, rt, allocations)
         out = _upload(np.full(n + 1, np.nan, np.float32), rt, allocations)
         hy4_decode_panel_q8(_upload(x, rt, allocations), packed, scratch, out, n, k, runtime=rt)
