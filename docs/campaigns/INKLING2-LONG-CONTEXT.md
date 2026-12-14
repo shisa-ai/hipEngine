@@ -41,8 +41,8 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 
 ## C. Evaluate native FP16 KV
 
-- [ ] Test vectorized native reads and writes with FP32 accumulation, including prefill, wrap and rollback.
-- [ ] Measure allocation, decode, prefill and output quality. Report storage explicitly and preserve FP32 support.
+- [x] Test vectorized FP16 key reads, coalesced value reads and writes, and deferred vector packing with FP32 accumulation. The experimental half-width journal passed wrap, partial acceptance, rollback, exact replay and float64 checks. Keep production KV in FP32.
+- [x] Compare [both storage experiments](../../benchmarks/EXPERIMENTS.md). On epyc’s W7900, `forced.py MODEL` scored the four English and Japanese retrieval prompts (7,279–15,897 tokens) with production mainline UD-Q4_K_M. All three paths retrieved 16/16 answers and agreed on all 91 forced top tokens. Native FP16 slowed prefill. Deferred conversion retained the FP32 allocation plus scratch and improved 32K decode by 3.49% after grid reordering. Revisit for longer generations or a design that releases the original storage.
 
 ## D. Share grouped-query work
 
@@ -51,7 +51,7 @@ quality gates](../EXECUTION-PROFILES.md) and [optimization loop](../OPTIMIZATION
 
 ## E. Improve long prefill
 
-- [ ] Profile prompt processing separately from decode and identify the largest cost.
+- [x] Profile prefill separately from decode. On epyc’s W7900, `rocprofv3 --kernel-trace --marker-trace` around production `prefill_block` calls for the 32K mainline UD-Q4_K_M prompt showed `inkling2_target_attention_waves` growing from 174.54 ms at offset 1,024 to 1,056.79 ms at offset 31,744. It accounted for 69.91% of summed kernel time in the final 1,024-token block. The largest expert kernel took 215.92 ms there.
 - [ ] Test the highest-impact changes against production and check nonaligned chunk boundaries.
 
 ## F. Validate and compare
