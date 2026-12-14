@@ -482,14 +482,8 @@ __global__ void hy4_decode_stage(const float* x, int8_t* codes, float* scales, i
 
 // Each half wave consumes a complete 144-byte superblock in two 64-byte
 // nibble loads plus its header. Each lane handles two groups of eight codes.
-__global__ void hy4_decode_q4(const int2* codes, const float* scales, const int64_t* ids,
-                              const i32x4* weights, float* out, int rows, int experts, int n) {
-  const int route = blockIdx.y, col = blockIdx.x * 4 + threadIdx.x / 32;
-  const int64_t expert = ids[route];
-  if (col >= n || expert < 0 || expert >= experts) return;
+__device__ __forceinline__ float hy4_q4_dot(const int2* codes, const float* scales, const i32x4* w, int row) {
   const int lane = threadIdx.x & 31, pair = (lane & 15) / 4, part = lane & 3;
-  const int row = rows == 1 ? 0 : route;
-  const i32x4* w = weights + (expert * n + col) * 54;
   float sum = 0.f;
 #pragma unroll
   for (int b = lane / 16; b < 6; b += 2) {
@@ -513,19 +507,45 @@ __global__ void hy4_decode_q4(const int2* codes, const float* scales, const int6
   }
 #pragma unroll
   for (int offset = 16; offset; offset >>= 1) sum += __shfl_down(sum, offset);
-  if (!lane) out[(int64_t)route * n + col] = sum;
+  return sum;
+}
+
+template <bool Fused>
+__global__ void hy4_decode_q4(const int2* codes, const float* scales, const int64_t* ids,
+                              const i32x4* weights, float* out, int rows, int experts, int n,
+                              const i32x4* up, float limit) {
+  const int route = blockIdx.y, col = blockIdx.x * 4 + threadIdx.x / 32;
+  const int64_t expert = ids[route];
+  if (col >= n || expert < 0 || expert >= experts) return;
+  const int row = rows == 1 ? 0 : route;
+  const int64_t offset = (expert * n + col) * 54;
+  float g = hy4_q4_dot(codes, scales, weights + offset, row);
+  if constexpr (Fused) {
+    float u = hy4_q4_dot(codes, scales, up + offset, row);
+    if (limit != 0.f) {
+      g = fminf(g, limit);
+      u = fminf(fmaxf(u, -limit), limit);
+    }
+    const float z = expf(-fabsf(g));
+    const float sigmoid = g >= 0.f ? 1.f / (1.f + z) : z / (1.f + z);
+    g = (g * sigmoid) * u;
+  }
+  if (!(threadIdx.x & 31)) out[(int64_t)route * n + col] = g;
 }
 
 extern "C" int hipengine_hy4_decode_q4(const float* x, const int64_t* ids, const i32x4* w, float* out,
-                                      int8_t* scratch, int rows, int routes, int experts, int n, hipStream_t stream) {
+                                      int8_t* scratch, int rows, int routes, int experts, int n,
+                                      const i32x4* up, float limit, hipStream_t stream) {
   if (!x || !ids || !w || !out || !scratch || routes <= 0 || routes > 65535 || (rows != 1 && rows != routes)
       || experts <= 0 || n <= 0) return hipErrorInvalidValue;
   float* scales = reinterpret_cast<float*>(scratch + rows * 1536);
   hy4_decode_stage<<<rows * 12, 128, 0, stream>>>(x, scratch, scales, rows * 48);
   const auto status = hipGetLastError();
   if (status != hipSuccess) return status;
-  hy4_decode_q4<<<dim3((n - 1) / 4 + 1, routes), 128, 0, stream>>>(
-      reinterpret_cast<const int2*>(scratch), scales, ids, w, out, rows, experts, n);
+  const dim3 grid((n - 1) / 4 + 1, routes);
+  const int2* codes = reinterpret_cast<const int2*>(scratch);
+  if (up) hy4_decode_q4<true><<<grid, 128, 0, stream>>>(codes, scales, ids, w, out, rows, experts, n, up, limit);
+  else hy4_decode_q4<false><<<grid, 128, 0, stream>>>(codes, scales, ids, w, out, rows, experts, n, nullptr, 0.f);
   return hipGetLastError();
 }
 

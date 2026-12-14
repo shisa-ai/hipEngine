@@ -786,9 +786,14 @@ class Hy4DeviceSession:
                         down_indices = buf["ids"]
             if not grouped:
                 gate_opts = {'library': self._library(gate_q), **gate_opts}
-                for out, ptr in ((buf["eg"], gate_ptr), (buf["eu"], up_ptr)):
-                    launch(buf["z"], gate_indices, ptr, out, count, routes, experts, k, n, runtime=runtime, **gate_opts)
-                hy4_swiglu(buf["eg"], buf["eu"], buf["act"], routes * n, c.clamps[i], runtime=runtime)
+                if decode and launch is getattr(w, '_decode_q4', None):
+                    launch(buf['z'], gate_indices, gate_ptr, buf['act'], count, routes, experts, k, n,
+                           up=up_ptr, limit=c.clamps[i], runtime=runtime, **gate_opts)
+                else:
+                    for out, ptr in ((buf['eg'], gate_ptr), (buf['eu'], up_ptr)):
+                        launch(buf['z'], gate_indices, ptr, out, count, routes, experts, k, n,
+                               runtime=runtime, **gate_opts)
+                    hy4_swiglu(buf['eg'], buf['eu'], buf['act'], routes * n, c.clamps[i], runtime=runtime)
                 if decode:
                     down_launch, down_opts = self._decode_launch(down_q, n, n, routes)
                 down_opts = {'library': self._library(down_q), **down_opts}

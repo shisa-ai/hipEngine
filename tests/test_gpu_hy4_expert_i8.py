@@ -193,6 +193,20 @@ def test_hy4_decode_q4_routes(rows):
         error = np.linalg.norm(got - ref) / np.linalg.norm(ref)
         print(rows, error, np.max(np.abs(got - ref)))
         assert np.isfinite(got).all() and error <= 1e-5
+        from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_swiglu
+
+        other, _ = _q4_k_pack(rng, 7, n, k)
+        up = put(np.full_like(got, np.nan))
+        xp, ip, gate_w, up_w = map(put, (x, ids, raw, other))
+        hy4_decode_q4(xp, ip, up_w, up, rows, len(ids), 7, k, n, scratch=scratch, runtime=rt)
+        for limit in (0., 1.25):
+            expected, fused = put(np.full_like(got, np.nan)), put(np.full_like(got, np.nan))
+            hy4_swiglu(out, up, expected, got.size, limit, runtime=rt)
+            hy4_decode_q4(xp, ip, gate_w, fused, rows, len(ids), 7, k, n, scratch=scratch,
+                          up=up_w, limit=limit, runtime=rt)
+            result = _download(fused, got.shape, np.float32, rt)
+            assert np.isfinite(result).all()
+            np.testing.assert_array_equal(result, _download(expected, got.shape, np.float32, rt))
     finally:
         for allocation in reversed(allocations):
             free(allocation, runtime=rt)
