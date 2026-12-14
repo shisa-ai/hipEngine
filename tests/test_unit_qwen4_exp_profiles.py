@@ -1604,6 +1604,30 @@ def test_fast_is_opt_in_and_registered_only_for_the_ud_lane_quants() -> None:
         _resolve(ExecutionProfile.FAST, quant="gguf_q4_k_m")
 
 
+def test_wide_bf16_projection_is_scoped_to_fast_and_ple_shapes():
+    from hipengine.runtime import gguf_linear as gl
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST):
+        plan = _resolve(profile, quant=QWEN4_35B_A3B_QUANT)
+        owner = SimpleNamespace(runner=SimpleNamespace())
+        plan.binder(owner, plan)
+        base = gl.GGUFLinearDispatch(
+            gl.KernelKey('hip_gfx1151', 'dense_gemv', 'bf16', 'f32_hidden_f32_out'), 'dense_bf16')
+        with gl.dense_f16_gemm_session(owner.runner.dense_f16_gemm_variants):
+            for rows in (1, 511, 512, 1027, 4096, 4097):
+                for cols in (128, 512, 2048, 8192):
+                    chosen = gl._dense_f16_gemm_dispatch(
+                        base, rows=rows, in_features=2048, out_features=cols)
+                    expected = 'f32_hidden_f32_out'
+                    if 512 <= rows <= 4096:
+                        expected = 'k2048_rowtile8_col2_f32_hidden_f32_out'
+                        if profile is ExecutionProfile.FAST and cols >= 2048:
+                            expected = 'f16_wmma_f32_hidden_f32_out'
+                    assert chosen.key.variant == expected
+
+
 def test_dense_f16_projection_binding_is_runner_owned() -> None:
     from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
 

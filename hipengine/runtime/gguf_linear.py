@@ -3233,7 +3233,12 @@ def _dense_f16_gemm_dispatch(
     if (dispatch.abi != "dense_bf16" or dispatch.key.layer != "dense_gemv"
             or dispatch.key.variant != "f32_hidden_f32_out"):
         return dispatch
-    variant = dict(_dense_f16_gemm_variants.get()).get(dispatch.key.quant)
+    variants = dict(_dense_f16_gemm_variants.get())
+    variant = variants.get(dispatch.key.quant)
+    if (variant == DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT and out_features >= 2048
+            and threads in (None, 0, 256)
+            and dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features)):
+        variant = variants.get("bf16_wide", variant)
     if variant in (DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT, DENSE_BF16_K2048_ROWTILE8_VARIANT):
         if threads not in (None, 0, 256) or not dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features):
             return dispatch
