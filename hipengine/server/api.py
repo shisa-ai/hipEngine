@@ -8257,6 +8257,9 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 # content state and open reasoning when it sees that marker.
                 reasoning_initially_open=False,
             )
+            parser = getattr(_model_chat_protocol_target(engine), "chat_tool_parser", None)
+            if getattr(parser, "buffer_chat_stream", False):
+                parsed = _parse_chat_tool_calls_for_engine(engine, text, tools=None)
             message, _parsed_reason = _chat_message_from_parsed(parsed)
             # Prefer the exact multimodal count over a text-only tokenizer
             # estimate. The output field owns it and a stated zero is a count.
@@ -9313,7 +9316,11 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
                 generation_prompt,
             )
         )
-        buffer_tool_output = bool(request.tools)
+        target = _model_chat_protocol_target(getattr(app.state, "hipengine_llm", None))
+        # Some protocols frame even ordinary text with recipient markers.
+        buffer_tool_output = bool(request.tools) or getattr(
+            getattr(target, "chat_tool_parser", None), "buffer_chat_stream", False
+        )
         live_tool_stream = None
         live_tool_calls: dict[int, _ParsedToolCall] = {}
 
@@ -10749,6 +10756,11 @@ def _render_chat_prompt_with_model_protocol(
     if controls and getattr(target,"supports_grammar",False):
         messages.insert(0,{"role":"system","content":"\n\n".join(controls)})
     renderer_kwargs = {}
+    if getattr(target, "chat_template_reasoning_strength", False):
+        strength = (request.chat_template_kwargs or {}).get("reasoning_strength", thinking.effort)
+        if strength is not None and not isinstance(strength, str):
+            raise OpenAIHTTPError(400, "reasoning_strength must be a string", param="chat_template_kwargs.reasoning_strength")
+        renderer_kwargs["reasoning_strength"] = strength
     if getattr(target,"chat_template_reasoning_effort",False) and thinking.effort is not None:
         renderer_kwargs["reasoning_effort"] = thinking.effort
     try:

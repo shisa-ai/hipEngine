@@ -1,0 +1,96 @@
+"""Exercise Muse chat over HTTP without requiring weights."""
+import json
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from hipengine.chat.muse_glimmer import MuseGlimmerReasoningParser, MuseGlimmerToolParser
+from hipengine.generation.muse_glimmer_gguf import MuseGlimmerGGUFGenerator
+from hipengine.server.api import ServerConfig, create_app
+
+
+class MuseEngine:
+    max_sequence_length = None
+    supports_vision = True
+    vision_uses_chat_template = MuseGlimmerGGUFGenerator.vision_uses_chat_template
+    vision_prompt_marker = MuseGlimmerGGUFGenerator.vision_prompt_marker
+
+    def generate_multimodal_detailed(self, prompt, media, sampling):
+        from hipengine.generation.registry import GenerationOutput
+        self.prompt = prompt
+        return GenerationOutput(text=self.reply, generated_token_ids=(1, 2))
+
+    def __init__(self, reply):
+        self.reply = reply
+        target = object.__new__(MuseGlimmerGGUFGenerator)
+        target.chat_tool_parser = MuseGlimmerToolParser()
+        target.chat_reasoning_parser = MuseGlimmerReasoningParser(None)
+        self._text_generator = target
+
+    def count_tokens(self, text):
+        return len(text.split())
+
+    def generate(self, prompts, sampling_params):
+        self.prompt = prompts[0]
+        return [SimpleNamespace(text=self.reply, generated_token_ids=(1, 2))]
+
+
+def test_muse_image_chat():
+    import base64
+    import io
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new('RGB', (32, 32)).save(image, 'PNG')
+    url = 'data:image/png;base64,' + base64.b64encode(image.getvalue()).decode()
+    engine = MuseEngine(' to=user<|message|>black')
+    config = ServerConfig(model='fake', served_model_name='muse', eager_load=False,
+                          startup_chat_smoke=False, startup_scratch_probe=False)
+    with TestClient(create_app(config, llm=engine)) as client:
+        response = client.post('/v1/chat/completions', json={
+            'model': 'muse', 'max_tokens': 10, 'messages': [{'role': 'user', 'content': [
+                {'type': 'image_url', 'image_url': {'url': url}},
+                {'type': 'text', 'text': 'color?'},
+            ]}],
+        })
+    assert response.status_code == 200, response.text
+    assert '<|patch|>' in engine.prompt and engine.prompt.endswith('<|start|>assistant')
+    assert response.json()['choices'][0]['message']['content'] == 'black'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('tool', [False, True])
+def test_muse_chat(stream, tool):
+    reply = ' to=self<|message|>check<|eom|><|start|>assistant' + (
+        ' to=weather<|message|><atem:function_calls><atem:invoke name="weather">'
+        '<atem:parameter name="city">Paris</atem:parameter></atem:invoke></atem:function_calls>'
+        if tool else ' to=user<|message|>sunny'
+    )
+    engine = MuseEngine(reply)
+    config = ServerConfig(model='fake', served_model_name='muse', eager_load=False,
+                          startup_chat_smoke=False, startup_scratch_probe=False)
+    request = dict(model='muse', messages=[dict(role='user', content='weather?')],
+                   stream=stream, chat_template_kwargs={'reasoning_strength': 'low'})
+    if tool:
+        request['tools'] = [dict(type='function', function=dict(name='weather', parameters={
+            'type': 'object', 'properties': {'city': {'type': 'string'}}}))]
+    with TestClient(create_app(config, llm=engine)) as client:
+        response = client.post('/v1/chat/completions', json=request)
+    assert response.status_code == 200, response.text
+    assert 'Reasoning strength: low.' in engine.prompt
+    assert '<|start|>user<|message|>weather?<|eot|>' in engine.prompt
+    if stream:
+        choices = [json.loads(line[6:])['choices'][0] for line in response.text.splitlines()
+                   if line.startswith('data: {')]
+        parts = [choice['delta'] for choice in choices]
+    else:
+        choices = response.json()['choices']
+        parts = [choices[0]['message']]
+    assert choices[-1]['finish_reason'] == ('tool_calls' if tool else 'stop')
+    assert ''.join(p.get('reasoning_content') or '' for p in parts) == 'check'
+    assert ''.join(p.get('content') or '' for p in parts) == ('' if tool else 'sunny')
+    if tool:
+        calls = [c['function'] for p in parts for c in p.get('tool_calls') or []]
+        assert calls[0]['name'] == 'weather'
+        assert json.loads(''.join(c.get('arguments', '') for c in calls)) == {'city': 'Paris'}
