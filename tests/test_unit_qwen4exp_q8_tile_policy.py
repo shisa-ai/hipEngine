@@ -546,8 +546,13 @@ def test_the_prefill_final_head_stays_rows_one() -> None:
         if isinstance(node, ast.Call)
         and getattr(node.func, "id", None) == "run_qwen4_exp_gr_read"
     ]
+    heads = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and getattr(node.func, "attr", None) == "_launch_single_row_head"]
+    assert len(heads) == 1
+    head = ast.parse(textwrap.dedent(inspect.getsource(
+        runner_module.Qwen4ExpGGUFResidentModelRunner._launch_single_row_head)))
     launches = [
-        node for node in ast.walk(tree)
+        node for node in ast.walk(head)
         if isinstance(node, ast.Call)
         and getattr(node.func, "id", None) == "launch_gguf_linear"
     ]

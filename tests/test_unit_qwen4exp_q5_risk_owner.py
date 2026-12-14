@@ -51,7 +51,7 @@ def test_clones_and_batch_capture_keys_preserve_multiplier_ownership():
               "q4_exact_grouped_gate", "q4_exact_grouped_all", "q4_out4",
               "forkb_grouped_down", "q8_down_row4_prefill", "q8_down_bundle_prefill",
               "q5k_row4_prefill")
-    owner = SimpleNamespace(**dict.fromkeys(fields, False))
+    owner = SimpleNamespace(**dict.fromkeys(fields, False), selected_down_decode_pack8=frozenset())
     baseline = Qwen4ExpGGUFBatchRunner._expert_down_policy(owner)
     owner.q5k_iu8_risk_mult = 24.0
     first = Qwen4ExpGGUFBatchRunner._expert_down_policy(owner)

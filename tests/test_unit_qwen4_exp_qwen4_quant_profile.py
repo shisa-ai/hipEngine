@@ -2,9 +2,8 @@
 
 Auto selection reads the geometry from the header. The Qwen4-35B-A3B key has
 its own strict plan (its exact shape-specific routes), and its production plan
-is the family's UD production lane applied on top of that strict plan. That
-plan failed one category of the model-quality gate on 2026-12-11, so it is
-withheld as production and runs as the opt-in fast profile.
+inherits the family's UD lane except for the dense projection, which retains
+the strict arithmetic to pass the model-quality gate.
 """
 from __future__ import annotations
 
@@ -73,27 +72,28 @@ def _assert_qwen4_layout_inherits_the_ud_production_plan():
             for row in engine_object.execution_profile_manifest["selections"]
         }
 
-    # The production plan is withheld: no profile named runs strict, and a
-    # named production request is refused with the gate evidence.
     default = engine()
-    assert default.resolved_execution_profile == "strict"
-    with pytest.raises(Exception, match="withheld: model-quality gate failed.*quality-gate.json"):
-        _ = engine(execution_profile="production").resolved_execution_profile
+    production = engine(execution_profile="production")
+    assert default.resolved_execution_profile == production.resolved_execution_profile == "production"
+    assert selected(default) == selected(production)
     strict = engine(execution_profile="strict")
     fast = engine(execution_profile="fast")
     assert fast.resolved_execution_profile == "fast"
     assert fast.execution_profile_fell_back_to_strict is False
     assert set(selected(fast)) == set(selected(strict))
+    for dtype in ("bf16", "f32"):
+        key = ("dense_gemv", f"prefill_rows_ge64_n_ge16_k_multiple32_dense_projection_{dtype}")
+        assert selected(production)[key] == selected(strict)[key] == "f32_hidden_f32_out"
 
     # The UD lane's routed F16 experts and WMMA attention run on top of the
     # Qwen4 exact plan, with the same choices as Flash-Next's UD production.
-    changed = {key for key, variant in selected(fast).items() if variant != selected(strict)[key]}
+    changed = {key for key, variant in selected(production).items() if variant != selected(strict)[key]}
     assert ("moe_linear", "prefill_rows_ge64_exact_grouped_q4_gate_up") in changed
     assert selected(fast)[("qsa_sparse_attention", "prefill_h256_page256_sparse_rows_ge16")] == (
         "wmma_f16_masked_prefill_f32")
     flash_next = engine(quant="gguf_ud_q4_k_xl", execution_profile="production")
     for key in changed:
-        assert selected(fast)[key] == selected(flash_next)[key], key
+        assert selected(production)[key] == selected(flash_next)[key], key
 
     # batch_invariant has no plan: it is refused, not run as strict.
     with pytest.raises(Exception, match="no batch_invariant execution-profile plan"):

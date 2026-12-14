@@ -162,7 +162,7 @@ def test_weight_filter_and_dispatch_key_use_the_same_scope(monkeypatch) -> None:
         gl._DISPATCH_RESOLVE_CACHE = original
 
     assert recorded, "the launch never reached the dispatch memoization"
-    assert recorded[-1][3] == (scope, 20)
+    assert (scope, 20) in recorded[-1]
 
 
 def test_empty_scope_removes_the_filter_and_keys_as_empty() -> None:

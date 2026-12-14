@@ -342,17 +342,18 @@ def test_the_batch_capture_key_carries_the_field() -> None:
         q8_down_row4_prefill=False,
         q8_down_bundle_prefill=False,
         q5k_row4_prefill=False,
+        selected_down_decode_pack8=frozenset(),
     )
     assert batch_module.Qwen4ExpGGUFBatchRunner._expert_down_policy(owner) == (
         False, False, False, False, True, False, False, True, True, True, True,
         runner_module.resolve_expert_grid_policy(None), False, False,
-        False, False, False, False, frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
+        False, False, False, False, frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
 
     owner.q51_out8 = False
     assert batch_module.Qwen4ExpGGUFBatchRunner._expert_down_policy(owner) == (
         False, False, False, False, True, False, False, False, True, True, True,
         runner_module.resolve_expert_grid_policy(None), False, False,
-        False, False, False, False, frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
+        False, False, False, False, frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
 
 
 def test_the_mixed_pass_reads_the_field_from_the_batch_owner() -> None:

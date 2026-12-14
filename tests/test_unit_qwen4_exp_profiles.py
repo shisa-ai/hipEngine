@@ -1596,8 +1596,7 @@ def test_fast_is_opt_in_and_registered_only_for_the_ud_lane_quants() -> None:
             resolve_default_execution_profile(
                 model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant
             )
-            is (ExecutionProfile.STRICT if quant == QWEN4_35B_A3B_QUANT
-                else ExecutionProfile.PRODUCTION)
+            is ExecutionProfile.PRODUCTION
         )
     assert _resolve(ExecutionProfile.FAST, quant=QWEN4_35B_A3B_QUANT).source_profile is (
         ExecutionProfile.FAST)

@@ -78,8 +78,7 @@ def test_certified_combination_defaults_to_production(
     [
         ("gguf_q4_k_m", ExecutionProfile.PRODUCTION),
         ("gguf_ud_q4_k_xl", ExecutionProfile.PRODUCTION),
-        # Withheld on a model-quality gate failure: the default is strict.
-        ("gguf_qwen4_35b_a3b_ud_q4_k_xl", ExecutionProfile.STRICT),
+        ("gguf_qwen4_35b_a3b_ud_q4_k_xl", ExecutionProfile.PRODUCTION),
     ],
 )
 def test_qwen4exp_defaults_follow_the_model_quality_gate(quant, expected):

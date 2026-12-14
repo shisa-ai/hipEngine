@@ -44,7 +44,10 @@ def test_plane_carriers_and_inheritance():
                batch._run_layer_ffn):
         assert inspect.signature(fn).parameters['q4_iu8_planes'].default is None
         assert 'q4_iu8_planes=q4_iu8_planes' in inspect.getsource(fn)
-    assert '_qwen4_exp_q4_iu8_planes(q4_iu8_planes) == 2' in inspect.getsource(runtime.run_qwen4_exp_moe)
+    assert 'planes=_qwen4_exp_q4_iu8_planes(q4_iu8_planes)' in inspect.getsource(runtime.run_qwen4_exp_moe)
+    key = runtime._qwen4_exp_q4k_prefill_key(
+        'hip_gfx1151', rows=64, hidden=2048, ffn=512, experts=256, top_k=8, planes=2)
+    assert key.variant == 'selected_dual_wmma_iu8_risk_p2_prefill_bf16_bf16_out'
 
 
 def test_plane_capture_identity(monkeypatch):

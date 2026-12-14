@@ -23,7 +23,8 @@ _TARGET = dict(provider="qwen4_exp_mtp", target_model="qwen4_exp_gguf", backend=
 
 def test_registration_is_asked_with_the_resolvers_lookup() -> None:
     assert speculative_provider_registered(**_TARGET, quant="gguf_ud_q4_k_xl") is True
-    assert speculative_provider_registered(**_TARGET, quant=QWEN4_35B_A3B_UD_Q4_K_XL) is False
+    assert speculative_provider_registered(**_TARGET, quant=QWEN4_35B_A3B_UD_Q4_K_XL) is True
+    assert speculative_provider_registered(**_TARGET, quant="unregistered_layout") is False
     assert speculative_provider_registered(
         **{**_TARGET, "provider": "no_such_provider"}, quant="gguf_ud_q4_k_xl"
     ) is False
@@ -31,7 +32,7 @@ def test_registration_is_asked_with_the_resolvers_lookup() -> None:
 
 def test_an_unregistered_discovered_head_is_declined_with_a_reason() -> None:
     reason = llm._automatic_provider_decline_reason(
-        requested=False, **_TARGET, quant=QWEN4_35B_A3B_UD_Q4_K_XL
+        requested=False, **_TARGET, quant="unregistered_layout"
     )
 
     assert reason == "no speculative provider registered for this model, backend, and quantization"
@@ -42,7 +43,7 @@ def test_a_registered_discovered_head_and_any_request_are_never_declined() -> No
         requested=False, **_TARGET, quant="gguf_ud_q4_k_xl"
     ) is None
     assert llm._automatic_provider_decline_reason(
-        requested=True, **_TARGET, quant=QWEN4_35B_A3B_UD_Q4_K_XL
+        requested=True, **_TARGET, quant="unregistered_layout"
     ) is None
 
 
@@ -50,4 +51,4 @@ def test_a_registered_discovered_head_and_any_request_are_never_declined() -> No
 def test_a_requested_provider_still_fails_by_name(resolve) -> None:
     with pytest.raises(KeyError, match="unregistered speculative provider.*qwen4_exp_mtp"):
         resolve(provider="qwen4_exp_mtp", **{k: v for k, v in _TARGET.items() if k != "provider"},
-                quant=QWEN4_35B_A3B_UD_Q4_K_XL)
+                quant="unregistered_layout")
