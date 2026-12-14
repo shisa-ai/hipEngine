@@ -589,6 +589,87 @@ def test_f32_gemv_matches_einsum(rows):
     _release(runtime, x_ptr, w_ptr, out_ptr)
 
 
+@pytest.mark.parametrize('count', [1, 7, 31, 32, 33, 4096])
+def test_sparse_history_score_precision(count):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_sparse_history
+
+    rt, rng = get_hip_runtime(), _rng()
+    pos = 2048
+    groups = (pos + count - 1) // 4
+    q = rng.standard_normal((count, 16, 128), dtype=np.float32)
+    w = rng.standard_normal((count, 16), dtype=np.float32)
+    pools = rng.standard_normal((groups, 128), dtype=np.float32)
+    ptrs = []
+    try:
+        for array in (q, w, pools, np.full((count, groups), np.nan, np.float32), np.zeros((count, groups), np.int32)):
+            ptrs.append(_upload(array, rt)[0])
+        hy4_sparse_history(*ptrs, pos, count, runtime=rt)
+        got = _download(ptrs[3], (count, groups), np.float32, rt)
+        ref = np.empty_like(got, dtype=np.float64)
+        p = pools.astype(np.float64).T
+        for first in range(0, count, 32):
+            sl = slice(first, first + 32)
+            dots = q[sl].astype(np.float64) @ p
+            ref[sl] = (np.maximum(0, dots) * w[sl, :, None]).sum(axis=1)
+        live = np.arange(groups) < (pos + np.arange(count)[:, None]) // 4
+        assert np.isfinite(got[live]).all() and np.isnan(got[~live]).all()
+        delta = got[live] - ref[live]
+        error = np.linalg.norm(delta) / np.linalg.norm(ref[live])
+        print(count, 'relative L2', error, 'max abs', np.max(np.abs(delta)))
+        assert error <= 1e-5
+    finally:
+        _release(rt, *ptrs)
+
+
+@pytest.mark.parametrize('pos,count', [(2047, 5), (2048, 1), (3127, 7), (8702, 1), (16383, 1)])
+def test_sparse_history_selection(pos, count):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.cpu_reference.hy4 import selected_positions
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_sparse_history, hy4_sparse_mask, hy4_sparse_gather
+
+    rt, rng = get_hip_runtime(), _rng()
+    groups = (pos + count - 1) // 4
+    q = rng.standard_normal((count, 16, 128), dtype=np.float32)
+    weights = rng.standard_normal((count, 16), dtype=np.float32)
+    pools = rng.standard_normal((groups, 128), dtype=np.float32)
+    if count > 1:
+        weights[-1] = 0  # all scores tie; lower group indices must win
+    seq = pos + count
+    allocations = []
+
+    def put(x):
+        ptr = _upload(x, rt)[0]
+        allocations.append(ptr)
+        return ptr
+
+    try:
+        scores = put(np.zeros((count, groups), np.float32))
+        active = put(np.full((count, groups), -1, np.int32))
+        hy4_sparse_history(put(q), put(weights), put(pools), scores, active, pos, count, runtime=rt)
+        got = _download(active, (count, groups), np.int32, rt)
+        logits = put(np.ones((2, count, seq), np.float32))
+        hy4_sparse_mask(logits, active, pos, count, 2, runtime=rt)
+        masked = _download(logits, (2, count, seq), np.float32, rt)
+        for t in range(count):
+            expected = np.arange(seq)[selected_positions(pos + t, 4, 2048, pools.astype(np.float64),
+                                                        q[t].astype(np.float64), weights[t].astype(np.float64))]
+            mask = np.zeros(seq, bool)
+            mask[expected] = True
+            np.testing.assert_array_equal(np.isfinite(masked[:, t]), np.tile(mask, (2, 1)))
+            if pos + t >= 2048:
+                np.testing.assert_array_equal(got[t, :511], expected[:2044:4] // 4)
+            if count == 1:
+                keys = rng.standard_normal((seq, 576), dtype=np.float32)
+                out = put(np.full((2048, 576), np.nan, np.float32))
+                hy4_sparse_gather(put(keys), active, out, pos, runtime=rt)
+                rows = _download(out, (2048, 576), np.float32, rt)
+                np.testing.assert_array_equal(rows[:len(expected)], keys[expected])
+                assert np.isnan(rows[len(expected):]).all()
+    finally:
+        _release(rt, *allocations)
+
+
 # ------------------------------------------------------ fused single-token attention
 
 @pytest.mark.parametrize("pos,window,rows", [(0, 0, 300), (37, 0, 300), (7, 64, 64), (700, 64, 64), (63, 64, 64)])

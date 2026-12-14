@@ -424,6 +424,104 @@ extern "C" __global__ void hy4_pool_keys_f32(const float* __restrict__ values, c
   }
 }
 
+// Sparse history: score only groups complete before this query. Later rows
+// of the same prefill chunk may already have written their pooled keys.
+__global__ void hy4_history_scores(const float4* query, const float* weights, const float4* pools,
+                                   float* scores, int pos, int groups) {
+  const int t = blockIdx.y, lane = threadIdx.x & 31;
+  const int g = blockIdx.x * 8 + threadIdx.x / 32;
+  if (g >= (pos + t) / 4) return;
+  const float4 k = pools[g * 32 + lane];
+  float score = 0.f;
+#pragma unroll
+  for (int h = 0; h < 16; ++h) {
+    const float4 q = query[(t * 16 + h) * 32 + lane];
+    const float dot = warp_sum(q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w);
+    score += fmaxf(dot, 0.f) * weights[t * 16 + h];
+  }
+  if (!lane) scores[t * groups + g] = score;
+}
+
+// Descending score, ascending original position for ties. Padding sorts last.
+template<int N>
+__global__ void hy4_history_sort(const float* scores, int* active, int pos, int groups) {
+  __shared__ float value[N];
+  __shared__ int index[N];
+  const int t = blockIdx.x, complete = (pos + t) / 4;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) {
+    value[i] = i < complete ? scores[t * groups + i] : -INFINITY;
+    index[i] = i;
+  }
+  __syncthreads();
+  for (int size = 2; size <= N; size *= 2) {
+    for (int stride = size / 2; stride; stride /= 2) {
+      for (int p = threadIdx.x; p < N / 2; p += blockDim.x) {
+        const int i = p + (p & -stride), j = i + stride;
+        const float a = value[i], b = value[j];
+        const int x = index[i], y = index[j];
+        if ((a < b || (a == b && x > y)) != bool(i & size)) {
+          value[i] = b; value[j] = a; index[i] = y; index[j] = x;
+        }
+      }
+      __syncthreads();
+    }
+  }
+  for (int i = threadIdx.x; i < 511; i += blockDim.x) active[t * groups + i] = index[i];
+}
+
+extern "C" int hipengine_hy4_history(const float4* query, const float* weights, const float4* pools,
+                                     float* scores, int* active, int pos, int count, hipStream_t stream) {
+  if (pos < 0 || count < 1 || count > 16384 || pos > 16384 - count || pos + count <= 2048)
+    return hipErrorInvalidValue;
+  const int groups = (pos + count - 1) / 4;
+  hy4_history_scores<<<dim3((groups + 7) / 8, count), 256, 0, stream>>>(query, weights, pools, scores, pos, groups);
+  auto status = hipGetLastError();
+  if (status != hipSuccess) return status;
+  if (groups <= 512) hy4_history_sort<512><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+  else if (groups <= 1024) hy4_history_sort<1024><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+  else if (groups <= 2048) hy4_history_sort<2048><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+  else hy4_history_sort<4096><<<count, 256, 0, stream>>>(scores, active, pos, groups);
+  return hipGetLastError();
+}
+
+__global__ void hy4_mask_history(float* scores, const int* active, int pos, int count) {
+  __shared__ unsigned char keep[4096];
+  const int t = blockIdx.x % count, seq = pos + count, complete = (pos + t) / 4;
+  const int tid = threadIdx.x;
+  if (complete >= 512) {
+    for (int g = tid; g < complete; g += blockDim.x) keep[g] = 0;
+    __syncthreads();
+    for (int i = tid; i < 511; i += blockDim.x) keep[active[t * ((seq - 1) / 4) + i]] = 1;
+    __syncthreads();
+  }
+  for (int s = tid; s < seq; s += blockDim.x) {
+    if (s > pos + t || (complete >= 512 && s / 4 < complete && !keep[s / 4]))
+      scores[(int64_t)blockIdx.x * seq + s] = -INFINITY;
+  }
+}
+
+extern "C" int hipengine_hy4_mask_history(float* scores, const int* active, int pos, int count, int heads,
+                                          hipStream_t stream) {
+  if (pos < 0 || count < 1 || count > 16384 || pos > 16384 - count || heads <= 0 || heads > 65535)
+    return hipErrorInvalidValue;
+  hy4_mask_history<<<heads * count, 256, 0, stream>>>(scores, active, pos, count);
+  return hipGetLastError();
+}
+
+__global__ void hy4_gather_history(const float4* keys, const int* active, float4* compact, int pos) {
+  const int s = blockIdx.x;
+  const int g = s < 2044 ? active[s / 4] : pos / 4;
+  const int src = g * 4 + (s & 3);
+  for (int d = threadIdx.x; d < 144; d += blockDim.x) compact[s * 144 + d] = keys[src * 144 + d];
+}
+
+extern "C" int hipengine_hy4_gather_history(const float4* keys, const int* active, float4* compact, int pos,
+                                            hipStream_t stream) {
+  if (pos < 2048 || pos >= 16384) return hipErrorInvalidValue;
+  hy4_gather_history<<<2045 + (pos & 3), 128, 0, stream>>>(keys, active, compact, pos);
+  return hipGetLastError();
+}
+
 // Masked sink softmax in place over scores [heads, tokens, seq], one block per
 // (head, token) row. The absolute position of cache row s is s, or
 // pos_last - ((pos_last - s) mod ring_rows) once the ring has wrapped.

@@ -5,9 +5,8 @@ contract, ``position`` and ``history`` bookkeeping) but keeps every activation i
 device memory. The host supplies token IDs and Engram rows and reads back the
 final logits, so a decode step queues the whole forward and synchronizes once.
 
-The session covers the dense attention range: every position below
-``index_top_k`` on the indexed layers. Longer requests use ``Hy4Session``,
-which implements the sparse selection.
+The device indexer ranks completed groups and retains the current tail.
+Requests beyond the supported sort width use ``Hy4Session``.
 """
 from __future__ import annotations
 
@@ -31,6 +30,8 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
     hy4_hc_gate,
     hy4_indexer_pool,
     hy4_indexer_project,
+    hy4_sparse_gather,
+    hy4_sparse_history,
     hy4_rms_residual,
     hy4_rms_rows,
     hy4_router_topk,
@@ -63,7 +64,7 @@ _LAYER_CONSTANTS = (
     "ffn_gate_inp.weight",
     "engram_lookup_norm.weight", "engram_kv_b.weight", "engram_gate.weight", "engram_pre_gamma.weight",
     "engram_hc_scale.weight",
-    "indexer.k_norm.weight", "indexer_compressor_value.weight", "indexer_compressor_gate.weight",
+    "indexer.k_norm.weight", "indexer.proj.weight", "indexer_compressor_value.weight", "indexer_compressor_gate.weight",
     "indexer_compressor_ape.weight", "indexer_compressor_norm.weight",
 )
 _ROOT_CONSTANTS = ("output_hc_fn.weight", "output_hc_scale.weight", "output_hc_base.weight",
@@ -71,8 +72,14 @@ _ROOT_CONSTANTS = ("output_hc_fn.weight", "output_hc_scale.weight", "output_hc_b
 
 
 def sparse_limit(cfg) -> int:
-    """Highest position count the dense (non-sparse) attention range covers."""
-    return cfg.index_top_k if any(cfg.indexed) else cfg.context
+    """Device capacity: at most 4,096 groups in the shared-memory sort."""
+    if not any(cfg.indexed):
+        return cfg.context
+    if (cfg.index_top_k == 2048 and cfg.pool == 4 and cfg.index_key == 128 and cfg.index_heads == 16
+            and cfg.kv_rank == 512 and cfg.rope == 64 and cfg.window <= 2048
+            and all(a != b for a, b in zip(cfg.indexed, cfg.sliding, strict=True))):
+        return min(cfg.context, 16384)
+    return cfg.index_top_k
 
 
 def missing_capability(weights, cfg) -> str | None:
@@ -194,7 +201,10 @@ class Hy4DeviceSession:
         wide = max(c.dense_ff, c.expert_ff * c.shared, c.latent)
         indexed = sum(c.indexed)
         self._engram_width = c.engram.columns * c.engram.width
-        self._key_rows = [min(c.window, self.capacity) if sliding else self.capacity for sliding in c.sliding]
+        # A chunk writes all its keys before attention. Preserve the previous
+        # window for its first query even after the last key has been written.
+        ring = min(self.capacity, c.window + rows - 1) if self._prompt_length > c.window else min(c.window, self.capacity)
+        self._key_rows = [ring if sliding else self.capacity for sliding in c.sliding]
         float_bytes = {
             "x": rows * hc * hidden, "y": rows * hidden, "post": rows * hc,
             "q_a": rows * c.q_rank, "kv": rows * self._rank, "gate": rows * heads * c.value,
@@ -218,6 +228,13 @@ class Hy4DeviceSession:
         other_bytes = {
             "ids": routes * 8, "pairs": routes * 12, "eng_token": rows * 4, "tokens": rows * 4,
         }
+        if indexed and self.capacity > c.index_top_k:
+            groups = self.capacity // c.pool
+            float_bytes.update(idx_prefix=rows * c.index_heads * (c.index_key - c.rope),
+                               idx_raw=rows * c.index_heads * c.index_key, idx_query=rows * c.index_heads * c.index_key,
+                               idx_weights=rows * c.index_heads, idx_scores=rows * groups,
+                               compact=c.index_top_k * self._rank)
+            other_bytes['idx_selected'] = rows * groups * 4
         if getattr(self.w, '_half_scores', None) is not None and rows > 1:
             other_bytes['score_scratch'] = 2 * (rows * heads + self.capacity) * self._rank
         self._expert_rows_max = 0
@@ -595,21 +612,24 @@ class Hy4DeviceSession:
                        runtime=self.runtime)
         hy4_build_query(buf["q_nope"], buf["q"], cos, sin, buf["query"], count, heads, c.qk, c.rope, c.kv_rank,
                         pos0, runtime=self.runtime)
-        if c.indexed[i]:
-            self._indexer(i, count, pos0, cos, sin)
+        active = self._indexer(i, count, pos0, cos, sin) if c.indexed[i] else None
         pos_last = pos0 + count - 1
         seq = min(pos_last + 1, self._key_rows[i]) if sliding else pos_last + 1
         window = c.window if sliding else 0
         ring_rows = self._key_rows[i] if sliding else 0
         scale = float(np.float32(1 / np.sqrt(c.qk)))
-        if count == 1:
-            # One fused kernel replaces the two batched GEMVs and the softmax.
-            hy4_decode_attention(buf["query"], self._keys[i], self._c(i, "attn_sinks.weight"), buf["v"], heads, seq,
+        if count == 1 and (active or seq <= 2048):
+            keys = self._keys[i]
+            if active:
+                hy4_sparse_gather(keys, active, buf['compact'], pos0, runtime=self.runtime)
+                keys = buf['compact']
+                seq = c.index_top_k - c.pool + pos0 % c.pool + 1
+            hy4_decode_attention(buf["query"], keys, self._c(i, "attn_sinks.weight"), buf["v"], heads, seq,
                                  pos0, window, ring_rows, c.kv_rank, self._rank, scale, runtime=self.runtime)
         else:
             strided_attention(self._blas, buf["query"], self._keys[i], buf["scores"], buf["v"],
                               self._c(i, "attn_sinks.weight"), count, heads, self._rank, c.kv_rank, seq, pos0,
-                              window, ring_rows, scale, runtime=self.runtime, value_product=w._value_product,
+                              window, ring_rows, scale, runtime=self.runtime, value_product=w._value_product, active=active,
                               score_product=getattr(w, '_half_scores', None), score_scratch=buf.get('score_scratch'))
         self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
         hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
@@ -637,6 +657,22 @@ class Hy4DeviceSession:
         hy4_indexer_pool(buf["idx_v"], buf["idx_g"], slots, pools, self._c(i, "indexer_compressor_ape.weight"),
                          self._c(i, "indexer_compressor_norm.weight"), cos, sin, count, width, c.pool, c.rope,
                          pos0, eps=c.eps, runtime=self.runtime)
+        if pos0 + count <= c.index_top_k:
+            return None
+        self._dense(f'blk.{i}.indexer.attn_q_b.weight', buf['q_a'], buf['idx_raw'], count)
+        hy4_copy_rows(buf['idx_raw'], width, buf['idx_prefix'], width - c.rope, count * c.index_heads,
+                      width - c.rope, runtime=self.runtime)
+        hy4_build_query(buf['idx_prefix'], buf['idx_raw'], cos, sin, buf['idx_query'], count, c.index_heads,
+                        width, c.rope, width - c.rope, pos0, runtime=self.runtime)
+        projection = self._c(i, 'indexer.proj.weight')
+        if count <= 32:
+            hy4_f32_gemv(buf['y'], projection, buf['idx_weights'], count, c.hidden, c.index_heads, runtime=self.runtime)
+        else:
+            self._blas.sgemm_rowmajor_nt(buf['y'], projection, buf['idx_weights'], rows=count,
+                                         in_features=c.hidden, out_features=c.index_heads)
+        hy4_sparse_history(buf['idx_query'], buf['idx_weights'], pools, buf['idx_scores'], buf['idx_selected'],
+                           pos0, count, runtime=self.runtime)
+        return buf['idx_selected']
 
     def _stage_routes(self, qtype, n, ids):
         """Upload the prefill route map; paired routes share one weight pass when possible."""

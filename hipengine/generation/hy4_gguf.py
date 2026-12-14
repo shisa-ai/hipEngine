@@ -167,8 +167,8 @@ class Hy4GGUFGenerator:
     def _make_session(self, needed, prompt_length):
         """The device-resident forward when it covers the request, else the host session.
 
-        The device session keeps every activation on the GPU and covers the dense
-        attention range; requests that reach the sparse indexer use ``Hy4Session``.
+        The device session covers dense attention and supported sparse geometry.
+        Wider index histories use the host session.
         The choice depends only on the request shape and the registered kernels.
         """
         cfg = self.model.config

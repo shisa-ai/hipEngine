@@ -107,7 +107,19 @@ def test_device_session_covers_the_dense_range(monkeypatch):
     assert FakeSession.built[0].steps == 2  # the last sampled token is not evaluated
 
 
-def test_sparse_range_uses_the_host_session(monkeypatch):
+def test_sparse_device_capacity_tracks_supported_geometry():
+    from hipengine.runtime.hy4_device import sparse_limit
+
+    cfg = SimpleNamespace(context=65536, index_top_k=2048, pool=4, index_heads=16, index_key=128,
+                          kv_rank=512, rope=64, indexed=(True, False), sliding=(False, True), window=512)
+    assert sparse_limit(cfg) == 16384
+    cfg.context = 8704
+    assert sparse_limit(cfg) == 8704
+    cfg.pool = 2
+    assert sparse_limit(cfg) == 2048
+
+
+def test_beyond_device_capacity_uses_the_host_session(monkeypatch):
     g = generator(monkeypatch)
     g.generate_detailed(request(tokens=2, max_tokens=3))
     g.generate_detailed(request(tokens=7, max_tokens=2))  # 8 positions: still dense

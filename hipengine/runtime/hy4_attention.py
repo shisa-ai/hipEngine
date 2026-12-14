@@ -19,7 +19,7 @@ import numpy as np
 from hipengine.core.hip import MemcpyKind, get_hip_runtime
 from hipengine.core.rocblas import get_rocblas
 from hipengine.kernels.hip_gfx1151.attention.hy4_sink_softmax import hy4_sink_softmax
-from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_sink_softmax_rows
+from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_sink_softmax_rows, hy4_sparse_mask
 
 
 # Pinned staging buffers are shared process-wide and never unregistered:
@@ -63,7 +63,7 @@ def _score_rectangles(tokens, seq, pos0, ring_rows):
 
 def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, head_dim, kv_rank,
                       seq, pos0, window, ring_rows, scale, *, runtime=None, library=None, value_product=None,
-                      score_product=None, score_scratch=None):
+                      score_product=None, score_scratch=None, active=None):
     """Score, normalize and aggregate one chunk with every operand on the device.
 
     query is token-major [tokens, heads, head_dim]; the rocBLAS leading
@@ -86,6 +86,8 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
             score_product = full_scores
         score_product(blas, query, keys, scores, tokens, heads, head_dim, seq,
                       _score_rectangles(tokens, seq, pos0, ring_rows), score_scratch, runtime)
+    if active is not None:
+        hy4_sparse_mask(scores, active, pos0, tokens, heads, runtime=runtime)
     hy4_sink_softmax_rows(scores, sinks, tokens, heads, seq, pos0, window, ring_rows, scale,
                           runtime=runtime, library=library)
     if tokens == 1:
