@@ -172,7 +172,7 @@ class Inkling2ReferenceGenerator:
                 draft = drafter.session(capacity)
             output = yield from self._iterate_row_with_session(request, row, ids, session, draft,
                                                                image_start=image_start, features=features, drafter=drafter)
-            return self._decorate_output(output)
+            return self._decorate_output(output, session)
         finally:
             try:
                 close = getattr(draft, "close", None)
@@ -183,7 +183,7 @@ class Inkling2ReferenceGenerator:
                 if callable(close):
                     close()
 
-    def _decorate_output(self, output):
+    def _decorate_output(self, output, session=None):
         return output
 
     def _iterate_row_with_session(self, request, row, ids, session, draft, *, image_start, features, drafter):
@@ -290,6 +290,8 @@ class Inkling2ReferenceGenerator:
                     break
                 remaining = request.max_tokens - i - 1
                 if remaining:
+                    if not i and draft is None and hasattr(self, 'prepare_decode'):
+                        self.prepare_decode(session, request.kv_storage)
                     if draft is not None and not candidates:
                         depth = min(remaining, drafter.cfg["block_size"] - 1)
                         candidates.extend(draft.propose(token, depth))

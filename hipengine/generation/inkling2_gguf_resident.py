@@ -131,6 +131,9 @@ class Inkling2ResidentRunner:
             if row.computed != len(row.prompt) or row.session is None:
                 raise RuntimeError(f"Inkling 2 request {rid} is not prefilled")
         stepped = [row for row in rows if row.generated]
+        for row in stepped:
+            if len(row.generated) == 1:
+                self.generator.prepare_decode(row.session, row.request.kv_storage)
         greedy = getattr(self.generator.model, 'decode_greedy', None)
         if (len(stepped) == 1 and greedy is not None
                 and plan_sampler(stepped[0].request).mode is SamplingMode.GREEDY_FAST
@@ -176,7 +179,7 @@ class Inkling2ResidentRunner:
     def _output(self, row, finish):
         return self.generator._decorate_output(GenerationOutput(
             self.generator.detokenize(row.generated), generated_token_ids=tuple(row.generated),
-            prompt_tokens=len(row.prompt), finish_details=finish))
+            prompt_tokens=len(row.prompt), finish_details=finish), row.session)
 
     def compact_batch(self, moves):
         # Session ownership uses request IDs, never scheduler slot indices.

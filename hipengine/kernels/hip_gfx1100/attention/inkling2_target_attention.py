@@ -213,18 +213,35 @@ def _build_decode_values(target_arch):
 
 
 @lru_cache(maxsize=2)
-def _build_flash(target_arch):
+def _flash_library(target_arch):
     path = Path(__file__).with_name('inkling2_flash_decode.hip')
-    lib = build_hip(sources=[path], family='inkling2_flash_decode', profile='decode', target_arch=target_arch,
-                    output_name='inkling2_flash_decode.so')
-    fn = lib.hipengine_inkling2_flash_decode
-    fn.argtypes = [ctypes.c_void_p] * 14 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+    return build_hip(sources=[path], family='inkling2_flash_decode', profile='decode', target_arch=target_arch,
+                     output_name='inkling2_flash_decode.so')
+
+
+def launch_pack_prefix(k, v, elements, *, scratch, target_arch=None):
+    """Pack dense immutable prompt rows on stream zero before graph capture."""
+    if not k or not v or not scratch or (k | v | scratch) % 16 or not 0 < elements < 2**31 or elements % 4:
+        raise ValueError('Invalid Inkling prefix buffers or length')
+    fn = _flash_library(target_arch).hipengine_inkling2_pack_prefix
+    fn.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    status = fn(k, v, scratch, elements // 4, 0)
+    if status != HIP_SUCCESS:
+        raise HipError(status, 'Inkling prefix packing failed')
+
+
+@lru_cache(maxsize=2)
+def _build_flash(target_arch):
+    fn = _flash_library(target_arch).hipengine_inkling2_flash_decode
+    fn.argtypes = [ctypes.c_void_p] * 14 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
     fn.restype = ctypes.c_int
     return fn
 
 
 def launch_decode_table_flash(q, k, v, rel, sink, out, spans, nq, nk, dim, extent, block_k, block_v, rows,
-                              *, gain, table, rel_width, partial, prepare_kv=None, stream=None, target_arch=None):
+                              *, gain, table, rel_width, partial, prepare_kv=None, stream=None, target_arch=None,
+                              packed_rows=0):
     """Fuse lag-table scores and values, emitting 130 FP32 partials per head and 64 slots."""
     if (rows != 1 or dim != 128 or rel_width != 16 or nk <= 0 or nq <= 0 or nq % nk or extent <= 0
             or not all((q, k, v, rel, sink, out, gain, table, partial)) or (q | k) % 16):
@@ -236,7 +253,7 @@ def launch_decode_table_flash(q, k, v, rel, sink, out, spans, nq, nk, dim, exten
     else:
         prepare_kv(k, v, spans, stream=resolved)
     status = _build_flash(target_arch)(q, k, v, rel, sink, gain, table, *pointers, out, partial, nq, nk,
-                                       spans.max_live_count, extent, rel_width, resolved)
+                                       spans.max_live_count, extent, rel_width, packed_rows, resolved)
     if status != HIP_SUCCESS:
         raise HipError(status, 'Inkling flash decode failed')
 
@@ -283,6 +300,7 @@ def launch_decode_table_attention(q, k, v, rel, sink, out, spans, nq, nk, dim, e
 for _backend in ("hip_gfx1100", "hip_gfx1151"):
     register(KernelKey(_backend, "inkling2_target_attention", "inkling2_mixed", "decode_table_sigmoid"),
              launch_decode_table_attention)
+    register(KernelKey(_backend, 'inkling2_target_kv_write', 'inkling2_mixed', 'pack_prefix'), launch_pack_prefix)
     register(KernelKey(_backend, 'inkling2_target_attention', 'inkling2_mixed', 'decode_table_flash'),
              launch_decode_table_flash)
     register(KernelKey(_backend, 'inkling2_target_attention', 'inkling2_mixed', 'decode_table_chunked'),

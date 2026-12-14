@@ -366,6 +366,8 @@ def _force_session(generator: Any, prompt: Sequence[int], gold: Sequence[int]) -
             else:
                 scores = session.prefill_block(block, logits=final)
         trajectory.add(scores, gold[0])
+        if len(gold) > 1 and hasattr(generator, 'prepare_decode'):
+            generator.prepare_decode(session)
         for previous, target in zip(gold[:-1], gold[1:]):
             trajectory.add(session.step(previous), target)
     return trajectory

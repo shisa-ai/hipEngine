@@ -24,6 +24,51 @@ def _device():
     return get_hip_runtime(), hip_target_arch_for_backend(backend)
 
 
+def test_packed_prefix_and_fp32_tail_match_rounded_full_cache():
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.kernels.hip_gfx1100.attention import inkling2_target_attention as attn
+
+    rt, arch = _device()
+    capacity, prefix = 8263, 8192
+    rng = np.random.default_rng(156)
+    with closing(Inkling2DeviceAttention(runtime=rt, geometry=[(capacity, 3, 1, 128, 64)], launch=None,
+                                          write=None)) as owner:
+        def upload(x):
+            ptr = owner._allocate(x.nbytes)
+            owner._upload(ptr, x, x.dtype)
+            return ptr
+
+        def rand(*shape):
+            return rng.standard_normal(shape, dtype=np.float32)
+
+        k, v, spans = owner._make_bank(capacity, 1, 128)
+        keys, values = rand(capacity, 128), rand(capacity, 128)
+        for ptr, x in ((k, keys), (v, values)):
+            owner._upload(ptr, x, np.float32)
+            x[:prefix] = x[:prefix].astype(np.float16)
+        attn.launch_pack_prefix(k, v, prefix * 128, scratch=owner._allocate(prefix * 128 * 2), target_arch=arch)
+        row = capacity - 1
+        owner._upload(spans.token_positions.ptr, np.arange(capacity), np.int32)
+        owner._upload(spans.live_counts.ptr, [capacity, row], np.int32)
+        mask = np.arange(capacity) % 7 == 0
+        mask[-1] = False
+        owner._upload(spans.evict_mask.ptr, mask, np.uint8)
+        q = rand(3, 128)
+        out = np.empty_like(q)
+        dst = owner._allocate(out.nbytes)
+        zeros = upload(np.zeros(64 * 16, np.float32))
+        keys[-1], values[-1] = rand(128), rand(128)
+        attn.launch_decode_table_flash(upload(q), k, v, zeros, zeros, dst, spans, 3, 1, 128, 64,
+                                       upload(keys[-1]), upload(values[-1]), 1, gain=zeros, table=zeros,
+                                       rel_width=16, partial=owner._allocate(3 * 130 * 130 * 4),
+                                       packed_rows=prefix, target_arch=arch)
+        rt.memcpy(out.ctypes.data, dst, out.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        scores = q.astype(float) @ keys[~mask].T / np.sqrt(128)
+        weights = np.exp(scores)
+        expected = 0.5 * (weights @ values[~mask]) / (weights.sum(axis=1, keepdims=True) + 1)
+        np.testing.assert_allclose(out, expected, atol=2e-6, rtol=1e-5)
+
+
 @pytest.mark.parametrize("capacity,nq,nk,dim,extent,rel_width", [
     (7, 4, 2, 67, 15, 5), (33, 24, 8, 128, 33, 16), (64, 3, 3, 128, 32, 1), (5, 6, 2, 16, 9, 32),
     (130, 8, 4, 96, 64, 7), (519, 4, 2, 67, 39, 7), (521, 6, 2, 128, 57, 16),

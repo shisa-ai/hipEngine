@@ -1,16 +1,35 @@
 #include <hip/hip_runtime.h>
 
 namespace {
+using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+using Pack = float __attribute__((ext_vector_type(4)));
+
+__global__ void pack_prefix(const Pack* src, Half4* dst, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) dst[i] = __builtin_convertvector(src[i], Half4);
+}
+
+__device__ float4 load_key(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ float4 load_key(const _Float16* p) {
+    Half4 x = *reinterpret_cast<const Half4*>(p);
+    return make_float4(x[0], x[1], x[2], x[3]);
+}
+__device__ Pack load_value(const float* p) { return *reinterpret_cast<const Pack*>(p); }
+__device__ Pack load_value(const _Float16* p) {
+    return __builtin_convertvector(*reinterpret_cast<const Half4*>(p), Pack);
+}
+
 __device__ float dot4(float4 a, float4 b) { return (a.x * b.x + a.z * b.z) + (a.y * b.y + a.w * b.w); }
 
 // Each block reads a 64-slot tile once for HEADS adjacent queries of one KV head.
 // The grouped path divides the value reduction among four waves.
-template<bool HeadsFirst, int HEADS = 1>
-__global__ void lag_partial(const float* q, const float* k, const float* v, const float* rel, const float* table,
+template<bool HeadsFirst, int HEADS = 1, typename KV = float>
+__global__ void lag_partial(const float* q, const KV* k, const KV* v, const float* rel, const float* table,
                             const int* slots, const int* live, const int* pos, const unsigned char* mask,
-                            const int* row, float* tmp, int group, int nk, int extent, int splits, int cap) {
+                            const int* row, float* tmp, int group, int nk, int extent, int splits, int cap,
+                            int first = 0) {
     const int h = (HeadsFirst ? blockIdx.x : blockIdx.y) * HEADS;
-    const int split = HeadsFirst ? blockIdx.y : blockIdx.x;
+    const int split = first + (HeadsFirst ? blockIdx.y : blockIdx.x);
     int t = threadIdx.x, lane = t % 16, kh = h / group, base = split * 64;
     __shared__ float score[HEADS][64], weight[HEADS][64], reduce[HEADS][2];
     __shared__ int offset[64];
@@ -34,8 +53,8 @@ __global__ void lag_partial(const float* q, const float* k, const float* v, cons
         if (slot < *live && !mask[slot] && pos[slot] <= *row && pos[slot] > *row - cap) {
             int lag = *row - pos[slot];
             off = (slots[slot] * nk + kh) * 128;
-            const float4* key = (const float4*)(k + off);
-            const float4 ka = key[lane], kb = key[lane + 16];
+            const KV* key = k + off + 4 * lane;
+            const float4 ka = load_key(key), kb = load_key(key + 64);
             const float coeff = lag < extent ? table[lag * 16 + lane] : 0.f;
 #pragma unroll
             for (int a = 0; a < HEADS; ++a) {
@@ -79,7 +98,6 @@ __global__ void lag_partial(const float* q, const float* k, const float* v, cons
     __syncthreads();
     if constexpr (HEADS == 3) {
         // Each wave owns 16 keys and four channels per lane.
-        using Pack = float __attribute__((ext_vector_type(4)));
         __shared__ float parts[HEADS][4][128];
         const int wave = t / 32, column = (t % 32) * 4;
         Pack acc[HEADS] = {};
@@ -87,7 +105,7 @@ __global__ void lag_partial(const float* q, const float* k, const float* v, cons
         for (int i = wave; i < 64; i += 4) {
             const int off = offset[i];
             if (off < 0) continue;
-            const Pack values = *reinterpret_cast<const Pack*>(v + off + column);
+            const Pack values = load_value(v + off + column);
 #pragma unroll
             for (int a = 0; a < HEADS; ++a) {
 #pragma unroll
@@ -165,10 +183,22 @@ __global__ void lag_merge(const float* tmp, const float* sink, const float* gate
 }
 } // namespace
 
+// Use a disjoint temporary: parallel in-place conversion races unread source rows.
+extern "C" int hipengine_inkling2_pack_prefix(float* k, float* v, Half4* scratch, int count, hipStream_t stream) {
+    if (!k || !v || !scratch || count <= 0) return hipErrorInvalidValue;
+    for (auto ptr : {k, v}) {
+        pack_prefix<<<1 + (count - 1) / 256, 256, 0, stream>>>(reinterpret_cast<Pack*>(ptr), scratch, count);
+        if (auto err = hipGetLastError()) return err;
+        if (auto err = hipMemcpyAsync(ptr, scratch, size_t(count) * sizeof(Half4), hipMemcpyDeviceToDevice, stream))
+            return err;
+    }
+    return hipSuccess;
+}
+
 extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, const float* v, const float* r, const float* s,
                      const float* g, const float* table, const int* slots, const int* live, const int* pos,
                      const unsigned char* mask, const int* row, float* out, float* tmp, int h, int nk, int cap,
-                     int extent, int width, hipStream_t stream) {
+                     int extent, int width, int packed_rows, hipStream_t stream) {
     if (!q || !k || !v || !r || !s || !g || !table || !slots || !live || !pos || !mask || !row || !out ||
         !tmp || width != 16 || h <= 0 || nk <= 0 || h % nk || cap <= 0 || extent <= 0 ||
         (uintptr_t(q) | uintptr_t(k)) % 16 || int64_t(cap) * nk > INT32_MAX / 128)
@@ -176,10 +206,20 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
     int splits = 1 + (cap - 1) / 64;
     // Share long-bank loads within a block for 3:1 groups, across blocks otherwise.
     // Keep the short-window schedule and respect the grid's Y dimension limit.
-    if (cap > 1024 && splits <= 65535 && h / nk == 3 && uintptr_t(v) % 16 == 0)
-        lag_partial<true, 3><<<dim3(nk, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
-                                                                  row, tmp, 3, nk, extent, splits, cap);
-    else if (cap > 1024 && splits <= 65535)
+    const bool grouped = cap > 1024 && splits <= 65535 && h / nk == 3 && uintptr_t(v) % 16 == 0;
+    if (packed_rows && (!grouped || packed_rows < 0 || packed_rows >= cap || packed_rows % 64))
+        return hipErrorInvalidValue;
+    if (grouped) {
+        const int prefix = packed_rows / 64;
+        if (prefix) {
+            lag_partial<true, 3><<<dim3(nk, prefix), 128, 0, stream>>>(
+                q, reinterpret_cast<const _Float16*>(k), reinterpret_cast<const _Float16*>(v),
+                r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap);
+            if (auto err = hipGetLastError()) return err;
+        }
+        lag_partial<true, 3><<<dim3(nk, splits - prefix), 128, 0, stream>>>(
+            q, k, v, r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap, prefix);
+    } else if (cap > 1024 && splits <= 65535)
         lag_partial<true><<<dim3(h, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
                                                                row, tmp, h / nk, nk, extent, splits, cap);
     else

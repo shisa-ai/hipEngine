@@ -298,7 +298,7 @@ def environment():
     }
 
 
-def provenance(model, args):
+def provenance(model, args, *, kv_dtype='fp32'):
     """Canonical artifact provenance, with the repo and model identity other harnesses record.
 
     The compiler version is read from ``HIPENGINE_COMPILER_VERSION_FILE`` when that file
@@ -315,7 +315,7 @@ def provenance(model, args):
         configured_backend=args.backend,
         model_path=model,
         quant=args.quant,
-        kv_dtype="fp32",
+        kv_dtype=kv_dtype,
         command=[sys.argv[0], *sys.argv[1:]],
         environment={name: value for name, value in sorted(os.environ.items())
                      if name.startswith("HIPENGINE_")},
@@ -388,7 +388,8 @@ def main(argv=None) -> int:
             "warmup": args.warmup,
             "timing_protocol": PROTOCOL,
             "environment": environment(),
-            "provenance": provenance(model, args),
+            "provenance": provenance(model, args, kv_dtype=','.join(sorted({
+                (row['diagnostics'] or {}).get('kv_storage', 'fp32') for row in depths}))),
             "depths": depths,
             "first_output_ids": first_output_ids,
             "repetitions": repetitions,

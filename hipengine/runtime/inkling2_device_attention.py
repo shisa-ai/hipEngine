@@ -24,7 +24,7 @@ _VALUE_CHUNK = 64
 class Inkling2DeviceAttention:
     def __init__(self, *, runtime, launch, write, geometry, split=None, split_chunked=None, block=None,
                  block_sigmoid=None, device=None, block_table=None, decode_table=None, decode_chunked=None,
-                 decode_flash=None):
+                 decode_flash=None, pack_prefix=None):
         self.rt, self.launch, self.write = runtime, launch, write
         self.split, self.split_chunked, self.block = split, split_chunked, block
         self.block_sigmoid = block_sigmoid
@@ -32,6 +32,8 @@ class Inkling2DeviceAttention:
         self.decode_table = decode_table
         self.decode_chunked = decode_chunked
         self.decode_flash = decode_flash
+        self.pack_prefix = pack_prefix
+        self.packed_rows = {}
         self.gain = 0
         self._block_scratch = None
         self.scores = self.value_partials = 0
@@ -101,6 +103,27 @@ class Inkling2DeviceAttention:
         if self.split_chunked is not None and any(cap >= _CHUNKED_MIN_LIVE for cap, *_ in self.geometry):
             self._reserve_value_partials()
 
+    def pack_prompt(self, position):
+        """Freeze complete flash tiles in dense, non-wrapping banks for decode only."""
+        if (self.pack_prefix is None or self.decode_flash is None or self.decode_chunked is None
+                or self.decode_table is None or position < 8192 or self.packed_rows):
+            return
+        rows = position // 64 * 64
+        sizes = {i: rows * nk * d for i, (cap, nq, nk, d, _) in enumerate(self.geometry)
+                 if position < cap <= 65535 * 64 and nq == 3 * nk and d == 128
+                 and cap * nk * d < 2**31 and self.positions.get(i) == position}
+        if not sizes:
+            return
+        scratch = malloc(max(sizes.values()) * 2, runtime=self.rt)
+        try:
+            for visit, elements in sizes.items():
+                k, v, _ = self.banks[visit]
+                self.pack_prefix(k, v, elements, scratch=scratch.ptr)
+                self.packed_rows[visit] = rows
+            self.rt.stream_synchronize(0)
+        finally:
+            free(scratch, runtime=self.rt)
+
     def _reserve_scores(self):
         if not self.scores:
             self.scores = self._allocate(4 * max(capacity * heads for capacity, heads, *_ in self.geometry))
@@ -144,6 +167,8 @@ class Inkling2DeviceAttention:
     def step(self, visit, position, q, key, value, bias, sink, *, undo=None, gain=None, projection=None, _resident=False):
         if self.closed or self._borrowed_output:
             raise RuntimeError("Inkling 2 attention state is closed or still has a borrowed output")
+        if visit in self.packed_rows:
+            raise ValueError('Packed Inkling prompt requires resident flash decode')
         if _resident and (undo is not None or projection is not None):
             raise ValueError("Inkling 2 resident attention requires a committed step without a projection consumer")
         if position != self.positions.get(visit, 0):
@@ -214,6 +239,8 @@ class Inkling2DeviceAttention:
             raise RuntimeError("Inkling 2 attention state is closed or still has a borrowed output")
         if position != self.positions.get(visit, 0):
             raise ValueError("Inkling 2 attention position must advance in order")
+        if visit in self.packed_rows:
+            raise ValueError('Packed Inkling prompt requires resident flash decode')
         cap, nq, nk, d, extent = self.geometry[visit]
         rows = len(q)
         expected = ((rows, nq, d), (rows, nk, d), (rows, nk, d), (rows, nq, extent), (rows, nq))
@@ -299,6 +326,10 @@ class Inkling2DeviceAttention:
             raise ValueError("invalid Inkling 2 attention block row count")
         if visit not in self.banks:
             self.banks[visit] = self._make_bank(cap, nk, d)
+        packed = self.packed_rows.get(visit, 0)
+        if packed and (undo is not None or rows != 1 or not packed <= position < cap
+                       or rel_width != 16 or query % 16):
+            raise ValueError('Packed Inkling prompt requires append-only flash decode')
         if undo is not None:
             if recording or rows > cap:
                 raise ValueError('Provisional resident attention needs distinct slots outside graph capture')
@@ -329,6 +360,8 @@ class Inkling2DeviceAttention:
                 scratch['partial'] = self.value_partials
                 if self.decode_flash is not None and d == 128 and rel_width == 16 and not (query | keys) % 16:
                     decode = self.decode_flash
+                    if packed:
+                        scratch['packed_rows'] = packed
             if decode is not self.decode_flash:
                 self._reserve_scores()
                 scratch.update(scores=self.scores, gain_out=self._gain_buffer())

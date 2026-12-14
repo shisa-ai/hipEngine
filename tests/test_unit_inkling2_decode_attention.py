@@ -1,5 +1,6 @@
 """CPU tests for the one-row Inkling 2 decode attention route (no GPU)."""
 
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -28,6 +29,25 @@ def _attention(block_table, decode_table, capacity=64):
     return Inkling2DeviceAttention(runtime=_Runtime(), launch=None, write=None,
                                    geometry=[(capacity, 4, 2, 8, 32), (capacity, 4, 2, 8, 32)],
                                    block_table=block_table, decode_table=decode_table)
+
+
+@pytest.mark.parametrize('position', [8191, 8192, 16451])
+def test_pack_only_complete_prompt_tiles_in_full_banks(position):
+    pack, flash = Mock(), Mock()
+    with ExitStack() as stack:
+        state = Inkling2DeviceAttention(runtime=_Runtime(), launch=None, write=None, decode_flash=flash,
+                                        decode_chunked=Mock(), decode_table=Mock(), pack_prefix=pack,
+                                        geometry=[(17000, 6, 2, 128, 128), (1024, 6, 2, 128, 128)])
+        stack.callback(state.close)
+        state.reserve_capacity()
+        state.positions.update({0: position, 1: position})
+        state.pack_prompt(position)
+        state.pack_prompt(position)
+        expected = position // 64 * 64 if position >= 8192 else 0
+        assert pack.call_count == int(bool(expected))
+        assert state.packed_rows == ({0: expected} if expected else {})
+        state.step_block_resident(0, position, 16, 2, 3, 4, 5, 6, 7, 8, 16, 1)
+        assert flash.call_args.kwargs.get('packed_rows', 0) == expected
 
 
 def test_one_resident_row_takes_the_decode_route_with_its_own_scratch():

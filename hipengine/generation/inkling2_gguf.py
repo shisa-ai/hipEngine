@@ -165,6 +165,10 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         decode_chunked = primitive('inkling2_target_attention', 'decode_table_chunked') if production else None
         decode_flash = primitive('inkling2_target_attention', 'decode_table_flash') if production else None
         write = primitive("inkling2_target_kv_write", "default")
+        pack = None
+        if production and m.sliding_window <= 8192 and all(
+                layer.tensors['attn_rel_clip.weight'].shape[1] == 16 for layer in m.layers):
+            pack = primitive('inkling2_target_kv_write', 'pack_prefix')
         conv = primitive("inkling2_short_conv", "default")
         conv_block = primitive("inkling2_short_conv", "block")
         conv_dynamic = primitive("inkling2_short_conv", "projected_dynamic")
@@ -191,7 +195,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
             model.attention_factory = lambda cap: Inkling2DeviceAttention(
                 runtime=runtime, launch=attn, split=split, split_chunked=split_chunked, block=block,
                 block_sigmoid=block_sigmoid, block_table=block_table, decode_table=decode_table, write=write,
-                decode_chunked=decode_chunked, decode_flash=decode_flash, geometry=[
+                decode_chunked=decode_chunked, decode_flash=decode_flash, pack_prefix=pack, geometry=[
                     (min(cap, m.sliding_window) if v.is_local else cap, *model.head_shape(v),
                      m.sliding_window if v.is_local else m.relative_extent) for v in visits
                 ])
@@ -222,9 +226,21 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
         return Inkling2ResidentRunner(self, capacity=4 if capacity is None else capacity)
 
     def _prepare_text_rows(self, request, *, speculative=False):
-        if request.kv_storage == "fp32":
-            request = replace(request, kv_storage="auto")
-        return super()._prepare_text_rows(request, speculative=speculative)
+        explicit = request.kv_storage == 'fp32'
+        prepared, rows = super()._prepare_text_rows(
+            replace(request, kv_storage='auto') if explicit else request, speculative=speculative)
+        return (replace(prepared, kv_storage='fp32') if explicit else prepared), rows
+
+    def prepare_decode(self, session, storage='auto'):
+        model = self.model
+        if (storage != 'auto' or not getattr(model, 'resident_decode', False) or not model.resident_block
+                or not model.decode_graph or session.attention.pack_prefix is None or session.position < 8192
+                or session._undo is not None
+                or getattr(self, 'request_kv_policy_hint', ('auto',))[0] != 'auto'):
+            return
+        # A one-row prompt tail may already have captured the uncompressed layout.
+        model.release_session(session)
+        session.attention.pack_prompt(session.position)
 
     def stream_detailed(self, request):
         request, rows = self._prepare_text_rows(request)
@@ -263,7 +279,7 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
                     published += text
                     yield GenerationStreamChunk(text=text)
 
-    def _decorate_output(self, out):
+    def _decorate_output(self, out, session=None):
         diagnostics = {} if out.telemetry is None else dict(out.telemetry.diagnostics)
         diagnostics.update(
             execution_path="inkling2_gguf_packed_hip", kv_storage="fp32",
@@ -271,6 +287,10 @@ class Inkling2GGUFGenerator(Inkling2ReferenceGenerator):
             expert_mix="ordered_device" if self.model.ffn_device_output else "ordered_host",
             expert_activation="split_device" if self.model.projection.supports_device_activation else "split_host",
         )
+        packed = getattr(getattr(session, 'attention', None), 'packed_rows', None)
+        if packed:
+            diagnostics.update(kv_storage='fp16_prefix_fp32_tail', packed_prompt_rows=max(packed.values()),
+                               packed_banks=len(packed))
         return replace(out, telemetry=GenerationTelemetry(
             decode_state=DecodeState(prompt_tokens=out.prompt_tokens, generated_tokens=len(out.generated_token_ids)),
             diagnostics=diagnostics,
@@ -395,7 +415,7 @@ def register_inkling2_gguf_profiles():
                 model=model, backend=backend, quant=quant, profile=profile,
                 plan=RuntimeProfilePlan(
                     selections=tuple(selection(profile, *row) for row in scopes),
-                    kv_policy="fp32",
+                    kv_policy='auto_fp16_prefix_fp32_tail' if profile == 'production' else 'fp32',
                     graph_policy="resident_single_token_whole_token_graph" if profile == "production" else "eager",
                     factory=partial(Inkling2GGUFGenerator, backend=backend, fast=profile == "fast",
                                     production=profile == "production"),
