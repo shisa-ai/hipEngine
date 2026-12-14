@@ -1,24 +1,23 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-12-04 UTC**
+Last updated: **2026-12-14 UTC**
 
 ## Inkling 2 Mini decode — Radeon Pro W7900
 
-Mainline `UD-Q4_K_M` on **epyc / Radeon Pro W7900** (`gfx1100`), default
-`production` profile, FP32 KV, one greedy stream, and 128 output tokens.
-The comparison alternated the unfused and fused builds in both orders, with
-five measured requests and one warmup per prompt length in each run.
+On `epyc` (`gfx1100`), hipEngine `cc13b310d` used production FP32 KV and llama.cpp HIP `e1d0e16` used FP16 KV. Both served the same mainline `UD-Q4_K_M` file.
 
-| Prompt tokens | Separate gate/up and SITU (tok/s) | Fused gate/up and SITU (tok/s) | Change |
+| Prompt tokens | hipEngine HTTP (tok/s) | llama.cpp HTTP (tok/s) | Median paired difference |
 | ---: | ---: | ---: | ---: |
-| 47 | 44.63 | 46.72 | +4.7% |
-| 575 | 38.24 | 39.92 | +4.4% |
-| 2,057 | 33.61 | 35.02 | +4.2% |
+| 47 | 54.66 | 50.33 | +8.55% |
+| 575 | 53.05 | 50.04 | +6.00% |
+| 2,057 | 51.65 | 49.05 | +5.29% |
+| 8,192 | 49.03 | 48.01 | +2.12% |
+| 16,384 | 46.06 | 46.77 | −1.33% |
+| 32,768 | 41.12 | 44.30 | −7.20% |
 
-Rates are means of the two run medians per build. The generated IDs match in all
-runs, and the production quality gate passes. The steady short-prompt trace
-shows 1,450 → 1,406 launches per decode step.
-[Commands, measurements, and correctness checks](results/2026-12-04-w7900-inkling2-mini-nvfp4-situ.json).
+One warmup, then four alternating pairs per depth. Median rates cover 127 intervals after first text, with 128 greedy outputs, no prefix reuse and no drafting. Each engine reproduced its own IDs. Only the 2,057 and 16,384 rows here matched across engines.
+[Commands, ranges and quality checks](results/2026-12-14-w7900-inkling2-long-context.json) ·
+[First text, total time and boundary cases](../docs/campaigns/INKLING2-LONG-CONTEXT.md#paired-http-results-on-epyc-2026-12-14).
 
 ## Hy4 Flash Q4_K_M — ZBook
 
@@ -61,23 +60,6 @@ output 12); see the [Q3_K bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin
 [Per-visit rates and matched cohorts](results/2026-11-28-gfx1151-qwen38-ud-same-build-scoreboard.json)
 · [Scoreboard at `7dffc1f3e`](results/2026-11-25-gfx1151-qwen38-ud-same-build-scoreboard.json)
 · [Earlier prefill experiments](HISTORY.md#qwen38-27b-ud-prefill-experiments-on-radeon-8060s).
-
-Removing the strict pin on the layer-0 Q3_K projection raised 4,096-token
-prefill from **443.06 to 463.61 input tok/s (+4.64% versus the faster
-control)** and 1,290-token budget-three prefill from **365.60 to 378.90 tok/s
-(+3.64%)**. Whole-request rates rose 3.63% and 2.35%. All 18 outputs at
-4,096 tokens matched; budget-three outputs changed at one near-tie at 1,290
-tokens and three at short length. The route passes the 512-token
-teacher-forced gate (mean KL 1.88e-4, 1169/1170 top-1).
-[Gate and bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin.json).
-
-Running the clustered gated delta-net recurrence on prefill chunks of at
-least 256 tokens raised 4,096-token prefill from **461.93 to 473.77 input
-tok/s (+2.51% versus the faster control)** and 1,290-token budget-three
-prefill from **377.54 to 385.76 tok/s (+2.16%)**. Whole-request rates rose
-1.94% and 1.51%. Short prompts keep the previous route and identical
-output; one 4,096-token output changed at a near tie.
-[Gate and bracket](results/2026-11-28-gfx1151-qwen38-ud-gdn-cluster8.json).
 
 ## Qwen3.8-27B UD-Q4_K_M plain decode — Radeon 8060S desktop
 
