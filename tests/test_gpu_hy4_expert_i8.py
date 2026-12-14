@@ -414,7 +414,8 @@ PROMPT = ("Planning a release: list the steps, name the risks for each step, and
 
 
 @pytest.mark.skipif(not MODEL.exists(), reason="set HIPENGINE_HY4_MODEL to the first Hy4 GGUF shard")
-def test_gpu_hy4_expert_i8_per_head_path_matches_the_scalar_kernel_across_layers():
+@pytest.mark.parametrize('profile', ['strict', 'production'])
+def test_gpu_hy4_expert_i8_per_head_path_matches_the_scalar_kernel_across_layers(profile):
     """Key and value projections alternate within a layer and their plans are cached after
     the first layer; every call must still stage with its own projection's offsets."""
     from hipengine import LLM
@@ -422,7 +423,8 @@ def test_gpu_hy4_expert_i8_per_head_path_matches_the_scalar_kernel_across_layers
     from hipengine.runtime.hy4_device import Hy4DeviceSession
 
     tokens = 48
-    llm = LLM(MODEL, backend="hip_gfx1151", max_sequence_length=64, max_active_requests=1)
+    llm = LLM(MODEL, backend="hip_gfx1151", max_sequence_length=64, max_active_requests=1,
+              execution_profile=profile)
     try:
         llm.prepare()
         generator = llm._get_text_generator()
@@ -439,6 +441,17 @@ def test_gpu_hy4_expert_i8_per_head_path_matches_the_scalar_kernel_across_layers
             runtime = self.runtime
             scratch = self._buf["eg"]  # idle outside the mixture section
             assert self._bytes["eg"] >= count * heads * n * 4
+            if profile == 'production':
+                # Independently quantize the token-major source, not the kernel's
+                # staged rows: stale column maps must still fail this comparison.
+                assert ptr in self.w._head_panels and self.w._head_panel_planes == 1
+                blocks = _download(src, (count, heads, k // 32, 32), np.float32, runtime)
+                scale = np.abs(blocks).max(axis=-1, keepdims=True) / np.float32(127)
+                inv = np.divide(1, scale, out=np.zeros_like(scale), where=scale != 0)
+                quantized = np.rint(blocks * inv).clip(-127, 127) * scale
+                assert self._bytes['eu'] >= quantized.nbytes
+                src = self._buf['eu']
+                runtime.memcpy(src, quantized.ctypes.data, quantized.nbytes, MemcpyKind.HOST_TO_DEVICE)
             self.w._head_fourrows(src, ptr, scratch, count, heads, k, n, runtime=runtime,
                                   library=self._library(self.w._device[original_name[0]][2]))
             runtime.stream_synchronize(0)
