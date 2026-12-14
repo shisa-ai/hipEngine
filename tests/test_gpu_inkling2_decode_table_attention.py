@@ -28,7 +28,7 @@ def _device():
     (7, 4, 2, 67, 15, 5), (33, 24, 8, 128, 33, 16), (64, 3, 3, 128, 32, 1), (5, 6, 2, 16, 9, 32),
     (130, 8, 4, 96, 64, 7), (519, 4, 2, 67, 39, 7), (521, 6, 2, 128, 57, 16),
     (1024, 6, 2, 128, 57, 16), (1025, 6, 2, 128, 57, 16),
-    (1217, 3, 1, 128, 113, 16), (1089, 4, 2, 128, 67, 16)])
+    (1217, 3, 1, 128, 113, 16), (1089, 4, 2, 128, 67, 16), (1107, 6, 2, 128, 29, 16)])
 def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq, nk, dim, extent, rel_width):
     runtime, arch = _device()
     from hipengine.core.hip import HipMemcpyKind
@@ -68,9 +68,13 @@ def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq
                                           offset(s, sink), offset(g, logits), out, t, rel_width, 1)
 
             for i in range(n):
-                # Mask alternate slots after wrap, then leave only the zero-valued sink.
-                if i in (n - 2, n - 1):
-                    mask = (np.arange(capacity) % 2 if i == n - 2 else np.ones(capacity)).astype(np.uint8)
+                # Rotate the visible slots after wrap. A skipped write must not
+                # make an old key visible when its slot reopens.
+                if i in (n - 2, n - 1) or (capacity == 1107 and n - 7 <= i < n - 3):
+                    if i < n - 3:
+                        mask = (np.arange(capacity) % 4 != i - (n - 7)).astype(np.uint8)
+                    else:
+                        mask = (np.arange(capacity) % 2 if i == n - 2 else np.ones(capacity)).astype(np.uint8)
                     for state in (control, decoded):
                         ptr = state.banks[0][2].evict_mask.ptr
                         runtime.memcpy(ptr, mask.ctypes.data, mask.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
@@ -80,7 +84,7 @@ def test_one_row_decode_from_the_lag_table_matches_the_block_kernel(capacity, nq
                 expected, actual = (np.empty((nq, dim), np.float32) for _ in range(2))
                 for out, host in zip(outs, (expected, actual), strict=True):
                     runtime.memcpy(host.ctypes.data, out.ptr, host.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
-                if dim == 128 and rel_width == 16 and i in (512, capacity, n - 3):
+                if dim == 128 and rel_width == 16 and i in (512, capacity, n - 8 if capacity == 1107 else n - 3):
                     # Independent float64 oracle before and after wrap. Map logical lags
                     # to their original token rows rather than copying the device ring.
                     start = max(0, i + 1 - capacity)

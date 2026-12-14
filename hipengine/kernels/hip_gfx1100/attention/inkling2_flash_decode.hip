@@ -8,7 +8,7 @@ __device__ float dot4(float4 a, float4 b) { return (a.x * b.x + a.z * b.z) + (a.
 template<bool HeadsFirst, int HEADS = 1>
 __global__ void lag_partial(const float* q, const float* k, const float* v, const float* rel, const float* table,
                             const int* slots, const int* live, const int* pos, const unsigned char* mask,
-                            const int* row, float* tmp, int group, int nk, int extent, int splits) {
+                            const int* row, float* tmp, int group, int nk, int extent, int splits, int cap) {
     const int h = (HeadsFirst ? blockIdx.x : blockIdx.y) * HEADS;
     const int split = HeadsFirst ? blockIdx.y : blockIdx.x;
     int t = threadIdx.x, lane = t % 16, kh = h / group, base = split * 64;
@@ -30,7 +30,8 @@ __global__ void lag_partial(const float* q, const float* k, const float* v, cons
 #pragma unroll
         for (int a = 0; a < HEADS; ++a) s[a] = -INFINITY;
         int off = -1;
-        if (slot < *live && !mask[slot] && pos[slot] <= *row) {
+        // Reopening a slot after an evicted write can expose a stale ring generation.
+        if (slot < *live && !mask[slot] && pos[slot] <= *row && pos[slot] > *row - cap) {
             int lag = *row - pos[slot];
             off = (slots[slot] * nk + kh) * 128;
             const float4* key = (const float4*)(k + off);
@@ -145,13 +146,13 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
     // Keep the short-window schedule and respect the grid's Y dimension limit.
     if (cap > 1024 && splits <= 65535 && h / nk == 3)
         lag_partial<true, 3><<<dim3(nk, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
-                                                                  row, tmp, 3, nk, extent, splits);
+                                                                  row, tmp, 3, nk, extent, splits, cap);
     else if (cap > 1024 && splits <= 65535)
         lag_partial<true><<<dim3(h, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
-                                                               row, tmp, h / nk, nk, extent, splits);
+                                                               row, tmp, h / nk, nk, extent, splits, cap);
     else
         lag_partial<false><<<dim3(splits, h), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
-                                                                row, tmp, h / nk, nk, extent, splits);
+                                                                row, tmp, h / nk, nk, extent, splits, cap);
     if (auto err = hipGetLastError())
         return err;
     lag_merge<<<h, 128, 0, stream>>>(tmp, s, g, out, splits);
