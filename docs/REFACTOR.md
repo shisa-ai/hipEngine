@@ -49,6 +49,20 @@ Validate with
 
 ## Outstanding work
 
+### R0531 — Qualify Hy4 decode arithmetic for production
+
+Owner: `hipengine/generation/hy4_gguf.py`.
+
+Scope: `register_hy4_profiles` and the decode variants in `hipengine/kernels/hip_gfx1151/hy4_expert_i8.hip`.
+
+The combined Q8 and Q4_K decode plan [failed the mixed Japanese/English likelihood check](../benchmarks/results/2026-12-15-gfx1151-hy4-decode-quality.json).
+Keep the production projections separate from the fast plan.
+
+Done when: the replacement passes
+`python scripts/quality_gate.py --model "$HIPENGINE_HY4_MODEL" --backend hip_gfx1151 --quant gguf_q4_k_m --reference strict --candidate fast --max-sequence-length 20480 --repeats 3`
+and the task and ownership checks in [§4.2](EXECUTION-PROFILES.md#42-model-quality-gate-at-promotion-not-per-iteration).
+Keep the strict projections available as the reference.
+
 ### R0529 — Stage Hy4 prefill expert routes on the device
 
 Owner: `hipengine/runtime/hy4_device.py`.

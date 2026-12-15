@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Decode promotion | Combine Q8 and Q4_K signed activation projections | ΔNLL +0.003295 overall, +0.022102 mixed Japanese/English; retrieval 16/16 | fail (category limit +0.020) | withheld | [gate](results/2026-12-15-gfx1151-hy4-decode-quality.json) |
 | 2026-12-14 | Hy4 Flash Q4_K_M / 8060S | Routed Q4_K decode | Fuse gate/up projections and SwiGLU in `fast` | p512, 33 outputs: 15.646 → 15.960 tok/s; prefill 260.86 → 260.94 | pass (exact activation and output IDs) | kept | [comparison](../worklog/entries/20261214T231205.378701Z-lhl-hy4-fused-routes-46955a.md) |
 | 2026-12-14 | Hy4 Flash Q4_K_M / 8060S | Decode attention | Parallel exponentials and fully visible key specialization | 33 outputs: p512 15.48 → 15.60 tok/s; p2048 14.60 → 14.87 | pass (bit-exact, sparse boundary) | kept | [comparison](../worklog/entries/20261214T225950.230370Z-lhl-hy4-attention-51d524.md) |
 | 2026-12-14 | Hy4 Flash Q4_K_M / 8060S | Dense Q8 decode | Share activation conversion and grid across projection pairs | p512, 33 outputs: 15.32 → 15.48 tok/s; prefill 261.70 → 261.63 | pass (exact projection and output IDs) | kept | [comparison](../worklog/entries/20261214T225048.447253Z-lhl-hy4-pair-34d39c.md) |
