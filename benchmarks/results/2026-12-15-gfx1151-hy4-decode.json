@@ -1,0 +1,2607 @@
+{
+  "kind": "hy4_ar_decode_comparison",
+  "performance_claim": false,
+  "host": "zbook",
+  "kernel": "7.3.0-5-cachyos",
+  "hipcc": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/lib/python3.13/site-packages/_rocm_sdk_devel/lib/llvm/bin",
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "quant": "gguf_q4_k_m",
+  "kv": "fp32",
+  "concurrency": 1,
+  "warmup": "same shape once per case per arm",
+  "prompt_fixture_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+  "model_shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "gpu": "Radeon 8060S gfx1151",
+  "rocm_sdk": "10.0.0",
+  "revision": "3efaefa028e3d0121121515bdc75c3c6978811a2",
+  "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+  "profile": "production",
+  "manifest_sha256": "b9ad011b1e36268edcb68844a5ade4ce93d22c34a1ef363ab45969ff0c6f37a5",
+  "llama_cpp": "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+  "method": "One same-shape warmup, three greedy requests per prompt. First token belongs to prefill. Median per case, geometric mean across cases. Timings in tokens/s. Windows are medians by transition index. Output digests hash compact JSON integer arrays.",
+  "timing": "hipEngine generation step boundaries; llama.cpp server phase timings, streamed for windows. Engines measured separately.",
+  "sanity": "Short hipEngine finite replay matched all 132 greedy tokens. Long timing checks ID repeatability, not every logit. Failed Vulkan runs are diagnostic only.",
+  "workloads": [
+    {
+      "prompt": 512,
+      "outputs": 33,
+      "context": 1024,
+      "runs": {
+        "hipengine": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "hipengine",
+            "--context",
+            "1024",
+            "--depths",
+            "512",
+            "--outputs",
+            "33",
+            "--repeats",
+            "3",
+            "--cases",
+            "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/decode.npo0R1Ma/hip.json"
+          ],
+          "server_command": null,
+          "llama_binary_sha256": null,
+          "revision": "3efaefa028e3d0121121515bdc75c3c6978811a2",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 93.375,
+          "cases": {
+            "code_merge_intervals-p512": {
+              "prompt_sha256": "237d7f0f36e48efef5275dcffe0355a2fde5ac35c03c9cc56978732b66cc3e8e",
+              "output_sha256": [
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58",
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58",
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58"
+              ],
+              "prefill_tok_s": [
+                262.42248,
+                266.44714,
+                266.55503
+              ],
+              "decode_tok_s": [
+                16.44393,
+                16.44528,
+                16.46032
+              ]
+            },
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434",
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434",
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434"
+              ],
+              "prefill_tok_s": [
+                260.52524,
+                264.8551,
+                265.58004
+              ],
+              "decode_tok_s": [
+                16.39179,
+                16.43079,
+                16.43536
+              ]
+            },
+            "general_ja_explain-p512": {
+              "prompt_sha256": "b5c76905a964777cc2b4a9ad851cc985eab747f1b267099743e4f86f86ba2003",
+              "output_sha256": [
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2"
+              ],
+              "prefill_tok_s": [
+                264.37108,
+                264.68072,
+                264.9444
+              ],
+              "decode_tok_s": [
+                16.36398,
+                16.42056,
+                16.46924
+              ]
+            },
+            "mixed_ja_en_review-p512": {
+              "prompt_sha256": "8363e2fd907aaf093a977d88efcc6894854d17a802d5cd12a744a3cca7236ce8",
+              "output_sha256": [
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867",
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867",
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867"
+              ],
+              "prefill_tok_s": [
+                260.01187,
+                260.09601,
+                260.8182
+              ],
+              "decode_tok_s": [
+                16.3922,
+                16.42207,
+                16.45034
+              ]
+            }
+          },
+          "prefill_tok_s": 264.0090715022393,
+          "decode_tok_s": 16.429669339506365
+        },
+        "hip-a": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--context",
+            "1024",
+            "--batch",
+            "512",
+            "--depths",
+            "512",
+            "--outputs",
+            "33",
+            "--repeats",
+            "3",
+            "--cases",
+            "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip-a.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "1024",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8c72870aba52b9097dc97a8b1c3f5e153f78f2865b2081ac85e342f02283b87d",
+          "revision": "6e8ee86eaef3eb0442d5710ad53ee0cefce83829",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.528,
+          "cases": {
+            "code_merge_intervals-p512": {
+              "prompt_sha256": "237d7f0f36e48efef5275dcffe0355a2fde5ac35c03c9cc56978732b66cc3e8e",
+              "output_sha256": [
+                "aca9d0a3781ec9d6399405b0adb236db280b1376ac2605772eabbc63c8ed293e",
+                "aca9d0a3781ec9d6399405b0adb236db280b1376ac2605772eabbc63c8ed293e",
+                "aca9d0a3781ec9d6399405b0adb236db280b1376ac2605772eabbc63c8ed293e"
+              ],
+              "prefill_tok_s": [
+                252.53671,
+                253.19122,
+                254.30266
+              ],
+              "decode_tok_s": [
+                14.18743,
+                14.24492,
+                14.35039
+              ]
+            },
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "426fef014599d2d72f0b706b31e79ad587d293a96731442c83c892b6cd734c66",
+                "426fef014599d2d72f0b706b31e79ad587d293a96731442c83c892b6cd734c66",
+                "426fef014599d2d72f0b706b31e79ad587d293a96731442c83c892b6cd734c66"
+              ],
+              "prefill_tok_s": [
+                253.12613,
+                253.63523,
+                254.35711
+              ],
+              "decode_tok_s": [
+                14.21231,
+                14.23175,
+                14.28731
+              ]
+            },
+            "general_ja_explain-p512": {
+              "prompt_sha256": "b5c76905a964777cc2b4a9ad851cc985eab747f1b267099743e4f86f86ba2003",
+              "output_sha256": [
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2"
+              ],
+              "prefill_tok_s": [
+                253.10473,
+                254.74259,
+                254.82957
+              ],
+              "decode_tok_s": [
+                14.2157,
+                14.22092,
+                14.47341
+              ]
+            },
+            "mixed_ja_en_review-p512": {
+              "prompt_sha256": "8363e2fd907aaf093a977d88efcc6894854d17a802d5cd12a744a3cca7236ce8",
+              "output_sha256": [
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867",
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867",
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867"
+              ],
+              "prefill_tok_s": [
+                249.56022,
+                250.37483,
+                250.48544
+              ],
+              "decode_tok_s": [
+                14.13955,
+                14.18762,
+                14.24277
+              ]
+            }
+          },
+          "prefill_tok_s": 252.98083013411835,
+          "decode_tok_s": 14.221286834479047
+        },
+        "hip-b": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--context",
+            "1024",
+            "--batch",
+            "512",
+            "--depths",
+            "512",
+            "--outputs",
+            "33",
+            "--repeats",
+            "3",
+            "--cases",
+            "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip-b.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "1024",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8c72870aba52b9097dc97a8b1c3f5e153f78f2865b2081ac85e342f02283b87d",
+          "revision": "6e8ee86eaef3eb0442d5710ad53ee0cefce83829",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.528,
+          "cases": {
+            "code_merge_intervals-p512": {
+              "prompt_sha256": "237d7f0f36e48efef5275dcffe0355a2fde5ac35c03c9cc56978732b66cc3e8e",
+              "output_sha256": [
+                "aca9d0a3781ec9d6399405b0adb236db280b1376ac2605772eabbc63c8ed293e",
+                "aca9d0a3781ec9d6399405b0adb236db280b1376ac2605772eabbc63c8ed293e",
+                "aca9d0a3781ec9d6399405b0adb236db280b1376ac2605772eabbc63c8ed293e"
+              ],
+              "prefill_tok_s": [
+                249.88433,
+                250.58707,
+                252.03933
+              ],
+              "decode_tok_s": [
+                14.19671,
+                14.21,
+                14.21336
+              ]
+            },
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "426fef014599d2d72f0b706b31e79ad587d293a96731442c83c892b6cd734c66",
+                "426fef014599d2d72f0b706b31e79ad587d293a96731442c83c892b6cd734c66",
+                "426fef014599d2d72f0b706b31e79ad587d293a96731442c83c892b6cd734c66"
+              ],
+              "prefill_tok_s": [
+                251.33115,
+                252.67443,
+                253.66677
+              ],
+              "decode_tok_s": [
+                14.19741,
+                14.20572,
+                14.24319
+              ]
+            },
+            "general_ja_explain-p512": {
+              "prompt_sha256": "b5c76905a964777cc2b4a9ad851cc985eab747f1b267099743e4f86f86ba2003",
+              "output_sha256": [
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2"
+              ],
+              "prefill_tok_s": [
+                254.03378,
+                255.27413,
+                255.79511
+              ],
+              "decode_tok_s": [
+                14.2096,
+                14.21086,
+                14.21285
+              ]
+            },
+            "mixed_ja_en_review-p512": {
+              "prompt_sha256": "8363e2fd907aaf093a977d88efcc6894854d17a802d5cd12a744a3cca7236ce8",
+              "output_sha256": [
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867",
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867",
+                "541949b96f77fcd2b616d59692eb421d52aa43b64cac38f382557fd2174f7867"
+              ],
+              "prefill_tok_s": [
+                250.49512,
+                250.53729,
+                250.71653
+              ],
+              "decode_tok_s": [
+                14.20781,
+                14.21393,
+                14.21985
+              ]
+            }
+          },
+          "prefill_tok_s": 252.26080529205024,
+          "decode_tok_s": 14.210128126974263
+        },
+        "vk-a": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--context",
+            "1024",
+            "--batch",
+            "512",
+            "--depths",
+            "512",
+            "--outputs",
+            "33",
+            "--repeats",
+            "3",
+            "--cases",
+            "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk-a.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "1024",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8d103f5aff08a36cae0aeb21c475e314d6ac4f6ba4147feda36848b67da070ec",
+          "revision": "6e8ee86eaef3eb0442d5710ad53ee0cefce83829",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "failed",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.726,
+          "cases": {
+            "code_merge_intervals-p512": {
+              "prompt_sha256": "237d7f0f36e48efef5275dcffe0355a2fde5ac35c03c9cc56978732b66cc3e8e",
+              "output_sha256": [
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58",
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58",
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58"
+              ],
+              "prefill_tok_s": [
+                226.99765,
+                228.0261,
+                228.81741
+              ],
+              "decode_tok_s": [
+                16.15175,
+                16.16604,
+                16.37816
+              ]
+            },
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434",
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434",
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434"
+              ],
+              "prefill_tok_s": [
+                230.10326,
+                231.03286,
+                231.04641
+              ],
+              "decode_tok_s": [
+                16.15366,
+                16.1733,
+                16.19666
+              ]
+            },
+            "general_ja_explain-p512": {
+              "prompt_sha256": "b5c76905a964777cc2b4a9ad851cc985eab747f1b267099743e4f86f86ba2003",
+              "output_sha256": [
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2"
+              ],
+              "prefill_tok_s": [
+                230.33638,
+                230.45229,
+                231.01639
+              ],
+              "decode_tok_s": [
+                16.1447,
+                16.15732,
+                16.19623
+              ]
+            },
+            "mixed_ja_en_review-p512": {
+              "prompt_sha256": "8363e2fd907aaf093a977d88efcc6894854d17a802d5cd12a744a3cca7236ce8",
+              "output_sha256": [
+                "38aa672f3f403d35a9eb05ea33f1ce1d85f01f558eb4607e82901936e08cabe9",
+                "53aef794b650ad0424bd59195787c5122c67a359473d8d76aeaedcd8023e7ec1",
+                "53aef794b650ad0424bd59195787c5122c67a359473d8d76aeaedcd8023e7ec1"
+              ],
+              "prefill_tok_s": [
+                219.62259,
+                219.90813,
+                220.0603
+              ],
+              "decode_tok_s": [
+                16.10218,
+                16.21971,
+                16.22077
+              ]
+            }
+          },
+          "prefill_tok_s": 227.310843898766,
+          "decode_tok_s": 16.179073583582984
+        },
+        "vk-b": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--context",
+            "1024",
+            "--batch",
+            "512",
+            "--depths",
+            "512",
+            "--outputs",
+            "33",
+            "--repeats",
+            "3",
+            "--cases",
+            "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk-b.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "1024",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8d103f5aff08a36cae0aeb21c475e314d6ac4f6ba4147feda36848b67da070ec",
+          "revision": "6e8ee86eaef3eb0442d5710ad53ee0cefce83829",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "failed",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.726,
+          "cases": {
+            "code_merge_intervals-p512": {
+              "prompt_sha256": "237d7f0f36e48efef5275dcffe0355a2fde5ac35c03c9cc56978732b66cc3e8e",
+              "output_sha256": [
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58",
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58",
+                "fe7016c47ab52129d4920cfe20b6b78711fb160f41f39894ccfdd07f56d2ec58"
+              ],
+              "prefill_tok_s": [
+                228.09691,
+                228.10392,
+                228.63063
+              ],
+              "decode_tok_s": [
+                16.15207,
+                16.33113,
+                16.35704
+              ]
+            },
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434",
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434",
+                "ed5f9acddd919416cf47fe3a9c471c545ce969977de698e3a38a3571ac073434"
+              ],
+              "prefill_tok_s": [
+                229.95496,
+                230.89148,
+                231.01514
+              ],
+              "decode_tok_s": [
+                16.15407,
+                16.17806,
+                16.21871
+              ]
+            },
+            "general_ja_explain-p512": {
+              "prompt_sha256": "b5c76905a964777cc2b4a9ad851cc985eab747f1b267099743e4f86f86ba2003",
+              "output_sha256": [
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2",
+                "e60777aa8f672580151f43c9de89ec7cdfd3174318029024b295d4be6323d5e2"
+              ],
+              "prefill_tok_s": [
+                230.6485,
+                230.78678,
+                231.45239
+              ],
+              "decode_tok_s": [
+                16.14457,
+                16.20215,
+                16.20942
+              ]
+            },
+            "mixed_ja_en_review-p512": {
+              "prompt_sha256": "8363e2fd907aaf093a977d88efcc6894854d17a802d5cd12a744a3cca7236ce8",
+              "output_sha256": [
+                "38aa672f3f403d35a9eb05ea33f1ce1d85f01f558eb4607e82901936e08cabe9",
+                "53aef794b650ad0424bd59195787c5122c67a359473d8d76aeaedcd8023e7ec1",
+                "53aef794b650ad0424bd59195787c5122c67a359473d8d76aeaedcd8023e7ec1"
+              ],
+              "prefill_tok_s": [
+                218.27043,
+                218.96043,
+                219.44337
+              ],
+              "decode_tok_s": [
+                15.95602,
+                16.1233,
+                16.21068
+              ]
+            }
+          },
+          "prefill_tok_s": 227.1325108839611,
+          "decode_tok_s": 16.208483741705226
+        }
+      }
+    },
+    {
+      "prompt": 512,
+      "outputs": 513,
+      "context": 1536,
+      "runs": {
+        "hipengine": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "hipengine",
+            "--context",
+            "1536",
+            "--depths",
+            "512",
+            "--outputs",
+            "513",
+            "--window",
+            "128",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.0ZLRX6Lu/engine-512-513.json"
+          ],
+          "server_command": null,
+          "llama_binary_sha256": null,
+          "revision": "3efaefa028e3d0121121515bdc75c3c6978811a2",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 93.448,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "63a56812c29abac8653e4f371d35721eb6a3eeffe454a0b3b68cfb5c1fbbcad8",
+                "63a56812c29abac8653e4f371d35721eb6a3eeffe454a0b3b68cfb5c1fbbcad8",
+                "63a56812c29abac8653e4f371d35721eb6a3eeffe454a0b3b68cfb5c1fbbcad8"
+              ],
+              "prefill_tok_s": [
+                257.61024,
+                262.00951,
+                262.14898
+              ],
+              "decode_tok_s": [
+                16.37931,
+                16.38582,
+                16.38864
+              ],
+              "window_transitions": [
+                128,
+                128,
+                128,
+                128
+              ],
+              "window_tok_s": [
+                16.4437,
+                16.396,
+                16.3566,
+                16.3479
+              ]
+            }
+          },
+          "prefill_tok_s": 262.00951190702494,
+          "decode_tok_s": 16.385816019138186
+        },
+        "hip": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "1536",
+            "--depths",
+            "512",
+            "--outputs",
+            "513",
+            "--window",
+            "128",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/hip-512-513.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "1536",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8c72870aba52b9097dc97a8b1c3f5e153f78f2865b2081ac85e342f02283b87d",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.536,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "956e6797c7f29a02d51c734da5360e9845743a52097f210e222a10e00740f532",
+                "956e6797c7f29a02d51c734da5360e9845743a52097f210e222a10e00740f532",
+                "956e6797c7f29a02d51c734da5360e9845743a52097f210e222a10e00740f532"
+              ],
+              "prefill_tok_s": [
+                248.59232,
+                252.16805,
+                252.28585
+              ],
+              "decode_tok_s": [
+                14.188,
+                14.19901,
+                14.19985
+              ],
+              "window_transitions": [
+                128,
+                128,
+                128,
+                128
+              ],
+              "window_tok_s": [
+                14.2769,
+                14.2908,
+                14.0945,
+                14.1201
+              ]
+            }
+          },
+          "prefill_tok_s": 252.16805424765275,
+          "decode_tok_s": 14.199009996213967
+        },
+        "vk": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "1536",
+            "--depths",
+            "512",
+            "--outputs",
+            "513",
+            "--window",
+            "128",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/vk-512-513.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "1536",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8d103f5aff08a36cae0aeb21c475e314d6ac4f6ba4147feda36848b67da070ec",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "failed",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.706,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "805ef7a0b66f077d6205a331ee245a57547013efd4bb9fe32d193aca9de35fcf",
+                "bf29bb617d9ae363e7a850ae479b8412f35b3397636db8cf33c14cda2b131aae",
+                "aaf5ee13cf2de13b38ce83f541824278a72acd768d29dac83d0f737d57b09603"
+              ],
+              "prefill_tok_s": [
+                227.77412,
+                227.83047,
+                228.00102
+              ],
+              "decode_tok_s": [
+                16.09585,
+                16.18772,
+                16.22047
+              ],
+              "window_transitions": [
+                128,
+                128,
+                128,
+                128
+              ],
+              "window_tok_s": [
+                16.2904,
+                16.3454,
+                16.1271,
+                15.9854
+              ]
+            }
+          },
+          "prefill_tok_s": 227.83047099055094,
+          "decode_tok_s": 16.187721417281804
+        }
+      }
+    },
+    {
+      "prompt": 512,
+      "outputs": 1537,
+      "context": 2560,
+      "runs": {
+        "hipengine": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "hipengine",
+            "--context",
+            "2560",
+            "--depths",
+            "512",
+            "--outputs",
+            "1537",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.0ZLRX6Lu/engine-512-1537.json"
+          ],
+          "server_command": null,
+          "llama_binary_sha256": null,
+          "revision": "3efaefa028e3d0121121515bdc75c3c6978811a2",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 93.602,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "40272c195edd44b0d38d5cd086737516253b6f1f653b9992f50b0a6f0ef7fe08",
+                "40272c195edd44b0d38d5cd086737516253b6f1f653b9992f50b0a6f0ef7fe08",
+                "40272c195edd44b0d38d5cd086737516253b6f1f653b9992f50b0a6f0ef7fe08"
+              ],
+              "prefill_tok_s": [
+                260.76806,
+                260.89278,
+                261.82023
+              ],
+              "decode_tok_s": [
+                16.28402,
+                16.29032,
+                16.29545
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512
+              ],
+              "window_tok_s": [
+                16.3939,
+                16.2882,
+                16.1841
+              ]
+            }
+          },
+          "prefill_tok_s": 260.8927795014921,
+          "decode_tok_s": 16.29031518005603
+        },
+        "hip": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "2560",
+            "--depths",
+            "512",
+            "--outputs",
+            "1537",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/hip-512-1537.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "2560",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8c72870aba52b9097dc97a8b1c3f5e153f78f2865b2081ac85e342f02283b87d",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.593,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "a50fb6022375c3b7e45cc1aa534694e0312ecf62e5c15e5edd114eac1f787e07",
+                "a50fb6022375c3b7e45cc1aa534694e0312ecf62e5c15e5edd114eac1f787e07",
+                "a50fb6022375c3b7e45cc1aa534694e0312ecf62e5c15e5edd114eac1f787e07"
+              ],
+              "prefill_tok_s": [
+                251.42396,
+                251.73052,
+                254.00782
+              ],
+              "decode_tok_s": [
+                13.98984,
+                13.99727,
+                14.00106
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512
+              ],
+              "window_tok_s": [
+                14.1879,
+                13.9794,
+                13.8254
+              ]
+            }
+          },
+          "prefill_tok_s": 251.73052444023156,
+          "decode_tok_s": 13.997266322951765
+        },
+        "vk": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "2560",
+            "--depths",
+            "512",
+            "--outputs",
+            "1537",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/vk-512-1537.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "2560",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8d103f5aff08a36cae0aeb21c475e314d6ac4f6ba4147feda36848b67da070ec",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "failed",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.785,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "3ec7867ddfcd87c046d2c25402dd60b9ff5c96495c3da9c18dc56303adba18a0",
+                "0fa987054ef8b6318f611caa36076665a390d4cb07f496ce776ab58ccbce85b3",
+                "b17ebdbf8a34f815336a318b3cfe559b927d9d9da7f2307b8b9e8cee8575f4b1"
+              ],
+              "prefill_tok_s": [
+                223.70055,
+                228.07801,
+                228.40074
+              ],
+              "decode_tok_s": [
+                15.81239,
+                16.17952,
+                16.20254
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512
+              ],
+              "window_tok_s": [
+                16.4195,
+                16.1343,
+                15.982
+              ]
+            }
+          },
+          "prefill_tok_s": 228.07800624185347,
+          "decode_tok_s": 16.17951935135296
+        }
+      }
+    },
+    {
+      "prompt": 512,
+      "outputs": 2049,
+      "context": 3072,
+      "runs": {
+        "hipengine": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "hipengine",
+            "--context",
+            "3072",
+            "--depths",
+            "512",
+            "--outputs",
+            "2049",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.0ZLRX6Lu/engine-512-2049.json"
+          ],
+          "server_command": null,
+          "llama_binary_sha256": null,
+          "revision": "3efaefa028e3d0121121515bdc75c3c6978811a2",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 93.696,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "69cec61636819933f211329a4d3f2b29ec819356bb0724d9d04e16020bc2cab1",
+                "69cec61636819933f211329a4d3f2b29ec819356bb0724d9d04e16020bc2cab1",
+                "69cec61636819933f211329a4d3f2b29ec819356bb0724d9d04e16020bc2cab1"
+              ],
+              "prefill_tok_s": [
+                260.52813,
+                261.20567,
+                261.78092
+              ],
+              "decode_tok_s": [
+                16.16058,
+                16.16616,
+                16.1664
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512
+              ],
+              "window_tok_s": [
+                16.3887,
+                16.281,
+                16.1733,
+                15.8297
+              ]
+            }
+          },
+          "prefill_tok_s": 261.2056697676626,
+          "decode_tok_s": 16.16615573371814
+        },
+        "hip": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "3072",
+            "--depths",
+            "512",
+            "--outputs",
+            "2049",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/hip-512-2049.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "3072",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8c72870aba52b9097dc97a8b1c3f5e153f78f2865b2081ac85e342f02283b87d",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.622,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "4e90ebf3124fd5376dc7b6b708a7f7dd81e9bbcca4fdd6e2363c578869ac54a1",
+                "4e90ebf3124fd5376dc7b6b708a7f7dd81e9bbcca4fdd6e2363c578869ac54a1",
+                "4e90ebf3124fd5376dc7b6b708a7f7dd81e9bbcca4fdd6e2363c578869ac54a1"
+              ],
+              "prefill_tok_s": [
+                250.28646,
+                251.58728,
+                252.98643
+              ],
+              "decode_tok_s": [
+                13.92174,
+                13.92635,
+                13.92802
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512
+              ],
+              "window_tok_s": [
+                14.1912,
+                13.9683,
+                13.8424,
+                13.7122
+              ]
+            }
+          },
+          "prefill_tok_s": 251.5872848179359,
+          "decode_tok_s": 13.926353552825633
+        },
+        "vk": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "3072",
+            "--depths",
+            "512",
+            "--outputs",
+            "2049",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/vk-512-2049.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "3072",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8d103f5aff08a36cae0aeb21c475e314d6ac4f6ba4147feda36848b67da070ec",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "failed",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.805,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "706ac90a926d2a3e5ce12d425eb3d66288ff27fa605c2cbf1e899f662c1bc6f3",
+                "ea91cb4a158f92e577e99fbbc09dfe9cbddde6c5827e2de60be0917773233273",
+                "54b7b247cebf2fab97feb9be2adf0ff9b40af1c3d45dc8268b90e9aeb6dfaa36"
+              ],
+              "prefill_tok_s": [
+                221.74092,
+                227.29523,
+                228.30938
+              ],
+              "decode_tok_s": [
+                15.75513,
+                16.13319,
+                16.14154
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512
+              ],
+              "window_tok_s": [
+                16.3972,
+                16.1534,
+                15.9971,
+                15.8203
+              ]
+            }
+          },
+          "prefill_tok_s": 227.2952267558446,
+          "decode_tok_s": 16.13318765674075
+        }
+      }
+    },
+    {
+      "prompt": 512,
+      "outputs": 4096,
+      "context": 5120,
+      "runs": {
+        "hipengine": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "hipengine",
+            "--context",
+            "5120",
+            "--depths",
+            "512",
+            "--outputs",
+            "4096",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.0ZLRX6Lu/engine-512-4096.json"
+          ],
+          "server_command": null,
+          "llama_binary_sha256": null,
+          "revision": "3efaefa028e3d0121121515bdc75c3c6978811a2",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 94.006,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "edcba6801590e72b8d566eb9976ad982ec5e406b2e7b642ec8520807c6a33d9e",
+                "edcba6801590e72b8d566eb9976ad982ec5e406b2e7b642ec8520807c6a33d9e",
+                "edcba6801590e72b8d566eb9976ad982ec5e406b2e7b642ec8520807c6a33d9e"
+              ],
+              "prefill_tok_s": [
+                255.56622,
+                257.52957,
+                257.97928
+              ],
+              "decode_tok_s": [
+                16.00055,
+                16.00167,
+                16.00211
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                511
+              ],
+              "window_tok_s": [
+                16.4028,
+                16.2805,
+                16.1892,
+                15.8459,
+                15.8495,
+                15.8395,
+                15.8363,
+                15.794
+              ]
+            }
+          },
+          "prefill_tok_s": 257.5295706065322,
+          "decode_tok_s": 16.001674525278364
+        },
+        "hip": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "5120",
+            "--depths",
+            "512",
+            "--outputs",
+            "4096",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/hip-512-4096.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "5120",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8c72870aba52b9097dc97a8b1c3f5e153f78f2865b2081ac85e342f02283b87d",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.687,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "7e0422fd990fec37dc7ce3b4e24b4aed5339f9274d036822aec0d26e76a500a0",
+                "7e0422fd990fec37dc7ce3b4e24b4aed5339f9274d036822aec0d26e76a500a0",
+                "7e0422fd990fec37dc7ce3b4e24b4aed5339f9274d036822aec0d26e76a500a0"
+              ],
+              "prefill_tok_s": [
+                249.07339,
+                249.87031,
+                251.51857
+              ],
+              "decode_tok_s": [
+                13.62265,
+                13.62321,
+                13.6261
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                511
+              ],
+              "window_tok_s": [
+                14.1947,
+                13.9813,
+                13.8372,
+                13.715,
+                13.5579,
+                13.4425,
+                13.2588,
+                13.0808
+              ]
+            }
+          },
+          "prefill_tok_s": 249.87030657427312,
+          "decode_tok_s": 13.623212994164547
+        },
+        "vk": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "5120",
+            "--depths",
+            "512",
+            "--outputs",
+            "4096",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/vk-512-4096.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "5120",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8d103f5aff08a36cae0aeb21c475e314d6ac4f6ba4147feda36848b67da070ec",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "failed",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.885,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "5a72b25493a52a5127a10273b6d705c1a59d4905728fddf222dbb1eb0248bae1",
+                "b0b0907a6ef7da7538032351af5a11648b9a5e9eedaf79b6ee3f4a4cbfef8e3b",
+                "bb0cc3d85b2b2074b38f1f94df427f76aaf6712313b70488fb7b81da3d110495"
+              ],
+              "prefill_tok_s": [
+                226.89504,
+                227.12825,
+                227.91211
+              ],
+              "decode_tok_s": [
+                15.35736,
+                15.57343,
+                15.80569
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                511
+              ],
+              "window_tok_s": [
+                16.3265,
+                15.7337,
+                15.7151,
+                15.6501,
+                15.4339,
+                15.3823,
+                15.2601,
+                15.1451
+              ]
+            }
+          },
+          "prefill_tok_s": 227.12825160486966,
+          "decode_tok_s": 15.573432850776477
+        }
+      }
+    },
+    {
+      "prompt": 512,
+      "outputs": 8192,
+      "context": 9216,
+      "runs": {
+        "hipengine": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "hipengine",
+            "--context",
+            "9216",
+            "--depths",
+            "512",
+            "--outputs",
+            "8192",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.0ZLRX6Lu/engine-512-8192.json"
+          ],
+          "server_command": null,
+          "llama_binary_sha256": null,
+          "revision": "3efaefa028e3d0121121515bdc75c3c6978811a2",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 94.627,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "54c504093e91e6b7db0dae29ecd884a72f99b07709e308e70ace6a9783ebc3c8",
+                "54c504093e91e6b7db0dae29ecd884a72f99b07709e308e70ace6a9783ebc3c8",
+                "54c504093e91e6b7db0dae29ecd884a72f99b07709e308e70ace6a9783ebc3c8"
+              ],
+              "prefill_tok_s": [
+                244.09068,
+                251.57013,
+                258.26433
+              ],
+              "decode_tok_s": [
+                15.88678,
+                15.88851,
+                15.89089
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                511
+              ],
+              "window_tok_s": [
+                16.41,
+                16.2905,
+                16.1884,
+                15.8504,
+                15.8474,
+                15.838,
+                15.8419,
+                15.795,
+                15.8006,
+                15.79,
+                15.7923,
+                15.7852,
+                15.7739,
+                15.7872,
+                15.7859,
+                15.6913
+              ]
+            }
+          },
+          "prefill_tok_s": 251.57012930496052,
+          "decode_tok_s": 15.888508387815204
+        },
+        "hip": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "9216",
+            "--depths",
+            "512",
+            "--outputs",
+            "8192",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.KxTklz6L/hip-512-8192.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "9216",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8c72870aba52b9097dc97a8b1c3f5e153f78f2865b2081ac85e342f02283b87d",
+          "revision": "22a94e73a9ee17d17031884c14629c0350e2fb21",
+          "tracked_diff_sha256": "5e01d3a1b44117684d4aa01e1597e6c0891c7b946c5b922c40d6f286bcfda1ab",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.868,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "cb6a0a9cc4956c09341348820d86b0b830b729666d438b72665596418cf125d7",
+                "cb6a0a9cc4956c09341348820d86b0b830b729666d438b72665596418cf125d7",
+                "cb6a0a9cc4956c09341348820d86b0b830b729666d438b72665596418cf125d7"
+              ],
+              "prefill_tok_s": [
+                241.88527,
+                249.68168,
+                250.36344
+              ],
+              "decode_tok_s": [
+                13.05288,
+                13.05519,
+                13.05658
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                511
+              ],
+              "window_tok_s": [
+                14.1869,
+                13.9667,
+                13.8255,
+                13.7096,
+                13.5491,
+                13.4343,
+                13.2486,
+                13.0833,
+                12.9783,
+                12.8197,
+                12.7082,
+                12.5857,
+                12.4666,
+                12.3722,
+                12.2584,
+                12.17
+              ]
+            }
+          },
+          "prefill_tok_s": 249.68168024066986,
+          "decode_tok_s": 13.055193813134252
+        },
+        "vk": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "9216",
+            "--depths",
+            "512",
+            "--outputs",
+            "8192",
+            "--window",
+            "512",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.KxTklz6L/vk-512-8192.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "9216",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8d103f5aff08a36cae0aeb21c475e314d6ac4f6ba4147feda36848b67da070ec",
+          "revision": "22a94e73a9ee17d17031884c14629c0350e2fb21",
+          "tracked_diff_sha256": "5e01d3a1b44117684d4aa01e1597e6c0891c7b946c5b922c40d6f286bcfda1ab",
+          "status": "failed",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 86.175,
+          "cases": {
+            "general_en_plan-p512": {
+              "prompt_sha256": "a03291a14a076f795ab2a1d482b44fab5bb2bd71f2ed494ac15c69f5fbd29337",
+              "output_sha256": [
+                "cf14250e24f579067f925eac692b43cac809ae84ca28a062e65754e27878a74b",
+                "171ec81c1e84740946e1c5c3f927dcd15aa77bdff451a27cdbb0386174ea17d2",
+                "534b0fc35b586756db64ad0f12f9ab867d8e47ea5e637373b6e5b3948ee14bd1"
+              ],
+              "prefill_tok_s": [
+                223.93213,
+                228.68097,
+                228.91654
+              ],
+              "decode_tok_s": [
+                14.99556,
+                15.26898,
+                15.32025
+              ],
+              "window_transitions": [
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                512,
+                511
+              ],
+              "window_tok_s": [
+                16.5451,
+                15.7666,
+                16.001,
+                15.8004,
+                15.6827,
+                15.6225,
+                15.4191,
+                15.2366,
+                15.1612,
+                15.0807,
+                14.9983,
+                14.8924,
+                14.776,
+                14.6787,
+                14.5858,
+                14.4759
+              ]
+            }
+          },
+          "prefill_tok_s": 228.68097084004972,
+          "decode_tok_s": 15.268979098217901
+        }
+      }
+    },
+    {
+      "prompt": 8192,
+      "outputs": 129,
+      "context": 8704,
+      "runs": {
+        "hipengine": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "hipengine",
+            "--context",
+            "8704",
+            "--depths",
+            "8192",
+            "--outputs",
+            "129",
+            "--window",
+            "32",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.0ZLRX6Lu/engine-8192-129.json"
+          ],
+          "server_command": null,
+          "llama_binary_sha256": null,
+          "revision": "3efaefa028e3d0121121515bdc75c3c6978811a2",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 94.602,
+          "cases": {
+            "general_en_plan-p8192": {
+              "prompt_sha256": "2818c1177acc8b091eb11b8eb5c4fc49e7961d1bd74f907e0645d12579819877",
+              "output_sha256": [
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57",
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57",
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57"
+              ],
+              "prefill_tok_s": [
+                154.14273,
+                154.16414,
+                154.22419
+              ],
+              "decode_tok_s": [
+                15.25054,
+                15.26397,
+                15.26417
+              ],
+              "window_transitions": [
+                32,
+                32,
+                32,
+                32
+              ],
+              "window_tok_s": [
+                15.2747,
+                15.2681,
+                15.2749,
+                15.2298
+              ]
+            }
+          },
+          "prefill_tok_s": 154.164135698632,
+          "decode_tok_s": 15.263974311093587
+        },
+        "hip": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "8704",
+            "--depths",
+            "8192",
+            "--outputs",
+            "129",
+            "--window",
+            "32",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/hip-8192-129.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/hip/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "8704",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8c72870aba52b9097dc97a8b1c3f5e153f78f2865b2081ac85e342f02283b87d",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.81,
+          "cases": {
+            "general_en_plan-p8192": {
+              "prompt_sha256": "2818c1177acc8b091eb11b8eb5c4fc49e7961d1bd74f907e0645d12579819877",
+              "output_sha256": [
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57",
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57",
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57"
+              ],
+              "prefill_tok_s": [
+                216.06933,
+                216.25941,
+                216.38502
+              ],
+              "decode_tok_s": [
+                12.19139,
+                12.1958,
+                12.19968
+              ],
+              "window_transitions": [
+                32,
+                32,
+                32,
+                32
+              ],
+              "window_tok_s": [
+                12.1348,
+                12.2367,
+                12.2001,
+                12.1945
+              ]
+            }
+          },
+          "prefill_tok_s": 216.2594133034174,
+          "decode_tok_s": 12.195795880488825
+        },
+        "vk": {
+          "command": [
+            "/home/lhl/hipEngine-main/.venv/bin/python",
+            "scripts/hy4_ar_bench.py",
+            "--model",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "--engine",
+            "llama.cpp",
+            "--llama-server",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "--llama-source-revision",
+            "fe1563f36b91a9c99b99e1a347e43edde8e5f880",
+            "--port",
+            "18784",
+            "--context",
+            "8704",
+            "--depths",
+            "8192",
+            "--outputs",
+            "129",
+            "--window",
+            "32",
+            "--repeats",
+            "3",
+            "--cases",
+            "general_en_plan",
+            "--output",
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matrix.qH238yhd/vk-8192-129.json"
+          ],
+          "server_command": [
+            "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/upstream.VgU1h6NZ/vk/bin/llama-server",
+            "-m",
+            "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+            "-c",
+            "8704",
+            "-ngl",
+            "999",
+            "-np",
+            "1",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-ctk",
+            "f32",
+            "-ctv",
+            "f32",
+            "-fa",
+            "on",
+            "--lazy-mode",
+            "on",
+            "--no-warmup",
+            "--no-cache-prompt",
+            "--fit",
+            "off",
+            "--spec-type",
+            "none",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18784"
+          ],
+          "llama_binary_sha256": "8d103f5aff08a36cae0aeb21c475e314d6ac4f6ba4147feda36848b67da070ec",
+          "revision": "9a07fd741812b73f52daa8fe6722eb2ede7da099",
+          "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+          "status": "complete",
+          "power_at_start": "auto",
+          "power_at_end": "auto",
+          "peak_gtt_gib": 85.83,
+          "cases": {
+            "general_en_plan-p8192": {
+              "prompt_sha256": "2818c1177acc8b091eb11b8eb5c4fc49e7961d1bd74f907e0645d12579819877",
+              "output_sha256": [
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57",
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57",
+                "0026965c88231f02c5ed1a89ecdabded5cf6b8e7dcc431a0a3481eec58f63a57"
+              ],
+              "prefill_tok_s": [
+                227.76569,
+                227.98043,
+                228.09369
+              ],
+              "decode_tok_s": [
+                14.36891,
+                14.38257,
+                14.40818
+              ],
+              "window_transitions": [
+                32,
+                32,
+                32,
+                32
+              ],
+              "window_tok_s": [
+                14.247,
+                14.4194,
+                14.4223,
+                14.4446
+              ]
+            }
+          },
+          "prefill_tok_s": 227.9804287484767,
+          "decode_tok_s": 14.382570302396909
+        }
+      }
+    }
+  ],
+  "case_rate_order": [
+    "minimum",
+    "median",
+    "maximum"
+  ],
+  "short_baseline": {
+    "revision": "ef83f8154dcdad2732dff5e7a914473ea35641de",
+    "tracked_diff_sha256": "ab028e74ecb868853b3b40d1e3361f6a4c80d07d182d59d7311f5e17156fbbb5",
+    "command": [
+      "/home/lhl/hipEngine-main/.venv/bin/python",
+      "scripts/hy4_ar_bench.py",
+      "--model",
+      "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "--engine",
+      "hipengine",
+      "--context",
+      "1024",
+      "--depths",
+      "512",
+      "--outputs",
+      "33",
+      "--repeats",
+      "3",
+      "--cases",
+      "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+      "--output",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/decode.jJ0hDfBi/hip.json"
+    ],
+    "status": "complete",
+    "power_at_start": "auto",
+    "power_at_end": "auto",
+    "peak_gtt_gib": 93.374,
+    "cases": {
+      "code_merge_intervals-p512": {
+        "prefill_tok_s": [
+          269.4951169846862,
+          270.88628111073245,
+          271.29617695385247
+        ],
+        "decode_tok_s": [
+          13.792534482822079,
+          13.79620665575289,
+          13.797600293206218
+        ]
+      },
+      "general_en_plan-p512": {
+        "prefill_tok_s": [
+          260.83559126618013,
+          267.0915774249013,
+          267.34517590056686
+        ],
+        "decode_tok_s": [
+          13.46761181063534,
+          13.507035635324467,
+          13.751780552160062
+        ]
+      },
+      "general_ja_explain-p512": {
+        "prefill_tok_s": [
+          265.7150764646001,
+          265.81565323983426,
+          266.87873293432375
+        ],
+        "decode_tok_s": [
+          13.668988557248491,
+          13.680551727729137,
+          13.682354170494243
+        ]
+      },
+      "mixed_ja_en_review-p512": {
+        "prefill_tok_s": [
+          238.66120375913897,
+          258.8453182279831,
+          261.1660838561493
+        ],
+        "decode_tok_s": [
+          13.481614072215292,
+          13.647267236260381,
+          13.6521939047769
+        ]
+      }
+    },
+    "prefill_tok_s": 265.6238196556437,
+    "decode_tok_s": 13.657375848904918
+  },
+  "source_note": "Production measured with only three unrelated audit/triage files modified. Baseline predates manifest reporting. Each llama.cpp run lists the harness revision; llama_cpp identifies the server source.",
+  "comparison": "Same host, greedy with EOS ignored, one request, no speculation. Compare the faster of two short runs for each llama.cpp backend. Vulkan failed greedy repeatability on all p512 workloads; those timings are diagnostic. Output parity is within engine, not across engines.",
+  "quality_gate": "2026-12-15-gfx1151-hy4-decode-group16-quality.json"
+}
