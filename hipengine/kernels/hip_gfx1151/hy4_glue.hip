@@ -215,6 +215,63 @@ extern "C" __global__ void hy4_swiglu_f32(const float* __restrict__ gate, const 
   }
 }
 
+// The caller reverses the second list of 16 to form a bitonic wave.
+// Merge in descending order so the largest half lands in lanes 0..15.
+__device__ __forceinline__ unsigned long long hy4_merge_routes(unsigned long long key, int lane) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1) {
+    const auto other = __shfl_xor(key, d);
+    if ((key < other) != bool(lane & d)) key = other;
+  }
+  return key;
+}
+
+__global__ void hy4_router_512_16(const float* logits, const float* bias, int64_t* ids,
+                                  float* weights, float scale) {
+  __shared__ float probs[512], picked[16];
+  __shared__ unsigned long long lists[2][256];
+  const int e = threadIdx.x, lane = e & 31;
+  const int64_t row = blockIdx.x;
+  const float prob = hy4_sigmoid(logits[row * 512 + e]);
+  probs[e] = prob;
+  const float score = prob + (bias ? bias[e] : 0.f);
+  unsigned long long key = ((unsigned long long)ordered(score) << 32) | (0xffffffffu - (unsigned)e);
+  // Sort 32 experts per wave. The low word makes equal scores prefer lower IDs.
+#pragma unroll
+  for (int size = 2; size <= 32; size *= 2) {
+#pragma unroll
+    for (int d = size / 2; d; d >>= 1) {
+      const auto other = __shfl_xor(key, d);
+      const bool want_low = bool(lane & size) != bool(lane & d);
+      if ((key < other) != want_low) key = other;
+    }
+  }
+#pragma unroll
+  for (int level = 0; level < 4; ++level) {
+    if (e < (512 >> level) && lane < 16) lists[level & 1][e / 32 * 16 + lane] = key;
+    __syncthreads();
+    if (e < (256 >> level)) {
+      key = lists[level & 1][lane < 16 ? e : (e ^ 15)];
+      key = hy4_merge_routes(key, lane);
+    }
+  }
+  if (e < 16) {
+    const unsigned id = 0xffffffffu - (unsigned)key;
+    ids[row * 16 + e] = id;
+    picked[e] = probs[id];
+  }
+  __syncthreads();
+  if (e < 16) {
+    // Same eight-accumulator reduction and scale rounding as the general path.
+    float r[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] = picked[i] + picked[i + 8];
+    const float total = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    const float factor = (float)(scale / fmax((double)total, 6.103515625e-5));
+    weights[row * 16 + e] = picked[e] * factor;
+  }
+}
+
 // Stable top-k of sigmoid(logits) + bias per row; weights are the selected
 // probabilities normalized by their NumPy pairwise sum. One block per row.
 extern "C" __global__ void hy4_router_topk_f32(const float* __restrict__ logits,
@@ -665,6 +722,9 @@ extern "C" int hipengine_hy4_router_topk_f32(const float* logits, const float* b
                                              int rows, int experts, int k, float scale, hipStream_t stream) {
   if (rows <= 0 || experts <= 0 || experts > HY4_ROUTER_MAX_EXPERTS || k <= 0 || k > HY4_ROUTER_MAX_EXPERTS) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (experts == 512 && k == 16) {
+    HY4_LAUNCH_1D(hy4_router_512_16, rows, 512, logits, bias, ids, weights, scale);
   }
   HY4_LAUNCH_1D(hy4_router_topk_f32, rows, HY4_BLOCK, logits, bias, ids, weights, experts, k, scale);
 }

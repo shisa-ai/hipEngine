@@ -194,8 +194,12 @@ def test_router_topk_matches_scalar_reference(rows, k, with_bias):
     rng = _rng()
     experts = 512
     logits = rng.standard_normal((rows, experts), dtype=np.float32) * 2
-    logits[0, :40] = 3.          # exact ties across the cutoff: lowest index wins
-    logits[-1] = -120.           # every weight floors the normalization
+    # Spread ties across waves, including the last one. Keep singleton input nontrivial.
+    logits[0, 1::16] = 10.
+    if rows > 1:
+        logits[-1] = -120.       # every weight floors the normalization
+    if rows > 2:
+        logits[1, 480:] = 10.    # all winners may come from one wave
     bias = (rng.uniform(-.2, .2, experts)).astype(np.float32) if with_bias else None
     expected_ids, expected_weights = map(
         np.stack, zip(*(select_experts(row, bias if with_bias else 0, k, 3.125) for row in logits)))
