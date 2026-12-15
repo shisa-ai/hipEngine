@@ -4,9 +4,34 @@ owns: Single-desktop comparison of standard and fidelity-checked optimization fo
 ---
 # DUODISCOVER: paired optimization searches on gfx1151.local
 
-**Planned, not launched.** Does checking a cheap benchmark's predictions help
-one worker deliver a faster correct engine in the same active time? Does the
-size of that benefit depend on the coding configuration?
+**Inkling pilot approved, calibration in progress.** Does checking a cheap
+benchmark's predictions help a worker deliver a faster correct engine at the
+same elapsed active time? Does that benefit depend on the coding configuration?
+
+## Inkling pilot on the desktop
+
+Run the first pair with persistent Jouzu `office-pool/gpt-6.3-astra` at
+`medium`. There is no time or token cutoff. Compare the last confirmed result
+at 1, 2 and 4 active hours per arm, then compare the final nominations separately.
+Stop each search at matched parity or documented exhaustion of viable mechanisms.
+Carry a finished result forward at later checkpoints and flag it as finished.
+Do not interpolate future wins into earlier checkpoints. Keep everything local.
+A repeat using office-pool DeepSeek 1214 is optional, not launched.
+
+Use the Inkling implementation at `172205187` rather than the coordinator's
+`main` tree. Create identical history-free private clones without the study
+notes or their index links. Use Bubblewrap instead of Podman: private PID and
+mount namespaces, writable checkout and private state, read-only toolchain,
+weights and common evidence. Allow networking and the render and KFD devices.
+Network access is not an air gap. Do not mount host credentials or other
+checkouts. Keep the provider key outside the sandbox.
+
+The randomized opening order is BAAB. Use one-hour exclusive windows, reversing
+the order for the next block. Hand off at a safe boundary and record overruns.
+Charge both workers for launches, model latency, compilation and failed attempts.
+Archive timestamped RPC events, tool results, session histories, git revisions
+and window boundaries outside the other worker's view. Never commit raw traces.
+The general design below applies except where this pilot specifies otherwise.
 
 | Inference workload | `gpt-6.3-astra` medium | `dsv4.1 1017` xhigh (optional) |
 |---|---|---|
@@ -76,7 +101,7 @@ within one mechanism; it does not reset the three-flat-iteration rule.
 
 ## Freeze and replay each pair natively
 
-At the deadline, each worker nominates one committed, end-to-end confirmed
+At the end of its search, each worker nominates one committed, end-to-end confirmed
 revision, or the unchanged base if none qualified. Record the exact hashes
 before revealing results. No tuning after freeze. The coordinator runs the
 same independent verification outside both search budgets.
