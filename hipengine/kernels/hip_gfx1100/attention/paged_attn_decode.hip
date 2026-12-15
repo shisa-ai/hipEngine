@@ -886,7 +886,8 @@ __global__ void qwen35_paged_full_attn_decode_split_k_ctx_tensor_warp_kernel(
     const int64_t start_block = token_start >> 8;
     const int64_t blocks_in_chunk = (chunk_len + block_size - 1) >> 8;
     const int32_t base_physical_block = block_table[start_block];
-    bool contiguous_blocks = true;
+    // The fast path addresses tokens relative to the start of a page.
+    bool contiguous_blocks = (token_start & 255) == 0;
     for (int64_t b = 1; b < blocks_in_chunk; ++b) {
       if (block_table[start_block + b] != base_physical_block + static_cast<int32_t>(b)) {
         contiguous_blocks = false;
@@ -1057,7 +1058,8 @@ __global__ void qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_kernel(
     const int64_t start_block = token_start >> 8;
     const int64_t blocks_in_chunk = (chunk_len + block_size - 1) >> 8;
     const int32_t base_physical_block = block_table[start_block];
-    bool contiguous_blocks = true;
+    // A partial first page requires explicit token offsets for both K and V.
+    bool contiguous_blocks = (token_start & 255) == 0;
     for (int64_t b = 1; b < blocks_in_chunk; ++b) {
       if (block_table[start_block + b] != base_physical_block + static_cast<int32_t>(b)) {
         contiguous_blocks = false;
@@ -1284,7 +1286,8 @@ __global__ void qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_batch_kerne
     const int64_t start_block = token_start >> 8;
     const int64_t blocks_in_chunk = (chunk_len + block_size - 1) >> 8;
     const int32_t base_physical_block = block_table[start_block];
-    bool contiguous_blocks = true;
+    // A partial first page requires explicit token offsets for both K and V.
+    bool contiguous_blocks = (token_start & 255) == 0;
     for (int64_t b = 1; b < blocks_in_chunk; ++b) {
       if (block_table[start_block + b] != base_physical_block + static_cast<int32_t>(b)) {
         contiguous_blocks = false;

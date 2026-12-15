@@ -874,15 +874,18 @@ def test_int8_gqa_splitk_matches_cpu_with_reversed_pages(
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime not available")
-def test_bf16_gqa_splitk_24q4kv_matches_generic_and_cpu_at_4k() -> None:
-    """Gate dense-27B grouped-GQA BF16 split-K at its 4K crossover."""
-
+@pytest.mark.parametrize('num_q_heads,num_kv_heads,context_len,chunk_size', [
+    (24, 4, 4097, 256), (16, 2, 129, 128), (16, 2, 513, 192), (16, 2, 1025, 256),
+])
+def test_bf16_gqa_splitk_matches_generic_and_cpu(
+    num_q_heads, num_kv_heads, context_len, chunk_size,
+) -> None:
+    """Cover page-aligned and partial-page split starts on reversed pages."""
     runtime = get_hip_runtime()
     block_size = 256
-    context_len = 4_097
-    chunk_size = block_size
     num_splits = (context_len + chunk_size - 1) // chunk_size
-    num_q_heads, num_kv_heads, head_dim = 24, 4, 256
+    num_pages = (context_len + block_size - 1) // block_size
+    head_dim = 256
     q_per_kv = num_q_heads // num_kv_heads
     scale = head_dim**-0.5
     rng = np.random.default_rng(0x36270404)
@@ -902,8 +905,8 @@ def test_bf16_gqa_splitk_24q4kv_matches_generic_and_cpu_at_4k() -> None:
     key_bits = float_array_to_bf16_bits(logical_key)
     value_bits = float_array_to_bf16_bits(logical_value)
     gate_bits = float_array_to_bf16_bits(gate)
-    block_table = np.arange(num_splits - 1, -1, -1, dtype=np.int32)
-    cache_shape = (num_splits, block_size, num_kv_heads, head_dim)
+    block_table = np.arange(num_pages - 1, -1, -1, dtype=np.int32)
+    cache_shape = (num_pages, block_size, num_kv_heads, head_dim)
     key_cache = np.zeros(cache_shape, dtype=np.uint16)
     value_cache = np.zeros_like(key_cache)
     for logical_block, physical_block in enumerate(block_table):
@@ -1022,7 +1025,9 @@ def test_bf16_gqa_splitk_24q4kv_matches_generic_and_cpu_at_4k() -> None:
         for buffer in reversed(buffers):
             free(buffer, runtime=runtime)
 
-    np.testing.assert_array_equal(grouped, generic)
+    if num_q_heads == 24:
+        # Keep the dense-27B crossover's exact-output contract.
+        np.testing.assert_array_equal(grouped, generic)
     grouped_f32 = (grouped.astype(np.uint32) << 16).view(np.float32)
     logical_key_f32 = (key_bits.astype(np.uint32) << 16).view(np.float32)
     logical_value_f32 = (value_bits.astype(np.uint32) << 16).view(np.float32)
@@ -1042,6 +1047,11 @@ def test_bf16_gqa_splitk_24q4kv_matches_generic_and_cpu_at_4k() -> None:
     cpu *= 1.0 / (1.0 + np.exp(-gate_f32))
     assert np.all(np.isfinite(grouped_f32))
     np.testing.assert_allclose(grouped_f32, cpu, rtol=2e-2, atol=2e-2)
+    if num_q_heads == 16:
+        # Different dot-product reductions can differ by a BF16 rounding step.
+        generic_f32 = (generic.astype(np.uint32) << 16).view(np.float32)
+        for actual in (generic_f32, grouped_f32):
+            assert np.linalg.norm(actual - cpu) <= 8e-3 * np.linalg.norm(cpu)
 
     def probabilities(values: np.ndarray) -> np.ndarray:
         shifted = values - np.max(values, axis=1, keepdims=True)
