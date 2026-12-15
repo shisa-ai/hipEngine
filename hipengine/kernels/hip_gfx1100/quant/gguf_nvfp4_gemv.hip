@@ -111,6 +111,16 @@ __global__ __launch_bounds__(wave * waves_per_block) void gguf_nvfp4_selected_sh
     }
 }
 
+__device__ __forceinline__ int situ_value(unsigned code) {
+#if defined(__gfx1151__)
+    // Select a byte from the eight positive magnitudes in VGPRs.
+    const int mag = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, code & 7) & 255;
+    return code & 8 ? -mag : mag;
+#else
+    return decode_fp4<true>(code);
+#endif
+}
+
 // A wave accumulates both halves of one Inkling gate/up column, sharing the input loads.
 // Each dot follows the selected shared-input projection's lane and reduction order.
 __global__ __launch_bounds__(wave * waves_per_block) void gguf_nvfp4_selected_shared_situ_f32_kernel(
@@ -135,15 +145,18 @@ __global__ __launch_bounds__(wave * waves_per_block) void gguf_nvfp4_selected_sh
     const int group = lane / 8;
     const int first = group * 16 + lane % 8;
     float gate = 0.0f, up = 0.0f;
+#if defined(__gfx1151__)
+    #pragma unroll 4
+#endif
     for (int b = 0; b < blocks; ++b) {
         const float gate_scale = decode_scale(gate_row[group]);
         const float up_scale = decode_scale(up_row[group]);
         const unsigned gate_codes = gate_row[4 + lane], up_codes = up_row[4 + lane];
         const float lo = input[first], hi = input[first + 8];
-        gate = fmaf(gate_scale * decode_fp4<true>(gate_codes & 15), lo, gate);
-        gate = fmaf(gate_scale * decode_fp4<true>(gate_codes >> 4), hi, gate);
-        up = fmaf(up_scale * decode_fp4<true>(up_codes & 15), lo, up);
-        up = fmaf(up_scale * decode_fp4<true>(up_codes >> 4), hi, up);
+        gate = fmaf(gate_scale * situ_value(gate_codes & 15), lo, gate);
+        gate = fmaf(gate_scale * situ_value(gate_codes >> 4), hi, gate);
+        up = fmaf(up_scale * situ_value(up_codes & 15), lo, up);
+        up = fmaf(up_scale * situ_value(up_codes >> 4), hi, up);
         gate_row += bytes_per_block;
         up_row += bytes_per_block;
         input += values_per_block;

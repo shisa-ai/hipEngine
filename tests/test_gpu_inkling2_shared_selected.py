@@ -100,7 +100,8 @@ def test_shared_input_selected_matches_the_selected_projection_over_replicated_r
     np.testing.assert_allclose(unscaled, _reference(x, weights, ids, None, experts, n, m), rtol=2e-5, atol=0.02)
 
 
-@pytest.mark.parametrize("n,width,group,scaled", [(2304, 1152, 8, True), (64, 13, 3, False), (192, 7, 2, True)])
+@pytest.mark.parametrize("n,width,group,scaled", [(2304, 1152, 8, True), (64, 13, 3, False), (192, 7, 2, True),
+                                                  (320, 23, 5, False)])
 def test_shared_gate_up_situ_matches_the_two_kernels(n, width, group, scaled):
     arch = _available()
     runtime = get_hip_runtime()
@@ -108,6 +109,9 @@ def test_shared_gate_up_situ_matches_the_two_kernels(n, width, group, scaled):
     experts, routes = 4, 2 * group
     weights = rng.integers(0, 256, (experts, 2 * width, n // 64, 36), dtype=np.uint8)
     weights[..., :4] = rng.integers(0, 128, weights[..., :4].shape, dtype=np.uint8)
+    if n == 320:
+        # Exercise every signed nibble pair, including tail blocks and negative zero.
+        weights[..., 4:].flat = np.arange(256, dtype=np.uint8)
     hidden = rng.standard_normal((2, n), dtype=np.float32)
     ids = np.resize(np.array([0, 2, -1, 4, 2], np.int32), routes)
     scales = rng.uniform(0.05, 1.5, routes).astype(np.float32)
