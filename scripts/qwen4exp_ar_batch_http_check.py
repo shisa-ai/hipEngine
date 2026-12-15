@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import re
 from pathlib import Path
 import time
 
@@ -171,6 +172,12 @@ def forced(payload: dict, tokens: int) -> dict:
     """
 
     return payload | {"max_tokens": int(tokens), "ignore_eos": True}
+
+
+def stop_probe(text: str) -> tuple[str, str] | None:
+    """Select two interior words, preserving whitespace for exact replay."""
+    match = re.match(r"(\s*\S+)(\s+\S+\s+\S+)(?=\s+\S)", text)
+    return (match[1], match[2]) if match else None
 
 
 def completion_text(row: dict) -> str:
@@ -350,9 +357,15 @@ async def run(args) -> int:
         save()
 
         phase_start = await telemetry(client)
-        stopped = await request(client, args.output, "c1-stop", chat_payload(
-            model, "Repeat this exact sentence: alpha beta gamma delta epsilon.",
-            max_tokens=32, stop=[" beta gamma"]))
+        # Test stop handling independently of instruction following. Replay the
+        # same greedy prompt with a sequence known to occur before the end.
+        payload = chat_payload(model, "Explain why the sky is blue in one sentence.")
+        reference = await request(client, args.output, "c1-stop-reference", payload)
+        probe = stop_probe(completion_text(reference))
+        check(checks, "controls.stop_reference", reference.get("status") == 200 and bool(probe),
+              status=reference.get("status"), text=completion_text(reference)[:80])
+        stopped = await request(client, args.output, "c1-stop", payload | {
+            "stop": [probe[1]]}) if probe else {}
         logprobs = await request(client, args.output, "c1-logprobs", chat_payload(
             model, "Reply with exactly one word: BRAVO", max_tokens=8,
             logprobs=True, top_logprobs=2))
@@ -365,7 +378,7 @@ async def run(args) -> int:
               stop_choice.get("finish_reason") == "stop",
               finish_reason=stop_choice.get("finish_reason"))
         check(checks, "controls.stop_text_excludes_sequence",
-              "beta gamma" not in completion_text(stopped),
+              probe is not None and completion_text(stopped) == probe[0],
               text=completion_text(stopped)[:80])
         check(checks, "controls.logprobs_http_200", logprobs.get("status") == 200,
               status=logprobs.get("status"))
@@ -374,7 +387,7 @@ async def run(args) -> int:
               tokens=len(logprob_content or []))
         report["phases"].append({
             "name": "c1_controls",
-            "rows": [stopped, logprobs],
+            "rows": [stopped, logprobs], "stop_reference": reference,
             "width_delta": width_delta(phase_start, await telemetry(client)),
         })
         save()
