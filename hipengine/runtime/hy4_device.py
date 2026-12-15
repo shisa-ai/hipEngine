@@ -365,7 +365,7 @@ class Hy4DeviceSession:
         if launch is None or self.position < self._prompt_length:
             return False
         packed = self.w._dense_panels.get(ptr)
-        if packed is None or self._bytes.get('head_planes', 0) < k // 32 * 36:
+        if packed is None or self._bytes.get('head_planes', 0) < k // 16 * 20:
             return False
         launch(src, packed, self._buf['head_planes'], dst, n, k, runtime=self.runtime,
                library=self.w._expert_i8_library)
@@ -416,7 +416,7 @@ class Hy4DeviceSession:
             last, (m, width), _, _ = self.w._device[names[-1]]
             panels = self.w._dense_panels
             if (k == width and first in panels and last in panels
-                    and self._bytes.get('head_planes', 0) >= k // 32 * 36):
+                    and self._bytes.get('head_planes', 0) >= k // 16 * 20):
                 launch(src, panels[first], self._buf['head_planes'], dsts[0], n, k,
                        pair=(panels[last], dsts[-1], m), runtime=self.runtime, library=self.w._expert_i8_library)
                 names, dsts = names[1:-1], dsts[1:-1]

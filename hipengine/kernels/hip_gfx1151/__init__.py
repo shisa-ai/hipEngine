@@ -2100,7 +2100,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     routed_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_dot4_decode_f32")
     if replace or not is_registered(routed_key):
         register(routed_key, hy4_decode_q4, replace=replace)
-    decode_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_dot4_decode_f32")
+    decode_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_dot4_group16_decode_f32")
     if replace or not is_registered(decode_key):
         register(decode_key, hy4_decode_panel_q8, replace=replace)
     single_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_single_i8_wmma_prefill_f32_f32")

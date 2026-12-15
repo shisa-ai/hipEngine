@@ -464,20 +464,20 @@ extern "C" int hipengine_hy4_head_panel_q8_i8(const int8_t* planes, const float*
   return gemm_entry<true, true, true>(planes, da, nullptr, weights, te, tr, tc, map, out, rows, n, k, tiles, planes_n, stream);
 }
 
-// Each wave copies 16 adjacent output columns, one K block per column.
-// Singleton projection: one wave quantizes each 32-value input block once.
+// Q8 panels consume independent half waves; Q4_K uses whole 32-input groups.
 // Codes precede scales so both half-wave reads are 16-byte aligned.
+template <int Group>
 __global__ void hy4_decode_stage(const float* x, int8_t* codes, float* scales, int nb) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i / 32 >= nb) return;
+  if (i / Group >= nb) return;
   const float v = x[i];
   float peak = fabsf(v);
 #pragma unroll
-  for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d));
+  for (int d = Group / 2; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d));
   const float scale = peak / 127.f;
   const float inv = scale > 0.f ? 1.f / scale : 0.f;
   codes[i] = max(-127, min(127, __float2int_rn(isfinite(inv) ? v * inv : v / scale)));
-  if (!(i & 31)) scales[i / 32] = scale;
+  if (i % Group == 0) scales[i / Group] = scale;
 }
 
 // Each half wave consumes a complete 144-byte superblock in two 64-byte
@@ -539,7 +539,7 @@ extern "C" int hipengine_hy4_decode_q4(const float* x, const int64_t* ids, const
   if (!x || !ids || !w || !out || !scratch || routes <= 0 || routes > 65535 || (rows != 1 && rows != routes)
       || experts <= 0 || n <= 0) return hipErrorInvalidValue;
   float* scales = reinterpret_cast<float*>(scratch + rows * 1536);
-  hy4_decode_stage<<<rows * 12, 128, 0, stream>>>(x, scratch, scales, rows * 48);
+  hy4_decode_stage<32><<<rows * 12, 128, 0, stream>>>(x, scratch, scales, rows * 48);
   const auto status = hipGetLastError();
   if (status != hipSuccess) return status;
   const dim3 grid((n - 1) / 4 + 1, routes);
@@ -567,7 +567,7 @@ __global__ void hy4_decode_panel(const i32x4* codes, const float* scales, const 
     const uint8_t* p = panel + b * 512;
     const i32x4 w = reinterpret_cast<const i32x4*>(p)[threadIdx.x & 31];
     const i32x4 x = codes[2 * b + side];
-    const float scale = scales[b] * (float)reinterpret_cast<const _Float16*>(panel + nb * 512)[b * 16 + col];
+    const float scale = scales[2 * b + side] * (float)reinterpret_cast<const _Float16*>(panel + nb * 512)[b * 16 + col];
     int dot = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) dot = __builtin_amdgcn_sudot4(true, w[j], true, x[j], dot, false);
@@ -591,7 +591,7 @@ extern "C" int hipengine_hy4_decode_panel_q8(const float* x, const uint8_t* pane
       m < 0 || m % 16 || (m && (!second || !other)))
     return hipErrorInvalidValue;
   float* scales = reinterpret_cast<float*>(scratch + k);
-  hy4_decode_stage<<<(k + 127) / 128, 128, 0, stream>>>(x, scratch, scales, k / 32);
+  hy4_decode_stage<16><<<(k + 127) / 128, 128, 0, stream>>>(x, scratch, scales, k / 16);
   const auto status = hipGetLastError();
   if (status != hipSuccess) return status;
   hy4_decode_panel<<<n / 16 + m / 16, 256, 0, stream>>>(reinterpret_cast<const i32x4*>(scratch), scales,

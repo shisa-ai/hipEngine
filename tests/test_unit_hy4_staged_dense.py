@@ -6,8 +6,8 @@ import pytest
 from hipengine.runtime import hy4_device as mod
 
 
-@pytest.mark.parametrize('pos,packed,size,want', [(2, True, 72, False), (3, True, 72, True),
-                                                  (5, False, 72, False), (5, True, 71, False)])
+@pytest.mark.parametrize('pos,packed,size,want', [(2, True, 80, False), (3, True, 80, True),
+                                                  (5, False, 80, False), (5, True, 79, False)])
 def test_decode_panel_preserves_prompt_tail_and_requires_scratch(pos, packed, size, want):
     calls = []
     s = object.__new__(mod.Hy4DeviceSession)
@@ -20,7 +20,7 @@ def test_decode_panel_preserves_prompt_tail_and_requires_scratch(pos, packed, si
     assert calls == ([(3, 5, 4, 2, 16, 64)] if want else [])
 
 
-@pytest.mark.parametrize('pos,size,paired', [(2, 72, False), (3, 71, False), (5, 72, True)])
+@pytest.mark.parametrize('pos,size,paired', [(2, 80, False), (3, 79, False), (5, 80, True)])
 def test_decode_group_pairs_outer_panels_only_after_prompt(pos, size, paired):
     s = object.__new__(mod.Hy4DeviceSession)
     calls = []

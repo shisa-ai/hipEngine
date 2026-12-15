@@ -93,6 +93,8 @@ def test_hy4_forcing_tracks_public_generation(hy4_model, profile, monkeypatch):
             assert gen.weights._dense_panel_planes == gen.weights._head_panel_planes == 1
             assert gen.weights._half_scores is not None
             assert gen.weights._expert_super is not None
+            assert gen.weights._decode_panel is not None
+            assert gen.weights._decode_q4 is not None
         runner = gen.runner
         params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True, seed=12345)
         ids = list(llm.tokenize('Test prefill and decode. ' * 160))

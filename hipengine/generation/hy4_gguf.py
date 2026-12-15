@@ -306,7 +306,7 @@ _STRICT_HEAD = 'head_panel_i8_wmma_prefill_f32_f32'
 _SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
 
 
-_DECODE_PANEL = 'dense_panel_dot4_decode_f32'
+_DECODE_PANEL = 'dense_panel_dot4_group16_decode_f32'
 _RAW_DECODE = 'pack8_gemv_f32_f32_out'
 _ROUTED_DECODE = 'selected_dot4_decode_f32'
 _RAW_ROUTES = 'selected_wavecol_uniform_fixed_gemv_f32_f32_out'
@@ -320,7 +320,7 @@ def _bind_fast_prefill(generator, resolution):
 
 
 def register_hy4_profiles():
-    """Production and fast share the qualified device prefill plan."""
+    """Production and fast share the qualified device prefill and decode plan."""
     from hipengine.execution_profiles import (
         ExecutionProfile, RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
         register_runtime_profile_plan, registered_runtime_profile_keys,
@@ -347,10 +347,10 @@ def register_hy4_profiles():
             )
         )
         decode = VariantSelection('linear', 'dense_decode',
-                                  _DECODE_PANEL if profile is ExecutionProfile.FAST else _RAW_DECODE,
+                                  _DECODE_PANEL if fast else _RAW_DECODE,
                                   _RAW_DECODE if fast else None, registry_quant='gguf_q8_0')
         routes = VariantSelection('linear', 'expert_decode',
-                                  _ROUTED_DECODE if profile is ExecutionProfile.FAST else _RAW_ROUTES,
+                                  _ROUTED_DECODE if fast else _RAW_ROUTES,
                                   _RAW_ROUTES if fast else None, registry_quant='gguf_q4_k')
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
             selections=(selection, head, scores, *experts, decode, routes), kv_policy='latent_fp32', graph_policy='eager',

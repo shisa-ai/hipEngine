@@ -72,7 +72,7 @@ def hy4_decode_q4(x, ids, w, out, rows, routes, experts, k, n, *, scratch, up=No
 
 
 def hy4_decode_panel_q8(x, packed, scratch, out, n, k, *, pair=None, stream=0, library=None, runtime=None):
-    """Project one row, optionally sharing its codes with a second (panel, output, width)."""
+    """Use 20 scratch bytes per 16 inputs, optionally sharing codes with a second (panel, output, width)."""
     second, other, m = (None, None, 0) if pair is None else pair
     args = (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 2 + (ctypes.c_void_p,) * 2 + (ctypes.c_int, ctypes.c_void_p)
     fn = signed_kernel_fn(library or build_hy4_expert_i8(), 'hipengine_hy4_decode_panel_q8', args, ctypes.c_int)

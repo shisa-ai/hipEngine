@@ -222,8 +222,9 @@ def test_hy4_decode_panel_q8(k):
 
     rng = np.random.default_rng(k)
     n = 48
-    x = rng.standard_normal((k // 32, 32), dtype=np.float32)
+    x = rng.standard_normal((k // 16, 16), dtype=np.float32)
     x[0] = 0
+    x[1] *= 32
     raw = _q8_0_pack(rng.standard_normal((n, k), dtype=np.float32))
     weights = dequantize_gguf_data(raw, GGMLQuantizationType.Q8_0).astype(np.float64)
     d = np.abs(x).max(axis=1, keepdims=True) / np.float32(127)
@@ -238,7 +239,7 @@ def test_hy4_decode_panel_q8(k):
         codes = blocks[..., 2:].reshape(n // 16, 16, k // 32, 2, 16).transpose(0, 2, 3, 1, 4)
         np.testing.assert_array_equal(panels[:, :16 * k], codes.reshape(n // 16, -1))
         np.testing.assert_array_equal(panels[:, 16 * k:], blocks[..., :2].transpose(0, 2, 1, 3).reshape(n // 16, -1))
-        scratch = _alloc((k // 32, 9), np.int32, rt, allocations)
+        scratch = _alloc((k // 16, 5), np.int32, rt, allocations)
         out = _upload(np.full(n + 1, np.nan, np.float32), rt, allocations)
         hy4_decode_panel_q8(_upload(x, rt, allocations), packed, scratch, out, n, k, runtime=rt)
         got = _download(out, (n + 1,), np.float32, rt)
