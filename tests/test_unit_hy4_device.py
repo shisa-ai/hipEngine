@@ -34,8 +34,12 @@ def test_hy4_default_selects_qualified_prefill_and_decode_without_strict_fallbac
         assert expert['selected_variant'] == expected
         value, = [s for s in plan.manifest['selections'] if s['layer'] == 'attention_value']
         assert value['selected_variant'] == ('wmma_fp16_acc32' if plan is fast else 'full_strided_solution')
-    assert [s for s in fast.manifest['selections'] if s['layer'] != 'attention_value'] == [
-        s for s in production.manifest['selections'] if s['layer'] != 'attention_value']
+        score, = [s for s in plan.manifest['selections'] if s['layer'] == 'attention_score']
+        expected = 'strided_fp32' if plan is strict else 'strided_fp16_acc32'
+        assert score['selected_variant'] == ('wmma_score_fp16_acc32' if plan is fast else expected)
+    changed = {'attention_value', 'attention_score'}
+    assert [s for s in fast.manifest['selections'] if s['layer'] not in changed] == [
+        s for s in production.manifest['selections'] if s['layer'] not in changed]
     assert production.strict_manifest_sha256 == strict.manifest_sha256
     assert strict.binder is None and strict.manifest['selections'] != production.manifest['selections']
 

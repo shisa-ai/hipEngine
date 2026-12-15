@@ -95,6 +95,7 @@ class Hy4GGUFGenerator:
         self._fast_decode = False
         self._fast_routes = False
         self._fast_values = False
+        self._score_variant = 'strided_fp16_acc32'
         self._template = None
         if self.tokenizer.chat_template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -160,7 +161,7 @@ class Hy4GGUFGenerator:
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_HEAD)
                         self.weights._head_panel_planes = 1
                         self.weights._half_scores = resolve(
-                            backend=self.backend, layer='attention_score', quant='fp32', variant='strided_fp16_acc32')
+                            backend=self.backend, layer='attention_score', quant='fp32', variant=self._score_variant)
                         if self._fast_values:
                             self.weights._pack_values = True
                             self.weights._value_product = resolve(
@@ -324,10 +325,12 @@ def _bind_fast_prefill(generator, resolution):
     generator._fast_decode = _DECODE_PANEL in variants
     generator._fast_routes = _ROUTED_DECODE in variants
     generator._fast_values = _HALF_VALUE in variants
+    generator._score_variant = next(s['selected_variant'] for s in resolution.manifest['selections']
+                                    if s['layer'] == 'attention_score')
 
 
 def register_hy4_profiles():
-    """Fast additionally uses FP16 attention value operands during prefill."""
+    """Fast uses matrix instructions for both attention products during prefill."""
     from hipengine.execution_profiles import (
         ExecutionProfile, RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
         register_runtime_profile_plan, registered_runtime_profile_keys,
@@ -343,7 +346,10 @@ def register_hy4_profiles():
                                      _STRICT_PANEL if fast else None, registry_quant='gguf_q8_0')
         head = VariantSelection('linear', 'head_panel_prefill', _SINGLE_HEAD if fast else _STRICT_HEAD,
                                 _STRICT_HEAD if fast else None, registry_quant='gguf_q8_0')
-        scores = VariantSelection('attention_score', 'prefill', 'strided_fp16_acc32' if fast else 'strided_fp32',
+        score_variant = 'strided_fp16_acc32' if fast else 'strided_fp32'
+        if profile is ExecutionProfile.FAST:
+            score_variant = 'wmma_score_fp16_acc32'
+        scores = VariantSelection('attention_score', 'prefill', score_variant,
                                   'strided_fp32' if fast else None, registry_quant='fp32')
         experts = tuple(
             VariantSelection(layer, 'expert_prefill', single if fast else strict,

@@ -70,9 +70,36 @@ def value_scratch_bytes(tokens, heads, kv_rank, seq):
 
 
 @lru_cache(maxsize=1)
+def _attention_library():
+    return build_hip(sources=[Path(__file__).with_suffix('.hip')], family='hy4_value', target_arch='gfx1151')
+
+
+@lru_cache(maxsize=1)
+def _score_kernel():
+    return signed_kernel_fn(_attention_library(), 'hipengine_hy4_score_wmma',
+                            (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 7 + (ctypes.c_void_p,), ctypes.c_int)
+
+
+def wmma_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime):
+    """Pack once, then fill only the requested query and key rectangles."""
+    if dim % 16 or max(tokens * heads * max(dim, seq), dim * seq) >= 2**31:
+        return half_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, scratch, runtime)
+    fn = _score_kernel()
+    expected = 0
+    for start, count, prefix in rectangles:
+        if start != expected or count <= 0 or start + count > tokens or not 0 < prefix <= seq:
+            raise ValueError('invalid Hy4 score rectangle')
+        status = fn(query, keys, scores, scratch, tokens, heads, dim, seq, start, count, prefix, 0)
+        if status:
+            (runtime or get_hip_runtime()).check(status)
+        expected += count
+    if expected != tokens:
+        raise ValueError('incomplete Hy4 score rectangles')
+
+
+@lru_cache(maxsize=1)
 def _value_kernel():
-    lib = build_hip(sources=[Path(__file__).with_suffix('.hip')], family='hy4_value', target_arch='gfx1151')
-    return signed_kernel_fn(lib, 'hipengine_hy4_value_wmma',
+    return signed_kernel_fn(_attention_library(), 'hipengine_hy4_value_wmma',
                             (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 5 + (ctypes.c_void_p,), ctypes.c_int)
 
 

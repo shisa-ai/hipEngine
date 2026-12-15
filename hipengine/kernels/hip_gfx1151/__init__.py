@@ -2077,9 +2077,12 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         if replace or not is_registered(key):
             register(key, launcher, replace=replace)
 
-    from hipengine.kernels.hip_gfx1151.attention.hy4_value import full_scores, full_strided_value, half_scores, half_values
+    from hipengine.kernels.hip_gfx1151.attention.hy4_value import (
+        full_scores, full_strided_value, half_scores, half_values, wmma_scores,
+    )
 
-    for variant, product in (('strided_fp32', full_scores), ('strided_fp16_acc32', half_scores)):
+    for variant, product in (('strided_fp32', full_scores), ('strided_fp16_acc32', half_scores),
+                             ('wmma_score_fp16_acc32', wmma_scores)):
         score_key = KernelKey(_capability('BACKEND'), 'attention_score', 'fp32', variant)
         if replace or not is_registered(score_key):
             register(score_key, product, replace=replace)

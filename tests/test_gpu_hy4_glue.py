@@ -450,11 +450,12 @@ def test_hy4_half_values(tokens, seq):
         _release(rt, *ptrs)
 
 
+@pytest.mark.parametrize('product', ['half_scores', 'wmma_scores'])
 @pytest.mark.parametrize('tokens', [1, 7, 33, 63, 64, 65, 127, 128, 129, 512, 4096])
-def test_hy4_half_scores(tokens):
+def test_hy4_half_scores(tokens, product):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.rocblas import get_rocblas
-    from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_scores
+    from hipengine.kernels.hip_gfx1151.attention import hy4_value
     from hipengine.runtime.hy4_attention import _score_rectangles
 
     runtime = get_hip_runtime()
@@ -470,7 +471,7 @@ def test_hy4_half_scores(tokens):
             ptrs.append(_upload(array, runtime)[0])
         q, k, out, scratch = ptrs
         rectangles = list(_score_rectangles(tokens, seq, 0, 0))
-        half_scores(get_rocblas(), q, k, out, tokens, heads, dim, seq, rectangles, scratch, runtime)
+        getattr(hy4_value, product)(get_rocblas(), q, k, out, tokens, heads, dim, seq, rectangles, scratch, runtime)
         got = _download(out, scores.shape, np.float32, runtime)
         ref = query.astype(np.float64).transpose(1, 0, 2) @ keys.astype(np.float64).T
         for start, count, prefix in rectangles:

@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Prefill scores | Tile query and key products with FP16 WMMA and FP32 accumulation | p8192, 129 outputs: 197.77 → 232.71 prefill tok/s | pass (relative L2 < 2.99e-4) | kept in fast | [comparison](../worklog/entries/20261215T163336.203750Z-lhl-hy4-score-wmma-18ac8e.md) |
 | 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Prefill values | Pack latent values and probabilities for FP16 WMMA with FP32 accumulation | p8192, 129 outputs: 153.28 → 197.55 prefill tok/s | pass (relative L2 ≤ 2.99e-4) | kept in fast | [comparison](../worklog/entries/20261215T160551.889465Z-lhl-hy4-value-wmma-a411fe.md) |
 | 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Query and key rotation | Write the cache key in one extra query block | p512, 33 outputs: 16.341 → 16.416 tok/s | pass (bitwise identical, sparse boundary) | kept | [comparison](../worklog/entries/20261215T071937.117914Z-lhl-hy4-query-key-23efc1.md) |
 | 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Router projection | Read the singleton FP32 activation directly instead of staging it | p512, 33 outputs: 16.365 → 16.367 tok/s; projection 1.742 → 1.753 ms | pass (bitwise identical) | rejected (speed) | `decode.Gv5KJ5Ea` |
