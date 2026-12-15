@@ -673,6 +673,8 @@ def test_sparse_history_selection(pos, count):
 # ------------------------------------------------------ fused single-token attention
 
 @pytest.mark.parametrize("pos,window,rows", [(0, 0, 300), (37, 0, 300), (7, 64, 64), (700, 64, 64), (63, 64, 64),
+                                            (510, 512, 512), (511, 512, 512), (512, 512, 512),
+                                            (1773, 512, 512), (1023, 511, 512), (512, 512, 513),
                                             (512, 0, 513), (2047, 0, 2048), (3101, 512, 1024)])
 def test_decode_attention_matches_reference(pos, window, rows):
     from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_decode_attention

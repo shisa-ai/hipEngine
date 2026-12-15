@@ -1139,7 +1139,9 @@ extern "C" int hipengine_hy4_decode_attention_f32(const float* q, const float* k
       || head_dim % 4 || head_dim < kv_rank || (window && pos >= ring_rows && ring_rows != seq)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  if (head_dim == 576 && kv_rank == 512 && seq - 1 <= pos && !window && !ring_rows) {
+  // Wrapping only permutes a window-sized ring; no physical row is masked.
+  const bool all_visible = (!window && !ring_rows) || (window && ring_rows == window);
+  if (head_dim == 576 && kv_rank == 512 && seq - 1 <= pos && all_visible) {
     HY4_LAUNCH_1D((hy4_decode_attention_kernel<5, 4, true>), heads, HY4_ATTN_BLOCK,
                   q, keys, sinks, v, seq, pos, window, ring_rows, kv_rank, head_dim, scale);
   }

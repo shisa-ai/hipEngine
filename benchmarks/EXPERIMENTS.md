@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Decode attention | Skip masks when the ring fits the window exactly | p512, 33 outputs: 15.906 → 16.115 tok/s | pass (bitwise identical, sparse boundary) | kept | [comparison](../worklog/entries/20261215T044719.718587Z-lhl-hy4-ring-098411.md) |
 | 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Dense Q8 decode | Convert up to 1,536 activations inside each projection block | p512, 33 outputs: 15.917 → 15.759 tok/s across four prompts, alternating order | pass (identical IDs, relative L2 below 1.57e-7) | rejected (speed) | `decode.4OshdPJw` |
 | 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Decode quality | Scale dense activations per 16 inputs rather than 32 | Mixed ΔNLL +0.01916; p512 default 13.736 → 15.924 tok/s, below experimental 15.963 | pass | rejected (speed) as standalone optimization | [qualification](../worklog/entries/20261215T000636.740535Z-lhl-hy4-halfwave-8a1bfa.md) |
 | 2026-12-15 | Hy4 Flash Q4_K_M / 8060S | Decode promotion | Combine Q8 and Q4_K signed activation projections | ΔNLL +0.003295 overall, +0.022102 mixed Japanese/English; retrieval 16/16 | fail (category limit +0.020) | withheld | [gate](results/2026-12-15-gfx1151-hy4-decode-quality.json) |
