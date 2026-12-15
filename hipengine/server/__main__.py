@@ -1,0 +1,569 @@
+"""Command-line entry point for the hipEngine OpenAI-compatible server."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from collections.abc import Sequence
+
+from hipengine.execution_profiles import EXECUTION_PROFILE_ENV, ExecutionProfile
+from hipengine.kvcache import (
+    PREFIX_CACHE_CHOICES,
+    PREFIX_CACHE_DEFAULT,
+    resolve_prefix_cache_mode,
+)
+from hipengine.kvcache.dms_config import DMSConfig
+from hipengine.server.api import ServerConfig, create_app
+from hipengine.server.log_style import COLOR_MODES, build_log_config
+from hipengine.speculative.candidate_budget import resolve_explicit_candidate_budget_env
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("value must be >= 1")
+    return parsed
+
+
+def _nonnegative_float(value: str) -> float:
+    parsed = float(value)
+    if parsed < 0.0:
+        raise argparse.ArgumentTypeError("value must be >= 0")
+    return parsed
+
+
+def _env_positive_int(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return None
+    return _positive_int(raw)
+
+
+def _candidate_budget_env() -> int | None:
+    """Read the shared candidate-depth setting and its deprecated alias."""
+
+    try:
+        return resolve_explicit_candidate_budget_env()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("value must be >= 0")
+    return parsed
+
+
+def _env_optional_nonnegative_int(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return None
+    return _nonnegative_int(raw)
+
+
+def _chat_default_max_tokens(value: str) -> int | None:
+    if value.strip().lower() in {"auto", "remaining", "context"}:
+        return None
+    return _positive_int(value)
+
+
+def _env_chat_default_max_tokens(name: str, default: str = "4096") -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        raw = default
+    return _chat_default_max_tokens(raw)
+
+
+def _env_nonnegative_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return float(default)
+    return _nonnegative_float(raw)
+
+
+def _env_optional_nonnegative_float(name: str) -> float | None:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return None
+    return _nonnegative_float(raw)
+
+
+def _env_speculative_mtp_serving(name: str, default: str = "auto") -> str:
+    raw = os.environ.get(name)
+    mode = default if raw is None or raw == "" else raw
+    return mode.strip().lower().replace("-", "_")
+
+
+def _env_speculative_mtp_thinking(name: str, default: str = "hint") -> str:
+    raw = os.environ.get(name)
+    mode = default if raw is None or raw == "" else raw
+    return mode.strip().lower().replace("-", "_")
+
+
+class _CandidateBudgetParser(argparse.ArgumentParser):
+    """Resolve the candidate-depth env only when the flag was omitted.
+
+    ``argparse`` evaluates an argument's ``default`` while building the parser,
+    before it knows whether the flag was supplied.  Resolving the environment
+    there makes an explicit CLI value unable to override an unusable env.  Do
+    it after parsing instead, but keep ``build_parser().parse_args(...)``
+    behavior for callers that rely on the environment as the omitted default.
+    """
+
+    def parse_known_args(
+        self,
+        args: Sequence[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> tuple[argparse.Namespace, list[str]]:
+        parsed, extras = super().parse_known_args(args, namespace)
+        if parsed.speculative_candidate_budget is None:
+            try:
+                parsed.speculative_candidate_budget = _candidate_budget_env()
+            except argparse.ArgumentTypeError as exc:
+                self.error(str(exc))
+        return parsed, extras
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _CandidateBudgetParser(
+        description="Run the hipEngine OpenAI-compatible server"
+    )
+    parser.add_argument("--model", required=True, help="Path or model id served by hipEngine")
+    parser.add_argument(
+        "--backend",
+        default="auto",
+        help=(
+            "Kernel backend key (default: auto-detect gfx1100/gfx1151; "
+            "use HIPENGINE_BACKEND or this flag to force)"
+        ),
+    )
+    parser.add_argument(
+        "--quant",
+        default="auto",
+        help="Quantization key (default: model plugin selection)",
+    )
+    parser.add_argument(
+        "--execution-profile",
+        choices=tuple(profile.value for profile in ExecutionProfile),
+        default=os.environ.get(EXECUTION_PROFILE_ENV),
+        help=(
+            "Execution profile; omitted selects production for models with a "
+            f"certified plan and the migration path otherwise (env {EXECUTION_PROFILE_ENV})"
+        ),
+    )
+    parser.add_argument(
+        "--ar-packed-decode",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Select packed AR decode explicitly; disable both packed and stream decode for serial comparison",
+    )
+    parser.add_argument(
+        "--ar-stream-decode",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Select AR stream decode explicitly; disable both stream and packed decode for serial comparison",
+    )
+    parser.add_argument("--served-model-name", help="Public model id exposed by /v1/models")
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("HIPENGINE_API_KEY"),
+        help="Optional bearer token; defaults to HIPENGINE_API_KEY",
+    )
+    parser.add_argument(
+        "--eager-load",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("HIPENGINE_EAGER_LOAD", True),
+        help="Warm the model/session during server startup (default: true)",
+    )
+    parser.add_argument(
+        "--eager-load-prompt",
+        default=os.environ.get("HIPENGINE_EAGER_LOAD_PROMPT", "one two three four"),
+        help="Prompt used for startup warmup",
+    )
+    parser.add_argument(
+        "--eager-load-max-tokens",
+        type=_positive_int,
+        default=int(os.environ.get("HIPENGINE_EAGER_LOAD_MAX_TOKENS", "1")),
+        help="Generated tokens used for startup warmup (default: 1)",
+    )
+    parser.add_argument(
+        "--max-context-tokens",
+        type=_positive_int,
+        default=_env_positive_int("HIPENGINE_MAX_CONTEXT_TOKENS"),
+        help=(
+            "Resident session/KV context tokens preallocated at startup "
+            "(default: auto = min(model max context, estimated allocatable KV context))"
+        ),
+    )
+    parser.add_argument(
+        "--startup-chat-smoke",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("HIPENGINE_STARTUP_CHAT_SMOKE", True),
+        help=(
+            "Run bounded production-shaped chat requests during eager startup, "
+            "including one on the speculative MTP route when it is enabled "
+            "(env HIPENGINE_STARTUP_CHAT_SMOKE; default: true)"
+        ),
+    )
+    parser.add_argument(
+        "--startup-scratch-probe",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("HIPENGINE_STARTUP_SCRATCH_PROBE", True),
+        help=(
+            "Ask the backend to allocate max-context request scratch during eager startup "
+            "without decoding to the output limit (env HIPENGINE_STARTUP_SCRATCH_PROBE; default: true)"
+        ),
+    )
+    parser.add_argument(
+        "--startup-min-free-mib",
+        type=_nonnegative_int,
+        default=_env_optional_nonnegative_int("HIPENGINE_STARTUP_MIN_FREE_MIB"),
+        help=(
+            "Optional minimum free GPU memory after startup warmup/probes; below this, startup fails "
+            "(env HIPENGINE_STARTUP_MIN_FREE_MIB; default: disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--chat-default-max-tokens",
+        type=_chat_default_max_tokens,
+        default=_env_chat_default_max_tokens("HIPENGINE_CHAT_DEFAULT_MAX_TOKENS"),
+        metavar="N|auto",
+        help=(
+            "Default max_tokens for chat requests that omit it; use 'auto' for remaining context "
+            "(env HIPENGINE_CHAT_DEFAULT_MAX_TOKENS; default: 4096)"
+        ),
+    )
+    parser.add_argument("--dms-metadata", help="External DMS sidecar metadata for single-request compact BF16 KV")
+    parser.add_argument("--dms-prefill-mode", choices=("dense_pool", "layer_outer"), default="dense_pool")
+    parser.add_argument(
+        "--kv-storage",
+        default=os.environ.get("HIPENGINE_KV_STORAGE", "bf16"),
+        help=(
+            "Server-wide KV storage: auto, bf16, or int8_per_token_head "
+            "(default: bf16). With --dms-metadata-path, selects the compact DMS "
+            "codec; otherwise selects dense KV storage. BF16 uses higher-precision "
+            "payloads. INT8 uses per-token/head scales; requested and effective "
+            "storage are reported in diagnostics."
+        ),
+    )
+    parser.add_argument(
+        "--dms-metadata-path",
+        help="DMS sidecar for singleton compact BF16/INT8 KV, DMS-owned prefix caching, and compatible MTP providers; do not combine with --dms-metadata",
+    )
+    parser.add_argument(
+        "--kv-scale-dtype",
+        default=os.environ.get("HIPENGINE_KV_SCALE_DTYPE", "fp32"),
+        help=(
+            "INT8 KV scale dtype: fp16 or fp32 (default: fp32). "
+            "The selected implementation resolves the effective dtype; compact "
+            "DMS INT8 uses fp32 scales."
+        ),
+    )
+    parser.add_argument(
+        "--kv-scale-granularity",
+        default=os.environ.get("HIPENGINE_KV_SCALE_GRANULARITY", "per_token_head"),
+        help="INT8 KV scale granularity (default: per_token_head)",
+    )
+    parser.add_argument(
+        "--generation-batch-window-ms",
+        type=_nonnegative_float,
+        default=_env_nonnegative_float("HIPENGINE_GENERATION_BATCH_WINDOW_MS", 0.0),
+        help="Milliseconds to opt into cold-path coalescing for compatible requests (default: 0 = off)",
+    )
+    parser.add_argument(
+        "--stream-queue-max-chunks",
+        type=_positive_int,
+        default=int(os.environ.get("HIPENGINE_STREAM_QUEUE_MAX_CHUNKS", "16")),
+        help=(
+            "Maximum buffered token chunks per streaming HTTP request "
+            "(env HIPENGINE_STREAM_QUEUE_MAX_CHUNKS; default: 16)"
+        ),
+    )
+    parser.add_argument(
+        "--shutdown-grace-seconds",
+        type=_nonnegative_float,
+        default=_env_nonnegative_float("HIPENGINE_SHUTDOWN_GRACE_SECONDS", 5.0),
+        help=(
+            "Seconds to drain generation before cooperative forced cancellation "
+            "(env HIPENGINE_SHUTDOWN_GRACE_SECONDS; default: 5.0)"
+        ),
+    )
+    parser.add_argument(
+        "--max-queued-requests",
+        type=_positive_int,
+        default=_env_positive_int("HIPENGINE_MAX_QUEUED_REQUESTS"),
+        help=(
+            "Optional OpenAI server generation queue cap before 429 engine_busy "
+            "(env HIPENGINE_MAX_QUEUED_REQUESTS; default: unlimited)"
+        ),
+    )
+    parser.add_argument(
+        "--max-active-requests",
+        type=_positive_int,
+        default=_env_positive_int("HIPENGINE_MAX_ACTIVE_REQUESTS"),
+        help=(
+            "Optional active backend request cap for one generation batch "
+            "(env HIPENGINE_MAX_ACTIVE_REQUESTS; default: unlimited)"
+        ),
+    )
+    parser.add_argument(
+        "--max-chat-sessions",
+        type=_positive_int,
+        default=_env_positive_int("HIPENGINE_MAX_CHAT_SESSIONS"),
+        help=(
+            "Optional app-local chat session cap before 429 engine_busy "
+            "(env HIPENGINE_MAX_CHAT_SESSIONS; default: unlimited)"
+        ),
+    )
+    parser.add_argument(
+        "--request-timeout-ms",
+        type=_nonnegative_float,
+        default=_env_optional_nonnegative_float("HIPENGINE_REQUEST_TIMEOUT_MS"),
+        help="Default request deadline in milliseconds; omitted disables the default (env HIPENGINE_REQUEST_TIMEOUT_MS)",
+    )
+    parser.add_argument(
+        "--speculative-mtp-serving",
+        choices=("off", "opt_in", "auto", "enabled"),
+        default=_env_speculative_mtp_serving("HIPENGINE_SPECULATIVE_MTP_SERVING"),
+        help=(
+            "GGUF MTP serving policy: off, opt_in via request speculative_mtp=true, "
+            "auto with exact-AR fallback until an exact/default MTP route is admitted, "
+            "or enabled to route compatible requests through exact dense MTP by default "
+            "(env HIPENGINE_SPECULATIVE_MTP_SERVING; default: auto)"
+        ),
+    )
+    parser.add_argument(
+        "--speculative-mtp-thinking",
+        choices=("hint", "hard"),
+        default=_env_speculative_mtp_thinking("HIPENGINE_SPECULATIVE_MTP_THINKING"),
+        help=(
+            "MTP thinking policy: hint keeps the thinking hints in the prompt but "
+            "relaxes host-sampler thinking-budget enforcement so thinking requests "
+            "can use the exact raw-argmax MTP route; hard keeps full enforcement and "
+            "treats the thinking budget as a hard MTP blocker (falls back to AR). "
+            "(env HIPENGINE_SPECULATIVE_MTP_THINKING; default: hint)"
+        ),
+    )
+    parser.add_argument(
+        "--speculative-provider",
+        default=os.environ.get("HIPENGINE_SPECULATIVE_PROVIDER"),
+        help=(
+            "Explicit generic speculative provider key; requires --draft-model "
+            "and remains request opt-in (env HIPENGINE_SPECULATIVE_PROVIDER)"
+        ),
+    )
+    parser.add_argument(
+        "--draft-model",
+        default=os.environ.get("HIPENGINE_DRAFT_MODEL"),
+        help=(
+            "Draft-model or MTP-head path. With --speculative-provider it pins "
+            "that provider's draft; alone, the model plugin's declared MTP "
+            "provider loads it. A model whose plugin finds its MTP head beside "
+            "the target needs neither flag (env HIPENGINE_DRAFT_MODEL)"
+        ),
+    )
+    parser.add_argument(
+        "--vision-model",
+        default=os.environ.get("HIPENGINE_VISION_MODEL"),
+        help=(
+            "Optional Qwen4Exp mmproj GGUF for bounded HTTP multimodal input "
+            "(env HIPENGINE_VISION_MODEL)"
+        ),
+    )
+    parser.add_argument(
+        "--vae-model",
+        default=os.environ.get("HIPENGINE_YUE2_VAE_DIR"),
+        help=(
+            "Companion decoder checkpoint for a model that needs one (YuE2 "
+            "decodes with m-a-p/YuE2-Vae; env HIPENGINE_YUE2_VAE_DIR)"
+        ),
+    )
+    parser.add_argument(
+        "--vision-max-pixels",
+        type=_positive_int,
+        default=(
+            None
+            if os.environ.get("HIPENGINE_VISION_MAX_PIXELS") is None
+            else _positive_int(os.environ["HIPENGINE_VISION_MAX_PIXELS"])
+        ),
+        help=(
+            "Decoded-pixel bound for HTTP vision input; default takes the "
+            "engine's declared vision_max_pixels, or 1 MP for the Qwen4Exp "
+            "scope (env HIPENGINE_VISION_MAX_PIXELS)"
+        ),
+    )
+    parser.add_argument(
+        "--vision-max-image-bytes",
+        type=_positive_int,
+        default=(
+            None
+            if os.environ.get("HIPENGINE_VISION_MAX_IMAGE_BYTES") is None
+            else _positive_int(os.environ["HIPENGINE_VISION_MAX_IMAGE_BYTES"])
+        ),
+        help=(
+            "Compressed base64 PNG payload bound for HTTP vision input; "
+            "default scales with the pixel bound "
+            "(env HIPENGINE_VISION_MAX_IMAGE_BYTES)"
+        ),
+    )
+    parser.add_argument(
+        "--mtp-hot-vocab",
+        default=None,
+        help=(
+            "GGUF MTP proposal vocabulary: auto for the packaged map, off for "
+            "the full head, or a JSON map path. Omission uses the profile default."
+        ),
+    )
+    parser.add_argument(
+        "--speculative-candidate-budget",
+        type=_positive_int,
+        default=None,
+        help=(
+            "Candidate depth for the speculative owner. When omitted, use "
+            "the environment setting or resolve from the loaded model's "
+            "serving evidence (env HIPENGINE_SPECULATIVE_CANDIDATE_BUDGET). "
+            "An explicit value bypasses those settings."
+        ),
+    )
+    parser.add_argument(
+        "--metrics",
+        choices=("off", "prometheus"),
+        default=os.environ.get("HIPENGINE_METRICS", "off"),
+        help="Metrics endpoint mode (env HIPENGINE_METRICS; default: off)",
+    )
+    # HTTP uses the engine loop's radix default. HIPENGINE_PREFIX_CACHE is an
+    # explicit override; request-level capability decisions remain in the owner.
+    parser.add_argument(
+        "--prefix-cache",
+        choices=PREFIX_CACHE_CHOICES,
+        default=os.environ.get("HIPENGINE_PREFIX_CACHE"),
+        help=(
+            f"Prefix-cache mode (env HIPENGINE_PREFIX_CACHE; default: "
+            f"{PREFIX_CACHE_DEFAULT}; DMS reuses complete prompts, not partial prefixes)"
+        ),
+    )
+    parser.add_argument(
+        "--info",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("HIPENGINE_INFO", False),
+        help=(
+            "Log one per-request summary at completion: tokens in/out, prefill and "
+            "decode rates, time to first token, wall time, and KV memory "
+            "(env HIPENGINE_INFO; default: false)"
+        ),
+    )
+    parser.add_argument(
+        "--debug",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("HIPENGINE_DEBUG", False),
+        help="Log full HTTP request/response payloads and extra server diagnostics (default: false)",
+    )
+    parser.add_argument(
+        "--replay-dir",
+        default=os.environ.get("HIPENGINE_REPLAY_DIR"),
+        help=(
+            "Opt-in directory for failed-request replay artifacts "
+            "(env HIPENGINE_REPLAY_DIR; default: disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--replay-redaction",
+        choices=("hash", "none"),
+        default=os.environ.get("HIPENGINE_REPLAY_REDACTION", "hash"),
+        help=(
+            "Replay artifact string redaction mode "
+            "(env HIPENGINE_REPLAY_REDACTION; default: hash)"
+        ),
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host")
+    parser.add_argument("--port", type=int, default=8000, help="Bind port")
+    parser.add_argument("--log-level", default="info", help="uvicorn log level")
+    parser.add_argument(
+        "--log-color",
+        choices=COLOR_MODES,
+        default=os.environ.get("HIPENGINE_LOG_COLOR", "auto"),
+        help=(
+            "ANSI color for server logs: auto styles a TTY only (honoring NO_COLOR "
+            "and FORCE_COLOR), always styles redirected output such as a tee'd "
+            "pane, never disables styling "
+            "(env HIPENGINE_LOG_COLOR; default: auto)"
+        ),
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    config = ServerConfig(
+        model=args.model,
+        backend=args.backend,
+        quant=args.quant,
+        execution_profile=args.execution_profile,
+        ar_packed_decode=args.ar_packed_decode,
+        ar_stream_decode=args.ar_stream_decode,
+        served_model_name=args.served_model_name,
+        api_key=args.api_key,
+        eager_load=args.eager_load,
+        eager_load_prompt=args.eager_load_prompt,
+        eager_load_max_tokens=args.eager_load_max_tokens,
+        startup_chat_smoke=args.startup_chat_smoke,
+        startup_scratch_probe=args.startup_scratch_probe,
+        startup_min_free_mib=args.startup_min_free_mib,
+        max_context_tokens=args.max_context_tokens,
+        chat_default_max_tokens=args.chat_default_max_tokens,
+        dms=(DMSConfig(
+            args.dms_metadata, prefill_mode=args.dms_prefill_mode
+        ) if args.dms_metadata else None),
+        kv_storage=args.kv_storage,
+        dms_metadata_path=args.dms_metadata_path,
+        kv_scale_dtype=args.kv_scale_dtype,
+        kv_scale_granularity=args.kv_scale_granularity,
+        generation_batch_window_ms=args.generation_batch_window_ms,
+        stream_queue_max_chunks=args.stream_queue_max_chunks,
+        shutdown_grace_seconds=args.shutdown_grace_seconds,
+        request_timeout_ms=args.request_timeout_ms,
+        metrics=args.metrics,
+        prefix_cache=args.prefix_cache,
+        info=args.info,
+        debug=args.debug,
+        replay_dir=args.replay_dir,
+        replay_redaction=args.replay_redaction,
+        max_queued_requests=args.max_queued_requests,
+        max_active_requests=args.max_active_requests,
+        max_chat_sessions=args.max_chat_sessions,
+        speculative_mtp_serving=args.speculative_mtp_serving,
+        speculative_mtp_thinking=args.speculative_mtp_thinking,
+        speculative_provider=args.speculative_provider,
+        draft_model=args.draft_model,
+        speculative_candidate_budget=args.speculative_candidate_budget,
+        mtp_hot_vocab=args.mtp_hot_vocab,
+        vision_model=args.vision_model,
+        vae_model=args.vae_model,
+        vision_max_pixels=args.vision_max_pixels,
+        vision_max_image_bytes=args.vision_max_image_bytes,
+    )
+    app = create_app(config)
+    try:
+        import uvicorn
+    except Exception as exc:  # pragma: no cover - dependency guard
+        raise RuntimeError("uvicorn is required; reinstall hipengine with its default dependencies") from exc
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level=args.log_level,
+        log_config=build_log_config(mode=args.log_color),
+    )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

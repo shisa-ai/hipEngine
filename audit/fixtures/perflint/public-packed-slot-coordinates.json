@@ -1,0 +1,712 @@
+{
+  "source_capture_sha256": "038a111aafa3e11a629ae7f851c0c4b8b0586c959f50d633f5b4764f2320440f",
+  "source": {
+    "commit": "43602eee1bc28c1905d2fdc670f0054b2a7bd85e",
+    "dirty_fingerprint": "fdade1e71f66cf75339c4636fa4864be67289df8754b87e7be537d080c526a52",
+    "repo_state": {
+      "dirty": true,
+      "dirty_path_count": 1,
+      "dirty_paths": [
+        "audit/triage/worklog.jsonl"
+      ],
+      "execution_affecting_dirty": true,
+      "execution_affecting_paths": [
+        "audit/triage/worklog.jsonl"
+      ],
+      "git_branch": "main",
+      "hipengine_commit": "43602eee1bc28c1905d2fdc670f0054b2a7bd85e",
+      "repo_root": "/home/lhl/hipEngine",
+      "staged_dirty": false,
+      "unstaged_dirty": true,
+      "untracked_count": 1,
+      "untracked_dirty": true,
+      "untracked_paths": [
+        "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+      ]
+    }
+  },
+  "work_valid": true,
+  "source_changed_during_capture": false,
+  "quality": [
+    {
+      "rows": [
+        {
+          "phase": "prefill",
+          "request_id": 2,
+          "physical_slot": null,
+          "resident_storage_slot": null,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [
+                2,
+                3
+              ],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                2,
+                3
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "prefill",
+          "request_id": 3,
+          "physical_slot": null,
+          "resident_storage_slot": 1,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [
+                2,
+                3
+              ],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                2,
+                3
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 2,
+          "physical_slot": 0,
+          "resident_storage_slot": null,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                2,
+                3
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 3,
+          "physical_slot": 1,
+          "resident_storage_slot": 1,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                2,
+                3
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 2,
+          "physical_slot": 0,
+          "resident_storage_slot": null,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                2,
+                3
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 3,
+          "physical_slot": 1,
+          "resident_storage_slot": 1,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                2,
+                3
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 2,
+          "physical_slot": 0,
+          "resident_storage_slot": null,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                2,
+                3
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 3,
+          "physical_slot": 1,
+          "resident_storage_slot": 1,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                2,
+                3
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        }
+      ],
+      "publications": [
+        {
+          "execution_manifest": {
+            "physical_group": {
+              "active_mask": [
+                true,
+                true
+              ],
+              "active_rows": 2,
+              "active_slot_indices": [
+                0,
+                1
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0,
+                1
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 2,
+              "physical_rows": 2,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 2,
+              "request_ids": [
+                0,
+                1
+              ]
+            }
+          },
+          "submitted_work": {
+            "active_mask": [
+              true,
+              true
+            ],
+            "request_ids": [
+              2,
+              3
+            ],
+            "slot_ids": [
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "execution_manifest": {
+            "physical_group": {
+              "active_mask": [
+                true,
+                true
+              ],
+              "active_rows": 2,
+              "active_slot_indices": [
+                0,
+                1
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0,
+                1
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 2,
+              "physical_rows": 2,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 2,
+              "request_ids": [
+                2,
+                3
+              ]
+            }
+          },
+          "submitted_work": {
+            "active_mask": [
+              true,
+              true
+            ],
+            "request_ids": [
+              2,
+              3
+            ],
+            "slot_ids": [
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "execution_manifest": {
+            "physical_group": {
+              "active_mask": [
+                true,
+                true
+              ],
+              "active_rows": 2,
+              "active_slot_indices": [
+                0,
+                1
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0,
+                1
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 2,
+              "physical_rows": 2,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 2,
+              "request_ids": [
+                2,
+                3
+              ]
+            }
+          },
+          "submitted_work": {
+            "active_mask": [
+              true,
+              true
+            ],
+            "request_ids": [
+              2,
+              3
+            ],
+            "slot_ids": [
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "execution_manifest": {
+            "physical_group": {
+              "active_mask": [
+                true,
+                true
+              ],
+              "active_rows": 2,
+              "active_slot_indices": [
+                0,
+                1
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0,
+                1
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 2,
+              "physical_rows": 2,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 2,
+              "request_ids": [
+                2,
+                3
+              ]
+            }
+          },
+          "submitted_work": {
+            "active_mask": [
+              true,
+              true
+            ],
+            "request_ids": [
+              2,
+              3
+            ],
+            "slot_ids": [
+              0,
+              1
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "rows": [
+        {
+          "phase": "prefill",
+          "request_id": 4,
+          "physical_slot": null,
+          "resident_storage_slot": 1,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [
+                4,
+                5
+              ],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                4,
+                5
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "prefill",
+          "request_id": 5,
+          "physical_slot": null,
+          "resident_storage_slot": null,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [
+                4,
+                5
+              ],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                4,
+                5
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 4,
+          "physical_slot": 0,
+          "resident_storage_slot": 1,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                4,
+                5
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 5,
+          "physical_slot": 1,
+          "resident_storage_slot": null,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                4,
+                5
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 4,
+          "physical_slot": 0,
+          "resident_storage_slot": 1,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                4,
+                5
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 5,
+          "physical_slot": 1,
+          "resident_storage_slot": null,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                4,
+                5
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 4,
+          "physical_slot": 0,
+          "resident_storage_slot": 1,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                4,
+                5
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        },
+        {
+          "phase": "decode",
+          "request_id": 5,
+          "physical_slot": 1,
+          "resident_storage_slot": null,
+          "execution_state": {
+            "complete_transaction_contract": false,
+            "fields": {
+              "committed_request_ids": [],
+              "completed_prefill_request_ids": [],
+              "mutation_window": "unknown",
+              "stepped_request_ids": [
+                4,
+                5
+              ]
+            },
+            "observation_point": "after_owner_compute_before_outer_publication"
+          }
+        }
+      ],
+      "publications": [
+        {
+          "execution_manifest": {
+            "physical_group": {
+              "active_mask": [
+                true,
+                true
+              ],
+              "active_rows": 2,
+              "active_slot_indices": [
+                0,
+                1
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0,
+                1
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 2,
+              "physical_rows": 2,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 2,
+              "request_ids": [
+                2,
+                3
+              ]
+            }
+          },
+          "submitted_work": {
+            "active_mask": [
+              true,
+              true
+            ],
+            "request_ids": [
+              4,
+              5
+            ],
+            "slot_ids": [
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "execution_manifest": {
+            "physical_group": {
+              "active_mask": [
+                true,
+                true
+              ],
+              "active_rows": 2,
+              "active_slot_indices": [
+                0,
+                1
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0,
+                1
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 2,
+              "physical_rows": 2,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 2,
+              "request_ids": [
+                4,
+                5
+              ]
+            }
+          },
+          "submitted_work": {
+            "active_mask": [
+              true,
+              true
+            ],
+            "request_ids": [
+              4,
+              5
+            ],
+            "slot_ids": [
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "execution_manifest": {
+            "physical_group": {
+              "active_mask": [
+                true,
+                true
+              ],
+              "active_rows": 2,
+              "active_slot_indices": [
+                0,
+                1
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0,
+                1
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 2,
+              "physical_rows": 2,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 2,
+              "request_ids": [
+                4,
+                5
+              ]
+            }
+          },
+          "submitted_work": {
+            "active_mask": [
+              true,
+              true
+            ],
+            "request_ids": [
+              4,
+              5
+            ],
+            "slot_ids": [
+              0,
+              1
+            ]
+          }
+        },
+        {
+          "execution_manifest": {
+            "physical_group": {
+              "active_mask": [
+                true,
+                true
+              ],
+              "active_rows": 2,
+              "active_slot_indices": [
+                0,
+                1
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0,
+                1
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 2,
+              "physical_rows": 2,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 2,
+              "request_ids": [
+                4,
+                5
+              ]
+            }
+          },
+          "submitted_work": {
+            "active_mask": [
+              true,
+              true
+            ],
+            "request_ids": [
+              4,
+              5
+            ],
+            "slot_ids": [
+              0,
+              1
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

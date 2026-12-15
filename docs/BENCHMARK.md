@@ -1,0 +1,83 @@
+---
+status: normative
+owns: What a published benchmark number carries, anti-gaming, measurement statistics, and the benchmark rollup.
+---
+# Benchmarks
+
+Rewritten 2026-12-11 (lead decision). Host wrappers, server accounting rules,
+standard workloads, the artifact schema and harness gotchas are in
+[`reference/BENCHMARK-HARNESS-NOTES.md`](reference/BENCHMARK-HARNESS-NOTES.md).
+The quality gate is in [`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md).
+
+This file binds **published numbers**: rows in `benchmarks/README.md`, the root
+README, model cards, and claims made to the lead. Loop iterations and rejected
+experiments do not need any of it beyond one row in
+[`../benchmarks/EXPERIMENTS.md`](../benchmarks/EXPERIMENTS.md).
+
+## 1. What a published number carries
+
+A compact JSON artifact under `benchmarks/results/` with:
+
+- model (path, revision or fingerprint) and quant;
+- workload shape: prompt and output length, concurrency, KV policy, warmups;
+- execution profile and variant-manifest hash;
+- host identity, GPU, ROCm and `hipcc` versions;
+- source commit and dirty state;
+- the exact command;
+- results with units (prefill tok/s, decode tok/s, peak GiB);
+- output sanity: finite logits, and greedy output reproduced across repeats.
+
+The shared provenance collector (`hipengine_artifact_provenance`) fills most of
+this. Two hosts of the same architecture are independent: never present their
+rates as before → after unless one same-host protocol measured both.
+
+## 2. Statistics
+
+- End-to-end: one warmup, three measured runs, median reported, with min/max.
+  Stdev above 5% of the median needs a named cause or more runs.
+- Microbenchmark: about 50 warmup and 200 measured iterations.
+- A/B: alternate baseline and candidate in one session on one host.
+- If a result beats the roofline or a comparator by more than 2× in either
+  direction, suspect the measurement before publishing.
+
+## 3. Anti-gaming
+
+A benchmark measures the engine. Tuning to the measured inputs is **invalid**
+and never a win.
+
+- No code that detects prompt text, token sequences, candidate-ID patterns or
+  fixture identity and changes behavior.
+- Acceptance, sampling quality and other prompt-sensitive metrics use the full
+  category suite `benchmarks/prompts/mtpbench-code-general-ja.jsonl` (`code`,
+  `general_en`, `general_ja`, `mixed_ja_en`), with the heldouts
+  `code_markdown_table`, `general_en_explain`, `general_ja_explain` and
+  `mixed_ja_en_review`. A single prompt is a smoke input only.
+- An MTP or speculative speedup needs a true no-MTP AR baseline from the same
+  script, prompts, sampling and timing window. A verifier-derived `off` row is
+  not one.
+- Greedy selection stays greedy. Do not weaken
+  `tests/test_unit_gguf_mtp_bench_metrics.py::test_select_topk_tokens_is_pure_argmax_no_prompt_specific_rerank`.
+- When gaming is found, strip the code and mark every row that cited the
+  number `INVALID`.
+
+Server rows count tokens from hipEngine's own accounting, not from
+re-tokenized text. The rules are in the harness notes.
+
+## 4. Rollup
+
+When a published number changes:
+
+1. Add or replace the row in `benchmarks/README.md`. Keep the current row
+   only; no diary.
+2. Run `python3 scripts/sync_benchmark_readme.py --write`, then `--check`.
+3. Add one dated line to `benchmarks/CHANGELOG.md`: model, quant, workload,
+   old → new, delta, artifact.
+
+Editing the root `README.md` follows [`HOWTO-README.md`](HOWTO-README.md), and
+only when the lead asks.
+
+## 5. Capacity questions
+
+For "does it fit at context X", use the allocation probe
+`scripts/gguf_capacity_probe.py` first (minutes). Run a full-prompt point only
+to confirm a bound the probe found. See `benchmarks/HARNESSES.md`.

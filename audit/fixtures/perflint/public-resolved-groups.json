@@ -1,0 +1,576 @@
+{
+  "schema_version": 1,
+  "kind": "perflint_public_resolved_groups_evidence",
+  "raw_capture": {
+    "path": "/tmp/perflint-resolved-groups-Kp8Thv/capture.json",
+    "sha256": "1cbd20f74e39cd6ff5fead10650bba5cf97d84738e5c8b2deca668429571e052"
+  },
+  "source": {
+    "commit": "25263339e4e00de603c9f9f26e5917bb75d22697",
+    "dirty_fingerprint": "fdade1e71f66cf75339c4636fa4864be67289df8754b87e7be537d080c526a52",
+    "repo_state": {
+      "dirty": true,
+      "dirty_path_count": 1,
+      "dirty_paths": [
+        "audit/triage/worklog.jsonl"
+      ],
+      "execution_affecting_dirty": true,
+      "execution_affecting_paths": [
+        "audit/triage/worklog.jsonl"
+      ],
+      "git_branch": "main",
+      "hipengine_commit": "25263339e4e00de603c9f9f26e5917bb75d22697",
+      "repo_root": "/home/lhl/hipEngine",
+      "staged_dirty": false,
+      "unstaged_dirty": true,
+      "untracked_count": 1,
+      "untracked_dirty": true,
+      "untracked_paths": [
+        "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+      ]
+    }
+  },
+  "source_changed_during_capture": false,
+  "work_valid": true,
+  "entry_point": "LLM.generate_detailed",
+  "model": {
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "exists": true,
+      "path_type": "file",
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "sampled_bytes": 3145728,
+      "size_bytes": 16464440224,
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null
+  },
+  "profile": "production",
+  "raw_quality_references": [
+    {
+      "path": "/tmp/perflint-resolved-groups-Kp8Thv/quality/sample-0.json",
+      "sha256": "3665ad02f35b34fbde260b2cda01da50b396d28279309a852004fb27d6d5f23a"
+    },
+    {
+      "path": "/tmp/perflint-resolved-groups-Kp8Thv/quality/sample-1.json",
+      "sha256": "9a4de406f374d0fe2a8498ff7d30130c74c950c303851fca6d17b297724d6022"
+    }
+  ],
+  "quality": [
+    {
+      "rows": [
+        {
+          "phase": "prefill",
+          "request_id": 1
+        },
+        {
+          "phase": "decode",
+          "request_id": 1
+        },
+        {
+          "phase": "decode",
+          "request_id": 1
+        },
+        {
+          "phase": "decode",
+          "request_id": 1
+        }
+      ],
+      "publications": [
+        {
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              1
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "execution_manifest": {
+            "active_mask": [
+              true
+            ],
+            "active_rows": 1,
+            "graph": {
+              "captured": false,
+              "replay_count": 0
+            },
+            "kind": "gguf_ar_c1_execution_manifest",
+            "logical_c": 1,
+            "mode": "native_c1_eager",
+            "model_step": {
+              "complete_c1_layer_replays": 0,
+              "complete_c1_session_replays": 0,
+              "host_model_row_iterations": 0,
+              "host_model_row_loop_sites": 0
+            },
+            "physical_group": {
+              "active_mask": [
+                true
+              ],
+              "active_rows": 1,
+              "active_slot_indices": [
+                0
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 1,
+              "physical_rows": 1,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 1,
+              "request_ids": [
+                0
+              ]
+            },
+            "physical_rows": 1,
+            "rows": 1,
+            "schema": 1
+          }
+        },
+        {
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              1
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "execution_manifest": {
+            "active_mask": [
+              true
+            ],
+            "active_rows": 1,
+            "graph": {
+              "captured": false,
+              "replay_count": 0
+            },
+            "kind": "gguf_ar_c1_execution_manifest",
+            "logical_c": 1,
+            "mode": "native_c1_eager",
+            "model_step": {
+              "complete_c1_layer_replays": 0,
+              "complete_c1_session_replays": 0,
+              "host_model_row_iterations": 0,
+              "host_model_row_loop_sites": 0
+            },
+            "physical_group": {
+              "active_mask": [
+                true
+              ],
+              "active_rows": 1,
+              "active_slot_indices": [
+                0
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 1,
+              "physical_rows": 1,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 1,
+              "request_ids": [
+                1
+              ]
+            },
+            "physical_rows": 1,
+            "rows": 1,
+            "schema": 1
+          }
+        },
+        {
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              1
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "execution_manifest": {
+            "active_mask": [
+              true
+            ],
+            "active_rows": 1,
+            "graph": {
+              "captured": false,
+              "replay_count": 0
+            },
+            "kind": "gguf_ar_c1_execution_manifest",
+            "logical_c": 1,
+            "mode": "native_c1_eager",
+            "model_step": {
+              "complete_c1_layer_replays": 0,
+              "complete_c1_session_replays": 0,
+              "host_model_row_iterations": 0,
+              "host_model_row_loop_sites": 0
+            },
+            "physical_group": {
+              "active_mask": [
+                true
+              ],
+              "active_rows": 1,
+              "active_slot_indices": [
+                0
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 1,
+              "physical_rows": 1,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 1,
+              "request_ids": [
+                1
+              ]
+            },
+            "physical_rows": 1,
+            "rows": 1,
+            "schema": 1
+          }
+        },
+        {
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              1
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "execution_manifest": {
+            "active_mask": [
+              true
+            ],
+            "active_rows": 1,
+            "graph": {
+              "captured": false,
+              "replay_count": 0
+            },
+            "kind": "gguf_ar_c1_execution_manifest",
+            "logical_c": 1,
+            "mode": "native_c1_eager",
+            "model_step": {
+              "complete_c1_layer_replays": 0,
+              "complete_c1_session_replays": 0,
+              "host_model_row_iterations": 0,
+              "host_model_row_loop_sites": 0
+            },
+            "physical_group": {
+              "active_mask": [
+                true
+              ],
+              "active_rows": 1,
+              "active_slot_indices": [
+                0
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 1,
+              "physical_rows": 1,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 1,
+              "request_ids": [
+                1
+              ]
+            },
+            "physical_rows": 1,
+            "rows": 1,
+            "schema": 1
+          }
+        }
+      ]
+    },
+    {
+      "rows": [
+        {
+          "phase": "prefill",
+          "request_id": 2
+        },
+        {
+          "phase": "decode",
+          "request_id": 2
+        },
+        {
+          "phase": "decode",
+          "request_id": 2
+        },
+        {
+          "phase": "decode",
+          "request_id": 2
+        }
+      ],
+      "publications": [
+        {
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              2
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "execution_manifest": {
+            "active_mask": [
+              true
+            ],
+            "active_rows": 1,
+            "graph": {
+              "captured": false,
+              "replay_count": 0
+            },
+            "kind": "gguf_ar_c1_execution_manifest",
+            "logical_c": 1,
+            "mode": "native_c1_eager",
+            "model_step": {
+              "complete_c1_layer_replays": 0,
+              "complete_c1_session_replays": 0,
+              "host_model_row_iterations": 0,
+              "host_model_row_loop_sites": 0
+            },
+            "physical_group": {
+              "active_mask": [
+                true
+              ],
+              "active_rows": 1,
+              "active_slot_indices": [
+                0
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 1,
+              "physical_rows": 1,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 1,
+              "request_ids": [
+                1
+              ]
+            },
+            "physical_rows": 1,
+            "rows": 1,
+            "schema": 1
+          }
+        },
+        {
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              2
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "execution_manifest": {
+            "active_mask": [
+              true
+            ],
+            "active_rows": 1,
+            "graph": {
+              "captured": false,
+              "replay_count": 0
+            },
+            "kind": "gguf_ar_c1_execution_manifest",
+            "logical_c": 1,
+            "mode": "native_c1_eager",
+            "model_step": {
+              "complete_c1_layer_replays": 0,
+              "complete_c1_session_replays": 0,
+              "host_model_row_iterations": 0,
+              "host_model_row_loop_sites": 0
+            },
+            "physical_group": {
+              "active_mask": [
+                true
+              ],
+              "active_rows": 1,
+              "active_slot_indices": [
+                0
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 1,
+              "physical_rows": 1,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 1,
+              "request_ids": [
+                2
+              ]
+            },
+            "physical_rows": 1,
+            "rows": 1,
+            "schema": 1
+          }
+        },
+        {
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              2
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "execution_manifest": {
+            "active_mask": [
+              true
+            ],
+            "active_rows": 1,
+            "graph": {
+              "captured": false,
+              "replay_count": 0
+            },
+            "kind": "gguf_ar_c1_execution_manifest",
+            "logical_c": 1,
+            "mode": "native_c1_eager",
+            "model_step": {
+              "complete_c1_layer_replays": 0,
+              "complete_c1_session_replays": 0,
+              "host_model_row_iterations": 0,
+              "host_model_row_loop_sites": 0
+            },
+            "physical_group": {
+              "active_mask": [
+                true
+              ],
+              "active_rows": 1,
+              "active_slot_indices": [
+                0
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 1,
+              "physical_rows": 1,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 1,
+              "request_ids": [
+                2
+              ]
+            },
+            "physical_rows": 1,
+            "rows": 1,
+            "schema": 1
+          }
+        },
+        {
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              2
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "execution_manifest": {
+            "active_mask": [
+              true
+            ],
+            "active_rows": 1,
+            "graph": {
+              "captured": false,
+              "replay_count": 0
+            },
+            "kind": "gguf_ar_c1_execution_manifest",
+            "logical_c": 1,
+            "mode": "native_c1_eager",
+            "model_step": {
+              "complete_c1_layer_replays": 0,
+              "complete_c1_session_replays": 0,
+              "host_model_row_iterations": 0,
+              "host_model_row_loop_sites": 0
+            },
+            "physical_group": {
+              "active_mask": [
+                true
+              ],
+              "active_rows": 1,
+              "active_slot_indices": [
+                0
+              ],
+              "execution_row_mapping": "dense_active_rows",
+              "global_slot_indices": [
+                0
+              ],
+              "group_count": 1,
+              "group_index": 0,
+              "logical_c": 1,
+              "physical_rows": 1,
+              "physical_slot_base": 0,
+              "physical_slot_extent": 1,
+              "request_ids": [
+                2
+              ]
+            },
+            "physical_rows": 1,
+            "rows": 1,
+            "schema": 1
+          }
+        }
+      ]
+    }
+  ],
+  "check": {
+    "status": "passed",
+    "failures": [],
+    "unknown": [],
+    "scope": "c1 resolved owner mapping, not device memory ownership"
+  },
+  "limitations": [
+    "Decode publication-boundary host mapping only; not device memory ownership.",
+    "Prefill publications may contain the prior decode manifest and are excluded from the decode check."
+  ]
+}

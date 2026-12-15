@@ -1,0 +1,830 @@
+{
+  "model": "Inkling 2 Mini mainline UD-Q4_K_M",
+  "profile": "production",
+  "manifest_sha256": "91e9b46c9a8fe9ed590b626af2d0ee0840a8bcd447aa26ce1ffc1f5686184072",
+  "provenance": {
+    "kind": "hipengine_artifact_provenance",
+    "schema_version": 3,
+    "collected_at": "2026-12-14T12:12:01.039465+00:00",
+    "host_name": "epyc",
+    "repo_root": "/home/lhl/hipEngine",
+    "hipengine_commit": "cc13b310d28ada9f49cbdfe755c988f37110d5da",
+    "git_branch": "inkling2-mini",
+    "staged_dirty": false,
+    "unstaged_dirty": false,
+    "untracked_dirty": false,
+    "untracked_count": 0,
+    "dirty": false,
+    "dirty_paths": [],
+    "dirty_path_count": 0,
+    "untracked_paths": [],
+    "execution_affecting_dirty": false,
+    "execution_affecting_paths": [],
+    "configured_backend": "hip_gfx1100",
+    "resolved_backend": "hip_gfx1100",
+    "target_arch": "gfx1100",
+    "device_name": "AMD Radeon Pro W7900",
+    "model_path": "/home/lhl/.cache/hipengine-inkling-gguf-test/Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
+    "model_revision": null,
+    "model_fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "1e29c800fc4499b7d63ddda2458ccae6890f325b74d8603f2ae9aa2d54b97948",
+      "size_bytes": 16610544608,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8304748016,
+        16609496032
+      ],
+      "exists": true,
+      "path_type": "file"
+    },
+    "quant": "UD-Q4_K_M",
+    "kv_dtype": "fp32",
+    "command": [
+      "scripts/inkling2_decode_bench.py",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--execution-profile",
+      "production",
+      "--quant",
+      "UD-Q4_K_M",
+      "--max-sequence-length",
+      "33024",
+      "--prompt-tokens",
+      "47",
+      "575",
+      "2057",
+      "8192",
+      "16384",
+      "32768",
+      "--output-tokens",
+      "128",
+      "--warmup",
+      "1",
+      "--reps",
+      "3",
+      "--output",
+      "/tmp/ink-lc.T9Ljf22P/final-local.json"
+    ],
+    "environment": {
+      "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/inkling-finish.EG77x7l6/compiler.txt",
+      "HIPENGINE_INKLING2_MINI_GGUF": "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf"
+    },
+    "rocm_version": "HIP version: 7.2.53211-3d9ef42",
+    "hipcc_version": "HIP version: 7.2.53211-3d9ef42\nAMD clang version 22.0.0git (/srcdest/rocm-llvm f58b06dce1f9c15707c5f808fd002e18c2accf7e)\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/lib/llvm/bin\n",
+    "build_profile": null,
+    "timing_protocol": "one greedy stream, prefix cache off, drafting off; first_token_s is request start to the first non-empty text delta; the decode window is that delta to stream close over the decode steps it contains, which is the output tokens minus the leading tokens that decode to no text",
+    "warmups": 1,
+    "repetitions": 3,
+    "profiler": null
+  },
+  "quality": {
+    "profile_command": [
+      "/home/lhl/hipEngine/.venv/bin/python",
+      "scripts/inkling2_profile_gate.py",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--candidate",
+      "production",
+      "--json",
+      "/tmp/ink-lc.T9Ljf22P/final-profile.json"
+    ],
+    "profile_gates": {
+      "control_semantics": true,
+      "isolation": true,
+      "public_route": true,
+      "quality_section_2_11": true,
+      "repeat_determinism": true,
+      "task_quality": true
+    },
+    "profile_global": {
+      "damage_line_kl": 0.05,
+      "failed": [],
+      "flip_damage_rate": 0.0,
+      "kl_median": 2.9282079039634384e-11,
+      "kl_p90": 0.00034755031042263526,
+      "passed": true,
+      "rows": 675,
+      "thresholds": {
+        "flip_damage_rate": 0.03,
+        "kl_median": 0.001,
+        "kl_p90": 0.02,
+        "top1_rate": 0.96
+      },
+      "top1_agreement": 0.9985185185185185
+    },
+    "task": {
+      "candidate_correct": 9,
+      "cases": 12,
+      "criterion": "no case correct under strict may be wrong under the candidate",
+      "generated_ids_identical_cases": 11,
+      "improved_cases": [],
+      "passed": true,
+      "regressed_cases": [],
+      "strict_correct": 9
+    },
+    "quality_command": [
+      "quality_gate.py",
+      "--model",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--output",
+      "/tmp/ink-lc.T9Ljf22P/final-quality.json"
+    ],
+    "checks": {
+      "gold_nll_mean": true,
+      "gold_nll_categories": true,
+      "retrieval": true,
+      "determinism": true,
+      "finite": true
+    },
+    "gold_tokens": 4030,
+    "delta_nll_mean": -5.753974153742166e-05,
+    "retrieval": {
+      "reference_correct": 16,
+      "candidate_correct": 16,
+      "items": [
+        "long_retrieval_en_p8192",
+        "long_retrieval_ja_p8192",
+        "long_retrieval_en_p16384",
+        "long_retrieval_ja_p16384"
+      ]
+    }
+  },
+  "local_protocol": "scripts/inkling2_decode_bench.py, one warmup then three repeats, 128 greedy outputs. Separate aux.py MODEL run on same runtime with only documentation edits: sum wall time in Inkling2TextSession.prefill_block, sample card1 mem_info_vram_used every 20 ms (whole device, not allocation high-water). All IDs matched local bench.",
+  "local": [
+    {
+      "prompt_tokens": 47,
+      "decode_tok_s": {
+        "median": 55.75192204059409,
+        "min": 55.613811285664234,
+        "max": 55.87857392838377
+      },
+      "first_text_s": {
+        "median": 0.11791821010410786,
+        "min": 0.11780918901786208,
+        "max": 0.11875574290752411
+      },
+      "graph": {
+        "captures": 1,
+        "capture_s": 0.012259026678899923,
+        "replays_per_token": 0.9921259842519685
+      },
+      "output_ids_sha256": [
+        "f0aa9dfea4122ea2d60a33f6de8be130124b88483711445457b07f5c82c6b7e5"
+      ],
+      "prefill_tok_s": {
+        "median": 396.989079,
+        "min": 389.24124,
+        "max": 399.24132
+      },
+      "peak_device_gib": 15.586639404296875
+    },
+    {
+      "prompt_tokens": 575,
+      "decode_tok_s": {
+        "median": 53.78668894365489,
+        "min": 53.71488535414632,
+        "max": 54.06236771152375
+      },
+      "first_text_s": {
+        "median": 0.36827825382351875,
+        "min": 0.36750952200964093,
+        "max": 0.3683952847495675
+      },
+      "graph": {
+        "captures": 1,
+        "capture_s": 0.012645808358987173,
+        "replays_per_token": 0.9921259842519685
+      },
+      "output_ids_sha256": [
+        "65c11cc073f94e5458af887f71bb009b00495d744f969f87b69f45c019b68555"
+      ],
+      "prefill_tok_s": {
+        "median": 1548.16032,
+        "min": 1537.101845,
+        "max": 1549.689631
+      },
+      "peak_device_gib": 16.317760467529297
+    },
+    {
+      "prompt_tokens": 2057,
+      "decode_tok_s": {
+        "median": 52.43414895007039,
+        "min": 52.394061397306444,
+        "max": 52.50203318654277
+      },
+      "first_text_s": {
+        "median": 1.3771284450776875,
+        "min": 1.3719075778499246,
+        "max": 1.3835106980986893
+      },
+      "graph": {
+        "captures": 1,
+        "capture_s": 0.01269011308128635,
+        "replays_per_token": 0.9921259842519685
+      },
+      "output_ids_sha256": [
+        "e6bb006d0eb37520acf33be14eea646b563a7d73048da6c853276d9152bb3167"
+      ],
+      "prefill_tok_s": {
+        "median": 1468.511619,
+        "min": 1467.991491,
+        "max": 1470.067391
+      },
+      "peak_device_gib": 16.950626373291016
+    },
+    {
+      "prompt_tokens": 8192,
+      "decode_tok_s": {
+        "median": 49.50714842477917,
+        "min": 49.48105003620299,
+        "max": 49.5835135489663
+      },
+      "first_text_s": {
+        "median": 5.906059850007296,
+        "min": 5.901769396848977,
+        "max": 5.915374237112701
+      },
+      "graph": {
+        "captures": 1,
+        "capture_s": 0.01219294872134924,
+        "replays_per_token": 0.9921259842519685
+      },
+      "output_ids_sha256": [
+        "2305325908bbc3eca36ffc7c25cef53fe8584ee2a9e4db4c7fe8a97fa2cf71c1"
+      ],
+      "prefill_tok_s": {
+        "median": 1378.185486,
+        "min": 1377.898001,
+        "max": 1379.208699
+      },
+      "peak_device_gib": 17.325618743896484
+    },
+    {
+      "prompt_tokens": 16384,
+      "decode_tok_s": {
+        "median": 46.522501954935684,
+        "min": 46.360640780650066,
+        "max": 46.53746958428593
+      },
+      "first_text_s": {
+        "median": 13.628417473752052,
+        "min": 13.614887776784599,
+        "max": 13.63737784512341
+      },
+      "graph": {
+        "captures": 1,
+        "capture_s": 0.012763027412196001,
+        "replays_per_token": 0.9921259842519685
+      },
+      "output_ids_sha256": [
+        "dcbc8580e87b3c12ffbe21b66da694cfd95340dc0c121725bff47355e5fe17e5"
+      ],
+      "prefill_tok_s": {
+        "median": 1201.93461,
+        "min": 1201.218863,
+        "max": 1202.536269
+      },
+      "peak_device_gib": 17.829524993896484
+    },
+    {
+      "prompt_tokens": 32768,
+      "decode_tok_s": {
+        "median": 41.64415271609859,
+        "min": 41.629591246259814,
+        "max": 41.780204320182875
+      },
+      "first_text_s": {
+        "median": 34.312950351275504,
+        "min": 34.2608611821197,
+        "max": 34.321692262310535
+      },
+      "graph": {
+        "captures": 1,
+        "capture_s": 0.012609834627558788,
+        "replays_per_token": 0.9921259842519685
+      },
+      "output_ids_sha256": [
+        "2f645d8ed5f71f76a974ceefcb18b5faa6607aa92fab35e993c0c378122c3689"
+      ],
+      "prefill_tok_s": {
+        "median": 957.113603,
+        "min": 956.059033,
+        "max": 957.464738
+      },
+      "peak_device_gib": 18.83343505859375
+    }
+  ],
+  "http_protocol": "H = hipEngine production FP32 KV, L = llama.cpp HIP f16 KV, 49/49 layers offloaded. One stream, no drafting or prompt reuse. Repeat scripts.inkling2_decode_bench._SEED token IDs via prompt_ids. Stream /v1/completions vs /completion at temperature 0, ignore EOS. First nonempty text at token one; decode = 127 / seconds from first text to close. Warmup HL, measured LH HL LH HL. Deltas are medians of paired ratios, not ratios of medians. Different generated IDs possible. First difference is zero-based. No llama.cpp logits or isolated memory measurements.",
+  "server_commands": {
+    "H": [
+      "/home/lhl/hipEngine/.venv/bin/python",
+      "-m",
+      "hipengine.server",
+      "--model",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--port",
+      "19362",
+      "--host",
+      "127.0.0.1",
+      "--log-level",
+      "warning",
+      "--served-model-name",
+      "inkling",
+      "--kv-storage",
+      "auto",
+      "--max-context-tokens",
+      "33024",
+      "--max-active-requests",
+      "1",
+      "--prefix-cache",
+      "off",
+      "--speculative-mtp-serving",
+      "off",
+      "--execution-profile",
+      "production"
+    ],
+    "L": [
+      "/tmp/ink-lc.T9Ljf22P/build/bin/llama-server",
+      "-m",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+      "--port",
+      "19363",
+      "-ngl",
+      "999",
+      "-np",
+      "1",
+      "-c",
+      "33024",
+      "-fa",
+      "auto",
+      "--no-cache-prompt",
+      "-cram",
+      "0",
+      "-lv",
+      "4"
+    ]
+  },
+  "llama_cpp": "e1d0e16f7e9c7cc7917258709e21989f0ecfd093",
+  "llama_build": "cmake -S llama -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGGML_HIP_GRAPHS=ON -DLLAMA_BUILD_MTMD=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_CURL=OFF && cmake --build build --target llama-server -j12",
+  "http_driver": "python http_pair.py MODEL 47 575 2057 8171 8192 8193 16384 32768",
+  "seed_ids": [
+    100887,
+    151661,
+    149876,
+    150580,
+    155515,
+    153490,
+    149881,
+    156689,
+    11,
+    150151,
+    163493,
+    151170,
+    149880,
+    149878,
+    151256,
+    157296,
+    153671,
+    13,
+    220,
+    54084,
+    150161,
+    149916,
+    174470,
+    173816,
+    149920,
+    149876,
+    154093,
+    149879,
+    149876,
+    155425,
+    13,
+    220
+  ],
+  "http": [
+    {
+      "prompt_tokens": 47,
+      "first_difference": 84,
+      "paired_decode_delta_pct": {
+        "median": 8.546676,
+        "min": 8.305392,
+        "max": 9.186837
+      },
+      "H": {
+        "decode_tok_s": {
+          "median": 54.662953,
+          "min": 54.465806,
+          "max": 54.782915
+        },
+        "first_text_s": {
+          "median": 0.12283,
+          "min": 0.121912,
+          "max": 0.123269
+        },
+        "request_s": {
+          "median": 2.445884,
+          "min": 2.440714,
+          "max": 2.455007
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "bc8b628489627fd94a3b02f4308e91e73dc6ede91dda1eac8e69140f471b12d2"
+      },
+      "L": {
+        "decode_tok_s": {
+          "median": 50.331393,
+          "min": 50.143496,
+          "max": 50.374424
+        },
+        "first_text_s": {
+          "median": 0.152572,
+          "min": 0.151076,
+          "max": 0.153741
+        },
+        "request_s": {
+          "median": 2.675831,
+          "min": 2.672234,
+          "max": 2.686473
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "5cd4a3af70ffeb19e5784812eb5cd7e266c1dfc8a8066aff8f21d2bcc38a5550",
+        "server_prompt_tok_s": {
+          "median": 309.150807,
+          "min": 306.792517,
+          "max": 312.205232
+        }
+      }
+    },
+    {
+      "prompt_tokens": 575,
+      "first_difference": 105,
+      "paired_decode_delta_pct": {
+        "median": 5.995288,
+        "min": 5.92785,
+        "max": 6.609146
+      },
+      "H": {
+        "decode_tok_s": {
+          "median": 53.046475,
+          "min": 52.996014,
+          "max": 53.151397
+        },
+        "first_text_s": {
+          "median": 0.377911,
+          "min": 0.376506,
+          "max": 0.378989
+        },
+        "request_s": {
+          "median": 2.772333,
+          "min": 2.765907,
+          "max": 2.774807
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "e28c4fe9030598a8fa312bd2ef877b1acd647d91766854767280cc54a6250416"
+      },
+      "L": {
+        "decode_tok_s": {
+          "median": 50.035975,
+          "min": 49.85632,
+          "max": 50.050482
+        },
+        "first_text_s": {
+          "median": 0.518678,
+          "min": 0.514952,
+          "max": 0.519445
+        },
+        "request_s": {
+          "median": 3.057577,
+          "min": 3.05239,
+          "max": 3.065315
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "218b28bd1c7b314168cb33388953b236cc6da74d7bb41159f3d4f93be3fa4fb2",
+        "server_prompt_tok_s": {
+          "median": 1110.055846,
+          "min": 1108.476471,
+          "max": 1118.022325
+        }
+      }
+    },
+    {
+      "prompt_tokens": 2057,
+      "first_difference": null,
+      "paired_decode_delta_pct": {
+        "median": 5.292935,
+        "min": 5.121634,
+        "max": 6.024372
+      },
+      "H": {
+        "decode_tok_s": {
+          "median": 51.649846,
+          "min": 51.615763,
+          "max": 51.733252
+        },
+        "first_text_s": {
+          "median": 1.40561,
+          "min": 1.404139,
+          "max": 1.408627
+        },
+        "request_s": {
+          "median": 3.865294,
+          "min": 3.859954,
+          "max": 3.866565
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "c1df40001dcc22d26d44abfdd7a126c2e27040ec305c6280f41b3783c6588c71"
+      },
+      "L": {
+        "decode_tok_s": {
+          "median": 49.053483,
+          "min": 48.793736,
+          "max": 49.10099
+        },
+        "first_text_s": {
+          "median": 1.524593,
+          "min": 1.521092,
+          "max": 1.528865
+        },
+        "request_s": {
+          "median": 4.112137,
+          "min": 4.110531,
+          "max": 4.131658
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "c1df40001dcc22d26d44abfdd7a126c2e27040ec305c6280f41b3783c6588c71",
+        "server_prompt_tok_s": {
+          "median": 1350.198847,
+          "min": 1346.334593,
+          "max": 1353.376731
+        }
+      }
+    },
+    {
+      "prompt_tokens": 8171,
+      "first_difference": null,
+      "paired_decode_delta_pct": {
+        "median": 2.255773,
+        "min": 2.164329,
+        "max": 2.865892
+      },
+      "H": {
+        "decode_tok_s": {
+          "median": 49.031156,
+          "min": 48.98652,
+          "max": 49.300921
+        },
+        "first_text_s": {
+          "median": 5.977504,
+          "min": 5.971406,
+          "max": 5.978929
+        },
+        "request_s": {
+          "median": 8.565918,
+          "min": 8.552401,
+          "max": 8.570054
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "9ae0cdc12be270c1ac87be5b86261e1a7ca7b88e183c4199a43cdb39d8dad7a5"
+      },
+      "L": {
+        "decode_tok_s": {
+          "median": 47.940209,
+          "min": 47.927374,
+          "max": 47.967382
+        },
+        "first_text_s": {
+          "median": 5.970941,
+          "min": 5.968409,
+          "max": 5.973771
+        },
+        "request_s": {
+          "median": 8.620074,
+          "min": 8.618252,
+          "max": 8.621404
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "9ae0cdc12be270c1ac87be5b86261e1a7ca7b88e183c4199a43cdb39d8dad7a5",
+        "server_prompt_tok_s": {
+          "median": 1369.027576,
+          "min": 1368.400286,
+          "max": 1369.623753
+        }
+      }
+    },
+    {
+      "prompt_tokens": 8192,
+      "first_difference": 32,
+      "paired_decode_delta_pct": {
+        "median": 2.121001,
+        "min": 1.945207,
+        "max": 2.400452
+      },
+      "H": {
+        "decode_tok_s": {
+          "median": 49.027115,
+          "min": 48.953306,
+          "max": 49.12588
+        },
+        "first_text_s": {
+          "median": 5.996309,
+          "min": 5.993662,
+          "max": 6.036753
+        },
+        "request_s": {
+          "median": 8.587917,
+          "min": 8.578857,
+          "max": 8.628654
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "1dfec805b88ea331f7d7b328303b2e1c0831179aabc2fc3cfb00d780ed59f43a"
+      },
+      "L": {
+        "decode_tok_s": {
+          "median": 48.007188,
+          "min": 47.97428,
+          "max": 48.022573
+        },
+        "first_text_s": {
+          "median": 6.003434,
+          "min": 5.998,
+          "max": 6.009721
+        },
+        "request_s": {
+          "median": 8.648985,
+          "min": 8.645026,
+          "max": 8.654311
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "46282bf4d1289f602499457d09f4b7a09fdcac862bced719457d9811651f0fe3",
+        "server_prompt_tok_s": {
+          "median": 1365.100509,
+          "min": 1363.679871,
+          "max": 1366.302269
+        }
+      }
+    },
+    {
+      "prompt_tokens": 8193,
+      "first_difference": 31,
+      "paired_decode_delta_pct": {
+        "median": 2.457179,
+        "min": 2.278024,
+        "max": 2.879348
+      },
+      "H": {
+        "decode_tok_s": {
+          "median": 49.140736,
+          "min": 49.113127,
+          "max": 49.360347
+        },
+        "first_text_s": {
+          "median": 6.02357,
+          "min": 6.020461,
+          "max": 6.031901
+        },
+        "request_s": {
+          "median": 8.606086,
+          "min": 8.597173,
+          "max": 8.617767
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "44f388c0d7a5db729215d0aedec1befba36d35cb2549dd65c2ae45ae3864252e"
+      },
+      "L": {
+        "decode_tok_s": {
+          "median": 47.991283,
+          "min": 47.900612,
+          "max": 48.039476
+        },
+        "first_text_s": {
+          "median": 5.991793,
+          "min": 5.989287,
+          "max": 5.999311
+        },
+        "request_s": {
+          "median": 8.640954,
+          "min": 8.632947,
+          "max": 8.644941
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "763bbdf93ad3de08432371f29aacd2f7853938d44caa6a14443a2160d0d17c98",
+        "server_prompt_tok_s": {
+          "median": 1367.959137,
+          "min": 1366.198583,
+          "max": 1368.538383
+        }
+      }
+    },
+    {
+      "prompt_tokens": 16384,
+      "first_difference": null,
+      "paired_decode_delta_pct": {
+        "median": -1.332696,
+        "min": -1.769986,
+        "max": -1.241864
+      },
+      "H": {
+        "decode_tok_s": {
+          "median": 46.063118,
+          "min": 45.990696,
+          "max": 46.203409
+        },
+        "first_text_s": {
+          "median": 13.765489,
+          "min": 13.762052,
+          "max": 13.775623
+        },
+        "request_s": {
+          "median": 16.522766,
+          "min": 16.517831,
+          "max": 16.529609
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "9f2f7bbf01584e0ee204b3f6022cf9bbed8423ce2e2ad61b530e6926c0edb510"
+      },
+      "L": {
+        "decode_tok_s": {
+          "median": 46.773787,
+          "min": 46.56902,
+          "max": 46.858176
+        },
+        "first_text_s": {
+          "median": 12.962086,
+          "min": 12.959283,
+          "max": 12.993278
+        },
+        "request_s": {
+          "median": 15.680754,
+          "min": 15.67109,
+          "max": 15.711978
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "9f2f7bbf01584e0ee204b3f6022cf9bbed8423ce2e2ad61b530e6926c0edb510",
+        "server_prompt_tok_s": {
+          "median": 1264.407048,
+          "min": 1261.385498,
+          "max": 1264.676273
+        }
+      }
+    },
+    {
+      "prompt_tokens": 32768,
+      "first_difference": 0,
+      "paired_decode_delta_pct": {
+        "median": -7.197978,
+        "min": -7.352433,
+        "max": -6.87069
+      },
+      "H": {
+        "decode_tok_s": {
+          "median": 41.124102,
+          "min": 41.027391,
+          "max": 41.224501
+        },
+        "first_text_s": {
+          "median": 34.617043,
+          "min": 34.582969,
+          "max": 34.648073
+        },
+        "request_s": {
+          "median": 37.707057,
+          "min": 37.67487,
+          "max": 37.728766
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "2249279430f77166c0fbfd261512a0d4e3f2d9ed26c7f53056980f8eb6acf85c"
+      },
+      "L": {
+        "decode_tok_s": {
+          "median": 44.3003,
+          "min": 44.233063,
+          "max": 44.343125
+        },
+        "first_text_s": {
+          "median": 32.568735,
+          "min": 32.550094,
+          "max": 32.586255
+        },
+        "request_s": {
+          "median": 35.435535,
+          "min": 35.414123,
+          "max": 35.45741
+        },
+        "identical_repeats": true,
+        "ids_sha256_json": "9f2f7bbf01584e0ee204b3f6022cf9bbed8423ce2e2ad61b530e6926c0edb510",
+        "server_prompt_tok_s": {
+          "median": 1006.356291,
+          "min": 1005.801623,
+          "max": 1006.94778
+        }
+      }
+    }
+  ]
+}

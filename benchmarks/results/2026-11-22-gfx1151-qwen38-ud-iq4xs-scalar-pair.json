@@ -1,0 +1,241 @@
+{
+  "source": "edba1a3cb9efa9fa80055b5ee18f7bf3beb4a776",
+  "tracked_diff_sha256": "f7ede8144aaa74d830a3c38044ec4e1d701b0f0470a0caa8f67da64fe5228b56",
+  "model": {
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null,
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97",
+      "size_bytes": 16464440224,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "exists": true,
+      "path_type": "file"
+    }
+  },
+  "power": {
+    "ac": "1",
+    "profile": "performance",
+    "dpm": "auto"
+  },
+  "ar": {
+    "512": {
+      "wall_s": [
+        12.148906375980005,
+        12.137731056893244
+      ],
+      "post_prefill_ms": [
+        10684.31,
+        10703.564999999999
+      ],
+      "prefill_ms": [
+        1457.3229999999999,
+        1427.317
+      ],
+      "median_decode_transitions_s": 11.875897248631546
+    },
+    "2049": {
+      "wall_s": [
+        17.449839296983555,
+        17.1608256038744
+      ],
+      "post_prefill_ms": [
+        11285.368999999999,
+        11271.095000000001
+      ],
+      "prefill_ms": [
+        6153.485000000001,
+        5878.36
+      ],
+      "median_decode_transitions_s": 11.260634721585177
+    },
+    "4096": {
+      "wall_s": [
+        22.940698623890057,
+        22.51153504103422
+      ],
+      "post_prefill_ms": [
+        10755.437999999998,
+        10761.899999999998
+      ],
+      "prefill_ms": [
+        12170.038,
+        11733.951000000001
+      ],
+      "median_decode_transitions_s": 11.80443523767576
+    }
+  },
+  "short_b3": {
+    "requests": 18,
+    "pooled_wall_tok_s": 18.21391238081258
+  },
+  "trace": {
+    "counts": {
+      "warm": 620,
+      "sample": 620
+    },
+    "sha256": "1d7ded7619f0baa322880129a803c35f543de126e194179695655aba94d45498",
+    "command": [
+      "/home/lhl/miniforge3/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+      "--disable-signal-handlers",
+      "true",
+      "--kernel-trace",
+      "--output-format",
+      "csv",
+      "-d",
+      "/tmp/qwen38-ud-cross.QRilQRCt/profiles/gap54-ar-p512-gap54",
+      "-o",
+      "trace",
+      "--",
+      "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+      "-m",
+      "hipengine.server",
+      "--model",
+      "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "--backend",
+      "hip_gfx1151",
+      "--quant",
+      "gguf_q4_k_m",
+      "--execution-profile",
+      "production",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18757",
+      "--served-model-name",
+      "qwen38-ud",
+      "--eager-load",
+      "--max-context-tokens",
+      "4352",
+      "--max-active-requests",
+      "1",
+      "--kv-storage",
+      "bf16",
+      "--prefix-cache",
+      "off",
+      "--speculative-mtp-serving",
+      "opt_in",
+      "--speculative-candidate-budget",
+      "3"
+    ]
+  },
+  "ar_manifest": {
+    "command": [
+      "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+      "-m",
+      "hipengine.server",
+      "--model",
+      "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "--backend",
+      "hip_gfx1151",
+      "--quant",
+      "gguf_q4_k_m",
+      "--execution-profile",
+      "production",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18753",
+      "--served-model-name",
+      "qwen38-ud",
+      "--eager-load",
+      "--max-context-tokens",
+      "4352",
+      "--max-active-requests",
+      "1",
+      "--kv-storage",
+      "bf16",
+      "--prefix-cache",
+      "off",
+      "--speculative-mtp-serving",
+      "opt_in",
+      "--speculative-candidate-budget",
+      "3"
+    ],
+    "launcher": "/tmp/qwen38-ud-cross.QRilQRCt/run.py hipengine ar --visit gap54-ar --reps 2 --shape-only --shape-lengths 512,2049,4096 --source-pin edba1a3cb9efa9fa80055b5ee18f7bf3beb4a776 --tracked-diff-sha256 f7ede8144aaa74d830a3c38044ec4e1d701b0f0470a0caa8f67da64fe5228b56",
+    "raw_sha256": "4189c73856d70b7f0ad3d5465d4eb1b9b3d98d961cf6f34c7e8e52046d64b503"
+  },
+  "b3_manifest": {
+    "command": [
+      "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+      "-m",
+      "hipengine.server",
+      "--model",
+      "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "--backend",
+      "hip_gfx1151",
+      "--quant",
+      "gguf_q4_k_m",
+      "--execution-profile",
+      "production",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18753",
+      "--served-model-name",
+      "qwen38-ud",
+      "--eager-load",
+      "--max-context-tokens",
+      "4352",
+      "--max-active-requests",
+      "1",
+      "--kv-storage",
+      "bf16",
+      "--prefix-cache",
+      "off",
+      "--speculative-mtp-serving",
+      "opt_in",
+      "--speculative-candidate-budget",
+      "3"
+    ],
+    "launcher": "/tmp/qwen38-ud-cross.QRilQRCt/run.py hipengine b3 --visit gap54-b3 --reps 1 --heldouts benchmarks/prompts/gdn-prefill-category-heldouts.jsonl --source-pin edba1a3cb9efa9fa80055b5ee18f7bf3beb4a776 --tracked-diff-sha256 f7ede8144aaa74d830a3c38044ec4e1d701b0f0470a0caa8f67da64fe5228b56",
+    "raw_sha256": "1129db2dab02c55da381261d7dfd661c3beeaa81d938d4f2d4886d9a6a954535"
+  },
+  "prototype_bracket_sha256": "fb7b0a5749d9d6b9a227dc2eb706334724490aea65afb5f3adcadc9dfb5c325f",
+  "prototype_bracket": {
+    "ar-512": {
+      "a1": {
+        "wall_s": 12.196708574425429,
+        "post_prefill_ms": 10759.302,
+        "prefill_ms": 1430.125
+      },
+      "cols4": {
+        "wall_s": 12.130340652540326,
+        "post_prefill_ms": 10694.257,
+        "prefill_ms": 1429.1115
+      },
+      "a2": {
+        "wall_s": 12.197594304336235,
+        "post_prefill_ms": 10758.3135,
+        "prefill_ms": 1431.7735
+      }
+    },
+    "ar-2049": {
+      "a1": {
+        "wall_s": 17.527604502509348,
+        "post_prefill_ms": 11351.235,
+        "prefill_ms": 6165.668000000001
+      },
+      "cols4": {
+        "wall_s": 17.454820807441138,
+        "post_prefill_ms": 11275.1515,
+        "prefill_ms": 6169.346
+      },
+      "a2": {
+        "wall_s": 17.527693128446117,
+        "post_prefill_ms": 11348.9595,
+        "prefill_ms": 6167.9455
+      }
+    },
+    "b3": {
+      "a1": 18.19381067726728,
+      "cols4": 18.187644606658502,
+      "a2": 18.18286582467
+    }
+  }
+}

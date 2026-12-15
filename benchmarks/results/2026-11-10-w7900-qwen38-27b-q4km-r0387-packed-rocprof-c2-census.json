@@ -1,0 +1,3145 @@
+{
+  "schema": 1,
+  "kind": "gfx1100_gguf_concurrency_c2_graph_replay_census",
+  "created_at": "2026-11-10T22:48:49.638748+00:00",
+  "status": "c2_graph_replay_census_complete",
+  "passed": true,
+  "performance_claim": false,
+  "claim_level": "native_c2_graph_replay_profiler_census",
+  "workload": {
+    "model": "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+    "quant": "Q4_K_M",
+    "kv_dtype": "bf16",
+    "backend": "hip_gfx1100",
+    "prompt_tokens_per_row": 512,
+    "profiled_decode_transitions": 1,
+    "c1_rows": 1,
+    "c2_rows": 2,
+    "physical_bucket_width": 2,
+    "active_mask": [
+      true,
+      true
+    ],
+    "c1_decode_mode": "graph",
+    "c2_decode_mode": "graph",
+    "submission_transport": "hipgraph",
+    "sampling": "greedy_top1",
+    "speculative_decode": false
+  },
+  "correctness": {
+    "c1_all_tokens_exact": true,
+    "c2_all_tokens_exact": true,
+    "physical_shape_exact": true,
+    "expected_token_id": 9707,
+    "c1_generated_token_ids": [
+      9707,
+      9707,
+      9707
+    ],
+    "c2_warmup_token_ids": [
+      9707,
+      9707
+    ],
+    "c2_profile_token_ids": [
+      9707,
+      9707
+    ],
+    "phase_b_gate": "benchmarks/results/2026-07-16-gfx1100-gguf-concurrency-b4-category-lifecycle.json"
+  },
+  "execution_manifest": {
+    "schema": 1,
+    "kind": "gguf_packed_ar_execution_manifest",
+    "mode": "decode_graph_replay",
+    "claim_level": "exact_hybrid",
+    "rows": 2,
+    "physical_rows": 2,
+    "active_rows": 2,
+    "active_mask": [
+      true,
+      true
+    ],
+    "linear_attention_decode_path": "indexed_batch",
+    "gdn_recurrent_decode_path": "indexed_singleton",
+    "full_attention_decode_path": "kv_live_spans_batch",
+    "moe_decode_path": "dense_ffn_rows",
+    "lm_head_decode_path": "q6_rowtile_f32_logits",
+    "sampler_decode_path": "argmax_i32_rows",
+    "metadata_prepare_path": "device_positions_persistent",
+    "layers": {
+      "total": 64,
+      "linear_attention": 48,
+      "full_attention": 16
+    },
+    "model_step": {
+      "complete_c1_session_replays": 0,
+      "complete_c1_layer_replays": 0,
+      "host_model_row_loop_sites": 0,
+      "host_model_row_iterations": 0,
+      "per_row_model_subgraph_invocations": 0,
+      "expected_exact_row_local_kernel_launches": 0
+    },
+    "layer_families": {
+      "projection": {
+        "execution": "packed_native",
+        "packed_native_work": [
+          "embedding",
+          "full_attention_qkv_o",
+          "moe_selected_and_shared_projections",
+          "linear_attention_qkv_gate",
+          "linear_attention_alpha",
+          "linear_attention_beta",
+          "linear_attention_ssm_out_fp32_input"
+        ],
+        "exact_row_local_work": [],
+        "host_row_loop_sites": 0,
+        "host_row_iterations": 0,
+        "exact_row_local_kernel_launches": 0
+      },
+      "conv_gdn": {
+        "execution": "packed_native",
+        "packed_native_work": [
+          "conv_decode_indexed",
+          "gdn_recurrent_decode_indexed_fp32_out"
+        ],
+        "exact_row_local_work": [],
+        "host_row_loop_sites": 0,
+        "host_row_iterations": 0,
+        "exact_row_local_kernel_launches": 0
+      },
+      "normalization": {
+        "execution": "packed_native",
+        "packed_native_work": [
+          "packed_layer_and_output_norms",
+          "linear_attention_attn_norm"
+        ],
+        "exact_row_local_work": [],
+        "host_row_loop_sites": 0,
+        "host_row_iterations": 0,
+        "exact_row_local_kernel_launches": 0
+      },
+      "full_attention": {
+        "execution": "packed_native",
+        "decode_path": "kv_live_spans_batch",
+        "kv_abi": "KVLiveSpans",
+        "layer_invocations": 16,
+        "row_positions": 2,
+        "live_counts": [
+          514,
+          514
+        ],
+        "host_row_loop_sites": 0,
+        "host_row_iterations": 0,
+        "exact_row_local_kernel_launches": 0
+      },
+      "moe_ffn": {
+        "execution": "packed_native",
+        "decode_path": "dense_ffn_rows",
+        "layer_invocations": 64,
+        "router_rows": 2,
+        "top_k": 0,
+        "selected_lanes": 0,
+        "lane_to_row": "selected_lane // top_k",
+        "host_row_loop_sites": 0,
+        "host_row_iterations": 0,
+        "exact_row_local_kernel_launches": 0
+      },
+      "lm_head": {
+        "execution": "packed_native",
+        "decode_path": "q6_rowtile_f32_logits",
+        "layer_invocations": 1,
+        "output_rows": 2,
+        "full_vocab_host_readback": false,
+        "host_row_loop_sites": 0,
+        "host_row_iterations": 0,
+        "exact_row_local_kernel_launches": 0
+      },
+      "sampler": {
+        "execution": "packed_native",
+        "decode_path": "argmax_i32_rows",
+        "layer_invocations": 1,
+        "host_row_loop_sites": 0,
+        "host_row_iterations": 0,
+        "exact_row_local_kernel_launches": 0,
+        "device_result": "argmax_i32_rows_feedback_i64",
+        "host_readback": "none_in_steady_replay"
+      }
+    },
+    "host_device_movement": {
+      "host_to_device_metadata_copies": 0,
+      "host_to_device_metadata_bytes": 0,
+      "device_metadata_prepare_launches": 1,
+      "device_token_feedback_launches": 1,
+      "device_layer_record_launches": 0,
+      "host_to_device_input_copies": 0,
+      "host_to_device_input_bytes": 0,
+      "host_to_device_total_copies": 0,
+      "host_to_device_total_bytes": 0,
+      "device_to_device_state_import_copies": 0,
+      "device_to_device_state_scatter_copies": 0,
+      "diagnostic_layer_capture_device_to_host_copies": 0,
+      "device_to_host_vector_copies": 0,
+      "device_to_host_vector_values": 0,
+      "device_to_host_vector_bytes": 0,
+      "device_to_host_scalar_copies": 0
+    },
+    "synchronizations": 0,
+    "scalar_fallbacks": 0,
+    "state_import_slots": 0,
+    "state_import_slot_indices": [],
+    "linear_state_storage": "packed_workspace",
+    "scatter_state": false,
+    "steady_packed_state_reused": true,
+    "profiler_contract": {
+      "expected_execution_buckets": [
+        "packed_native"
+      ],
+      "expected_exact_row_local_kernel_launches": 0,
+      "require_cached_build": true
+    },
+    "graph_setup_movement": {
+      "host_to_device_input_copies": 2,
+      "host_to_device_input_bytes": 18,
+      "host_to_device_active_mask_copies": 1,
+      "host_to_device_active_mask_bytes": 2,
+      "device_metadata_prepare_launches": 1,
+      "device_to_device_state_import_copies": 0,
+      "imported_slot_indices": [],
+      "staged_block_table": false,
+      "staged_block_table_bytes": 0
+    },
+    "graph": {
+      "captured": true,
+      "capture_count": 1,
+      "replay_count": 1,
+      "replayed_steps": 1,
+      "replay_call_synchronizations": 1,
+      "bucket_key": {
+        "schema_version": 1,
+        "backend": "hip_gfx1100",
+        "target_arch": "gfx1100",
+        "model_identity_sha256": "148f01d0b78c75575847bbd2ec679872f45a9102f3ef12264d5b693655d50139",
+        "physical_rows": 2,
+        "active_rows": 2,
+        "active_mask": [
+          true,
+          true
+        ],
+        "state_generations": [
+          513,
+          513
+        ],
+        "replay_context_limit": 514,
+        "context_bucket": 768,
+        "block_size": 256,
+        "max_positions": 1024,
+        "steps_per_replay": 1,
+        "max_replay_steps": 1,
+        "record_steps": 1,
+        "record_layer_ids": [],
+        "hidden_size": 5120,
+        "vocab_size": 248320,
+        "layer_types": [
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention"
+        ],
+        "kv_storage_dtype": "bf16",
+        "kv_storage_layout": "uniform",
+        "kv_scale_dtype": "fp16",
+        "kv_scale_granularity": "per_token_head",
+        "use_wmma_prefill": true,
+        "use_gemv_decode": true,
+        "decode_repack": true,
+        "host_token_embedding": true,
+        "lm_head_threads": 128,
+        "lm_head_stage1_blocks": 485,
+        "metadata_prepare_path": "device_positions_persistent",
+        "token_feedback_path": "device_i32_to_i64",
+        "weight_role_sha256": "aa1d71e2b5e485b5e4309b348ffc2eb488f198197b475ba8e97ac2a6e8469808",
+        "buffer_identity_sha256": "b3c9b488bd2559d183898064b2e89fbdce4c02b5ac084ebed82bd001a6c09297",
+        "buffer_count": 1118,
+        "key_sha256": "b6b65048f8653c60e2285dc03c8b15ee743a7f69f8114934b9ab99cb012d43c6"
+      },
+      "record_layer_ids": [],
+      "diagnostic_readback": {
+        "token_vector_copies": 1,
+        "token_values": 2,
+        "layer_hidden_copies": 0,
+        "layer_hidden_values": 0,
+        "inside_replay": false
+      },
+      "transport": {
+        "schema_version": 1,
+        "transport": "hipgraph",
+        "backend": "hip_gfx1100",
+        "gfx_arch": "gfx1100",
+        "source": "hip_runtime_graph",
+        "graph_handle": 94721254282464,
+        "graph_exec": 94721253042224,
+        "launches": 1,
+        "submission_started": false,
+        "native_fallbacks": 0,
+        "closed": false,
+        "packed_decode_graph_key_sha256": "b6b65048f8653c60e2285dc03c8b15ee743a7f69f8114934b9ab99cb012d43c6",
+        "physical_rows": 2,
+        "replayed_steps": 1
+      }
+    }
+  },
+  "profiler_census": {
+    "route_check_passed": true,
+    "packed_concurrency": 2,
+    "c3_family_census": {
+      "route_check_passed": true,
+      "full_attention": {
+        "passed": true,
+        "path": "kv_live_spans_batch",
+        "context_dispatches": 16,
+        "kv_write_dispatches": 16,
+        "row_extent": 2
+      },
+      "moe_ffn": {
+        "passed": true,
+        "path": "dense_ffn_rows",
+        "selected_lanes": 0,
+        "selected_gate_up_dispatches": 0,
+        "selected_down_dispatches": 0,
+        "combine_dispatches": 0,
+        "dense_gate_up_dispatches": 64,
+        "dense_down_dispatches": 64
+      },
+      "lm_head_sampler": {
+        "passed": true,
+        "lm_head_path": "q6_rowtile_f32_logits",
+        "sampler_path": "argmax_i32_rows",
+        "expected_lm_head_dispatches": 1,
+        "lm_head_dispatches": 1,
+        "argmax_stage1_dispatches": 1,
+        "argmax_stage2_dispatches": 1,
+        "full_vocab_host_readback": false
+      },
+      "host_device_movement": {
+        "passed": true,
+        "expected_copy_dispatches": 0,
+        "observed_copy_dispatches": 0,
+        "expected_metadata_prepare_dispatches": 1,
+        "observed_metadata_prepare_dispatches": 1
+      }
+    },
+    "family_attribution": {
+      "c1": {
+        "total_dispatches": 823,
+        "total_duration_ns": 30579279,
+        "families": [
+          {
+            "family": "dense_projection",
+            "dispatches": 385,
+            "total_duration_ns": 24130096,
+            "total_duration_ms": 24.130096,
+            "share_of_gpu_duration": 0.7890995729493818,
+            "kernels": [
+              {
+                "kernel": "void (anonymous namespace)::q4_k_t16_dense_dual_local32_silu_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned short*, long, long)",
+                "dispatches": 64,
+                "total_duration_ns": 9969490
+              },
+              {
+                "kernel": "void (anonymous namespace)::q4_k_t16_dense_single_local32_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+                "dispatches": 160,
+                "total_duration_ns": 6423780
+              },
+              {
+                "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_bf16_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long, long)",
+                "dispatches": 64,
+                "total_duration_ns": 5792931
+              },
+              {
+                "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_bf16_kernel<...>(unsigned short const*, unsigned char const*, float*, long, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 1482933
+              },
+              {
+                "kernel": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+                "dispatches": 96,
+                "total_duration_ns": 460962
+              }
+            ]
+          },
+          {
+            "family": "moe_selected_combine",
+            "dispatches": 48,
+            "total_duration_ns": 2806748,
+            "total_duration_ms": 2.806748,
+            "share_of_gpu_duration": 0.09178594433178101,
+            "kernels": [
+              {
+                "kernel": "void (anonymous namespace)::qk_t16_selected_direct_gemv_kernel<...>(unsigned short const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                "dispatches": 48,
+                "total_duration_ns": 2806748
+              }
+            ]
+          },
+          {
+            "family": "full_attention_core",
+            "dispatches": 96,
+            "total_duration_ns": 1939657,
+            "total_duration_ms": 1.939657,
+            "share_of_gpu_duration": 0.06343043601518532,
+            "kernels": [
+              {
+                "kernel": "void (anonymous namespace)::qwen35_paged_full_attn_decode_context_tensor_batch_kernel<...>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, long, long, long, long, long, long, long, float)",
+                "dispatches": 16,
+                "total_duration_ns": 1710974
+              },
+              {
+                "kernel": "void gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel<...>(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long, long, long, long)",
+                "dispatches": 16,
+                "total_duration_ns": 69881
+              },
+              {
+                "kernel": "void (anonymous namespace)::qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel<...>(float const*, unsigned short const*, unsigned short*, unsigned short*, int const*, long const*, long, long, long, long, long)",
+                "dispatches": 16,
+                "total_duration_ns": 52000
+              },
+              {
+                "kernel": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+                "dispatches": 16,
+                "total_duration_ns": 47801
+              },
+              {
+                "kernel": "(anonymous namespace)::qwen35_full_attn_gate_mul_bf16_kernel(float const*, unsigned short const*, unsigned short*, long)",
+                "dispatches": 16,
+                "total_duration_ns": 30361
+              },
+              {
+                "kernel": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+                "dispatches": 16,
+                "total_duration_ns": 28640
+              }
+            ]
+          },
+          {
+            "family": "linear_attention_state",
+            "dispatches": 96,
+            "total_duration_ns": 987889,
+            "total_duration_ms": 0.987889,
+            "share_of_gpu_duration": 0.03230583036310307,
+            "kernels": [
+              {
+                "kernel": "void (anonymous namespace)::qwen35_gdn_recurrent_rmsnorm_gate_lowp_kernel<...>(float const*, unsigned short const*, unsigned short const*, unsigned short const*, float const*, float const*, float const*, float*, float*, unsigned short*, float, long, long, long, long)",
+                "dispatches": 48,
+                "total_duration_ns": 839967
+              },
+              {
+                "kernel": "void (anonymous namespace)::qwen35_linear_attn_conv_decode_lowp_kernel<...>(unsigned short const*, float*, float const*, float*, long, long)",
+                "dispatches": 48,
+                "total_duration_ns": 147922
+              }
+            ]
+          },
+          {
+            "family": "other",
+            "dispatches": 128,
+            "total_duration_ns": 530646,
+            "total_duration_ms": 0.530646,
+            "share_of_gpu_duration": 0.017353123335576356,
+            "kernels": [
+              {
+                "kernel": "void gguf_norm_fixed5120_wave256_kernel<...>(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float)",
+                "dispatches": 128,
+                "total_duration_ns": 530646
+              }
+            ]
+          },
+          {
+            "family": "norm_residual",
+            "dispatches": 65,
+            "total_duration_ns": 164123,
+            "total_duration_ms": 0.164123,
+            "share_of_gpu_duration": 0.005367131121698455,
+            "kernels": [
+              {
+                "kernel": "gguf_bf16_add_kernel(unsigned short const*, unsigned short const*, unsigned short*, long)",
+                "dispatches": 64,
+                "total_duration_ns": 152842
+              },
+              {
+                "kernel": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+                "dispatches": 1,
+                "total_duration_ns": 11281
+              }
+            ]
+          },
+          {
+            "family": "lm_head_sampler",
+            "dispatches": 2,
+            "total_duration_ns": 9000,
+            "total_duration_ms": 0.009,
+            "share_of_gpu_duration": 0.00029431694579849316,
+            "kernels": [
+              {
+                "kernel": "(anonymous namespace)::argmax_rows_stage1_i32_kernel(float const*, float*, int*, long, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 5960
+              },
+              {
+                "kernel": "(anonymous namespace)::argmax_rows_stage2_i32_kernel(float const*, int const*, int*, float*, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 3040
+              }
+            ]
+          },
+          {
+            "family": "metadata_lifecycle",
+            "dispatches": 2,
+            "total_duration_ns": 6400,
+            "total_duration_ms": 0.0064,
+            "share_of_gpu_duration": 0.00020929205034559513,
+            "kernels": [
+              {
+                "kernel": "(anonymous namespace)::commit_packed_decode_graph_step_kernel(int const*, long*, long*, long*, unsigned char const*, int*, long*, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 3240
+              },
+              {
+                "kernel": "(anonymous namespace)::prepare_packed_decode_metadata_from_positions_kernel(int*, long const*, long*, int*, int*, int*, int*, long*, unsigned char const*, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 3160
+              }
+            ]
+          },
+          {
+            "family": "embedding",
+            "dispatches": 1,
+            "total_duration_ns": 4720,
+            "total_duration_ms": 0.00472,
+            "share_of_gpu_duration": 0.0001543528871298764,
+            "kernels": [
+              {
+                "kernel": "gguf_q4_k_embedding_bf16_out_kernel(long const*, unsigned char const*, unsigned short*, int, int, int)",
+                "dispatches": 1,
+                "total_duration_ns": 4720
+              }
+            ]
+          }
+        ],
+        "unclassified": {
+          "dispatches": 128,
+          "total_duration_ns": 530646,
+          "kernel_names": [
+            "void gguf_norm_fixed5120_wave256_kernel<...>(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float)"
+          ]
+        }
+      },
+      "c2": {
+        "total_dispatches": 807,
+        "total_duration_ns": 31356765,
+        "families": [
+          {
+            "family": "dense_projection",
+            "dispatches": 417,
+            "total_duration_ns": 20767034,
+            "total_duration_ms": 20.767034,
+            "share_of_gpu_duration": 0.6622824133803343,
+            "kernels": [
+              {
+                "kernel": "void (anonymous namespace)::q4_k_t16_dense_dual_rowtile_silu_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned short*, long, long)",
+                "dispatches": 64,
+                "total_duration_ns": 10215458
+              },
+              {
+                "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+                "dispatches": 104,
+                "total_duration_ns": 3876073
+              },
+              {
+                "kernel": "void (anonymous namespace)::q5_k_t16_dense_rowtile_single_wave_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+                "dispatches": 48,
+                "total_duration_ns": 2304097
+              },
+              {
+                "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_col8_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long, long)",
+                "dispatches": 32,
+                "total_duration_ns": 2017781
+              },
+              {
+                "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_kernel<...>(unsigned short const*, unsigned char const*, float*, long, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 1508614
+              },
+              {
+                "kernel": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+                "dispatches": 96,
+                "total_duration_ns": 487767
+              },
+              {
+                "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_col4_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+                "dispatches": 24,
+                "total_duration_ns": 272363
+              },
+              {
+                "kernel": "(anonymous namespace)::f32_to_bf16_kernel(float const*, unsigned short*, long)",
+                "dispatches": 48,
+                "total_duration_ns": 84881
+              }
+            ]
+          },
+          {
+            "family": "norm_residual",
+            "dispatches": 65,
+            "total_duration_ns": 6715061,
+            "total_duration_ms": 6.715061,
+            "share_of_gpu_duration": 0.2141503117429365,
+            "kernels": [
+              {
+                "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_col8_residual_kernel<...>(unsigned short const*, unsigned char const*, unsigned short const*, unsigned short*, long, long)",
+                "dispatches": 32,
+                "total_duration_ns": 4230396
+              },
+              {
+                "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_residual_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short const*, unsigned short*, long, long)",
+                "dispatches": 32,
+                "total_duration_ns": 2472265
+              },
+              {
+                "kernel": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+                "dispatches": 1,
+                "total_duration_ns": 12400
+              }
+            ]
+          },
+          {
+            "family": "full_attention_core",
+            "dispatches": 96,
+            "total_duration_ns": 1995380,
+            "total_duration_ms": 1.99538,
+            "share_of_gpu_duration": 0.06363475313859705,
+            "kernels": [
+              {
+                "kernel": "void (anonymous namespace)::qwen35_paged_full_attn_decode_context_tensor_batch_kernel<...>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, long, long, long, long, long, long, long, float)",
+                "dispatches": 16,
+                "total_duration_ns": 1746297
+              },
+              {
+                "kernel": "void gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel<...>(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long, long, long, long)",
+                "dispatches": 16,
+                "total_duration_ns": 78280
+              },
+              {
+                "kernel": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+                "dispatches": 16,
+                "total_duration_ns": 64321
+              },
+              {
+                "kernel": "void (anonymous namespace)::qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel<...>(float const*, unsigned short const*, unsigned short*, unsigned short*, int const*, long const*, long, long, long, long, long)",
+                "dispatches": 16,
+                "total_duration_ns": 48040
+              },
+              {
+                "kernel": "(anonymous namespace)::qwen35_full_attn_gate_mul_bf16_kernel(float const*, unsigned short const*, unsigned short*, long)",
+                "dispatches": 16,
+                "total_duration_ns": 34561
+              },
+              {
+                "kernel": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+                "dispatches": 16,
+                "total_duration_ns": 23881
+              }
+            ]
+          },
+          {
+            "family": "linear_attention_state",
+            "dispatches": 96,
+            "total_duration_ns": 1293848,
+            "total_duration_ms": 1.293848,
+            "share_of_gpu_duration": 0.04126216463975158,
+            "kernels": [
+              {
+                "kernel": "void (anonymous namespace)::qwen35_gdn_recurrent_rmsnorm_gate_indexed_lowp_kernel<...>(float const*, unsigned short const*, unsigned short const*, unsigned short const*, float const*, float const*, float const*, float*, float*, long const*, long, float, long, long, long, long)",
+                "dispatches": 48,
+                "total_duration_ns": 1092048
+              },
+              {
+                "kernel": "void (anonymous namespace)::qwen35_linear_attn_conv_decode_indexed_lowp_kernel<...>(unsigned short const*, float*, float const*, float*, long const*, long, long, long)",
+                "dispatches": 48,
+                "total_duration_ns": 201800
+              }
+            ]
+          },
+          {
+            "family": "other",
+            "dispatches": 128,
+            "total_duration_ns": 562721,
+            "total_duration_ms": 0.562721,
+            "share_of_gpu_duration": 0.017945760667594377,
+            "kernels": [
+              {
+                "kernel": "void gguf_norm_fixed5120_wave256_kernel<...>(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float)",
+                "dispatches": 128,
+                "total_duration_ns": 562721
+              }
+            ]
+          },
+          {
+            "family": "lm_head_sampler",
+            "dispatches": 2,
+            "total_duration_ns": 11400,
+            "total_duration_ms": 0.0114,
+            "share_of_gpu_duration": 0.00036355791166595153,
+            "kernels": [
+              {
+                "kernel": "(anonymous namespace)::argmax_rows_stage1_i32_kernel(float const*, float*, int*, long, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 8280
+              },
+              {
+                "kernel": "(anonymous namespace)::argmax_rows_stage2_i32_kernel(float const*, int const*, int*, float*, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 3120
+              }
+            ]
+          },
+          {
+            "family": "metadata_lifecycle",
+            "dispatches": 2,
+            "total_duration_ns": 6400,
+            "total_duration_ms": 0.0064,
+            "share_of_gpu_duration": 0.0002041026872510605,
+            "kernels": [
+              {
+                "kernel": "(anonymous namespace)::commit_packed_decode_graph_step_kernel(int const*, long*, long*, long*, unsigned char const*, int*, long*, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 3240
+              },
+              {
+                "kernel": "(anonymous namespace)::prepare_packed_decode_metadata_from_positions_kernel(int*, long const*, long*, int*, int*, int*, int*, long*, unsigned char const*, long, long)",
+                "dispatches": 1,
+                "total_duration_ns": 3160
+              }
+            ]
+          },
+          {
+            "family": "embedding",
+            "dispatches": 1,
+            "total_duration_ns": 4921,
+            "total_duration_ms": 0.004921,
+            "share_of_gpu_duration": 0.00015693583186913572,
+            "kernels": [
+              {
+                "kernel": "gguf_q4_k_embedding_bf16_out_kernel(long const*, unsigned char const*, unsigned short*, int, int, int)",
+                "dispatches": 1,
+                "total_duration_ns": 4921
+              }
+            ]
+          }
+        ],
+        "unclassified": {
+          "dispatches": 128,
+          "total_duration_ns": 562721,
+          "kernel_names": [
+            "void gguf_norm_fixed5120_wave256_kernel<...>(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float)"
+          ]
+        }
+      }
+    },
+    "c1_reference": {
+      "dispatches": 823,
+      "total_duration_ns": 30579279,
+      "total_duration_ms": 30.579279,
+      "top_kernels": [
+        {
+          "kernel": "void (anonymous namespace)::q4_k_t16_dense_dual_local32_silu_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned short*, long, long)",
+          "dispatches": 64,
+          "total_duration_ns": 9969490,
+          "launch_shapes": [
+            {
+              "count": 64,
+              "grid": [
+                69632,
+                1,
+                1
+              ],
+              "workgroup": [
+                32,
+                1,
+                1
+              ],
+              "vgpr": 176,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "void (anonymous namespace)::q4_k_t16_dense_single_local32_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+          "dispatches": 160,
+          "total_duration_ns": 6423780,
+          "launch_shapes": [
+            {
+              "count": 48,
+              "grid": [
+                20480,
+                1,
+                1
+              ],
+              "workgroup": [
+                32,
+                1,
+                1
+              ],
+              "vgpr": 96,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            },
+            {
+              "count": 48,
+              "grid": [
+                24576,
+                1,
+                1
+              ],
+              "workgroup": [
+                32,
+                1,
+                1
+              ],
+              "vgpr": 96,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            },
+            {
+              "count": 24,
+              "grid": [
+                4096,
+                1,
+                1
+              ],
+              "workgroup": [
+                32,
+                1,
+                1
+              ],
+              "vgpr": 96,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            },
+            {
+              "count": 24,
+              "grid": [
+                40960,
+                1,
+                1
+              ],
+              "workgroup": [
+                32,
+                1,
+                1
+              ],
+              "vgpr": 96,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            },
+            {
+              "count": 16,
+              "grid": [
+                49152,
+                1,
+                1
+              ],
+              "workgroup": [
+                32,
+                1,
+                1
+              ],
+              "vgpr": 96,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_bf16_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long, long)",
+          "dispatches": 64,
+          "total_duration_ns": 5792931,
+          "launch_shapes": [
+            {
+              "count": 32,
+              "grid": [
+                40960,
+                1,
+                1
+              ],
+              "workgroup": [
+                128,
+                1,
+                1
+              ],
+              "vgpr": 80,
+              "scratch_bytes": 0,
+              "lds_bytes": 512
+            },
+            {
+              "count": 24,
+              "grid": [
+                81920,
+                1,
+                1
+              ],
+              "workgroup": [
+                128,
+                1,
+                1
+              ],
+              "vgpr": 80,
+              "scratch_bytes": 0,
+              "lds_bytes": 512
+            },
+            {
+              "count": 8,
+              "grid": [
+                8192,
+                1,
+                1
+              ],
+              "workgroup": [
+                128,
+                1,
+                1
+              ],
+              "vgpr": 80,
+              "scratch_bytes": 0,
+              "lds_bytes": 512
+            }
+          ]
+        },
+        {
+          "kernel": "void (anonymous namespace)::qk_t16_selected_direct_gemv_kernel<...>(unsigned short const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+          "dispatches": 48,
+          "total_duration_ns": 2806748,
+          "launch_shapes": [
+            {
+              "count": 48,
+              "grid": [
+                40960,
+                1,
+                1
+              ],
+              "workgroup": [
+                128,
+                1,
+                1
+              ],
+              "vgpr": 128,
+              "scratch_bytes": 0,
+              "lds_bytes": 512
+            }
+          ]
+        },
+        {
+          "kernel": "void (anonymous namespace)::qwen35_paged_full_attn_decode_context_tensor_batch_kernel<...>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, long, long, long, long, long, long, long, float)",
+          "dispatches": 16,
+          "total_duration_ns": 1710974,
+          "launch_shapes": [
+            {
+              "count": 16,
+              "grid": [
+                6144,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 40,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_bf16_kernel<...>(unsigned short const*, unsigned char const*, float*, long, long, long)",
+          "dispatches": 1,
+          "total_duration_ns": 1482933,
+          "launch_shapes": [
+            {
+              "count": 1,
+              "grid": [
+                1986560,
+                1,
+                1
+              ],
+              "workgroup": [
+                128,
+                1,
+                1
+              ],
+              "vgpr": 80,
+              "scratch_bytes": 0,
+              "lds_bytes": 512
+            }
+          ]
+        },
+        {
+          "kernel": "void (anonymous namespace)::qwen35_gdn_recurrent_rmsnorm_gate_lowp_kernel<...>(float const*, unsigned short const*, unsigned short const*, unsigned short const*, float const*, float const*, float const*, float*, float*, unsigned short*, float, long, long, long, long)",
+          "dispatches": 48,
+          "total_duration_ns": 839967,
+          "launch_shapes": [
+            {
+              "count": 48,
+              "grid": [
+                6144,
+                1,
+                1
+              ],
+              "workgroup": [
+                128,
+                1,
+                1
+              ],
+              "vgpr": 56,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "void gguf_norm_fixed5120_wave256_kernel<...>(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float)",
+          "dispatches": 128,
+          "total_duration_ns": 530646,
+          "launch_shapes": [
+            {
+              "count": 64,
+              "grid": [
+                256,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 48,
+              "scratch_bytes": 0,
+              "lds_bytes": 1536
+            },
+            {
+              "count": 64,
+              "grid": [
+                256,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 80,
+              "scratch_bytes": 0,
+              "lds_bytes": 1536
+            }
+          ]
+        },
+        {
+          "kernel": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+          "dispatches": 96,
+          "total_duration_ns": 460962,
+          "launch_shapes": [
+            {
+              "count": 96,
+              "grid": [
+                12288,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 24,
+              "scratch_bytes": 0,
+              "lds_bytes": 1024
+            }
+          ]
+        },
+        {
+          "kernel": "gguf_bf16_add_kernel(unsigned short const*, unsigned short const*, unsigned short*, long)",
+          "dispatches": 64,
+          "total_duration_ns": 152842,
+          "launch_shapes": [
+            {
+              "count": 64,
+              "grid": [
+                5120,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 16,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "void (anonymous namespace)::qwen35_linear_attn_conv_decode_lowp_kernel<...>(unsigned short const*, float*, float const*, float*, long, long)",
+          "dispatches": 48,
+          "total_duration_ns": 147922,
+          "launch_shapes": [
+            {
+              "count": 48,
+              "grid": [
+                10240,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 16,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "void gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel<...>(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long, long, long, long)",
+          "dispatches": 16,
+          "total_duration_ns": 69881,
+          "launch_shapes": [
+            {
+              "count": 16,
+              "grid": [
+                7168,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 16,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "void (anonymous namespace)::qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel<...>(float const*, unsigned short const*, unsigned short*, unsigned short*, int const*, long const*, long, long, long, long, long)",
+          "dispatches": 16,
+          "total_duration_ns": 52000,
+          "launch_shapes": [
+            {
+              "count": 16,
+              "grid": [
+                1024,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 8,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+          "dispatches": 16,
+          "total_duration_ns": 47801,
+          "launch_shapes": [
+            {
+              "count": 16,
+              "grid": [
+                6144,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 24,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "(anonymous namespace)::qwen35_full_attn_gate_mul_bf16_kernel(float const*, unsigned short const*, unsigned short*, long)",
+          "dispatches": 16,
+          "total_duration_ns": 30361,
+          "launch_shapes": [
+            {
+              "count": 16,
+              "grid": [
+                6144,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 16,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+          "dispatches": 16,
+          "total_duration_ns": 28640,
+          "launch_shapes": [
+            {
+              "count": 16,
+              "grid": [
+                1024,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 8,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+          "dispatches": 1,
+          "total_duration_ns": 11281,
+          "launch_shapes": [
+            {
+              "count": 1,
+              "grid": [
+                256,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 16,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "(anonymous namespace)::argmax_rows_stage1_i32_kernel(float const*, float*, int*, long, long, long)",
+          "dispatches": 1,
+          "total_duration_ns": 5960,
+          "launch_shapes": [
+            {
+              "count": 1,
+              "grid": [
+                62080,
+                1,
+                1
+              ],
+              "workgroup": [
+                128,
+                1,
+                1
+              ],
+              "vgpr": 8,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "gguf_q4_k_embedding_bf16_out_kernel(long const*, unsigned char const*, unsigned short*, int, int, int)",
+          "dispatches": 1,
+          "total_duration_ns": 4720,
+          "launch_shapes": [
+            {
+              "count": 1,
+              "grid": [
+                5120,
+                1,
+                1
+              ],
+              "workgroup": [
+                256,
+                1,
+                1
+              ],
+              "vgpr": 16,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "(anonymous namespace)::commit_packed_decode_graph_step_kernel(int const*, long*, long*, long*, unsigned char const*, int*, long*, long, long)",
+          "dispatches": 1,
+          "total_duration_ns": 3240,
+          "launch_shapes": [
+            {
+              "count": 1,
+              "grid": [
+                1,
+                1,
+                1
+              ],
+              "workgroup": [
+                1,
+                1,
+                1
+              ],
+              "vgpr": 8,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "(anonymous namespace)::prepare_packed_decode_metadata_from_positions_kernel(int*, long const*, long*, int*, int*, int*, int*, long*, unsigned char const*, long, long)",
+          "dispatches": 1,
+          "total_duration_ns": 3160,
+          "launch_shapes": [
+            {
+              "count": 1,
+              "grid": [
+                64,
+                1,
+                1
+              ],
+              "workgroup": [
+                64,
+                1,
+                1
+              ],
+              "vgpr": 16,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        },
+        {
+          "kernel": "(anonymous namespace)::argmax_rows_stage2_i32_kernel(float const*, int const*, int*, float*, long, long)",
+          "dispatches": 1,
+          "total_duration_ns": 3040,
+          "launch_shapes": [
+            {
+              "count": 1,
+              "grid": [
+                128,
+                1,
+                1
+              ],
+              "workgroup": [
+                128,
+                1,
+                1
+              ],
+              "vgpr": 16,
+              "scratch_bytes": 0,
+              "lds_bytes": 0
+            }
+          ]
+        }
+      ]
+    },
+    "c2": {
+      "all": {
+        "dispatches": 807,
+        "total_duration_ns": 31356765,
+        "total_duration_ms": 31.356765,
+        "top_kernels": [
+          {
+            "kernel": "void (anonymous namespace)::q4_k_t16_dense_dual_rowtile_silu_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned short*, long, long)",
+            "dispatches": 64,
+            "total_duration_ns": 10215458,
+            "launch_shapes": [
+              {
+                "count": 64,
+                "grid": [
+                  139264,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  64,
+                  1,
+                  1
+                ],
+                "vgpr": 120,
+                "scratch_bytes": 0,
+                "lds_bytes": 512
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_col8_residual_kernel<...>(unsigned short const*, unsigned char const*, unsigned short const*, unsigned short*, long, long)",
+            "dispatches": 32,
+            "total_duration_ns": 4230396,
+            "launch_shapes": [
+              {
+                "count": 32,
+                "grid": [
+                  81920,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  128,
+                  1,
+                  1
+                ],
+                "vgpr": 88,
+                "scratch_bytes": 0,
+                "lds_bytes": 512
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+            "dispatches": 104,
+            "total_duration_ns": 3876073,
+            "launch_shapes": [
+              {
+                "count": 48,
+                "grid": [
+                  24576,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  32,
+                  1,
+                  1
+                ],
+                "vgpr": 120,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              },
+              {
+                "count": 24,
+                "grid": [
+                  40960,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  32,
+                  1,
+                  1
+                ],
+                "vgpr": 120,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              },
+              {
+                "count": 16,
+                "grid": [
+                  20480,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  32,
+                  1,
+                  1
+                ],
+                "vgpr": 120,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              },
+              {
+                "count": 16,
+                "grid": [
+                  49152,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  32,
+                  1,
+                  1
+                ],
+                "vgpr": 120,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_residual_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short const*, unsigned short*, long, long)",
+            "dispatches": 32,
+            "total_duration_ns": 2472265,
+            "launch_shapes": [
+              {
+                "count": 32,
+                "grid": [
+                  20480,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  32,
+                  1,
+                  1
+                ],
+                "vgpr": 120,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::q5_k_t16_dense_rowtile_single_wave_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+            "dispatches": 48,
+            "total_duration_ns": 2304097,
+            "launch_shapes": [
+              {
+                "count": 48,
+                "grid": [
+                  20480,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  32,
+                  1,
+                  1
+                ],
+                "vgpr": 128,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_col8_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long, long)",
+            "dispatches": 32,
+            "total_duration_ns": 2017781,
+            "launch_shapes": [
+              {
+                "count": 24,
+                "grid": [
+                  163840,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  128,
+                  1,
+                  1
+                ],
+                "vgpr": 56,
+                "scratch_bytes": 0,
+                "lds_bytes": 512
+              },
+              {
+                "count": 8,
+                "grid": [
+                  16384,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  128,
+                  1,
+                  1
+                ],
+                "vgpr": 56,
+                "scratch_bytes": 0,
+                "lds_bytes": 512
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::qwen35_paged_full_attn_decode_context_tensor_batch_kernel<...>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, long, long, long, long, long, long, long, float)",
+            "dispatches": 16,
+            "total_duration_ns": 1746297,
+            "launch_shapes": [
+              {
+                "count": 16,
+                "grid": [
+                  6144,
+                  2,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 40,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_kernel<...>(unsigned short const*, unsigned char const*, float*, long, long, long)",
+            "dispatches": 1,
+            "total_duration_ns": 1508614,
+            "launch_shapes": [
+              {
+                "count": 1,
+                "grid": [
+                  1986560,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  128,
+                  1,
+                  1
+                ],
+                "vgpr": 96,
+                "scratch_bytes": 0,
+                "lds_bytes": 512
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::qwen35_gdn_recurrent_rmsnorm_gate_indexed_lowp_kernel<...>(float const*, unsigned short const*, unsigned short const*, unsigned short const*, float const*, float const*, float const*, float*, float*, long const*, long, float, long, long, long, long)",
+            "dispatches": 48,
+            "total_duration_ns": 1092048,
+            "launch_shapes": [
+              {
+                "count": 48,
+                "grid": [
+                  256,
+                  48,
+                  1
+                ],
+                "workgroup": [
+                  128,
+                  1,
+                  1
+                ],
+                "vgpr": 56,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "void gguf_norm_fixed5120_wave256_kernel<...>(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float)",
+            "dispatches": 128,
+            "total_duration_ns": 562721,
+            "launch_shapes": [
+              {
+                "count": 64,
+                "grid": [
+                  512,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 48,
+                "scratch_bytes": 0,
+                "lds_bytes": 1536
+              },
+              {
+                "count": 64,
+                "grid": [
+                  512,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 80,
+                "scratch_bytes": 0,
+                "lds_bytes": 1536
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+            "dispatches": 96,
+            "total_duration_ns": 487767,
+            "launch_shapes": [
+              {
+                "count": 96,
+                "grid": [
+                  12288,
+                  2,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 24,
+                "scratch_bytes": 0,
+                "lds_bytes": 1024
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_col4_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+            "dispatches": 24,
+            "total_duration_ns": 272363,
+            "launch_shapes": [
+              {
+                "count": 24,
+                "grid": [
+                  8192,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  32,
+                  1,
+                  1
+                ],
+                "vgpr": 64,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::qwen35_linear_attn_conv_decode_indexed_lowp_kernel<...>(unsigned short const*, float*, float const*, float*, long const*, long, long, long)",
+            "dispatches": 48,
+            "total_duration_ns": 201800,
+            "launch_shapes": [
+              {
+                "count": 48,
+                "grid": [
+                  10240,
+                  2,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 16,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::f32_to_bf16_kernel(float const*, unsigned short*, long)",
+            "dispatches": 48,
+            "total_duration_ns": 84881,
+            "launch_shapes": [
+              {
+                "count": 48,
+                "grid": [
+                  12288,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 8,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "void gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel<...>(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long, long, long, long)",
+            "dispatches": 16,
+            "total_duration_ns": 78280,
+            "launch_shapes": [
+              {
+                "count": 16,
+                "grid": [
+                  7168,
+                  2,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 16,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+            "dispatches": 16,
+            "total_duration_ns": 64321,
+            "launch_shapes": [
+              {
+                "count": 16,
+                "grid": [
+                  12288,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 24,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "void (anonymous namespace)::qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel<...>(float const*, unsigned short const*, unsigned short*, unsigned short*, int const*, long const*, long, long, long, long, long)",
+            "dispatches": 16,
+            "total_duration_ns": 48040,
+            "launch_shapes": [
+              {
+                "count": 16,
+                "grid": [
+                  1024,
+                  2,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 8,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::qwen35_full_attn_gate_mul_bf16_kernel(float const*, unsigned short const*, unsigned short*, long)",
+            "dispatches": 16,
+            "total_duration_ns": 34561,
+            "launch_shapes": [
+              {
+                "count": 16,
+                "grid": [
+                  12288,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 16,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+            "dispatches": 16,
+            "total_duration_ns": 23881,
+            "launch_shapes": [
+              {
+                "count": 16,
+                "grid": [
+                  2048,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 8,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+            "dispatches": 1,
+            "total_duration_ns": 12400,
+            "launch_shapes": [
+              {
+                "count": 1,
+                "grid": [
+                  512,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 16,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::argmax_rows_stage1_i32_kernel(float const*, float*, int*, long, long, long)",
+            "dispatches": 1,
+            "total_duration_ns": 8280,
+            "launch_shapes": [
+              {
+                "count": 1,
+                "grid": [
+                  62080,
+                  2,
+                  1
+                ],
+                "workgroup": [
+                  128,
+                  1,
+                  1
+                ],
+                "vgpr": 8,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "gguf_q4_k_embedding_bf16_out_kernel(long const*, unsigned char const*, unsigned short*, int, int, int)",
+            "dispatches": 1,
+            "total_duration_ns": 4921,
+            "launch_shapes": [
+              {
+                "count": 1,
+                "grid": [
+                  5120,
+                  2,
+                  1
+                ],
+                "workgroup": [
+                  256,
+                  1,
+                  1
+                ],
+                "vgpr": 16,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::commit_packed_decode_graph_step_kernel(int const*, long*, long*, long*, unsigned char const*, int*, long*, long, long)",
+            "dispatches": 1,
+            "total_duration_ns": 3240,
+            "launch_shapes": [
+              {
+                "count": 1,
+                "grid": [
+                  1,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  1,
+                  1,
+                  1
+                ],
+                "vgpr": 8,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::prepare_packed_decode_metadata_from_positions_kernel(int*, long const*, long*, int*, int*, int*, int*, long*, unsigned char const*, long, long)",
+            "dispatches": 1,
+            "total_duration_ns": 3160,
+            "launch_shapes": [
+              {
+                "count": 1,
+                "grid": [
+                  64,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  64,
+                  1,
+                  1
+                ],
+                "vgpr": 16,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          },
+          {
+            "kernel": "(anonymous namespace)::argmax_rows_stage2_i32_kernel(float const*, int const*, int*, float*, long, long)",
+            "dispatches": 1,
+            "total_duration_ns": 3120,
+            "launch_shapes": [
+              {
+                "count": 1,
+                "grid": [
+                  256,
+                  1,
+                  1
+                ],
+                "workgroup": [
+                  128,
+                  1,
+                  1
+                ],
+                "vgpr": 16,
+                "scratch_bytes": 0,
+                "lds_bytes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "buckets": {
+        "exact_row_local": {
+          "dispatches": 0,
+          "total_duration_ns": 0,
+          "total_duration_ms": 0.0,
+          "top_kernels": [],
+          "share_of_c2_gpu_duration": 0.0
+        },
+        "packed_native": {
+          "dispatches": 807,
+          "total_duration_ns": 31356765,
+          "total_duration_ms": 31.356765,
+          "top_kernels": [
+            {
+              "kernel": "void (anonymous namespace)::q4_k_t16_dense_dual_rowtile_silu_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned short*, long, long)",
+              "dispatches": 64,
+              "total_duration_ns": 10215458,
+              "launch_shapes": [
+                {
+                  "count": 64,
+                  "grid": [
+                    139264,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vgpr": 120,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 512
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_col8_residual_kernel<...>(unsigned short const*, unsigned char const*, unsigned short const*, unsigned short*, long, long)",
+              "dispatches": 32,
+              "total_duration_ns": 4230396,
+              "launch_shapes": [
+                {
+                  "count": 32,
+                  "grid": [
+                    81920,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vgpr": 88,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 512
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+              "dispatches": 104,
+              "total_duration_ns": 3876073,
+              "launch_shapes": [
+                {
+                  "count": 48,
+                  "grid": [
+                    24576,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    32,
+                    1,
+                    1
+                  ],
+                  "vgpr": 120,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                },
+                {
+                  "count": 24,
+                  "grid": [
+                    40960,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    32,
+                    1,
+                    1
+                  ],
+                  "vgpr": 120,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                },
+                {
+                  "count": 16,
+                  "grid": [
+                    20480,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    32,
+                    1,
+                    1
+                  ],
+                  "vgpr": 120,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                },
+                {
+                  "count": 16,
+                  "grid": [
+                    49152,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    32,
+                    1,
+                    1
+                  ],
+                  "vgpr": 120,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_residual_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short const*, unsigned short*, long, long)",
+              "dispatches": 32,
+              "total_duration_ns": 2472265,
+              "launch_shapes": [
+                {
+                  "count": 32,
+                  "grid": [
+                    20480,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    32,
+                    1,
+                    1
+                  ],
+                  "vgpr": 120,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::q5_k_t16_dense_rowtile_single_wave_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+              "dispatches": 48,
+              "total_duration_ns": 2304097,
+              "launch_shapes": [
+                {
+                  "count": 48,
+                  "grid": [
+                    20480,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    32,
+                    1,
+                    1
+                  ],
+                  "vgpr": 128,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_col8_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long, long)",
+              "dispatches": 32,
+              "total_duration_ns": 2017781,
+              "launch_shapes": [
+                {
+                  "count": 24,
+                  "grid": [
+                    163840,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vgpr": 56,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 512
+                },
+                {
+                  "count": 8,
+                  "grid": [
+                    16384,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vgpr": 56,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 512
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::qwen35_paged_full_attn_decode_context_tensor_batch_kernel<...>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, long, long, long, long, long, long, long, float)",
+              "dispatches": 16,
+              "total_duration_ns": 1746297,
+              "launch_shapes": [
+                {
+                  "count": 16,
+                  "grid": [
+                    6144,
+                    2,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 40,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::q6_k_t16_qmicro_planar_gemv_rowtile_kernel<...>(unsigned short const*, unsigned char const*, float*, long, long, long)",
+              "dispatches": 1,
+              "total_duration_ns": 1508614,
+              "launch_shapes": [
+                {
+                  "count": 1,
+                  "grid": [
+                    1986560,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vgpr": 96,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 512
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::qwen35_gdn_recurrent_rmsnorm_gate_indexed_lowp_kernel<...>(float const*, unsigned short const*, unsigned short const*, unsigned short const*, float const*, float const*, float const*, float*, float*, long const*, long, float, long, long, long, long)",
+              "dispatches": 48,
+              "total_duration_ns": 1092048,
+              "launch_shapes": [
+                {
+                  "count": 48,
+                  "grid": [
+                    256,
+                    48,
+                    1
+                  ],
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vgpr": 56,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "void gguf_norm_fixed5120_wave256_kernel<...>(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float)",
+              "dispatches": 128,
+              "total_duration_ns": 562721,
+              "launch_shapes": [
+                {
+                  "count": 64,
+                  "grid": [
+                    512,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 48,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 1536
+                },
+                {
+                  "count": 64,
+                  "grid": [
+                    512,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 80,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 1536
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+              "dispatches": 96,
+              "total_duration_ns": 487767,
+              "launch_shapes": [
+                {
+                  "count": 96,
+                  "grid": [
+                    12288,
+                    2,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 24,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 1024
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::q4_k_t16_dense_rowtile_col4_gemv_kernel<...>(unsigned short const*, unsigned char const*, unsigned short*, long, long)",
+              "dispatches": 24,
+              "total_duration_ns": 272363,
+              "launch_shapes": [
+                {
+                  "count": 24,
+                  "grid": [
+                    8192,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    32,
+                    1,
+                    1
+                  ],
+                  "vgpr": 64,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::qwen35_linear_attn_conv_decode_indexed_lowp_kernel<...>(unsigned short const*, float*, float const*, float*, long const*, long, long, long)",
+              "dispatches": 48,
+              "total_duration_ns": 201800,
+              "launch_shapes": [
+                {
+                  "count": 48,
+                  "grid": [
+                    10240,
+                    2,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 16,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::f32_to_bf16_kernel(float const*, unsigned short*, long)",
+              "dispatches": 48,
+              "total_duration_ns": 84881,
+              "launch_shapes": [
+                {
+                  "count": 48,
+                  "grid": [
+                    12288,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 8,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "void gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel<...>(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long, long, long, long)",
+              "dispatches": 16,
+              "total_duration_ns": 78280,
+              "launch_shapes": [
+                {
+                  "count": 16,
+                  "grid": [
+                    7168,
+                    2,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 16,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+              "dispatches": 16,
+              "total_duration_ns": 64321,
+              "launch_shapes": [
+                {
+                  "count": 16,
+                  "grid": [
+                    12288,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 24,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "void (anonymous namespace)::qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel<...>(float const*, unsigned short const*, unsigned short*, unsigned short*, int const*, long const*, long, long, long, long, long)",
+              "dispatches": 16,
+              "total_duration_ns": 48040,
+              "launch_shapes": [
+                {
+                  "count": 16,
+                  "grid": [
+                    1024,
+                    2,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 8,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::qwen35_full_attn_gate_mul_bf16_kernel(float const*, unsigned short const*, unsigned short*, long)",
+              "dispatches": 16,
+              "total_duration_ns": 34561,
+              "launch_shapes": [
+                {
+                  "count": 16,
+                  "grid": [
+                    12288,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 16,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+              "dispatches": 16,
+              "total_duration_ns": 23881,
+              "launch_shapes": [
+                {
+                  "count": 16,
+                  "grid": [
+                    2048,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 8,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+              "dispatches": 1,
+              "total_duration_ns": 12400,
+              "launch_shapes": [
+                {
+                  "count": 1,
+                  "grid": [
+                    512,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 16,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::argmax_rows_stage1_i32_kernel(float const*, float*, int*, long, long, long)",
+              "dispatches": 1,
+              "total_duration_ns": 8280,
+              "launch_shapes": [
+                {
+                  "count": 1,
+                  "grid": [
+                    62080,
+                    2,
+                    1
+                  ],
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vgpr": 8,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "gguf_q4_k_embedding_bf16_out_kernel(long const*, unsigned char const*, unsigned short*, int, int, int)",
+              "dispatches": 1,
+              "total_duration_ns": 4921,
+              "launch_shapes": [
+                {
+                  "count": 1,
+                  "grid": [
+                    5120,
+                    2,
+                    1
+                  ],
+                  "workgroup": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "vgpr": 16,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::commit_packed_decode_graph_step_kernel(int const*, long*, long*, long*, unsigned char const*, int*, long*, long, long)",
+              "dispatches": 1,
+              "total_duration_ns": 3240,
+              "launch_shapes": [
+                {
+                  "count": 1,
+                  "grid": [
+                    1,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    1,
+                    1,
+                    1
+                  ],
+                  "vgpr": 8,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::prepare_packed_decode_metadata_from_positions_kernel(int*, long const*, long*, int*, int*, int*, int*, long*, unsigned char const*, long, long)",
+              "dispatches": 1,
+              "total_duration_ns": 3160,
+              "launch_shapes": [
+                {
+                  "count": 1,
+                  "grid": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    64,
+                    1,
+                    1
+                  ],
+                  "vgpr": 16,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            },
+            {
+              "kernel": "(anonymous namespace)::argmax_rows_stage2_i32_kernel(float const*, int const*, int*, float*, long, long)",
+              "dispatches": 1,
+              "total_duration_ns": 3120,
+              "launch_shapes": [
+                {
+                  "count": 1,
+                  "grid": [
+                    256,
+                    1,
+                    1
+                  ],
+                  "workgroup": [
+                    128,
+                    1,
+                    1
+                  ],
+                  "vgpr": 16,
+                  "scratch_bytes": 0,
+                  "lds_bytes": 0
+                }
+              ]
+            }
+          ],
+          "share_of_c2_gpu_duration": 1.0
+        }
+      },
+      "expected_exact_row_local_dispatches": 0,
+      "observed_exact_row_local_dispatches": 0
+    }
+  },
+  "raw_traces": {
+    "c1": {
+      "kernel_csv": "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c1/trace/epyc/2138411_kernel_trace.csv",
+      "kernel_csv_sha256": "0f9d81d8d26ebfaafd6746bab5deaa5a56c0638b21e227b3cf10dda49751d183",
+      "marker_csv": "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c1/trace/epyc/2138411_marker_api_trace.csv",
+      "marker_csv_sha256": "7b3537d4bf7f845a2f5d4d65b84e5fd3822055f6fc430f69e388ec19d8d7bbf7",
+      "hip_api_csv": "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c1/trace/epyc/2138411_hip_api_trace.csv",
+      "memory_copy_csv": "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c1/trace/epyc/2138411_memory_copy_trace.csv",
+      "whole_trace_dispatches": 5452,
+      "selected_dispatches": 823,
+      "marker_start_ns": 150638173114828,
+      "marker_end_ns": 150638208007944
+    },
+    "c2": {
+      "kernel_csv": "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c2/trace/epyc/2140046_kernel_trace.csv",
+      "kernel_csv_sha256": "6de483c352f433a17cce1240e0ecab1bbabe4f64499d955f54cf2b680512377f",
+      "marker_csv": "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c2/trace/epyc/2140046_marker_api_trace.csv",
+      "marker_csv_sha256": "60171c11f3474a0c9323f6b7ee472f71b4a788611b35a930c4459fe1f6ae7f02",
+      "hip_api_csv": "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c2/trace/epyc/2140046_hip_api_trace.csv",
+      "memory_copy_csv": "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c2/trace/epyc/2140046_memory_copy_trace.csv",
+      "whole_trace_dispatches": 5012,
+      "selected_dispatches": 807,
+      "marker_start_ns": 150718759501496,
+      "marker_end_ns": 150718795085771
+    }
+  },
+  "timeline_accounting": {
+    "c1": {
+      "marker_wall_ns": 34893116,
+      "kernel_sum_ns": 30579279,
+      "kernel_interval_union_ns": 30579279,
+      "uncovered_ns": 4313837,
+      "kernel_count": 823,
+      "hip_api_calls": 2,
+      "hip_api_time_ns": 34801425,
+      "memory_copy_ops": 0,
+      "memory_copy_time_ns": 0
+    },
+    "c2": {
+      "marker_wall_ns": 35584275,
+      "kernel_sum_ns": 31356765,
+      "kernel_interval_union_ns": 31356765,
+      "uncovered_ns": 4227510,
+      "kernel_count": 807,
+      "hip_api_calls": 2,
+      "hip_api_time_ns": 35492624,
+      "memory_copy_ops": 0,
+      "memory_copy_time_ns": 0
+    }
+  },
+  "commands": {
+    "parent": [
+      "/home/lhl/mambaforge/envs/therock/bin/python3.12",
+      "scripts/gguf_packed_ar_rocprof.py",
+      "--model",
+      "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--decode-mode",
+      "graph",
+      "--submission-transport",
+      "hipgraph",
+      "--packed-concurrency",
+      "2",
+      "--prompt-length",
+      "512",
+      "--prompt-token-id",
+      "9707",
+      "--expected-token-id",
+      "9707",
+      "--compiler-version-file",
+      "/tmp/refactor-gfx1100/hipcc-version.txt",
+      "--raw-root",
+      "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2",
+      "--out",
+      "/tmp/refactor-gfx1100/r0387-rocprof-c2.json"
+    ],
+    "warmbuild": [
+      [
+        "/home/lhl/mambaforge/envs/therock/bin/python3.12",
+        "/home/lhl/hipEngine/scripts/gguf_packed_ar_rocprof.py",
+        "--child-mode",
+        "warmbuild",
+        "--concurrency",
+        "1",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--decode-mode",
+        "graph",
+        "--submission-transport",
+        "hipgraph",
+        "--prompt-length",
+        "512",
+        "--prompt-token-id",
+        "9707",
+        "--expected-token-id",
+        "9707",
+        "--child-json",
+        "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/warmbuild-c1/child.json",
+        "--compiler-version-file",
+        "/tmp/refactor-gfx1100/hipcc-version.txt"
+      ],
+      [
+        "/home/lhl/mambaforge/envs/therock/bin/python3.12",
+        "/home/lhl/hipEngine/scripts/gguf_packed_ar_rocprof.py",
+        "--child-mode",
+        "warmbuild",
+        "--concurrency",
+        "2",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--decode-mode",
+        "graph",
+        "--submission-transport",
+        "hipgraph",
+        "--prompt-length",
+        "512",
+        "--prompt-token-id",
+        "9707",
+        "--expected-token-id",
+        "9707",
+        "--child-json",
+        "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/warmbuild-c2/child.json",
+        "--compiler-version-file",
+        "/tmp/refactor-gfx1100/hipcc-version.txt"
+      ]
+    ],
+    "c1_profiler": [
+      "/home/lhl/mambaforge/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+      "--kernel-trace",
+      "--marker-trace",
+      "--hip-runtime-trace",
+      "--memory-copy-trace",
+      "--output-format",
+      "csv",
+      "-d",
+      "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c1/trace",
+      "--",
+      "/home/lhl/mambaforge/envs/therock/bin/python3.12",
+      "/home/lhl/hipEngine/scripts/gguf_packed_ar_rocprof.py",
+      "--child-mode",
+      "profile",
+      "--concurrency",
+      "1",
+      "--model",
+      "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--decode-mode",
+      "graph",
+      "--submission-transport",
+      "hipgraph",
+      "--prompt-length",
+      "512",
+      "--prompt-token-id",
+      "9707",
+      "--expected-token-id",
+      "9707",
+      "--child-json",
+      "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c1/child.json",
+      "--compiler-version-file",
+      "/tmp/refactor-gfx1100/hipcc-version.txt",
+      "--require-cached-build"
+    ],
+    "c2_profiler": [
+      "/home/lhl/mambaforge/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+      "--kernel-trace",
+      "--marker-trace",
+      "--hip-runtime-trace",
+      "--memory-copy-trace",
+      "--output-format",
+      "csv",
+      "-d",
+      "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c2/trace",
+      "--",
+      "/home/lhl/mambaforge/envs/therock/bin/python3.12",
+      "/home/lhl/hipEngine/scripts/gguf_packed_ar_rocprof.py",
+      "--child-mode",
+      "profile",
+      "--concurrency",
+      "2",
+      "--model",
+      "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--decode-mode",
+      "graph",
+      "--submission-transport",
+      "hipgraph",
+      "--prompt-length",
+      "512",
+      "--prompt-token-id",
+      "9707",
+      "--expected-token-id",
+      "9707",
+      "--child-json",
+      "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c2/child.json",
+      "--compiler-version-file",
+      "/tmp/refactor-gfx1100/hipcc-version.txt",
+      "--require-cached-build"
+    ]
+  },
+  "provenance": {
+    "kind": "hipengine_artifact_provenance",
+    "schema_version": 3,
+    "collected_at": "2026-11-10T22:48:49.601355+00:00",
+    "host_name": "epyc",
+    "repo_root": "/home/lhl/hipEngine",
+    "hipengine_commit": "bcd9631d0d44c5be9cc13444f1798f8f0561d6dc",
+    "git_branch": "main",
+    "staged_dirty": false,
+    "unstaged_dirty": true,
+    "untracked_dirty": false,
+    "untracked_count": 0,
+    "dirty": true,
+    "dirty_paths": [
+      "scripts/gguf_packed_ar_rocprof.py",
+      "tests/test_unit_gguf_packed_ar_rocprof.py"
+    ],
+    "dirty_path_count": 2,
+    "untracked_paths": [],
+    "execution_affecting_dirty": true,
+    "execution_affecting_paths": [
+      "scripts/gguf_packed_ar_rocprof.py",
+      "tests/test_unit_gguf_packed_ar_rocprof.py"
+    ],
+    "configured_backend": "hip_gfx1100",
+    "resolved_backend": "hip_gfx1100",
+    "target_arch": "gfx1100",
+    "device_name": "AMD Radeon Pro W7900",
+    "model_path": "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+    "model_revision": null,
+    "model_fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "2512f262273074db82860f1f3d6c15b4d9054b29b3c4babb0e2c770d6474c850",
+      "size_bytes": 17106773984,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8552862704,
+        17105725408
+      ],
+      "exists": true,
+      "path_type": "file"
+    },
+    "quant": "gguf_q4_k_m",
+    "kv_dtype": "bf16",
+    "command": [
+      "/home/lhl/mambaforge/envs/therock/bin/python3.12",
+      "scripts/gguf_packed_ar_rocprof.py",
+      "--model",
+      "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--decode-mode",
+      "graph",
+      "--submission-transport",
+      "hipgraph",
+      "--packed-concurrency",
+      "2",
+      "--prompt-length",
+      "512",
+      "--prompt-token-id",
+      "9707",
+      "--expected-token-id",
+      "9707",
+      "--compiler-version-file",
+      "/tmp/refactor-gfx1100/hipcc-version.txt",
+      "--raw-root",
+      "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2",
+      "--out",
+      "/tmp/refactor-gfx1100/r0387-rocprof-c2.json"
+    ],
+    "environment": {
+      "HIPENGINE_HIP_ARCH": "gfx1100",
+      "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/refactor-gfx1100/hipcc-version.txt",
+      "HIP_VISIBLE_DEVICES": "0",
+      "ROCR_VISIBLE_DEVICES": null,
+      "GPU_MAX_HW_QUEUES": null,
+      "HIPENGINE_GGUF_VERIFY_CAPTURE_PREFILL_GDN": "1",
+      "HIPENGINE_GGUF_GDN_PREFILL_MODE": "exact"
+    },
+    "rocm_version": "HIP version: 7.15.0-0000000",
+    "hipcc_version": "HIP version: 7.15.0-0000000\nAMD clang version 22.0.0git (/srcdest/rocm-llvm f58b06dce1f9c15707c5f808fd002e18c2accf7e)\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/lib/llvm/bin",
+    "build_profile": "cached_only_paired_c1_c2_leaf_rocprof",
+    "timing_protocol": "single_synchronized_graph_steady_decode_marker_window_nonperformance",
+    "warmups": 1,
+    "repetitions": 1,
+    "profiler": {
+      "kind": "rocprofv3_kernel_marker_hipapi_memcopy_trace",
+      "c1_command": [
+        "/home/lhl/mambaforge/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+        "--kernel-trace",
+        "--marker-trace",
+        "--hip-runtime-trace",
+        "--memory-copy-trace",
+        "--output-format",
+        "csv",
+        "-d",
+        "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c1/trace",
+        "--",
+        "/home/lhl/mambaforge/envs/therock/bin/python3.12",
+        "/home/lhl/hipEngine/scripts/gguf_packed_ar_rocprof.py",
+        "--child-mode",
+        "profile",
+        "--concurrency",
+        "1",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--decode-mode",
+        "graph",
+        "--submission-transport",
+        "hipgraph",
+        "--prompt-length",
+        "512",
+        "--prompt-token-id",
+        "9707",
+        "--expected-token-id",
+        "9707",
+        "--child-json",
+        "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c1/child.json",
+        "--compiler-version-file",
+        "/tmp/refactor-gfx1100/hipcc-version.txt",
+        "--require-cached-build"
+      ],
+      "c2_command": [
+        "/home/lhl/mambaforge/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+        "--kernel-trace",
+        "--marker-trace",
+        "--hip-runtime-trace",
+        "--memory-copy-trace",
+        "--output-format",
+        "csv",
+        "-d",
+        "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c2/trace",
+        "--",
+        "/home/lhl/mambaforge/envs/therock/bin/python3.12",
+        "/home/lhl/hipEngine/scripts/gguf_packed_ar_rocprof.py",
+        "--child-mode",
+        "profile",
+        "--concurrency",
+        "2",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--decode-mode",
+        "graph",
+        "--submission-transport",
+        "hipgraph",
+        "--prompt-length",
+        "512",
+        "--prompt-token-id",
+        "9707",
+        "--expected-token-id",
+        "9707",
+        "--child-json",
+        "/tmp/refactor-gfx1100/r0387-rocprof-c2-v2/c2/child.json",
+        "--compiler-version-file",
+        "/tmp/refactor-gfx1100/hipcc-version.txt",
+        "--require-cached-build"
+      ]
+    }
+  },
+  "limitations": [
+    "One synchronized steady decode transition is a route census, not a throughput sample.",
+    "Physical c2 proves one real graph replay with zero undeclared c1 work or steady transfer; native/scaling promotion still requires the d128 and direct performance packet.",
+    "Profiler instrumentation and marker synchronization make all durations diagnostic only."
+  ]
+}

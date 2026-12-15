@@ -1,0 +1,830 @@
+{
+ "schema": 1,
+ "status": "complete",
+ "performance_claim": false,
+ "scope": "Grouped expert prefill on raw Q4_K with exact int8 weights and three-plane int8 activations, gfx1151 (Radeon 8060S, zbook), 2026-11-26. Kernel-level timing on captured production routes, a 640-row teacher-forced probe on the real model, whole-prefill timings by prompt length and the public-route p512 bench. Not a serving benchmark row; no rollup is updated.",
+ "revision": "0ef02dd266f7cc3c26bd5475574f9d138bd52f6c",
+ "environment": {
+  "HIPENGINE_HIP_ARCH": "gfx1151",
+  "OPENBLAS_NUM_THREADS": "1",
+  "OMP_NUM_THREADS": "1",
+  "platform_profile": "performance",
+  "package_power_cap_w": 45
+ },
+ "model": {
+  "artifact": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+  "quant": "Q4_K_M"
+ },
+ "kernel": {
+  "source": "hipengine/kernels/hip_gfx1151/hy4_expert_i8.hip",
+  "arithmetic": "Q4_K nibbles are the int8 weights; w = (d*scale_j)*q - (dmin*min_j) per 32-element sub-block. Activations are split into three int8 planes per 32-element block (residual about 127^-3 of the block maximum); int32 WMMA accumulators are folded in FP32 with the plane scales, the sub-block scale and the minimum term dmin*min_j times the block sum.",
+  "tiles": "16 compact rows of one expert, two tiles per wavefront, 16 output columns per wavefront, two sub-blocks of K per step",
+  "method": "Inputs captured from Hy4DeviceSession at the expert input of layers 1, 21 and 41, both 256-row chunks of a 512-token prompt. Gate, up and SwiGLU-on-host then down with the output scattered to route order. Timing: back-to-back launches for 0.6 s at steady-state clock after a warm-up. Correctness: float64 reference through the repo Q4_K dequantizer on sampled experts.",
+  "pairrows_ms_per_layer_chunk": 71.811,
+  "rows": [
+   {
+    "capture": "01-000-256.npz",
+    "layer": 1,
+    "routes": 4096,
+    "active_experts": 413,
+    "tiles_16row": 500,
+    "three_planes": {
+     "gate_ms": 10.775277948206556,
+     "up_ms": 9.981613657146227,
+     "down_ms": 9.783125657122582,
+     "stage_ms": 0.5860974206370884,
+     "total_ms": 31.712212103749543,
+     "tflops": 1.8985601087803827,
+     "clock_mhz": 1135.0,
+     "package_w": 44.236000000000004
+    },
+    "two_planes": {
+     "gate_ms": 8.961347332741651,
+     "up_ms": 8.426275666958341,
+     "down_ms": 8.18691358435899,
+     "stage_ms": 0.3307659985237312,
+     "total_ms": 26.236068581106444,
+     "tflops": 2.267179243128149,
+     "clock_mhz": 1145.5,
+     "package_w": 45.024
+    },
+    "max_rel_vs_float64_three_plane": {
+     "gate": 4.865597472572897e-07,
+     "up": 3.8878945949089553e-07,
+     "down": 4.7287698629814777e-07
+    },
+    "speedup_vs_pairrows_three_plane": 2.264458870452286
+   },
+   {
+    "capture": "01-256-256.npz",
+    "layer": 1,
+    "routes": 4096,
+    "active_experts": 381,
+    "tiles_16row": 472,
+    "three_planes": {
+     "gate_ms": 10.38696389150573,
+     "up_ms": 9.799527870200109,
+     "down_ms": 9.26565622083015,
+     "stage_ms": 0.5565311397529311,
+     "total_ms": 30.56521026204185,
+     "tflops": 1.9686869198939638,
+     "clock_mhz": 1111,
+     "package_w": 44.909
+    },
+    "two_planes": {
+     "gate_ms": 8.881822694092989,
+     "up_ms": 8.252378937322646,
+     "down_ms": 7.864207623060792,
+     "stage_ms": 0.29390348345259554,
+     "total_ms": 25.58621622138162,
+     "tflops": 2.3194299247508012,
+     "clock_mhz": 1106.0,
+     "package_w": 44.9965
+    },
+    "max_rel_vs_float64_three_plane": {
+     "gate": 6.076221088652326e-07,
+     "up": 4.466776067070866e-07,
+     "down": 5.198285542468139e-07
+    },
+    "speedup_vs_pairrows_three_plane": 2.349435825382829
+   },
+   {
+    "capture": "21-000-256.npz",
+    "layer": 21,
+    "routes": 4096,
+    "active_experts": 376,
+    "tiles_16row": 486,
+    "three_planes": {
+     "gate_ms": 11.064414018099862,
+     "up_ms": 10.091761294461321,
+     "down_ms": 9.628347906982526,
+     "stage_ms": 0.5290845149150775,
+     "total_ms": 31.84269224937386,
+     "tflops": 1.8834808024309373,
+     "clock_mhz": 1100.0,
+     "package_w": 44.8265
+    },
+    "two_planes": {
+     "gate_ms": 8.897054203165075,
+     "up_ms": 8.43064716577323,
+     "down_ms": 8.091079513542354,
+     "stage_ms": 0.25534531462709514,
+     "total_ms": 25.92947151173485,
+     "tflops": 2.281071573183231,
+     "clock_mhz": 1106.5,
+     "package_w": 45.029
+    },
+    "max_rel_vs_float64_three_plane": {
+     "gate": 4.97486260017418e-07,
+     "up": 4.186262175753424e-07,
+     "down": 5.173920732827639e-07
+    },
+    "speedup_vs_pairrows_three_plane": 2.255179914990136
+   },
+   {
+    "capture": "21-256-256.npz",
+    "layer": 21,
+    "routes": 4096,
+    "active_experts": 350,
+    "tiles_16row": 480,
+    "three_planes": {
+     "gate_ms": 10.57459488947643,
+     "up_ms": 10.077498642203864,
+     "down_ms": 9.195419571672877,
+     "stage_ms": 0.6421393596439853,
+     "total_ms": 31.131791822641144,
+     "tflops": 1.9426093656521788,
+     "clock_mhz": 1109,
+     "package_w": 44.933
+    },
+    "two_planes": {
+     "gate_ms": 9.04735034176459,
+     "up_ms": 8.335001960707208,
+     "down_ms": 7.861338724615052,
+     "stage_ms": 0.2884626487055077,
+     "total_ms": 25.820616324497866,
+     "tflops": 2.29689305077393,
+     "clock_mhz": 1101.0,
+     "package_w": 44.9865
+    },
+    "max_rel_vs_float64_three_plane": {
+     "gate": 4.3174831881458076e-07,
+     "up": 5.813963886345718e-07,
+     "down": 5.389562519771166e-07
+    },
+    "speedup_vs_pairrows_three_plane": 2.3066773801234977
+   },
+   {
+    "capture": "41-000-256.npz",
+    "layer": 41,
+    "routes": 4096,
+    "active_experts": 340,
+    "tiles_16row": 492,
+    "three_planes": {
+     "gate_ms": 10.901835248140353,
+     "up_ms": 9.98477850225754,
+     "down_ms": 9.470477030845359,
+     "stage_ms": 0.592661019612661,
+     "total_ms": 31.542412820468574,
+     "tflops": 1.910000497538631,
+     "clock_mhz": 1107.5,
+     "package_w": 44.7745
+    },
+    "two_planes": {
+     "gate_ms": 8.995414226471135,
+     "up_ms": 8.41724739358243,
+     "down_ms": 7.9643769131507725,
+     "stage_ms": 0.28740516569379765,
+     "total_ms": 25.951848864591934,
+     "tflops": 2.2848236771258374,
+     "clock_mhz": 1099.5,
+     "package_w": 44.9815
+    },
+    "max_rel_vs_float64_three_plane": {
+     "gate": 4.2685753203041785e-07,
+     "up": 5.383003659263786e-07,
+     "down": 1.0685228643905842e-06
+    },
+    "speedup_vs_pairrows_three_plane": 2.2766489174030546
+   },
+   {
+    "capture": "41-256-256.npz",
+    "layer": 41,
+    "routes": 4096,
+    "active_experts": 321,
+    "tiles_16row": 476,
+    "three_planes": {
+     "gate_ms": 10.354770391131751,
+     "up_ms": 9.689536062069237,
+     "down_ms": 9.196003873108161,
+     "stage_ms": 0.389856503796257,
+     "total_ms": 30.020023333901662,
+     "tflops": 1.982949491607491,
+     "clock_mhz": 1113,
+     "package_w": 44.949
+    },
+    "two_planes": {
+     "gate_ms": 8.467335435044435,
+     "up_ms": 8.012378483545035,
+     "down_ms": 7.702645059907809,
+     "stage_ms": 0.332460896085239,
+     "total_ms": 24.847280770667755,
+     "tflops": 2.3977006770744365,
+     "clock_mhz": 1129.0,
+     "package_w": 44.9785
+    },
+    "max_rel_vs_float64_three_plane": {
+     "gate": 3.9674945959894705e-07,
+     "up": 4.1886021287939665e-07,
+     "down": 6.308305188676518e-07
+    },
+    "speedup_vs_pairrows_three_plane": 2.3921034038272624
+   }
+  ],
+  "mean_speedup_three_plane": 2.307417385363178,
+  "reading": "Three planes: 30-32 ms per layer-chunk for gate, up, down and two stagings against 71.8 ms on the pair-rows path. One column group per wavefront and separate gate and up launches measured best; two or four column groups and a fused gate+up kernel were slower. The kernel is bound by per-block scalar work and load latency, not by the WMMA unit: two planes are only 1.2x faster than three."
+ },
+ "sized_probe": {
+  "method": "Ten bench prompts (512 tokens), 64 teacher-forced rows each; the teacher is the greedy chain of the pair-rows baseline (the dense iu8 default is active in every arm). Limits: mean 1e-3, p95 5e-3, p99 2e-2, max 5e-2, top-1 99% overall and 97% per category.",
+  "grouped_calls_per_arm": {
+   "grouped3": 820,
+   "grouped2": 820
+  },
+  "three_planes": {
+   "rows": 640,
+   "mean": 0.00465295422749002,
+   "p95": 0.0001228876900655291,
+   "p99": 0.019867664972008637,
+   "max": 1.0167342373850055,
+   "top1": 0.9984375,
+   "top1_flips": 1,
+   "rows_over_5e-2": 5,
+   "prompts_passing_limits": [
+    "code_lru_cache",
+    "code_markdown_table",
+    "code_merge_intervals",
+    "code_topological_sort",
+    "general_en_explain",
+    "general_en_plan",
+    "general_ja_explain",
+    "general_ja_plan",
+    "mixed_ja_en_translate"
+   ],
+   "limits": {
+    "mean<=1e-3": false,
+    "p95<=5e-3": true,
+    "p99<=2e-2": true,
+    "max<=5e-2": false,
+    "top1>=99%": true,
+    "top1>=97% per category": true
+   },
+   "category_top1": {
+    "code": [
+     1.0,
+     0,
+     256
+    ],
+    "general_en": [
+     1.0,
+     0,
+     128
+    ],
+    "general_ja": [
+     1.0,
+     0,
+     128
+    ],
+    "mixed_ja_en": [
+     0.9921875,
+     1,
+     128
+    ]
+   },
+   "category_kl_advisory": {
+    "code": [
+     0.00010763828037210212,
+     5.155355520835523e-06,
+     0.02540399874170427
+    ],
+    "general_en": [
+     2.6754291456333557e-05,
+     4.3895716297363856e-05,
+     0.0025898913038983934
+    ],
+    "general_ja": [
+     2.634413332428358e-05,
+     0.00011034104480644696,
+     0.0007136426426199513
+    ],
+    "mixed_ja_en": [
+     0.022996396151925277,
+     0.012170637942492327,
+     1.0167342373850055
+    ]
+   },
+   "short_suite_pass": false
+  },
+  "three_planes_per_case": {
+   "code_lru_cache": {
+    "category": "code",
+    "mean": 5.70186002736724e-14,
+    "p95": 4.3071453962245633e-13,
+    "max": 8.010510018686841e-13,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "code_markdown_table": {
+    "category": "code",
+    "mean": 8.630571811570268e-13,
+    "p95": 1.0214727658887607e-12,
+    "max": 3.7499128816055124e-11,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "code_merge_intervals": {
+    "category": "code",
+    "mean": 3.7575119613719577e-06,
+    "p95": 3.2575626081003436e-06,
+    "max": 0.00020767618040159794,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "code_topological_sort": {
+    "category": "code",
+    "mean": 0.0004267956086069607,
+    "p95": 0.0001934853865077134,
+    "max": 0.02540399874170427,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_en_explain": {
+    "category": "general_en",
+    "mean": 5.3508581188541165e-05,
+    "p95": 0.00010328381113898173,
+    "max": 0.0025898913038983934,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_en_plan": {
+    "category": "general_en",
+    "mean": 1.7241259492826825e-12,
+    "p95": 9.820846037945706e-12,
+    "max": 1.7885809563995142e-11,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_ja_explain": {
+    "category": "general_ja",
+    "mean": 2.6049676553380485e-05,
+    "p95": 0.00011042468352394264,
+    "max": 0.00016670050231775785,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_ja_plan": {
+    "category": "general_ja",
+    "mean": 2.663859009518667e-05,
+    "p95": 0.00010165264987529283,
+    "max": 0.0007136426426199513,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "mixed_ja_en_review": {
+    "category": "mixed_ja_en",
+    "mean": 0.04599279223641584,
+    "p95": 0.3480744073377074,
+    "max": 1.0167342373850055,
+    "top1_flips": 1,
+    "rows": 64,
+    "greedy_chain_identical": false,
+    "rows_over_5e-2": 5
+   },
+   "mixed_ja_en_translate": {
+    "category": "mixed_ja_en",
+    "mean": 6.74347187786587e-11,
+    "p95": 2.9303628945530004e-10,
+    "max": 1.8541570722211807e-09,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   }
+  },
+  "two_planes": {
+   "rows": 640,
+   "mean": 0.011296384256740052,
+   "p95": 0.003917147228347871,
+   "p99": 0.19912438409447808,
+   "max": 3.70155628673016,
+   "top1": 0.9984375,
+   "top1_flips": 1,
+   "rows_over_5e-2": 8,
+   "prompts_passing_limits": [
+    "code_lru_cache",
+    "code_merge_intervals",
+    "general_en_explain",
+    "general_ja_explain",
+    "general_ja_plan",
+    "mixed_ja_en_translate"
+   ],
+   "limits": {
+    "mean<=1e-3": false,
+    "p95<=5e-3": true,
+    "p99<=2e-2": false,
+    "max<=5e-2": false,
+    "top1>=99%": true,
+    "top1>=97% per category": true
+   },
+   "category_top1": {
+    "code": [
+     1.0,
+     0,
+     256
+    ],
+    "general_en": [
+     1.0,
+     0,
+     128
+    ],
+    "general_ja": [
+     1.0,
+     0,
+     128
+    ],
+    "mixed_ja_en": [
+     0.9921875,
+     1,
+     128
+    ]
+   },
+   "category_kl_advisory": {
+    "code": [
+     0.015879755357558187,
+     0.00090143325469586,
+     3.70155628673016
+    ],
+    "general_en": [
+     0.0013030052543085266,
+     0.005906713620572677,
+     0.04169900496068921
+    ],
+    "general_ja": [
+     2.7583074624398332e-05,
+     0.00012969559530840892,
+     0.00038746026896758546
+    ],
+    "mixed_ja_en": [
+     0.02339182223965097,
+     0.018660034771477933,
+     0.7027402077474817
+    ]
+   },
+   "short_suite_pass": false
+  },
+  "two_planes_per_case": {
+   "code_lru_cache": {
+    "category": "code",
+    "mean": 0.00014586322422190578,
+    "p95": 0.00023427204876244994,
+    "max": 0.007219626698080052,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "code_markdown_table": {
+    "category": "code",
+    "mean": 0.004822337733309956,
+    "p95": 0.002411169412853168,
+    "max": 0.28367634681736226,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 1
+   },
+   "code_merge_intervals": {
+    "category": "code",
+    "mean": 0.0001895373308227153,
+    "p95": 0.0008722227839838769,
+    "max": 0.004191065115484936,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "code_topological_sort": {
+    "category": "code",
+    "mean": 0.058361283141878176,
+    "p95": 0.000798125725038175,
+    "max": 3.70155628673016,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 1
+   },
+   "general_en_explain": {
+    "category": "general_en",
+    "mean": 0.00010965659720366393,
+    "p95": 0.000185146191849177,
+    "max": 0.004324544768146848,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_en_plan": {
+    "category": "general_en",
+    "mean": 0.0024963539114133894,
+    "p95": 0.011246392737776546,
+    "max": 0.04169900496068921,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_ja_explain": {
+    "category": "general_ja",
+    "mean": 2.7918640036249107e-05,
+    "p95": 0.00010083678695379784,
+    "max": 0.0002987926465591583,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_ja_plan": {
+    "category": "general_ja",
+    "mean": 2.7247509212547554e-05,
+    "p95": 0.000145778847075375,
+    "max": 0.00038746026896758546,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "mixed_ja_en_review": {
+    "category": "mixed_ja_en",
+    "mean": 0.04601237549677234,
+    "p95": 0.5246046863414634,
+    "max": 0.7027402077474817,
+    "top1_flips": 1,
+    "rows": 64,
+    "greedy_chain_identical": false,
+    "rows_over_5e-2": 6
+   },
+   "mixed_ja_en_translate": {
+    "category": "mixed_ja_en",
+    "mean": 0.000771268982529596,
+    "p95": 0.004968584933096443,
+    "max": 0.0184568212389623,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   }
+  },
+  "reading": "Three planes: top-1 99.84% (1 flip of 640, on the 47%-44% near-tie at row 34 of mixed_ja_en_review, where one float32 ulp on the reference also flips top-1); nine of ten prompts keep the greedy chain and meet every limit; mixed_ja_en_review fails mean and max as it does for every non-bit-identical arithmetic. Two planes fail on ordinary prompts (code_topological_sort mean 5.8e-2, max 3.7) and are rejected."
+ },
+ "prefill_by_prompt_length": [
+  {
+   "prompt_tokens": 8,
+   "pair_rows": {
+    "s": 0.2502215320710093,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 0.24650094448588789,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 16,
+   "pair_rows": {
+    "s": 0.37297063576988876,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 0.42052284139208496,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 24,
+   "pair_rows": {
+    "s": 0.5256959351245314,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 0.5479264995083213,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 32,
+   "pair_rows": {
+    "s": 0.6771053308621049,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 0.658075202954933,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 48,
+   "pair_rows": {
+    "s": 0.9379212644416839,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 0.8125506283249706,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 64,
+   "pair_rows": {
+    "s": 1.2055602062027901,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 0.9781095481012017,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 96,
+   "pair_rows": {
+    "s": 1.771015387494117,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 1.3016612376086414,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 128,
+   "pair_rows": {
+    "s": 2.355425371322781,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 1.6035136519931257,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 160,
+   "pair_rows": {
+    "s": 2.925254898145795,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 1.8830927999224514,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 200,
+   "pair_rows": {
+    "s": 3.657637835945934,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 2.282065589213744,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 256,
+   "pair_rows": {
+    "s": 4.654758454533294,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 2.770735236350447,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 300,
+   "pair_rows": {
+    "s": 5.544790907530114,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 3.603581791045144,
+    "top1_same_as_pair_rows": true
+   }
+  },
+  {
+   "prompt_tokens": 512,
+   "pair_rows": {
+    "s": 9.497079524444416,
+    "top1_same_as_pair_rows": true
+   },
+   "grouped3": {
+    "s": 5.639392741955817,
+    "top1_same_as_pair_rows": true
+   }
+  }
+ ],
+ "drivers": "scratch/hy4-references/{expert_capture.py, expert_gemm_bench3.py, expert_probe_capture.py, expert_probe_compare.py, expert_length_ab.py} (untracked local drivers)",
+ "public_route_p512": {
+  "command": "python scripts/hy4_ar_bench.py --engine hipengine --model <model> --context 1024 --depths 512 --cases code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review --repeats 3 --outputs 33",
+  "after": {
+   "revision": "0ef02dd266f7cc3c26bd5475574f9d138bd52f6c",
+   "tracked_diff_sha256": "4ecf276dd8304ea3f4498dc7bee664b86f59487864fe51565b41f18e631b6354",
+   "session": [
+    "Hy4DeviceSession"
+   ],
+   "prefill_rows": [
+    256
+   ]
+  },
+  "before": {
+   "revision": "2295dd71b3b29d1f9057faae780b12ba9f4837c2",
+   "description": "same host, same profile, same commands, earlier on 2026-11-26, pair-rows experts"
+  },
+  "per_case_median": {
+   "code_merge_intervals-p512": {
+    "before": {
+     "prefill_tok_s": 53.7602241992406,
+     "decode_tok_s": 13.622877895499723,
+     "wall_s": 11.874362254980952
+    },
+    "after": {
+     "prefill_tok_s": 91.24363842012347,
+     "decode_tok_s": 13.661591887443382,
+     "wall_s": 7.953683286905289
+    },
+    "llama_cpp_same_day": {
+     "prefill_tok_s": 245.87180282618112,
+     "decode_tok_s": 11.056118438668776,
+     "wall_s": 4.978127833921462
+    },
+    "output_ids_equal_before_after": true
+   },
+   "general_en_plan-p512": {
+    "before": {
+     "prefill_tok_s": 53.241533811579465,
+     "decode_tok_s": 13.577406041643682,
+     "wall_s": 11.974310708697885
+    },
+    "after": {
+     "prefill_tok_s": 90.75064159340022,
+     "decode_tok_s": 13.604962030031766,
+     "wall_s": 7.993390178773552
+    },
+    "llama_cpp_same_day": {
+     "prefill_tok_s": 248.17395831162216,
+     "decode_tok_s": 10.949473313225083,
+     "wall_s": 4.987206037156284
+    },
+    "output_ids_equal_before_after": true
+   },
+   "general_ja_explain-p512": {
+    "before": {
+     "prefill_tok_s": 53.37967379069816,
+     "decode_tok_s": 13.616599801426773,
+     "wall_s": 11.953521938063204
+    },
+    "after": {
+     "prefill_tok_s": 91.3411291979609,
+     "decode_tok_s": 13.653093648413483,
+     "wall_s": 7.949152109213173
+    },
+    "llama_cpp_same_day": {
+     "prefill_tok_s": 249.86835549044224,
+     "decode_tok_s": 10.978168539587962,
+     "wall_s": 4.971253769937903
+    },
+    "output_ids_equal_before_after": true
+   },
+   "mixed_ja_en_review-p512": {
+    "before": {
+     "prefill_tok_s": 53.14573983725937,
+     "decode_tok_s": 13.595927450737463,
+     "wall_s": 11.9875320000574
+    },
+    "after": {
+     "prefill_tok_s": 88.34897876941402,
+     "decode_tok_s": 13.686487133299902,
+     "wall_s": 8.133972351904958
+    },
+    "llama_cpp_same_day": {
+     "prefill_tok_s": 243.95822215445608,
+     "decode_tok_s": 10.754574559112855,
+     "wall_s": 5.074854749254882
+    },
+    "output_ids_equal_before_after": true
+   }
+  },
+  "geomean": {
+   "prefill_speedup": 1.6937177998370256,
+   "request_wall_speedup": 1.4920759096268548,
+   "prefill_behind_llama_cpp_before": 4.626301283089179,
+   "prefill_behind_llama_cpp_after": 2.731447519494886,
+   "request_wall_slower_than_llama_cpp_before": 2.3881873496720467,
+   "request_wall_slower_than_llama_cpp_after": 1.6005803285633742,
+   "decode_ahead_of_llama_cpp_after": 1.2485348405333168
+  }
+ }
+}

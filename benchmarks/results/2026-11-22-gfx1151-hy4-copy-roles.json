@@ -1,0 +1,1041 @@
+{
+  "host": "zbook",
+  "kernel": "7.3.0-5-cachyos",
+  "hipcc": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/lib/python3.13/site-packages/_rocm_sdk_devel/lib/llvm/bin",
+  "backend": "hip_gfx1151",
+  "quant": "gguf_q4_k_m",
+  "kv": "fp32",
+  "context": 1024,
+  "concurrency": 1,
+  "model_shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "schema": 1,
+  "status": "complete",
+  "performance_claim": false,
+  "scope": "Single-request transfer attribution; byte totals are API payload sizes, not physical memory traffic.",
+  "gpu": "Radeon 8060S",
+  "model_revision": "bc6f4f09fa11e0052fd91b7066312d939a913806",
+  "revision": "0c2d8f8d2ad4ee514250c0ba7664db8b3343a1b6",
+  "reference": "benchmarks/results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json",
+  "reference_sha256": "830d5e2a5ae9b5e65b5a0afa01125b6ec3b06a2452eb098e7b6fe70e8686bd96",
+  "commands": {
+    "host": [
+      ".venv/bin/python",
+      "scratch/hy4-references/host_profile.py",
+      "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "benchmarks/results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json",
+      "/tmp/hy4-copy-roles.C6XH20/host.json",
+      "--copies"
+    ],
+    "trace": [
+      "rocprofv3",
+      "--marker-trace",
+      "--hip-trace",
+      "--memory-copy-trace",
+      "--kernel-trace",
+      "--output-format",
+      "csv",
+      "--output-directory",
+      "/tmp/hy4-copy-roles.C6XH20/trace",
+      "--",
+      ".venv/bin/python",
+      "scratch/hy4-references/phase_profile.py",
+      "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "benchmarks/results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json",
+      "/tmp/hy4-copy-roles.C6XH20/phase.json"
+    ],
+    "reduce": [
+      ".venv/bin/python",
+      "scratch/hy4-references/reduce_phase_profile.py",
+      "/tmp/hy4-copy-roles.C6XH20/trace",
+      "/tmp/hy4-copy-roles.C6XH20/phase.json",
+      "/tmp/hy4-copy-roles.C6XH20/trace-summary.json"
+    ],
+    "overlap": [
+      ".venv/bin/python",
+      "scratch/hy4-references/attribute_copy_overlap.py",
+      "/tmp/hy4-copy-roles.C6XH20/trace"
+    ],
+    "verify": [
+      ".venv/bin/python",
+      "scratch/hy4-references/verify_copy_roles.py",
+      "/tmp/hy4-copy-roles.C6XH20/host.json",
+      "/tmp/hy4-copy-roles.C6XH20/trace-summary.json",
+      "/tmp/hy4-copy-roles.C6XH20/overlap.json",
+      "benchmarks/results/2026-11-22-gfx1151-hy4-head-fourrows-same-file-p512.json"
+    ]
+  },
+  "trace_environment": {
+    "HIPENGINE_REQUIRE_CACHED_BUILD": "1",
+    "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/hy4-copy-roles.C6XH20/hipcc.txt",
+    "PYTHONPATH": "$PWD"
+  },
+  "source_sha256": {
+    "scratch/hy4-references/host_profile.py": "a3214793cfda6752bdccc1c0c871391482261b88eccc6878d9d56800171070a9",
+    "scratch/hy4-references/reduce_phase_profile.py": "c499a63347ceb42a488945cb1f2e4281eeeffbff01d5a9c890481957f91bf7fb",
+    "scratch/hy4-references/attribute_copy_overlap.py": "8cb292aca1f289d3339243094931f6b279a6de26c9ecd62cd3af45ba66cfae28",
+    "scratch/hy4-references/verify_copy_roles.py": "6f968768067cd841902ace18c9d88aa086abd1355ce7ed732c5b6e39fd745781",
+    "scratch/hy4-references/phase_profile.py": "1ce1d131343a51f298b45edcc03b29ba1512e4ce13b98b8eb7175bfcd53ffb09"
+  },
+  "trace_sha256": {
+    "581657_agent_info.csv": "0fa6ea61c770ac0d05f60233d18399cb924d321409059b9f3d7dc78a464a6e9c",
+    "581657_hip_api_trace.csv": "8cc73d29f6a9c9f69764ec3133907810ffe79b2effb515cbc8fb8e3051baa6e3",
+    "581657_kernel_trace.csv": "c278367b43178c89869b33807366f6a00b259b9cd2665061f2c92e8b53240115",
+    "581657_marker_api_trace.csv": "875357bafb64a592c0a4006db52260ead308d11a66a80f29bab3d9ae86d43feb",
+    "581657_memory_copy_trace.csv": "54639174a365bf3d96d347cbfe3a6676e13f7a20ed129e882303eb115cb4d8e9"
+  },
+  "host_operators": {
+    "case": "general_en_plan-p512",
+    "ids": [
+      13,
+      268,
+      10417,
+      259,
+      41174,
+      857,
+      10210,
+      16845,
+      3691
+    ],
+    "phases": {
+      "prefill": {
+        "wall_ns": 25646497724,
+        "unsampled_ns": 1516280292,
+        "ops": {
+          "embedding": {
+            "calls": 512,
+            "ns": 6991962
+          },
+          "rms": {
+            "calls": 5634,
+            "ns": 406288900
+          },
+          "cpu/hc_attn_fn.weight": {
+            "calls": 672,
+            "ns": 284126011
+          },
+          "sigmoid": {
+            "calls": 2689,
+            "ns": 1067850990
+          },
+          "gpu/group/attn_q_a.weight": {
+            "calls": 672,
+            "ns": 1256744611
+          },
+          "gpu/attn_q_b.weight": {
+            "calls": 672,
+            "ns": 368823932
+          },
+          "gpu/attn_k_b.weight": {
+            "calls": 672,
+            "ns": 877762683
+          },
+          "rope": {
+            "calls": 2880,
+            "ns": 241443386
+          },
+          "gpu/indexer.attn_k.weight": {
+            "calls": 192,
+            "ns": 25730017
+          },
+          "cpu/indexer_compressor_value.weight": {
+            "calls": 192,
+            "ns": 13309473
+          },
+          "cpu/indexer_compressor_gate.weight": {
+            "calls": 192,
+            "ns": 12518640
+          },
+          "selected_positions": {
+            "calls": 6144,
+            "ns": 2122411
+          },
+          "mla_attend": {
+            "calls": 21504,
+            "ns": 4809429198
+          },
+          "pool_key": {
+            "calls": 1536,
+            "ns": 24757489
+          },
+          "gpu/attn_v_b.weight": {
+            "calls": 672,
+            "ns": 1182322672
+          },
+          "gpu/attn_output.weight": {
+            "calls": 672,
+            "ns": 1248216396
+          },
+          "cpu/hc_ffn_fn.weight": {
+            "calls": 672,
+            "ns": 267283527
+          },
+          "gpu/group/ffn_gate.weight": {
+            "calls": 16,
+            "ns": 54892405
+          },
+          "gpu/ffn_down.weight": {
+            "calls": 16,
+            "ns": 30284071
+          },
+          "read_rows": {
+            "calls": 64,
+            "ns": 76980103
+          },
+          "gpu/engram_kv.weight": {
+            "calls": 64,
+            "ns": 55782043
+          },
+          "engram_delta": {
+            "calls": 64,
+            "ns": 46177394
+          },
+          "cpu/ffn_gate_inp.weight": {
+            "calls": 656,
+            "ns": 1715102005
+          },
+          "select_experts_chunk": {
+            "calls": 656,
+            "ns": 217369184
+          },
+          "gpu/ffn_routed_down.weight": {
+            "calls": 656,
+            "ns": 383634284
+          },
+          "gpu/expert_gate_up": {
+            "calls": 656,
+            "ns": 4220425508
+          },
+          "expert_activation": {
+            "calls": 656,
+            "ns": 2279721855
+          },
+          "gpu/expert_tail": {
+            "calls": 656,
+            "ns": 2570415107
+          },
+          "gpu/group/ffn_gate_shexp.weight": {
+            "calls": 656,
+            "ns": 207265110
+          },
+          "gpu/ffn_down_shexp.weight": {
+            "calls": 656,
+            "ns": 172497045
+          },
+          "cpu/output_hc_fn.weight": {
+            "calls": 1,
+            "ns": 19497
+          },
+          "gpu/output.weight": {
+            "calls": 1,
+            "ns": 3929523
+          }
+        },
+        "copies": {
+          "gpu/group/attn_q_a.weight": {
+            "activation": {
+              "calls": 672,
+              "bytes": 264241152
+            },
+            "result": {
+              "calls": 672,
+              "bytes": 1345585152
+            }
+          },
+          "gpu/attn_q_b.weight": {
+            "activation": {
+              "calls": 672,
+              "bytes": 88080384
+            },
+            "result": {
+              "calls": 672,
+              "bytes": 1207959552
+            }
+          },
+          "gpu/attn_k_b.weight": {
+            "activation": {
+              "calls": 672,
+              "bytes": 905969664
+            },
+            "result": {
+              "calls": 672,
+              "bytes": 2415919104
+            }
+          },
+          "gpu/indexer.attn_k.weight": {
+            "activation": {
+              "calls": 192,
+              "bytes": 75497472
+            },
+            "result": {
+              "calls": 192,
+              "bytes": 3145728
+            }
+          },
+          "gpu/attn_v_b.weight": {
+            "activation": {
+              "calls": 672,
+              "bytes": 2415919104
+            },
+            "result": {
+              "calls": 672,
+              "bytes": 1207959552
+            }
+          },
+          "gpu/attn_output.weight": {
+            "activation": {
+              "calls": 672,
+              "bytes": 1207959552
+            },
+            "result": {
+              "calls": 672,
+              "bytes": 264241152
+            }
+          },
+          "gpu/group/ffn_gate.weight": {
+            "activation": {
+              "calls": 16,
+              "bytes": 6291456
+            },
+            "result": {
+              "calls": 16,
+              "bytes": 56623104
+            }
+          },
+          "gpu/ffn_down.weight": {
+            "activation": {
+              "calls": 16,
+              "bytes": 28311552
+            },
+            "result": {
+              "calls": 16,
+              "bytes": 6291456
+            }
+          },
+          "gpu/engram_kv.weight": {
+            "activation": {
+              "calls": 64,
+              "bytes": 12582912
+            },
+            "result": {
+              "calls": 64,
+              "bytes": 125829120
+            }
+          },
+          "gpu/ffn_routed_down.weight": {
+            "activation": {
+              "calls": 656,
+              "bytes": 257949696
+            },
+            "result": {
+              "calls": 656,
+              "bytes": 128974848
+            }
+          },
+          "gpu/expert_gate_up": {
+            "activation": {
+              "calls": 656,
+              "bytes": 128974848
+            },
+            "indices": {
+              "calls": 656,
+              "bytes": 2464896
+            },
+            "result": {
+              "calls": 656,
+              "bytes": 4127195136
+            }
+          },
+          "gpu/expert_tail": {
+            "activation": {
+              "calls": 656,
+              "bytes": 2063597568
+            },
+            "indices": {
+              "calls": 656,
+              "bytes": 2464896
+            },
+            "route_weights": {
+              "calls": 656,
+              "bytes": 1343488
+            },
+            "result": {
+              "calls": 656,
+              "bytes": 257949696
+            }
+          },
+          "gpu/group/ffn_gate_shexp.weight": {
+            "activation": {
+              "calls": 656,
+              "bytes": 257949696
+            },
+            "result": {
+              "calls": 656,
+              "bytes": 257949696
+            }
+          },
+          "gpu/ffn_down_shexp.weight": {
+            "activation": {
+              "calls": 656,
+              "bytes": 128974848
+            },
+            "result": {
+              "calls": 656,
+              "bytes": 257949696
+            }
+          },
+          "gpu/output.weight": {
+            "activation": {
+              "calls": 1,
+              "bytes": 12288
+            },
+            "result": {
+              "calls": 1,
+              "bytes": 483328
+            }
+          }
+        }
+      },
+      "decode": {
+        "wall_ns": 1211102418,
+        "unsampled_ns": 45487162,
+        "ops": {
+          "embedding": {
+            "calls": 8,
+            "ns": 564390
+          },
+          "rms": {
+            "calls": 2832,
+            "ns": 29567677
+          },
+          "cpu/hc_attn_fn.weight": {
+            "calls": 336,
+            "ns": 7659465
+          },
+          "sigmoid": {
+            "calls": 1352,
+            "ns": 20867595
+          },
+          "gpu/group/attn_q_a.weight": {
+            "calls": 336,
+            "ns": 133625857
+          },
+          "gpu/attn_q_b.weight": {
+            "calls": 336,
+            "ns": 47056039
+          },
+          "gpu/attn_k_b.weight": {
+            "calls": 336,
+            "ns": 35889942
+          },
+          "rope": {
+            "calls": 696,
+            "ns": 11982130
+          },
+          "gpu/indexer.attn_k.weight": {
+            "calls": 96,
+            "ns": 8886655
+          },
+          "cpu/indexer_compressor_value.weight": {
+            "calls": 96,
+            "ns": 685502
+          },
+          "cpu/indexer_compressor_gate.weight": {
+            "calls": 96,
+            "ns": 530462
+          },
+          "selected_positions": {
+            "calls": 96,
+            "ns": 131024
+          },
+          "mla_attend": {
+            "calls": 336,
+            "ns": 175513440
+          },
+          "gpu/attn_v_b.weight": {
+            "calls": 336,
+            "ns": 59184924
+          },
+          "gpu/attn_output.weight": {
+            "calls": 336,
+            "ns": 106786500
+          },
+          "cpu/hc_ffn_fn.weight": {
+            "calls": 336,
+            "ns": 7634182
+          },
+          "gpu/group/ffn_gate.weight": {
+            "calls": 8,
+            "ns": 4736159
+          },
+          "gpu/ffn_down.weight": {
+            "calls": 8,
+            "ns": 2617398
+          },
+          "read_rows": {
+            "calls": 32,
+            "ns": 29886353
+          },
+          "gpu/engram_kv.weight": {
+            "calls": 32,
+            "ns": 9224974
+          },
+          "engram_delta": {
+            "calls": 32,
+            "ns": 2604373
+          },
+          "cpu/ffn_gate_inp.weight": {
+            "calls": 328,
+            "ns": 81826899
+          },
+          "select_experts": {
+            "calls": 328,
+            "ns": 12743571
+          },
+          "gpu/group/ffn_routed_down.weight": {
+            "calls": 328,
+            "ns": 77439151
+          },
+          "expert_decode_chain": {
+            "calls": 328,
+            "ns": 238653987
+          },
+          "gpu/ffn_down_shexp.weight": {
+            "calls": 328,
+            "ns": 28442281
+          },
+          "cpu/output_hc_fn.weight": {
+            "calls": 8,
+            "ns": 111381
+          },
+          "gpu/output.weight": {
+            "calls": 8,
+            "ns": 30267803
+          },
+          "pool_key": {
+            "calls": 24,
+            "ns": 495142
+          }
+        },
+        "copies": {
+          "gpu/group/attn_q_a.weight": {
+            "activation": {
+              "calls": 336,
+              "bytes": 4128768
+            },
+            "result": {
+              "calls": 336,
+              "bytes": 21024768
+            }
+          },
+          "gpu/attn_q_b.weight": {
+            "activation": {
+              "calls": 336,
+              "bytes": 1376256
+            },
+            "result": {
+              "calls": 336,
+              "bytes": 18874368
+            }
+          },
+          "gpu/attn_k_b.weight": {
+            "activation": {
+              "calls": 336,
+              "bytes": 14155776
+            },
+            "result": {
+              "calls": 336,
+              "bytes": 37748736
+            }
+          },
+          "gpu/indexer.attn_k.weight": {
+            "activation": {
+              "calls": 96,
+              "bytes": 1179648
+            },
+            "result": {
+              "calls": 96,
+              "bytes": 49152
+            }
+          },
+          "gpu/attn_v_b.weight": {
+            "activation": {
+              "calls": 336,
+              "bytes": 37748736
+            },
+            "result": {
+              "calls": 336,
+              "bytes": 18874368
+            }
+          },
+          "gpu/attn_output.weight": {
+            "activation": {
+              "calls": 336,
+              "bytes": 18874368
+            },
+            "result": {
+              "calls": 336,
+              "bytes": 4128768
+            }
+          },
+          "gpu/group/ffn_gate.weight": {
+            "activation": {
+              "calls": 8,
+              "bytes": 98304
+            },
+            "result": {
+              "calls": 8,
+              "bytes": 884736
+            }
+          },
+          "gpu/ffn_down.weight": {
+            "activation": {
+              "calls": 8,
+              "bytes": 442368
+            },
+            "result": {
+              "calls": 8,
+              "bytes": 98304
+            }
+          },
+          "gpu/engram_kv.weight": {
+            "activation": {
+              "calls": 32,
+              "bytes": 196608
+            },
+            "result": {
+              "calls": 32,
+              "bytes": 1966080
+            }
+          },
+          "gpu/group/ffn_routed_down.weight": {
+            "activation": {
+              "calls": 328,
+              "bytes": 4030464
+            },
+            "result": {
+              "calls": 328,
+              "bytes": 6045696
+            }
+          },
+          "expert_decode_chain": {
+            "activation": {
+              "calls": 656,
+              "bytes": 34258944
+            },
+            "indices": {
+              "calls": 328,
+              "bytes": 41984
+            },
+            "result": {
+              "calls": 656,
+              "bytes": 68517888
+            },
+            "route_weights": {
+              "calls": 328,
+              "bytes": 20992
+            }
+          },
+          "gpu/ffn_down_shexp.weight": {
+            "activation": {
+              "calls": 328,
+              "bytes": 2015232
+            },
+            "result": {
+              "calls": 328,
+              "bytes": 4030464
+            }
+          },
+          "gpu/output.weight": {
+            "activation": {
+              "calls": 8,
+              "bytes": 98304
+            },
+            "result": {
+              "calls": 8,
+              "bytes": 3866624
+            }
+          }
+        }
+      }
+    }
+  },
+  "rocm_trace": {
+    "performance_claim": false,
+    "host": {
+      "case": "general_en_plan-p512",
+      "prompt_tokens": 512,
+      "decode_transitions": 8,
+      "output_ids": [
+        13,
+        268,
+        10417,
+        259,
+        41174,
+        857,
+        10210,
+        16845,
+        3691
+      ],
+      "wall_ns": {
+        "prefill": 26601162840,
+        "decode": 1209043375
+      },
+      "linear_roles": {
+        "prefill": {
+          "hc_attn_fn.weight": {
+            "calls": 672,
+            "wall_ns": 259287029,
+            "selected_rows": 0
+          },
+          "attn_q_b.weight": {
+            "calls": 672,
+            "wall_ns": 424725356,
+            "selected_rows": 0
+          },
+          "attn_k_b.weight": {
+            "calls": 672,
+            "wall_ns": 899187065,
+            "selected_rows": 1179648
+          },
+          "indexer.attn_k.weight": {
+            "calls": 192,
+            "wall_ns": 30103922,
+            "selected_rows": 0
+          },
+          "indexer_compressor_value.weight": {
+            "calls": 192,
+            "wall_ns": 12001278,
+            "selected_rows": 0
+          },
+          "indexer_compressor_gate.weight": {
+            "calls": 192,
+            "wall_ns": 11235400,
+            "selected_rows": 0
+          },
+          "attn_v_b.weight": {
+            "calls": 672,
+            "wall_ns": 1246791783,
+            "selected_rows": 1179648
+          },
+          "attn_output.weight": {
+            "calls": 672,
+            "wall_ns": 1332269566,
+            "selected_rows": 0
+          },
+          "hc_ffn_fn.weight": {
+            "calls": 672,
+            "wall_ns": 263104550,
+            "selected_rows": 0
+          },
+          "ffn_down.weight": {
+            "calls": 16,
+            "wall_ns": 30492627,
+            "selected_rows": 0
+          },
+          "engram_kv.weight": {
+            "calls": 64,
+            "wall_ns": 60765313,
+            "selected_rows": 0
+          },
+          "ffn_gate_inp.weight": {
+            "calls": 656,
+            "wall_ns": 1670895964,
+            "selected_rows": 0
+          },
+          "ffn_routed_down.weight": {
+            "calls": 656,
+            "wall_ns": 417448666,
+            "selected_rows": 0
+          },
+          "ffn_down_shexp.weight": {
+            "calls": 656,
+            "wall_ns": 199326495,
+            "selected_rows": 0
+          },
+          "output_hc_fn.weight": {
+            "calls": 1,
+            "wall_ns": 20929,
+            "selected_rows": 0
+          },
+          "output.weight": {
+            "calls": 1,
+            "wall_ns": 4067373,
+            "selected_rows": 0
+          }
+        },
+        "decode": {
+          "hc_attn_fn.weight": {
+            "calls": 336,
+            "wall_ns": 6768620,
+            "selected_rows": 0
+          },
+          "attn_q_b.weight": {
+            "calls": 336,
+            "wall_ns": 54793423,
+            "selected_rows": 0
+          },
+          "attn_k_b.weight": {
+            "calls": 336,
+            "wall_ns": 42618195,
+            "selected_rows": 18432
+          },
+          "indexer.attn_k.weight": {
+            "calls": 96,
+            "wall_ns": 10960402,
+            "selected_rows": 0
+          },
+          "indexer_compressor_value.weight": {
+            "calls": 96,
+            "wall_ns": 609593,
+            "selected_rows": 0
+          },
+          "indexer_compressor_gate.weight": {
+            "calls": 96,
+            "wall_ns": 487939,
+            "selected_rows": 0
+          },
+          "attn_v_b.weight": {
+            "calls": 336,
+            "wall_ns": 64043929,
+            "selected_rows": 18432
+          },
+          "attn_output.weight": {
+            "calls": 336,
+            "wall_ns": 111689214,
+            "selected_rows": 0
+          },
+          "hc_ffn_fn.weight": {
+            "calls": 336,
+            "wall_ns": 6638451,
+            "selected_rows": 0
+          },
+          "ffn_down.weight": {
+            "calls": 8,
+            "wall_ns": 2898516,
+            "selected_rows": 0
+          },
+          "engram_kv.weight": {
+            "calls": 32,
+            "wall_ns": 9920591,
+            "selected_rows": 0
+          },
+          "ffn_gate_inp.weight": {
+            "calls": 328,
+            "wall_ns": 70148893,
+            "selected_rows": 0
+          },
+          "ffn_down_shexp.weight": {
+            "calls": 328,
+            "wall_ns": 38399985,
+            "selected_rows": 0
+          },
+          "output_hc_fn.weight": {
+            "calls": 8,
+            "wall_ns": 100890,
+            "selected_rows": 0
+          },
+          "output.weight": {
+            "calls": 8,
+            "wall_ns": 31647957,
+            "selected_rows": 0
+          }
+        }
+      }
+    },
+    "phases": {
+      "prefill": {
+        "wall_ns": 26601177317,
+        "device_union_ns": 12043938631,
+        "hip_api_without_device_ns": 1501301552,
+        "unattributed_ns": 13055937134,
+        "dispatches": {
+          "kernel": {
+            "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel": 6944,
+            "gguf_q8_0_head_fourrows_f32_kernel": 1344,
+            "__amd_rocclr_copyBuffer": 2161,
+            "gguf_q4_k_selected_wavecol_pairrows_f32_kernel": 1968,
+            "hy4_routed_sum_f32": 656,
+            "dense_gemv_f32_bf16w_f32_out_kernel": 1
+          },
+          "hip_api": {
+            "hipMemcpy": 15826,
+            "__hipPushCallConfiguration": 10913,
+            "__hipPopCallConfiguration": 10913,
+            "hipLaunchKernel": 10913,
+            "hipGetLastError": 10913
+          },
+          "memory_copy": {
+            "MEMORY_COPY_HOST_TO_DEVICE": 6928,
+            "MEMORY_COPY_DEVICE_TO_HOST": 6737
+          }
+        },
+        "event_duration_sums_ns": {
+          "kernel": {
+            "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel": 3320140741,
+            "gguf_q8_0_head_fourrows_f32_kernel": 1425208294,
+            "__amd_rocclr_copyBuffer": 16292092,
+            "gguf_q4_k_selected_wavecol_pairrows_f32_kernel": 6613867075,
+            "hy4_routed_sum_f32": 12950419,
+            "dense_gemv_f32_bf16w_f32_out_kernel": 3878528
+          },
+          "hip_api": {
+            "hipMemcpy": 13339110380,
+            "__hipPushCallConfiguration": 1258768,
+            "__hipPopCallConfiguration": 1201296,
+            "hipLaunchKernel": 181993641,
+            "hipGetLastError": 930692
+          },
+          "memory_copy": {
+            "MEMORY_COPY_HOST_TO_DEVICE": 378479855,
+            "MEMORY_COPY_DEVICE_TO_HOST": 273121627
+          }
+        }
+      },
+      "decode": {
+        "wall_ns": 1209053063,
+        "device_union_ns": 463440696,
+        "hip_api_without_device_ns": 314455646,
+        "unattributed_ns": 431156721,
+        "dispatches": {
+          "kernel": {
+            "__amd_rocclr_copyBuffer": 3552,
+            "gguf_k_pack8_prefill_out_kernel": 3472,
+            "gguf_q8_0_head_pairrows_f32_kernel": 672,
+            "gguf_q4_k_selected_wavecol_f32_kernel": 984,
+            "hy4_routed_sum_f32": 328,
+            "dense_gemv_f32_bf16w_f32_out_kernel": 8
+          },
+          "hip_api": {
+            "hipMemcpy": 6944,
+            "__hipPushCallConfiguration": 5464,
+            "__hipPopCallConfiguration": 5464,
+            "hipLaunchKernel": 5464,
+            "hipGetLastError": 5464
+          },
+          "memory_copy": {
+            "MEMORY_COPY_DEVICE_TO_HOST": 2048,
+            "MEMORY_COPY_HOST_TO_DEVICE": 1344
+          }
+        },
+        "event_duration_sums_ns": {
+          "kernel": {
+            "__amd_rocclr_copyBuffer": 8666391,
+            "gguf_k_pack8_prefill_out_kernel": 260443697,
+            "gguf_q8_0_head_pairrows_f32_kernel": 33226963,
+            "gguf_q4_k_selected_wavecol_f32_kernel": 111101944,
+            "hy4_routed_sum_f32": 1620520,
+            "dense_gemv_f32_bf16w_f32_out_kernel": 30138712
+          },
+          "hip_api": {
+            "hipMemcpy": 706735765,
+            "__hipPushCallConfiguration": 266455,
+            "__hipPopCallConfiguration": 280436,
+            "hipLaunchKernel": 63189280,
+            "hipGetLastError": 213894
+          },
+          "memory_copy": {
+            "MEMORY_COPY_DEVICE_TO_HOST": 10567440,
+            "MEMORY_COPY_HOST_TO_DEVICE": 7675029
+          }
+        }
+      }
+    }
+  },
+  "copy_overlap": {
+    "prefill": {
+      "copy_api_calls": 15826,
+      "copy_events": 13665,
+      "copy_device_union_ns": 651601482,
+      "copy_api_ns": 13339110380,
+      "overlapping_kernel_ns": 11327832440,
+      "overlapping_copy_only_ns": 651596031,
+      "without_device_activity_ns": 1359681909
+    },
+    "decode": {
+      "copy_api_calls": 6944,
+      "copy_events": 3392,
+      "copy_device_union_ns": 18242469,
+      "copy_api_ns": 706735765,
+      "overlapping_kernel_ns": 419797491,
+      "overlapping_copy_only_ns": 18237610,
+      "without_device_activity_ns": 268700664
+    }
+  },
+  "summary": {
+    "prefill": {
+      "copy_calls": 15826,
+      "device_copy_events": 13665,
+      "calls_by_payload": {
+        "activation": 6929,
+        "result": 6929,
+        "indices": 1312,
+        "route_weights": 656
+      },
+      "bytes_by_payload": {
+        "activation": 7842312192,
+        "result": 11664056320,
+        "indices": 4929792,
+        "route_weights": 1343488
+      },
+      "bytes_total": 19512641792,
+      "top_roles": {
+        "gpu/expert_gate_up": 4258634880,
+        "gpu/attn_v_b.weight": 3623878656,
+        "gpu/attn_k_b.weight": 3321888768,
+        "gpu/expert_tail": 2325355648,
+        "gpu/group/attn_q_a.weight": 1609826304,
+        "gpu/attn_output.weight": 1472200704,
+        "gpu/attn_q_b.weight": 1296039936,
+        "gpu/group/ffn_gate_shexp.weight": 515899392
+      }
+    },
+    "decode": {
+      "copy_calls": 6944,
+      "device_copy_events": 3392,
+      "calls_by_payload": {
+        "activation": 3144,
+        "result": 3144,
+        "indices": 328,
+        "route_weights": 328
+      },
+      "bytes_by_payload": {
+        "activation": 118603776,
+        "result": 186109952,
+        "indices": 41984,
+        "route_weights": 20992
+      },
+      "bytes_total": 304776704,
+      "top_roles": {
+        "expert_decode_chain": 102839808,
+        "gpu/attn_v_b.weight": 56623104,
+        "gpu/attn_k_b.weight": 51904512,
+        "gpu/group/attn_q_a.weight": 25153536,
+        "gpu/attn_output.weight": 23003136,
+        "gpu/attn_q_b.weight": 20250624,
+        "gpu/group/ffn_routed_down.weight": 10076160,
+        "gpu/ffn_down_shexp.weight": 6045696
+      }
+    }
+  }
+}

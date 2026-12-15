@@ -1,0 +1,180 @@
+"""Exercise runtime KV pool storage ownership, growth refusal and graph invalidation."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from hipengine.core.memory import DeviceBuffer
+from hipengine.runtime import qwen35_gguf_kv as gguf_kv
+from hipengine.runtime import qwen35_gguf_runner as runner
+from tests.test_unit_gguf_packed_workspace_stability import (
+    _allocator_fake_runner,
+    _int8_kv_layout,
+)
+from tests.test_unit_gguf_vmm_kv_pool import _session as _vmm_session
+
+
+@pytest.mark.parametrize('close_failure', [False, True])
+def test_fixed_backing_refuses_growth_and_frees_storage_once(monkeypatch, close_failure):
+    """Without stable addresses the pool never appends a second base."""
+
+    next_pointer = 0x100000
+    uploaded = {}
+    live = set()
+    closing = False
+    attempts = []
+
+    def malloc(nbytes, **kwargs):
+        nonlocal next_pointer
+        buffer = DeviceBuffer(ptr=next_pointer, nbytes=int(nbytes))
+        next_pointer += int(nbytes) + 256
+        live.add(buffer.ptr)
+        return buffer
+
+    def free(buffer, **kwargs):
+        if closing:
+            attempts.append(buffer.ptr)
+            if close_failure and len(attempts) == 1:
+                raise RuntimeError('descriptor free failed')
+        live.remove(buffer.ptr)
+
+    def upload(buffer, array, nbytes=None, **kwargs):
+        count = int(array.nbytes if nbytes is None else nbytes)
+        uploaded[buffer.ptr] = np.ascontiguousarray(array).tobytes()[:count]
+
+    monkeypatch.setattr(runner, 'malloc', malloc)
+    monkeypatch.setattr(runner, 'free', free)
+    monkeypatch.setattr(gguf_kv, 'malloc', malloc)
+    monkeypatch.setattr(gguf_kv, 'free', free)
+    monkeypatch.setattr(runner, 'copy_host_array_to_device', upload)
+    session = object.__new__(runner.Qwen35GGUFResidentSession)
+    session.defer_kv_allocation = True
+    session.runner = _allocator_fake_runner()
+    session.scratch = SimpleNamespace()
+    session.runtime = SimpleNamespace(memset=lambda *args: None)
+    session._device_kv_layout = _int8_kv_layout()
+    session.kv_pool_memory_budget_mib = 128
+    session.model_path = 'test.gguf'
+    session.kv_storage_dtype = runner.DType.INT8_PER_TOKEN_HEAD
+    session.kv_storage_layout = 'uniform'
+    pool = session.create_global_device_kv_pool(page_capacity=2, generation=1)
+    try:
+        owned_before = set(live)
+        for growth in (1, 3):
+            with pytest.raises(MemoryError, match='no growth provider'):
+                pool.grow(growth)
+        with pytest.raises(MemoryError):
+            pool.allocate(1, 3)
+        assert pool.current_pages == 2
+        assert set(live) == owned_before
+        global_pool = pool.global_pool
+        for role, pointer in global_pool._pointer_table_pointers.items():
+            table = np.frombuffer(uploaded[pointer], dtype=np.uint64)
+            expected = tuple(global_pool.page_pointer(role, page)
+                             for page in range(pool.current_pages))
+            assert tuple(table) == expected
+    finally:
+        closing = True
+        owned = set(live)
+        if close_failure:
+            with pytest.raises(BaseExceptionGroup, match='global KV pool storage close failed'):
+                pool.close()
+        else:
+            pool.close()
+        assert set(attempts) == owned
+        assert len(attempts) == len(owned)
+        pool.close()
+        assert len(attempts) == len(owned)
+        with pytest.raises(MemoryError, match='no growth provider'):
+            pool.grow(1)
+    assert live == ({attempts[0]} if close_failure else set())
+
+
+@pytest.mark.parametrize('borrowed', [False, True])
+@pytest.mark.parametrize('mutation', ['grow', 'shrink'])
+def test_pool_mutation_closes_owner_session_graphs(monkeypatch, borrowed, mutation):
+    """The factory's grow callback invalidates the session that owns the pool.
+
+    ``create_global_device_kv_pool`` is called on the session that owns the
+    pool, and at capacity 1 that session is the resident batch owner: it holds
+    the leased packed workspace and its replay graphs while never having a
+    ``_resident_batch_owner`` of its own. Growth frees the per-plane pointer
+    tables a replay captured, so the callback must invalidate here instead of
+    reading the missing attribute as nothing to do.
+    """
+
+    session, _allocator = _vmm_session(monkeypatch)
+    assert not hasattr(session, '_resident_batch_owner')
+
+    owner = session
+    if borrowed:
+        owner = object.__new__(runner.Qwen35GGUFResidentSession)
+        session._resident_batch_owner = owner
+    closed: list[str] = []
+    graph = SimpleNamespace(closed=False)
+    def close():
+        closed.append('packed')
+        graph.closed = True
+    def register():
+        graph.closed = False
+        owner._graph_lifetime().register(graph)
+
+    graph.close = close
+    pool = session.create_global_device_kv_pool(page_capacity=2, generation=1)
+    try:
+        if mutation == 'shrink':
+            pool.grow(1)
+        register()
+        assert closed == []
+        if mutation == 'grow':
+            pool.grow(1)
+        else:
+            assert pool.shrink_idle(now_seconds=1.0) == 1
+        assert closed == ['packed']
+    finally:
+        pool.close()
+
+
+def test_auto_budget_shrinks_the_initial_floor_before_allocation(monkeypatch):
+    session = object.__new__(runner.Qwen35GGUFResidentSession)
+    session.defer_kv_allocation = True
+    session.runner = _allocator_fake_runner()
+    session.scratch = SimpleNamespace()
+    session._device_kv_layout = _int8_kv_layout()
+    page_bytes = runner._qwen35_gguf_kv_page_bytes(
+        session.runner.weights.config, session._device_kv_layout,
+    )
+    session.runtime = SimpleNamespace(mem_get_info=lambda: (1 * 1024**3 + 20 * page_bytes, 24 * 1024**3))
+    session.kv_pool_memory_budget_mib = None
+
+    def allocate(*args, **kwargs):
+        assert kwargs['pages'] == 10
+        raise RuntimeError('reached budgeted allocator')
+
+    monkeypatch.setattr(runner, '_allocate_qwen35_gguf_kv_chunk', allocate)
+    with pytest.raises(RuntimeError, match='reached budgeted allocator'):
+        session.create_global_device_kv_pool(page_capacity=128, generation=1)
+
+
+def test_copy_on_write_preserves_allocation_identity(monkeypatch):
+    from hipengine.kvcache.device_global import GlobalDeviceKVPool
+    from hipengine.kvcache.pool import DeviceKVPoolAllocation
+
+    allocation = DeviceKVPoolAllocation(
+        request_id=7, block_ids=(4, 5), pointers={},
+        chunk_start_block_id=4, backing=object(),
+        reused_block_ids=(4,), allocated_block_ids=(5,),
+        pool_page_capacity=8,
+    )
+    pool = object.__new__(GlobalDeviceKVPool)
+    import threading
+    pool._lock = threading.RLock()
+    pool._request_allocations = {}
+    pool._cow_fork_events = 0
+    pool._cow_forked_pages = 0
+    monkeypatch.setattr(pool, 'admit_with_shared_prefix', lambda *a, **k: allocation)
+    fork = pool.fork_copy_on_write(7, (4,), suffix_pages=1, first_divergent_token=256)
+    assert fork.chunk_start_block_id == 4
+    assert fork.pool_page_capacity == 8
+    assert fork.backing is allocation.backing
+    assert fork.first_divergent_token == 256

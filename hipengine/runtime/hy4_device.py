@@ -1,0 +1,706 @@
+"""Device-resident Hy4 forward: activations stay on the GPU for the whole pass.
+
+``Hy4DeviceSession`` mirrors ``Hy4Session`` (the same ``step`` / ``prefill_chunk``
+contract, ``position`` and ``history`` bookkeeping) but keeps every activation in
+device memory. The host supplies token IDs and Engram rows and reads back the
+final logits, so a decode step queues the whole forward and synchronizes once.
+
+The session covers the dense attention range: every position below
+``index_top_k`` on the indexed layers. Longer requests use ``Hy4Session``,
+which implements the sparse selection.
+"""
+from __future__ import annotations
+
+import os
+
+import numpy as np
+
+from hipengine.core.rocblas import get_rocblas
+from hipengine.core.runtime import MemcpyKind
+from hipengine.kernels.hip_gfx1151.hy4_glue import (
+    FP32_EPS,
+    hy4_add,
+    hy4_build_query,
+    hy4_copy_rows,
+    hy4_embed_q8_0,
+    hy4_decode_attention,
+    hy4_engram_delta,
+    hy4_f32_gemv,
+    hy4_gate_mul,
+    hy4_hc_gate,
+    hy4_indexer_pool,
+    hy4_indexer_project,
+    hy4_rms_residual,
+    hy4_rms_rows,
+    hy4_router_topk,
+    hy4_swiglu,
+    hy4_write_keys,
+    rope_tables,
+)
+from hipengine.quant.gguf import GGMLQuantizationType as Q
+from hipengine.runtime.hy4_attention import _pinned_stage, strided_attention
+from hipengine.runtime.hy4_weights import HY4_PREFILL_ROWS, _expert_pair_map
+from hipengine.runtime.hy4_expert_plan import TILE as EXPERT_TILE, expert_tile_plan
+from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import EXPERT_I8_PLANES, hy4_expert_stage_i8
+
+_ALIGN = 256
+_COPY_BYTES = 8 << 20
+# Staging slots that may be in flight before the stream sync at the end of a step.
+_ROW_SLOTS, _ROW_SLOT_BYTES = 8, 256 << 10
+_SMALL_SLOTS, _SMALL_SLOT_BYTES = 64, 1024
+# Prefill chunks below this many rows keep the pair-rows expert path. Measured on
+# whole prompts of 24 and 32 tokens the grouped path takes 0.96x and 1.03x the
+# pair-rows time, and it pulls ahead from there (1.23x at 64, 1.68x at 256 and
+# 512). Evidence: benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json.
+_GROUPED_MIN_ROWS = 32
+
+_LAYER_CONSTANTS = (
+    "attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight",
+    "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight",
+    "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight",
+    "attn_q_a_norm.weight", "attn_kv_a_norm.weight", "attn_sinks.weight", "exp_probs_b.bias",
+    "ffn_gate_inp.weight",
+    "engram_lookup_norm.weight", "engram_kv_b.weight", "engram_gate.weight", "engram_pre_gamma.weight",
+    "engram_hc_scale.weight",
+    "indexer.k_norm.weight", "indexer_compressor_value.weight", "indexer_compressor_gate.weight",
+    "indexer_compressor_ape.weight", "indexer_compressor_norm.weight",
+)
+_ROOT_CONSTANTS = ("output_hc_fn.weight", "output_hc_scale.weight", "output_hc_base.weight",
+                   "output_norm.weight")
+
+
+def sparse_limit(cfg) -> int:
+    """Highest position count the dense (non-sparse) attention range covers."""
+    return cfg.index_top_k if any(cfg.indexed) else cfg.context
+
+
+def missing_capability(weights, cfg) -> str | None:
+    """Name the kernel the device forward lacks, or None when it can run."""
+    if not weights._selected or Q.Q4_K not in weights._selected:
+        return "selected gguf_q4_k expert projections"
+    if weights._routed_sum is None:
+        return "hy4_routed_sum"
+    if weights._head_pairs is None:
+        return "per-head Q8_0 projections"
+    if Q.BF16 not in weights._launch:
+        return "BF16 dense output projection"
+    return None
+
+
+def _align(size: int) -> int:
+    return (size + _ALIGN - 1) & -_ALIGN
+
+
+class Hy4DeviceConstants:
+    """Small FP32 tensors and the token embedding table, uploaded once per weight set."""
+
+    def __init__(self, weights, cfg):
+        names = [f"blk.{i}.{suffix}" for i in range(cfg.layers) for suffix in _LAYER_CONSTANTS]
+        names += list(_ROOT_CONSTANTS)
+        plan, total = {}, 0
+        for name in names:
+            array = weights._host.get(name)
+            if array is None:
+                continue
+            array = np.ascontiguousarray(array, dtype=np.float32)
+            plan[name] = (total, array)
+            total += _align(array.nbytes)
+        runtime = self.runtime = weights.runtime
+        self._buffer = 0
+        self.embedding = 0
+        packed = bytearray(total)
+        offsets = {}
+        for name, (offset, array) in plan.items():
+            packed[offset:offset + array.nbytes] = array.tobytes()
+            offsets[name] = offset
+        try:
+            self._buffer = runtime.malloc(total)
+            runtime.memcpy(self._buffer, np.frombuffer(packed, dtype=np.uint8).ctypes.data, total,
+                           MemcpyKind.HOST_TO_DEVICE)
+            self.ptr = {name: self._buffer + offset for name, offset in offsets.items()}
+            # Token embeddings are file-backed for the host path; the device gathers them.
+            _, tensor = weights._embedding
+            self.embedding = runtime.malloc(tensor.nbytes)
+            for offset in range(0, tensor.nbytes, _COPY_BYTES):
+                size = min(_COPY_BYTES, tensor.nbytes - offset)
+                data = os.pread(weights._embedding_fd, size, tensor.data_offset + offset)
+                if len(data) != size:
+                    raise EOFError("short Hy4 token embedding read")
+                runtime.memcpy(self.embedding + offset, np.frombuffer(data, dtype=np.uint8).ctypes.data, size,
+                               MemcpyKind.HOST_TO_DEVICE)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        buffer, self._buffer = self._buffer, 0
+        embedding, self.embedding = self.embedding, 0
+        if buffer:
+            self.runtime.free(buffer)
+        if embedding:
+            self.runtime.free(embedding)
+
+
+def device_constants(weights, cfg) -> Hy4DeviceConstants:
+    """Constants for ``weights``, built on first use and released with the weights."""
+    constants = getattr(weights, "_device_constants", None)
+    if constants is None:
+        constants = weights._device_constants = Hy4DeviceConstants(weights, cfg)
+        weights._owned.callback(constants.close)
+    return constants
+
+
+class Hy4DeviceSession:
+    """One request's Hy4 forward with every activation resident on the device."""
+
+    def __init__(self, cfg, weights, engram, capacity: int, *, prompt_length: int | None = None,
+                 rows: int = HY4_PREFILL_ROWS):
+        """Same argument order as ``Hy4Session``; `rows` is the largest prefill chunk."""
+        limit = sparse_limit(cfg)
+        if not 0 < rows <= 65535:
+            raise ValueError("Hy4 device session rows must be between 1 and 65535")
+        if not 0 < capacity <= cfg.context:
+            raise ValueError(f"Hy4 context must be between 1 and {cfg.context}")
+        if capacity > limit:
+            raise ValueError(f"Hy4 device sessions cover up to {limit} positions; request needs {capacity}")
+        if prompt_length is not None and not 0 < prompt_length <= capacity:
+            raise ValueError("Hy4 prompt length must fit the session capacity")
+        self.w, self.cfg, self.engram = weights, cfg, engram
+        self.capacity = capacity
+        self._prompt_length = capacity if prompt_length is None else prompt_length
+        self.position = 0
+        self.history = ()
+        self.failed = False
+        self._closed = False
+        self.rows = rows
+        self._blas = get_rocblas()
+        self._const = device_constants(weights, cfg)
+        self._arena = 0
+        try:
+            self._allocate()
+        except BaseException:
+            self.close()
+            raise
+
+    def _allocate(self):
+        c, runtime = self.cfg, self.w.runtime
+        self.runtime = runtime
+        hidden, hc, rows = c.hidden, c.hc, self.rows
+        heads = max(c.heads)
+        self._rank = c.kv_rank + c.rope
+        routes = rows * c.top_k
+        wide = max(c.dense_ff, c.expert_ff * c.shared, c.latent)
+        indexed = sum(c.indexed)
+        self._engram_width = c.engram.columns * c.engram.width
+        self._key_rows = [min(c.window, self.capacity) if sliding else self.capacity for sliding in c.sliding]
+        float_bytes = {
+            "x": rows * hc * hidden, "y": rows * hidden, "post": rows * hc,
+            "q_a": rows * c.q_rank, "kv": rows * self._rank, "gate": rows * heads * c.value,
+            "q": rows * heads * c.qk, "q_nope_in": rows * heads * (c.qk - c.rope),
+            "q_nope": rows * heads * c.kv_rank, "query": rows * heads * self._rank,
+            "scores": heads * rows * self.capacity,
+            "v": rows * heads * c.kv_rank, "vout": rows * heads * c.value, "attn_out": rows * hidden,
+            "idx_k": rows * c.index_key, "idx_v": rows * c.index_key, "idx_g": rows * c.index_key,
+            "slots": indexed * 2 * c.pool * c.index_key,
+            "pools": indexed * (self.capacity // c.pool) * c.index_key,
+            "router": rows * c.experts, "route_w": routes,
+            "z": rows * c.latent, "eg": routes * c.expert_ff, "eu": routes * c.expert_ff,
+            "act": max(routes * c.expert_ff, rows * wide), "down": routes * c.expert_ff,
+            "sum": rows * c.expert_ff, "routed": rows * hidden,
+            "mlp_g": rows * wide, "mlp_u": rows * wide, "shared": rows * hidden, "ffn_out": rows * hidden,
+            "eng_rows": rows * self._engram_width, "eng_kv": rows * (hc + 1) * hidden,
+            "logits": c.vocab,
+            "cos_dense": self.capacity * (c.rope // 2), "sin_dense": self.capacity * (c.rope // 2),
+            "cos_sliding": self.capacity * (c.rope // 2), "sin_sliding": self.capacity * (c.rope // 2),
+        }
+        other_bytes = {
+            "ids": routes * 8, "pairs": routes * 12, "eng_token": rows * 4, "tokens": rows * 4,
+        }
+        self._expert_rows_max = 0
+        if self.w._expert_grouped_i8 is not None:
+            # Scratch for the grouped expert path: tiles of 16 compact rows, at
+            # most routes // 16 + experts of them per chunk. A chunk that needs
+            # more keeps the pair-rows path.
+            self._expert_tiles_max = routes // EXPERT_TILE + c.experts + 2
+            self._expert_rows_max = (self._expert_tiles_max + 1 & ~1) * EXPERT_TILE
+            width = max(c.latent, c.expert_ff)
+            rmax, blocks = self._expert_rows_max, c.latent // 32
+            float_bytes.update({
+                "eg_c": rmax * c.expert_ff, "eu_c": rmax * c.expert_ff, "act_c": rmax * c.expert_ff,
+                "exp_da": rmax * blocks * EXPERT_I8_PLANES, "exp_xs": rmax * blocks,
+            })
+            other_bytes.update({
+                "exp_planes": EXPERT_I8_PLANES * rmax * width,
+                "exp_te": self._expert_tiles_max * 4, "exp_tr": self._expert_tiles_max * 4,
+                "exp_tc": self._expert_tiles_max * 4,
+                "exp_rr": rmax * 4, "exp_rs": rmax * 4, "exp_rm": rmax * 4,
+            })
+        self._dense_plan_ready = False
+        self._head_plans = {}
+        self._head_plan_uploaded = None
+        self._head_cm_uploaded = None
+        if self.w._head_grouped_i8 is not None:
+            # Scratch for per-head projections on the same tiling: expert = head.
+            self._head_tiles_max = max(c.heads) * ((rows + EXPERT_TILE - 1) // EXPERT_TILE) + 2
+            hmax = (self._head_tiles_max + 1 & ~1) * EXPERT_TILE
+            wide = max(c.kv_rank, c.qk - c.rope)  # per-head input widths: value and key projections
+            float_bytes.update({
+                "head_da": hmax * (wide // 32) * EXPERT_I8_PLANES, "head_xs": hmax * (wide // 32),
+            })
+            other_bytes.update({
+                # Dense projections borrow the arithmetic scratch above, never the head plan.
+                "dense_te": (rows // EXPERT_TILE) * 4, "dense_tr": (rows // EXPERT_TILE) * 4,
+                "dense_tc": (rows // EXPERT_TILE) * 4, "dense_mask": rows * 4,
+                "head_planes": EXPERT_I8_PLANES * hmax * wide,
+                "head_te": self._head_tiles_max * 4, "head_tr": self._head_tiles_max * 4,
+                "head_tc": self._head_tiles_max * 4,
+                "head_rr": hmax * 4, "head_rs": hmax * 4, "head_rm": hmax * 4,
+                # the staging column offset is head * k, so each projection
+                # width needs its own buffer (key and value projections alternate)
+                "head_cm_k": hmax * 4, "head_cm_v": hmax * 4,
+            })
+        plan, total = [], 0
+        for group, item_size in ((float_bytes, 4), (other_bytes, 1)):
+            for name, size in group.items():
+                plan.append((name, total, size * item_size))
+                total += _align(size * item_size)
+        self._keys = []
+        for count in self._key_rows:
+            self._keys.append(total)
+            total += _align(count * self._rank * 4)
+        self._arena = runtime.malloc(total)
+        self._buf = {name: self._arena + offset for name, offset, _ in plan}
+        self._bytes = {name: size for name, _, size in plan}
+        self._keys = [self._arena + offset for offset in self._keys]
+        self._upload_tables("cos_dense", "sin_dense", c.rope_base)
+        self._upload_tables("cos_sliding", "sin_sliding", c.swa_rope_base)
+        self._row_slot = self._small_slot = 0
+        self._indexed = [i for i, is_indexed in enumerate(c.indexed) if is_indexed]
+
+    def _upload_tables(self, cos_name, sin_name, base):
+        cos, sin = rope_tables(base, self.cfg.rope, self.capacity)
+        for name, table in ((cos_name, cos), (sin_name, sin)):
+            self.runtime.memcpy(self._buf[name], np.ascontiguousarray(table).ctypes.data, table.nbytes,
+                                MemcpyKind.HOST_TO_DEVICE)
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            arena, self._arena = self._arena, 0
+            if arena:
+                self.runtime.free(arena)
+
+    # ------------------------------------------------------------- staging
+
+    def _stage(self, array, dst, *, wide=False):
+        """Queue an upload of a host array to device pointer `dst` through pinned staging."""
+        array = np.ascontiguousarray(array)
+        slot_bytes = _ROW_SLOT_BYTES if wide else _SMALL_SLOT_BYTES
+        slots = _ROW_SLOTS if wide else _SMALL_SLOTS
+        if array.nbytes > slot_bytes:
+            # Bulk uploads (wide-chunk Engram rows) go straight through; there are a few per chunk.
+            self.runtime.memcpy(dst, array.ctypes.data, array.nbytes, MemcpyKind.HOST_TO_DEVICE)
+            return
+        index = self._row_slot if wide else self._small_slot
+        if wide:
+            self._row_slot = (index + 1) % _ROW_SLOTS
+        else:
+            self._small_slot = (index + 1) % _SMALL_SLOTS
+        stage, base, _ = _pinned_stage(self.runtime, "hy4_device_wide" if wide else "hy4_device_small",
+                                       slots * slot_bytes)
+        offset = index * slot_bytes
+        stage[offset:offset + array.nbytes] = array.view(np.uint8).ravel()
+        self.runtime.memcpy_async(dst, base + offset, array.nbytes, MemcpyKind.HOST_TO_DEVICE, 0)
+
+    # -------------------------------------------------------------- helpers
+
+    def _c(self, layer, suffix):
+        name = suffix if layer is None else f"blk.{layer}.{suffix}"
+        return self._const.ptr.get(name, 0)
+
+    def _library(self, qtype):
+        return self.w._libraries[qtype]
+
+    def _dense(self, name, src, dst, rows):
+        """Project `rows` device rows: dst = x @ name.T."""
+        ptr, shape, qtype, _ = self.w._device[name]
+        n, k = shape
+        launch = self.w._dense_launch(qtype, rows, k, n)
+        if launch is self.w._dense_iu8 and self._dense_staged(src, ptr, dst, rows, k, n):
+            return
+        launch(src, ptr, dst, rows, k, n, runtime=self.runtime, library=self._library(qtype))
+
+    def _dense_staged(self, src, ptr, dst, rows, k, n):
+        """Stage activation planes once for all output columns of a wide projection."""
+        gemm = self.w._head_grouped_i8
+        if gemm is None or rows < 128 or rows > self.rows or rows % 32 or k % 64 or n < 1024 or n % 16:
+            return False
+        size = rows * k
+        buf = self._buf
+        if (self._bytes['head_planes'] < size * EXPERT_I8_PLANES
+                or self._bytes['head_da'] < (size // 32) * EXPERT_I8_PLANES * 4
+                or self._bytes['head_xs'] < (size // 32) * 4):
+            return False
+        if not self._dense_plan_ready:
+            # One immutable identity plan for every complete prefix; allocate no GPU buffers here.
+            tiles = self.rows // EXPERT_TILE
+            for key, array in (("dense_te", np.zeros(tiles, np.int32)),
+                               ("dense_tr", np.arange(tiles, dtype=np.int32) * EXPERT_TILE),
+                               ("dense_tc", np.full(tiles, EXPERT_TILE, np.int32)),
+                               ("dense_mask", np.ones(self.rows, np.int32))):
+                self.runtime.memcpy(buf[key], array.ctypes.data, array.nbytes, MemcpyKind.HOST_TO_DEVICE)
+            self._dense_plan_ready = True
+        opts = dict(runtime=self.runtime, library=self.w._expert_i8_library)
+        hy4_expert_stage_i8(src, None, buf['dense_mask'], buf['head_planes'], buf['head_da'], buf['head_xs'],
+                            rows, k, EXPERT_I8_PLANES, **opts)
+        gemm(buf['head_planes'], buf['head_da'], ptr, buf['dense_te'], buf['dense_tr'], buf['dense_tc'], None,
+             dst, rows, n, k, rows // EXPERT_TILE, EXPERT_I8_PLANES, **opts)
+        return True
+
+    def _dense_group(self, names, src, dsts, rows):
+        for name, dst in zip(names, dsts, strict=True):
+            self._dense(name, src, dst, rows)
+
+    def _heads(self, name, src, dst, tokens, heads, k, n):
+        """Per-head projection of token-major [tokens, heads, k] input."""
+        ptr, shape, qtype, _ = self.w._device[name]
+        if self._heads_grouped(ptr, src, dst, tokens, heads, k, n):
+            return
+        if self.w._head_fourrows is not None and tokens % 4 == 0:
+            launch = self.w._head_fourrows
+        else:
+            launch = self.w._head_pairs
+        launch(src, ptr, dst, tokens, heads, k, n, runtime=self.runtime, library=self._library(qtype))
+
+    def _heads_grouped(self, ptr, src, dst, tokens, heads, k, n):
+        """Per-head projection through the grouped int8 path (expert = head).
+
+        Returns ``False`` (and does nothing) when the shape is not served, so
+        the caller keeps the scalar per-head kernels. The tile plan depends only
+        on (tokens, heads); it is uploaded when that plan changes.
+        """
+        w, buf, runtime = self.w, self._buf, self.runtime
+        gemm = w._head_grouped_i8
+        if gemm is None or tokens < _GROUPED_MIN_ROWS or k % 64 or n % 16:
+            return False
+        cm_name = "head_cm_v" if k == self.cfg.kv_rank else "head_cm_k"
+        # The tile arrays and the column offsets are small, and the device holds
+        # one plan at a time: upload them when the (tokens, heads) plan on the
+        # device changes, and the offsets when the projection width changes.
+        plan_key, cm_key = (tokens, heads), (tokens, heads, k)
+        base = self._head_plans.get(plan_key)
+        if base is None:
+            ids = np.broadcast_to(np.arange(heads, dtype=np.int64), (tokens, heads))
+            base = expert_tile_plan(ids, max_tiles=self._head_tiles_max)
+            if base is None:
+                return False
+            self._head_plans[plan_key] = base
+        if self._head_plan_uploaded != plan_key:
+            for name, field in (("head_te", "tile_expert"), ("head_tr", "tile_row0"), ("head_tc", "tile_cnt"),
+                               ("head_rr", "row_route"), ("head_rs", "row_src"), ("head_rm", "rowmask")):
+                self._stage(base[field], buf[name], wide=True)
+            self._head_plan_uploaded, self._head_cm_uploaded = plan_key, None
+        if self._head_cm_uploaded != cm_key:
+            tiles = base["tiles"]
+            # the head of each tile selects its input columns: col_map = head * k
+            self._stage(np.repeat(base["tile_expert"][:tiles], EXPERT_TILE) * k, buf[cm_name], wide=True)
+            self._head_cm_uploaded = cm_key
+        plan = base
+        library = w._expert_i8_library
+        hy4_expert_stage_i8(src, buf["head_rs"], buf["head_rm"], buf["head_planes"], buf["head_da"], buf["head_xs"],
+                            plan["rows"], k, EXPERT_I8_PLANES, col_map=buf[cm_name], pitch=heads * k,
+                            runtime=runtime, library=library)
+        gemm(buf["head_planes"], buf["head_da"], ptr, buf["head_te"], buf["head_tr"], buf["head_tc"], buf["head_rr"],
+             dst, plan["rows"], n, k, plan["tiles"], EXPERT_I8_PLANES, runtime=runtime, library=library)
+        return True
+
+    def _decode_launch(self, qtype, n):
+        """The one-row-per-token expert launch the host decode path selects."""
+        if qtype == Q.Q4_K and n % 8 == 0 and self.w._decode_wavecol is not None:
+            return self.w._decode_wavecol
+        return self.w._selected_launch(qtype, n)
+
+    # -------------------------------------------------------------- public
+
+    def step(self, token: int, *, logits: bool = True):
+        if self._closed:
+            raise RuntimeError("Hy4 device session is closed")
+        if self.failed:
+            raise RuntimeError("Hy4 session cannot be reused after an incomplete step")
+        if not 0 <= token < self.cfg.vocab:
+            raise ValueError(f"Hy4 token {token} is outside the vocabulary")
+        if self.position >= self.capacity:
+            raise ValueError(f"Hy4 context capacity of {self.capacity} tokens exhausted")
+        self.failed = True
+        result = self._forward((token,), logits=logits)
+        self.failed = False
+        return result
+
+    def prefill_chunk(self, tokens, *, logits=True, check=None):
+        """Evaluate prompt rows layer-first, committing the cursor only on success."""
+        tokens = tuple(tokens)
+        if self._closed:
+            raise RuntimeError("Hy4 device session is closed")
+        if self.failed:
+            raise RuntimeError("Hy4 session cannot be reused after an incomplete step")
+        if not tokens or self.position + len(tokens) > self.capacity:
+            raise ValueError("Hy4 prefill chunk must be nonempty and fit the remaining context")
+        if any(not 0 <= t < self.cfg.vocab for t in tokens):
+            raise ValueError("Hy4 prefill chunk contains a token outside the vocabulary")
+        self.failed = True
+        result = self._forward(tokens, logits=logits, check=check)
+        self.failed = False
+        return result
+
+    # ------------------------------------------------------------- forward
+
+    def _forward(self, tokens, *, logits, check=None):
+        c, buf = self.cfg, self._buf
+        count, pos0 = len(tokens), self.position
+        self._stage(np.asarray(tokens, dtype=np.int32), buf["tokens"])
+        hy4_embed_q8_0(self._const.embedding, buf["tokens"], buf["x"], count, c.hc, c.hidden, runtime=self.runtime)
+        # Each block's residual is folded into the next gate. `pending` is the
+        # (output, norm) pair of the block whose residual is not applied yet.
+        pending = None
+        for i in range(c.layers):
+            if check is not None:
+                check()
+            if i in c.engram.layers:
+                if pending is not None:
+                    # Engram reads the streams, so the previous block lands first.
+                    self._residual(count, *pending)
+                    pending = None
+                self._engram(i, tokens, count)
+            self._gate(i, "attn", count, pending)
+            self._attention(i, count, pos0)
+            self._gate(i, "ffn", count, (buf["attn_out"], self._c(i, "post_attention_norm.weight")))
+            self._feedforward(i, count, decode=count == 1 and pos0 >= self._prompt_length)
+            pending = (buf["ffn_out"], self._c(i, "post_ffw_norm.weight"))
+        if check is not None:
+            check()
+        if logits:
+            result = self._output(count, pending)
+        else:
+            self._residual(count, *pending)
+            result = None
+        self.history = (*self.history, *tokens)[-(c.engram.ngram_size - 1):]
+        self.position += count
+        return result
+
+    def _residual(self, count, out, norm):
+        """x[t, h] += rms(out[t], eps, norm) * post[t, h]."""
+        c, buf = self.cfg, self._buf
+        hy4_rms_residual(buf["x"], out, buf["post"], norm, count, c.hidden, c.hc, c.eps, runtime=self.runtime)
+
+    def _gate(self, i, site, count, pending):
+        """Apply `pending`'s residual and mix the streams for block `site` of layer i."""
+        c, buf = self.cfg, self._buf
+        hy4_hc_gate(buf["x"], pending[0] if pending else 0, buf["post"] if pending else 0,
+                    pending[1] if pending else 0, self._c(i, f"hc_{site}_fn.weight"),
+                    self._c(i, f"hc_{site}_scale.weight"), self._c(i, f"hc_{site}_base.weight"),
+                    self._c(i, f"{site}_norm.weight"), buf["y"], buf["post"], count, c.hidden, c.hc, 0, c.eps,
+                    c.hc_eps, c.hc_magnitude, runtime=self.runtime)
+
+    def _output(self, count, pending):
+        """Output gate of the last token (after its final residual), then the vocabulary projection."""
+        c, buf, runtime = self.cfg, self._buf, self.runtime
+        last = count - 1
+        hy4_hc_gate(buf["x"] + last * c.hc * c.hidden * 4, pending[0] + last * c.hidden * 4,
+                    buf["post"] + last * c.hc * 4, pending[1], self._c(None, "output_hc_fn.weight"),
+                    self._c(None, "output_hc_scale.weight"), self._c(None, "output_hc_base.weight"),
+                    self._c(None, "output_norm.weight"), buf["y"], buf["post"], 1, c.hidden, c.hc, 1, c.eps,
+                    c.hc_eps, 0., runtime=runtime)
+        self._dense("output.weight", buf["y"], buf["logits"], 1)
+        runtime.stream_synchronize(0)
+        logits = np.empty(c.vocab, dtype=np.float32)
+        runtime.memcpy(logits.ctypes.data, buf["logits"], logits.nbytes, MemcpyKind.DEVICE_TO_HOST)
+        return logits
+
+    def _engram(self, i, tokens, count):
+        c, buf = self.cfg, self._buf
+        ids, valid = c.engram.hash_rows(i, tokens, history=self.history)
+        found = int(valid.sum())
+        if not found:
+            return
+        rows = self.engram.read_rows(ids, valid)[valid]
+        self._stage(rows, buf["eng_rows"], wide=True)
+        self._stage(np.flatnonzero(valid).astype(np.int32), buf["eng_token"])
+        width, columns = c.engram.width, c.engram.columns
+        hy4_rms_rows(buf["eng_rows"], width, self._c(i, "engram_lookup_norm.weight"), buf["eng_rows"], width,
+                     found * columns, width, FP32_EPS, weight_rows=columns, runtime=self.runtime)
+        self._dense(f"blk.{i}.engram_kv.weight", buf["eng_rows"], buf["eng_kv"], found)
+        hy4_engram_delta(buf["x"], buf["eng_kv"], self._c(i, "engram_kv_b.weight"), buf["eng_token"],
+                         self._c(i, "engram_gate.weight"), self._c(i, "engram_pre_gamma.weight"),
+                         self._c(i, "engram_hc_scale.weight"), found, c.hidden, c.hc, runtime=self.runtime)
+
+    def _attention(self, i, count, pos0):
+        c, w, buf = self.cfg, self.w, self._buf
+        heads, sliding = c.heads[i], c.sliding[i]
+        side = "sliding" if sliding else "dense"
+        cos, sin = buf[f"cos_{side}"], buf[f"sin_{side}"]
+        nope = c.qk - c.rope
+        self._dense_group((f"blk.{i}.attn_q_a.weight", f"blk.{i}.attn_kv_a_mqa.weight", f"blk.{i}.attn_gate.weight"),
+                          buf["y"], (buf["q_a"], buf["kv"], buf["gate"]), count)
+        hy4_rms_rows(buf["q_a"], c.q_rank, self._c(i, "attn_q_a_norm.weight"), buf["q_a"], c.q_rank, count,
+                     c.q_rank, c.eps, runtime=self.runtime)
+        self._dense(f"blk.{i}.attn_q_b.weight", buf["q_a"], buf["q"], count)
+        hy4_copy_rows(buf["q"], c.qk, buf["q_nope_in"], nope, count * heads, nope, runtime=self.runtime)
+        self._heads(f"blk.{i}.attn_k_b.weight", buf["q_nope_in"], buf["q_nope"], count, heads, nope, c.kv_rank)
+        hy4_rms_rows(buf["kv"], self._rank, self._c(i, "attn_kv_a_norm.weight"), buf["kv"], self._rank, count,
+                     c.kv_rank, c.eps, runtime=self.runtime)
+        hy4_write_keys(buf["kv"], self._rank, buf["kv"] + c.kv_rank * 4, self._rank, self._keys[i], self._rank,
+                       self._key_rows[i] if sliding else 0, c.kv_rank, c.rope, pos0, cos, sin, count,
+                       runtime=self.runtime)
+        hy4_build_query(buf["q_nope"], buf["q"], cos, sin, buf["query"], count, heads, c.qk, c.rope, c.kv_rank,
+                        pos0, runtime=self.runtime)
+        if c.indexed[i]:
+            self._indexer(i, count, pos0, cos, sin)
+        pos_last = pos0 + count - 1
+        seq = min(pos_last + 1, self._key_rows[i]) if sliding else pos_last + 1
+        window = c.window if sliding else 0
+        ring_rows = self._key_rows[i] if sliding else 0
+        scale = float(np.float32(1 / np.sqrt(c.qk)))
+        if count == 1:
+            # One fused kernel replaces the two batched GEMVs and the softmax.
+            hy4_decode_attention(buf["query"], self._keys[i], self._c(i, "attn_sinks.weight"), buf["v"], heads, seq,
+                                 pos0, window, ring_rows, c.kv_rank, self._rank, scale, runtime=self.runtime)
+        else:
+            strided_attention(self._blas, buf["query"], self._keys[i], buf["scores"], buf["v"],
+                              self._c(i, "attn_sinks.weight"), count, heads, self._rank, c.kv_rank, seq, pos0,
+                              window, ring_rows, scale, runtime=self.runtime)
+        self._heads(f"blk.{i}.attn_v_b.weight", buf["v"], buf["vout"], count, heads, c.kv_rank, c.value)
+        hy4_gate_mul(buf["vout"], buf["gate"], buf["vout"], count * heads * c.value, runtime=self.runtime)
+        ptr, (n, k), qtype, _ = w._device[f"blk.{i}.attn_output.weight"]
+        launch = w._attention_output_launch(count, k, n)
+        if launch is w._dense_iu8 and self._dense_staged(buf['vout'], ptr, buf['attn_out'], count, k, n):
+            return
+        launch(buf["vout"], ptr, buf["attn_out"], count, k, n, runtime=self.runtime, library=self._library(qtype))
+        # The residual kernel applies post_attention_norm once, as the reference does inside the add.
+
+    def _indexer(self, i, count, pos0, cos, sin):
+        c, buf = self.cfg, self._buf
+        width = c.index_key
+        self._dense(f"blk.{i}.indexer.attn_k.weight", buf["y"], buf["idx_k"], count)
+        hy4_rms_rows(buf["idx_k"], width, self._c(i, "indexer.k_norm.weight"), buf["idx_k"], width, count, width,
+                     c.eps, runtime=self.runtime)
+        hy4_indexer_project(buf["idx_k"], self._c(i, "indexer_compressor_value.weight"),
+                            self._c(i, "indexer_compressor_gate.weight"), buf["idx_v"], buf["idx_g"], count, width,
+                            runtime=self.runtime)
+        n = self._indexed.index(i)
+        slots = buf["slots"] + n * (2 * c.pool * width * 4)
+        pools = buf["pools"] + n * ((self.capacity // c.pool) * width * 4)
+        hy4_indexer_pool(buf["idx_v"], buf["idx_g"], slots, pools, self._c(i, "indexer_compressor_ape.weight"),
+                         self._c(i, "indexer_compressor_norm.weight"), cos, sin, count, width, c.pool, c.rope,
+                         pos0, eps=c.eps, runtime=self.runtime)
+
+    def _stage_routes(self, qtype, n, ids):
+        """Upload the prefill route map; paired routes share one weight pass when possible."""
+        w = self.w
+        pair_rows = w._pair_rows
+        if (pair_rows is not None and qtype == Q.Q4_K and ids.ndim == 2 and ids.shape[0] > 1
+                and ids.size <= np.iinfo(np.int32).max and ids.max() <= np.iinfo(np.int32).max):
+            pairs = _expert_pair_map(ids)
+            if len(pairs) < ids.size and pairs.nbytes <= self._bytes["pairs"] and len(pairs) <= 65535:
+                self._stage(pairs, self._buf["pairs"], wide=True)
+                return pair_rows, {"pair_count": len(pairs)}
+        # The router already wrote these int64 routes into the index buffer.
+        return w._selected_launch(qtype, n), {}
+
+    def _experts_grouped(self, layer, ids, gate_ptr, up_ptr, down_ptr, n, k):
+        """Run one mixture layer's routed experts through the grouped int8 path.
+
+        Returns ``False`` (and does nothing) when the chunk needs more tiles than
+        the session holds, so the caller keeps the pair-rows path. Output lands
+        in ``down`` in route order, ready for the ordered weighted sum.
+        """
+        c, w, buf, runtime = self.cfg, self.w, self._buf, self.runtime
+        plan = expert_tile_plan(ids, max_tiles=self._expert_tiles_max)
+        if plan is None:
+            return False
+        library = w._expert_i8_library
+        gemm, stage = w._expert_grouped_i8, hy4_expert_stage_i8
+        for name, key in (("exp_te", "tile_expert"), ("exp_tr", "tile_row0"), ("exp_tc", "tile_cnt"),
+                          ("exp_rr", "row_route"), ("exp_rs", "row_src"), ("exp_rm", "rowmask")):
+            self._stage(plan[key], buf[name], wide=True)
+        rows, tiles = plan["rows"], plan["tiles"]
+        planes, da, xs = buf["exp_planes"], buf["exp_da"], buf["exp_xs"]
+        te, tr, tc = buf["exp_te"], buf["exp_tr"], buf["exp_tc"]
+        stage(buf["z"], buf["exp_rs"], buf["exp_rm"], planes, da, xs, rows, k, EXPERT_I8_PLANES,
+              runtime=runtime, library=library)
+        gemm(planes, da, xs, gate_ptr, te, tr, tc, None, buf["eg_c"], rows, n, k, tiles, EXPERT_I8_PLANES,
+             runtime=runtime, library=library)
+        gemm(planes, da, xs, up_ptr, te, tr, tc, None, buf["eu_c"], rows, n, k, tiles, EXPERT_I8_PLANES,
+             runtime=runtime, library=library)
+        hy4_swiglu(buf["eg_c"], buf["eu_c"], buf["act_c"], rows * n, c.clamps[layer], runtime=runtime)
+        stage(buf["act_c"], None, buf["exp_rm"], planes, da, xs, rows, n, EXPERT_I8_PLANES,
+              runtime=runtime, library=library)
+        # down: scatter compact rows back to route order
+        gemm(planes, da, xs, down_ptr, te, tr, tc, buf["exp_rr"], buf["down"], rows, n, n, tiles, EXPERT_I8_PLANES,
+             runtime=runtime, library=library)
+        return True
+
+    def _feedforward(self, i, count, decode):
+        c, w, buf, runtime = self.cfg, self.w, self._buf, self.runtime
+        hidden, p = c.hidden, f"blk.{i}."
+        if i < c.dense_layers:
+            self._dense_group((p + "ffn_gate.weight", p + "ffn_up.weight"), buf["y"], (buf["mlp_g"], buf["mlp_u"]),
+                              count)
+            hy4_swiglu(buf["mlp_g"], buf["mlp_u"], buf["act"], count * c.dense_ff, 0., runtime=runtime)
+            self._dense(p + "ffn_down.weight", buf["act"], buf["ffn_out"], count)
+        else:
+            # rocBLAS picks a GEMM tile for this one-row FP32 product; a streaming GEMV reads the 6 MB weight once.
+            if count <= 32:
+                hy4_f32_gemv(buf["y"], self._c(i, "ffn_gate_inp.weight"), buf["router"], count, hidden, c.experts,
+                             runtime=runtime)
+            else:
+                self._blas.sgemm_rowmajor_nt(buf["y"], self._c(i, "ffn_gate_inp.weight"), buf["router"],
+                                             rows=count, in_features=hidden, out_features=c.experts)
+            hy4_router_topk(buf["router"], self._c(i, "exp_probs_b.bias"), buf["ids"], buf["route_w"], count,
+                            c.experts, c.top_k, c.expert_scale, runtime=runtime)
+            self._dense(p + "ffn_routed_down.weight", buf["y"], buf["z"], count)
+            gate_ptr, gate_shape, gate_q, _ = w._device[p + "ffn_gate_exps.weight"]
+            up_ptr = w._device[p + "ffn_up_exps.weight"][0]
+            down_ptr, down_shape, down_q, _ = w._device[p + "ffn_down_exps.weight"]
+            experts, n, k = gate_shape
+            routes = count * c.top_k
+            if decode:
+                grouped = False
+                # Routes are already staged as int64 [top_k]; nothing crosses to the host.
+                launch = self._decode_launch(gate_q, n)
+                gate_opts = down_opts = {}
+                gate_indices = down_indices = buf["ids"]
+            else:
+                # Pairing needs the route map on the host: the one host read of a prefill chunk.
+                runtime.stream_synchronize(0)
+                ids = np.empty(routes, dtype=np.int64)
+                runtime.memcpy(ids.ctypes.data, buf["ids"], ids.nbytes, MemcpyKind.DEVICE_TO_HOST)
+                grouped = (
+                    w._expert_grouped_i8 is not None and count >= _GROUPED_MIN_ROWS
+                    and self._experts_grouped(i, ids.reshape(count, c.top_k), gate_ptr, up_ptr, down_ptr, n, k)
+                )
+                if not grouped:
+                    launch, gate_opts = self._stage_routes(gate_q, n, ids.reshape(count, c.top_k))
+                    gate_indices = buf["pairs"] if gate_opts else buf["ids"]
+                    if gate_opts:
+                        down_launch, down_opts = launch, gate_opts
+                        down_indices = buf["pairs"]
+                    else:
+                        down_launch, down_opts = launch, {}
+                        down_indices = buf["ids"]
+            if not grouped:
+                for out, ptr in ((buf["eg"], gate_ptr), (buf["eu"], up_ptr)):
+                    launch(buf["z"], gate_indices, ptr, out, count, routes, experts, k, n, runtime=runtime,
+                           library=self._library(gate_q), **gate_opts)
+                hy4_swiglu(buf["eg"], buf["eu"], buf["act"], routes * n, c.clamps[i], runtime=runtime)
+                if decode:
+                    down_launch, down_opts, down_indices = self._decode_launch(down_q, n), {}, buf["ids"]
+                down_launch(buf["act"], down_indices, down_ptr, buf["down"], routes, routes, experts, n, n,
+                            runtime=runtime, library=self._library(down_q), **down_opts)
+            w._routed_sum(buf["down"], buf["route_w"], buf["sum"], count, c.top_k, n, runtime=runtime,
+                          library=w._routed_sum_library)
+            self._dense(p + "ffn_routed_up.weight", buf["sum"], buf["routed"], count)
+            self._dense_group((p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"), buf["y"],
+                              (buf["mlp_g"], buf["mlp_u"]), count)
+            hy4_swiglu(buf["mlp_g"], buf["mlp_u"], buf["act"], count * c.expert_ff * c.shared, 0., runtime=runtime)
+            self._dense(p + "ffn_down_shexp.weight", buf["act"], buf["shared"], count)
+            hy4_add(buf["routed"], buf["shared"], buf["ffn_out"], count * hidden, runtime=runtime)

@@ -1,0 +1,186 @@
+{
+  "arms": {
+    "disabled1": {
+      "build_activity": [
+        {},
+        {},
+        {}
+      ],
+      "capture_path": "/tmp/hipengine-perflint/build-overhead/disabled1.json",
+      "median_ns": 539787781,
+      "public_wall_ns": [
+        539787781,
+        540685796,
+        539764899
+      ],
+      "sha256": "519655e322f130804d8d16b48a61ba53e64e1b2fb2d0ae10dcdb0cf542b11abb"
+    },
+    "disabled2": {
+      "build_activity": [
+        {},
+        {},
+        {}
+      ],
+      "capture_path": "/tmp/hipengine-perflint/build-overhead/disabled2.json",
+      "median_ns": 549428558,
+      "public_wall_ns": [
+        545974310,
+        549428558,
+        552164019
+      ],
+      "sha256": "78b8ca3a5d49da3b1e8dd730dd58a43d4b5a6782a440035fcbad7d5524ab30b0"
+    },
+    "enabled1": {
+      "build_activity": [
+        {
+          "decode": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          },
+          "prefill": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          }
+        },
+        {
+          "decode": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          },
+          "prefill": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          }
+        },
+        {
+          "decode": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          },
+          "prefill": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          }
+        }
+      ],
+      "capture_path": "/tmp/hipengine-perflint/build-overhead/enabled1.json",
+      "median_ns": 540277634,
+      "public_wall_ns": [
+        540315014,
+        539357599,
+        540277634
+      ],
+      "sha256": "ddb9bf25f913ccea2f2d8e10309ad2318ece9f32b81d3ee0f214a33bb4ca2d91"
+    },
+    "enabled2": {
+      "build_activity": [
+        {
+          "decode": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          },
+          "prefill": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          }
+        },
+        {
+          "decode": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          },
+          "prefill": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          }
+        },
+        {
+          "decode": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          },
+          "prefill": {
+            "build.compiler_process_attempts": 0,
+            "build.library_load_attempts": 0
+          }
+        }
+      ],
+      "capture_path": "/tmp/hipengine-perflint/build-overhead/enabled2.json",
+      "median_ns": 540133576,
+      "public_wall_ns": [
+        540133576,
+        539934211,
+        540559505
+      ],
+      "sha256": "3f0c7706ae8b2581b1f94b17f137c9ffd2ad76544511d18e204724183c5d8093"
+    }
+  },
+  "conclusion": "Inconclusive overhead estimate: final disabled arm drifted; do not interpret lower pooled enabled median as speedup or zero overhead.",
+  "decode_tokens": 4,
+  "environment": {
+    "arch": "gfx1151",
+    "compiler": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\n",
+    "device": "AMD Radeon 8060S Graphics",
+    "host": "gfx1151",
+    "policy": {
+      "GPU_MAX_HW_QUEUES": "2",
+      "HIPENGINE_REQUIRE_CACHED_BUILD": "1",
+      "HSA_SCRATCH_SINGLE_LIMIT": null
+    }
+  },
+  "kind": "perflint_instrumentation_diagnostic",
+  "model": {
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "exists": true,
+      "path_type": "file",
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "sampled_bytes": 3145728,
+      "size_bytes": 16464440224,
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null
+  },
+  "profile": "production",
+  "protocol": "disabled/enabled/enabled/disabled, separate processes, one same-shape warmup each, three measured requests each",
+  "schema_version": 1,
+  "scope": "Combined owner census and build-attempt counters versus disabled hooks; not isolated build-counter cost or model speed claim",
+  "script": "#!/usr/bin/env bash\nset -euo pipefail\nPY=\"$HOME/miniforge3/envs/therock/bin/python3.12\"\nROOT=$(\"$PY\" -m rocm_sdk path --root)\nSITE=$(dirname \"$ROOT\")\nOUT=/tmp/hipengine-perflint/build-overhead\nmkdir -p \"$OUT/roctx\"\n\"$PY\" - \"$OUT/roctx\" <<'PY'\nimport sys\nfrom pathlib import Path\nfrom hipengine.benchmark.roctx_discovery import default_sdk, prepare_override\nprepare_override(default_sdk(), Path(sys.argv[1]), require_file=True)\nPY\nENV=(env -i HOME=\"$HOME\" USER=\"$USER\" PATH=\"$ROOT/bin:$(dirname \"$PY\"):/usr/bin:/bin\"\n LD_LIBRARY_PATH=\"$OUT/roctx:$SITE/_rocm_sdk_core/lib:$SITE/_rocm_sdk_core/lib/rocm_sysdeps/lib:$SITE/_rocm_sdk_libraries_gfx1151/lib:$ROOT/lib\"\n HIP_PATH=\"$ROOT\" ROCM_PATH=\"$ROOT\" HIPENGINE_HIP_ARCH=gfx1151 PYTHONPATH=\"$PWD\")\nARGS=(audit/audit.py perflint capture --model /models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf\n --backend hip_gfx1151 --concurrency 1 --prompt-length 16 --decode-tokens 4\n --compiler-version-file /tmp/hipengine-perflint/hipcc-version.txt\n --cache-root \"$HOME/.cache/hipengine/build\" --require-cached-build --census-repetitions 3)\n\"${ENV[@]}\" \"$PY\" -c 'import ctypes; h=ctypes.CDLL(\"libamdhip64.so\"); n=ctypes.c_int(); assert h.hipGetDeviceCount(ctypes.byref(n)) == 0 and n.value > 0'\nfor arm in disabled1 enabled1 enabled2 disabled2; do\n EXTRA=()\n if [[ \"$arm\" == disabled* ]]; then EXTRA=(--census-no-hooks); fi\n \"${ENV[@]}\" \"$PY\" \"${ARGS[@]}\" --execution-profile production \"${EXTRA[@]}\" --out \"$OUT/$arm.json\"\ndone\n",
+  "shape": {
+    "batch_width": 1,
+    "context_length": 16
+  },
+  "source": {
+    "commit": "8e0c1c8ff35909828b909356e75fb44120e4e67a",
+    "dirty_fingerprint": "f0c3931471863d1024adbd11c97a6d195968b2c778644648e60020a9ceafba88",
+    "repo_state": {
+      "dirty": true,
+      "dirty_path_count": 0,
+      "dirty_paths": [],
+      "execution_affecting_dirty": false,
+      "execution_affecting_paths": [],
+      "git_branch": "main",
+      "hipengine_commit": "8e0c1c8ff35909828b909356e75fb44120e4e67a",
+      "repo_root": "/home/lhl/hipEngine",
+      "staged_dirty": false,
+      "unstaged_dirty": false,
+      "untracked_count": 1,
+      "untracked_dirty": true,
+      "untracked_paths": [
+        "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+      ]
+    }
+  },
+  "validation": {
+    "full_profile_contract": "unknown",
+    "output_equal": true,
+    "source_equal": true,
+    "source_stable": true,
+    "work_complete": true
+  }
+}

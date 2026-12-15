@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "status": "diagnostic",
+  "performance_improvement_claim": false,
+  "source": "5efbe96f9b4265ae0e7b5314193019f010b6d594",
+  "host": "gfx1151 / Ryzen AI MAX+ 395 / Radeon 8060S desktop",
+  "model": {
+    "path": "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "algorithm": "sha256-sampled-v1",
+    "fingerprint": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+  },
+  "scope": "Short suite, 18 prompts of 39-71 tokens with up to 64 greedy outputs. hipEngine ran the 5efbe96f9 production profile; llama.cpp HIP 19bc41dbb is the archived visit plus two fresh budget visits.",
+  "common_output_prompts": [
+    "code_merge_intervals",
+    "code_lru_cache",
+    "code_markdown_table",
+    "general_en_explain",
+    "general_ja_explain",
+    "mixed_ja_en_translate",
+    "mixed_ja_en_review",
+    "heldout_code_rate_limiter",
+    "heldout_general_en_quant",
+    "heldout_general_ja_migration",
+    "heldout_general_ja_speculative",
+    "heldout_mixed_review"
+  ],
+  "draft_budget_sweep": {
+    "hipengine": [
+      {
+        "budget": 1,
+        "visit": "nextset19-hipengine-b1",
+        "source": "4274262d84a2a3d9978e9d714ed2649c2ca3173a",
+        "prompts": 12,
+        "drafted": 378,
+        "accepted": 318,
+        "outputs": 713,
+        "acceptance": 0.8412698412698413,
+        "suite_wall_tok_s": 17.129737998823902,
+        "raw_sha256": "e9212aa30a30f69b5c013f53ae53ee676c20471652a5815010c7fae7bc94d658",
+        "cycles": 378,
+        "outputs_per_cycle": 1.8544973544973544,
+        "ms_per_cycle": 109.31414264567177
+      },
+      {
+        "budget": 2,
+        "visit": "nextset19-hipengine-b2",
+        "source": "4274262d84a2a3d9978e9d714ed2649c2ca3173a",
+        "prompts": 12,
+        "drafted": 578,
+        "accepted": 405,
+        "outputs": 713,
+        "acceptance": 0.7006920415224913,
+        "suite_wall_tok_s": 18.359225891968034,
+        "raw_sha256": "ba61c423a7ed566bb5d147a98f028df9269e5425176e22f849dc47b906ee9620",
+        "cycles": 291,
+        "outputs_per_cycle": 2.40893470790378,
+        "ms_per_cycle": 132.91966030534192
+      },
+      {
+        "budget": 3,
+        "visit": "nextset24-short-b3-a1",
+        "source": "5efbe96f9b4265ae0e7b5314193019f010b6d594",
+        "prompts": 12,
+        "drafted": 727,
+        "accepted": 449,
+        "outputs": 713,
+        "acceptance": 0.6176066024759285,
+        "suite_wall_tok_s": 20.685172212364602,
+        "raw_sha256": "1213d6f529563d0af2bc3f6ff88ca6d741c8adafadaa02df5c7ee8ff1e07b668",
+        "cycles": 247,
+        "outputs_per_cycle": 2.838056680161943,
+        "ms_per_cycle": 137.13640386525256
+      }
+    ],
+    "llama_cpp_hip": [
+      {
+        "budget": 1,
+        "visit": "nextset19-upstream-hip-b1",
+        "source": "19bc41dbb41e858eebc269b49ccdec1f0d28880c",
+        "prompts": 12,
+        "drafted": 369,
+        "accepted": 331,
+        "outputs": 713,
+        "acceptance": 0.8970189701897019,
+        "suite_wall_tok_s": 19.100586684289794,
+        "raw_sha256": "e94ead012d9cbda92018654661990928851fa2b27868db36a3431d5540f0a52b",
+        "cycles": 370,
+        "outputs_per_cycle": 1.8945945945945946,
+        "ms_per_cycle": 99.92929758957109
+      },
+      {
+        "budget": 2,
+        "visit": "nextset19-upstream-hip-b2",
+        "source": "19bc41dbb41e858eebc269b49ccdec1f0d28880c",
+        "prompts": 12,
+        "drafted": 545,
+        "accepted": 423,
+        "outputs": 713,
+        "acceptance": 0.7761467889908257,
+        "suite_wall_tok_s": 22.731992079128826,
+        "raw_sha256": "3842c9206cd0885d2a727041f13c15d70c1f2ec41827f38f3cdc24bc4d0f65a9",
+        "cycles": 278,
+        "outputs_per_cycle": 2.5215827338129495,
+        "ms_per_cycle": 110.82463143828907
+      },
+      {
+        "budget": 3,
+        "visit": "gap97-short-llama-b3",
+        "source": "19bc41dbb41e858eebc269b49ccdec1f0d28880c",
+        "prompts": 12,
+        "drafted": 682,
+        "accepted": 466,
+        "outputs": 713,
+        "acceptance": 0.6832844574780058,
+        "suite_wall_tok_s": 24.40023411704771,
+        "raw_sha256": "d355595be7a1f256e7f8217173d6b0f5cfb565e1c2512eb3bf18edbd9bdf6cac",
+        "cycles": 235,
+        "outputs_per_cycle": 2.9829787234042553,
+        "ms_per_cycle": 121.51679138831318
+      }
+    ]
+  },
+  "per_cycle": {
+    "description": "Live hipEngine budget-three cycles from an observer wrapping Qwen35GGUFTransactionalVerifier.prepare (host-side verifier results only). Final cycles of EOS-stopped requests keep the count the HTTP response reported.",
+    "summary": {
+      "draft1_all": {
+        "correct": 315,
+        "drafts": 389,
+        "rate": 0.8097686375321337
+      },
+      "draft1_first_cycle": {
+        "correct": 15,
+        "drafts": 18,
+        "rate": 0.8333333333333334
+      },
+      "draft1_later_cycles": {
+        "correct": 300,
+        "drafts": 371,
+        "rate": 0.8086253369272237
+      },
+      "draft1_later_after_full": {
+        "correct": 130,
+        "drafts": 147,
+        "rate": 0.8843537414965986
+      },
+      "draft1_later_after_partial": {
+        "correct": 170,
+        "drafts": 224,
+        "rate": 0.7589285714285714
+      },
+      "draft2_all": {
+        "correct": 217,
+        "drafts": 312,
+        "rate": 0.6955128205128205
+      },
+      "draft2_first_cycle": {
+        "correct": 9,
+        "drafts": 15,
+        "rate": 0.6
+      },
+      "draft2_later_cycles": {
+        "correct": 208,
+        "drafts": 297,
+        "rate": 0.7003367003367004
+      },
+      "draft2_later_after_full": {
+        "correct": 93,
+        "drafts": 127,
+        "rate": 0.7322834645669292
+      },
+      "draft2_later_after_partial": {
+        "correct": 115,
+        "drafts": 170,
+        "rate": 0.6764705882352942
+      },
+      "draft3_all": {
+        "correct": 149,
+        "drafts": 213,
+        "rate": 0.6995305164319249
+      },
+      "draft3_first_cycle": {
+        "correct": 7,
+        "drafts": 9,
+        "rate": 0.7777777777777778
+      },
+      "draft3_later_cycles": {
+        "correct": 142,
+        "drafts": 204,
+        "rate": 0.696078431372549
+      },
+      "draft3_later_after_full": {
+        "correct": 66,
+        "drafts": 92,
+        "rate": 0.717391304347826
+      },
+      "draft3_later_after_partial": {
+        "correct": 76,
+        "drafts": 112,
+        "rate": 0.6785714285714286
+      },
+      "first_cycles": 18,
+      "cycles": 389,
+      "accepted_per_cycle": 1.750642673521851,
+      "dropped_final_cycles": [
+        {
+          "case": "mixed_ja_en_translate",
+          "output_tokens": 63,
+          "logged": 3,
+          "counted": 2
+        },
+        {
+          "case": "mixed_ja_en_review",
+          "output_tokens": 34,
+          "logged": 3,
+          "counted": 1
+        },
+        {
+          "case": "heldout_mixed_summary",
+          "output_tokens": 62,
+          "logged": 3,
+          "counted": 2
+        },
+        {
+          "case": "heldout_mixed_review",
+          "output_tokens": 40,
+          "logged": 3,
+          "counted": 0
+        }
+      ]
+    }
+  },
+  "conclusion": "hipEngine accepts fewer drafts than llama.cpp HIP at every depth, including the first draft (0.873 vs 0.913 at budget 1 on the 12 identical-output prompts). First-draft accuracy is not higher on the first cycle after the prompt (15/18) than later (300/371), so the draft block state after acceptance is not the cause. Cause open: BF16 target hidden rows fed to the draft block, prompt catch-up, or block numerics."
+}

@@ -1,0 +1,875 @@
+{
+  "schema": 1,
+  "scope": "Single request, four uncached prompts, three repeats, 512 inputs/33 outputs; no speculation. Correctness comparison for width change: same previous-default teacher for both widths.",
+  "host": "zbook",
+  "platform_profile": "performance",
+  "backend": "hip_gfx1151",
+  "env": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "prompt_fixture_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+  "llama_source": "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+  "llama_binary_sha256": "65f20b010e0de07b69fad11e8fa567d57ef4f432118fda2bac282210d432028c",
+  "runs": {
+    "baseline": {
+      "ratio": 0.43724047963631985,
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              107.57626620199456,
+              107.7590177814461,
+              107.76331325106575
+            ],
+            "decode_tok_s": [
+              13.66579948759619,
+              13.652197810376059,
+              13.653351421464935
+            ],
+            "wall_s": [
+              7.1010261117480695,
+              7.095287432894111,
+              7.094899996649474
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              243.0401282036676,
+              247.30464502847627,
+              247.49400237922944
+            ],
+            "decode_tok_s": [
+              11.133800094706888,
+              11.155570708539102,
+              11.065971170378608
+            ],
+            "wall_s": [
+              4.982524216175079,
+              4.940326301846653,
+              4.961808919906616
+            ]
+          },
+          "identical_ids": true
+        },
+        "general_en_plan-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              107.73648028773066,
+              109.06690026608709,
+              109.36872456744554
+            ],
+            "decode_tok_s": [
+              13.614150208535422,
+              13.646175464065506,
+              13.641632080058727
+            ],
+            "wall_s": [
+              7.102832017000765,
+              7.0393458479084074,
+              7.027171831112355
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              246.63121985150104,
+              247.79129391096453,
+              249.37619421729724
+            ],
+            "decode_tok_s": [
+              11.051326504534497,
+              10.774000854512943,
+              11.039355301650383
+            ],
+            "wall_s": [
+              4.972945745103061,
+              5.037718720268458,
+              4.953252010047436
+            ]
+          },
+          "identical_ids": true
+        },
+        "general_ja_explain-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              109.57379396223739,
+              109.39629762341544,
+              109.94588881624314
+            ],
+            "decode_tok_s": [
+              13.659947704197517,
+              13.638418272468336,
+              13.66240207808054
+            ],
+            "wall_s": [
+              7.015265224035829,
+              7.02654465707019,
+              6.999030524864793
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              248.05540550033797,
+              248.7538017548803,
+              248.24049849795105
+            ],
+            "decode_tok_s": [
+              11.174401680630012,
+              11.045917187378107,
+              11.29046484960748
+            ],
+            "wall_s": [
+              4.929224596824497,
+              4.9565336387604475,
+              4.898105387110263
+            ]
+          },
+          "identical_ids": true
+        },
+        "mixed_ja_en_review-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              105.26305244255468,
+              105.1931772264149,
+              105.19121136028944
+            ],
+            "decode_tok_s": [
+              13.658279875771361,
+              13.666386335964319,
+              13.660573610116217
+            ],
+            "wall_s": [
+              7.206906049977988,
+              7.208747261669487,
+              7.209834562148899
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              243.65115056165874,
+              243.3221842348135,
+              244.03124362516036
+            ],
+            "decode_tok_s": [
+              10.92675997664405,
+              10.789272361357007,
+              10.89104766092629
+            ],
+            "wall_s": [
+              5.031317493878305,
+              5.071398899890482,
+              5.037629523780197
+            ]
+          },
+          "identical_ids": true
+        }
+      },
+      "rows": 256,
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "hip_gtt_peak_gib": 86.4722900390625,
+      "source": "e18ab2e7760fe6b390faeec185c21a28c9f295bc",
+      "hip_tree_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "commands": [
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "hipengine",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.fFkzkD57/hip.json"
+        ],
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "llama.cpp",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--port",
+          "18784",
+          "--llama-server",
+          "scratch/hy4-references/llama-build/bin/llama-server",
+          "--llama-source-revision",
+          "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.fFkzkD57/llama.json"
+        ]
+      ]
+    },
+    "candidate": {
+      "ratio": 0.4596905598371381,
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              114.53049202994958,
+              113.97164182353292,
+              113.89161240220758
+            ],
+            "decode_tok_s": [
+              13.696947626509417,
+              13.668930044095013,
+              13.638174363455503
+            ],
+            "wall_s": [
+              6.8067121701315045,
+              6.8334212698973715,
+              6.841857353691012
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              243.31235556299006,
+              247.09852281414334,
+              246.21611042023125
+            ],
+            "decode_tok_s": [
+              11.098282575453581,
+              11.183516614861356,
+              11.252197255237457
+            ],
+            "wall_s": [
+              4.9890109952539206,
+              4.934709878638387,
+              4.924697386100888
+            ]
+          },
+          "identical_ids": true
+        },
+        "general_en_plan-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              113.5801940071732,
+              113.51769799117716,
+              113.53428903333827
+            ],
+            "decode_tok_s": [
+              13.631973810465105,
+              13.612461073279537,
+              13.626252118445251
+            ],
+            "wall_s": [
+              6.855250536929816,
+              6.861097180750221,
+              6.85805886099115
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              248.16722205392307,
+              248.08160721995003,
+              247.1992135975017
+            ],
+            "decode_tok_s": [
+              11.114445444744534,
+              11.197683199346056,
+              11.219562991009273
+            ],
+            "wall_s": [
+              4.943691290449351,
+              4.922925053164363,
+              4.924663865938783
+            ]
+          },
+          "identical_ids": true
+        },
+        "general_ja_explain-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              113.94894979467227,
+              114.42321743576356,
+              114.10999384094008
+            ],
+            "decode_tok_s": [
+              13.643122967932735,
+              13.610227867517143,
+              13.637318132249954
+            ],
+            "wall_s": [
+              6.838744219858199,
+              6.825789332855493,
+              6.833401268813759
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              248.36127640233173,
+              249.3582191537308,
+              249.78095381198912
+            ],
+            "decode_tok_s": [
+              11.12961796542932,
+              11.040273191560125,
+              10.81408426334458
+            ],
+            "wall_s": [
+              4.9381058299914,
+              4.953139119781554,
+              5.010373478289694
+            ]
+          },
+          "identical_ids": true
+        },
+        "mixed_ja_en_review-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              112.09625280186731,
+              111.83652689214824,
+              112.12045089621002
+            ],
+            "decode_tok_s": [
+              13.645705939834409,
+              13.647112056456463,
+              13.629414258915617
+            ],
+            "wall_s": [
+              6.912563319783658,
+              6.92292913608253,
+              6.914380677044392
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              244.2586107123621,
+              243.35572332735714,
+              242.26835099952257
+            ],
+            "decode_tok_s": [
+              10.880390170791525,
+              11.002889289959484,
+              10.748440804305826
+            ],
+            "wall_s": [
+              5.038776251021773,
+              5.013978252187371,
+              5.092101191170514
+            ]
+          },
+          "identical_ids": true
+        }
+      },
+      "rows": 512,
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "hip_gtt_peak_gib": 87.1109619140625,
+      "source": "e18ab2e7760fe6b390faeec185c21a28c9f295bc",
+      "hip_tree_diff_sha256": "73f9c63f3703df190ff771da006fde0667906033d87cb2b80c306e923d4a8429",
+      "commands": [
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "hipengine",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.vk2gIeB4/hip.json"
+        ],
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "llama.cpp",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--port",
+          "18784",
+          "--llama-server",
+          "scratch/hy4-references/llama-build/bin/llama-server",
+          "--llama-source-revision",
+          "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.vk2gIeB4/llama.json"
+        ]
+      ]
+    },
+    "repeat": {
+      "ratio": 0.4606441776908547,
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              113.36289780418663,
+              113.23013485225779,
+              112.84828009843966
+            ],
+            "decode_tok_s": [
+              13.636546711463994,
+              13.615241197106357,
+              13.608844012580475
+            ],
+            "wall_s": [
+              6.863104041200131,
+              6.872071706689894,
+              6.888477224856615
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              242.2360277833369,
+              245.06835827653762,
+              245.83520590619082
+            ],
+            "decode_tok_s": [
+              11.053563496159232,
+              10.888049752943347,
+              11.117098131667435
+            ],
+            "wall_s": [
+              5.010444120969623,
+              5.029641041066498,
+              4.9625857109203935
+            ]
+          },
+          "identical_ids": true
+        },
+        "general_en_plan-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              113.4610355490448,
+              113.57379220529704,
+              113.6907917744671
+            ],
+            "decode_tok_s": [
+              13.590349577177589,
+              13.553413387634011,
+              13.665698884411189
+            ],
+            "wall_s": [
+              6.867174359969795,
+              6.869111127220094,
+              6.845072229858488
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              245.86306579718214,
+              247.83147459727383,
+              246.69895596230904
+            ],
+            "decode_tok_s": [
+              11.162594703279048,
+              10.97459176233424,
+              10.829132532338496
+            ],
+            "wall_s": [
+              4.950699890963733,
+              4.983073551207781,
+              5.03194963093847
+            ]
+          },
+          "identical_ids": true
+        },
+        "general_ja_explain-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              113.89303697098359,
+              113.90010457514333,
+              113.82583358200003
+            ],
+            "decode_tok_s": [
+              13.607667862952153,
+              13.648328422240285,
+              13.608966324646532
+            ],
+            "wall_s": [
+              6.84706132626161,
+              6.839776540640742,
+              6.849491089116782
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              244.39315794623823,
+              247.0496386416516,
+              248.25084972580888
+            ],
+            "decode_tok_s": [
+              10.880667637766253,
+              11.152545917122643,
+              10.937740331208449
+            ],
+            "wall_s": [
+              5.0375373698771,
+              4.943221360910684,
+              4.989436658099294
+            ]
+          },
+          "identical_ids": true
+        },
+        "mixed_ja_en_review-p512": {
+          "hipengine": {
+            "prefill_tok_s": [
+              111.87911007702971,
+              112.14633055041674,
+              111.84428359094754
+            ],
+            "decode_tok_s": [
+              13.647220815021697,
+              13.588679471260297,
+              13.646832905933891
+            ],
+            "wall_s": [
+              6.921167938970029,
+              6.92036506626755,
+              6.922659595962614
+            ]
+          },
+          "llama_cpp": {
+            "prefill_tok_s": [
+              242.03403130842557,
+              243.66054279193102,
+              244.03985094503477
+            ],
+            "decode_tok_s": [
+              10.965303039856137,
+              11.411177533673671,
+              11.149864633674683
+            ],
+            "wall_s": [
+              5.035101894754916,
+              4.907129576895386,
+              4.969635257031769
+            ]
+          },
+          "identical_ids": true
+        }
+      },
+      "rows": 512,
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "hip_gtt_peak_gib": 87.1109619140625,
+      "source": "e18ab2e7760fe6b390faeec185c21a28c9f295bc",
+      "hip_tree_diff_sha256": "73f9c63f3703df190ff771da006fde0667906033d87cb2b80c306e923d4a8429",
+      "commands": [
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "hipengine",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.4lPkCefW/hip.json"
+        ],
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "llama.cpp",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--port",
+          "18784",
+          "--llama-server",
+          "scratch/hy4-references/llama-build/bin/llama-server",
+          "--llama-source-revision",
+          "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+          "--output",
+          "/home/lhl/hipEngine-main/.multiloop/active/hy4-prefill/p512-parity/matched.4lPkCefW/llama.json"
+        ]
+      ]
+    }
+  },
+  "width_screen": [
+    {
+      "width": 256,
+      "prefill_s": 4.863442864269018,
+      "prefill_min_s": 4.657318673096597,
+      "prefill_all_s": [
+        4.657318673096597,
+        4.667878987733275,
+        4.863442864269018
+      ],
+      "decode_s": 0.5947593920864165,
+      "decode_step_ms": 74.34492401080206,
+      "worst_rel": null,
+      "worst_kl": null,
+      "all_top1": null,
+      "ids_match": true,
+      "ids": [
+        13,
+        268,
+        10417,
+        259,
+        41174,
+        857,
+        10210,
+        16845,
+        3691
+      ],
+      "kernels": {
+        "tiled": 12948,
+        "checked_tiled": 72,
+        "generic": 27
+      },
+      "steps": []
+    },
+    {
+      "width": 512,
+      "prefill_s": 4.509495911188424,
+      "prefill_min_s": 4.465002674143761,
+      "prefill_all_s": [
+        4.465002674143761,
+        4.466383119113743,
+        4.509495911188424
+      ],
+      "decode_s": 0.5918926023878157,
+      "decode_step_ms": 73.98657529847696,
+      "worst_rel": null,
+      "worst_kl": null,
+      "all_top1": null,
+      "ids_match": true,
+      "ids": [
+        13,
+        268,
+        10417,
+        259,
+        41174,
+        857,
+        10210,
+        16845,
+        3691
+      ],
+      "kernels": {
+        "tiled": 11682,
+        "checked_tiled": 36,
+        "generic": 27
+      },
+      "steps": []
+    }
+  ],
+  "teacher_forced": {
+    "code_merge_intervals@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "code",
+      "flips": [],
+      "exact": false,
+      "mean": 3.659546303007321e-06,
+      "p95": 3.1053419887390083e-06,
+      "p99": 8.291335225070756e-05,
+      "maximum": 0.0002019002108806606
+    },
+    "code_topological_sort@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "code",
+      "flips": [],
+      "exact": false,
+      "mean": 1.0554752145331911e-07,
+      "p95": 9.845651501335147e-07,
+      "p99": 1.2271509546554634e-06,
+      "maximum": 1.3919773280727575e-06
+    },
+    "code_lru_cache@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "code",
+      "flips": [],
+      "exact": false,
+      "mean": 1.2881398573871642e-10,
+      "p95": 5.168746751288852e-10,
+      "p99": 2.4824922454061334e-09,
+      "maximum": 3.875880426433729e-09
+    },
+    "code_markdown_table@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "code",
+      "flips": [],
+      "exact": false,
+      "mean": 1.6856500504659093e-07,
+      "p95": 2.006488903845487e-08,
+      "p99": 4.306351621557585e-06,
+      "maximum": 8.092490248022045e-06
+    },
+    "general_en_plan@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "general_en",
+      "flips": [],
+      "exact": false,
+      "mean": 1.382675929745792e-12,
+      "p95": 7.815866471267596e-12,
+      "p99": 1.1359484571987457e-11,
+      "maximum": 1.3212696814498002e-11
+    },
+    "general_en_plan@231": {
+      "length": 231,
+      "rows": 8,
+      "category": "general_en",
+      "flips": [],
+      "exact": true,
+      "mean": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "maximum": 0.0
+    },
+    "general_en_plan@385": {
+      "length": 385,
+      "rows": 8,
+      "category": "general_en",
+      "flips": [],
+      "exact": true,
+      "mean": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "maximum": 0.0
+    },
+    "general_en_plan@527": {
+      "length": 527,
+      "rows": 8,
+      "category": "general_en",
+      "flips": [],
+      "exact": false,
+      "mean": 4.808078758809637e-14,
+      "p95": 2.1788819664199297e-13,
+      "p99": 2.9649024374102094e-13,
+      "maximum": 3.16140755515778e-13
+    },
+    "general_en_explain@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "general_en",
+      "flips": [],
+      "exact": false,
+      "mean": 5.20492789002138e-11,
+      "p95": 2.1959068499502375e-10,
+      "p99": 7.218634235936723e-10,
+      "maximum": 1.493269988555807e-09
+    },
+    "general_ja_plan@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "general_ja",
+      "flips": [],
+      "exact": false,
+      "mean": 2.3693966042974204e-05,
+      "p95": 0.00010616591196804744,
+      "p99": 0.0002861361653204894,
+      "maximum": 0.00033055990147006506
+    },
+    "general_ja_explain@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "general_ja",
+      "flips": [],
+      "exact": false,
+      "mean": 3.365960715069897e-05,
+      "p95": 0.00016841276421282627,
+      "p99": 0.0002617955814932479,
+      "maximum": 0.0003576788095223367
+    },
+    "mixed_ja_en_translate@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "mixed_ja_en",
+      "flips": [],
+      "exact": false,
+      "mean": 1.6115816526575833e-12,
+      "p95": 1.9437075908091783e-12,
+      "p99": 3.5313025441748646e-11,
+      "maximum": 8.501919886256373e-11
+    },
+    "mixed_ja_en_review@512": {
+      "length": 512,
+      "rows": 64,
+      "category": "mixed_ja_en",
+      "flips": [
+        34,
+        35
+      ],
+      "exact": false,
+      "mean": 0.03187657788109388,
+      "p95": 0.23470952038448542,
+      "p99": 0.374524015550827,
+      "maximum": 0.42802799886968407
+    }
+  },
+  "failed_baseline": "First 256-row baseline failed same-arm repeat check: general_en_plan differed at output index 29 on repeat 2 vs repeats 0 and 1. Not included in timing ratios. Twelve fixed-teacher diagnostic replays did not reproduce the discrepancy."
+}

@@ -1,0 +1,258 @@
+{
+ "schema": 1,
+ "status": "complete",
+ "performance_claim": false,
+ "scope": "Same-host p512 comparison of hipEngine and llama.cpp under the performance ACPI platform profile (2026-11-26), plus the GPU clock behaviour and raw WMMA issue rates that bound prefill on this host. Harness phase/request timings as in benchmarks/results/2026-11-24-gfx1151-hy4-gap-analysis.json; no rollup row is added.",
+ "revision": "2295dd71b3b29d1f9057faae780b12ba9f4837c2",
+ "environment": {
+  "HIPENGINE_HIP_ARCH": "gfx1151",
+  "OPENBLAS_NUM_THREADS": "1",
+  "OMP_NUM_THREADS": "1",
+  "platform_profile": "performance (balanced before this run)",
+  "gpu": "AMD Radeon 8060S, 40 CU",
+  "host": "zbook",
+  "package_power_cap_w": 45
+ },
+ "commands": {
+  "hipengine": ".venv/bin/python scripts/hy4_ar_bench.py --engine hipengine --model <model> --context 1024 --depths 512 --cases code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review --repeats 3 --outputs 33",
+  "llama_cpp": "same with --engine llama.cpp --llama-server scratch/hy4-references/llama-build/bin/llama-server --llama-source-revision b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+  "server": "llama-server -m <model> -c 1024 -ngl 999 -np 1 -b 512 -ub 512 -ctk f32 -ctv f32 -fa on --lazy-mode on --no-warmup --no-cache-prompt --fit off --spec-type none"
+ },
+ "llama_source_revision": "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+ "per_case_medians": {
+  "code_merge_intervals": {
+   "hipengine": {
+    "prefill_tok_s": 53.7602241992406,
+    "decode_tok_s": 13.622877895499723,
+    "wall_s": 11.874362254980952
+   },
+   "llama_cpp": {
+    "prefill_tok_s": 245.87180282618112,
+    "decode_tok_s": 11.056118438668776,
+    "wall_s": 4.978127833921462
+   },
+   "output_ids_equal": true
+  },
+  "general_en_plan": {
+   "hipengine": {
+    "prefill_tok_s": 53.241533811579465,
+    "decode_tok_s": 13.577406041643682,
+    "wall_s": 11.974310708697885
+   },
+   "llama_cpp": {
+    "prefill_tok_s": 248.17395831162216,
+    "decode_tok_s": 10.949473313225083,
+    "wall_s": 4.987206037156284
+   },
+   "output_ids_equal": true
+  },
+  "general_ja_explain": {
+   "hipengine": {
+    "prefill_tok_s": 53.37967379069816,
+    "decode_tok_s": 13.616599801426773,
+    "wall_s": 11.953521938063204
+   },
+   "llama_cpp": {
+    "prefill_tok_s": 249.86835549044224,
+    "decode_tok_s": 10.978168539587962,
+    "wall_s": 4.971253769937903
+   },
+   "output_ids_equal": true
+  },
+  "mixed_ja_en_review": {
+   "hipengine": {
+    "prefill_tok_s": 53.14573983725937,
+    "decode_tok_s": 13.595927450737463,
+    "wall_s": 11.9875320000574
+   },
+   "llama_cpp": {
+    "prefill_tok_s": 243.95822215445608,
+    "decode_tok_s": 10.754574559112855,
+    "wall_s": 5.074854749254882
+   },
+   "output_ids_equal": true
+  }
+ },
+ "ratios_geomean": {
+  "llama_prefill_advantage": 4.626301283089179,
+  "hipengine_decode_advantage": 1.244116458332928,
+  "llama_request_wall_advantage": 0.4187276178886565
+ },
+ "previous_balanced_run": {
+  "hipengine_prefill_tok_s_per_case": [
+   43.974,
+   43.648,
+   43.73,
+   43.683
+  ],
+  "source": "gap-analysis artifact at revision 0274eb7da, before the iu8 dense default",
+  "wired_iu8_under_balanced_tok_s": [
+   54.836,
+   54.418,
+   54.538,
+   54.292
+  ]
+ },
+ "gpu_clock_during_runs": {
+  "hipengine": {
+   "samples": 805,
+   "median_mhz": 1220,
+   "p10_mhz": 1190,
+   "p90_mhz": 1642,
+   "share_at_or_above_1500mhz": 0.224,
+   "package_power_w_median": 45.002
+  },
+  "llama_cpp": {
+   "samples": 367,
+   "median_mhz": 1710,
+   "p10_mhz": 1681,
+   "p90_mhz": 2582,
+   "share_at_or_above_1500mhz": 1.0,
+   "package_power_w_median": 45.002
+  },
+  "reading": "Package power sits at the 45 W cap in both runs. The clock differs by workload: lower during the hipEngine run than during the llama.cpp run, so hipEngine kernels draw more power per clock. The performance profile did not change the cap or the result: prefill 53.2-53.8 tok/s against 54.3-54.8 under balanced."
+ },
+ "clock_probe_register_only_wmma": [
+  {
+   "variant": "idle host, long launch (time.sleep)",
+   "seconds": 6.334412846714258,
+   "cpu_seconds": 0.967118,
+   "cpu_cores_busy": 0.15267681842077227,
+   "rapl_core_watts": NaN,
+   "gpu_clock_mhz_median": 2102.0,
+   "gpu_clock_mhz_p10": 1834.0,
+   "gpu_clock_mhz_p90": 2129.0,
+   "package_power_w_median": 43.5445
+  },
+  {
+   "variant": "host blocked in stream_synchronize",
+   "seconds": 6.458797906991094,
+   "cpu_seconds": 6.562483,
+   "cpu_cores_busy": 1.0160533112356211,
+   "rapl_core_watts": NaN,
+   "gpu_clock_mhz_median": 2070.0,
+   "gpu_clock_mhz_p10": 1866.5,
+   "gpu_clock_mhz_p90": 2096.0,
+   "package_power_w_median": 43.875
+  },
+  {
+   "variant": "1000 short launches, sync each (3071 iters)",
+   "seconds": 6.570797303225845,
+   "cpu_seconds": 6.686206,
+   "cpu_cores_busy": 1.0175638802185385,
+   "rapl_core_watts": NaN,
+   "gpu_clock_mhz_median": 2060.0,
+   "gpu_clock_mhz_p10": 1861.7,
+   "gpu_clock_mhz_p90": 2071.0,
+   "package_power_w_median": 43.96
+  },
+  {
+   "variant": "baseline: no GPU work (sleep)",
+   "seconds": 4.000101667828858,
+   "cpu_seconds": 0.15600799999999992,
+   "cpu_cores_busy": 0.0390010087130302,
+   "rapl_core_watts": NaN,
+   "gpu_clock_mhz_median": 633,
+   "gpu_clock_mhz_p10": 609.0,
+   "gpu_clock_mhz_p90": 721.6,
+   "package_power_w_median": 8.065
+  }
+ ],
+ "raw_wmma_issue_rate": {
+  "method": "register-resident WMMA loops, eight independent accumulators, 600k iterations per launch after a warm-up launch so the clock reaches steady state; 4096 MACs per instruction",
+  "rows": [
+   {
+    "operand": "f16_f32",
+    "waves": 160,
+    "ms": 156.60205078125,
+    "wmma_per_s": 4904150336.273583,
+    "tmacs": 20.087399777376596,
+    "tflops_or_tops": 40.17479955475319,
+    "gpu_clock_mhz_after": 1527
+   },
+   {
+    "operand": "f16_f32",
+    "waves": 640,
+    "ms": 626.4135131835938,
+    "wmma_per_s": 4904108764.172902,
+    "tmacs": 20.087229498052206,
+    "tflops_or_tops": 40.17445899610441,
+    "gpu_clock_mhz_after": 2082
+   },
+   {
+    "operand": "f16_f32",
+    "waves": 1280,
+    "ms": 1269.71142578125,
+    "wmma_per_s": 4838894787.624372,
+    "tmacs": 19.820113050109427,
+    "tflops_or_tops": 39.640226100218854,
+    "gpu_clock_mhz_after": 2077
+   },
+   {
+    "operand": "bf16_f32",
+    "waves": 160,
+    "ms": 151.8171844482422,
+    "wmma_per_s": 5058715867.977568,
+    "tmacs": 20.720500195236117,
+    "tflops_or_tops": 41.44100039047223,
+    "gpu_clock_mhz_after": 2117
+   },
+   {
+    "operand": "bf16_f32",
+    "waves": 640,
+    "ms": 616.86572265625,
+    "wmma_per_s": 4980014105.4552965,
+    "tmacs": 20.398137775944896,
+    "tflops_or_tops": 40.79627555188979,
+    "gpu_clock_mhz_after": 2129
+   },
+   {
+    "operand": "bf16_f32",
+    "waves": 1280,
+    "ms": 1254.5323486328125,
+    "wmma_per_s": 4897442466.6655445,
+    "tmacs": 20.05992434346207,
+    "tflops_or_tops": 40.11984868692414,
+    "gpu_clock_mhz_after": 2099
+   },
+   {
+    "operand": "iu8_i32",
+    "waves": 160,
+    "ms": 142.25860595703125,
+    "wmma_per_s": 5398618908.384157,
+    "tmacs": 22.112743048741507,
+    "tflops_or_tops": 44.225486097483014,
+    "gpu_clock_mhz_after": 2214
+   },
+   {
+    "operand": "iu8_i32",
+    "waves": 640,
+    "ms": 572.1690673828125,
+    "wmma_per_s": 5369042430.154064,
+    "tmacs": 21.991597793911048,
+    "tflops_or_tops": 43.983195587822095,
+    "gpu_clock_mhz_after": 2285
+   },
+   {
+    "operand": "iu8_i32",
+    "waves": 1280,
+    "ms": 1162.6600341796875,
+    "wmma_per_s": 5284433815.027354,
+    "tmacs": 21.645040906352044,
+    "tflops_or_tops": 43.29008181270409,
+    "gpu_clock_mhz_after": 2259
+   }
+  ],
+  "reading": "f16, bf16 and iu8 issue at the same rate of about 5.0-5.4 G WMMA/s (20-22 T MAC/s) at 2.08-2.25 GHz and about 44 W: 256 MACs per CU per clock. Int8 WMMA is not faster per instruction on this GPU; it earns about 9 percent more clock. A three-plane int8 product therefore costs 2.75x the WMMA time of an FP16 product: ceiling about 14.7 useful TFLOP/s against 40."
+ },
+ "host_sync_behaviour": {
+  "method": "same sustained WMMA load with the host idle, blocked in the runtime stream_synchronize, and looping short launches with a sync each",
+  "result": "stream_synchronize spins one CPU core (1.02 cores busy against 0.03 idle) but the GPU clock is the same within 1.5 percent (2070 against 2102 MHz median)"
+ },
+ "wmma_fragment_layout_wave32": {
+  "source": "empirical probe, one byte set at a time, for both the f16 and the iu8 builtin",
+  "rule": "C[lane][s] = sum over k of A[a(lane,s)][k] * B[lane][k], k in 0..15, with a(lane,s) = 2*s for lanes 0-15 and 17+2*s for lanes 16-31. B lane is the output column, 32 per wavefront. A byte k pairs with B byte k. A lanes 1,3,..,15 and 16,18,..,30 are unused.",
+  "consequence": "one instruction covers 32 columns x 8 rows x 16 K; both fragments are 16-byte vectors per lane"
+ },
+ "drivers": "scratch/hy4-references/{wmma_peak.hip,.py; clock_probe.hip,.py; wmma_layout.hip,.py}; baseline via /tmp/hy4-perf-profile/run_baseline.sh (untracked local drivers)"
+}

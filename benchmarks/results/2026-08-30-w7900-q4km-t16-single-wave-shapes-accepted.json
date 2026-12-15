@@ -1,0 +1,523 @@
+{
+  "schema": 1,
+  "kind": "gguf_t16_single_wave_shape_extension_accepted",
+  "date": "2026-08-30",
+  "status": "retained_exact_route_counterbalanced_speed_and_band_corrected",
+  "claim": "The single-wave leaf extension remains bit-identical to shared-B. Task #25's tracked-clean counterbalanced sweep confirms (5120,10240) through row 128 and all four omitted shapes as losses. A focused five-pair/50-rep repeat finds (5120,12288) row 112 at 1.1017x but rows 120/124/128 at 0.9943x/0.9949x/0.9992x, so that shape now narrows from row 128 to row 112. Historical fixed-order tables remain below but are superseded for speed and band citation by the linked correction.",
+  "model": "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+  "quant": "gguf_q4_k_m",
+  "execution_weight_tier": "q4_k_t16",
+  "hardware": "epyc / AMD Radeon Pro W7900 gfx1100 / Ryzen 9 5950X",
+  "revision": "4f6fb3041",
+  "command_as_run": null,
+  "command_note": "The prior field combined multiple invocations with prose ('then the same tool') and omitted required --output arguments from the pin-down runs, so it was not executable as-run provenance. Raw argv was not retained; these are labelled semantic templates.",
+  "command_templates": [
+    ".venv/bin/python scripts/gguf_t16_prefill_row_sweep.py --all-shapes --rows 2,6,16,35,48,67,128,192 --reps 15 --warmup 4 --output /tmp/he-t16/shapes.json",
+    ".venv/bin/python scripts/gguf_t16_prefill_row_sweep.py --in-features 5120 --out-features 12288 --rows 67,80,96,112,128 --reps 20 --warmup 5 --output /tmp/he-t16/pindown-12288.json",
+    ".venv/bin/python scripts/gguf_t16_prefill_row_sweep.py --in-features 5120 --out-features 10240 --rows 96,128,144,160 --reps 20 --warmup 5 --output /tmp/he-t16/pindown-10240.json"
+  ],
+  "protocol": "Canonical repack_gguf_q4_k_tile16 payloads over a valid Q4_K block image, one weight upload per shape, wall around one launch plus device_synchronize, fixed arm order with two back-to-back passes per arm and best-of-two selection (not counterbalanced), ratios shared_b/single_wave, worst BF16 ULP distance against shared-B, outputs finite.",
+  "single_wave_ratio_vs_shared_b": {
+    "note": "per-run measurements, not one merged table. Rows appear under the run that measured them; the two runs are different rep counts on the same build and disagree by up to 5% at the band edge.",
+    "sweep_15rep_all_shapes": {
+      "(5120,17408)": {
+        "2": {
+          "ratio": 1.405,
+          "single_wave_ms": 0.444,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "6": {
+          "ratio": 1.407,
+          "single_wave_ms": 0.484,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "16": {
+          "ratio": 1.368,
+          "single_wave_ms": 0.469,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "35": {
+          "ratio": 1.251,
+          "single_wave_ms": 0.617,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "48": {
+          "ratio": 1.24,
+          "single_wave_ms": 0.627,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "67": {
+          "ratio": 1.156,
+          "single_wave_ms": 0.764,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 1.094,
+          "single_wave_ms": 0.84,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "192": {
+          "ratio": 0.83,
+          "single_wave_ms": 1.287,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      },
+      "(17408,5120)": {
+        "2": {
+          "ratio": 0.809,
+          "single_wave_ms": 1.264,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "6": {
+          "ratio": 0.811,
+          "single_wave_ms": 1.257,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "16": {
+          "ratio": 0.83,
+          "single_wave_ms": 1.263,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "35": {
+          "ratio": 0.766,
+          "single_wave_ms": 1.606,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "48": {
+          "ratio": 0.768,
+          "single_wave_ms": 1.628,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "67": {
+          "ratio": 0.795,
+          "single_wave_ms": 1.728,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 0.829,
+          "single_wave_ms": 1.77,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "192": {
+          "ratio": 0.842,
+          "single_wave_ms": 2.043,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      },
+      "(5120,6144)": {
+        "2": {
+          "ratio": 0.773,
+          "single_wave_ms": 0.433,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "6": {
+          "ratio": 0.854,
+          "single_wave_ms": 0.413,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "16": {
+          "ratio": 0.83,
+          "single_wave_ms": 0.407,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "35": {
+          "ratio": 0.765,
+          "single_wave_ms": 0.506,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "48": {
+          "ratio": 0.772,
+          "single_wave_ms": 0.505,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "67": {
+          "ratio": 0.832,
+          "single_wave_ms": 0.503,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 0.753,
+          "single_wave_ms": 0.57,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "192": {
+          "ratio": 0.757,
+          "single_wave_ms": 0.636,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      },
+      "(6144,5120)": {
+        "2": {
+          "ratio": 0.796,
+          "single_wave_ms": 0.493,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "6": {
+          "ratio": 0.849,
+          "single_wave_ms": 0.475,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "16": {
+          "ratio": 0.821,
+          "single_wave_ms": 0.476,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "35": {
+          "ratio": 0.757,
+          "single_wave_ms": 0.599,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "48": {
+          "ratio": 0.762,
+          "single_wave_ms": 0.604,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "67": {
+          "ratio": 0.854,
+          "single_wave_ms": 0.572,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 0.761,
+          "single_wave_ms": 0.661,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "192": {
+          "ratio": 0.771,
+          "single_wave_ms": 0.739,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      },
+      "(5120,10240)": {
+        "2": {
+          "ratio": 1.149,
+          "single_wave_ms": 0.439,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "6": {
+          "ratio": 1.26,
+          "single_wave_ms": 0.426,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "16": {
+          "ratio": 1.262,
+          "single_wave_ms": 0.416,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "35": {
+          "ratio": 1.196,
+          "single_wave_ms": 0.529,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "48": {
+          "ratio": 1.209,
+          "single_wave_ms": 0.53,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "67": {
+          "ratio": 1.167,
+          "single_wave_ms": 0.622,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 1.083,
+          "single_wave_ms": 0.675,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "192": {
+          "ratio": 1.059,
+          "single_wave_ms": 0.801,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      },
+      "(5120,12288)": {
+        "2": {
+          "ratio": 1.14,
+          "single_wave_ms": 0.443,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "6": {
+          "ratio": 1.276,
+          "single_wave_ms": 0.433,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "16": {
+          "ratio": 1.253,
+          "single_wave_ms": 0.428,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "35": {
+          "ratio": 1.215,
+          "single_wave_ms": 0.53,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "48": {
+          "ratio": 1.219,
+          "single_wave_ms": 0.534,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "67": {
+          "ratio": 1.106,
+          "single_wave_ms": 0.655,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 0.97,
+          "single_wave_ms": 0.763,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "192": {
+          "ratio": 0.949,
+          "single_wave_ms": 0.925,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      },
+      "(5120,1024)": {
+        "2": {
+          "ratio": 0.628,
+          "single_wave_ms": 0.37,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "6": {
+          "ratio": 0.633,
+          "single_wave_ms": 0.37,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "16": {
+          "ratio": 0.634,
+          "single_wave_ms": 0.372,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "35": {
+          "ratio": 0.732,
+          "single_wave_ms": 0.417,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "48": {
+          "ratio": 0.737,
+          "single_wave_ms": 0.415,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "67": {
+          "ratio": 0.922,
+          "single_wave_ms": 0.372,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 0.784,
+          "single_wave_ms": 0.437,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "192": {
+          "ratio": 0.88,
+          "single_wave_ms": 0.436,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      }
+    },
+    "pindown_20rep_5120x12288": {
+      "(5120,12288)": {
+        "67": {
+          "ratio": 1.075,
+          "single_wave_ms": 0.663,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "80": {
+          "ratio": 1.131,
+          "single_wave_ms": 0.664,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "96": {
+          "ratio": 1.204,
+          "single_wave_ms": 0.637,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "112": {
+          "ratio": 1.096,
+          "single_wave_ms": 0.698,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 1.022,
+          "single_wave_ms": 0.77,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      }
+    },
+    "pindown_20rep_5120x10240": {
+      "(5120,10240)": {
+        "96": {
+          "ratio": 1.158,
+          "single_wave_ms": 0.62,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "128": {
+          "ratio": 1.11,
+          "single_wave_ms": 0.677,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "144": {
+          "ratio": 1.135,
+          "single_wave_ms": 0.692,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        },
+        "160": {
+          "ratio": 1.113,
+          "single_wave_ms": 0.727,
+          "ulp_vs_shared_b": 0,
+          "finite": true
+        }
+      }
+    }
+  },
+  "ulp_vs_shared_b": "0 at every row and every shape measured",
+  "promoted": {
+    "shapes_added": [
+      [
+        5120,
+        10240
+      ],
+      [
+        5120,
+        12288
+      ]
+    ],
+    "rows": "2..128 for (5120,17408) and (5120,10240); 2..112 for (5120,12288) via the shape-specific task #25 cap",
+    "row6_routes_untouched": "both shapes are in GGUF_Q4_T16_PHYSICAL_C1_ROWTILE_SHAPES and the row-6 branch is checked first, so their measured 7.28x and 7.32x rows6 rowtile wins are preserved",
+    "band_confidence": {
+      "(5120,17408)": "counterbalanced 1.4053x..1.0753x through sampled rows 2..128, both orders; loses at 144/192",
+      "(5120,10240)": "counterbalanced 1.2182x..1.1261x through sampled rows 2..128, both orders",
+      "(5120,12288)": "counterbalanced 1.2321x..1.1084x through sampled rows 2..112, both orders; focused high-repeat rows 120/124/128 are 0.9943x/0.9949x/0.9992x and the default now stops at 112"
+    }
+  },
+  "first_token_ab": {
+    "protocol": "public hipengine.LLM API, production profile, one 35-token suite prompt, max_tokens=1, third-iteration steady state, same build, HIPENGINE_GGUF_Q4_T16_SINGLE_WAVE_MAX_ROWS=0 to disable all three shapes",
+    "off_ms": [
+      253.42,
+      252.92
+    ],
+    "on_ms": [
+      231.34,
+      230.49
+    ],
+    "delta_pct": -8.8,
+    "note": "the two new shapes add ~2.2 ms on top of the -7.75% already banked for (5120,17408), which is small because the 35-token prompt admits few rows through those projections"
+  },
+  "down_projection_is_the_remaining_gap": {
+    "shape": "(17408, 5120), the FFN down projection",
+    "owner_ms_at_suite_rows": {
+      "35": 1.231,
+      "48": 1.25,
+      "67": 1.374
+    },
+    "reading": "It is the most expensive measured dense launch and about 1.7x slower than gate/up on the same 51.5 MB payload. W7900 has 96 CUs, not 512: grid 107 with 128-thread blocks is 428 wave32s, about 4.46 waves/CU versus a maximum 32. That supports a latency-hiding/occupancy hypothesis, not a proven CU underfill or split-K win. No validly measured registered leaf beats it; task #22 must confirm current prefill attribution, then #11 must compare finer tiling against split-K operation-complete cost under a strict RED gate.",
+    "other_measured_losses": "(5120,6144), (6144,5120) and (5120,1024) have no registered leaf that beats shared-B at these rows either; their owners cost 0.30-0.49 ms."
+  },
+  "gates": {
+    "red_first": "tests/test_gguf_q4_k_t16_dense.py failed on the three-shape policy set before the shapes were added",
+    "unit": "pytest tests/test_gguf_q4_k_t16_dense.py tests/test_gguf_q4_k_wmma_prefill.py -> 151 passed",
+    "numerics": "bit-exact at every measured row and shape, so no KL/top-1 gate was required for the changed leaves",
+    "fallback": "shared-B remains the registered strict sibling; HIPENGINE_GGUF_Q4_T16_SINGLE_WAVE_MAX_ROWS=0 disables the whole band on the same build"
+  },
+  "scratch_hygiene": "Sweep JSON stays in /tmp/he-t16; only the ratios and this summary are committed.",
+  "review_correction": "The original harness and artifact said both arm orders, but source executes one fixed order. Speed ratios are provisional; ULP-0 correctness is unaffected. W7900 geometry is 96 CUs. Unknown as-run argv is null rather than reconstructed as fact.",
+  "run_disagreement": {
+    "points_spanning_over_3pct": [
+      {
+        "shape": "(5120,12288)",
+        "rows": 67,
+        "measurements": {
+          "sweep_15rep_all_shapes": 1.106,
+          "pindown_20rep_5120x12288": 1.075
+        },
+        "span": 0.031
+      },
+      {
+        "shape": "(5120,12288)",
+        "rows": 128,
+        "measurements": {
+          "sweep_15rep_all_shapes": 0.97,
+          "pindown_20rep_5120x12288": 1.022
+        },
+        "span": 0.052
+      }
+    ],
+    "material_one": "(5120,12288) at rows 128 straddles parity: 0.970 in the 15-rep all-shapes sweep and 1.022 in the 20-rep pin-down. The promotion band for that shape is therefore strongly supported only through rows 112; at rows 128 the effect is inside measurement noise and could be a small regression.",
+    "material_two": "(5120,12288) at rows 67 measured 1.106 and 1.075, and (5120,10240) at rows 128 measured 1.083 and 1.110. Both runs win in every measurement, so only the quoted digit changes.",
+    "correction_reason": "the first version of this artifact merged points from the 15-rep all-shapes sweep and the 20-rep pin-down runs into a single per-shape table without labelling which run each point came from, and cited the pin-down value for (5120,12288) rows 67/128 in a table that read like the sweep. Every individual number was a real measurement, but the table was not one consistent protocol, and the unlabelled merge happened to flatter the (5120,12288) band edge.",
+    "code_left_unchanged": "At the earlier artifact-correction commit the global row cap was still 128. Task #25 has now resolved this: (5120,12288) uses a shape-specific cap of 112 after the focused higher-repeat row 128 result measured 0.9992x and regressed in both arm orders."
+  },
+  "task25_counterbalanced_correction": {
+    "artifact": "benchmarks/results/2026-08-31-w7900-q4km-t16-single-wave-counterbalanced-band-correction.json",
+    "measurement_revision": "0c7dc9150a54a6d34265406542f6bbcfcfb02728",
+    "all_shape_protocol": "three forward/reverse order pairs, 25 reps/pass, no best-of selection, owned per-pass output capture",
+    "edge_protocol": "five forward/reverse order pairs, 50 reps/pass at rows 112/120/124/128",
+    "correctness": "ULP 0 and finite for every captured pass/cell",
+    "negative_shapes": "(17408,5120), (5120,6144), (6144,5120), and (5120,1024) lose at every sampled row and in both orders",
+    "old_measurements": "single_wave_ratio_vs_shared_b remains historical fixed-order evidence and is not the source of the corrected speed/band claim."
+  }
+}

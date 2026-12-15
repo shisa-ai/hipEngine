@@ -1,0 +1,1250 @@
+{
+  "cycles": [
+    {
+      "builds": [
+        {
+          "cache_key": "9f99556a3ecd80c22c523eda45588ae080f7cc58334a65f0d6579d974825e8f4",
+          "family": "cast",
+          "output_sha256": {
+            "cast.so": "6056dd7ad7f062a77a5e17a38195ffe4e7538567f9787c8c85d7e111263ecaa8"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/cast-9f99556a3ecd80c2/manifest.txt",
+          "profile": "decode",
+          "sha256": "f7e1d142ab3fc58729a8d859c007db86ea7fc65e5191c13e7f047a27fe0f45bc",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "075fb1dabb61bb55e4d644d767b3d8f3ba70e1b29e4bdbd87ee172a041cebf46",
+          "family": "gguf_iq4_q4_pair",
+          "output_sha256": {
+            "gguf_iq4_q4_pair.so": "4f028ac183961381c649219d772bc97b6da9dbcca2a196442a18d4976ba1b7fc"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq4_q4_pair-075fb1dabb61bb55/manifest.txt",
+          "profile": "decode",
+          "sha256": "60fa5d6c6f2d1be375bb699889d37efe87171d454925e1b1159a8999cc91d502",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "f4c3409475bd1e2cd7eff6d0a22bfc337504a915fc6ddf5c63e8859d4e5fad61",
+          "family": "gguf_iq_dense",
+          "output_sha256": {
+            "gguf_iq_dense.so": "55fb1403c42ad6cb3636574096845a2d5130535987e0bf48eecbbbdc8c227565"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq_dense-f4c3409475bd1e2c/manifest.txt",
+          "profile": "decode",
+          "sha256": "3065b55053ba49a4987f0078e27659d6a93357f97e5543aac40802850933c3b9",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "08a73d808acfcb11818c46b704d05c4947dbaaf68febe755cae2d0ab75463d99",
+          "family": "gguf_iq_wmma_prefill",
+          "output_sha256": {
+            "gguf_iq_wmma_prefill.so": "ee1c1658d4ace5a2d63f3471c47fa91b49b28fc383540931d7f136fcd3c6e5cb"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq_wmma_prefill-08a73d808acfcb11/manifest.txt",
+          "profile": "prefill",
+          "sha256": "d08474ea7d696f01f191697a87a90a78beb62763dbd3505673607591392f1be2",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "08b65006260598b9007529b4aeaa357c89e4de6d3a2860e5f4e5280e40861b70",
+          "family": "gguf_k_t16_selected_prefill",
+          "output_sha256": {
+            "gguf_k_t16_selected_prefill.so": "03cbde32fbe0904f0b2398cf8b974457c5f9d0eb70a40a359234c5f6f92197cb"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_k_t16_selected_prefill-08b65006260598b9/manifest.txt",
+          "profile": "prefill",
+          "sha256": "94be57c751630ee92b46f14df2ace7b204997121bdc747de9880a9a2fdd3ce11",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ebc9c877d2d6a0f4503c94b45b3a96f11670451ce7a6d618e69a29d13290d605",
+          "family": "gguf_ops",
+          "output_sha256": {
+            "gguf_ops.so": "320c194239408c5d4429fec246a95e265d329b34dc8abed0521b47041982e80b"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_ops-ebc9c877d2d6a0f4/manifest.txt",
+          "profile": "decode",
+          "sha256": "975e20b5c88011d2049d14e0892b1ea30e94933a8345aeda749b1bb4efc71bc5",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "8c83f05ff0e8657e5e704552075e008dfaee8967c55883420014254a8e2d8baf",
+          "family": "gguf_q6_k_embedding",
+          "output_sha256": {
+            "gguf_q6_k_embedding.so": "91491ce3a2442a61cf56ffa7a4086eb3eb641e58e3ed5107065c9d776866ceae"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q6_k_embedding-8c83f05ff0e8657e/manifest.txt",
+          "profile": "decode",
+          "sha256": "072be6c87a79dba6ae3c74681ba699b8f0de816526fd4f9d34599500fe5012f0",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ec9269d31243589457a8fcfe7b8d1efc282f58437c11f5e932ffc998f886e14e",
+          "family": "gguf_q6_k_t16_gemv",
+          "output_sha256": {
+            "gguf_q6_k_t16_gemv.so": "6b93db67a541e0cc581d17af70d9f69a773f8d610b6e8df2966b5085cf351c5a"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q6_k_t16_gemv-ec9269d312435894/manifest.txt",
+          "profile": "decode",
+          "sha256": "eda9e6bbdbb24a700ef83332795426824f3eab359dc5831dc113b65728b662a7",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "db9d9b3b0d0502f6d18d6733c992673ac5bc4802c99fee53cf1f674ba173150d",
+          "family": "gguf_q8_0_t16_gemv",
+          "output_sha256": {
+            "gguf_q8_0_t16_gemv.so": "b8c534dccfc8063afec3a059f6cc8f470952bbb18ce170827db16c9f1c0396e6"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q8_0_t16_gemv-db9d9b3b0d0502f6/manifest.txt",
+          "profile": "decode",
+          "sha256": "9a3b045c1b850941c0f952a92d3447aa32776ceef1dab111c99484bc6e5dbb00",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "28d4c8b5a23e7c235842bebc16b128c9736f06513e92c68e06c645ede3ccdb84",
+          "family": "gguf_q8_0_t16_prefill",
+          "output_sha256": {
+            "gguf_q8_0_t16_prefill.so": "23d3006af24f1a2bf8e14b14979a6d8ffea15677cfd01f7252c23ec14b27d8e6"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q8_0_t16_prefill-28d4c8b5a23e7c23/manifest.txt",
+          "profile": "prefill",
+          "sha256": "63e4e3af975fd410bd3fff64a7994aa59022be2e514b1f29b87fd27e5fac9750",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "b233cc31b2b95b4a0fe0de547ce0d2807781c76190f46cfab087f1907b801fdf",
+          "family": "gguf_t16_selected_gemv",
+          "output_sha256": {
+            "gguf_t16_selected_gemv.so": "0dfbfa68a25bf7cc6cf137cc5b8fa581dca23e5184b77d22bf4edbaedf047977"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_t16_selected_gemv-b233cc31b2b95b4a/manifest.txt",
+          "profile": "decode",
+          "sha256": "9986d79c3a8cea92775707a3ab3162898512dd6680e0d7ed97d8f7746e986f01",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "2ab80f573de6082ad8c1d38a0a7a508a73387aa658b7697439c497442a501e84",
+          "family": "lm_head",
+          "output_sha256": {
+            "lm_head.so": "25fd6ed6571587a3deebb41b1d55f44a8781ae4ef26b453f440becba13f978f1"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/lm_head-2ab80f573de6082a/manifest.txt",
+          "profile": "decode",
+          "sha256": "b21b5ce0497c5bf87d3cf06658ecf81382511497c88556613eb1250263d5a16c",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ad8c3304eedd4192f99f2bfdf381cca12b32729298126d46ba54263efb8ddfd6",
+          "family": "paro_silu",
+          "output_sha256": {
+            "paro_silu.so": "5f194b8c805443257010c8c3cc545c9a2e1229e1a8ad42a2be335035f6b2b348"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/paro_silu-ad8c3304eedd4192/manifest.txt",
+          "profile": "decode",
+          "sha256": "c7964bb70731fcf0c28f3ea06a09af6798d0ab2c8b0411976e79b1077f2a3af0",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "6a43309c6abc9fccb512b53ad6d54956f4fb9b96bb740ddd53deb507bae0149f",
+          "family": "qwen35_linear_attn_conv",
+          "output_sha256": {
+            "qwen35_linear_attn_conv.so": "0ebd41fd93a617404b4e5b88ee9633eda9b3ff4321f466595f37a9bf1e77bcf5"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_linear_attn_conv-6a43309c6abc9fcc/manifest.txt",
+          "profile": "decode",
+          "sha256": "5a0f7df0d0a03362e734940fd1ce547628ab1f2a2bfab6a76015a8ffb5aab0a4",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "f4ce37df1e99ebbb0b6ed630597743e9ef766d346013a5f9190e8775d44875df",
+          "family": "qwen35_linear_attn_gdn",
+          "output_sha256": {
+            "qwen35_linear_attn_gdn.so": "34c01c15ac7bc5bdf22e2f76957a7bedb0b091e960963762159513fc21d649f9"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_linear_attn_gdn-f4ce37df1e99ebbb/manifest.txt",
+          "profile": "decode",
+          "sha256": "0c3d22cc0a472a7169137204fe1b8e37b31428d86718adc93a069c077c552692",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "8a25ebe110d02bea1bd29c72c3126ed71d7986df455ad883851f8bf81b52817f",
+          "family": "qwen35_paged_attn_decode",
+          "output_sha256": {
+            "qwen35_paged_attn_decode.so": "76e080b679d51168d9fe6550a017b84a8bcfb02a203fa21d33384775a3c273a5"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_paged_attn_decode-8a25ebe110d02bea/manifest.txt",
+          "profile": "decode",
+          "sha256": "fb64ad305e580b1cac5f0940c5e2e0f024cf0fd1db3271bf40b120e002c85b32",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "aa3fea21f1cf834a7ad302009b36e9641232d6f32973382ec85d7960135a5d6c",
+          "family": "qwen35_paged_kv_write",
+          "output_sha256": {
+            "qwen35_paged_kv_write.so": "9ad5a295bf5901c9af54848d2ebc14edaee9381a4b3cdcd9d7f387e182528696"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_paged_kv_write-aa3fea21f1cf834a/manifest.txt",
+          "profile": "decode",
+          "sha256": "5ee455d51934839d05159b67163c25c503c76df21fbb92b989ffbcab1e1b3b05",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "049aac9fdab0bcda81e39d5431a3beea0dc8fe7f26136b1779137e806b39944d",
+          "family": "qwen35_rotary",
+          "output_sha256": {
+            "qwen35_rotary.so": "7dc59315e5a4ad789c61600228e6897591b97ff2928630c9a9e481fe4f05264d"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_rotary-049aac9fdab0bcda/manifest.txt",
+          "profile": "decode",
+          "sha256": "b3994091484831e63f60331b48182067b918c87d5e96403877e92fd5af761129",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "5ea8ff1ab08e8253b865a652864f6e5d5c9b077d5b95dff42c1df4a745809b4d",
+          "family": "runtime_state",
+          "output_sha256": {
+            "runtime_state.so": "f52b49cad54d2f701b83cc82ea8f3527cee242ee264fa5811ad17c8a76cb82f9"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/runtime_state-5ea8ff1ab08e8253/manifest.txt",
+          "profile": "decode",
+          "sha256": "427e650c8824a3fa39d77ddd918fd5158028dd122328ca8ac42c53565b3dffac",
+          "target_arch": "gfx1151"
+        }
+      ],
+      "collector_mode": "owner",
+      "command": [
+        "audit/audit.py",
+        "perflint",
+        "capture",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--concurrency",
+        "1",
+        "--prompt-length",
+        "16",
+        "--decode-tokens",
+        "4",
+        "--census-repetitions",
+        "2",
+        "--census-lifecycle-cycles",
+        "3",
+        "--out",
+        "/tmp/hipengine-perflint/native-lifecycle-public.json"
+      ],
+      "decode_tokens": 4,
+      "diagnostic_mutation": "none",
+      "entry_point": "LLM.generate_detailed",
+      "environment": {
+        "arch": "gfx1151",
+        "compiler": null,
+        "device": "AMD Radeon 8060S Graphics",
+        "host": "gfx1151",
+        "policy": {
+          "GPU_MAX_HW_QUEUES": "2",
+          "HIPENGINE_REQUIRE_CACHED_BUILD": null,
+          "HSA_SCRATCH_SINGLE_LIMIT": null
+        }
+      },
+      "instrumented": true,
+      "kind": "perflint_owner_capture",
+      "memory_after_close": {
+        "active_allocations": 0,
+        "current_allocated_bytes": 0,
+        "peak_allocated_bytes": 17411783728,
+        "peak_allocations": 1371,
+        "total_allocated_bytes": 17411783728,
+        "total_freed_bytes": 17411783728
+      },
+      "memory_before_create": {
+        "active_allocations": 0,
+        "current_allocated_bytes": 0,
+        "peak_allocated_bytes": 0,
+        "peak_allocations": 0,
+        "total_allocated_bytes": 0,
+        "total_freed_bytes": 0
+      },
+      "model": {
+        "fingerprint": {
+          "algorithm": "sha256-sampled-v1",
+          "exists": true,
+          "path_type": "file",
+          "sample_offsets": [
+            0,
+            8231695824,
+            16463391648
+          ],
+          "sampled_bytes": 3145728,
+          "size_bytes": 16464440224,
+          "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+        },
+        "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "revision": null
+      },
+      "native_handles_after_close": {
+        "event": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        },
+        "stream": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        }
+      },
+      "native_handles_before_create": {
+        "event": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        },
+        "stream": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        }
+      },
+      "prefix_cache": "off",
+      "process_id": 1463372,
+      "profile": "production",
+      "prompt_token_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ],
+      "quant": "gguf_q4_k_m",
+      "run_id": "a5f08ba3-c91a-4c9c-9d9b-19283c606567",
+      "same_schedule_repeat_equal": true,
+      "schema_version": 1,
+      "shape": {
+        "batch_width": 1,
+        "context_length": 16
+      },
+      "source": {
+        "commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+        "dirty_fingerprint": "9c4e5419029bc5120b03936eb53cc2c01ebc33678b976ab2498018183b47a4c3",
+        "repo_state": {
+          "dirty": true,
+          "dirty_path_count": 3,
+          "dirty_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py"
+          ],
+          "execution_affecting_dirty": true,
+          "execution_affecting_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py"
+          ],
+          "git_branch": "main",
+          "hipengine_commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+          "repo_root": "/home/lhl/hipEngine",
+          "staged_dirty": false,
+          "unstaged_dirty": true,
+          "untracked_count": 3,
+          "untracked_dirty": true,
+          "untracked_paths": [
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py",
+            "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+          ]
+        }
+      },
+      "source_after": {
+        "commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+        "dirty_fingerprint": "9c4e5419029bc5120b03936eb53cc2c01ebc33678b976ab2498018183b47a4c3",
+        "repo_state": {
+          "dirty": true,
+          "dirty_path_count": 3,
+          "dirty_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py"
+          ],
+          "execution_affecting_dirty": true,
+          "execution_affecting_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py"
+          ],
+          "git_branch": "main",
+          "hipengine_commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+          "repo_root": "/home/lhl/hipEngine",
+          "staged_dirty": false,
+          "unstaged_dirty": true,
+          "untracked_count": 3,
+          "untracked_dirty": true,
+          "untracked_paths": [
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py",
+            "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+          ]
+        }
+      },
+      "source_changed_during_capture": false,
+      "timestamp": "2026-11-29T20:03:44.534733+00:00",
+      "timing_eligible": true,
+      "warmup_runs": 1,
+      "work_valid": true
+    },
+    {
+      "builds": [
+        {
+          "cache_key": "9f99556a3ecd80c22c523eda45588ae080f7cc58334a65f0d6579d974825e8f4",
+          "family": "cast",
+          "output_sha256": {
+            "cast.so": "6056dd7ad7f062a77a5e17a38195ffe4e7538567f9787c8c85d7e111263ecaa8"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/cast-9f99556a3ecd80c2/manifest.txt",
+          "profile": "decode",
+          "sha256": "f7e1d142ab3fc58729a8d859c007db86ea7fc65e5191c13e7f047a27fe0f45bc",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "075fb1dabb61bb55e4d644d767b3d8f3ba70e1b29e4bdbd87ee172a041cebf46",
+          "family": "gguf_iq4_q4_pair",
+          "output_sha256": {
+            "gguf_iq4_q4_pair.so": "4f028ac183961381c649219d772bc97b6da9dbcca2a196442a18d4976ba1b7fc"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq4_q4_pair-075fb1dabb61bb55/manifest.txt",
+          "profile": "decode",
+          "sha256": "60fa5d6c6f2d1be375bb699889d37efe87171d454925e1b1159a8999cc91d502",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "f4c3409475bd1e2cd7eff6d0a22bfc337504a915fc6ddf5c63e8859d4e5fad61",
+          "family": "gguf_iq_dense",
+          "output_sha256": {
+            "gguf_iq_dense.so": "55fb1403c42ad6cb3636574096845a2d5130535987e0bf48eecbbbdc8c227565"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq_dense-f4c3409475bd1e2c/manifest.txt",
+          "profile": "decode",
+          "sha256": "3065b55053ba49a4987f0078e27659d6a93357f97e5543aac40802850933c3b9",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "08a73d808acfcb11818c46b704d05c4947dbaaf68febe755cae2d0ab75463d99",
+          "family": "gguf_iq_wmma_prefill",
+          "output_sha256": {
+            "gguf_iq_wmma_prefill.so": "ee1c1658d4ace5a2d63f3471c47fa91b49b28fc383540931d7f136fcd3c6e5cb"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq_wmma_prefill-08a73d808acfcb11/manifest.txt",
+          "profile": "prefill",
+          "sha256": "d08474ea7d696f01f191697a87a90a78beb62763dbd3505673607591392f1be2",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "08b65006260598b9007529b4aeaa357c89e4de6d3a2860e5f4e5280e40861b70",
+          "family": "gguf_k_t16_selected_prefill",
+          "output_sha256": {
+            "gguf_k_t16_selected_prefill.so": "03cbde32fbe0904f0b2398cf8b974457c5f9d0eb70a40a359234c5f6f92197cb"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_k_t16_selected_prefill-08b65006260598b9/manifest.txt",
+          "profile": "prefill",
+          "sha256": "94be57c751630ee92b46f14df2ace7b204997121bdc747de9880a9a2fdd3ce11",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ebc9c877d2d6a0f4503c94b45b3a96f11670451ce7a6d618e69a29d13290d605",
+          "family": "gguf_ops",
+          "output_sha256": {
+            "gguf_ops.so": "320c194239408c5d4429fec246a95e265d329b34dc8abed0521b47041982e80b"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_ops-ebc9c877d2d6a0f4/manifest.txt",
+          "profile": "decode",
+          "sha256": "975e20b5c88011d2049d14e0892b1ea30e94933a8345aeda749b1bb4efc71bc5",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "8c83f05ff0e8657e5e704552075e008dfaee8967c55883420014254a8e2d8baf",
+          "family": "gguf_q6_k_embedding",
+          "output_sha256": {
+            "gguf_q6_k_embedding.so": "91491ce3a2442a61cf56ffa7a4086eb3eb641e58e3ed5107065c9d776866ceae"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q6_k_embedding-8c83f05ff0e8657e/manifest.txt",
+          "profile": "decode",
+          "sha256": "072be6c87a79dba6ae3c74681ba699b8f0de816526fd4f9d34599500fe5012f0",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ec9269d31243589457a8fcfe7b8d1efc282f58437c11f5e932ffc998f886e14e",
+          "family": "gguf_q6_k_t16_gemv",
+          "output_sha256": {
+            "gguf_q6_k_t16_gemv.so": "6b93db67a541e0cc581d17af70d9f69a773f8d610b6e8df2966b5085cf351c5a"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q6_k_t16_gemv-ec9269d312435894/manifest.txt",
+          "profile": "decode",
+          "sha256": "eda9e6bbdbb24a700ef83332795426824f3eab359dc5831dc113b65728b662a7",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "db9d9b3b0d0502f6d18d6733c992673ac5bc4802c99fee53cf1f674ba173150d",
+          "family": "gguf_q8_0_t16_gemv",
+          "output_sha256": {
+            "gguf_q8_0_t16_gemv.so": "b8c534dccfc8063afec3a059f6cc8f470952bbb18ce170827db16c9f1c0396e6"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q8_0_t16_gemv-db9d9b3b0d0502f6/manifest.txt",
+          "profile": "decode",
+          "sha256": "9a3b045c1b850941c0f952a92d3447aa32776ceef1dab111c99484bc6e5dbb00",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "28d4c8b5a23e7c235842bebc16b128c9736f06513e92c68e06c645ede3ccdb84",
+          "family": "gguf_q8_0_t16_prefill",
+          "output_sha256": {
+            "gguf_q8_0_t16_prefill.so": "23d3006af24f1a2bf8e14b14979a6d8ffea15677cfd01f7252c23ec14b27d8e6"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q8_0_t16_prefill-28d4c8b5a23e7c23/manifest.txt",
+          "profile": "prefill",
+          "sha256": "63e4e3af975fd410bd3fff64a7994aa59022be2e514b1f29b87fd27e5fac9750",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "b233cc31b2b95b4a0fe0de547ce0d2807781c76190f46cfab087f1907b801fdf",
+          "family": "gguf_t16_selected_gemv",
+          "output_sha256": {
+            "gguf_t16_selected_gemv.so": "0dfbfa68a25bf7cc6cf137cc5b8fa581dca23e5184b77d22bf4edbaedf047977"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_t16_selected_gemv-b233cc31b2b95b4a/manifest.txt",
+          "profile": "decode",
+          "sha256": "9986d79c3a8cea92775707a3ab3162898512dd6680e0d7ed97d8f7746e986f01",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "2ab80f573de6082ad8c1d38a0a7a508a73387aa658b7697439c497442a501e84",
+          "family": "lm_head",
+          "output_sha256": {
+            "lm_head.so": "25fd6ed6571587a3deebb41b1d55f44a8781ae4ef26b453f440becba13f978f1"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/lm_head-2ab80f573de6082a/manifest.txt",
+          "profile": "decode",
+          "sha256": "b21b5ce0497c5bf87d3cf06658ecf81382511497c88556613eb1250263d5a16c",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ad8c3304eedd4192f99f2bfdf381cca12b32729298126d46ba54263efb8ddfd6",
+          "family": "paro_silu",
+          "output_sha256": {
+            "paro_silu.so": "5f194b8c805443257010c8c3cc545c9a2e1229e1a8ad42a2be335035f6b2b348"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/paro_silu-ad8c3304eedd4192/manifest.txt",
+          "profile": "decode",
+          "sha256": "c7964bb70731fcf0c28f3ea06a09af6798d0ab2c8b0411976e79b1077f2a3af0",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "6a43309c6abc9fccb512b53ad6d54956f4fb9b96bb740ddd53deb507bae0149f",
+          "family": "qwen35_linear_attn_conv",
+          "output_sha256": {
+            "qwen35_linear_attn_conv.so": "0ebd41fd93a617404b4e5b88ee9633eda9b3ff4321f466595f37a9bf1e77bcf5"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_linear_attn_conv-6a43309c6abc9fcc/manifest.txt",
+          "profile": "decode",
+          "sha256": "5a0f7df0d0a03362e734940fd1ce547628ab1f2a2bfab6a76015a8ffb5aab0a4",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "f4ce37df1e99ebbb0b6ed630597743e9ef766d346013a5f9190e8775d44875df",
+          "family": "qwen35_linear_attn_gdn",
+          "output_sha256": {
+            "qwen35_linear_attn_gdn.so": "34c01c15ac7bc5bdf22e2f76957a7bedb0b091e960963762159513fc21d649f9"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_linear_attn_gdn-f4ce37df1e99ebbb/manifest.txt",
+          "profile": "decode",
+          "sha256": "0c3d22cc0a472a7169137204fe1b8e37b31428d86718adc93a069c077c552692",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "8a25ebe110d02bea1bd29c72c3126ed71d7986df455ad883851f8bf81b52817f",
+          "family": "qwen35_paged_attn_decode",
+          "output_sha256": {
+            "qwen35_paged_attn_decode.so": "76e080b679d51168d9fe6550a017b84a8bcfb02a203fa21d33384775a3c273a5"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_paged_attn_decode-8a25ebe110d02bea/manifest.txt",
+          "profile": "decode",
+          "sha256": "fb64ad305e580b1cac5f0940c5e2e0f024cf0fd1db3271bf40b120e002c85b32",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "aa3fea21f1cf834a7ad302009b36e9641232d6f32973382ec85d7960135a5d6c",
+          "family": "qwen35_paged_kv_write",
+          "output_sha256": {
+            "qwen35_paged_kv_write.so": "9ad5a295bf5901c9af54848d2ebc14edaee9381a4b3cdcd9d7f387e182528696"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_paged_kv_write-aa3fea21f1cf834a/manifest.txt",
+          "profile": "decode",
+          "sha256": "5ee455d51934839d05159b67163c25c503c76df21fbb92b989ffbcab1e1b3b05",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "049aac9fdab0bcda81e39d5431a3beea0dc8fe7f26136b1779137e806b39944d",
+          "family": "qwen35_rotary",
+          "output_sha256": {
+            "qwen35_rotary.so": "7dc59315e5a4ad789c61600228e6897591b97ff2928630c9a9e481fe4f05264d"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_rotary-049aac9fdab0bcda/manifest.txt",
+          "profile": "decode",
+          "sha256": "b3994091484831e63f60331b48182067b918c87d5e96403877e92fd5af761129",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "5ea8ff1ab08e8253b865a652864f6e5d5c9b077d5b95dff42c1df4a745809b4d",
+          "family": "runtime_state",
+          "output_sha256": {
+            "runtime_state.so": "f52b49cad54d2f701b83cc82ea8f3527cee242ee264fa5811ad17c8a76cb82f9"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/runtime_state-5ea8ff1ab08e8253/manifest.txt",
+          "profile": "decode",
+          "sha256": "427e650c8824a3fa39d77ddd918fd5158028dd122328ca8ac42c53565b3dffac",
+          "target_arch": "gfx1151"
+        }
+      ],
+      "collector_mode": "owner",
+      "command": [
+        "audit/audit.py",
+        "perflint",
+        "capture",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--concurrency",
+        "1",
+        "--prompt-length",
+        "16",
+        "--decode-tokens",
+        "4",
+        "--census-repetitions",
+        "2",
+        "--census-lifecycle-cycles",
+        "3",
+        "--out",
+        "/tmp/hipengine-perflint/native-lifecycle-public.json"
+      ],
+      "decode_tokens": 4,
+      "diagnostic_mutation": "none",
+      "entry_point": "LLM.generate_detailed",
+      "environment": {
+        "arch": "gfx1151",
+        "compiler": null,
+        "device": "AMD Radeon 8060S Graphics",
+        "host": "gfx1151",
+        "policy": {
+          "GPU_MAX_HW_QUEUES": "2",
+          "HIPENGINE_REQUIRE_CACHED_BUILD": null,
+          "HSA_SCRATCH_SINGLE_LIMIT": null
+        }
+      },
+      "instrumented": true,
+      "kind": "perflint_owner_capture",
+      "memory_after_close": {
+        "active_allocations": 0,
+        "current_allocated_bytes": 0,
+        "peak_allocated_bytes": 17411783728,
+        "peak_allocations": 1371,
+        "total_allocated_bytes": 34823567456,
+        "total_freed_bytes": 34823567456
+      },
+      "memory_before_create": {
+        "active_allocations": 0,
+        "current_allocated_bytes": 0,
+        "peak_allocated_bytes": 17411783728,
+        "peak_allocations": 1371,
+        "total_allocated_bytes": 17411783728,
+        "total_freed_bytes": 17411783728
+      },
+      "model": {
+        "fingerprint": {
+          "algorithm": "sha256-sampled-v1",
+          "exists": true,
+          "path_type": "file",
+          "sample_offsets": [
+            0,
+            8231695824,
+            16463391648
+          ],
+          "sampled_bytes": 3145728,
+          "size_bytes": 16464440224,
+          "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+        },
+        "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "revision": null
+      },
+      "native_handles_after_close": {
+        "event": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        },
+        "stream": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        }
+      },
+      "native_handles_before_create": {
+        "event": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        },
+        "stream": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        }
+      },
+      "prefix_cache": "off",
+      "process_id": 1463372,
+      "profile": "production",
+      "prompt_token_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ],
+      "quant": "gguf_q4_k_m",
+      "run_id": "b5754100-b27d-4126-8805-8680b90140f9",
+      "same_schedule_repeat_equal": true,
+      "schema_version": 1,
+      "shape": {
+        "batch_width": 1,
+        "context_length": 16
+      },
+      "source": {
+        "commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+        "dirty_fingerprint": "9c4e5419029bc5120b03936eb53cc2c01ebc33678b976ab2498018183b47a4c3",
+        "repo_state": {
+          "dirty": true,
+          "dirty_path_count": 3,
+          "dirty_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py"
+          ],
+          "execution_affecting_dirty": true,
+          "execution_affecting_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py"
+          ],
+          "git_branch": "main",
+          "hipengine_commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+          "repo_root": "/home/lhl/hipEngine",
+          "staged_dirty": false,
+          "unstaged_dirty": true,
+          "untracked_count": 3,
+          "untracked_dirty": true,
+          "untracked_paths": [
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py",
+            "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+          ]
+        }
+      },
+      "source_after": {
+        "commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+        "dirty_fingerprint": "9c4e5419029bc5120b03936eb53cc2c01ebc33678b976ab2498018183b47a4c3",
+        "repo_state": {
+          "dirty": true,
+          "dirty_path_count": 3,
+          "dirty_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py"
+          ],
+          "execution_affecting_dirty": true,
+          "execution_affecting_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py"
+          ],
+          "git_branch": "main",
+          "hipengine_commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+          "repo_root": "/home/lhl/hipEngine",
+          "staged_dirty": false,
+          "unstaged_dirty": true,
+          "untracked_count": 3,
+          "untracked_dirty": true,
+          "untracked_paths": [
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py",
+            "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+          ]
+        }
+      },
+      "source_changed_during_capture": false,
+      "timestamp": "2026-11-29T20:04:19.415646+00:00",
+      "timing_eligible": true,
+      "warmup_runs": 1,
+      "work_valid": true
+    },
+    {
+      "builds": [
+        {
+          "cache_key": "9f99556a3ecd80c22c523eda45588ae080f7cc58334a65f0d6579d974825e8f4",
+          "family": "cast",
+          "output_sha256": {
+            "cast.so": "6056dd7ad7f062a77a5e17a38195ffe4e7538567f9787c8c85d7e111263ecaa8"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/cast-9f99556a3ecd80c2/manifest.txt",
+          "profile": "decode",
+          "sha256": "f7e1d142ab3fc58729a8d859c007db86ea7fc65e5191c13e7f047a27fe0f45bc",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "075fb1dabb61bb55e4d644d767b3d8f3ba70e1b29e4bdbd87ee172a041cebf46",
+          "family": "gguf_iq4_q4_pair",
+          "output_sha256": {
+            "gguf_iq4_q4_pair.so": "4f028ac183961381c649219d772bc97b6da9dbcca2a196442a18d4976ba1b7fc"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq4_q4_pair-075fb1dabb61bb55/manifest.txt",
+          "profile": "decode",
+          "sha256": "60fa5d6c6f2d1be375bb699889d37efe87171d454925e1b1159a8999cc91d502",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "f4c3409475bd1e2cd7eff6d0a22bfc337504a915fc6ddf5c63e8859d4e5fad61",
+          "family": "gguf_iq_dense",
+          "output_sha256": {
+            "gguf_iq_dense.so": "55fb1403c42ad6cb3636574096845a2d5130535987e0bf48eecbbbdc8c227565"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq_dense-f4c3409475bd1e2c/manifest.txt",
+          "profile": "decode",
+          "sha256": "3065b55053ba49a4987f0078e27659d6a93357f97e5543aac40802850933c3b9",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "08a73d808acfcb11818c46b704d05c4947dbaaf68febe755cae2d0ab75463d99",
+          "family": "gguf_iq_wmma_prefill",
+          "output_sha256": {
+            "gguf_iq_wmma_prefill.so": "ee1c1658d4ace5a2d63f3471c47fa91b49b28fc383540931d7f136fcd3c6e5cb"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_iq_wmma_prefill-08a73d808acfcb11/manifest.txt",
+          "profile": "prefill",
+          "sha256": "d08474ea7d696f01f191697a87a90a78beb62763dbd3505673607591392f1be2",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "08b65006260598b9007529b4aeaa357c89e4de6d3a2860e5f4e5280e40861b70",
+          "family": "gguf_k_t16_selected_prefill",
+          "output_sha256": {
+            "gguf_k_t16_selected_prefill.so": "03cbde32fbe0904f0b2398cf8b974457c5f9d0eb70a40a359234c5f6f92197cb"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_k_t16_selected_prefill-08b65006260598b9/manifest.txt",
+          "profile": "prefill",
+          "sha256": "94be57c751630ee92b46f14df2ace7b204997121bdc747de9880a9a2fdd3ce11",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ebc9c877d2d6a0f4503c94b45b3a96f11670451ce7a6d618e69a29d13290d605",
+          "family": "gguf_ops",
+          "output_sha256": {
+            "gguf_ops.so": "320c194239408c5d4429fec246a95e265d329b34dc8abed0521b47041982e80b"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_ops-ebc9c877d2d6a0f4/manifest.txt",
+          "profile": "decode",
+          "sha256": "975e20b5c88011d2049d14e0892b1ea30e94933a8345aeda749b1bb4efc71bc5",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "8c83f05ff0e8657e5e704552075e008dfaee8967c55883420014254a8e2d8baf",
+          "family": "gguf_q6_k_embedding",
+          "output_sha256": {
+            "gguf_q6_k_embedding.so": "91491ce3a2442a61cf56ffa7a4086eb3eb641e58e3ed5107065c9d776866ceae"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q6_k_embedding-8c83f05ff0e8657e/manifest.txt",
+          "profile": "decode",
+          "sha256": "072be6c87a79dba6ae3c74681ba699b8f0de816526fd4f9d34599500fe5012f0",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ec9269d31243589457a8fcfe7b8d1efc282f58437c11f5e932ffc998f886e14e",
+          "family": "gguf_q6_k_t16_gemv",
+          "output_sha256": {
+            "gguf_q6_k_t16_gemv.so": "6b93db67a541e0cc581d17af70d9f69a773f8d610b6e8df2966b5085cf351c5a"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q6_k_t16_gemv-ec9269d312435894/manifest.txt",
+          "profile": "decode",
+          "sha256": "eda9e6bbdbb24a700ef83332795426824f3eab359dc5831dc113b65728b662a7",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "db9d9b3b0d0502f6d18d6733c992673ac5bc4802c99fee53cf1f674ba173150d",
+          "family": "gguf_q8_0_t16_gemv",
+          "output_sha256": {
+            "gguf_q8_0_t16_gemv.so": "b8c534dccfc8063afec3a059f6cc8f470952bbb18ce170827db16c9f1c0396e6"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q8_0_t16_gemv-db9d9b3b0d0502f6/manifest.txt",
+          "profile": "decode",
+          "sha256": "9a3b045c1b850941c0f952a92d3447aa32776ceef1dab111c99484bc6e5dbb00",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "28d4c8b5a23e7c235842bebc16b128c9736f06513e92c68e06c645ede3ccdb84",
+          "family": "gguf_q8_0_t16_prefill",
+          "output_sha256": {
+            "gguf_q8_0_t16_prefill.so": "23d3006af24f1a2bf8e14b14979a6d8ffea15677cfd01f7252c23ec14b27d8e6"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_q8_0_t16_prefill-28d4c8b5a23e7c23/manifest.txt",
+          "profile": "prefill",
+          "sha256": "63e4e3af975fd410bd3fff64a7994aa59022be2e514b1f29b87fd27e5fac9750",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "b233cc31b2b95b4a0fe0de547ce0d2807781c76190f46cfab087f1907b801fdf",
+          "family": "gguf_t16_selected_gemv",
+          "output_sha256": {
+            "gguf_t16_selected_gemv.so": "0dfbfa68a25bf7cc6cf137cc5b8fa581dca23e5184b77d22bf4edbaedf047977"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/gguf_t16_selected_gemv-b233cc31b2b95b4a/manifest.txt",
+          "profile": "decode",
+          "sha256": "9986d79c3a8cea92775707a3ab3162898512dd6680e0d7ed97d8f7746e986f01",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "2ab80f573de6082ad8c1d38a0a7a508a73387aa658b7697439c497442a501e84",
+          "family": "lm_head",
+          "output_sha256": {
+            "lm_head.so": "25fd6ed6571587a3deebb41b1d55f44a8781ae4ef26b453f440becba13f978f1"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/lm_head-2ab80f573de6082a/manifest.txt",
+          "profile": "decode",
+          "sha256": "b21b5ce0497c5bf87d3cf06658ecf81382511497c88556613eb1250263d5a16c",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "ad8c3304eedd4192f99f2bfdf381cca12b32729298126d46ba54263efb8ddfd6",
+          "family": "paro_silu",
+          "output_sha256": {
+            "paro_silu.so": "5f194b8c805443257010c8c3cc545c9a2e1229e1a8ad42a2be335035f6b2b348"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/paro_silu-ad8c3304eedd4192/manifest.txt",
+          "profile": "decode",
+          "sha256": "c7964bb70731fcf0c28f3ea06a09af6798d0ab2c8b0411976e79b1077f2a3af0",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "6a43309c6abc9fccb512b53ad6d54956f4fb9b96bb740ddd53deb507bae0149f",
+          "family": "qwen35_linear_attn_conv",
+          "output_sha256": {
+            "qwen35_linear_attn_conv.so": "0ebd41fd93a617404b4e5b88ee9633eda9b3ff4321f466595f37a9bf1e77bcf5"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_linear_attn_conv-6a43309c6abc9fcc/manifest.txt",
+          "profile": "decode",
+          "sha256": "5a0f7df0d0a03362e734940fd1ce547628ab1f2a2bfab6a76015a8ffb5aab0a4",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "f4ce37df1e99ebbb0b6ed630597743e9ef766d346013a5f9190e8775d44875df",
+          "family": "qwen35_linear_attn_gdn",
+          "output_sha256": {
+            "qwen35_linear_attn_gdn.so": "34c01c15ac7bc5bdf22e2f76957a7bedb0b091e960963762159513fc21d649f9"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_linear_attn_gdn-f4ce37df1e99ebbb/manifest.txt",
+          "profile": "decode",
+          "sha256": "0c3d22cc0a472a7169137204fe1b8e37b31428d86718adc93a069c077c552692",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "8a25ebe110d02bea1bd29c72c3126ed71d7986df455ad883851f8bf81b52817f",
+          "family": "qwen35_paged_attn_decode",
+          "output_sha256": {
+            "qwen35_paged_attn_decode.so": "76e080b679d51168d9fe6550a017b84a8bcfb02a203fa21d33384775a3c273a5"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_paged_attn_decode-8a25ebe110d02bea/manifest.txt",
+          "profile": "decode",
+          "sha256": "fb64ad305e580b1cac5f0940c5e2e0f024cf0fd1db3271bf40b120e002c85b32",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "aa3fea21f1cf834a7ad302009b36e9641232d6f32973382ec85d7960135a5d6c",
+          "family": "qwen35_paged_kv_write",
+          "output_sha256": {
+            "qwen35_paged_kv_write.so": "9ad5a295bf5901c9af54848d2ebc14edaee9381a4b3cdcd9d7f387e182528696"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_paged_kv_write-aa3fea21f1cf834a/manifest.txt",
+          "profile": "decode",
+          "sha256": "5ee455d51934839d05159b67163c25c503c76df21fbb92b989ffbcab1e1b3b05",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "049aac9fdab0bcda81e39d5431a3beea0dc8fe7f26136b1779137e806b39944d",
+          "family": "qwen35_rotary",
+          "output_sha256": {
+            "qwen35_rotary.so": "7dc59315e5a4ad789c61600228e6897591b97ff2928630c9a9e481fe4f05264d"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/qwen35_rotary-049aac9fdab0bcda/manifest.txt",
+          "profile": "decode",
+          "sha256": "b3994091484831e63f60331b48182067b918c87d5e96403877e92fd5af761129",
+          "target_arch": "gfx1151"
+        },
+        {
+          "cache_key": "5ea8ff1ab08e8253b865a652864f6e5d5c9b077d5b95dff42c1df4a745809b4d",
+          "family": "runtime_state",
+          "output_sha256": {
+            "runtime_state.so": "f52b49cad54d2f701b83cc82ea8f3527cee242ee264fa5811ad17c8a76cb82f9"
+          },
+          "path": "/home/lhl/.cache/hipengine/build/runtime_state-5ea8ff1ab08e8253/manifest.txt",
+          "profile": "decode",
+          "sha256": "427e650c8824a3fa39d77ddd918fd5158028dd122328ca8ac42c53565b3dffac",
+          "target_arch": "gfx1151"
+        }
+      ],
+      "collector_mode": "owner",
+      "command": [
+        "audit/audit.py",
+        "perflint",
+        "capture",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--concurrency",
+        "1",
+        "--prompt-length",
+        "16",
+        "--decode-tokens",
+        "4",
+        "--census-repetitions",
+        "2",
+        "--census-lifecycle-cycles",
+        "3",
+        "--out",
+        "/tmp/hipengine-perflint/native-lifecycle-public.json"
+      ],
+      "decode_tokens": 4,
+      "diagnostic_mutation": "none",
+      "entry_point": "LLM.generate_detailed",
+      "environment": {
+        "arch": "gfx1151",
+        "compiler": null,
+        "device": "AMD Radeon 8060S Graphics",
+        "host": "gfx1151",
+        "policy": {
+          "GPU_MAX_HW_QUEUES": "2",
+          "HIPENGINE_REQUIRE_CACHED_BUILD": null,
+          "HSA_SCRATCH_SINGLE_LIMIT": null
+        }
+      },
+      "instrumented": true,
+      "kind": "perflint_owner_capture",
+      "memory_after_close": {
+        "active_allocations": 0,
+        "current_allocated_bytes": 0,
+        "peak_allocated_bytes": 17411783728,
+        "peak_allocations": 1371,
+        "total_allocated_bytes": 52235351184,
+        "total_freed_bytes": 52235351184
+      },
+      "memory_before_create": {
+        "active_allocations": 0,
+        "current_allocated_bytes": 0,
+        "peak_allocated_bytes": 17411783728,
+        "peak_allocations": 1371,
+        "total_allocated_bytes": 34823567456,
+        "total_freed_bytes": 34823567456
+      },
+      "model": {
+        "fingerprint": {
+          "algorithm": "sha256-sampled-v1",
+          "exists": true,
+          "path_type": "file",
+          "sample_offsets": [
+            0,
+            8231695824,
+            16463391648
+          ],
+          "sampled_bytes": 3145728,
+          "size_bytes": 16464440224,
+          "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+        },
+        "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "revision": null
+      },
+      "native_handles_after_close": {
+        "event": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        },
+        "stream": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        }
+      },
+      "native_handles_before_create": {
+        "event": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        },
+        "stream": {
+          "created": 0,
+          "destroyed": 0,
+          "live": 0,
+          "unmatched_destroy": 0
+        }
+      },
+      "prefix_cache": "off",
+      "process_id": 1463372,
+      "profile": "production",
+      "prompt_token_ids": [
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707,
+        9707
+      ],
+      "quant": "gguf_q4_k_m",
+      "run_id": "ec42775d-b132-4c6f-9ab6-ce63c7cf2b69",
+      "same_schedule_repeat_equal": true,
+      "schema_version": 1,
+      "shape": {
+        "batch_width": 1,
+        "context_length": 16
+      },
+      "source": {
+        "commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+        "dirty_fingerprint": "9c4e5419029bc5120b03936eb53cc2c01ebc33678b976ab2498018183b47a4c3",
+        "repo_state": {
+          "dirty": true,
+          "dirty_path_count": 3,
+          "dirty_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py"
+          ],
+          "execution_affecting_dirty": true,
+          "execution_affecting_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py"
+          ],
+          "git_branch": "main",
+          "hipengine_commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+          "repo_root": "/home/lhl/hipEngine",
+          "staged_dirty": false,
+          "unstaged_dirty": true,
+          "untracked_count": 3,
+          "untracked_dirty": true,
+          "untracked_paths": [
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py",
+            "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+          ]
+        }
+      },
+      "source_after": {
+        "commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+        "dirty_fingerprint": "9c4e5419029bc5120b03936eb53cc2c01ebc33678b976ab2498018183b47a4c3",
+        "repo_state": {
+          "dirty": true,
+          "dirty_path_count": 3,
+          "dirty_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py"
+          ],
+          "execution_affecting_dirty": true,
+          "execution_affecting_paths": [
+            "audit/hipaudit/perflint/capture.py",
+            "audit/hipaudit/perflint/lifecycle.py",
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py"
+          ],
+          "git_branch": "main",
+          "hipengine_commit": "ad9be873e634e1055007d47f64c145b39eecb328",
+          "repo_root": "/home/lhl/hipEngine",
+          "staged_dirty": false,
+          "unstaged_dirty": true,
+          "untracked_count": 3,
+          "untracked_dirty": true,
+          "untracked_paths": [
+            "audit/hipaudit/perflint/native_lifecycle.py",
+            "audit/tests/test_unit_perflint_native_lifecycle.py",
+            "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+          ]
+        }
+      },
+      "source_changed_during_capture": false,
+      "timestamp": "2026-11-29T20:04:54.388816+00:00",
+      "timing_eligible": true,
+      "warmup_runs": 1,
+      "work_valid": true
+    }
+  ],
+  "kind": "perflint_owner_lifecycle",
+  "limitations": [
+    "Subset of original capture for lifecycle replay; timing samples and detailed route telemetry omitted.",
+    "No calls through hooked stream/event methods in this public run; not driver-wide resource accounting."
+  ],
+  "raw_capture": {
+    "path": "/tmp/hipengine-perflint/native-lifecycle-public.json",
+    "sha256": "d6bf95f352f2dbadcb8792e08927e8f8c90fdf3590bf47f78464db4a789ddd6c"
+  },
+  "schema_version": 1
+}

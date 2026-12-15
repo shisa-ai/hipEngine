@@ -1,0 +1,508 @@
+{
+ "schema": 2,
+ "date": "2026-09-13",
+ "status": "diagnostic",
+ "kind": "q4_dual_wmma_prefill_tile_knob_screen",
+ "performance_claim": false,
+ "review_correction": "Six-finding review; original raw measurements unchanged.",
+ "hardware": {
+  "host_name": "gfx1151",
+  "device_name": "AMD Radeon 8060S Graphics",
+  "target_arch": "gfx1151",
+  "physical_vgpr_per_simd_wave32": 1536,
+  "vgpr_allocation_granule_wave32": 24,
+  "occupancy_measured": false
+ },
+ "protocol": {
+  "model": "/models/gguf/Qwen3.8-27B-Q4_K_M.gguf",
+  "shape": [
+   5120,
+   17408
+  ],
+  "burst": 4,
+  "warmups": 2,
+  "repetitions": 3,
+  "column_sweep_config": {
+   "rows": [
+    512,
+    4096
+   ],
+   "in_features": 5120,
+   "out_features": 17408,
+   "warmup": 3,
+   "iters": 10,
+   "seed": 17,
+   "weight_bytes": 51527680
+  }
+ },
+ "dual_ladder_resources": [
+  {
+   "kernel": "_ZN12_GLOBAL__N_152gguf_q4_t16_dense_dual_wmma_prefill_silu_bf16_kernelILb0ELb0ELi1ELi2EEEvPKtPKhS4_S4_S4_Ptlll",
+   "vgpr": 241,
+   "sgpr": 28,
+   "lds_bytes": 32768,
+   "private_bytes": 0,
+   "owner": "row32",
+   "rows_per_block": 32,
+   "columns_per_block": 32,
+   "row_tiles_per_wave": 1,
+   "active_waves_per_block": 2,
+   "launched_waves_per_block": 4,
+   "threads_per_block": 128,
+   "vgpr_allocated": 264,
+   "vgpr_allocation_granule": 24,
+   "physical_vgpr_per_simd": 1536,
+   "waves_per_simd_vgpr": 5,
+   "workgroups_per_cu_lds": null,
+   "waves_per_cu": null,
+   "occupancy_kind": "wave32_register_only_upper_bound"
+  },
+  {
+   "kernel": "_ZN12_GLOBAL__N_152gguf_q4_t16_dense_dual_wmma_prefill_silu_bf16_kernelILb0ELb0ELi1ELi3EEEvPKtPKhS4_S4_S4_Ptlll",
+   "vgpr": 241,
+   "sgpr": 28,
+   "lds_bytes": 32768,
+   "private_bytes": 0,
+   "owner": "row48",
+   "rows_per_block": 48,
+   "columns_per_block": 32,
+   "row_tiles_per_wave": 1,
+   "active_waves_per_block": 3,
+   "launched_waves_per_block": 4,
+   "threads_per_block": 128,
+   "vgpr_allocated": 264,
+   "vgpr_allocation_granule": 24,
+   "physical_vgpr_per_simd": 1536,
+   "waves_per_simd_vgpr": 5,
+   "workgroups_per_cu_lds": null,
+   "waves_per_cu": null,
+   "occupancy_kind": "wave32_register_only_upper_bound"
+  },
+  {
+   "kernel": "_ZN12_GLOBAL__N_152gguf_q4_t16_dense_dual_wmma_prefill_silu_bf16_kernelILb0ELb0ELi1ELi4EEEvPKtPKhS4_S4_S4_Ptlll",
+   "vgpr": 241,
+   "sgpr": 26,
+   "lds_bytes": 32768,
+   "private_bytes": 0,
+   "owner": "row64",
+   "rows_per_block": 64,
+   "columns_per_block": 32,
+   "row_tiles_per_wave": 1,
+   "active_waves_per_block": 4,
+   "launched_waves_per_block": 4,
+   "threads_per_block": 128,
+   "vgpr_allocated": 264,
+   "vgpr_allocation_granule": 24,
+   "physical_vgpr_per_simd": 1536,
+   "waves_per_simd_vgpr": 5,
+   "workgroups_per_cu_lds": null,
+   "waves_per_cu": null,
+   "occupancy_kind": "wave32_register_only_upper_bound"
+  },
+  {
+   "kernel": "_ZN12_GLOBAL__N_152gguf_q4_t16_dense_dual_wmma_prefill_silu_bf16_kernelILb0ELb0ELi2ELi4EEEvPKtPKhS4_S4_S4_Ptlll",
+   "vgpr": 241,
+   "sgpr": 26,
+   "lds_bytes": 32768,
+   "private_bytes": 0,
+   "owner": "row128",
+   "rows_per_block": 128,
+   "columns_per_block": 32,
+   "row_tiles_per_wave": 2,
+   "active_waves_per_block": 4,
+   "launched_waves_per_block": 4,
+   "threads_per_block": 128,
+   "vgpr_allocated": 264,
+   "vgpr_allocation_granule": 24,
+   "physical_vgpr_per_simd": 1536,
+   "waves_per_simd_vgpr": 5,
+   "workgroups_per_cu_lds": null,
+   "waves_per_cu": null,
+   "occupancy_kind": "wave32_register_only_upper_bound"
+  },
+  {
+   "kernel": "_ZN12_GLOBAL__N_152gguf_q4_t16_dense_dual_wmma_prefill_silu_bf16_kernelILb0ELb0ELi4ELi4EEEvPKtPKhS4_S4_S4_Ptlll",
+   "vgpr": 241,
+   "sgpr": 28,
+   "lds_bytes": 32768,
+   "private_bytes": 0,
+   "owner": "parent",
+   "rows_per_block": 256,
+   "columns_per_block": 32,
+   "row_tiles_per_wave": 4,
+   "active_waves_per_block": 4,
+   "launched_waves_per_block": 4,
+   "threads_per_block": 128,
+   "vgpr_allocated": 264,
+   "vgpr_allocation_granule": 24,
+   "physical_vgpr_per_simd": 1536,
+   "waves_per_simd_vgpr": 5,
+   "workgroups_per_cu_lds": null,
+   "waves_per_cu": null,
+   "occupancy_kind": "wave32_register_only_upper_bound"
+  }
+ ],
+ "dual_row_tile_sweep": [
+  {
+   "rows": 256,
+   "variants": {
+    "row32": {
+     "median_ms": 8.2768,
+     "vs_parent": 0.3951,
+     "bit_equal_vs_parent": true,
+     "blocks": 4352,
+     "amortized_us_per_block": 1.9018
+    },
+    "row48": {
+     "median_ms": 8.2801,
+     "vs_parent": 0.3949,
+     "bit_equal_vs_parent": true,
+     "blocks": 3264,
+     "amortized_us_per_block": 2.5368
+    },
+    "row64": {
+     "median_ms": 7.1211,
+     "vs_parent": 0.4592,
+     "bit_equal_vs_parent": true,
+     "blocks": 2176,
+     "amortized_us_per_block": 3.2726
+    },
+    "row128": {
+     "median_ms": 3.895,
+     "vs_parent": 0.8396,
+     "bit_equal_vs_parent": true,
+     "blocks": 1088,
+     "amortized_us_per_block": 3.58
+    },
+    "parent": {
+     "median_ms": 3.2702,
+     "vs_parent": 1.0,
+     "bit_equal_vs_parent": true,
+     "blocks": 544,
+     "amortized_us_per_block": 6.0114
+    }
+   }
+  },
+  {
+   "rows": 512,
+   "variants": {
+    "row32": {
+     "median_ms": 16.3577,
+     "vs_parent": 0.4052,
+     "bit_equal_vs_parent": true,
+     "blocks": 8704,
+     "amortized_us_per_block": 1.8793
+    },
+    "row48": {
+     "median_ms": 15.1784,
+     "vs_parent": 0.4367,
+     "bit_equal_vs_parent": true,
+     "blocks": 5984,
+     "amortized_us_per_block": 2.5365
+    },
+    "row64": {
+     "median_ms": 14.0033,
+     "vs_parent": 0.4734,
+     "bit_equal_vs_parent": true,
+     "blocks": 4352,
+     "amortized_us_per_block": 3.2177
+    },
+    "row128": {
+     "median_ms": 7.6868,
+     "vs_parent": 0.8624,
+     "bit_equal_vs_parent": true,
+     "blocks": 2176,
+     "amortized_us_per_block": 3.5325
+    },
+    "parent": {
+     "median_ms": 6.6289,
+     "vs_parent": 1.0,
+     "bit_equal_vs_parent": true,
+     "blocks": 1088,
+     "amortized_us_per_block": 6.0927
+    }
+   }
+  },
+  {
+   "rows": 1024,
+   "variants": {
+    "row32": {
+     "median_ms": 32.5264,
+     "vs_parent": 0.4036,
+     "bit_equal_vs_parent": true,
+     "blocks": 17408,
+     "amortized_us_per_block": 1.8685
+    },
+    "row48": {
+     "median_ms": 30.3601,
+     "vs_parent": 0.4324,
+     "bit_equal_vs_parent": true,
+     "blocks": 11968,
+     "amortized_us_per_block": 2.5368
+    },
+    "row64": {
+     "median_ms": 27.8186,
+     "vs_parent": 0.4719,
+     "bit_equal_vs_parent": true,
+     "blocks": 8704,
+     "amortized_us_per_block": 3.1961
+    },
+    "row128": {
+     "median_ms": 15.0374,
+     "vs_parent": 0.8731,
+     "bit_equal_vs_parent": true,
+     "blocks": 4352,
+     "amortized_us_per_block": 3.4553
+    },
+    "parent": {
+     "median_ms": 13.1288,
+     "vs_parent": 1.0,
+     "bit_equal_vs_parent": true,
+     "blocks": 2176,
+     "amortized_us_per_block": 6.0335
+    }
+   }
+  },
+  {
+   "rows": 2048,
+   "variants": {
+    "row32": {
+     "median_ms": 64.8839,
+     "vs_parent": 0.4011,
+     "bit_equal_vs_parent": true,
+     "blocks": 34816,
+     "amortized_us_per_block": 1.8636
+    },
+    "row48": {
+     "median_ms": 59.229,
+     "vs_parent": 0.4394,
+     "bit_equal_vs_parent": true,
+     "blocks": 23392,
+     "amortized_us_per_block": 2.532
+    },
+    "row64": {
+     "median_ms": 55.5622,
+     "vs_parent": 0.4684,
+     "bit_equal_vs_parent": true,
+     "blocks": 17408,
+     "amortized_us_per_block": 3.1918
+    },
+    "row128": {
+     "median_ms": 29.8678,
+     "vs_parent": 0.8713,
+     "bit_equal_vs_parent": true,
+     "blocks": 8704,
+     "amortized_us_per_block": 3.4315
+    },
+    "parent": {
+     "median_ms": 26.0234,
+     "vs_parent": 1.0,
+     "bit_equal_vs_parent": true,
+     "blocks": 4352,
+     "amortized_us_per_block": 5.9796
+    }
+   }
+  },
+  {
+   "rows": 4096,
+   "variants": {
+    "row32": {
+     "median_ms": 129.3037,
+     "vs_parent": 0.404,
+     "bit_equal_vs_parent": true,
+     "blocks": 69632,
+     "amortized_us_per_block": 1.857
+    },
+    "row48": {
+     "median_ms": 118.2269,
+     "vs_parent": 0.4419,
+     "bit_equal_vs_parent": true,
+     "blocks": 46784,
+     "amortized_us_per_block": 2.5271
+    },
+    "row64": {
+     "median_ms": 110.9628,
+     "vs_parent": 0.4708,
+     "bit_equal_vs_parent": true,
+     "blocks": 34816,
+     "amortized_us_per_block": 3.1871
+    },
+    "row128": {
+     "median_ms": 59.4558,
+     "vs_parent": 0.8787,
+     "bit_equal_vs_parent": true,
+     "blocks": 17408,
+     "amortized_us_per_block": 3.4154
+    },
+    "parent": {
+     "median_ms": 52.2447,
+     "vs_parent": 1.0,
+     "bit_equal_vs_parent": true,
+     "blocks": 8704,
+     "amortized_us_per_block": 6.0024
+    }
+   }
+  }
+ ],
+ "column_tile_sweep": [
+  {
+   "rows": 512,
+   "owners": {
+    "shared_b": {
+     "columns_per_block": 48,
+     "rows_per_block": 256,
+     "threads_per_block": 128,
+     "median_ms": 3.8776,
+     "bit_exact_vs_shared_b": null
+    },
+    "shared_b3w8r3": {
+     "columns_per_block": 48,
+     "rows_per_block": 384,
+     "threads_per_block": 256,
+     "median_ms": 5.484,
+     "bit_exact_vs_shared_b": true
+    },
+    "shared_b2w2": {
+     "columns_per_block": 32,
+     "rows_per_block": 128,
+     "threads_per_block": 64,
+     "median_ms": 4.6484,
+     "bit_exact_vs_shared_b": true
+    },
+    "shared_b2w4": {
+     "columns_per_block": 32,
+     "rows_per_block": 256,
+     "threads_per_block": 128,
+     "median_ms": 4.5509,
+     "bit_exact_vs_shared_b": true
+    },
+    "default": {
+     "columns_per_block": 48,
+     "rows_per_block": 64,
+     "threads_per_block": 32,
+     "median_ms": 7.5045,
+     "bit_exact_vs_shared_b": true
+    },
+    "lowvgpr": {
+     "columns_per_block": 16,
+     "rows_per_block": 32,
+     "threads_per_block": 32,
+     "median_ms": 6.7784,
+     "bit_exact_vs_shared_b": true
+    },
+    "lowvgpr48": {
+     "columns_per_block": 16,
+     "rows_per_block": 48,
+     "threads_per_block": 32,
+     "median_ms": 6.2345,
+     "bit_exact_vs_shared_b": true
+    }
+   }
+  },
+  {
+   "rows": 4096,
+   "owners": {
+    "shared_b": {
+     "columns_per_block": 48,
+     "rows_per_block": 256,
+     "threads_per_block": 128,
+     "median_ms": 30.8191,
+     "bit_exact_vs_shared_b": null
+    },
+    "shared_b3w8r3": {
+     "columns_per_block": 48,
+     "rows_per_block": 384,
+     "threads_per_block": 256,
+     "median_ms": 35.2856,
+     "bit_exact_vs_shared_b": true
+    },
+    "shared_b2w2": {
+     "columns_per_block": 32,
+     "rows_per_block": 128,
+     "threads_per_block": 64,
+     "median_ms": 39.1086,
+     "bit_exact_vs_shared_b": true
+    },
+    "shared_b2w4": {
+     "columns_per_block": 32,
+     "rows_per_block": 256,
+     "threads_per_block": 128,
+     "median_ms": 42.9696,
+     "bit_exact_vs_shared_b": true
+    },
+    "default": {
+     "columns_per_block": 48,
+     "rows_per_block": 64,
+     "threads_per_block": 32,
+     "median_ms": 57.9578,
+     "bit_exact_vs_shared_b": true
+    },
+    "lowvgpr": {
+     "columns_per_block": 16,
+     "rows_per_block": 32,
+     "threads_per_block": 32,
+     "median_ms": 56.9096,
+     "bit_exact_vs_shared_b": true
+    },
+    "lowvgpr48": {
+     "columns_per_block": 16,
+     "rows_per_block": 48,
+     "threads_per_block": 32,
+     "median_ms": 52.1446,
+     "bit_exact_vs_shared_b": true
+    }
+   }
+  }
+ ],
+ "findings": [
+  "The measured row32/48/64/128 variants lose to the 256-row parent on these prefill shapes. This does not settle all possible geometries.",
+  "The single-matrix column sweep changes other geometry axes too; it is not an isolated dual-kernel column ablation.",
+  "Raw VGPR/SGPR/LDS counts are compiler metadata. Register-only wave ceilings are not actual occupancy and do not rule out a residency change from a smaller LDS slab.",
+  "Kernel duration divided by grid size is an amortized cost, not a block latency. Source operation counts do not isolate issue stalls.",
+  "The subsequent two col16 arms lost and were removed. The original instruction-count ranking and later doubled-decode-time explanation are withdrawn; neither isolates the measured slowdown."
+ ],
+ "candidate_directions": [
+  {
+   "id": "decode_restructure",
+   "status": "unmeasured",
+   "prerequisite": "Inspect ISA, load layout, resource changes and complete-owner cost."
+  },
+  {
+   "id": "wider_columns",
+   "status": "unmeasured",
+   "prerequisite": "Redesign decode coverage and assess LDS/epilogue resources."
+  },
+  {
+   "id": "more_token_rows",
+   "status": "unmeasured",
+   "prerequisite": "Assess the 64-KiB epilogue union or a new register-local epilogue."
+  },
+  {
+   "id": "residency_retune",
+   "status": "unmeasured",
+   "prerequisite": "Use corrected architecture/mode limits and actual resource evidence."
+  }
+ ],
+ "gate": "Exact ownership and the declared production numerical/task gates, registered strict fallback, complete-owner screen and same-host whole-model validation before promotion.",
+ "provenance": {
+  "resource_capture": {
+   "arch": "gfx1151",
+   "waves_per_workgroup": 4,
+   "compiler_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin",
+   "source": "/home/lhl/hipEngine/hipengine/kernels/hip_gfx1100/quant/gguf_k_t16_selected_prefill.hip",
+   "source_sha256": "e66b2305d65c5d4b60465545a223d5eb0414d712b014b57aad4ca266b327ea84",
+   "hipcc_flags": [
+    "-mcumode",
+    "-mllvm",
+    "-amdgpu-unroll-threshold-local=600"
+   ],
+   "device_asm": "/tmp/q4dual-temps/gguf_k_t16_selected_prefill-hip-amdgcn-amd-amdhsa-gfx1151.s"
+  },
+  "source_commit": "a333c4fb926aba7a7dc7691b5160dce0b97ff773",
+  "input_sha256": {
+   "resource_table.json": "25f3660aa1e582be8f37d636936ed3da2b1a2b91f72c17f8ae91b8bb1fad5ae6",
+   "rowtile_prefill.json": "6ed380967d15835a6b26ccad3a3a4d87a32a20c09757f4d1fb0780fb141a5701",
+   "col_tile_owners.json": "90152f2afe054728c1bbba914a46bc39bf9a7da2ea5618ec81a56bb362f204c0"
+  }
+ }
+}

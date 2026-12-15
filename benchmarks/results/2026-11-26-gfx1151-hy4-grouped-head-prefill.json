@@ -1,0 +1,416 @@
+{
+ "schema": 1,
+ "status": "complete",
+ "performance_claim": false,
+ "scope": "Grouped per-head Q8_0 projections for Hy4 prefill on gfx1151 (Radeon 8060S, zbook), 2026-11-26: the grouped int8 kernel with expert = head and raw Q8_0 weights, three-plane int8 activations. Whole-prefill timings by prompt length, a 640-row teacher-forced probe and the public-route p512 bench with the grouped expert path active in every arm. Not a serving benchmark row; no rollup is updated.",
+ "revision": "4a448b9c2138c028360e79e8bb334cec266dfd67",
+ "environment": {
+  "HIPENGINE_HIP_ARCH": "gfx1151",
+  "OPENBLAS_NUM_THREADS": "1",
+  "OMP_NUM_THREADS": "1",
+  "platform_profile": "performance",
+  "package_power_cap_w": 45
+ },
+ "model": {
+  "artifact": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+  "quant": "Q4_K_M"
+ },
+ "kernel": {
+  "source": "hipengine/kernels/hip_gfx1151/hy4_expert_i8.hip (Q8 weight loader of the grouped kernel)",
+  "registry": "linear / gguf_q8_0 / grouped_i8_wmma_prefill_f32_f32",
+  "arithmetic": "Raw Q8_0 codes are the int8 weights (w = d * q per 32-element block, no minimum term); activations are split into three int8 planes per 32-element block and folded in FP32 with the block scale. Max relative error against the dequantized float64 reference 3e-6.",
+  "tiling": "expert = head: one 16-row token tile per head, two tiles per wavefront, 16 output columns per wavefront. The plan is regular (head = tile // tiles_per_head), the staging gathers the token-major [tokens, heads, k] input through a column offset of head * k, and the output row route token * heads + head lands directly in the token-major output.",
+  "traced_scalar_time_ms_per_prefill": 1335.0
+ },
+ "prefill_by_prompt_length": {
+  "method": "whole-prompt evaluation through Hy4DeviceSession, one warm-up and two timed runs, grouped experts active in both arms",
+  "rows": [
+   {
+    "prompt_tokens": 16,
+    "scalar_heads": {
+     "s": 0.39080757973715663,
+     "top1_same_as_scalar_heads": true
+    },
+    "grouped_heads": {
+     "s": 0.3722867339383811,
+     "top1_same_as_scalar_heads": true
+    }
+   },
+   {
+    "prompt_tokens": 24,
+    "scalar_heads": {
+     "s": 0.5270168909337372,
+     "top1_same_as_scalar_heads": true
+    },
+    "grouped_heads": {
+     "s": 0.529978936072439,
+     "top1_same_as_scalar_heads": true
+    }
+   },
+   {
+    "prompt_tokens": 32,
+    "scalar_heads": {
+     "s": 0.6593349180184305,
+     "top1_same_as_scalar_heads": true
+    },
+    "grouped_heads": {
+     "s": 0.5948245150502771,
+     "top1_same_as_scalar_heads": true
+    }
+   },
+   {
+    "prompt_tokens": 48,
+    "scalar_heads": {
+     "s": 0.8066052938811481,
+     "top1_same_as_scalar_heads": true
+    },
+    "grouped_heads": {
+     "s": 0.715413406258449,
+     "top1_same_as_scalar_heads": true
+    }
+   },
+   {
+    "prompt_tokens": 64,
+    "scalar_heads": {
+     "s": 0.9960273974575102,
+     "top1_same_as_scalar_heads": true
+    },
+    "grouped_heads": {
+     "s": 0.8897240764927119,
+     "top1_same_as_scalar_heads": true
+    }
+   },
+   {
+    "prompt_tokens": 128,
+    "scalar_heads": {
+     "s": 1.6045890825334936,
+     "top1_same_as_scalar_heads": true
+    },
+    "grouped_heads": {
+     "s": 1.3669326771050692,
+     "top1_same_as_scalar_heads": true
+    }
+   },
+   {
+    "prompt_tokens": 256,
+    "scalar_heads": {
+     "s": 2.782734939828515,
+     "top1_same_as_scalar_heads": true
+    },
+    "grouped_heads": {
+     "s": 2.319042580202222,
+     "top1_same_as_scalar_heads": true
+    }
+   },
+   {
+    "prompt_tokens": 512,
+    "scalar_heads": {
+     "s": 5.658948694122955,
+     "top1_same_as_scalar_heads": true
+    },
+    "grouped_heads": {
+     "s": 4.742779586929828,
+     "top1_same_as_scalar_heads": true
+    }
+   }
+  ]
+ },
+ "sized_probe": {
+  "method": "Ten bench prompts (512 tokens), 64 teacher-forced rows each; the teacher is the greedy chain of the scalar per-head arm. Limits: mean 1e-3, p95 5e-3, p99 2e-2, max 5e-2, top-1 99% overall and 97% per category.",
+  "grouped_heads": {
+   "rows": 640,
+   "mean": 0.007260543054221222,
+   "p95": 0.00028179934510290193,
+   "p99": 0.08989374080289834,
+   "max": 1.9730830773956776,
+   "top1": 0.996875,
+   "top1_flips": 2,
+   "rows_over_5e-2": 9,
+   "prompts_passing_limits": [
+    "code_lru_cache",
+    "code_markdown_table",
+    "code_merge_intervals",
+    "code_topological_sort",
+    "general_en_explain",
+    "general_en_plan",
+    "general_ja_explain",
+    "general_ja_plan",
+    "mixed_ja_en_translate"
+   ],
+   "limits": {
+    "mean<=1e-3": false,
+    "p95<=5e-3": true,
+    "p99<=2e-2": false,
+    "max<=5e-2": false,
+    "top1>=99%": true,
+    "top1>=97% per category": true
+   },
+   "category_top1": {
+    "code": [
+     1.0,
+     0,
+     256
+    ],
+    "general_en": [
+     1.0,
+     0,
+     128
+    ],
+    "general_ja": [
+     1.0,
+     0,
+     128
+    ],
+    "mixed_ja_en": [
+     0.984375,
+     2,
+     128
+    ]
+   },
+   "category_kl_advisory": {
+    "code": [
+     0.00010539845385987007,
+     4.250363649272473e-06,
+     0.02534431015743552
+    ],
+    "general_en": [
+     2.6471415798875512e-11,
+     1.1560050699334327e-10,
+     1.4244070938799557e-09
+    ],
+    "general_ja": [
+     3.3723111413245405e-05,
+     0.000166521775017284,
+     0.00044494206716683387
+    ],
+    "mixed_ja_en": [
+     0.03605819522550171,
+     0.0903939826002318,
+     1.9730830773956776
+    ]
+   },
+   "short_suite_pass": false
+  },
+  "grouped_heads_per_case": {
+   "code_lru_cache": {
+    "category": "code",
+    "mean": 9.681517113799985e-14,
+    "p95": 5.923062462337291e-13,
+    "max": 1.739452999631077e-12,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "code_markdown_table": {
+    "category": "code",
+    "mean": 1.6522932478923752e-07,
+    "p95": 2.008541916154955e-08,
+    "max": 7.962068350859013e-06,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "code_merge_intervals": {
+    "category": "code",
+    "mean": 3.257100611566422e-13,
+    "p95": 2.023693478263753e-12,
+    "max": 5.380641515227009e-12,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "code_topological_sort": {
+    "category": "code",
+    "mean": 0.0004214285856921659,
+    "p95": 0.00015551664279439792,
+    "max": 0.02534431015743552,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_en_explain": {
+    "category": "general_en",
+    "mean": 5.04272628820342e-11,
+    "p95": 1.8392684403591814e-10,
+    "max": 1.4244070938799557e-09,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_en_plan": {
+    "category": "general_en",
+    "mean": 2.515568715716826e-12,
+    "p95": 1.4313831024927537e-11,
+    "max": 2.8615072450472945e-11,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_ja_explain": {
+    "category": "general_ja",
+    "mean": 4.271631955101901e-05,
+    "p95": 0.0002332134822532921,
+    "max": 0.00044494206716683387,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "general_ja_plan": {
+    "category": "general_ja",
+    "mean": 2.4729903275471808e-05,
+    "p95": 9.749096362365117e-05,
+    "max": 0.0004126605770307895,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   },
+   "mixed_ja_en_review": {
+    "category": "mixed_ja_en",
+    "mean": 0.07211639038303694,
+    "p95": 0.32007757271053816,
+    "max": 1.9730830773956776,
+    "top1_flips": 2,
+    "rows": 64,
+    "greedy_chain_identical": false,
+    "rows_over_5e-2": 9
+   },
+   "mixed_ja_en_translate": {
+    "category": "mixed_ja_en",
+    "mean": 6.79664732177441e-11,
+    "p95": 2.9178728967361036e-10,
+    "max": 1.861977742374188e-09,
+    "top1_flips": 0,
+    "rows": 64,
+    "greedy_chain_identical": true,
+    "rows_over_5e-2": 0
+   }
+  },
+  "reading": "Top-1 99.69% with 2 flips of 640, both on mixed_ja_en_review (row 35: reference top tokens 8.6% and 5.4%; row 57: further along that prompt trajectory). Nine of ten prompts keep the greedy chain and meet every limit (per-prompt mean at most 4.2e-4, max at most 2.5e-2). mixed_ja_en_review fails mean and max (7.2e-2 and 1.97), the same hair-trigger prompt that fails for every non-bit-identical arithmetic measured so far."
+ },
+ "public_route_p512": {
+  "command": "python scripts/hy4_ar_bench.py --engine hipengine --model <model> --context 1024 --depths 512 --cases code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review --repeats 3 --outputs 33",
+  "after": {
+   "revision": "4a448b9c2138c028360e79e8bb334cec266dfd67",
+   "tracked_diff_sha256": "29ca88703e34bbd4494790af08a1df4e4187058593755df2792441e8cf3f5daa",
+   "session": [
+    "Hy4DeviceSession"
+   ],
+   "prefill_rows": [
+    256
+   ]
+  },
+  "per_case_median": {
+   "code_merge_intervals-p512": {
+    "morning_pair_rows_scalar_heads": {
+     "prefill_tok_s": 53.7602241992406,
+     "decode_tok_s": 13.622877895499723,
+     "wall_s": 11.874362254980952
+    },
+    "grouped_experts": {
+     "prefill_tok_s": 91.24363842012347,
+     "decode_tok_s": 13.661591887443382,
+     "wall_s": 7.953683286905289
+    },
+    "grouped_experts_and_heads": {
+     "prefill_tok_s": 108.16996705517944,
+     "decode_tok_s": 13.676066512958197,
+     "wall_s": 7.0726336422376335
+    },
+    "llama_cpp_same_day": {
+     "prefill_tok_s": 245.87180282618112,
+     "decode_tok_s": 11.056118438668776,
+     "wall_s": 4.978127833921462
+    },
+    "output_ids_equal_to_morning": true
+   },
+   "general_en_plan-p512": {
+    "morning_pair_rows_scalar_heads": {
+     "prefill_tok_s": 53.241533811579465,
+     "decode_tok_s": 13.577406041643682,
+     "wall_s": 11.974310708697885
+    },
+    "grouped_experts": {
+     "prefill_tok_s": 90.75064159340022,
+     "decode_tok_s": 13.604962030031766,
+     "wall_s": 7.993390178773552
+    },
+    "grouped_experts_and_heads": {
+     "prefill_tok_s": 109.49438909684652,
+     "decode_tok_s": 13.667676301081405,
+     "wall_s": 7.027074220124632
+    },
+    "llama_cpp_same_day": {
+     "prefill_tok_s": 248.17395831162216,
+     "decode_tok_s": 10.949473313225083,
+     "wall_s": 4.987206037156284
+    },
+    "output_ids_equal_to_morning": true
+   },
+   "general_ja_explain-p512": {
+    "morning_pair_rows_scalar_heads": {
+     "prefill_tok_s": 53.37967379069816,
+     "decode_tok_s": 13.616599801426773,
+     "wall_s": 11.953521938063204
+    },
+    "grouped_experts": {
+     "prefill_tok_s": 91.3411291979609,
+     "decode_tok_s": 13.653093648413483,
+     "wall_s": 7.949152109213173
+    },
+    "grouped_experts_and_heads": {
+     "prefill_tok_s": 110.0960900336953,
+     "decode_tok_s": 13.668871974615291,
+     "wall_s": 6.991121578961611
+    },
+    "llama_cpp_same_day": {
+     "prefill_tok_s": 249.86835549044224,
+     "decode_tok_s": 10.978168539587962,
+     "wall_s": 4.971253769937903
+    },
+    "output_ids_equal_to_morning": true
+   },
+   "mixed_ja_en_review-p512": {
+    "morning_pair_rows_scalar_heads": {
+     "prefill_tok_s": 53.14573983725937,
+     "decode_tok_s": 13.595927450737463,
+     "wall_s": 11.9875320000574
+    },
+    "grouped_experts": {
+     "prefill_tok_s": 88.34897876941402,
+     "decode_tok_s": 13.686487133299902,
+     "wall_s": 8.133972351904958
+    },
+    "grouped_experts_and_heads": {
+     "prefill_tok_s": 105.37831021700241,
+     "decode_tok_s": 13.651009984726079,
+     "wall_s": 7.201719091273844
+    },
+    "llama_cpp_same_day": {
+     "prefill_tok_s": 243.95822215445608,
+     "decode_tok_s": 10.754574559112855,
+     "wall_s": 5.074854749254882
+    },
+    "output_ids_equal_to_morning": true
+   }
+  },
+  "geomean": {
+   "prefill_speedup_vs_morning": 2.028226354048888,
+   "prefill_speedup_vs_grouped_experts": 1.197499580062304,
+   "request_wall_speedup_vs_morning": 1.6892228055630998,
+   "prefill_behind_llama_cpp_morning": 4.626301283089179,
+   "prefill_behind_llama_cpp_after": 2.280959062509878,
+   "request_wall_slower_than_llama_cpp_morning": 2.3881873496720467,
+   "request_wall_slower_than_llama_cpp_after": 1.413778775545212,
+   "decode_ahead_of_llama_cpp_after": 1.249851964414604
+  }
+ },
+ "drivers": "scratch/hy4-references/{head_length_ab.py, head_probe_capture.py, head_probe_compare.py} (untracked local drivers)"
+}

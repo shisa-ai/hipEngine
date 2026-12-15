@@ -1,0 +1,1795 @@
+{
+  "host": "zbook",
+  "gpu": "Radeon 8060S",
+  "backend": "hip_gfx1151",
+  "kernel": "7.3.0-5-cachyos",
+  "hipcc": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/lib/python3.13/site-packages/_rocm_sdk_devel/lib/llvm/bin",
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "quant": "gguf_q4_k_m",
+  "kv": "fp32",
+  "model_shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "schema": 1,
+  "status": "complete",
+  "performance_claim": false,
+  "scope": "Projection replay only; candidate outputs do not feed generation.",
+  "revision": "c8358944f26ee48b867c4c819b87d24d38e0c394",
+  "reference": "benchmarks/results/2026-11-22-gfx1151-hy4-decode-fixed-production.json",
+  "reference_sha256": "3948afe5c988877cf34a2d28118207e82d9ea3d8feef0e09ad2e87591ea85152",
+  "command": [
+    ".venv/bin/python",
+    "-u",
+    "scratch/hy4-references/q8_head_fourrows_screen.py",
+    "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+    "benchmarks/results/2026-11-22-gfx1151-hy4-decode-fixed-production.json",
+    "/tmp/hy4-head-fourrows.wns8rH/screen.json"
+  ],
+  "trace_command": [
+    "rocprofv3",
+    "--kernel-trace",
+    "--output-format",
+    "csv",
+    "--output-directory",
+    "/tmp/hy4-head-fourrows.wns8rH/trace",
+    "--",
+    ".venv/bin/python",
+    "-u",
+    "scratch/hy4-references/q8_head_fourrows_screen.py",
+    "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+    "benchmarks/results/2026-11-22-gfx1151-hy4-decode-fixed-production.json",
+    "/tmp/hy4-head-fourrows.wns8rH/traced.json"
+  ],
+  "invocation_environment": {
+    "PYTHONPATH": "$PWD",
+    "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/hy4-head-fourrows.wns8rH/hipcc.txt"
+  },
+  "trace_environment": {
+    "HIPENGINE_REQUIRE_CACHED_BUILD": "1"
+  },
+  "source_sha256": {
+    "hipengine/kernels/hip_gfx1100/quant/gguf_k_gemv.hip": "6496cfbf1e839ed97b72ab60a71eac2d4e91c2b92599252636867e63762b5c0a",
+    "scratch/hy4-references/q8_head_fourrows_screen.py": "dbfa79a8da274f90e1514544c338cee71f3a96df4911b4ed66005995cef9aaa6",
+    "scratch/hy4-references/verify_q8_head_fourrows_screen.py": "802dd21b61c5795610127da10e0c181193ff615e2a0b96aa058022631665eea1"
+  },
+  "generated_source_sha256": "502f47e77691cdd2eb5b32bd207f10dc2bde27859555501dd7600f202a2dd6b7",
+  "trace_sha256": "6115c1c66dd7d233d88309af685a25e8ea3f048524c0e65e7fdb336c0be86db8",
+  "raw_sha256": {
+    "screen.json": "79382ab70c5b1f00a9cc4631f038d797360934ad61ded860c8349ae006ec4a7b",
+    "traced.json": "a364619a4bbaf302c23680f041a50e098f6a0af775a1e97c3bca7784aace0caa"
+  },
+  "summary": {
+    "exact_operands": 36,
+    "exact_fixtures": 4,
+    "timing": {
+      "unprofiled": {
+        "all": {
+          "cases": 36,
+          "speedup": 1.0787772980819543,
+          "wins": 36
+        },
+        "attn_k_b.weight:32": {
+          "cases": 12,
+          "speedup": 1.0314391442534963,
+          "wins": 12
+        },
+        "attn_k_b.weight:64": {
+          "cases": 6,
+          "speedup": 1.1077316093898897,
+          "wins": 6
+        },
+        "attn_v_b.weight:32": {
+          "cases": 12,
+          "speedup": 1.1033653345142516,
+          "wins": 12
+        },
+        "attn_v_b.weight:64": {
+          "cases": 6,
+          "speedup": 1.0985766236860235,
+          "wins": 6
+        }
+      },
+      "profiled": {
+        "all": {
+          "cases": 36,
+          "speedup": 1.0714643909117245,
+          "wins": 36
+        },
+        "attn_k_b.weight:32": {
+          "cases": 12,
+          "speedup": 1.032750640057436,
+          "wins": 12
+        },
+        "attn_k_b.weight:64": {
+          "cases": 6,
+          "speedup": 1.0524524312567658,
+          "wins": 6
+        },
+        "attn_v_b.weight:32": {
+          "cases": 12,
+          "speedup": 1.099307819391065,
+          "wins": 12
+        },
+        "attn_v_b.weight:64": {
+          "cases": 6,
+          "speedup": 1.115409651276249,
+          "wins": 6
+        }
+      }
+    },
+    "trace": {
+      "pair": {
+        "launches": 3868,
+        "median_ns": 1139180.5,
+        "vgprs": [
+          48
+        ],
+        "scratch_bytes": [
+          0
+        ],
+        "lds_bytes": [
+          512
+        ]
+      },
+      "four": {
+        "launches": 508,
+        "median_ns": 540436.0,
+        "vgprs": [
+          64
+        ],
+        "scratch_bytes": [
+          0
+        ],
+        "lds_bytes": [
+          512
+        ]
+      }
+    }
+  },
+  "controls": {
+    "code_topological_sort-p545": [
+      364,
+      15434,
+      259
+    ],
+    "general_en_explain-p545": [
+      5724,
+      4869,
+      50559
+    ]
+  },
+  "fixtures": [
+    {
+      "tokens": 4,
+      "heads": 3,
+      "n": 16,
+      "k": 32,
+      "max_abs": 1.0608273441903293e-06
+    },
+    {
+      "tokens": 8,
+      "heads": 2,
+      "n": 8,
+      "k": 512,
+      "max_abs": 6.135778676252812e-06
+    },
+    {
+      "tokens": 32,
+      "heads": 32,
+      "n": 256,
+      "k": 512,
+      "max_abs": 1.2141972547397017e-05
+    },
+    {
+      "tokens": 32,
+      "heads": 64,
+      "n": 512,
+      "k": 192,
+      "max_abs": 9.643961675465107e-06
+    }
+  ],
+  "rows": [
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "tensor": "blk.1.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "5dc2e2b089a5139262366411432f3f9b710603536047e61e50f8a315f59deca0",
+      "output_sha256": "ef5b054d3433f773a1d996bec4219d90fe13a8217e1e514a89bd75d7db65328c",
+      "samples_ns": {
+        "pair": [
+          541948,
+          540697,
+          542470,
+          555985,
+          562837,
+          574520,
+          581654,
+          552529,
+          548782,
+          552769,
+          606840,
+          561345
+        ],
+        "four": [
+          526530,
+          523104,
+          530687,
+          537500,
+          540165,
+          621869,
+          670941,
+          545726,
+          550565,
+          537991,
+          544614,
+          544263
+        ]
+      },
+      "speedup": 1.0224321024540126
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "tensor": "blk.1.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "fa8e93f164039aca4586ad8502c3738b84bfffcd1385aa010a57f309ae376f68",
+      "output_sha256": "97c13e61e7e1f5ce620ec3a50b503f4ac8265d8d01141a4460f913fb12312cfe",
+      "samples_ns": {
+        "pair": [
+          569020,
+          459093,
+          459784,
+          477598,
+          471937,
+          491163,
+          505089,
+          490993,
+          539895,
+          483288,
+          470785,
+          500771
+        ],
+        "four": [
+          530777,
+          438384,
+          435368,
+          551868,
+          437462,
+          500010,
+          450897,
+          491514,
+          440318,
+          430439,
+          437252,
+          447341
+        ]
+      },
+      "speedup": 1.097584770728399
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "tensor": "blk.20.attn_k_b.weight",
+      "shape": [
+        32,
+        64,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "7e57ed071644ef3c7d948dff3d72113ab9cd53754c5e6a1ee0d3f80dcdc19a55",
+      "output_sha256": "1457618f375ef3c1314623d0ab4a6e684d13b729ac6a20010e482ed4f1d36026",
+      "samples_ns": {
+        "pair": [
+          2059050,
+          1152236,
+          1052939,
+          977938,
+          1570402,
+          1632739,
+          959263,
+          960696,
+          1107923,
+          987095,
+          997776,
+          956778
+        ],
+        "four": [
+          895703,
+          1055544,
+          901274,
+          923946,
+          1045394,
+          945587,
+          936830,
+          942512,
+          966386,
+          1503916,
+          1019646,
+          1522872
+        ]
+      },
+      "speedup": 1.07256483224397
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "tensor": "blk.20.attn_v_b.weight",
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "14673a2a45e4a606731d54b5b13dd69d85438566933b8584b649702f2000eba2",
+      "output_sha256": "447aeb9c34554164581cd57d7ba19850a3f477ca264f4ad6dddea6991583ffe9",
+      "samples_ns": {
+        "pair": [
+          915330,
+          762373,
+          871447,
+          841371,
+          1009066,
+          900323,
+          904079,
+          937873,
+          936770,
+          955175,
+          931721,
+          927783
+        ],
+        "four": [
+          854506,
+          754818,
+          744249,
+          765449,
+          802067,
+          812577,
+          896555,
+          854246,
+          859255,
+          970243,
+          871518,
+          853615
+        ]
+      },
+      "speedup": 1.0791937985585478
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "tensor": "blk.41.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "88a27941e349d5bf03afc762f9b0a107dafb8e269786ef7c3f7dad53336c2f28",
+      "output_sha256": "1144e8af1d4ec6911633a98c1ca4b5a26e8e689d9cea61c865b0aeb659020564",
+      "samples_ns": {
+        "pair": [
+          756752,
+          691009,
+          690808,
+          662285,
+          638340,
+          640824,
+          639442,
+          614184,
+          613333,
+          632840,
+          595088,
+          589458
+        ],
+        "four": [
+          700166,
+          687502,
+          707410,
+          651555,
+          612942,
+          624404,
+          635694,
+          604817,
+          740612,
+          582866,
+          583687,
+          626367
+        ]
+      },
+      "speedup": 1.0124566086742242
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "tensor": "blk.41.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "01475b2c73276c869927946686c82e412b3b85fb107446c57fdb43a86b578e84",
+      "output_sha256": "d526614916e68ff51895c282952d0b3be718095d0b326c4c1b8c3809dd3e825b",
+      "samples_ns": {
+        "pair": [
+          531318,
+          438625,
+          443163,
+          452901,
+          455546,
+          541428,
+          466346,
+          509457,
+          472318,
+          476766,
+          475945,
+          481064
+        ],
+        "four": [
+          402005,
+          404330,
+          411843,
+          415461,
+          425129,
+          427183,
+          427634,
+          430078,
+          435819,
+          438584,
+          440909,
+          439095
+        ]
+      },
+      "speedup": 1.1093169649176373
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "tensor": "blk.1.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "47a06a905b2594278b9415ac0e5757f2a658f348bd8de55164d9e9d4d0645d7c",
+      "output_sha256": "b3da3e58996e45169a6b10bf8e4a247f46b3799ecafcd69b1c09d96ed89c776b",
+      "samples_ns": {
+        "pair": [
+          552708,
+          538723,
+          540476,
+          541227,
+          593476,
+          721466,
+          545866,
+          548030,
+          561355,
+          595409,
+          563108,
+          560033
+        ],
+        "four": [
+          527632,
+          601300,
+          533863,
+          516521,
+          530728,
+          530117,
+          534113,
+          716006,
+          668577,
+          570974,
+          540867,
+          547299
+        ]
+      },
+      "speedup": 1.035127165156561
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "tensor": "blk.1.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "009e7b19e57d5e3a70f94caf3f14d6a668a5f53725364c0ddb9ee5c4769fd786",
+      "output_sha256": "cb655bd2ad8bc9531b6d35cf57ba5c8d0bece08f0df212ce1c8f047077aac1d2",
+      "samples_ns": {
+        "pair": [
+          514748,
+          553360,
+          505971,
+          448112,
+          509117,
+          426191,
+          463662,
+          458602,
+          468951,
+          617481,
+          492265,
+          488318
+        ],
+        "four": [
+          385063,
+          388731,
+          409310,
+          405462,
+          373672,
+          436731,
+          418837,
+          594978,
+          431311,
+          448052,
+          451268,
+          456608
+        ]
+      },
+      "speedup": 1.1534262269628348
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "tensor": "blk.20.attn_k_b.weight",
+      "shape": [
+        32,
+        64,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "485eec4fd6d47bf67047e882f0692ed88c9854664019feb1352f03c049c42545",
+      "output_sha256": "c7af22ffafa29424be27e1e5d10d36e4a4315a591824fadd28313b496c685d5f",
+      "samples_ns": {
+        "pair": [
+          1393428,
+          1393008,
+          1223549,
+          1175870,
+          1943653,
+          1189164,
+          1858273,
+          1060042,
+          1100979,
+          1083115,
+          1083146,
+          1083086
+        ],
+        "four": [
+          1290125,
+          1936469,
+          1195867,
+          1157816,
+          1072505,
+          1068828,
+          1837123,
+          1014266,
+          1246974,
+          1053580,
+          1057037,
+          1053360
+        ]
+      },
+      "speedup": 1.0604007225865695
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "tensor": "blk.20.attn_v_b.weight",
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "e4e3a180165d650a1ad7617cc8ba64e5a05ede879f5ce5471838d57c62891ddc",
+      "output_sha256": "0a8421b0b6199da040d1ffeb2ae7dd5ff1e6c596c24ba1ca0d3ee72302642a9d",
+      "samples_ns": {
+        "pair": [
+          754117,
+          809060,
+          867861,
+          854136,
+          1038251,
+          891415,
+          949945,
+          921703,
+          921362,
+          953071,
+          1037950,
+          895893
+        ],
+        "four": [
+          692461,
+          714964,
+          763064,
+          916292,
+          802357,
+          809592,
+          800163,
+          867159,
+          972418,
+          825993,
+          810032,
+          847503
+        ]
+      },
+      "speedup": 1.122022765777736
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "tensor": "blk.41.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "29189fa01234d454d4486db7d63b92a163a85c1b649ab76eb14e69d986ff5ae9",
+      "output_sha256": "dd93b9182fc2d3379787fb0e30c27897af6bf500cb43defd0ec4b0249daa5953",
+      "samples_ns": {
+        "pair": [
+          746633,
+          604015,
+          592313,
+          574240,
+          572526,
+          691309,
+          592794,
+          600479,
+          572215,
+          618242,
+          573949,
+          571123
+        ],
+        "four": [
+          627128,
+          686530,
+          571144,
+          591111,
+          547959,
+          551696,
+          634492,
+          557428,
+          624043,
+          539534,
+          566795,
+          624213
+        ]
+      },
+      "speedup": 1.019661778181208
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "tensor": "blk.41.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "4065803dadf328e6661d6754a167a19f2992f2c55807c7ea4b9a9657ef41b66f",
+      "output_sha256": "ab7257589db6975259c8bf9190f8eda80f15c95b3be81822c80bb1e0c3db2202",
+      "samples_ns": {
+        "pair": [
+          512113,
+          556276,
+          418627,
+          434947,
+          537951,
+          450276,
+          581964,
+          475945,
+          526429,
+          486545,
+          508055,
+          626037
+        ],
+        "four": [
+          391115,
+          393971,
+          391195,
+          580060,
+          407156,
+          453853,
+          423245,
+          434938,
+          448864,
+          449535,
+          455115,
+          455376
+        ]
+      },
+      "speedup": 1.1542947402246204
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "tensor": "blk.1.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "e321c4eb821cafbe485845fd9661cfcdf70515905bd750518f11f77251a07429",
+      "output_sha256": "c7540668b1afc723a7ebfa0bec5d6371dabd292f2793571fe5579a3b853d1cf8",
+      "samples_ns": {
+        "pair": [
+          627339,
+          603294,
+          608654,
+          646625,
+          710936,
+          717949,
+          616629,
+          643239,
+          642988,
+          623983,
+          629413,
+          613303
+        ],
+        "four": [
+          586262,
+          574610,
+          637729,
+          784745,
+          618482,
+          631537,
+          684196,
+          624263,
+          593606,
+          608713,
+          845930,
+          842102
+        ]
+      },
+      "speedup": 1.0007580824972129
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "tensor": "blk.1.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "a8ea3c15ce65e1656311027b2e7d47142e5b07087ff8b6d39f89ab1912a5374b",
+      "output_sha256": "6abaecbf0c6501bcd9ed91e25750174c2432c180a4075b5f0e8208a8e09ab516",
+      "samples_ns": {
+        "pair": [
+          453412,
+          462218,
+          459664,
+          587555,
+          488167,
+          537019,
+          471557,
+          461448,
+          450387,
+          484911,
+          449174,
+          445939
+        ],
+        "four": [
+          421041,
+          421332,
+          537440,
+          424538,
+          559502,
+          450216,
+          434787,
+          431010,
+          419679,
+          520278,
+          412596,
+          412165
+        ]
+      },
+      "speedup": 1.0796191446885506
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "tensor": "blk.20.attn_k_b.weight",
+      "shape": [
+        32,
+        64,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "3717010b4ca67fe7d676a0b8e43bc44c86af00d2df5b41c40da42dc992fdf0a6",
+      "output_sha256": "f0093bd690e1fa68a0f74bf9a109bb0106b5ec2df5073abd7420c3550a2020fa",
+      "samples_ns": {
+        "pair": [
+          1204033,
+          1848073,
+          1095489,
+          1181440,
+          1845388,
+          1000410,
+          1037941,
+          1776008,
+          1785696,
+          979961,
+          1802337,
+          1023073
+        ],
+        "four": [
+          1139001,
+          1143398,
+          1057848,
+          1045565,
+          1794392,
+          1790585,
+          1071914,
+          1776068,
+          935248,
+          941780,
+          941409,
+          920750
+        ]
+      },
+      "speedup": 1.1200655284487187
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "tensor": "blk.20.attn_v_b.weight",
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "aa7bed503dc6a66fc2e794938e8740a9c1f5963c080d7f7f2326214bedde76e1",
+      "output_sha256": "1e1aeae8bc16ac86e7db194f2bd8d64e5063f88e901e1554be841d2929f20a5b",
+      "samples_ns": {
+        "pair": [
+          1139792,
+          721927,
+          747926,
+          777962,
+          792990,
+          809000,
+          793050,
+          790847,
+          836212,
+          858363,
+          800194,
+          880695
+        ],
+        "four": [
+          682873,
+          832645,
+          699084,
+          750500,
+          847523,
+          707469,
+          697070,
+          716497,
+          691880,
+          712770,
+          859715,
+          762012
+        ]
+      },
+      "speedup": 1.1147280389178509
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "tensor": "blk.41.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "be654d5e36af3e321a25b64dfca6277f70de08993e5d81ddc3b446f8ef638233",
+      "output_sha256": "805942441074c551227f7f53032863a3f1179ae2a5e65c30add9d64b1d7606f0",
+      "samples_ns": {
+        "pair": [
+          672534,
+          664669,
+          709133,
+          639191,
+          665651,
+          651695,
+          716136,
+          665992,
+          632038,
+          706527,
+          620687,
+          616038
+        ],
+        "four": [
+          643159,
+          645633,
+          632839,
+          617089,
+          633160,
+          638169,
+          625736,
+          629433,
+          610648,
+          658518,
+          596421,
+          599937
+        ]
+      },
+      "speedup": 1.0539091416113167
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "tensor": "blk.41.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "5e624cd776f215fc92d3ddb44e100ba2d6bdaa571401b676fa6f0dab72b7f2ae",
+      "output_sha256": "886d098f59196a968fcbe406e610ac8cfe72e164ae03ac235030f287c363df90",
+      "samples_ns": {
+        "pair": [
+          383180,
+          528273,
+          451339,
+          422554,
+          422434,
+          439126,
+          469944,
+          445297,
+          445067,
+          457841,
+          498917,
+          469823
+        ],
+        "four": [
+          386006,
+          353705,
+          389703,
+          390474,
+          438344,
+          389162,
+          421572,
+          399039,
+          404600,
+          414369,
+          421562,
+          541097
+        ]
+      },
+      "speedup": 1.1157198692447727
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "tensor": "blk.1.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "3404cb5bcd1087a6dfaadbb7b95b8ab9fbafb31cce7fe732067b32adff48e628",
+      "output_sha256": "7d3ba11aff2977705e0ce9d0bb40a2404547761caf1b7c3dafda7100a0272070",
+      "samples_ns": {
+        "pair": [
+          553811,
+          552478,
+          544874,
+          550495,
+          546116,
+          552999,
+          552498,
+          562938,
+          573127,
+          565763,
+          604206,
+          570893
+        ],
+        "four": [
+          530096,
+          532952,
+          533343,
+          603434,
+          540616,
+          542339,
+          547990,
+          641245,
+          555634,
+          579649,
+          557438,
+          613073
+        ]
+      },
+      "speedup": 1.0028868527686965
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "tensor": "blk.1.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "70553f5bf11d41179dc09db16bf7c1dad13194864c83a04ea56c2035f7e8fdc7",
+      "output_sha256": "9993b3a65ff7da04e89fb83ff34a2377e49cd1b1a0dd5e1f64ec216fbc5626d4",
+      "samples_ns": {
+        "pair": [
+          442532,
+          438364,
+          557327,
+          450467,
+          448853,
+          449074,
+          462769,
+          448793,
+          425460,
+          476365,
+          482557,
+          584789
+        ],
+        "four": [
+          396936,
+          399000,
+          407917,
+          408789,
+          539684,
+          423746,
+          582054,
+          510049,
+          399060,
+          574780,
+          443273,
+          443353
+        ]
+      },
+      "speedup": 1.0375101353026865
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "tensor": "blk.20.attn_k_b.weight",
+      "shape": [
+        32,
+        64,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "129b64b3f6982bbeb865962a07abd916053253e47067d715512cc1e9fdf2fffd",
+      "output_sha256": "d20c0fc21dde13cd04b4dd224860b27a9bdcd251135c7cbc3a98a80bba5236d2",
+      "samples_ns": {
+        "pair": [
+          1036087,
+          1695506,
+          1457019,
+          1684957,
+          940407,
+          1399510,
+          989660,
+          1297659,
+          960696,
+          978449,
+          1467718,
+          980823
+        ],
+        "four": [
+          998126,
+          1789693,
+          1016741,
+          930719,
+          906925,
+          918987,
+          915060,
+          1224732,
+          944755,
+          944535,
+          973499,
+          944835
+        ]
+      },
+      "speedup": 1.235054165189274
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "tensor": "blk.20.attn_v_b.weight",
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "f7b60f0ad84483646c24ccf4ff9a86382160d8906271c49bcf5f5ff11e117c8b",
+      "output_sha256": "90c808af7a509c1056402b12038fdc90e021d97e81a89170d3b6230394a6ed73",
+      "samples_ns": {
+        "pair": [
+          863603,
+          788282,
+          809361,
+          934416,
+          864445,
+          891095,
+          932302,
+          926862,
+          928756,
+          925620,
+          988618,
+          952169
+        ],
+        "four": [
+          664919,
+          690448,
+          714984,
+          754437,
+          793351,
+          877880,
+          834498,
+          838145,
+          934115,
+          842803,
+          862702,
+          835430
+        ]
+      },
+      "speedup": 1.1093184855874025
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "tensor": "blk.41.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "7612e1cf1bd7fcfdcd9f2d525eca7cb2e1502197176aa4c1277c57779ec6179f",
+      "output_sha256": "35b37a0d8dbaec7dd56b759de5afdf333d2d492d4bda02d91a64d4bb65123449",
+      "samples_ns": {
+        "pair": [
+          698533,
+          676952,
+          668096,
+          642447,
+          644070,
+          621528,
+          598364,
+          595910,
+          599216,
+          596441,
+          587113,
+          697761
+        ],
+        "four": [
+          657716,
+          792951,
+          752173,
+          635014,
+          623582,
+          609696,
+          558439,
+          574009,
+          592493,
+          726035,
+          573027,
+          534565
+        ]
+      },
+      "speedup": 1.024890576171796
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "tensor": "blk.41.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "b13469e843b83b9bd91492303f579e0f992285e63d164064fda64c3ef4cf40db",
+      "output_sha256": "864f585dbfedd2b92877767e6c348d6b8749271b5f4c50434673c3625dbabe65",
+      "samples_ns": {
+        "pair": [
+          548290,
+          421322,
+          444135,
+          462169,
+          463440,
+          473349,
+          471726,
+          481324,
+          481906,
+          490561,
+          597634,
+          495061
+        ],
+        "four": [
+          405582,
+          388069,
+          481525,
+          402928,
+          467979,
+          439266,
+          441880,
+          436580,
+          442402,
+          452992,
+          450106,
+          451949
+        ]
+      },
+      "speedup": 1.0796024345174955
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "tensor": "blk.1.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "0350749197e9ab7c57a6f7b86a253c3ae487b6f54f5809d33e9f536d78c08bf4",
+      "output_sha256": "2d62372c5698b200dc128160d4846d1bf0f043c9902c601b83aab33cbe7b1dff",
+      "samples_ns": {
+        "pair": [
+          589628,
+          579088,
+          585210,
+          578477,
+          670360,
+          578377,
+          580621,
+          607251,
+          673756,
+          579008,
+          586523,
+          659058
+        ],
+        "four": [
+          703672,
+          570051,
+          559892,
+          543611,
+          559792,
+          556336,
+          559561,
+          558069,
+          531619,
+          596010,
+          575100,
+          562757
+        ]
+      },
+      "speedup": 1.0464854369625716
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "tensor": "blk.1.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "7336f2e753c22769f1a71366e179cc07c7f85bb9d221a578bd021dca8e170973",
+      "output_sha256": "c330a1fd0c78e0470ac3f2a8915f15c8d30ac40b258d5a8dd87dd6fa4d716c7f",
+      "samples_ns": {
+        "pair": [
+          611770,
+          537210,
+          539224,
+          447120,
+          550565,
+          461297,
+          538081,
+          470143,
+          474372,
+          485482,
+          489891,
+          495702
+        ],
+        "four": [
+          411914,
+          421552,
+          407175,
+          412475,
+          421292,
+          424678,
+          432904,
+          436110,
+          443894,
+          448222,
+          523494,
+          454394
+        ]
+      },
+      "speedup": 1.149269690828399
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "tensor": "blk.20.attn_k_b.weight",
+      "shape": [
+        32,
+        64,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "66c6ab39f2cbbbc405d8fb69d33a469c8dd61a09412bff84da8d083681d3bfbe",
+      "output_sha256": "d553a8281d7343a3a176dfd28632a6cc6158cb8d8b3ef2aa0bf7a91a08484500",
+      "samples_ns": {
+        "pair": [
+          1976705,
+          986294,
+          1155331,
+          1878410,
+          1266240,
+          947891,
+          1876848,
+          1061666,
+          1632699,
+          952571,
+          967188,
+          989570
+        ],
+        "four": [
+          1113061,
+          965474,
+          1759867,
+          1050895,
+          917324,
+          1080420,
+          925679,
+          958141,
+          914810,
+          910631,
+          944896,
+          945727
+        ]
+      },
+      "speedup": 1.1644699107291052
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "tensor": "blk.20.attn_v_b.weight",
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "92b665d41179224094fcd9742c9b5c5ef01e139a93f0dd738e222b94c837586a",
+      "output_sha256": "e1acbf7b7b00b13aee3a17c585695fb4a1dd846ef4492a4c7fe8cd174ffa6b09",
+      "samples_ns": {
+        "pair": [
+          764127,
+          914669,
+          804963,
+          899781,
+          913627,
+          986594,
+          1088566,
+          979782,
+          958521,
+          950457,
+          951568,
+          931530
+        ],
+        "four": [
+          734611,
+          727518,
+          845929,
+          801687,
+          964542,
+          817616,
+          867701,
+          954975,
+          884392,
+          874404,
+          1009477,
+          857612
+        ]
+      },
+      "speedup": 1.0908090300136846
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "tensor": "blk.41.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "8f100e9be297572d93f0edf658d9afc28c4d6a95e52b8c12ec8bc8718653d409",
+      "output_sha256": "793712e8e99e046ea1f5f8f2940a706bc2bd105172afccbc70fdd41677fc14ba",
+      "samples_ns": {
+        "pair": [
+          641485,
+          619775,
+          610537,
+          590189,
+          621317,
+          576163,
+          691069,
+          573788,
+          572235,
+          614986,
+          540396,
+          650152
+        ],
+        "four": [
+          725363,
+          627549,
+          611389,
+          615507,
+          575131,
+          565522,
+          558960,
+          556456,
+          652837,
+          551617,
+          547810,
+          571194
+        ]
+      },
+      "speedup": 1.069088609251303
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "tensor": "blk.41.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "8e3c7135f242a59bc77c95a0ce4f630c00d5933861c637387a7ffcc9eb6b1679",
+      "output_sha256": "77195ec62818a0e67f0a500aee06b3e3ed1e17b2ab7aee88f9371a5c1cf78e88",
+      "samples_ns": {
+        "pair": [
+          597453,
+          519476,
+          420851,
+          410562,
+          398950,
+          434116,
+          550324,
+          461998,
+          485403,
+          488408,
+          510409,
+          493358
+        ],
+        "four": [
+          367801,
+          389261,
+          471015,
+          408898,
+          363853,
+          376257,
+          441139,
+          444705,
+          424437,
+          440598,
+          513364,
+          470755
+        ]
+      },
+      "speedup": 1.125747513106406
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "tensor": "blk.1.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "7a8381100ae931019f0adbacc3a551b5eb62f210983822339e5ff9a49c48f34b",
+      "output_sha256": "a7b31b07606a98efadf3bf791640eac122a02de50540a2d1f5f3fb3d886d1253",
+      "samples_ns": {
+        "pair": [
+          637969,
+          672083,
+          667365,
+          697080,
+          717649,
+          700145,
+          779165,
+          704574,
+          764727,
+          679988,
+          702720,
+          659800
+        ],
+        "four": [
+          633200,
+          628671,
+          655312,
+          669579,
+          676562,
+          679207,
+          726105,
+          674678,
+          709524,
+          658247,
+          650452,
+          637368
+        ]
+      },
+      "speedup": 1.052265131124108
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "tensor": "blk.1.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "31eb17dd31f6443cdd7e6948dd71d4f6df4963830b0abdd4dfd966a86698a654",
+      "output_sha256": "138eed58ea25d7357703e56b0a20b4b3bb584491e4cbc29dd784ccf03e0f38cb",
+      "samples_ns": {
+        "pair": [
+          480002,
+          486955,
+          570372,
+          569611,
+          480933,
+          460175,
+          450898,
+          445137,
+          483468,
+          441269,
+          442993,
+          440508
+        ],
+        "four": [
+          448002,
+          448533,
+          634052,
+          450126,
+          453012,
+          419649,
+          409820,
+          408648,
+          526218,
+          447121,
+          407907,
+          405242
+        ]
+      },
+      "speedup": 1.0503327475665356
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "tensor": "blk.20.attn_k_b.weight",
+      "shape": [
+        32,
+        64,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "53ad7ea58dab4bd398279f5a8b21136e6eb655dd39c5047e8ed713be6e225ac6",
+      "output_sha256": "5a0d24318bbe6752378724f7122d11f58930392e989ffbfe0e2000e634e557a9",
+      "samples_ns": {
+        "pair": [
+          1368882,
+          1287339,
+          1261821,
+          1191920,
+          1184927,
+          1138359,
+          1880244,
+          1050995,
+          1053800,
+          1020508,
+          1027070,
+          1038251
+        ],
+        "four": [
+          1295194,
+          1255219,
+          1333646,
+          1161052,
+          1133891,
+          1114414,
+          1808088,
+          1013735,
+          1142758,
+          1844356,
+          1010919,
+          1119885
+        ]
+      },
+      "speedup": 1.0084538221467916
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "tensor": "blk.20.attn_v_b.weight",
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "9f7d301428d94613484b511902cba7e7a27b80de6a935e3e79172cf76740b021",
+      "output_sha256": "3db41d4c96da4c5b982e4daca4aba9ebb17049c9c5cd18159f2ad23fba9bd90d",
+      "samples_ns": {
+        "pair": [
+          845870,
+          737797,
+          757142,
+          751313,
+          820532,
+          761291,
+          751953,
+          775858,
+          786338,
+          842534,
+          840670,
+          880605
+        ],
+        "four": [
+          746873,
+          674849,
+          726776,
+          665521,
+          737035,
+          697440,
+          693663,
+          715164,
+          724762,
+          758907,
+          791748,
+          791928
+        ]
+      },
+      "speedup": 1.0762350003926868
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "tensor": "blk.41.attn_k_b.weight",
+      "shape": [
+        32,
+        32,
+        192
+      ],
+      "n": 512,
+      "operand_sha256": "515c37d0a4dd703f24d8b400933a3988756cba10f1a8e37e40e4809ce2112375",
+      "output_sha256": "c1bfaf367e6e0f890f451b0ae6fb196594a81c12dd24646a2c7f5a11bf5d660d",
+      "samples_ns": {
+        "pair": [
+          668426,
+          666463,
+          687432,
+          676562,
+          680839,
+          709814,
+          820132,
+          696309,
+          695006,
+          829539,
+          723509,
+          714393
+        ],
+        "four": [
+          651695,
+          739550,
+          633230,
+          633200,
+          823708,
+          685579,
+          671663,
+          666462,
+          665401,
+          676331,
+          690879,
+          653889
+        ]
+      },
+      "speedup": 1.0397496496964036
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "tensor": "blk.41.attn_v_b.weight",
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "n": 256,
+      "operand_sha256": "9b5c114ce0f1260730c18d377a07c72ddb64198d96e32b1fbc3fbb2904dfea3a",
+      "output_sha256": "a4841a3090098b0c5ae70f255a2ef372647f0384cf69e15272a4e7c43f97cfe0",
+      "samples_ns": {
+        "pair": [
+          511591,
+          529305,
+          500100,
+          607282,
+          484060,
+          452440,
+          472689,
+          471206,
+          484671,
+          474662,
+          622871,
+          492075
+        ],
+        "four": [
+          485222,
+          461628,
+          451699,
+          451458,
+          419458,
+          422334,
+          422604,
+          517252,
+          430299,
+          430769,
+          440248,
+          547168
+        ]
+      },
+      "speedup": 1.0953677557401207
+    }
+  ]
+}

@@ -1,0 +1,182 @@
+{
+  "checks": {
+    "dense": true,
+    "dense_wrong_budget_k0": true,
+    "moe": true,
+    "moe_wrong_budget_k0": true
+  },
+  "kind": "qwen36_dual_model_mtp_cross_audit",
+  "models": {
+    "dense": {
+      "automatic_artifact": "benchmarks/results/2026-08-27-w7900-27b-dense-mtp2-automatic.json",
+      "sha256": "a7cbd3ecc0e3f9b333edee61ae66bc87ed713c5d49587a8355814722ed329e0f"
+    },
+    "moe": {
+      "automatic_artifact": "benchmarks/results/2026-08-27-w7900-35b-moe-mtp2-automatic.json",
+      "sha256": "0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b"
+    }
+  },
+  "performance_claim": false,
+  "rows": {
+    "dense": {
+      "automatic": {
+        "path": "gguf_specdec2_mtp2",
+        "spec": {
+          "acceptance_rate": 0.8,
+          "accepted_draft_tokens": 16,
+          "decision_reason": "qualified_automatic_dense_c1_k3_d24",
+          "draft_cycles": 7,
+          "draft_tokens": 20,
+          "effective_route": "speculative_mtp",
+          "rejected_draft_tokens": 4,
+          "requested_route": "speculative_mtp_auto",
+          "thinking_controls": "prompt_hint_only",
+          "thinking_policy": "hint",
+          "used": true
+        }
+      },
+      "discovery": {
+        "backend": "hip_gfx1100",
+        "configured_max_context_tokens": 1024,
+        "execution_profile": {
+          "fell_back_to_strict": false,
+          "manifest_sha256": "38a90b990e6475b8fb2fde08aa0c67dcf85bc75fb9f22cc0899be9592a519eff",
+          "migration_default_preserved": false,
+          "requested": "production",
+          "resolved": "production",
+          "strict_manifest_sha256": "b27ee5d053ccbda64a47084430114948e25feb303d8e90976188e317f9a2012d"
+        },
+        "id": "qwen36-27b",
+        "quant": "gguf_q4_k_m",
+        "speculative_mtp": true
+      },
+      "final": {
+        "engine_service": {
+          "active_children": 0,
+          "command_queue_depth": 0,
+          "driver_thread_id": 140590922593984,
+          "last_speculative_draft_depth": null,
+          "last_speculative_route": "engine_service_verify_chain",
+          "last_speculative_work_kind": "verify_chain",
+          "sole_driver": true,
+          "speculative_routes": {
+            "engine_service_verify_chain": 1,
+            "legacy_prelaunch_fallback": 0
+          }
+        },
+        "requests": {
+          "active": 0,
+          "admitted_current": 0,
+          "admitted_total": 2,
+          "completed_buffered": 0,
+          "pending": 0,
+          "reclaimed_total": 2
+        }
+      },
+      "statuses": {
+        "automatic": 200,
+        "capabilities": 200,
+        "models": 200
+      },
+      "wrong_budget": {
+        "spec": {
+          "acceptance_rate": null,
+          "accepted_draft_tokens": 0,
+          "decision_reason": "candidate_budget_not_qualified",
+          "draft_cycles": 0,
+          "draft_tokens": 0,
+          "effective_route": "default",
+          "rejected_draft_tokens": 0,
+          "requested_route": "speculative_mtp_auto",
+          "used": false
+        },
+        "status": 200
+      }
+    },
+    "moe": {
+      "automatic": {
+        "path": "gguf_specdec2_mtp2",
+        "spec": {
+          "acceptance_rate": 0.8235294117647058,
+          "accepted_draft_tokens": 14,
+          "decision_reason": "qualified_automatic_moe_c1_k2_d24",
+          "draft_cycles": 9,
+          "draft_tokens": 17,
+          "effective_route": "speculative_mtp",
+          "rejected_draft_tokens": 3,
+          "requested_route": "speculative_mtp_auto",
+          "thinking_controls": "prompt_hint_only",
+          "thinking_policy": "hint",
+          "used": true
+        }
+      },
+      "discovery": {
+        "backend": "hip_gfx1100",
+        "configured_max_context_tokens": 1024,
+        "execution_profile": {
+          "fell_back_to_strict": false,
+          "manifest_sha256": "2b64229e062c85d08244149191f515c226c6897ecd753d86849dad9fe7c92ca9",
+          "migration_default_preserved": false,
+          "requested": "production",
+          "resolved": "production",
+          "strict_manifest_sha256": "6e1424ca788614385fb41c121266486beaff2153bdc559e2bc9d8cd04fed345a"
+        },
+        "id": "qwen36-35b",
+        "quant": "gguf_q4_k_m",
+        "speculative_mtp": true
+      },
+      "final": {
+        "engine_service": {
+          "active_children": 0,
+          "command_queue_depth": 0,
+          "driver_thread_id": 140590922593984,
+          "last_speculative_draft_depth": null,
+          "last_speculative_route": "engine_service_verify_chain",
+          "last_speculative_work_kind": "verify_chain",
+          "sole_driver": true,
+          "speculative_routes": {
+            "engine_service_verify_chain": 1,
+            "legacy_prelaunch_fallback": 0
+          }
+        },
+        "requests": {
+          "active": 0,
+          "admitted_current": 0,
+          "admitted_total": 2,
+          "completed_buffered": 0,
+          "pending": 0,
+          "reclaimed_total": 2
+        }
+      },
+      "statuses": {
+        "automatic": 200,
+        "capabilities": 200,
+        "models": 200
+      },
+      "wrong_budget": {
+        "spec": {
+          "acceptance_rate": null,
+          "accepted_draft_tokens": 0,
+          "decision_reason": "candidate_budget_not_qualified",
+          "draft_cycles": 0,
+          "draft_tokens": 0,
+          "effective_route": "default",
+          "rejected_draft_tokens": 0,
+          "requested_route": "speculative_mtp_auto",
+          "used": false
+        },
+        "status": 200
+      }
+    }
+  },
+  "schema": 1,
+  "source_commit": "7e179f46bdb454c235cd1ab40c7e9207856af8ba",
+  "static_checks": {
+    "co_residency_not_claimed": true,
+    "generation_backend_quant_profile_branches": 0,
+    "independent_sequential_servers": true,
+    "lineage_audited": true,
+    "speculative_backend_quant_profile_branches": 0
+  },
+  "status": "passed"
+}

@@ -1,0 +1,20 @@
+{
+  "id": "EXAMPLE-001",
+  "state": "unreviewed",
+  "category": "public_api_wiring",
+  "severity": null,
+  "preventability": null,
+  "introduced_commit": null,
+  "first_bad_commit": null,
+  "repair_commits": [],
+  "affected_releases": [],
+  "agent": {"model": null, "session_id": null, "attribution_evidence": null},
+  "intent": {"task_id": null, "instruction_ref": null},
+  "worklog_claims": [],
+  "code_evidence": [],
+  "result_evidence": [],
+  "impact": {"user_visible": null, "gpu_hours": null, "input_tokens": null, "cached_tokens": null, "output_tokens": null, "cost_usd": null, "rework_commits": null},
+  "reproducer": {"command": null, "bad_revision_result": null, "good_revision_result": null},
+  "prevention": {"kind": null, "detector": null, "bad_case_caught": null, "good_case_accepted": null},
+  "notes": "Template only; no actual finding asserted."
+}

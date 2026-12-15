@@ -1,0 +1,580 @@
+"""Hy4 device-resident glue kernels match the NumPy reference on gfx1151.
+
+Each test drives one kernel from ``hipengine.kernels.hip_gfx1151.hy4_glue`` with
+random FP32 inputs and compares against the reference expressions in
+``hipengine/kernels/cpu_reference/hy4.py`` and ``runtime/hy4_runner.py``.
+Block reductions reorder FP32 sums, so reductions use tolerances; per-element
+expressions are compared bitwise where the reference order is reproduced.
+"""
+
+import ctypes
+
+import numpy as np
+import pytest
+
+from tests._rocm_guard import hip_runtime_available
+
+pytestmark = pytest.mark.skipif(not hip_runtime_available(), reason="HIP runtime unavailable")
+
+
+def _upload(array, runtime):
+    array = np.ascontiguousarray(array)
+    ptr = runtime.malloc(array.nbytes)
+    runtime.memcpy(ptr, array.ctypes.data, array.nbytes, 1)
+    return ptr, array
+
+
+def _download(ptr, shape, dtype, runtime):
+    out = np.empty(shape, dtype=dtype)
+    runtime.memcpy(out.ctypes.data, ptr, out.nbytes, 2)
+    return out
+
+
+def _release(runtime, *ptrs):
+    for ptr in ptrs:
+        runtime.free(ptr)
+
+
+def _rng():
+    return np.random.default_rng(20261124)
+
+
+# ---------------------------------------------------------------- rms rows
+
+@pytest.mark.parametrize("width,stride", [(3072, 3072), (512, 576), (768, 768), (1024, 1024)])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_rms_rows_matches_reference(width, stride, weighted):
+    from hipengine.kernels.cpu_reference.hy4 import rms
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_rms_rows
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    rows = 7
+    x = rng.standard_normal((rows, stride), dtype=np.float32) * 3
+    weight = rng.uniform(.5, 1.5, width).astype(np.float32) if weighted else None
+    x_ptr, _ = _upload(x, runtime)
+    w_ptr = _upload(weight, runtime)[0] if weighted else 0
+    hy4_rms_rows(x_ptr, stride, w_ptr, x_ptr, stride, rows, width, 1e-5, runtime=runtime)
+    actual = _download(x_ptr, x.shape, np.float32, runtime)
+    expected = x.copy()
+    for r in range(rows):
+        expected[r, :width] = rms(x[r, :width], 1e-5, weight if weighted else 1.0)
+    # A per-group weight (Engram's [heads, width] lookup norm) cycles with the row index.
+    grouped = rng.uniform(.5, 1.5, (3, width)).astype(np.float32)
+    grouped_ptr, _ = _upload(grouped, runtime)
+    runtime.memcpy(x_ptr, x.ctypes.data, x.nbytes, 1)
+    hy4_rms_rows(x_ptr, stride, grouped_ptr, x_ptr, stride, rows, width, 1e-5, weight_rows=3, runtime=runtime)
+    grouped_actual = _download(x_ptr, x.shape, np.float32, runtime)
+    for r in range(rows):
+        np.testing.assert_allclose(grouped_actual[r, :width], rms(x[r, :width], 1e-5, grouped[r % 3]),
+                                   rtol=2e-5, atol=1e-5)
+    _release(runtime, grouped_ptr)
+    np.testing.assert_allclose(actual[:, :width], expected[:, :width], rtol=2e-5, atol=1e-5)
+    np.testing.assert_array_equal(actual[:, width:], x[:, width:])
+    _release(runtime, x_ptr, w_ptr)
+
+
+# ---------------------------------------------------------------- hc mix
+
+# ------------------------------------------------------- residual rms add
+
+def test_rms_residual_add_matches_reference():
+    from hipengine.kernels.cpu_reference.hy4 import rms
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_rms_residual
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    hidden, hc, tokens = 3072, 4, 6
+    x = rng.standard_normal((tokens, hc, hidden), dtype=np.float32)
+    out = rng.standard_normal((tokens, hidden), dtype=np.float32)
+    post = rng.uniform(-1, 3, (tokens, hc)).astype(np.float32)
+    norm = rng.uniform(.5, 1.5, hidden).astype(np.float32)
+    x_ptr, _ = _upload(x, runtime)
+    out_ptr, _ = _upload(out, runtime)
+    post_ptr, _ = _upload(post, runtime)
+    norm_ptr, _ = _upload(norm, runtime)
+    hy4_rms_residual(x_ptr, out_ptr, post_ptr, norm_ptr, tokens, hidden, hc, 1e-5, runtime=runtime)
+    actual = _download(x_ptr, x.shape, np.float32, runtime)
+    expected = x + rms(out, 1e-5, norm)[:, None, :] * post[..., None]
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+    _release(runtime, x_ptr, out_ptr, post_ptr, norm_ptr)
+
+
+# ------------------------------------------------------------------- rope
+
+def _tables(base, rope, count):
+    angles = np.power(base, -np.arange(0, rope, 2, dtype=np.float64) / rope)
+    angle = np.arange(count, dtype=np.float64)[:, None] * angles[None, :]
+    return np.cos(angle).astype(np.float32), np.sin(angle).astype(np.float32)
+
+
+def test_build_query_and_write_keys_match_reference():
+    from hipengine.kernels.cpu_reference.hy4 import rope
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_build_query, hy4_write_keys
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    # The projected nope part (kv_rank wide) need not match q's nope part (qk - rope wide).
+    tokens, heads, qk, rope_width, kv_rank, head_dim, cache_rows, pos0 = 9, 8, 256, 64, 384, 448, 16, 21
+    base = 10000.
+    nope = rng.standard_normal((tokens, heads, kv_rank), dtype=np.float32)
+    q = rng.standard_normal((tokens, heads, qk), dtype=np.float32)
+    kv = rng.standard_normal((tokens, head_dim), dtype=np.float32)
+    kv_ptr, _ = _upload(kv, runtime)
+    cos, sin = _tables(base, rope_width, pos0 + tokens + 8)
+    cos_ptr, _ = _upload(cos, runtime)
+    sin_ptr, _ = _upload(sin, runtime)
+    nope_ptr, _ = _upload(nope, runtime)
+    q_ptr, _ = _upload(q, runtime)
+    query = np.full((tokens, heads, kv_rank + rope_width), np.nan, np.float32)
+    query_ptr, _ = _upload(query, runtime)
+    hy4_build_query(nope_ptr, q_ptr, cos_ptr, sin_ptr, query_ptr, tokens, heads, qk, rope_width, kv_rank, pos0,
+                    runtime=runtime)
+    actual_query = _download(query_ptr, query.shape, np.float32, runtime)
+    positions = np.arange(pos0, pos0 + tokens)
+    expected_query = np.concatenate((nope, rope(q[..., -rope_width:], positions[:, None], base)), axis=-1)
+    np.testing.assert_array_equal(actual_query.view("u4"), expected_query.view("u4"))
+
+    # Keys: latent prefix plus rotated tail, written into ring rows pos % cache_rows.
+    keys = np.zeros((cache_rows, head_dim), np.float32)
+    keys_ptr, _ = _upload(keys, runtime)
+    hy4_write_keys(kv_ptr, head_dim, kv_ptr + kv_rank * 4, head_dim, keys_ptr, head_dim, cache_rows, kv_rank,
+                   rope_width, pos0, cos_ptr, sin_ptr, tokens, runtime=runtime)
+    actual_keys = _download(keys_ptr, keys.shape, np.float32, runtime)
+    expected_keys = keys.copy()
+    for t, pos in enumerate(positions):
+        row = expected_keys[pos % cache_rows]
+        row[:kv_rank] = kv[t, :kv_rank]
+        row[kv_rank:] = rope(kv[t, kv_rank:], pos, base)
+    np.testing.assert_array_equal(actual_keys.view("u4"), expected_keys.view("u4"))
+    _release(runtime, cos_ptr, sin_ptr, nope_ptr, q_ptr, query_ptr, kv_ptr, keys_ptr)
+
+
+# ----------------------------------------------------------------- swiglu
+
+@pytest.mark.parametrize("clamp", [False, True])
+def test_swiglu_matches_reference(clamp):
+    from hipengine.kernels.cpu_reference.hy4 import sigmoid
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_swiglu
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    shape = (37, 1536)
+    gate = (rng.standard_normal(shape) * 6).astype(np.float32)
+    up = (rng.standard_normal(shape) * 6).astype(np.float32)
+    gate[0, :6] = [-120., -7., -0., 0., 7., 120.]
+    limit = 10.
+    gate_ptr, _ = _upload(gate, runtime)
+    up_ptr, _ = _upload(up, runtime)
+    out_ptr = runtime.malloc(gate.nbytes)
+    hy4_swiglu(gate_ptr, up_ptr, out_ptr, gate.size, limit if clamp else 0., runtime=runtime)
+    actual = _download(out_ptr, shape, np.float32, runtime)
+    g = np.minimum(gate, limit) if clamp else gate
+    u = np.clip(up, -limit, limit) if clamp else up
+    expected = g * sigmoid(g) * u
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6)
+    assert np.isfinite(actual).all()
+    _release(runtime, gate_ptr, up_ptr, out_ptr)
+
+
+# ------------------------------------------------------------------ router
+
+@pytest.mark.parametrize("rows,k", [(1, 16), (3, 16), (32, 16), (2, 8), (5, 16)])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_router_topk_matches_scalar_reference(rows, k, with_bias):
+    from hipengine.kernels.cpu_reference.hy4 import select_experts
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_router_topk
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    experts = 512
+    logits = rng.standard_normal((rows, experts), dtype=np.float32) * 2
+    logits[0, :40] = 3.          # exact ties across the cutoff: lowest index wins
+    logits[-1] = -120.           # every weight floors the normalization
+    bias = (rng.uniform(-.2, .2, experts)).astype(np.float32) if with_bias else None
+    expected_ids, expected_weights = map(
+        np.stack, zip(*(select_experts(row, bias if with_bias else 0, k, 3.125) for row in logits)))
+    logits_ptr, _ = _upload(logits, runtime)
+    bias_ptr, _ = _upload(bias, runtime) if with_bias else (0, None)
+    ids = np.empty((rows, k), np.int64)
+    weights = np.empty((rows, k), np.float32)
+    ids_ptr, _ = _upload(ids, runtime)
+    weights_ptr, _ = _upload(weights, runtime)
+    hy4_router_topk(logits_ptr, bias_ptr, ids_ptr, weights_ptr, rows, experts, k, 3.125, runtime=runtime)
+    actual_ids = _download(ids_ptr, ids.shape, np.int64, runtime)
+    actual_weights = _download(weights_ptr, weights.shape, np.float32, runtime)
+    np.testing.assert_array_equal(actual_ids, expected_ids)
+    np.testing.assert_allclose(actual_weights, expected_weights, rtol=2e-6, atol=1e-7)
+    _release(runtime, logits_ptr, bias_ptr, ids_ptr, weights_ptr)
+
+
+# ----------------------------------------------------------------- engram
+
+def test_engram_delta_matches_reference():
+    from hipengine.kernels.cpu_reference.hy4 import engram_delta
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_engram_delta
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    tokens, rows, hidden, hc = 6, 4, 3072, 4
+    x = rng.standard_normal((tokens, hc, hidden), dtype=np.float32)
+    x_copy = x.copy()
+    projection = rng.standard_normal((rows, hc + 1, hidden), dtype=np.float32)
+    kv_bias = rng.standard_normal((hc + 1, hidden)).astype(np.float32)
+    token_of_row = np.array([5, 1, 3, 0], dtype=np.int32)  # the layout gives each token at most one row
+    gate = rng.uniform(.5, 2, (hc, hidden)).astype(np.float32)
+    gamma = rng.uniform(.5, 2, hidden).astype(np.float32)
+    hc_scale = rng.standard_normal((hc, hidden)).astype(np.float32)
+    kv = projection + kv_bias[None]
+    expected = x_copy.copy()
+    for n, t in enumerate(token_of_row):
+        expected[t] += engram_delta(expected[t], kv[n], gate, gamma, hc_scale)
+    x_ptr, _ = _upload(x, runtime)
+    kv_ptr, _ = _upload(projection, runtime)
+    bias_ptr, _ = _upload(kv_bias, runtime)
+    tor_ptr, _ = _upload(token_of_row, runtime)
+    gate_ptr, _ = _upload(gate, runtime)
+    gamma_ptr, _ = _upload(gamma, runtime)
+    scale_ptr, _ = _upload(hc_scale, runtime)
+    hy4_engram_delta(x_ptr, kv_ptr, bias_ptr, tor_ptr, gate_ptr, gamma_ptr, scale_ptr, rows, hidden, hc,
+                     runtime=runtime)
+    actual = _download(x_ptr, x.shape, np.float32, runtime)
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+    untouched = [t for t in range(tokens) if t not in token_of_row]
+    np.testing.assert_array_equal(actual[untouched].view("u4"), x_copy[untouched].view("u4"))
+    _release(runtime, x_ptr, kv_ptr, bias_ptr, tor_ptr, gate_ptr, gamma_ptr, scale_ptr)
+
+
+# --------------------------------------------------------------- indexer
+
+def test_indexer_projection_and_pooling_match_reference():
+    from hipengine.kernels.cpu_reference.hy4 import pool_key, rope
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_indexer_pool, hy4_indexer_project
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    width, pool, rope_width, pos0, tokens = 128, 4, 64, 6, 13
+    base = 8000.
+    k = rng.standard_normal((tokens, width), dtype=np.float32)
+    wv = (rng.standard_normal((width, width)) * .1).astype(np.float32)
+    wg = (rng.standard_normal((width, width)) * .1).astype(np.float32)
+    values = np.einsum("ij,tj->ti", wv, k).astype(np.float32)
+    gates = np.einsum("ij,tj->ti", wg, k).astype(np.float32)
+    ape = rng.standard_normal((pool, width)).astype(np.float32)
+    norm = rng.uniform(.5, 1.5, width).astype(np.float32)
+    cos, sin = _tables(base, rope_width, 64)
+
+    # Reference: per-position slot buffer, pooled when the fourth slot fills.
+    slot_values = np.zeros((pool, width), np.float32)
+    slot_gates = np.zeros((pool, width), np.float32)
+    pools = {}
+    for j, pos in enumerate(range(pos0, pos0 + tokens)):
+        slot_values[pos % pool], slot_gates[pos % pool] = values[j], gates[j]
+        if pos % pool == pool - 1:
+            pooled = pool_key(slot_values, slot_gates, ape, norm, 1e-5)
+            pooled[-rope_width:] = rope(pooled[-rope_width:], (pos // pool) * pool, base)
+            pools[pos // pool] = pooled
+
+    k_ptr, _ = _upload(k, runtime)
+    wv_ptr, _ = _upload(wv, runtime)
+    wg_ptr, _ = _upload(wg, runtime)
+    values_dev = np.empty_like(values)
+    gates_dev = np.empty_like(gates)
+    values_ptr, _ = _upload(values_dev, runtime)
+    gates_ptr, _ = _upload(gates_dev, runtime)
+    hy4_indexer_project(k_ptr, wv_ptr, wg_ptr, values_ptr, gates_ptr, tokens, width, runtime=runtime)
+    device_values = _download(values_ptr, values.shape, np.float32, runtime)
+    np.testing.assert_allclose(device_values, values, rtol=2e-6, atol=2e-6)
+    np.testing.assert_allclose(_download(gates_ptr, gates.shape, np.float32, runtime), gates, rtol=2e-6, atol=2e-6)
+
+    slots = np.zeros((2, pool, width), np.float32)
+    pools_dev = np.full((8, width), np.nan, np.float32)
+    slots_ptr, _ = _upload(slots, runtime)
+    pools_ptr, _ = _upload(pools_dev, runtime)
+    ape_ptr, _ = _upload(ape, runtime)
+    norm_ptr, _ = _upload(norm, runtime)
+    cos_ptr, _ = _upload(cos, runtime)
+    sin_ptr, _ = _upload(sin, runtime)
+    hy4_indexer_pool(values_ptr, gates_ptr, slots_ptr, pools_ptr, ape_ptr, norm_ptr, cos_ptr, sin_ptr, tokens,
+                     width, pool, rope_width, pos0, runtime=runtime)
+    actual_slots = _download(slots_ptr, slots.shape, np.float32, runtime)
+    actual_pools = _download(pools_ptr, pools_dev.shape, np.float32, runtime)
+    # The last position of each slot in the chunk owns it.
+    for slot in range(pool):
+        owners = [j for j, pos in enumerate(range(pos0, pos0 + tokens)) if pos % pool == slot]
+        if owners:
+            np.testing.assert_array_equal(actual_slots[0, slot].view("u4"), device_values[owners[-1]].view("u4"))
+    for group, pooled in pools.items():
+        np.testing.assert_allclose(actual_pools[group], pooled, rtol=2e-5, atol=2e-6)
+    written = [g for g in range(8) if not np.isnan(actual_pools[g]).any()]
+    assert written == sorted(pools)
+    assert sorted(pools) == [1, 2, 3]  # the chunk starts inside group 1 and completes three groups
+    _release(runtime, k_ptr, wv_ptr, wg_ptr, values_ptr, gates_ptr, slots_ptr, pools_ptr, ape_ptr,
+             norm_ptr, cos_ptr, sin_ptr)
+
+
+# -------------------------------------------------------------- embedding
+
+def test_embedding_gather_matches_dequantize():
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_embed_q8_0
+    from hipengine.quant.gguf import dequantize_gguf_data
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    vocab, hidden, hc, tokens = 19, 64, 4, 5
+    raw = rng.integers(0, 256, (vocab, hidden // 32 * 34), dtype=np.uint8)
+    raw[:, ::34] = 0x00            # fp16 0x3c00 == 1.0, little-endian: scale every block by one
+    raw[:, 1::34] = 0x3c
+    table = dequantize_gguf_data(raw, 8)
+    assert table.shape == (vocab, hidden)
+    token_ids = np.array([3, 0, 18, 7, 3], dtype=np.int32)
+    x = np.full((tokens, hc, hidden), np.nan, np.float32)
+    raw_ptr, _ = _upload(raw, runtime)
+    ids_ptr, _ = _upload(token_ids, runtime)
+    x_ptr, _ = _upload(x, runtime)
+    hy4_embed_q8_0(raw_ptr, ids_ptr, x_ptr, tokens, hc, hidden, runtime=runtime)
+    actual = _download(x_ptr, x.shape, np.float32, runtime)
+    expected = np.repeat(table[token_ids][:, None, :], hc, axis=1)
+    np.testing.assert_array_equal(actual.view("u4"), expected.view("u4"))
+    _release(runtime, raw_ptr, ids_ptr, x_ptr)
+
+
+# -------------------------------------------------------------- softmax
+
+def _softmax_reference(scores, sinks, positions, window, rows, scale):
+    """Apply the reference mask/sink normalization row by row."""
+    tokens, heads, seq = scores.shape[1], scores.shape[0], scores.shape[2]
+    pos_last = int(positions[-1])
+    if window and pos_last + 1 >= rows:
+        abspos = pos_last - (pos_last - np.arange(rows)) % rows
+    else:
+        abspos = np.arange(seq)
+    out = np.empty_like(scores)
+    for h in range(heads):
+        sink = sinks[h]
+        for j, pos in enumerate(positions):
+            ok = (abspos <= pos) & ((pos - abspos < window) if window else True)
+            row = scores[h, j].copy()
+            row[~ok] = -np.inf
+            maximum = max(row[ok].max() * scale, sink)
+            p = np.where(ok, np.exp(row * scale - maximum), 0.)
+            out[h, j] = p / (p[ok].sum() + np.exp(sink - maximum))
+    return out
+
+
+@pytest.mark.parametrize("pos0,tokens,window,rows", [(0, 8, 0, 300), (100, 32, 0, 300), (0, 8, 64, 64),
+                                                     (700, 32, 64, 64), (61, 5, 64, 64)])
+def test_sink_softmax_rows_matches_reference(pos0, tokens, window, rows):
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_sink_softmax_rows
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    heads = 5
+    seq = min(pos0 + tokens, rows) if window else pos0 + tokens
+    scores = rng.standard_normal((heads, tokens, seq), dtype=np.float32)
+    sinks = rng.standard_normal(heads).astype(np.float32)
+    scale = np.float32(1 / np.sqrt(192))
+    positions = np.arange(pos0, pos0 + tokens)
+    expected = _softmax_reference(scores, sinks, positions, window, rows, scale)
+    ptr, _ = _upload(scores, runtime)
+    sinks_ptr, _ = _upload(sinks, runtime)
+    hy4_sink_softmax_rows(ptr, sinks_ptr, tokens, heads, seq, pos0, window if window else 0, rows,
+                          float(scale), runtime=runtime)
+    actual = _download(ptr, scores.shape, np.float32, runtime)
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
+    _release(runtime, ptr, sinks_ptr)
+
+
+# ---------------------------------------------------- strided attention
+
+def test_strided_batched_attention_matches_reference():
+    """The rocBLAS strided call reads token-major queries and writes token-major values."""
+    from hipengine.kernels.cpu_reference.hy4 import mla_attend
+    from hipengine.runtime.hy4_attention import strided_attention
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.rocblas import get_rocblas
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    tokens, heads, head_dim, kv_rank, seq = 9, 8, 128, 96, 150
+    query = rng.standard_normal((tokens, heads, head_dim), dtype=np.float32)
+    keys = rng.standard_normal((seq, head_dim), dtype=np.float32)
+    sinks = rng.standard_normal(heads).astype(np.float32)
+    scale = float(np.float32(1 / np.sqrt(head_dim)))
+    pos0 = seq - tokens
+    scores = np.empty((heads, tokens, seq), np.float32)
+    values = np.empty((tokens, heads, kv_rank), np.float32)
+    query_ptr, _ = _upload(query, runtime)
+    keys_ptr, _ = _upload(keys, runtime)
+    sinks_ptr, _ = _upload(sinks, runtime)
+    scores_ptr, _ = _upload(scores, runtime)
+    values_ptr, _ = _upload(values, runtime)
+    strided_attention(get_rocblas(), query_ptr, keys_ptr, scores_ptr, values_ptr, sinks_ptr,
+                      tokens, heads, head_dim, kv_rank, seq, pos0, 0, 0, scale, runtime=runtime)
+    actual = _download(values_ptr, values.shape, np.float32, runtime)
+    positions = np.arange(pos0, pos0 + tokens)
+    for j, pos in enumerate(positions):
+        active = keys[:pos + 1]
+        expected = mla_attend(query[j], active, active[:, :kv_rank], sinks, np.float32(scale))
+        np.testing.assert_allclose(actual[j], expected, rtol=3e-5, atol=3e-5)
+    _release(runtime, query_ptr, keys_ptr, sinks_ptr, scores_ptr, values_ptr)
+
+
+def test_copy_rows_and_gate_mul_match_reference():
+    from hipengine.kernels.cpu_reference.hy4 import sigmoid
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_copy_rows, hy4_gate_mul
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    rows, src_stride, width = 70, 256, 192
+    src = rng.standard_normal((rows, src_stride), dtype=np.float32)
+    dst = np.full((rows, width + 8), np.nan, dtype=np.float32)
+    src_ptr, _ = _upload(src, runtime)
+    dst_ptr, _ = _upload(dst, runtime)
+    # The slice is the first 192 floats of every 256-float row, like q[..., :-rope].
+    hy4_copy_rows(src_ptr, src_stride, dst_ptr, width + 8, rows, width, runtime=runtime)
+    actual = _download(dst_ptr, dst.shape, np.float32, runtime)
+    np.testing.assert_array_equal(actual[:, :width].view("u4"), src[:, :width].view("u4"))
+    assert np.isnan(actual[:, width:]).all()
+
+    gate = (rng.standard_normal((rows, 16)) * 4).astype(np.float32)
+    x = rng.standard_normal((rows, 16), dtype=np.float32)
+    gate_ptr, _ = _upload(gate, runtime)
+    x_ptr, _ = _upload(x, runtime)
+    hy4_gate_mul(x_ptr, gate_ptr, x_ptr, x.size, runtime=runtime)
+    np.testing.assert_allclose(_download(x_ptr, x.shape, np.float32, runtime), x * sigmoid(gate),
+                               rtol=2e-6, atol=2e-6)
+    _release(runtime, src_ptr, dst_ptr, gate_ptr, x_ptr)
+
+
+# ------------------------------------------- fused residual + hyper-connection gate
+
+@pytest.mark.parametrize("tokens", [1, 32])
+@pytest.mark.parametrize("mode", [0, 1])
+def test_fused_hc_gate_matches_residual_then_mix(tokens, mode):
+    from hipengine.kernels.cpu_reference.hy4 import rms, sigmoid
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_hc_gate
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    hidden, hc = 3072, 4
+    x = rng.standard_normal((tokens, hc, hidden), dtype=np.float32)
+    out = rng.standard_normal((tokens, hidden), dtype=np.float32)
+    post_prev = rng.uniform(-1, 3, (tokens, hc)).astype(np.float32)
+    norm_prev = rng.uniform(.5, 1.5, hidden).astype(np.float32)
+    mix_out = 2 * hc if mode == 0 else hc
+    fn = (rng.standard_normal((mix_out, hc * hidden)) * .05).astype(np.float32)
+    scale = rng.uniform(.5, 2, 2 if mode == 0 else 1).astype(np.float32)
+    base = rng.standard_normal(mix_out).astype(np.float32)
+    stream_norm = rng.uniform(.5, 1.5, hidden).astype(np.float32)
+    updated = x + rms(out, 1e-5, norm_prev)[:, None, :] * post_prev[..., None]
+    flat = updated.reshape(tokens, hc * hidden)
+    mixes = np.einsum("ij,...j->...i", fn, rms(flat, 1e-5))
+    if mode == 0:
+        gates = sigmoid(mixes.reshape(tokens, 2, hc) * scale[:, None] + base.reshape(2, hc))
+        pre, expected_post = gates[:, 0] + 1e-6, gates[:, 1] * 2. + 1e-6
+    else:
+        pre, expected_post = sigmoid(mixes * scale + base) + 1e-6, None
+    expected_y = rms(np.sum(updated * pre[:, :, None], axis=1), 1e-5, stream_norm)
+    ptrs = [_upload(a, runtime)[0] for a in (x, out, post_prev, norm_prev, fn, scale, base, stream_norm)]
+    y = np.full((tokens, hidden), np.nan, np.float32)
+    post = np.full((tokens, hc), np.nan, np.float32)
+    y_ptr, _ = _upload(y, runtime)
+    post_ptr, _ = _upload(post, runtime)
+    x_ptr = ptrs[0]
+    hy4_hc_gate(x_ptr, ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6], ptrs[7], y_ptr, post_ptr,
+                tokens, hidden, hc, mode, 1e-5, 1e-6, 2., runtime=runtime)
+    np.testing.assert_allclose(_download(x_ptr, x.shape, np.float32, runtime), updated, rtol=2e-5, atol=1e-4)
+    np.testing.assert_allclose(_download(y_ptr, y.shape, np.float32, runtime), expected_y, rtol=2e-5, atol=1e-4)
+    actual_post = _download(post_ptr, post.shape, np.float32, runtime)
+    if mode == 0:
+        np.testing.assert_allclose(actual_post, expected_post, rtol=2e-5, atol=2e-6)
+    else:
+        assert np.isnan(actual_post).all()  # the output gate publishes no post weights
+    _release(runtime, *ptrs, y_ptr, post_ptr)
+
+
+def test_fused_hc_gate_first_block_has_no_residual():
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_hc_gate
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    hidden, hc = 3072, 4
+    x = rng.standard_normal((1, hc, hidden), dtype=np.float32)
+    fn = np.zeros((2 * hc, hc * hidden), np.float32)  # zero mixes give sigmoid(0) == 1/2 gates
+    ptrs = [_upload(a, runtime)[0] for a in (x, fn, np.ones(2, np.float32), np.zeros(2 * hc, np.float32),
+                                            np.ones(hidden, np.float32))]
+    y_ptr, _ = _upload(np.zeros((1, hidden), np.float32), runtime)
+    post_ptr, _ = _upload(np.zeros((1, hc), np.float32), runtime)
+    hy4_hc_gate(ptrs[0], 0, 0, 0, ptrs[1], ptrs[2], ptrs[3], ptrs[4], y_ptr, post_ptr, 1, hidden, hc, 0, 1e-5,
+                1e-6, 2., runtime=runtime)
+    # With every mix output zero the gates are exactly one half.
+    np.testing.assert_allclose(_download(post_ptr, (1, hc), np.float32, runtime), 1. + 1e-6, rtol=1e-6)
+    np.testing.assert_array_equal(_download(ptrs[0], x.shape, np.float32, runtime).view("u4"), x.view("u4"))
+    _release(runtime, *ptrs, y_ptr, post_ptr)
+
+
+# ------------------------------------------------------------- FP32 router GEMV
+
+@pytest.mark.parametrize("rows", [1, 5, 32])
+def test_f32_gemv_matches_einsum(rows):
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_f32_gemv
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    k, n = 3072, 512
+    x = rng.standard_normal((rows, k), dtype=np.float32)
+    w = (rng.standard_normal((n, k)) * .02).astype(np.float32)
+    expected = np.einsum("ij,tj->ti", w, x)
+    x_ptr, w_ptr, out_ptr = (_upload(a, runtime)[0] for a in (x, w, np.full((rows, n), np.nan, np.float32)))
+    hy4_f32_gemv(x_ptr, w_ptr, out_ptr, rows, k, n, runtime=runtime)
+    np.testing.assert_allclose(_download(out_ptr, (rows, n), np.float32, runtime), expected, rtol=2e-5, atol=2e-5)
+    _release(runtime, x_ptr, w_ptr, out_ptr)
+
+
+# ------------------------------------------------------ fused single-token attention
+
+@pytest.mark.parametrize("pos,window,rows", [(0, 0, 300), (37, 0, 300), (7, 64, 64), (700, 64, 64), (63, 64, 64)])
+def test_decode_attention_matches_reference(pos, window, rows):
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_decode_attention
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rng = _rng()
+    heads, head_dim, kv_rank = 7, 192, 128  # kv_rank must be a multiple of 128
+    seq = min(pos + 1, rows) if window else pos + 1
+    query = rng.standard_normal((heads, head_dim), dtype=np.float32)
+    keys = rng.standard_normal((rows, head_dim), dtype=np.float32)
+    sinks = rng.standard_normal(heads).astype(np.float32)
+    scale = np.float32(1 / np.sqrt(192))
+    ptr, q_ptr, s_ptr, v_ptr = (_upload(a, runtime)[0] for a in (
+        keys, query, sinks, np.full((heads, kv_rank), np.nan, np.float32)))
+    hy4_decode_attention(q_ptr, ptr, s_ptr, v_ptr, heads, seq, pos, window, rows if window else 0, kv_rank,
+                         head_dim, float(scale), runtime=runtime)
+    actual = _download(v_ptr, (heads, kv_rank), np.float32, runtime)
+    wrapped = window and pos >= rows
+    for h in range(heads):
+        active = [s for s in range(seq)
+                  if ((pos - (pos - s) % rows) if wrapped else s) <= pos
+                  and (not window or pos - ((pos - (pos - s) % rows) if wrapped else s) < window)]
+        # Reference sink attention written for any key count, including the single key at position 0.
+        chosen = keys[active]
+        scores = (query[h] @ chosen.T) * scale
+        maximum = max(float(scores.max()), float(sinks[h]))
+        probabilities = np.exp(scores - maximum)
+        expected = (probabilities @ chosen[:, :kv_rank]) / (probabilities.sum() + np.exp(sinks[h] - maximum))
+        np.testing.assert_allclose(actual[h], expected, rtol=3e-5, atol=3e-5)
+    _release(runtime, ptr, q_ptr, s_ptr, v_ptr)

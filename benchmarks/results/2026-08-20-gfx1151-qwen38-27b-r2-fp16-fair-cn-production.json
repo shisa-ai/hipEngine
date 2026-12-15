@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "kind": "qwen38_gfx1151_q4ks_r2_fp16_fair_cn_production",
+  "date": "2026-08-20",
+  "created_at": "2026-08-20T10:35:00.000Z",
+  "status": "superseded",
+  "publishable": false,
+  "purpose": "Historical first fair decode A/B after the indexed-singleton FP16 sibling landed. Superseded by 2026-08-20-gfx1151-qwen38-27b-r2-fp16-state-repaired-production.json, which repairs packed prefill arithmetic, uses a clean FP32-FP16-FP32 bracket, reports aggregate and per-request rates separately, and carries the binding c4/c8 numerical gate.",
+  "hardware": {
+    "gpu": "AMD Radeon 8060S Graphics",
+    "arch": "gfx1151",
+    "memory": "128 GiB unified GTT",
+    "rocm": "HIP 7.15.0",
+    "compiler": "AMD clang 23.0.0git"
+  },
+  "software": {
+    "hipengine_commit": "b4f6e135c6c8bf7706f270a5776783a97b0d7179",
+    "host": "gfx1151",
+    "compiler_version_file": "/tmp/qwen38-task22-q5-dense-tile8-integration/hipcc-version.txt",
+    "require_cached_build": true
+  },
+  "model": {
+    "path": "/models/gguf/Qwen3.8-27B-Q4_K_S.gguf",
+    "quant": "Q4_K_S",
+    "kv": "bf16"
+  },
+  "protocol": {
+    "command": "python3 scripts/gguf_packed_ar_bench.py --model /models/gguf/Qwen3.8-27B-Q4_K_S.gguf --backend hip_gfx1151 --quant gguf_q4_k_s --route production --configurations c1,c4,native_c8 --prompt-token-id 9707 --prompt-length 512 --decode-steps 64 --measured-runs 3 --warmup-runs 1 --compiler-version-file /tmp/qwen38-task22-q5-dense-tile8-integration/hipcc-version.txt --require-cached-build",
+    "fp32_env": "HIPENGINE_HIP_ARCH=gfx1151 (no fp16 flag)",
+    "fp16_env": "HIPENGINE_HIP_ARCH=gfx1151 HIPENGINE_GGUF_FP16_RECURRENT_STATE=1",
+    "session": "both runs back-to-back on host gfx1151, same warm GPU, same cached builds; fp16 at 2026-08-20T10:25Z then fp32 at 10:30Z",
+    "notes": "Raw production-route measurement packet; the packed-AR bench reports partial_measurement_complete (c2/chunked_c8/serial_c4 not requested), native_c8_rows_match_c4=True in both."
+  },
+  "results": {
+    "inter_token_model_step_median_seconds": {
+      "fp32": {"c1": 0.077170, "c4": 0.093806, "native_c8": 0.139080},
+      "fp16": {"c1": 0.076614, "c4": 0.090948, "native_c8": 0.134944}
+    },
+    "tokens_per_second": {
+      "fp32": {"c1": 12.958, "c4": 10.660, "native_c8": 7.190},
+      "fp16": {"c1": 13.053, "c4": 10.995, "native_c8": 7.410}
+    },
+    "delta_fp16_vs_fp32_pct": {
+      "c1": 0.73,
+      "c4": 3.14,
+      "native_c8": 3.07
+    }
+  },
+  "correctness": {
+    "production_gate": {
+      "artifact": "2026-08-20-gfx1151-qwen38-27b-r2-fp16-state-production-gate.json",
+      "status": "passed",
+      "scope": "c1-only numerical capture; not the later packed c4/c8 route",
+      "quality": {"kl_mean": 5.2754977877435544e-5, "kl_p95": 2.799148457136532e-4, "kl_p99": 5.814061601323852e-4, "kl_max": 1.4297531745220895e-3, "top1_agreement": 0.9977777777777778},
+      "state_repeat_gate": "passed (deterministic same-schedule state SHA)",
+      "correction": "The former values were the code-category slice, not the global 450-row summary."
+    },
+    "packed_c4_c8_gate": {
+      "artifact": "2026-08-20-gfx1151-qwen38-27b-r2-fp16-state-packed-production-gate.json",
+      "status": "hard gates passed after segmented compact-peer repair; one reviewed long-c8 row retained"
+    },
+    "cross_configuration": {"native_c8_rows_match_c4": true, "partial_packet": true}
+  },
+  "implications": {
+    "retention": "Superseded. The decode direction was real, but the packet used inverse median model-step latency as an ambiguously labeled per-request rate, was not counterbalanced, and attached a c1-only numerical gate to c>N. Use the repaired production artifact for current values and qualification scope.",
+    "default_promotion": "Unchanged: fp16-state remains behind HIPENGINE_GGUF_FP16_RECURRENT_STATE=1 and FP32 remains the strict/public default pending runtime-manifest, BF16-relative/task, serving SLO-goodput, and gfx1100 gates.",
+    "prior_confounded_run": "The 2026-08-20 18:42 fp16 run used the segments decode fallback (c4 10.582, native_c8 7.031 tok/s) because the fp16 indexed-singleton decode kernel did not yet exist; it is superseded by this fair run (c4 10.995, native_c8 7.410)."
+  },
+  "raw_packets": [
+    "/tmp/ar_bench_fp32_samesession.json",
+    "/tmp/ar_bench_fp16_fair.json"
+  ]
+}

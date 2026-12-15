@@ -1,0 +1,186 @@
+{
+  "schema": 1,
+  "date": "2026-08-28",
+  "kind": "qwen36_dual_model_physical_c2_campaign_final",
+  "status": "passed",
+  "decision": "retain exact automatic production physical C2/K2/D24 keys for both models; keep all unqualified axes K0",
+  "performance_claim": true,
+  "source": {
+    "campaign_merge_commit": "96af5c583",
+    "merged_origin_main": "c08cf1cce",
+    "branch": "campaign/gfx1100-mtp-cn-promotion"
+  },
+  "hardware": {
+    "physical_host": "epyc",
+    "device": "AMD Radeon Pro W7900",
+    "backend": "hip_gfx1100",
+    "target_arch": "gfx1100",
+    "gpu_index": 0,
+    "rocm": "HIP 7.2.53211-3d9ef42"
+  },
+  "scope": {
+    "execution_profile": "production",
+    "kv_storage": "bf16",
+    "resident_capacity": 2,
+    "physical_group_rows": 2,
+    "candidate_budget": 2,
+    "max_sequence_length": 1024,
+    "context_tokens": [4, 95],
+    "output_horizon_tokens": 24,
+    "sampling": "greedy_fast",
+    "strict_fallback_key": "gguf_target_ar"
+  },
+  "models": {
+    "qwen36_27b_dense": {
+      "path": "/models/gguf/Qwen3.6-27B-Q4_K_M.gguf",
+      "sha256": "a7cbd3ecc0e3f9b333edee61ae66bc87ed713c5d49587a8355814722ed329e0f",
+      "size_bytes": 17106773120,
+      "quant": "Q4_K_M",
+      "execution_profile_manifest_sha256": "38a90b990e6475b8fb2fde08aa0c67dcf85bc75fb9f22cc0899be9592a519eff",
+      "strict_manifest_sha256": "b27ee5d053ccbda64a47084430114948e25feb303d8e90976188e317f9a2012d",
+      "quality": {
+        "rows": 281,
+        "mean_kl": 0.00018154071929549198,
+        "p95_kl": 0.0010430260467455803,
+        "p99_kl": 0.0030949676604025,
+        "max_kl": 0.003763176992624703,
+        "top1_agreement": 0.99644128113879,
+        "repeat_determinism": true,
+        "neighbor_permutation_isolation": true,
+        "task_noninferiority": true
+      },
+      "three_run_economics": {
+        "true_ar_tok_s": 31.040041497582443,
+        "mtp_tok_s": 34.87219253252818,
+        "speedup": 1.1234583090117392,
+        "all_categories_non_regressive": true,
+        "acceptance_rate": 0.7369942196531792
+      },
+      "post_main_public_automatic": {
+        "true_ar_tok_s": 30.73572236717145,
+        "mtp_tok_s": 34.34139907529564,
+        "speedup": 1.117312248758968,
+        "cells": 10,
+        "engaged_cells": 10,
+        "budget_conformed_cells": 10,
+        "ar_self_exact_cells": 10,
+        "mtp_self_exact_cells": 10,
+        "cross_arm_exact_cells": 10,
+        "categories": {
+          "code": 1.074488294503644,
+          "general_en": 1.129972808310394,
+          "general_ja": 1.2221271167016965,
+          "mixed_ja_en": 1.098629834554988
+        },
+        "all_categories_non_regressive": true,
+        "final_active_allocations": 0
+      },
+      "post_main_sse": {
+        "http_statuses": [200, 200],
+        "completion_tokens": [24, 24],
+        "accepted_over_proposed": [[12, 16], [14, 16]],
+        "effective_route": "speculative_mtp",
+        "decision_reason": "resident_dynamic_mtp",
+        "active_states_final": 0,
+        "provider_groups_final": 0,
+        "prompt_sinks_final": 0
+      },
+      "artifact": "benchmarks/results/2026-08-27-w7900-27b-dense-mtp2-c2-automatic-promotion.json"
+    },
+    "qwen36_35b_a3b_moe": {
+      "path": "/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "sha256": "0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b",
+      "size_bytes": 22663387424,
+      "quant": "UD-Q4_K_M",
+      "execution_profile_manifest_sha256": "2b64229e062c85d08244149191f515c226c6897ecd753d86849dad9fe7c92ca9",
+      "strict_manifest_sha256": "6e1424ca788614385fb41c121266486beaff2153bdc559e2bc9d8cd04fed345a",
+      "quality": {
+        "rows": 281,
+        "mean_kl": 0.000026632308975081894,
+        "p95_kl": 0.0,
+        "p99_kl": 0.00022926895320434535,
+        "max_kl": 0.0035879498303864333,
+        "top1_agreement": 1.0,
+        "repeat_determinism": true,
+        "neighbor_permutation_isolation": true,
+        "task_noninferiority": true
+      },
+      "three_run_economics": {
+        "true_ar_tok_s": 86.65027529523116,
+        "mtp_tok_s": 98.50454154866999,
+        "speedup": 1.1368058707800108,
+        "all_categories_non_regressive": true,
+        "heldout_speedup": 1.1132,
+        "acceptance_rate": 0.6734104046242775
+      },
+      "post_main_public_automatic": {
+        "correctness_contract": "mtp_self_exact",
+        "true_ar_tok_s": 80.97325177669613,
+        "mtp_tok_s": 93.64426879881209,
+        "speedup": 1.1564839838352972,
+        "cells": 10,
+        "engaged_cells": 10,
+        "budget_conformed_cells": 10,
+        "ar_self_exact_cells": 9,
+        "mtp_self_exact_cells": 10,
+        "cross_arm_exact_cells": 7,
+        "generated_id_equality": "diagnostic under production; same diagnostic cells as the pre-merge retained run",
+        "categories": {
+          "code": 1.2257311472137087,
+          "general_en": 1.1247954478533377,
+          "general_ja": 1.0870759738258027,
+          "mixed_ja_en": 1.12281101816048
+        },
+        "all_categories_non_regressive": true,
+        "final_active_allocations": 0
+      },
+      "post_main_sse": {
+        "http_statuses": [200, 200],
+        "completion_tokens": [24, 24],
+        "accepted_over_proposed": [[14, 16], [13, 16]],
+        "effective_route": "speculative_mtp",
+        "decision_reason": "resident_dynamic_mtp",
+        "active_states_final": 0,
+        "provider_groups_final": 0,
+        "prompt_sinks_final": 0
+      },
+      "artifact": "benchmarks/results/2026-08-28-w7900-35b-moe-mtp2-c2-automatic-promotion.json"
+    }
+  },
+  "cross_model_closure": {
+    "independent_real_servers": true,
+    "automatic_c1_and_c2": true,
+    "explicit_modes": true,
+    "unsupported_axes_stable_k0": true,
+    "dynamic_switching_and_refill": true,
+    "cancellation_and_survivor": true,
+    "failure_recovery_and_overload": true,
+    "blocking_and_sse": true,
+    "bounded_soak_and_memory": true,
+    "zero_final_owners": true,
+    "legacy_prelaunch_fallback_cycles": 0,
+    "backend_model_quant_branches_in_shared_dispatch": 0,
+    "singleton_masquerading_routes": 0,
+    "co_resident_cross_model_rate_claimed": false
+  },
+  "validation": {
+    "merged_shared_bundle": "844 passed with six isolated merge-contract failures; all other tests passed",
+    "repaired_nodes": "6 passed",
+    "affected_files_after_repair": "645 passed",
+    "post_merge_real_server_sse": "both models passed before and after request-local ngram merge",
+    "post_ngram_adapter_bundle": "137 passed",
+    "final_milestone_pytest": "10440 passed, 223 skipped, 4 xfailed, 15 isolated fixture/README failures; all other tests passed",
+    "focused_repair": "complete seven-file failure bundle passed after current-source hash/README refresh; Qwen telemetry failures were order-only"
+  },
+  "commands": {
+    "dense_public": "env HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 HIPENGINE_HIP_ARCH=gfx1100 HIPENGINE_GGUF_FP16_RECURRENT_STATE=0 HIPENGINE_REQUIRE_CACHED_BUILD=1 HIPENGINE_COMPILER_VERSION_FILE=/tmp/hipengine-c2-6-hipcc-version.txt PYTHONPATH=. uv run python /tmp/gfx1100-c2-auto-server-bench.py --widths 2 --expected-mtp-widths 2 --output /tmp/gfx1100-dense-c2-post-ngram-public.json",
+    "moe_public": "env HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 HIPENGINE_HIP_ARCH=gfx1100 HIPENGINE_GGUF_FP16_RECURRENT_STATE=0 HIPENGINE_REQUIRE_CACHED_BUILD=1 HIPENGINE_COMPILER_VERSION_FILE=/tmp/hipengine-c2-6-hipcc-version.txt PYTHONPATH=. uv run python /tmp/gfx1100-moe-c2-auto-server-bench.py --widths 2 --expected-mtp-widths 2 --correctness-contract mtp_self_exact --output /tmp/gfx1100-moe-c2-post-ngram-public.json",
+    "milestone": "uv run pytest -v"
+  },
+  "raw_sources": {
+    "dense_public": {"path": "/tmp/gfx1100-dense-c2-post-ngram-public.json", "bytes": 1462713, "sha256": "5b869ac97b62450cf1100ece3ae8fb93c3e9052cabad2f1d740a444a8b71b886"},
+    "moe_public": {"path": "/tmp/gfx1100-moe-c2-post-ngram-public.json", "bytes": 1326920, "sha256": "34bed3b22c1d26fac7e561911a870971872f7a3b407eec3c37aa651405b02f01"},
+    "dense_sse": {"path": "/tmp/gfx1100-dense-c2-post-ngram-sse.json", "bytes": 27537, "sha256": "4ea86c51352f1489305df858e6c8e434973437332e6aaf31bf16aff7e8c951e8"},
+    "moe_sse": {"path": "/tmp/gfx1100-moe-c2-post-ngram-sse.json", "bytes": 32074, "sha256": "cd3cb112750f5bb279d3ff288d25e568064ec67299bee63a6d81f3560fccac1c"}
+  }
+}

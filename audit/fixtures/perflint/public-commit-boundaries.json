@@ -1,0 +1,517 @@
+{
+  "schema_version": 1,
+  "kind": "perflint_public_commit_boundary_evidence",
+  "raw_capture": {
+    "path": "/tmp/perflint-commit-events-Lr4DL4/capture.json",
+    "sha256": "128df9f9e9fcba0269bd0a1b2d6312945bd6dec092682dbdd84231e0b74901ee"
+  },
+  "source": {
+    "commit": "3d0b0ec38994c679a05997b3da27eada3c8bd0e6",
+    "dirty_fingerprint": "fdade1e71f66cf75339c4636fa4864be67289df8754b87e7be537d080c526a52",
+    "repo_state": {
+      "dirty": true,
+      "dirty_path_count": 1,
+      "dirty_paths": [
+        "audit/triage/worklog.jsonl"
+      ],
+      "execution_affecting_dirty": true,
+      "execution_affecting_paths": [
+        "audit/triage/worklog.jsonl"
+      ],
+      "git_branch": "main",
+      "hipengine_commit": "3d0b0ec38994c679a05997b3da27eada3c8bd0e6",
+      "repo_root": "/home/lhl/hipEngine",
+      "staged_dirty": false,
+      "unstaged_dirty": true,
+      "untracked_count": 1,
+      "untracked_dirty": true,
+      "untracked_paths": [
+        "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+      ]
+    }
+  },
+  "source_changed_during_capture": false,
+  "model": {
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "exists": true,
+      "path_type": "file",
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "sampled_bytes": 3145728,
+      "size_bytes": 16464440224,
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null
+  },
+  "profile": "production",
+  "entry_point": "LLM.generate_detailed",
+  "work_valid": true,
+  "raw_quality_references": [
+    {
+      "path": "/tmp/perflint-commit-events-Lr4DL4/quality/sample-0.json",
+      "sha256": "e4029439bf8b6f8e40aa2ca6a9c88cb19fb3c57d0f3a13cfc55043ba5c52f912"
+    },
+    {
+      "path": "/tmp/perflint-commit-events-Lr4DL4/quality/sample-1.json",
+      "sha256": "1f0c1fd128702c67c9ef7064b2b7c88bf239197cedbd08745eece9e37bdb00dd"
+    }
+  ],
+  "capture": {
+    "samples": [
+      {
+        "generated_token_ids": [
+          [
+            9707,
+            9707,
+            9707,
+            9707
+          ]
+        ],
+        "work": {
+          "decode": {
+            "active_rows": 3,
+            "input_positions": 0,
+            "logical_steps": 3
+          },
+          "prefill": {
+            "active_rows": 1,
+            "input_positions": 16,
+            "logical_steps": 1
+          }
+        }
+      },
+      {
+        "generated_token_ids": [
+          [
+            9707,
+            9707,
+            9707,
+            9707
+          ]
+        ],
+        "work": {
+          "decode": {
+            "active_rows": 3,
+            "input_positions": 0,
+            "logical_steps": 3
+          },
+          "prefill": {
+            "active_rows": 1,
+            "input_positions": 16,
+            "logical_steps": 1
+          }
+        }
+      }
+    ]
+  },
+  "routes": [
+    "native_c1_eager"
+  ],
+  "quality": [
+    {
+      "commit_events": [],
+      "scheduler_appends": [
+        {
+          "finished": false,
+          "observation_point": "scheduler_token_append",
+          "ordinal": 0,
+          "request_completed": false,
+          "request_id": 1,
+          "status": "returned",
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "observation_point": "scheduler_token_append",
+          "ordinal": 1,
+          "request_completed": false,
+          "request_id": 1,
+          "status": "returned",
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "observation_point": "scheduler_token_append",
+          "ordinal": 2,
+          "request_completed": false,
+          "request_id": 1,
+          "status": "returned",
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "observation_point": "scheduler_token_append",
+          "ordinal": 3,
+          "request_completed": true,
+          "request_id": 1,
+          "status": "returned",
+          "token_id": 9707
+        }
+      ],
+      "scheduler_events": [
+        {
+          "finished": false,
+          "request_completed": false,
+          "request_id": 1,
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "request_completed": false,
+          "request_id": 1,
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "request_completed": false,
+          "request_id": 1,
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "request_completed": true,
+          "request_id": 1,
+          "token_id": 9707
+        }
+      ],
+      "publications": [
+        {
+          "observation_point": "decode_batch_return_before_scheduler_commit",
+          "requested_ids": [
+            1
+          ],
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              1
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "tokens": [
+            {
+              "finished": false,
+              "request_id": 1,
+              "token_id": 9707
+            }
+          ]
+        },
+        {
+          "observation_point": "decode_batch_return_before_scheduler_commit",
+          "requested_ids": [
+            1
+          ],
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              1
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "tokens": [
+            {
+              "finished": false,
+              "request_id": 1,
+              "token_id": 9707
+            }
+          ]
+        },
+        {
+          "observation_point": "decode_batch_return_before_scheduler_commit",
+          "requested_ids": [
+            1
+          ],
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              1
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "tokens": [
+            {
+              "finished": false,
+              "request_id": 1,
+              "token_id": 9707
+            }
+          ]
+        },
+        {
+          "observation_point": "decode_batch_return_before_scheduler_commit",
+          "requested_ids": [
+            1
+          ],
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              1
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "tokens": [
+            {
+              "finished": false,
+              "request_id": 1,
+              "token_id": 9707
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "request_id": 1,
+          "selected_token_id": 9707
+        },
+        {
+          "request_id": 1,
+          "selected_token_id": 9707
+        },
+        {
+          "request_id": 1,
+          "selected_token_id": 9707
+        },
+        {
+          "request_id": 1,
+          "selected_token_id": 9707
+        }
+      ]
+    },
+    {
+      "commit_events": [],
+      "scheduler_appends": [
+        {
+          "finished": false,
+          "observation_point": "scheduler_token_append",
+          "ordinal": 0,
+          "request_completed": false,
+          "request_id": 2,
+          "status": "returned",
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "observation_point": "scheduler_token_append",
+          "ordinal": 1,
+          "request_completed": false,
+          "request_id": 2,
+          "status": "returned",
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "observation_point": "scheduler_token_append",
+          "ordinal": 2,
+          "request_completed": false,
+          "request_id": 2,
+          "status": "returned",
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "observation_point": "scheduler_token_append",
+          "ordinal": 3,
+          "request_completed": true,
+          "request_id": 2,
+          "status": "returned",
+          "token_id": 9707
+        }
+      ],
+      "scheduler_events": [
+        {
+          "finished": false,
+          "request_completed": false,
+          "request_id": 2,
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "request_completed": false,
+          "request_id": 2,
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "request_completed": false,
+          "request_id": 2,
+          "token_id": 9707
+        },
+        {
+          "finished": false,
+          "request_completed": true,
+          "request_id": 2,
+          "token_id": 9707
+        }
+      ],
+      "publications": [
+        {
+          "observation_point": "decode_batch_return_before_scheduler_commit",
+          "requested_ids": [
+            2
+          ],
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              2
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "tokens": [
+            {
+              "finished": false,
+              "request_id": 2,
+              "token_id": 9707
+            }
+          ]
+        },
+        {
+          "observation_point": "decode_batch_return_before_scheduler_commit",
+          "requested_ids": [
+            2
+          ],
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              2
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "tokens": [
+            {
+              "finished": false,
+              "request_id": 2,
+              "token_id": 9707
+            }
+          ]
+        },
+        {
+          "observation_point": "decode_batch_return_before_scheduler_commit",
+          "requested_ids": [
+            2
+          ],
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              2
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "tokens": [
+            {
+              "finished": false,
+              "request_id": 2,
+              "token_id": 9707
+            }
+          ]
+        },
+        {
+          "observation_point": "decode_batch_return_before_scheduler_commit",
+          "requested_ids": [
+            2
+          ],
+          "submitted_work": {
+            "active_mask": [
+              true
+            ],
+            "request_ids": [
+              2
+            ],
+            "slot_ids": [
+              0
+            ]
+          },
+          "tokens": [
+            {
+              "finished": false,
+              "request_id": 2,
+              "token_id": 9707
+            }
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "request_id": 2,
+          "selected_token_id": 9707
+        },
+        {
+          "request_id": 2,
+          "selected_token_id": 9707
+        },
+        {
+          "request_id": 2,
+          "selected_token_id": 9707
+        },
+        {
+          "request_id": 2,
+          "selected_token_id": 9707
+        }
+      ]
+    }
+  ],
+  "checks": {
+    "commit_events": {
+      "status": "unknown",
+      "failures": [],
+      "unknown": [
+        "sample 0: commit calls or request owners unavailable",
+        "sample 1: commit calls or request owners unavailable"
+      ],
+      "complete_transaction_contract": false
+    },
+    "scheduler_append": {
+      "status": "passed",
+      "failures": [],
+      "unknown": [],
+      "scope": "Observed host append outcomes, not complete device transactions"
+    },
+    "scheduler_events": {
+      "status": "passed",
+      "failures": [],
+      "unknown": [],
+      "complete_transaction_contract": false
+    },
+    "publication": {
+      "status": "passed",
+      "failures": [],
+      "unknown": [],
+      "complete_transaction_contract": false
+    }
+  },
+  "limitations": [
+    "Compact replay of observed host boundaries only, not full device transactions or profile qualification.",
+    "Canonical commit hook has no calls on this autoregressive route; its production caller is the MTP adapter.",
+    "Raw captures and logits remain outside Git."
+  ]
+}

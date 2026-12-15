@@ -1,0 +1,629 @@
+{
+  "host": "gfx1151",
+  "gpu": "AMD Radeon 8060S",
+  "model_name": "Qwen3.8-27B UD-Q4_K_M",
+  "protocol": {
+    "profile": "production",
+    "kv": "BF16",
+    "clients": 1,
+    "prefix_cache": false,
+    "chunk_rows": 256,
+    "plain_output_cap": 32,
+    "samples_per_plain_shape_per_visit": 2,
+    "b3_short_cases": 18,
+    "b3_medium_cases": 4
+  },
+  "bracket": {
+    "source": {
+      "head": "afb5565a0c40e2b5d8520eb667ec42ef2dde0713",
+      "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "control_sha256": "47fad9cb98a965f9ba289cacab89b9aa064a02f2ad94d88771c774b5976a0b6a",
+      "harness_sha256": "f5b2696248335a53065c08e448a0fce0eec16761f5f19e367b610c25105850d0"
+    },
+    "model": {
+      "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "revision": null,
+      "fingerprint": {
+        "algorithm": "sha256-sampled-v1",
+        "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97",
+        "size_bytes": 16464440224,
+        "sampled_bytes": 3145728,
+        "sample_offsets": [
+          0,
+          8231695824,
+          16463391648
+        ],
+        "exists": true,
+        "path_type": "file"
+      }
+    },
+    "power": {
+      "ac": "1",
+      "profile": "performance",
+      "dpm": "auto"
+    },
+    "fixed": {
+      "273": {
+        "a1": {
+          "prefill_ms": 1010.8589999999999,
+          "post_prefill_ms": 2589.3675000000003,
+          "wall_s": 3.605609331978485
+        },
+        "wide": {
+          "prefill_ms": 984.2235000000001,
+          "post_prefill_ms": 2588.505,
+          "wall_s": 3.578106446075253
+        },
+        "a2": {
+          "prefill_ms": 1010.7925,
+          "post_prefill_ms": 2587.883,
+          "wall_s": 3.604038301971741
+        }
+      },
+      "512": {
+        "a1": {
+          "prefill_ms": 1366.13,
+          "post_prefill_ms": 2602.1620000000003,
+          "wall_s": 3.9745666360249743
+        },
+        "wide": {
+          "prefill_ms": 1316.586,
+          "post_prefill_ms": 2602.5985,
+          "wall_s": 3.9249133435077965
+        },
+        "a2": {
+          "prefill_ms": 1365.502,
+          "post_prefill_ms": 2603.1684999999998,
+          "wall_s": 3.9744765415089205
+        }
+      },
+      "2049": {
+        "a1": {
+          "prefill_ms": 5765.922500000001,
+          "post_prefill_ms": 2750.0099999999998,
+          "wall_s": 8.52519320056308
+        },
+        "wide": {
+          "prefill_ms": 5569.986499999999,
+          "post_prefill_ms": 2750.9020000000005,
+          "wall_s": 8.330576939508319
+        },
+        "a2": {
+          "prefill_ms": 5765.308,
+          "post_prefill_ms": 2752.715,
+          "wall_s": 8.527141623897478
+        }
+      },
+      "4096": {
+        "a1": {
+          "prefill_ms": 11777.101,
+          "post_prefill_ms": 2625.173499999999,
+          "wall_s": 14.416376215871423
+        },
+        "wide": {
+          "prefill_ms": 11381.9245,
+          "post_prefill_ms": 2625.0335000000005,
+          "wall_s": 14.020551786525175
+        },
+        "a2": {
+          "prefill_ms": 11772.828999999998,
+          "post_prefill_ms": 2623.9675000000016,
+          "wall_s": 14.41051424795296
+        }
+      }
+    },
+    "b3": {
+      "short": {
+        "a1": {
+          "requests": 18,
+          "pooled_wall_tok_s": 20.155366680279347
+        },
+        "wide": {
+          "requests": 18,
+          "pooled_wall_tok_s": 20.147288969661822
+        },
+        "a2": {
+          "requests": 18,
+          "pooled_wall_tok_s": 20.15107117654154
+        }
+      },
+      "medium": {
+        "a1": {
+          "requests": 4,
+          "pooled_wall_tok_s": 4.224412545938314
+        },
+        "wide": {
+          "requests": 4,
+          "pooled_wall_tok_s": 4.29794797093398
+        },
+        "a2": {
+          "requests": 4,
+          "pooled_wall_tok_s": 4.149381209827637
+        }
+      }
+    },
+    "exact_outputs": 90,
+    "traces": {
+      "trace-incumbent": {
+        "hits": 144,
+        "median_ns": 6838089.5,
+        "sum_ns": 984894703,
+        "files": {
+          "trace_kernel_trace.csv": "1d9f12d825073f228933185cdf930a2e488f975526b0ae180a234c78650127a8"
+        }
+      },
+      "trace-wide": {
+        "hits": 144,
+        "median_ns": 4075025.0,
+        "sum_ns": 586576784,
+        "files": {
+          "trace_kernel_trace.csv": "6daf89726b43e84c0cfbec2600fd9ad4b38991017816d7cb6af74be116faaaf7"
+        }
+      }
+    },
+    "counter_differences": [
+      {
+        "case": "medium-general_ja_plan",
+        "field": "accepted",
+        "values": {
+          "a1": 19,
+          "wide": 19,
+          "a2": 18
+        }
+      },
+      {
+        "case": "medium-general_ja_plan",
+        "field": "drafted",
+        "values": {
+          "a1": 34,
+          "wide": 34,
+          "a2": 37
+        }
+      },
+      {
+        "case": "medium-general_ja_plan",
+        "field": "depths",
+        "values": {
+          "a1": {
+            "1": 1,
+            "3": 11
+          },
+          "wide": {
+            "1": 1,
+            "3": 11
+          },
+          "a2": {
+            "1": 1,
+            "3": 12
+          }
+        }
+      },
+      {
+        "case": "medium-general_ja_plan",
+        "field": "cycles",
+        "values": {
+          "a1": 12,
+          "wide": 12,
+          "a2": 13
+        }
+      },
+      {
+        "case": "medium-mixed_ja_en_translate",
+        "field": "accepted",
+        "values": {
+          "a1": 20,
+          "wide": 20,
+          "a2": 19
+        }
+      },
+      {
+        "case": "medium-mixed_ja_en_translate",
+        "field": "drafted",
+        "values": {
+          "a1": 32,
+          "wide": 32,
+          "a2": 35
+        }
+      },
+      {
+        "case": "medium-mixed_ja_en_translate",
+        "field": "depths",
+        "values": {
+          "a1": {
+            "2": 1,
+            "3": 10
+          },
+          "wide": {
+            "2": 1,
+            "3": 10
+          },
+          "a2": {
+            "2": 1,
+            "3": 11
+          }
+        }
+      },
+      {
+        "case": "medium-mixed_ja_en_translate",
+        "field": "cycles",
+        "values": {
+          "a1": 11,
+          "wide": 11,
+          "a2": 12
+        }
+      }
+    ],
+    "manifests": {
+      "a1": {
+        "raw_sha256": "e8dc8ae82f29d64e2a9b2fee7f72ce16d602fe516d9dd351312295c9af84abbb",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "-m",
+          "hipengine.server",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18759",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "log_sha256": "3cb1005bdf6b9a382832d27ebae6774c33fe59a70d8f7d2fc19d6f019bee5e96"
+      },
+      "wide": {
+        "raw_sha256": "01f66a179dda136f544d412917b1e57364ec4efa81f6955d47ce4569c587c0e9",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "/tmp/qwen38-ud-cross.QRilQRCt/q5_dual_gap84_server.py",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18759",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "log_sha256": "e63b145df2414d5b6bb391f39c18a52da5162efe23180d536747a6f43d08b923"
+      },
+      "a2": {
+        "raw_sha256": "b44c9a260037389f1c45b77119c81ab2d6f65bddb767baa3e7dd6f2d33509806",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "-m",
+          "hipengine.server",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18759",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "log_sha256": "6ccff493adb4cb7b67aa75ce59086cfe5c6176cb234bc5d69ce481a54120a963"
+      },
+      "trace-incumbent": {
+        "raw_sha256": "5964b23bff5a2871f348955be4509a608b15cc84a72e09a6e4f811ac1a23acfa",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+          "--disable-signal-handlers",
+          "true",
+          "--kernel-trace",
+          "--output-format",
+          "csv",
+          "-d",
+          "/tmp/qwen38-ud-cross.QRilQRCt/runs/gap84-trace-incumbent",
+          "-o",
+          "trace",
+          "--",
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "-m",
+          "hipengine.server",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18759",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "log_sha256": "006dc4f18fed909df6dc1197935f5f90e63580509eef78515c7317afeb3683e2"
+      },
+      "trace-wide": {
+        "raw_sha256": "efe49e7acde7024b3604289002c42e6568161bf36c75096ef14247ecfc1d750c",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+          "--disable-signal-handlers",
+          "true",
+          "--kernel-trace",
+          "--output-format",
+          "csv",
+          "-d",
+          "/tmp/qwen38-ud-cross.QRilQRCt/runs/gap84-trace-wide",
+          "-o",
+          "trace",
+          "--",
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "/tmp/qwen38-ud-cross.QRilQRCt/q5_dual_gap84_server.py",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18759",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "log_sha256": "06da5f294939222c4219714159fe509df7165826416d2c2f97f2f4cf0ae03da1"
+      }
+    }
+  },
+  "integrated": {
+    "source": {
+      "head": "494e2ad828ebc2878d5ac2ce3f790a6814ca833b",
+      "tracked_diff_sha256": "e60fbdf50363e691e95d57fa77b308905590a20251b27c5b30b1575648eec63d",
+      "harness_sha256": "e2c8147c3f6e222574ee306a5afb897982abc985ad46c36cd6e85ceec90f0d86"
+    },
+    "model": {
+      "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "revision": null,
+      "fingerprint": {
+        "algorithm": "sha256-sampled-v1",
+        "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97",
+        "size_bytes": 16464440224,
+        "sampled_bytes": 3145728,
+        "sample_offsets": [
+          0,
+          8231695824,
+          16463391648
+        ],
+        "exists": true,
+        "path_type": "file"
+      }
+    },
+    "power": {
+      "ac": "1",
+      "profile": "performance",
+      "dpm": "auto"
+    },
+    "fixed": {
+      "273": {
+        "default": {
+          "prefill_ms": 985.219,
+          "post_prefill_ms": 2620.6155,
+          "wall_s": 3.611409335513599
+        }
+      },
+      "512": {
+        "default": {
+          "prefill_ms": 1315.1425,
+          "post_prefill_ms": 2627.6054999999997,
+          "wall_s": 3.9487011465243995
+        }
+      },
+      "2049": {
+        "default": {
+          "prefill_ms": 5609.7575,
+          "post_prefill_ms": 2775.0595000000003,
+          "wall_s": 8.39522495539859
+        }
+      },
+      "4096": {
+        "default": {
+          "prefill_ms": 11415.507,
+          "post_prefill_ms": 2647.9385,
+          "wall_s": 14.077885853126645
+        }
+      }
+    },
+    "b3": {
+      "short": {
+        "default": {
+          "requests": 18,
+          "pooled_wall_tok_s": 19.935176048140477
+        }
+      },
+      "medium": {
+        "default": {
+          "requests": 4,
+          "pooled_wall_tok_s": 4.282155920906504
+        }
+      }
+    },
+    "exact_outputs": 30,
+    "traces": {
+      "trace-default": {
+        "hits": 144,
+        "median_ns": 4073242.0,
+        "sum_ns": 586430232,
+        "files": {
+          "trace_kernel_trace.csv": "5e844eb7244bfc470ceffb4601055ff36654aa66ab85db8a08117d532e56590c"
+        }
+      }
+    },
+    "counter_differences": [],
+    "manifests": {
+      "default": {
+        "raw_sha256": "3a74f4db8694aa50b18f8ea0feef02ecd0ba04154edcaa5133f7993d3d1324cc",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "-m",
+          "hipengine.server",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18760",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "log_sha256": "f9d254828338d136cb4bc841d3abd911fc9f793d2528d648eb544421a9583529"
+      },
+      "trace-default": {
+        "raw_sha256": "f8531f0fbcb6550e5976649567e019f6531f7c9ee756c8b4b24ac90a89881861",
+        "command": [
+          "/home/lhl/miniforge3/envs/therock/lib/python3.12/site-packages/_rocm_sdk_devel/bin/rocprofv3",
+          "--disable-signal-handlers",
+          "true",
+          "--kernel-trace",
+          "--output-format",
+          "csv",
+          "-d",
+          "/tmp/qwen38-ud-cross.QRilQRCt/runs/gap85-trace-default",
+          "-o",
+          "trace",
+          "--",
+          "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+          "-m",
+          "hipengine.server",
+          "--model",
+          "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "--backend",
+          "hip_gfx1151",
+          "--quant",
+          "gguf_q4_k_m",
+          "--execution-profile",
+          "production",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "18760",
+          "--served-model-name",
+          "qwen38-ud",
+          "--eager-load",
+          "--max-context-tokens",
+          "4352",
+          "--max-active-requests",
+          "1",
+          "--kv-storage",
+          "bf16",
+          "--prefix-cache",
+          "off",
+          "--speculative-mtp-serving",
+          "opt_in",
+          "--speculative-candidate-budget",
+          "3"
+        ],
+        "log_sha256": "893fbc7c5aca4c93a09619ebb3e5ed2ead5bc40fb866db43a1b2b098db3a6114"
+      }
+    }
+  }
+}

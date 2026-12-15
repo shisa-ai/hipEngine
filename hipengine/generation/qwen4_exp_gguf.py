@@ -1,0 +1,2060 @@
+"""Strict Qwen3.8-Flash-Next qwen4exp GGUF text-generation plugin."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+import threading
+import time
+from typing import Any, Sequence
+
+from hipengine.dispatch import RequestState, SlotMove, WorkItem
+from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
+from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.finish import finish_details_with_sampling_state
+from hipengine.generation.sampling import (
+    RowSamplingState, SamplingMode, plan_sampler, row_seed_for_index,
+    select_token, thinking_budget_state_from_params,
+)
+from hipengine.generation.qwen4_exp_serving_mixed import Qwen4ExpServingMixed
+from hipengine.generation.qwen4_exp_serving_mtp import Qwen4ExpServingMTP, _RequestRetired
+from hipengine.generation.qwen4_exp_serving_prefix import Qwen4ExpServingPrefix
+from hipengine.generation.qwen4_exp_ar_batch import (
+    QWEN4_EXP_DEFAULT_REQUEST_CAPACITY,
+    QWEN4_EXP_MAX_BATCH_ROWS,
+    QWEN4_EXP_STAGING_RUNNERS,
+    Qwen4ExpARBatchOwner,
+    batch_slot_positions,
+    make_qwen4_exp_ar_batch_runner,
+)
+from hipengine.generation.qwen4_exp_multimodal import (
+    qwen4_exp_multimodal_token_control,
+    render_qwen4_exp_multimodal_prompt,
+)
+from hipengine.generation.logprobs import token_bytes_for_id
+from hipengine.generation.registry import (
+    DecodeState,
+    FinishDetails,
+    GenerationOutput,
+    GenerationRequest,
+    GenerationStreamChunk,
+    GenerationTelemetry,
+    TokenLogprob,
+    register_text_generator,
+)
+from hipengine.loading.gguf import GGUFReader, discover_gguf_files
+from hipengine.loading.qwen4_exp_gguf import build_qwen4_exp_gguf_tensor_map
+from hipengine.loading.qwen4_exp_materialize import (
+    materialize_qwen4_exp_weights,
+    plan_qwen4_exp_residency,
+)
+from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGGUFResidentModelRunner
+from hipengine.tokenization.gguf import Qwen4ExpGGUFTokenizer
+
+_SHARED_MTP_TARGET_ENV = "HIPENGINE_QWEN4_EXP_SHARED_MTP_TARGET"
+
+
+def _shared_mtp_target_enabled() -> bool:
+    """Opt-in shared MTP/AR target passes for explicit MTP rows.
+
+    Default off for a measured cause: on gfx1151 the eager shared pass loses
+    to separate execution (one explicit MTP request 30.3 -> 21.0 tok/s; one
+    MTP request beside seven AR peers 48.9 -> 44.0 tok/s). docs/REFACTOR.md
+    names the clearing measurement.
+    """
+
+    import os
+
+    return os.environ.get(_SHARED_MTP_TARGET_ENV, "0") not in {
+        "", "0", "false", "False",
+    }
+
+
+def _qwen4_exp_compact_prefill_kwargs() -> dict[str, bool]:
+    return {"capture_logits": False, "capture_target_hidden": False}
+
+
+def _qwen4_exp_compact_step_kwargs() -> dict[str, bool]:
+    return {
+        "capture_logits": False,
+        "capture_target_hidden": False,
+        "token_id_resident": True,
+    }
+
+
+def _sampling_state(request, prompt_ids, row_index=0):
+    if not plan_sampler(request).uses_host_logits and request.grammar is None:
+        return None
+    return RowSamplingState(
+        prompt_tokens=prompt_ids, seed=row_seed_for_index(request, row_index),
+        row_index=row_index, thinking_budget=thinking_budget_state_from_params(request),
+        stop_token_sequences=request.stop_token_sequences,
+        forced_tokens_pending=request.forced_tokens_pending,
+        forced_token_reason=request.forced_token_reason,
+        post_thinking_forced_tokens_pending=request.post_thinking_forced_tokens_pending,
+        post_thinking_forced_token_reason=request.post_thinking_forced_token_reason,
+        force_sequence_completion_token_sequences=request.force_sequence_completion_token_sequences,
+        force_sequence_completion_reason=request.force_sequence_completion_reason,
+        json_object_close_forcing=request.json_object_close_forcing,
+        tool_call_constraint=request.tool_call_constraint,
+    )
+
+
+def _sampling_mode(request, grammar=None):
+    if grammar is not None:
+        return "grammar_greedy" if request.temperature == 0 else "grammar_host_logits_sample"
+    mode = plan_sampler(request).mode
+    return "greedy" if mode is SamplingMode.GREEDY_FAST else mode.value
+
+
+def _validate_row_seeds(request):
+    if request.row_seeds and len(request.row_seeds) != len(request.prompts):
+        raise ValueError("row_seeds must have one entry per prompt")
+
+
+def _token_finish(request, ids, grammar, default_eos):
+    ids = tuple(ids)
+    eos = default_eos if request.eos_token_id is None else request.eos_token_id
+    if grammar is not None and grammar.done:
+        is_eos = bool(ids and ids[-1] == eos)
+        return FinishDetails(reason="eos" if is_eos else "stop",
+                             eos_token_id=eos if is_eos else None,
+                             sampler_mode="grammar_greedy")
+    if len(ids) >= request.min_tokens and ids:
+        if not request.ignore_eos and ids[-1] == eos:
+            return FinishDetails(reason="eos", eos_token_id=eos, sampler_mode="greedy")
+        if ids[-1] in request.stop_token_ids:
+            return FinishDetails(reason="stop", stop_sequence=(ids[-1],), sampler_mode="greedy")
+        for sequence in request.stop_token_sequences:
+            if len(sequence) <= len(ids) and ids[-len(sequence):] == sequence:
+                return FinishDetails(reason="stop", stop_sequence=sequence, sampler_mode="greedy")
+    if len(ids) >= request.max_tokens:
+        return FinishDetails(reason="length", length_limit=request.max_tokens, sampler_mode="greedy")
+    return None
+
+
+class Qwen4ExpGGUFTextGenerator:
+    """Flash-Next text generation with request-owned host sampling controls."""
+
+    def __init__(
+        self,
+        *,
+        model_path: str | Path,
+        weight_index: object,
+        model_plugin: object,
+        backend: str = "hip_gfx1151",
+        tokenizer: Any | None = None,
+        runner: Any | None = None,
+        max_sequence_length: int | None = None,
+        resident_capacity: int | None = None,
+        prefill_chunk_size: int | None = 512,
+        vision_model_path: str | Path | None = None,
+        moe_graph_enabled: bool | None = None,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.weight_index = weight_index
+        self.model_plugin = model_plugin
+        self.backend = str(backend)
+        # Explicit control for harnesses that must pin the captured or eager c1
+        # MoE profile; ``None`` leaves the backend package's capability to
+        # decide. Every resident runner this generator constructs (its own and
+        # each c2 pool row) inherits it.
+        self.moe_graph_enabled = moe_graph_enabled
+        self._configured_resident_capacity = (
+            QWEN4_EXP_DEFAULT_REQUEST_CAPACITY
+            if resident_capacity is None else int(resident_capacity)
+        )
+        maximum = QWEN4_EXP_MAX_BATCH_ROWS
+        if not 1 <= self._configured_resident_capacity <= maximum:
+            raise ValueError(
+                "Qwen4Exp active request count must be within "
+                f"1..{maximum} (the indexed batch decode kernels take at most "
+                f"{maximum} rows)"
+            )
+        self._staging_capacity = min(
+            self._configured_resident_capacity, QWEN4_EXP_STAGING_RUNNERS,
+        )
+        # Publish the resolved capability on this instance only.
+        self.server_plain_ar_max_active_requests = self._configured_resident_capacity
+        self.server_plain_ar_max_active_requests_by_max_sequence_length = {1024:self._configured_resident_capacity}
+        self.context_admission = None
+        # The chunk the admission was actually computed for. `None` means the
+        # caller supplied a resident runner, so no admission ran and the binder
+        # keeps its own default.
+        self.admitted_prefill_chunk_size = None
+        self._resident = None
+        self._vision_resident = None
+        self._vision_runner = None
+        self._speculative_provider = None
+        self._resident_model_runner = None
+        # The execution-profile binder republishes these after construction; an
+        # unbound generator keeps the parent route, and every c1 runner cloned
+        # from it inherits the published decisions.
+        self.dense_f16_pair_enabled = False
+        self.dense_f16_gemm_variants = ()
+        self.dense_wide_tail_variant = None
+        self.dense_mmq_token64_enabled = False
+        self.dense_mmq_raw_vector_enabled = False
+        self.dense_mmq_vec4_enabled = False
+        # The Q4 DP4A decode pair is owner state, not a process switch. ``None``
+        # is the unbound/direct state, where the historical env pair remains
+        # the fallback; the binder publishes the final pair here and on the
+        # runner it finds.
+        self.q4_dp4a_decode_enabled = None
+        self.q4_dp4a_decode_layers = None
+        # The production grouped-MoE prefill gate is owner state too. ``None``
+        # is the direct/unbound state, where the historical process key remains
+        # the fallback; the binder publishes the final decision here and on the
+        # runner it finds.
+        self.production_moe_prefill_enabled = None
+        # The Q8 MMQ prefill workspace gate is owner state too. ``None`` is the
+        # direct/unbound state, where the historical process key remains the
+        # fallback; the binder publishes the final decision here and on the
+        # runner it finds. Resource preparation stays explicit.
+        self.q8_mmq_prefill_enabled = None
+        self.q8_mmq_prepack_enabled = None
+        self.q8_mmq_f32_planes = None
+        # The f16 WMMA dense-Q8 layer scope is owner state too. ``None`` is the
+        # direct/unbound state, where the historical process key remains the
+        # fallback; an empty scope object means every layer.
+        self.q8_wmma_layer_scope = None
+        self.gguf_wmma_prefill_enabled = None
+        self.qsa_flash_prefill_policy = None
+        self.q8_dense_wide_policy = None
+        self.raw_prefill_policy = None
+        self.q8_dpp_reduction_enabled = None
+        self.expert_grid_policy = None
+        # QSA ordered sparse decode is request-local too; the binder
+        # republishes it with the rest. The ordered-v2 leaf rides it and is
+        # published independently.
+        self.qsa_ordered_decode = False
+        self.qsa_ordered_decode_v2 = False
+        # The exact grouped Q5_1 down chain's own gate is published by every
+        # plan, so an unbound generator keeps it on: a batch owner built before
+        # the bind still runs the production chain.
+        self.q51_exact_grouped_down = True
+        # The GDN peer prefill owner's layer scope is published by the binder too
+        # (request-local, not a process switch); an unbound generator carries no
+        # scope, so every clone it builds keeps the serial sigmoid owners.
+        self.gdn_peer_prefill_layers = None
+        # The GDN columnwarp enablement gate is the plan's decision, published by
+        # the binder; an unbound generator and every clone built before a bind
+        # keep the serial strict owners.
+        self.gdn_colwarps_prefill = False
+        self.gdn_colwarps_layers = None
+        # The chain's non-expertgrid fallback rung is published on too, so an
+        # unbound generator keeps the out8 owner rather than the output1 base.
+        self.q51_out8 = True
+        self.q4_exact_grouped_gate = True
+        self.q4_exact_grouped_all = True
+        self.q4_out4 = True
+        self.q4_bundle_prefill = False
+        self.q4_pair_prefill = False
+        self.q8_wave_scale_prefill = False
+        self.gr_wave_scale = False
+        # GR-up DPP reduction, published by the profile binder from the plan's
+        # own rows>256 GR row; an unbound generator keeps the wave-scale owner
+        # and its fused exact parent below it.
+        self.gr_dpp_reduction = False
+        self.gr_iu8_policy = None
+        # The GR-up wide tile is the plan's decision, published by the binder;
+        # an unbound generator keeps the fused exact parent.
+        self.gr_wide = False
+        self.q51_down_m1 = False
+        self.q51_pair_prefill = False
+        self.q51_fold128_prefill = False
+        self.q51_fold_pair_prefill = False
+        self.q51_register_cache = False
+        self.q51_row_publish = False
+        self.forkb_grouped_down = False
+        self.qsa_h256_prefill_mode = "parent"
+        self.q5k_row4_prefill = False
+        self.q8_down_row4_prefill = False
+        self.q8_down_bundle_prefill = False
+        self.q8_down_register = False
+        self.q8_mapped_down = False
+        # The grouped Q8_0 expert-down owner is the plan's decision, published
+        # by the binder; an unbound generator keeps the unguarded WMMA parent.
+        self.q8_down_variant = None
+        self.q8_selected_down_enabled = None
+        self.q4_iu8_prefill_enabled = None
+        self.q4_iu8_layers = None
+        self.q4_iu8_exact_enabled = None
+        self.q51_iu8_exact_enabled = None
+        self.q5k_iu8_risk_mult = None
+        self.q51_iu8_risk_mult = None
+        self.q5k_iu8_exact_enabled = None
+        self._lock = threading.RLock()
+        self._closed = False
+        if tokenizer is None:
+            metadata_info = getattr(weight_index, "metadata", None)
+            if metadata_info is None:
+                metadata_info = GGUFReader(discover_gguf_files(self.model_path)[0]).info
+            else:
+                metadata_info = weight_index
+            tokenizer = Qwen4ExpGGUFTokenizer.from_gguf_info(metadata_info)
+        self.tokenizer = tokenizer
+        from hipengine.chat.qwen4_exp import Qwen4ExpToolParser,Qwen4ExpReasoningParser
+        self.chat_tool_parser = Qwen4ExpToolParser()
+        self.chat_reasoning_parser = Qwen4ExpReasoningParser(tokenizer)
+        self._grammar_tokenizer = None
+        vision_readers: tuple[GGUFReader, ...] = ()
+        vision_plan = None
+        if vision_model_path is not None:
+            from hipengine.loading.qwen4_exp_vision_gguf import build_qwen4_exp_vision_gguf_map
+            from hipengine.loading.qwen4_exp_vision_materialize import plan_qwen4_exp_vision_residency
+            vision_readers = tuple(
+                GGUFReader(path) for path in discover_gguf_files(Path(vision_model_path)))
+            vision_plan = plan_qwen4_exp_vision_residency(
+                build_qwen4_exp_vision_gguf_map(tuple(reader.info for reader in vision_readers)))
+        if runner is None:
+            paths = discover_gguf_files(self.model_path)
+            readers = tuple(GGUFReader(path) for path in paths)
+            model_map = build_qwen4_exp_gguf_tensor_map(
+                tuple(reader.info for reader in readers)
+            )
+            # A `None` chunk means the capacity guard below chooses it, so the
+            # plan is built there for the rung that wins.
+            plan = (
+                None if prefill_chunk_size is None
+                else plan_qwen4_exp_residency(
+                    model_map, staging_token_capacity=prefill_chunk_size)
+            )
+            from hipengine.core.hip import get_hip_runtime
+            from hipengine.loading.qwen4_exp_context import resolve_qwen4_exp_context
+            runtime = get_hip_runtime()
+            free_bytes,total_bytes = runtime.mem_get_info()
+            # Reserve what the vision weights actually occupy on device: only
+            # mapped, device-resident specs are materialized, the same way the
+            # text plan excludes the host-mmap PLE table. Summing every tensor
+            # in the file happens to match today because vision map validation
+            # rejects unexpected tensors, but it would over-reserve the moment
+            # a non-resident vision tensor exists.
+            vision_reserve = 0 if vision_plan is None else int(vision_plan.device_weight_bytes)
+            if free_bytes < vision_reserve:
+                raise MemoryError("Qwen4Exp vision weights exceed available device memory")
+            native_context = getattr(
+                model_plugin,"native_context_length",model_map.config.context_length)
+            if prefill_chunk_size is None:
+                # Capacity guard (ledger RT-1/RT-3): take the largest chunk whose
+                # admission still yields the requested context, and fall back a
+                # step at a time when it does not. The guard exists because the
+                # workspace is CONTEXT-aware, not prompt-aware - rows are
+                # min(chunk, native_context), so in a serving session the larger
+                # chunk is paid at construction for every session regardless of
+                # traffic, and a blanket flip is the wrong form.
+                #
+                # The admission below is pure arithmetic on the residency plan,
+                # so the whole ladder is evaluated before any weight is
+                # materialized and the fallback costs no device memory or time.
+                prefill_chunk_size, plan, admission = _select_prefill_chunk(
+                    model_map,
+                    ladder=_AUTO_PREFILL_CHUNK_LADDER,
+                    available_device_bytes=free_bytes-vision_reserve,
+                    requested_context=max_sequence_length,
+                    native_context_length=native_context,
+                    resident_capacity=self._staging_capacity,
+                    plan_fn=plan_qwen4_exp_residency,
+                    admit_fn=resolve_qwen4_exp_context)
+            else:
+                admission = resolve_qwen4_exp_context(
+                    plan,available_device_bytes=free_bytes-vision_reserve,
+                    requested_context=max_sequence_length,
+                    native_context_length=native_context,
+                    resident_capacity=self._staging_capacity,
+                    prefill_chunk_size=prefill_chunk_size)
+            self.admitted_prefill_chunk_size = int(prefill_chunk_size)
+            self.context_admission = {
+                "mode": "auto" if max_sequence_length is None else "explicit",
+                "device_free_bytes": free_bytes,"device_total_bytes": total_bytes,
+                "vision_weight_reserve_bytes": vision_reserve,
+                "plan": asdict(admission),
+                "scratch_policy": "max(4GiB floor, mandatory runner scratch and repair queues) per runner; optional resources require separate qualification",
+            }
+            self._resident = materialize_qwen4_exp_weights(
+                readers,
+                plan=plan,
+                backend=self.backend,
+                runtime=runtime,
+            )
+            try:
+                runner = self._new_resident_runner(
+                    self._resident,
+                    max_sequence_length=admission.context_tokens,
+                    prefill_chunk_size=prefill_chunk_size,
+                    runtime=runtime,
+                )
+            except Exception:
+                self._resident.close()
+                self._resident = None
+                raise
+        self.runner = runner
+        if vision_plan is not None:
+            from hipengine.loading.qwen4_exp_vision_materialize import materialize_qwen4_exp_vision_weights
+            from hipengine.runtime.qwen4_exp_vision import Qwen4ExpVisionRunner
+            self._vision_resident = materialize_qwen4_exp_vision_weights(
+                vision_readers, plan=vision_plan, backend=self.backend,
+                runtime=self.runner.runtime,
+            )
+            try:
+                source = vision_readers[0]
+                self._vision_runner = Qwen4ExpVisionRunner(
+                    self._vision_resident,
+                    patch_weight0=source.tensor_data('v.patch_embd.weight'),
+                    patch_weight1=source.tensor_data('v.patch_embd.weight.1'),
+                    patch_bias=source.tensor_data('v.patch_embd.bias'),
+                    position_embedding=source.tensor_data('v.position_embd.weight'),
+                )
+            except Exception:
+                self._vision_resident.close()
+                self._vision_resident = None
+                raise
+
+    def _new_resident_runner(
+        self,
+        resident,
+        *,
+        max_sequence_length: int,
+        prefill_chunk_size: int,
+        runtime=None,
+    ):
+        """Build one resident runner under this generator's explicit controls."""
+
+        return Qwen4ExpGGUFResidentModelRunner(
+            resident,
+            max_sequence_length=max_sequence_length,
+            prefill_chunk_size=prefill_chunk_size,
+            backend=self.backend,
+            runtime=runtime,
+            moe_graph_enabled=self.moe_graph_enabled,
+            q4_dp4a_decode_enabled=self.q4_dp4a_decode_enabled,
+            q4_dp4a_decode_layers=self.q4_dp4a_decode_layers,
+            production_moe_prefill_enabled=self.production_moe_prefill_enabled,
+            q8_mmq_prefill_enabled=self.q8_mmq_prefill_enabled,
+            q8_selected_down_enabled=self.q8_selected_down_enabled,
+            q4_iu8_prefill_enabled=self.q4_iu8_prefill_enabled,
+            q4_iu8_layers=self.q4_iu8_layers,
+            q4_iu8_exact_enabled=self.q4_iu8_exact_enabled,
+            q51_iu8_exact_enabled=self.q51_iu8_exact_enabled,
+            q5k_iu8_risk_mult=self.q5k_iu8_risk_mult,
+            q51_iu8_risk_mult=self.q51_iu8_risk_mult,
+            q5k_iu8_exact_enabled=self.q5k_iu8_exact_enabled,
+            gr_iu8_policy=self.gr_iu8_policy,
+            q8_mmq_prepack_enabled=self.q8_mmq_prepack_enabled,
+            q8_mmq_f32_planes=self.q8_mmq_f32_planes,
+            q8_wmma_layer_scope=self.q8_wmma_layer_scope,
+            gguf_wmma_prefill_enabled=self.gguf_wmma_prefill_enabled,
+            qsa_flash_prefill_policy=self.qsa_flash_prefill_policy,
+            q8_dense_wide_policy=self.q8_dense_wide_policy,
+            raw_prefill_policy=self.raw_prefill_policy,
+            q8_dpp_reduction_enabled=self.q8_dpp_reduction_enabled,
+            expert_grid_policy=self.expert_grid_policy,
+        )
+
+    server_plain_ar_max_active_requests = QWEN4_EXP_DEFAULT_REQUEST_CAPACITY
+    server_plain_ar_max_active_requests_by_max_sequence_length = {
+        1024: QWEN4_EXP_DEFAULT_REQUEST_CAPACITY
+    }
+    supports_stream_many = True
+    supports_controlled_streaming = True
+    chat_template_family = "qwen4exp_embedded"
+    supports_grammar = True
+    model_owned_tool_grammar = True
+    chat_template_reasoning_effort = True
+
+    def resolve_speculative_mtp_serving_plan(
+        self,
+        *,
+        realized_group_rows: int,
+        resident_capacity: int,
+        candidate_budget: int,
+        sampling_mode: str,
+        kv_storage: str,
+        memory_fit: bool,
+        request_mode: str = "automatic",
+    ):
+        """Resolve the MTP serving scope from the model plugin's declarations.
+
+        The key is mechanical request and runtime identity only. ``auto`` KV
+        storage resolves to the provider's BF16 contract; any other storage
+        keeps its value so the declaration refuses it by name.
+        """
+
+        from hipengine.kernels.backends import hip_target_arch_for_backend
+        from hipengine.speculative.serving import (
+            SpeculativeMTPServingKey,
+            resolve_speculative_mtp_serving_plan,
+        )
+
+        if self._speculative_provider is None:
+            return None
+        requested_kv = str(kv_storage or "auto")
+        key = SpeculativeMTPServingKey(
+            artifact_sha256=None,
+            artifact_size_bytes=None,
+            content_verified=False,
+            backend=self.backend,
+            target_arch=hip_target_arch_for_backend(self.backend),
+            weight_quant=str(getattr(self.model_plugin, "default_quant", "") or "gguf"),
+            kv_storage="bf16" if requested_kv == "auto" else requested_kv,
+            kv_layout="uniform",
+            realized_group_rows=int(realized_group_rows),
+            resident_capacity=int(resident_capacity),
+            candidate_budget=int(candidate_budget),
+            sampling_mode=str(sampling_mode),
+            memory_fit=bool(memory_fit),
+        )
+        resolver = getattr(self.model_plugin, "resolve_speculative_mtp_serving_plan", None)
+        if callable(resolver):
+            return resolver(key=key, request_mode=str(request_mode))
+        return resolve_speculative_mtp_serving_plan(
+            (), key=key, request_mode=str(request_mode)
+        )
+
+    @property
+    def engine_loop_config_defaults(self):
+        # Protect-decode drains an active request before prefilling arrivals,
+        # so independent HTTP requests ran back to back and never shared a
+        # decode tick or the AR batch step. Fair alternation still prefilled
+        # one request to completion before the next, so a short request that
+        # arrived behind a long prompt waited for its whole prefill. The
+        # token-budget round rotates prefill chunks across requests and steps
+        # every decoding row in the same round; its prefill budget is this
+        # runner's admitted chunk, including the per-slice limit. The smaller
+        # decode-active round budget still bounds prefill when decode is due.
+        return {
+            "prefill_decode_policy": "token_budget",
+            "max_prefill_chunk_tokens": int(self.runner.prefill_chunk_size),
+            "round_prefill_token_budget": int(self.runner.prefill_chunk_size),
+            "decode_prefill_token_budget": min(1024, int(self.runner.prefill_chunk_size)),
+            "round_decode_row_budget": max(32, int(self._configured_resident_capacity)),
+        }
+
+    def _grammar_session(self, request):
+        if request.grammar is None:
+            return None
+        from hipengine.generation.grammar import GrammarSession
+        return GrammarSession(self.grammar_tokenizer,request.grammar)
+
+    @property
+    def grammar_tokenizer(self):
+        from hipengine.generation.grammar import make_tokenizer
+        with self._lock:
+            if self._grammar_tokenizer is None:
+                self._grammar_tokenizer = make_tokenizer(self.tokenizer)
+            return self._grammar_tokenizer
+
+    def _controlled_token(self, result, request, grammar, sampling_state=None, token_logprobs=None):
+        if sampling_state is not None:
+            params = request if request.eos_token_id is not None else replace(
+                request, eos_token_id=self.tokenizer.eos_token_id,
+            )
+            scores = result.logits if grammar is None else grammar.mask_logits(result.logits)
+            token_text = lambda token: self.tokenizer.decode((int(token),), skip_special=False)
+            sampled = select_token(scores, params, sampling_state, token_text_for_id=token_text)
+            if grammar is not None:
+                import numpy as np
+                if not np.isfinite(scores[sampled.token_id]):
+                    raise ValueError("thinking close token violates output grammar")
+                grammar.accept_token(sampled.token_id)
+            if sampling_state.has_token_text_constraint:
+                sampling_state.observe_selected_token_text(
+                    token_text(sampled.token_id),
+                    remaining_tokens=request.max_tokens - sampling_state.step_index,
+                    encode_text=self.tokenizer.encode,
+                )
+            if token_logprobs is not None and (request.logprobs or request.top_logprobs):
+                token_logprobs.append(TokenLogprob(
+                    token_id=sampled.token_id, token_text=token_text(sampled.token_id),
+                    logprob=sampled.logprob,
+                    top_logprobs=tuple((token, token_text(token), lp) for token, lp in sampled.top_logprobs),
+                    token_bytes=token_bytes_for_id(self.tokenizer, sampled.token_id),
+                    top_token_bytes=tuple(token_bytes_for_id(self.tokenizer, token) for token, _ in sampled.top_logprobs),
+                ))
+            return sampled.token_id
+        return int(result.token_id)
+
+    def render_chat_prompt(self, messages, *, tools=None, enable_thinking=False,
+                           add_generation_prompt=True, reasoning_effort=None):
+        from hipengine.chat.qwen4_exp import render_qwen4_exp_chat
+        return render_qwen4_exp_chat(
+            self.tokenizer.chat_template,messages,tools=tools,
+            enable_thinking=enable_thinking,add_generation_prompt=add_generation_prompt,
+            reasoning_effort=reasoning_effort)
+
+    @property
+    def supports_vision(self) -> bool:
+        return self._vision_runner is not None
+
+    def create_resident_model_runner(
+        self, *, capacity: int | None, config: Any | None = None
+    ) -> "Qwen4ExpResidentServingRunner":
+        del config
+        resolved = (
+            self._configured_resident_capacity
+            if capacity is None
+            else int(capacity)
+        )
+        if resolved <= 0 or resolved > self._configured_resident_capacity:
+            raise ValueError(
+                f"Qwen4Exp resident serving capacity must be within 1..{self._configured_resident_capacity}"
+            )
+        with self._lock:
+            current = self._resident_model_runner
+            if current is not None:
+                if current.capacity != resolved:
+                    raise RuntimeError(
+                        "Qwen4Exp resident runner capacity cannot change while live"
+                    )
+                return current
+            current = Qwen4ExpResidentServingRunner(self, capacity=resolved)
+            self._resident_model_runner = current
+            return current
+
+    def prepare(
+        self, *, max_sequence_length: int | None = None,
+        sampling_params: Any | None = None,
+    ) -> int:
+        """Report the admitted context; never change the model's QSA budget."""
+        with self._lock:
+            self._require_open()
+            if getattr(sampling_params,"kv_storage",None) not in (None,"auto","bf16"):
+                raise NotImplementedError("Qwen4Exp context admission currently supports BF16 KV only")
+            requested = self.runner.max_sequence_length if max_sequence_length is None else int(max_sequence_length)
+            if not 0 < requested <= self.runner.max_sequence_length:
+                raise ValueError("Qwen4Exp prepare exceeds admitted sequence capacity")
+            return requested
+
+    def prepare_request_scratch(
+        self,
+        *,
+        max_prompt_tokens: int,
+        max_new_tokens: int = 0,
+        sampling_params: Any | None = None,
+        max_batch_size: int = 1,
+        release_after_probe: bool = True,
+    ) -> dict[str, Any]:
+        del sampling_params, release_after_probe
+        batch = int(max_batch_size)
+        required = int(max_prompt_tokens) + max(0, int(max_new_tokens) - 1)
+        if batch <= 0 or batch > self.server_plain_ar_max_active_requests:
+            raise NotImplementedError("Qwen4Exp serving supports at most c2")
+        if required <= 0 or required > self.runner.max_sequence_length:
+            raise ValueError("Qwen4Exp serving scratch exceeds sequence capacity")
+        # A probe narrower than the live runner is covered by it: prepare()
+        # allocates every slot at full context, so the wider pool proves the
+        # narrower width too. Only a missing runner is created at probe width.
+        with self._lock:
+            live = self._resident_model_runner
+        if live is not None and live.capacity >= batch:
+            resident = live
+        else:
+            resident = self.create_resident_model_runner(capacity=batch)
+        resident.prepare(max_sequence_length=required)
+        return {
+            "schema": 1,
+            "backend": self.backend,
+            "execution_path": "qwen4exp_request_owned_runner_pool",
+            "max_batch_size": batch,
+            "max_sequence_length": required,
+            "released_after_probe": False,
+            "decode": resident.decode_telemetry(),
+        }
+
+    def decode_telemetry(self) -> dict[str, Any]:
+        """Report the resident serving decode path and its physical batch state.
+
+        Read-only and safe to call while requests are in flight: the resident
+        runner snapshots its counters under its own lock. Returns
+        ``decode_path = uninitialized`` before the engine loop builds the
+        resident runner, and ``unknown`` for a resident runner that does not
+        report decode telemetry.
+        """
+
+        with self._lock:
+            resident = self._resident_model_runner
+        if resident is None:
+            return {"decode_path": "uninitialized", "ar_batch": None}
+        probe = getattr(resident, "decode_telemetry", None)
+        if not callable(probe):
+            return {"decode_path": "unknown", "ar_batch": None}
+        payload = probe()
+        if not isinstance(payload, dict):
+            return {"decode_path": "unknown", "ar_batch": None}
+        return dict(payload)
+
+    def count_tokens(self, text: str) -> int:
+        self._require_open()
+        return len(self.tokenizer.encode(str(text)))
+
+    def tokenize(self, text: str) -> tuple[int, ...]:
+        self._require_open()
+        return tuple(int(token) for token in self.tokenizer.encode(str(text)))
+
+    def detokenize(
+        self, token_ids: Any, *, skip_special: bool = False
+    ) -> str:
+        self._require_open()
+        return str(
+            self.tokenizer.decode(
+                tuple(int(token) for token in token_ids),
+                skip_special=bool(skip_special),
+            )
+        )
+
+    def generate(self, request: GenerationRequest) -> list[str]:
+        return [output.text for output in self.generate_detailed(request)]
+
+    def generate_detailed(self, request: GenerationRequest) -> list[GenerationOutput]:
+        self._require_open()
+        _validate_row_seeds(request)
+        outputs: list[GenerationOutput] = []
+        for row_index, prompt in enumerate(request.prompts):
+            raise_if_generation_deadline_expired(request)
+            token_ids = (
+                [int(token) for token in prompt]
+                if not isinstance(prompt, str)
+                else [int(token) for token in self.tokenizer.encode(prompt)]
+            )
+            if len(token_ids) + request.max_tokens > self.runner.max_sequence_length:
+                raise ValueError("Qwen4Exp request exceeds admitted sequence capacity")
+            grammar = self._grammar_session(request)
+            sampling_state = _sampling_state(request, token_ids, row_index)
+            token_logprobs: list[TokenLogprob] = []
+            controlled = sampling_state is not None or grammar is not None or bool(request.suppress_token_ids or request.logit_bias)
+            prefill_kwargs = _qwen4_exp_compact_prefill_kwargs()
+            step_kwargs = _qwen4_exp_compact_step_kwargs()
+            if controlled:
+                prefill_kwargs["capture_logits"] = True
+                step_kwargs.update(capture_logits=True,token_id_resident=False)
+            result = None if request.max_tokens == 0 else self.runner.prefill(
+                token_ids,
+                **prefill_kwargs,
+            )
+            raise_if_generation_deadline_expired(request)
+            generated: list[int] = []
+            finish = FinishDetails(reason="length", length_limit=request.max_tokens)
+            for index in range(request.max_tokens):
+                raise_if_generation_deadline_expired(request)
+                token = self._controlled_token(result, request, grammar, sampling_state, token_logprobs)
+                generated.append(token)
+                finish = _token_finish(request, generated, grammar, self.tokenizer.eos_token_id)
+                if finish is not None:
+                    break
+                if index + 1 < request.max_tokens:
+                    result = self.runner.step(
+                        token,
+                        **step_kwargs,
+                    )
+            outputs.append(
+                GenerationOutput(
+                    text=self.tokenizer.decode(generated, skip_special=True),
+                    generated_token_ids=tuple(generated),
+                    token_logprobs=tuple(token_logprobs),
+                    finish_details=finish_details_with_sampling_state(
+                        replace(finish, sampler_mode=_sampling_mode(request, grammar)), sampling_state,
+                    ),
+                )
+            )
+        return outputs
+
+    @property
+    def supports_speculative(self) -> bool:
+        return self._speculative_provider is not None
+
+    @property
+    def supports_speculative_mtp(self) -> bool:
+        return self.supports_speculative
+
+    @property
+    def supports_speculative_grammar(self) -> bool:
+        return bool(getattr(self._speculative_provider, "supports_grammar", False))
+
+    def attach_speculative_provider(self, provider: Any) -> None:
+        self._require_open()
+        if self._speculative_provider is not None:
+            raise RuntimeError("Qwen4Exp generator already has a speculative provider")
+        self._speculative_provider = provider
+
+    def generate_speculative_detailed(
+        self, request: GenerationRequest
+    ) -> list[GenerationOutput]:
+        self._require_open()
+        if request.grammar is not None and not self.supports_speculative_grammar:
+            raise NotImplementedError("grammar-constrained speculative decoding is not supported")
+        if self._speculative_provider is None:
+            raise NotImplementedError("Qwen4Exp speculative provider is not attached")
+        return list(self._speculative_provider.generate_detailed(request))
+
+    def generate_speculative_mtp_detailed(
+        self, request: GenerationRequest
+    ) -> list[GenerationOutput]:
+        return self.generate_speculative_detailed(request)
+
+    def stream_speculative_detailed(self, request: GenerationRequest):
+        self._require_open()
+        if request.grammar is not None and not self.supports_speculative_grammar:
+            raise NotImplementedError("grammar-constrained speculative decoding is not supported")
+        if self._speculative_provider is None:
+            raise NotImplementedError("Qwen4Exp speculative provider is not attached")
+        yield from self._speculative_provider.stream_detailed(request)
+
+    def stream_speculative_mtp_detailed(self, request: GenerationRequest):
+        yield from self.stream_speculative_detailed(request)
+
+    def speculative_capabilities(self) -> dict[str, Any]:
+        if self._speculative_provider is None:
+            return {}
+        return dict(self._speculative_provider.capabilities())
+
+    def _encode_multimodal_input(self, media: Any):
+        from hipengine.runtime.qwen4_exp_vision import Qwen4ExpVisionFeatures
+
+        if isinstance(media, dict):
+            if "items" in media:
+                raw_items = tuple(media["items"])
+            else:
+                raw_items = tuple(
+                    ({"type": "image", "data": value} for value in media.get("images", ()))
+                ) + tuple(
+                    ({"type": "video", "data": value} for value in media.get("videos", ()))
+                )
+        elif isinstance(media, (list, tuple)):
+            raw_items = tuple({"type": "image", "data": value} for value in media)
+        else:
+            ndim = getattr(media, "ndim", None)
+            kind = "video" if ndim == 4 else "image"
+            raw_items = ({"type": kind, "data": media},)
+        if not raw_items:
+            raise ValueError("Qwen4Exp multimodal input is empty")
+        encoded = []
+        for item in raw_items:
+            if not isinstance(item, dict) or item.get("type") not in {"image", "video"}:
+                raise ValueError("Qwen4Exp media items require type=image|video and data")
+            kind = str(item["type"])
+            data = item.get("data")
+            if kind == "video":
+                method = getattr(self._vision_runner, "encode_video", None)
+                if not callable(method):
+                    raise NotImplementedError("attached Qwen4Exp vision runner lacks video support")
+                feature = method(data)
+            else:
+                method = getattr(self._vision_runner, "encode_image", None)
+                if callable(method):
+                    feature = method(data)
+                else:
+                    values = self._vision_runner.encode(data)
+                    feature = Qwen4ExpVisionFeatures(
+                        values, (1, 2, int(values.shape[0]) * 2), "image"
+                    )
+            if not isinstance(feature, Qwen4ExpVisionFeatures):
+                raise TypeError("Qwen4Exp vision runner returned an invalid feature object")
+            encoded.append(feature)
+        return tuple(encoded)
+
+    def generate_multimodal_detailed(
+        self,
+        prompt: str,
+        image: Any,
+        request: GenerationRequest,
+    ) -> GenerationOutput:
+        self._require_open()
+        if request.grammar is not None:
+            raise NotImplementedError("multimodal grammar decoding is not supported")
+        raise_if_generation_deadline_expired(request)
+        if self._vision_runner is None:
+            raise NotImplementedError("Qwen4Exp vision model is not attached")
+        if len(request.prompts) != 1:
+            raise ValueError("Qwen4Exp multimodal generation supports one request")
+        if plan_sampler(request).uses_host_logits:
+            raise NotImplementedError("Qwen4Exp multimodal sampling and logprobs are not supported")
+        features = self._encode_multimodal_input(image)
+        multimodal = render_qwen4_exp_multimodal_prompt(prompt, features)
+        token_ids = [int(token) for token in self.tokenizer.encode(multimodal.rendered)]
+        overrides, mrope_positions, next_rope_position = (
+            qwen4_exp_multimodal_token_control(token_ids, multimodal.features)
+        )
+        if len(token_ids) + request.max_tokens > min(
+            1024, self.runner.max_sequence_length
+        ):
+            raise ValueError("Qwen4Exp multimodal request exceeds 1K scope")
+        raise_if_generation_deadline_expired(request)
+        result = self.runner.prefill(
+            token_ids,
+            embedding_overrides=overrides,
+            **_qwen4_exp_compact_prefill_kwargs(),
+            mrope_positions=mrope_positions,
+        )
+        generated: list[int] = []
+        reason = "length"
+        for index in range(request.max_tokens):
+            raise_if_generation_deadline_expired(request)
+            token = int(result.token_id)
+            generated.append(token)
+            if not request.ignore_eos and token == self.tokenizer.eos_token_id:
+                reason = "eos"
+                break
+            if index + 1 < request.max_tokens:
+                position = next_rope_position + index
+                result = self.runner.step(
+                    token,
+                    rope_positions=(position, position, position),
+                    **_qwen4_exp_compact_step_kwargs(),
+                )
+        return GenerationOutput(
+            text=self.tokenizer.decode(generated, skip_special=True),
+            generated_token_ids=tuple(generated),
+            finish_details=FinishDetails(
+                reason=reason,
+                eos_token_id=(
+                    self.tokenizer.eos_token_id if reason == "eos" else None
+                ),
+                length_limit=(request.max_tokens if reason == "length" else None),
+                sampler_mode="greedy_multimodal_mrope",
+            ),
+            # The rendered prompt carries the chat template and one vision pad
+            # per encoded patch, so counting the caller's raw text would
+            # understate what the model actually read. The output field owns that
+            # count; the telemetry entry below mirrors it for diagnostics.
+            prompt_tokens=len(token_ids),
+            telemetry=GenerationTelemetry(
+                decode_state=DecodeState(
+                    prompt_tokens=len(token_ids),
+                    generated_tokens=len(generated),
+                ),
+                usage={"prompt_tokens": len(token_ids)},
+            ),
+        )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        resident_runner = self._resident_model_runner
+        if resident_runner is not None:
+            self._resident_model_runner = None
+            resident_runner.close()
+            return
+        if self._speculative_provider is not None:
+            self._speculative_provider.close()
+            self._speculative_provider = None
+        if self._vision_runner is not None:
+            self._vision_runner.close()
+            self._vision_runner = None
+        if self._vision_resident is not None:
+            self._vision_resident.close()
+            self._vision_resident = None
+        self.runner.close()
+        if self._resident is not None:
+            self._resident.close()
+            self._resident = None
+        self._closed = True
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Qwen4Exp generator is closed")
+
+
+@dataclass
+class _Qwen4ExpServingRow:
+    request_id: int
+    row_index: int
+    request: GenerationRequest
+    prompt_ids: tuple[int, ...]
+    submitted_at: float
+    prefill_started_at: float | None = None
+    prefill_completed_at: float | None = None
+    phase_completed_at: float | None = None
+    runner: Qwen4ExpGGUFResidentModelRunner | None = None
+    prefill_tokens_seen: int = 0
+    next_result: Any | None = None
+    generated_ids: list[int] = field(default_factory=list)
+    emitted_text: str = ""
+    grammar: Any | None = None
+    lifetime_request: GenerationRequest | None = None
+    mtp_budget: int = 0
+    draft: Any | None = None
+    mtp_steps: Any | None = None
+    mtp_output: GenerationOutput | None = None
+    previous_hidden: Any | None = None
+    mtp_prefill_device_rows: int = 0
+    mtp_prefill_cache_tiles: int = 0
+    sampling_state: RowSamplingState | None = None
+    token_logprobs: list[TokenLogprob] = field(default_factory=list)
+    mixed_mtp: bool = False
+    mixed_root_hidden: Any | None = None
+    mixed_proposed: int = 0
+    mixed_accepted: int = 0
+    mixed_cycles: int = 0
+    prompt_lookup: Any | None = None
+    mixed_widths: dict[int, int] = field(default_factory=dict)
+    mixed_target_rows: int = 0
+    prefix_chain: Any | None = None
+    prefix_eligible: bool = False
+    prefix_lookup: bool = False
+    prefix_matched_tokens: int = 0
+    prefix_reused_tokens: int = 0
+    prefix_restore_bytes: int = 0
+    prefix_restore_ms: float = 0.0
+    prefix_reason: str | None = None
+    prefix_targets: list = field(default_factory=list)
+    prefix_last_capture: int = 0
+    prefix_captures: int = 0
+
+    @property
+    def controlled(self):
+        return self.sampling_state is not None or self.grammar is not None or bool(self.request.suppress_token_ids or self.request.logit_bias)
+
+
+def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
+    """Give a c1 runner built after the profile bind the generator's decisions.
+
+    The binder publishes to the generator and to the runner it already finds
+    there; the serving pool clones further c1 staging runners on demand, and
+    those would otherwise keep the parent route while the same lanes serve the
+    request.
+    """
+
+    runner._profile_ignored_overrides = dict(
+        getattr(generator, '_profile_ignored_overrides', {}))
+    runner.dense_f16_gemm_variants = getattr(generator, "dense_f16_gemm_variants", ())
+    runner.dense_wide_tail_variant = getattr(generator, "dense_wide_tail_variant", None)
+    runner.dense_f16_pair_enabled = bool(
+        getattr(generator, "dense_f16_pair_enabled", False))
+    runner.dense_mmq_token64_enabled = bool(
+        getattr(generator, "dense_mmq_token64_enabled", False))
+    runner.dense_mmq_raw_vector_enabled = bool(
+        getattr(generator, "dense_mmq_raw_vector_enabled", False))
+    runner.dense_mmq_vec4_enabled = bool(
+        getattr(generator, "dense_mmq_vec4_enabled", False))
+    runner.qsa_wmma_enabled = bool(getattr(generator, "qsa_wmma_enabled", False))
+    runner.qsa_prefill_head_mode = str(
+        getattr(generator, "qsa_prefill_head_mode", "parent"))
+    runner.qsa_h256_prefill_mode = str(
+        getattr(generator, "qsa_h256_prefill_mode", "parent"))
+    runner.qsa_ordered_decode = bool(
+        getattr(generator, "qsa_ordered_decode", False))
+    runner.qsa_ordered_decode_v2 = bool(
+        getattr(generator, "qsa_ordered_decode_v2", False))
+    runner.moe_decode_warp = getattr(generator, "moe_decode_warp", frozenset())
+    runner.gdn_decode_rowsplit = getattr(generator, "gdn_decode_rowsplit", False)
+    runner.gdn_prefill_variant = getattr(generator, "gdn_prefill_variant", None)
+    runner.gdn_tile16_variant = getattr(generator, "gdn_tile16_variant", None)
+    runner.router_producer_variant = getattr(
+        generator, "router_producer_variant", None)
+    runner.gdn_register_prefill = getattr(generator, "gdn_register_prefill", False)
+    runner.gdn_peer_prefill_layers = getattr(
+        generator, "gdn_peer_prefill_layers", None)
+    runner.gdn_colwarps_prefill = bool(
+        getattr(generator, "gdn_colwarps_prefill", False))
+    runner.gdn_colwarps_layers = getattr(generator, 'gdn_colwarps_layers', None)
+    runner.q51_down_m1 = bool(getattr(generator, "q51_down_m1", False))
+    runner.q51_pair_prefill = bool(getattr(generator, "q51_pair_prefill", False))
+    runner.q51_fold128_prefill = bool(
+        getattr(generator, "q51_fold128_prefill", False))
+    runner.q51_fold_pair_prefill = bool(
+        getattr(generator, "q51_fold_pair_prefill", False))
+    runner.q51_register_cache = bool(
+        getattr(generator, "q51_register_cache", False))
+    runner.q51_row_publish = bool(getattr(generator, "q51_row_publish", False))
+    runner.q51_exact_grouped_down = bool(
+        getattr(generator, "q51_exact_grouped_down", True))
+    runner.routed_f16_enabled = bool(
+        getattr(generator, "routed_f16_enabled", False))
+    runner.q51_wmma_down = bool(
+        getattr(generator, "q51_wmma_down", False))
+    runner.q51_out8 = bool(getattr(generator, "q51_out8", True))
+    runner.q4_exact_grouped_gate = bool(
+        getattr(generator, "q4_exact_grouped_gate", True))
+    runner.q4_exact_grouped_all = bool(
+        getattr(generator, "q4_exact_grouped_all", True))
+    runner.q4_out4 = bool(getattr(generator, "q4_out4", True))
+    runner.q4_dp4a_decode_enabled = getattr(
+        generator, "q4_dp4a_decode_enabled", None)
+    runner.q4_dp4a_decode_layers = getattr(
+        generator, "q4_dp4a_decode_layers", None)
+    runner.production_moe_prefill_enabled = getattr(
+        generator, "production_moe_prefill_enabled", None)
+    runner.q8_mmq_prepack_enabled = getattr(generator, 'q8_mmq_prepack_enabled', None)
+    runner.q8_mmq_f32_planes = getattr(generator, 'q8_mmq_f32_planes', None)
+    runner.q8_mmq_prefill_enabled = getattr(
+        generator, "q8_mmq_prefill_enabled", None)
+    runner.gguf_wmma_prefill_enabled = getattr(generator, 'gguf_wmma_prefill_enabled', None)
+    runner.qsa_flash_prefill_policy = getattr(generator, 'qsa_flash_prefill_policy', None)
+    runner.q8_wmma_layer_scope = getattr(
+        generator, "q8_wmma_layer_scope", None)
+    runner.raw_prefill_policy = getattr(generator, 'raw_prefill_policy', None)
+    runner.q8_dpp_reduction_enabled = getattr(generator, 'q8_dpp_reduction_enabled', None)
+    runner.expert_grid_policy = getattr(generator, 'expert_grid_policy', None)
+    runner.q8_dense_wide_policy = getattr(
+        generator, "q8_dense_wide_policy", None)
+    runner.q4_bundle_prefill = bool(getattr(generator, "q4_bundle_prefill", False))
+    runner.q4_pair_prefill = bool(getattr(generator, "q4_pair_prefill", False))
+    runner.q8_wave_scale_prefill = bool(getattr(generator, "q8_wave_scale_prefill", False))
+    runner.gr_wave_scale = bool(getattr(generator, "gr_wave_scale", False))
+    runner.gr_wide = bool(getattr(generator, "gr_wide", False))
+    runner.gr_iu8_policy = getattr(generator, 'gr_iu8_policy', None)
+    runner.gr_dpp_reduction = bool(
+        getattr(generator, "gr_dpp_reduction", False))
+    runner.q4_tile_m = getattr(generator, "q4_tile_m", None)
+    runner.q4_tile_n = getattr(generator, "q4_tile_n", None)
+    runner.q8_wmma_tiles = getattr(generator, "q8_wmma_tiles", None)
+    runner.forkb_grouped_down = bool(
+        getattr(generator, "forkb_grouped_down", False))
+    runner.q5k_row4_prefill = bool(getattr(generator, "q5k_row4_prefill", False))
+    runner.q8_down_row4_prefill = bool(
+        getattr(generator, "q8_down_row4_prefill", False))
+    runner.q8_down_bundle_prefill = bool(
+        getattr(generator, "q8_down_bundle_prefill", False))
+    runner.q8_down_register = bool(getattr(generator, "q8_down_register", False))
+    runner.q8_mapped_down = bool(getattr(generator, "q8_mapped_down", False))
+    runner.q8_down_variant = getattr(generator, "q8_down_variant", None)
+    runner.q8_selected_down_enabled = getattr(generator, 'q8_selected_down_enabled', None)
+    runner.q4_iu8_prefill_enabled = getattr(generator, 'q4_iu8_prefill_enabled', None)
+    runner.q4_iu8_layers = getattr(generator, 'q4_iu8_layers', None)
+    runner.q4_iu8_planes = getattr(generator, 'q4_iu8_planes', None)
+    runner.q4_iu8_risk_mult = getattr(generator, 'q4_iu8_risk_mult', None)
+    runner.q5k_iu8_risk_mult = getattr(generator, 'q5k_iu8_risk_mult', None)
+    runner.q51_iu8_risk_mult = getattr(generator, 'q51_iu8_risk_mult', None)
+    runner.q4_iu8_exact_enabled = getattr(generator, 'q4_iu8_exact_enabled', None)
+    runner.q51_iu8_exact_enabled = getattr(generator, 'q51_iu8_exact_enabled', None)
+    runner.q5k_iu8_exact_enabled = getattr(generator, 'q5k_iu8_exact_enabled', None)
+    return runner
+
+
+class Qwen4ExpResidentServingRunner(
+    Qwen4ExpServingMixed, Qwen4ExpServingMTP, Qwen4ExpServingPrefix
+):
+    """Request-owned c2 runner pool over one shared Qwen4Exp weight layout."""
+
+    supports_stream_token_logprobs = True
+    # A prefill chunk and the batch decode step use different owners (a
+    # staging runner, the batch slots), so one token-budget round runs both.
+    supports_prefill_decode_same_round = True
+    supports_multiple_prefill_quanta_per_round = False
+
+    def __init__(self, generator: Qwen4ExpGGUFTextGenerator, *, capacity: int) -> None:
+        self.generator = generator
+        self.capacity = int(capacity)
+        # c1 runners that prefill every request and keep the rows the batch
+        # cannot hold (MTP rows, requests longer than a batch slot).
+        self.staging_capacity = min(
+            self.capacity, int(getattr(generator, "_staging_capacity", self.capacity))
+        )
+        self._rows: dict[int, _Qwen4ExpServingRow] = {}
+        self._outputs: dict[int, GenerationOutput] = {}
+        self._all_runners = [generator.runner]
+        self._available = [generator.runner]
+        # Full-model AR decode batch. ``_ar_batch_mode`` is pinned at the first
+        # prepare() so one serving runner never mixes the c1 step path and the
+        # shared N-row step path for plain AR requests.
+        self._ar_batch: Qwen4ExpARBatchOwner | None = None
+        self._ar_batch_mode: str | None = None
+        self._demotions = 0
+        self._prefill_slices = deque(maxlen=64)
+        self._mixed_pass_samples = deque(maxlen=64)
+        self._closed = False
+        self._init_mtp()
+        self._init_prefix()
+
+    @property
+    def active_request_ids(self) -> tuple[int, ...]:
+        return tuple(self._rows)
+
+    def prepare(self, *, max_sequence_length: int | None = None) -> int:
+        if self._closed:
+            raise RuntimeError("Qwen4Exp serving runner is closed")
+        required = (
+            self.generator.runner.max_sequence_length
+            if max_sequence_length is None
+            else int(max_sequence_length)
+        )
+        if required <= 0 or required > self.generator.runner.max_sequence_length:
+            raise ValueError("Qwen4Exp serving prepare exceeds sequence capacity")
+        if self.generator._resident is None and self.staging_capacity > 1:
+            raise RuntimeError("Qwen4Exp c2 requires model-owned resident weights")
+        while len(self._all_runners) < self.staging_capacity:
+            runner = self.generator._new_resident_runner(
+                self.generator._resident,
+                max_sequence_length=self.generator.runner.max_sequence_length,
+                prefill_chunk_size=self.generator.runner.prefill_chunk_size,
+                runtime=self.generator.runner.runtime,
+            )
+            _inherit_lane_decisions(self.generator, runner)
+            self._all_runners.append(runner)
+            self._available.append(runner)
+        # MTP owners first: the batch pool is sized from what they leave.
+        self._prepare_mtp()
+        self._prepare_ar_batch()
+        return required
+
+    def _prepare_ar_batch(self) -> None:
+        """Select and build the AR decode path exactly once.
+
+        A build failure is not cached: the next prepare() retries and raises
+        again, so a caller that ignored the first error cannot fall through to
+        the c1 path with the batch still selected.
+        """
+
+        if self._ar_batch is not None or self._ar_batch_mode is not None:
+            return
+        if self.generator._resident is None:
+            # External runners do not own the resident batch allocations.
+            self._ar_batch_mode = "qwen4exp_c1_request_owned_step"
+            return
+        slots = self.capacity
+        positions = batch_slot_positions(self.generator.runner.max_sequence_length)
+        owner = Qwen4ExpARBatchOwner(
+            batch_factory=lambda: make_qwen4_exp_ar_batch_runner(
+                self.generator, state_slots=slots, max_positions=positions,
+            ),
+            state_slots=slots,
+            max_positions=positions,
+        )
+        owner.ensure()
+        self._ar_batch = owner
+        self._ar_batch_mode = owner.label
+
+    def prepare_request_scratch(
+        self,
+        *,
+        max_prompt_tokens: int,
+        max_new_tokens: int = 0,
+        sampling_params: Any | None = None,
+        max_batch_size: int = 1,
+        release_after_probe: bool = True,
+    ) -> dict[str, Any]:
+        del sampling_params, release_after_probe
+        batch = int(max_batch_size)
+        if batch <= 0 or batch > self.capacity:
+            raise NotImplementedError(
+                f"Qwen4Exp resident runner owns at most {self.capacity} rows"
+            )
+        required = int(max_prompt_tokens) + max(0, int(max_new_tokens) - 1)
+        self.prepare(max_sequence_length=required)
+        return {
+            "schema": 1,
+            "backend": self.generator.backend,
+            "execution_path": "qwen4exp_request_owned_runner_pool",
+            "max_batch_size": batch,
+            "max_sequence_length": required,
+            "resident_runners": self.staging_capacity,
+            "released_after_probe": False,
+            "decode": self.decode_telemetry(),
+        }
+
+    def prompt_tokens(self, prompt: Any) -> tuple[int, ...]:
+        if isinstance(prompt, str):
+            values = tuple(int(token) for token in self.generator.tokenizer.encode(prompt))
+        else:
+            values = tuple(int(token) for token in prompt)
+        if not values:
+            raise ValueError("Qwen4Exp prompt tokenization produced no IDs")
+        return values
+
+    def scheduler_max_new_tokens(self, request: GenerationRequest) -> int:
+        return max(1, int(request.max_tokens))
+
+    def register_batch(
+        self,
+        request_ids: Sequence[int],
+        request: GenerationRequest,
+        *,
+        prompt_rows: Sequence[Sequence[int]],
+    ) -> None:
+        _validate_row_seeds(request)
+        ids = tuple(int(value) for value in request_ids)
+        prompts = tuple(tuple(int(token) for token in row) for row in prompt_rows)
+        if len(ids) != len(request.prompts) or len(prompts) != len(ids):
+            raise ValueError("Qwen4Exp request IDs/prompts must align")
+        now = time.perf_counter()
+        for row_index, (request_id, prompt_ids) in enumerate(
+            zip(ids, prompts, strict=True)
+        ):
+            if request_id in self._rows or request_id in self._outputs:
+                raise ValueError(f"request_id {request_id} is already registered")
+            required = len(prompt_ids) + max(0, int(request.max_tokens) - 1)
+            if required > self.generator.runner.max_sequence_length:
+                raise ValueError("Qwen4Exp native request exceeds sequence capacity")
+            self._rows[request_id] = _Qwen4ExpServingRow(
+                request_id, row_index, request, prompt_ids, now,
+                grammar=self.generator._grammar_session(request),
+                sampling_state=_sampling_state(request, prompt_ids, row_index),
+            )
+
+    def reserve_admission(self, request: RequestState) -> None:
+        self.prepare()
+        row = self._row(request.request_id)
+        if int(row.request.max_tokens) == 0:
+            return
+        if not self._available:
+            raise RuntimeError("Qwen4Exp scheduler has no free request runner")
+        row.runner = self._available.pop()
+        try:
+            row.runner.reset()
+            self._reserve_mtp(row)
+            self._reserve_ar_batch(row)
+            return self._restore_prefix(row, request)
+        except BaseException:
+            self._release_runner(row)
+            raise
+
+    def _row_extent(self, row) -> int:
+        return len(row.prompt_ids) + max(0, int(row.request.max_tokens) - 1)
+
+    def _batch_row(self, row) -> bool:
+        """Whether ``row`` decodes in the shared batch once it is prefilled."""
+
+        owner = self._ar_batch
+        return bool(
+            owner is not None and owner.fits(self._row_extent(row)) and (
+                not row.mtp_budget or (
+                    not getattr(row.request, 'speculative_mtp_automatic', False)
+                    and getattr(owner.runner, 'supports_mixed_target', False)
+                    and _shared_mtp_target_enabled()
+                )
+            )
+        )
+
+    def plan_admission(self, pending, *, max_items: int):
+        """Admit, in arrival order, the rows the free owners can hold now.
+
+        Every row needs a staging runner to prefill. A batch row also needs a
+        batch slot and the pool blocks its extent holds; it gives the staging
+        runner back after its import. Admission stops at the first row that
+        does not fit, so a large request is not starved by smaller arrivals.
+        """
+
+        owner = self._ar_batch
+        runners = len(self._available)
+        drafts = len(self._available_drafts)
+        slots = 0 if owner is None else owner.free_slot_count
+        blocks = 0 if owner is None else owner.free_block_count
+        selected: list[int] = []
+        for request in tuple(pending)[: int(max_items)]:
+            request_id = int(request.request_id)
+            row = self._rows.get(request_id)
+            if row is None or int(row.request.max_tokens) == 0:
+                selected.append(request_id)
+                continue
+            if runners <= 0:
+                break
+            if row.mtp_budget:
+                if drafts <= 0:
+                    break
+                drafts -= 1
+            if self._batch_row(row) and owner.failure is None:
+                # A failed owner admits the row so its reservation refuses it
+                # by name.
+                need = owner.blocks_for_positions(self._row_extent(row))
+                if slots <= 0 or blocks < need:
+                    break
+                slots -= 1
+                blocks -= need
+            runners -= 1
+            selected.append(request_id)
+        return tuple(selected)
+
+    def _reserve_ar_batch(self, row) -> None:
+        if not self._batch_row(row):
+            # MTP rows and requests the batch cannot hold keep their c1 runner.
+            return
+        self._ar_batch.reserve(row.request_id, positions=self._row_extent(row))
+        row.mixed_mtp = bool(row.mtp_budget)
+
+    def rollback_admission(self, request: RequestState) -> None:
+        self._release_runner(self._row(request.request_id))
+
+    def prefill_batch(self, work: WorkItem, *, commit: bool) -> None:
+        if not commit:
+            raise ValueError("Qwen4Exp native prefill requires commit=True")
+        for request_id, token_row in zip(
+            work.request_ids, work.token_rows, strict=True
+        ):
+            row = self._row(request_id)
+            try:
+                self._prefill_row(row, token_row)
+            except _RequestRetired:
+                # The engine probes request_cancel_reason and reclaims this row
+                # after the bounded work item; a peer remains runnable.
+                continue
+
+    def prefill_batch_resumable(self, work, *, commit):
+        """Return unfinished request ids after bounded layer work, before decode."""
+        if not commit:
+            raise ValueError("Qwen4Exp native prefill requires commit=True")
+        incomplete = []
+        for request_id, token_row in zip(work.request_ids, work.token_rows, strict=True):
+            row = self._row(request_id)
+            try:
+                if not self._prefill_row(row, token_row, resumable=True):
+                    incomplete.append(request_id)
+            except _RequestRetired:
+                continue
+        return tuple(incomplete)
+
+    def _prefill_row(self, row, token_row, *, resumable=False):
+        self._check_request_live(row)
+        chunk = tuple(int(token) for token in token_row)
+        start = row.prefill_tokens_seen
+        if chunk != row.prompt_ids[start : start + len(chunk)]:
+            raise RuntimeError("Qwen4Exp native prefill chunk drift")
+        if int(row.request.max_tokens) == 0:
+            row.prefill_tokens_seen += len(chunk)
+            return True
+        if row.runner is None:
+            raise RuntimeError("Qwen4Exp admitted row has no runner")
+        if row.prefill_started_at is None:
+            row.prefill_started_at = time.perf_counter()
+        prefill_kwargs = _qwen4_exp_compact_prefill_kwargs()
+        if row.controlled:
+            prefill_kwargs["capture_logits"] = True
+        if row.mtp_budget:
+            prefill_kwargs["capture_hidden_seeds"] = True
+            if callable(getattr(row.draft, "prime_prompt_device_chunk", None)):
+                prefill_kwargs["hidden_seed_consumer"] = lambda tokens, buffer: self._consume_mtp_hidden(row, tokens, buffer)
+        pending = getattr(row.runner, "_pending_prefill_append", None)
+        resume = getattr(row.runner, "prefill_append_resumable", None)
+        rest = ()
+        if callable(resume) and (resumable or pending is not None):
+            pending_tokens = pending[2] if pending is not None else chunk
+            if chunk[:len(pending_tokens)] != pending_tokens:
+                raise RuntimeError("Qwen4Exp resumed prefill chunk drift")
+            result = resume(pending_tokens, **prefill_kwargs)
+            while result is None and not resumable:
+                result = resume(pending_tokens, **prefill_kwargs)
+            if result is None:
+                return False
+            rest = chunk[len(pending_tokens):]
+            chunk = pending_tokens
+        else:
+            result = row.runner.prefill_append(chunk, **prefill_kwargs)
+        self._check_request_live(row)
+        if row.mtp_budget:
+            self._prefill_mtp(row, chunk, result)
+        row.prefill_tokens_seen += len(chunk)
+        # Before the AR batch import returns the staging runner to the pool.
+        self._capture_prefix(row)
+        if rest:
+            return self._prefill_row(row, rest)
+        if row.prefill_tokens_seen == len(row.prompt_ids):
+            row.next_result = result
+            self._import_ar_batch(row)
+            row.prefill_completed_at = time.perf_counter()
+        return True
+
+    def _import_ar_batch(self, row) -> None:
+        """Move a completed c1 prefill into the row's batch slot, once.
+
+        The staging runner returns to the pool as soon as the copy is made, so
+        it can prefill the next arrival while this row decodes in the batch.
+        """
+
+        owner = self._ar_batch
+        if owner is None or not owner.owns(row.request_id):
+            return
+        owner.import_prefilled(row.request_id, row.runner)
+        self._return_staging_runner(row)
+
+    def _return_staging_runner(self, row) -> None:
+        runner, row.runner = row.runner, None
+        if runner is not None and runner in self._all_runners and runner not in self._available:
+            self._available.append(runner)
+
+    def _demotion_wanted(self, row) -> bool:
+        """Whether an automatic MTP row should rejoin the shared batch now.
+
+        MTP is the faster route for a request that runs alone; once another
+        request is registered the shared batch serves both better than a
+        speculative row on its own c1 runner beside the batch. Only a row the
+        server selected for MTP itself is returned; an explicit request keeps
+        its route.
+        """
+
+        owner = self._ar_batch
+        if (
+            owner is None
+            or not row.mtp_budget
+            or not getattr(row.request, "speculative_mtp_automatic", False)
+            or not row.generated_ids
+            or row.mtp_output is not None
+            or len(self._rows) < 2
+        ):
+            return False
+        extent = self._row_extent(row)
+        return bool(
+            owner.fits(extent)
+            and owner.free_slot_count > 0
+            and owner.free_block_count >= owner.blocks_for_positions(extent)
+        )
+
+    def _demote_mtp_row(self, row) -> None:
+        """Continue an automatic MTP row as a plain batch row.
+
+        Between cycles the target runner has consumed every committed token
+        but the last one, which was already published. One c1 step feeds it,
+        which leaves exactly the state a plain AR row has after publishing a
+        token; that state is imported into a batch slot and the draft and the
+        staging runner are released.
+        """
+
+        last = int(row.generated_ids[-1])
+        if row.mtp_steps is not None:
+            row.mtp_steps.close()
+            row.mtp_steps = None
+        draft, row.draft = row.draft, None
+        if draft is not None and draft not in self._available_drafts:
+            self._available_drafts.append(draft)
+        step_kwargs = _qwen4_exp_compact_step_kwargs()
+        if row.controlled:
+            step_kwargs.update(capture_logits=True, token_id_resident=False)
+        row.next_result = row.runner.step(last, **step_kwargs)
+        row.mtp_budget = 0
+        self._ar_batch.reserve(row.request_id, positions=self._row_extent(row))
+        self._import_ar_batch(row)
+        self._demotions += 1
+
+    def decode_batch(
+        self, work: WorkItem, *, commit: bool
+    ) -> tuple[GeneratedToken, ...]:
+        if not commit:
+            raise ValueError("Qwen4Exp native decode requires commit=True")
+        mixed = self._mixed_k0_decode(work)
+        if mixed is not None:
+            return mixed
+        generated: list[GeneratedToken | None] = []
+        # Rows whose state lives in the shared AR batch. Their next token is
+        # sampled first and then stepped once for the whole row set, so
+        # publication waits until that single call returns.
+        batched: list[tuple[int, _Qwen4ExpServingRow, int]] = []
+        for request_id in work.request_ids:
+            row = self._row(request_id)
+            if self.request_cancel_reason(request_id) is not None:
+                continue
+            if self._ar_batch is not None and self._ar_batch.failed(request_id):
+                raise RuntimeError(
+                    f"Qwen4Exp request {request_id} lost its AR batch slot to a "
+                    "failed step; it cannot continue on the c1 path"
+                )
+            if int(row.request.max_tokens) == 0:
+                finish = FinishDetails(
+                    reason="length", length_limit=0, sampler_mode="greedy"
+                )
+                generated.append(
+                    GeneratedToken(
+                        int(request_id), 0, finished=True,
+                        stream_chunk=GenerationStreamChunk(
+                            text="", finish_details=finish,
+                            generated_token_ids=(),
+                        ),
+                    )
+                )
+                continue
+            if row.next_result is None or (
+                row.runner is None and not self._ar_batch_owns(row)
+            ):
+                raise RuntimeError("Qwen4Exp native row is not prefilled")
+            if self._demotion_wanted(row):
+                self._demote_mtp_row(row)
+            if row.mixed_mtp:
+                token = self.generator._controlled_token(
+                    row.next_result, row.request, row.grammar, row.sampling_state, row.token_logprobs,
+                )
+                row.generated_ids.append(token)
+                generated.append(self._published_token(row, token, self._finish(row)))
+                continue
+            if row.mtp_budget:
+                progress, _ = self._advance_mtp(row, 0)
+                if progress is None:
+                    continue
+                if len(progress.token_ids) != 1:
+                    raise RuntimeError("Flash-Next root/K0 must emit one token")
+                generated.append(
+                    self._published_token(row, progress.token_ids[0], self._finish(row))
+                )
+                continue
+            token = self.generator._controlled_token(
+                row.next_result, row.request, row.grammar, row.sampling_state, row.token_logprobs,
+            )
+            row.generated_ids.append(token)
+            finish = self._finish(row)
+            if finish is None and self._ar_batch_owns(row):
+                # A placeholder keeps the published order equal to the work
+                # item's request order; it is filled or dropped below.
+                generated.append(None)
+                batched.append((len(generated) - 1, row, token))
+                continue
+            if finish is None:
+                step_kwargs = _qwen4_exp_compact_step_kwargs()
+                if row.controlled:
+                    step_kwargs.update(capture_logits=True, token_id_resident=False)
+                row.next_result = row.runner.step(token, **step_kwargs)
+                if self.request_cancel_reason(request_id) is not None:
+                    row.generated_ids.pop()
+                    continue
+            generated.append(self._published_token(row, token, finish))
+        if batched:
+            self._step_ar_batch([(row, token) for _, row, token in batched])
+            for index, row, token in batched:
+                if self.request_cancel_reason(row.request_id) is not None:
+                    # The shared step advanced this slot, but the row cancelled
+                    # while it ran. Publish nothing; reclaim releases the slot.
+                    row.generated_ids.pop()
+                    continue
+                generated[index] = self._published_token(row, token, None)
+        return tuple(item for item in generated if item is not None)
+
+    def _published_token(self, row, token, finish):
+        visible = self._visible_ids(row, finish)
+        delta = self._stream_text_delta(row, visible, final=finish is not None)
+        return GeneratedToken(
+            int(row.request_id), token, finished=finish is not None,
+            stream_chunk=GenerationStreamChunk(
+                text=delta,
+                token_logprobs=tuple(row.token_logprobs[-1:]) if len(visible) == len(row.generated_ids) else (),
+                finish_details=finish,
+                generated_token_ids=(
+                    tuple(row.generated_ids) if finish is not None else None
+                ),
+                # A stream that already published text never receives the
+                # reclaimed output, so the terminal chunk carries the telemetry.
+                telemetry=(
+                    self._with_prefix_telemetry(
+                        row,
+                        self._mixed_telemetry(row)
+                        if row.mixed_mtp or row.mixed_widths
+                        else self._ar_batch_telemetry(row),
+                    )
+                    if finish is not None else None
+                ),
+            ),
+        )
+
+    def _ar_batch_owns(self, row) -> bool:
+        owner = self._ar_batch
+        return owner is not None and owner.owns(row.request_id)
+
+    def _step_ar_batch(self, rows) -> None:
+        """Advance every batched row with exactly one N-row batch call."""
+
+        owner = self._ar_batch
+        if owner is None:
+            raise RuntimeError("Qwen4Exp AR batch step without a batch owner")
+        results = owner.step(
+            [(row.request_id, token) for row, token in rows],
+            # One readback serves the whole row set: a controlled row needs its
+            # full logits, an uncontrolled row only needs the committed argmax.
+            capture_logits=any(row.controlled for row, _ in rows),
+        )
+        for row, _ in rows:
+            row.next_result = results[row.request_id]
+
+    def _stream_text_delta(self, row, visible, *, final):
+        text = self.generator.tokenizer.decode(visible, skip_special=True)
+        if not final:
+            # Byte-fallback tokens may end inside a UTF-8 codepoint. Do not
+            # publish a replacement character that the next token will repair.
+            text = text.rstrip("\ufffd")
+        if text.startswith(row.emitted_text):
+            delta = text[len(row.emitted_text):]
+        elif final and row.emitted_text.startswith(text):
+            # A terminal stop suffix is held by the service's token filter.
+            delta = ""
+        else:
+            raise RuntimeError("Flash-Next tokenizer rewrote published text")
+        row.emitted_text = text
+        return delta
+
+    def prepare_speculative_stream_events(self, request_ids):
+        rows = {rid: self._row(rid) for rid in request_ids}
+        return lambda events: self._decorate_speculative_stream_events(events, rows)
+
+    def _decorate_speculative_stream_events(self, events, rows):
+        """Decode only scheduler-committed IDs, never provisional candidates."""
+        remaining = {}
+        for event in events:
+            remaining[event.request_id] = remaining.get(event.request_id, 0) + 1
+        decorated = []
+        for event in events:
+            row = rows[event.request_id]
+            index = len(row.generated_ids) - remaining[event.request_id]
+            remaining[event.request_id] -= 1
+            finish = self._finish(row) if event.finished else None
+            visible = self._visible_ids(row, finish) if event.finished else tuple(row.generated_ids[:index + 1])
+            delta = self._stream_text_delta(row, visible, final=event.finished)
+            chunk = replace(
+                event.stream_chunk,
+                text=delta,
+                token_logprobs=tuple(row.token_logprobs[index:index + 1]) if index < len(visible) else (),
+                finish_details=finish,
+            )
+            if event.finished:
+                chunk = replace(chunk, telemetry=self._with_prefix_telemetry(row, chunk.telemetry))
+            decorated.append(replace(event, stream_chunk=chunk))
+        return tuple(decorated)
+
+    def compact_batch(self, moves: Sequence[SlotMove]) -> None:
+        # Physical batch slots are pinned per request at admission and never
+        # follow the scheduler's slot indices, so compaction moves no state.
+        for move in moves:
+            row = self._row(move.request_id)
+            if (row.mtp_budget and not row.mixed_mtp
+                    and self._ar_batch is not None and self._ar_batch.owns(move.request_id)):
+                raise RuntimeError(
+                    "a Flash-Next MTP row must not hold an AR batch slot"
+                )
+
+    def reclaim(self, completed: CompletedRequest) -> None:
+        row = self._rows.pop(int(completed.request_id), None)
+        if row is None:
+            return
+        finish = completed.finish_details
+        if completed.finish_reason in {"cancel", "disconnect", "timeout"}:
+            # A cancellation can arrive between native work and the engine's
+            # publication check. Only scheduler-committed IDs are observable.
+            row.generated_ids[:] = completed.generated_tokens
+            row.mtp_output = None
+        else:
+            finish = self._finish(row) or completed.finish_details
+        visible = self._visible_ids(row, finish)
+        telemetry = None if row.mtp_output is None else row.mtp_output.telemetry
+        if row.mixed_mtp or row.mixed_widths:
+            telemetry = self._mixed_telemetry(row)
+        if telemetry is None:
+            telemetry = self._ar_batch_telemetry(row)
+        telemetry = self._with_prefix_telemetry(row, telemetry)
+        self._outputs[row.request_id] = GenerationOutput(
+            text=self.generator.tokenizer.decode(visible, skip_special=True),
+            generated_token_ids=tuple(row.generated_ids),
+            token_logprobs=tuple(row.token_logprobs[:len(visible)]),
+            finish_details=finish,
+            telemetry=telemetry,
+        )
+        self._release_runner(row)
+
+    def has_outputs(self, request_ids: Sequence[int]) -> bool:
+        return all(int(value) in self._outputs for value in request_ids)
+
+    def missing_outputs(self, request_ids: Sequence[int]) -> list[int]:
+        return [int(value) for value in request_ids if int(value) not in self._outputs]
+
+    def take_outputs(self, request_ids: Sequence[int]) -> list[GenerationOutput]:
+        return [self._outputs.pop(int(value)) for value in request_ids]
+
+    def discard(self, request_ids: Sequence[int]) -> None:
+        for request_id in request_ids:
+            rid = int(request_id)
+            row = self._rows.pop(rid, None)
+            if row is not None:
+                self._release_runner(row)
+            self._outputs.pop(rid, None)
+
+    def finalize_batch(
+        self,
+        request: GenerationRequest,
+        request_ids: Sequence[int],
+        outputs: Sequence[GenerationOutput],
+    ) -> None:
+        del request, request_ids, outputs
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for row in tuple(self._rows.values()):
+            self._release_runner(row)
+        self._rows.clear()
+        self._outputs.clear()
+        self._close_prefix()
+        if self._ar_batch is not None:
+            self._ar_batch.close()
+            self._ar_batch = None
+        self._close_mtp()
+        primary = self.generator.runner
+        for runner in reversed(self._all_runners):
+            if runner is not primary:
+                runner.close()
+        self._all_runners.clear()
+        self._available.clear()
+        self.generator._resident_model_runner = None
+        self.generator.close()
+
+    def _row(self, request_id: int) -> _Qwen4ExpServingRow:
+        try:
+            return self._rows[int(request_id)]
+        except KeyError as exc:
+            raise KeyError(f"unknown Qwen4Exp request_id {request_id}") from exc
+
+    def _ar_batch_telemetry(self, row: _Qwen4ExpServingRow) -> GenerationTelemetry | None:
+        """Report the physical widths this row's own decode steps ran at.
+
+        Read before ``_release_runner`` discards the lease. A row that never
+        held a batch slot reports nothing here rather than a fabricated width,
+        and an MTP row keeps its own provider telemetry.
+        """
+
+        owner = self._ar_batch
+        if owner is None:
+            return None
+        batch = owner.request_telemetry(row.request_id)
+        if batch is None:
+            return None
+        return GenerationTelemetry(
+            decode_state=DecodeState(
+                request_id=str(row.request_id),
+                prompt_tokens=len(row.prompt_ids),
+                generated_tokens=len(row.generated_ids),
+                step_index=len(row.generated_ids),
+                execution_path=str(batch["execution_path"]),
+            ),
+            event="generation_complete",
+            diagnostics={"decode_batch": batch},
+        )
+
+    def _request_phase_telemetry(self, row):
+        """Backend wall intervals, including scheduler waits, not GPU cost.
+
+        Prefill spans the first suffix work through target/draft catch-up and
+        batch import. Restore happens before that interval. Decode starts when
+        the prompt's first output is ready and ends at terminal publication.
+        Freeze the endpoint so later reclamation cannot extend the measurement.
+        """
+        if row.phase_completed_at is None:
+            row.phase_completed_at = time.perf_counter()
+        start, prefilled, end = row.prefill_started_at, row.prefill_completed_at, row.phase_completed_at
+        generated = len(row.generated_ids)
+        return {
+            "schema": 1,
+            "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+            "complete": start is not None and prefilled is not None and generated > 0,
+            "registered_to_prefill_ms": None if start is None else (start - row.submitted_at) * 1000,
+            "prefill_wall_ms": None if start is None or prefilled is None else (prefilled - start) * 1000,
+            "decode_wall_ms": None if prefilled is None else (end - prefilled) * 1000,
+            "request_wall_ms": (end - row.submitted_at) * 1000,
+            "cache_restore_ms": float(row.prefix_restore_ms),
+            "prompt_tokens": len(row.prompt_ids),
+            "cached_prompt_tokens": int(row.prefix_reused_tokens),
+            "new_prompt_tokens": len(row.prompt_ids) - int(row.prefix_reused_tokens),
+            "generated_tokens": generated,
+            "decode_transitions": max(0, generated - 1),
+        }
+
+    def _with_prefix_telemetry(self, row, telemetry):
+        diagnostics = {
+            "prefix_cache": self._prefix_request_telemetry(row),
+            "request_phases": self._request_phase_telemetry(row),
+            "mtp_prefill": {
+                "device_hidden_rows": getattr(row, "mtp_prefill_device_rows", 0),
+                "cache_tiles": getattr(row, "mtp_prefill_cache_tiles", 0),
+            },
+        }
+        if telemetry is None:
+            return GenerationTelemetry(
+                decode_state=DecodeState(
+                    request_id=str(row.request_id),
+                    prompt_tokens=len(row.prompt_ids),
+                    generated_tokens=len(row.generated_ids),
+                    step_index=len(row.generated_ids),
+                    execution_path="qwen4exp_request_owned_runner_pool",
+                ),
+                event="generation_complete",
+                diagnostics=diagnostics,
+            )
+        return replace(
+            telemetry,
+            diagnostics={**dict(telemetry.diagnostics or {}), **diagnostics},
+        )
+
+    def _release_runner(self, row: _Qwen4ExpServingRow) -> None:
+        self._release_prefix(row)
+        self._release_mtp(row)
+        owner = self._ar_batch
+        if owner is not None:
+            owner.release(row.request_id)
+        runner, row.runner = row.runner, None
+        if runner is not None and runner in self._all_runners and runner not in self._available:
+            if getattr(runner, "_pending_prefill_append", None) is not None:
+                runner.reset()
+            self._available.append(runner)
+
+    def record_prefill_slice(self, sample: dict[str, Any]) -> None:
+        """Publish completed scheduler work without retaining request state."""
+        with self.generator._lock:
+            self._prefill_slices.append(dict(sample))
+
+    def decode_telemetry(self) -> dict[str, Any]:
+        """Report which decode path this runner selected, and its width."""
+
+        owner = self._ar_batch
+        with self.generator._lock:
+            prefill_slices = list(self._prefill_slices)
+        return {
+            "decode_path": self._ar_batch_mode or "qwen4exp_c1_request_owned_step",
+            "ar_batch": None if owner is None else owner.telemetry(),
+            "request_capacity": self.capacity,
+            "staging_runners": self.staging_capacity,
+            "free_staging_runners": len(self._available),
+            "mtp_demotions": self._demotions,
+            "mixed_target_passes": getattr(self, '_mixed_passes', 0),
+            "last_mixed_target_pass": getattr(self, '_last_mixed_pass', None),
+            "recent_mixed_target_passes": list(self._mixed_pass_samples),
+            "recent_prefill_slices": prefill_slices,
+            "prefix_cache": self.prefix_cache_observability(),
+        }
+
+    def _finish(self, row: _Qwen4ExpServingRow) -> FinishDetails | None:
+        if row.mtp_output is not None:
+            return row.mtp_output.finish_details
+        details = self._raw_finish(row)
+        if details is None:
+            return None
+        details = replace(details, sampler_mode=_sampling_mode(row.request, row.grammar))
+        return finish_details_with_sampling_state(details, row.sampling_state)
+
+    def _raw_finish(self, row: _Qwen4ExpServingRow) -> FinishDetails | None:
+        return _token_finish(row.request, row.generated_ids, row.grammar, self.generator.tokenizer.eos_token_id)
+
+    def _visible_ids(
+        self, row: _Qwen4ExpServingRow, finish: FinishDetails | None
+    ) -> tuple[int, ...]:
+        ids = tuple(row.generated_ids)
+        if finish is None or finish.reason == "length":
+            return ids
+        if row.grammar is not None and row.grammar.done and finish.reason == "stop" and not finish.stop_sequence:
+            return ids
+        if finish.stop_sequence:
+            return ids[: -len(finish.stop_sequence)]
+        if finish.reason in {"stop", "eos"} and ids:
+            return ids[:-1]
+        return ids
+
+
+_AUTO_PREFILL_CHUNK_LADDER = (4096, 2048, 1024)
+
+
+def _select_prefill_chunk(
+    model_map: object,
+    *,
+    ladder: tuple[int, ...],
+    available_device_bytes: int,
+    requested_context: int | None,
+    native_context_length: int,
+    resident_capacity: int,
+    plan_fn: object,
+    admit_fn: object,
+) -> tuple[int, object, object]:
+    """Capacity guard for the prefill chunk (ledger `RT-1` / `RT-3`).
+
+    Take the largest chunk in ``ladder`` whose admission still yields the
+    requested context, falling back one step at a time when it does not.
+
+    The workspace is context-aware rather than prompt-aware: ``allocate_inputs``
+    sizes rows as ``min(prefill_chunk_size, max_sequence_length)`` and the
+    runner's ``max_sequence_length`` comes from the model's native context, so
+    in a serving session the larger chunk is paid at construction for every
+    session regardless of traffic. A blanket default flip therefore spends
+    device memory on requests that never use it; this picks the largest chunk
+    the device can actually afford at the context being served.
+
+    Both callbacks are pure arithmetic on the residency plan, so the whole
+    ladder is evaluated before any weight is materialized.
+
+    The requested context is what the caller asked for, or the native context
+    when the caller left it open, so a fallback is only taken when the larger
+    chunk would genuinely cost context rather than merely cost headroom.
+    """
+    wanted = int(native_context_length if requested_context is None else requested_context)
+    failure: Exception | None = None
+    for chunk in ladder:
+        try:
+            plan = plan_fn(model_map, staging_token_capacity=chunk)
+            admission = admit_fn(
+                plan, available_device_bytes=available_device_bytes,
+                requested_context=requested_context,
+                native_context_length=native_context_length,
+                resident_capacity=resident_capacity,
+                prefill_chunk_size=chunk)
+        except MemoryError as error:  # chunk too large for this device
+            failure = error
+            continue
+        if int(admission.context_tokens) >= wanted:
+            return int(chunk), plan, admission
+        failure = None
+    if failure is not None:
+        raise failure
+    # No rung preserved the requested context; take the smallest and let the
+    # admission report whatever context it can actually serve.
+    chunk = int(ladder[-1])
+    plan = plan_fn(model_map, staging_token_capacity=chunk)
+    admission = admit_fn(
+        plan, available_device_bytes=available_device_bytes,
+        requested_context=requested_context,
+        native_context_length=native_context_length,
+        resident_capacity=resident_capacity,
+        prefill_chunk_size=chunk)
+    return chunk, plan, admission
+
+
+def make_qwen4_exp_gguf_generator_gfx1151(
+    *,
+    model_path: str | Path,
+    weight_index: object,
+    model_plugin: object,
+    vision_model_path: str | Path | None = None,
+    max_sequence_length: int | None = None,
+    resident_capacity: int | None = None,
+    prefill_chunk_size: int = 512,
+) -> Qwen4ExpGGUFTextGenerator:
+    return Qwen4ExpGGUFTextGenerator(
+        model_path=model_path,
+        weight_index=weight_index,
+        model_plugin=model_plugin,
+        backend="hip_gfx1151",
+        vision_model_path=vision_model_path,
+        max_sequence_length=max_sequence_length,
+        resident_capacity=resident_capacity,
+        prefill_chunk_size=prefill_chunk_size,
+    )
+
+
+def make_qwen4_exp_ud_q4_k_xl_generator_gfx1151(
+    *,
+    model_path: str | Path,
+    weight_index: object,
+    model_plugin: object,
+    vision_model_path: str | Path | None = None,
+    max_sequence_length: int | None = None,
+    resident_capacity: int | None = None,
+    prefill_chunk_size: int | None = None,
+) -> Qwen4ExpGGUFTextGenerator:
+    return make_qwen4_exp_gguf_generator_gfx1151(
+        model_path=model_path,weight_index=weight_index,model_plugin=model_plugin,
+        vision_model_path=vision_model_path,max_sequence_length=max_sequence_length,
+        resident_capacity=resident_capacity,
+        # `None` asks the generator's capacity guard to take the largest chunk
+        # whose admission still yields the requested context (ledger RT-1/RT-3),
+        # falling back 4096 -> 2048 -> 1024 when the device cannot afford it.
+        # The guard evaluates the residency plan before any weight is
+        # materialized, so a fallback costs no device allocation; it is host
+        # arithmetic, not a free operation. The constructor sizes the PLE
+        # staging ring, the plan and the resident session from this one value
+        # and passes it to the runner, so no later step restates or narrows it.
+        prefill_chunk_size=prefill_chunk_size,
+    )
+
+
+register_text_generator(
+    model="qwen4_exp_gguf",backend="hip_gfx1151",quant="gguf_q4_k_m",
+    factory=make_qwen4_exp_gguf_generator_gfx1151,
+)
+register_text_generator(
+    model="qwen4_exp_gguf",backend="hip_gfx1151",quant="gguf_ud_q4_k_xl",
+    factory=make_qwen4_exp_ud_q4_k_xl_generator_gfx1151,
+)
+
+
+__all__ = [
+    "Qwen4ExpGGUFTextGenerator",
+    "make_qwen4_exp_gguf_generator_gfx1151",
+    "make_qwen4_exp_ud_q4_k_xl_generator_gfx1151",
+]

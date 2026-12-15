@@ -1,0 +1,1065 @@
+// Hy4 device-resident glue for gfx1151.
+//
+// FP32 elementwise and reduction ops that keep activations on the device
+// between projections. Where the NumPy reference order is visible it is
+// reproduced: norm divisors stay divisions, products round before they are
+// summed (the build passes -ffp-contract=off), and the per-stream sums run in
+// stream order. Block reductions necessarily reorder FP32 sums.
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <stdint.h>
+
+#define HY4_WAVE 32
+#define HY4_BLOCK 256
+#define HY4_MIX_MAX_STREAMS 8
+#define HY4_ROUTER_MAX_EXPERTS 1024
+#define HY4_GATE_BLOCK 1024
+#define HY4_GATE_MAX_PER_THREAD 8
+#define HY4_ROWS_MAX 32
+#define HY4_GEMV_TILE 256
+#define HY4_ATTN_BLOCK 256
+#define HY4_ATTN_MAX_SEQ 2048
+#define HY4_ATTN_MAX_RANK 512
+
+namespace {
+
+__inline__ __device__ float warp_sum(float value) {
+  for (int offset = HY4_WAVE / 2; offset > 0; offset >>= 1) {
+    value += __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
+  }
+  return value;
+}
+
+// Sum across the block. `partial` holds blockDim.x / HY4_WAVE floats and is
+// reused between reductions; `result` must be distinct for back-to-back
+// reductions so a slow reader never races the next writer.
+__inline__ __device__ float block_sum(float value, float* partial, float* result) {
+  const int lane = threadIdx.x & (HY4_WAVE - 1);
+  const int warps = blockDim.x >> 5;
+  value = warp_sum(value);
+  if (lane == 0) partial[threadIdx.x >> 5] = value;
+  __syncthreads();
+  if (threadIdx.x < HY4_WAVE) {
+    value = (threadIdx.x < warps) ? partial[threadIdx.x] : 0.f;
+    value = warp_sum(value);
+    if (threadIdx.x == 0) *result = value;
+  }
+  __syncthreads();
+  return *result;
+}
+
+__inline__ __device__ float hy4_sigmoid(float x) {
+  const float z = expf(-fabsf(x));
+  return x >= 0.f ? 1.f / (1.f + z) : z / (1.f + z);
+}
+
+// Monotone unsigned order for finite FP32 values.
+__inline__ __device__ unsigned int ordered(float value) {
+  const unsigned int bits = __float_as_uint(value);
+  return bits ^ ((bits & 0x80000000u) ? 0xffffffffu : 0x80000000u);
+}
+
+__inline__ __device__ unsigned long long warp_max(unsigned long long value) {
+  for (int offset = HY4_WAVE / 2; offset > 0; offset >>= 1) {
+    const unsigned long long other = __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
+    value = other > value ? other : value;
+  }
+  return value;
+}
+
+__inline__ __device__ float block_max(float value, float* partial, float* result) {
+  const int lane = threadIdx.x & (HY4_WAVE - 1);
+  const int warps = blockDim.x >> 5;
+  for (int offset = HY4_WAVE / 2; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
+    value = fmaxf(value, other);
+  }
+  if (lane == 0) partial[threadIdx.x >> 5] = value;
+  __syncthreads();
+  if (threadIdx.x < HY4_WAVE) {
+    value = (threadIdx.x < warps) ? partial[threadIdx.x] : -INFINITY;
+    for (int offset = HY4_WAVE / 2; offset > 0; offset >>= 1) {
+      const float other = __shfl_xor_sync(0xffffffffffffffffULL, value, offset);
+      value = fmaxf(value, other);
+    }
+    if (threadIdx.x == 0) *result = value;
+  }
+  __syncthreads();
+  return *result;
+}
+
+}  // namespace
+
+// y[r, :] = x[r, :] * (weight[r % weight_rows] / sqrt(mean(x[r, :]^2) + eps));
+// weight == null uses unit scale.
+extern "C" __global__ void hy4_rms_rows_f32(const float* __restrict__ x, int64_t x_stride,
+                                            const float* __restrict__ weight, int weight_rows,
+                                            float* __restrict__ out, int64_t out_stride, int width, float eps) {
+  __shared__ float partial[HY4_BLOCK / HY4_WAVE], result;
+  const float* row = x + blockIdx.x * x_stride;
+  const float* scale = weight ? weight + (blockIdx.x % weight_rows) * width : nullptr;
+  float ss = 0.f;
+  for (int i = threadIdx.x; i < width; i += blockDim.x) {
+    const float v = row[i];
+    ss += v * v;
+  }
+  ss = block_sum(ss, partial, &result);
+  const float root = sqrtf(ss / width + eps);
+  float* target = out + blockIdx.x * out_stride;
+  for (int i = threadIdx.x; i < width; i += blockDim.x) {
+    target[i] = scale ? row[i] * (scale[i] / root) : row[i] * (1.f / root);
+  }
+}
+
+// x[t,h] += rms(out[t], eps, norm) * post[t,h]; one block per token.
+extern "C" __global__ void hy4_rms_residual_f32(float* __restrict__ x, const float* __restrict__ out,
+                                                const float* __restrict__ post,
+                                                const float* __restrict__ norm, int hidden, int hc,
+                                                float eps) {
+  __shared__ float partial[HY4_BLOCK / HY4_WAVE], result;
+  const float* row = out + blockIdx.x * (int64_t)hidden;
+  float ss = 0.f;
+  for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+    const float v = row[i];
+    ss += v * v;
+  }
+  ss = block_sum(ss, partial, &result);
+  const float root = sqrtf(ss / hidden + eps);
+  float weights[HY4_MIX_MAX_STREAMS];
+  for (int h = 0; h < HY4_MIX_MAX_STREAMS; ++h) {
+    weights[h] = h < hc ? post[blockIdx.x * hc + h] : 0.f;
+  }
+  for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+    const float residual = row[i] * (norm[i] / root);
+    for (int h = 0; h < hc; ++h) {
+      float* stream = x + blockIdx.x * (hc * (int64_t)hidden) + h * hidden + i;
+      *stream = *stream + residual * weights[h];
+    }
+  }
+}
+
+// query[t,h] = [nope[t,h], rope(q[t,h, tail], pos0 + t)]; one block per (token, head).
+// q rows are qk wide with a `rope` tail; nope and query rows are nope_width + rope wide.
+// cos/sin are [positions, rope / 2] tables built with the reference's FP64 angles.
+extern "C" __global__ void hy4_build_query_f32(const float* __restrict__ nope, const float* __restrict__ q,
+                                               const float* __restrict__ cos, const float* __restrict__ sin,
+                                               float* __restrict__ query, int heads, int qk, int rope, int nope_width,
+                                               int pos0) {
+  const int64_t row = blockIdx.x;
+  const int t = row / heads;
+  const int pairs = rope / 2;
+  const float* tail = q + row * qk + (qk - rope);
+  float* target = query + row * (nope_width + rope);
+  if (threadIdx.x < nope_width) {
+    target[threadIdx.x] = nope[row * nope_width + threadIdx.x];
+  }
+  const int p = threadIdx.x - nope_width;
+  if (p >= 0 && p < pairs) {
+    const float a = tail[2 * p];
+    const float b = tail[2 * p + 1];
+    const float c = cos[(int64_t)(pos0 + t) * pairs + p];
+    const float s = sin[(int64_t)(pos0 + t) * pairs + p];
+    target[nope_width + 2 * p] = a * c - b * s;
+    target[nope_width + 2 * p + 1] = b * c + a * s;
+  }
+}
+
+// Write the chunk's key rows: latent prefix, then rope(kr) appended.
+// ring_rows == 0 stores row `pos`; otherwise row `pos % ring_rows`.
+extern "C" __global__ void hy4_write_keys_f32(const float* __restrict__ latent, int64_t latent_stride,
+                                              const float* __restrict__ kr, int64_t kr_stride,
+                                              float* __restrict__ keys, int64_t head_dim, int ring_rows,
+                                              int kv_rank, int rope, int pos0, const float* __restrict__ cos,
+                                              const float* __restrict__ sin) {
+  const int t = blockIdx.x;
+  const int pos = pos0 + t;
+  const int pairs = rope / 2;
+  const float* c = cos + (int64_t)pos * pairs;
+  const float* s = sin + (int64_t)pos * pairs;
+  float* row = keys + (int64_t)(ring_rows > 0 ? pos % ring_rows : pos) * head_dim;
+  const float* source = latent + t * latent_stride;
+  const float* tail = kr + t * kr_stride;
+  for (int i = threadIdx.x; i < kv_rank; i += blockDim.x) row[i] = source[i];
+  for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+    const float a = tail[2 * p];
+    const float b = tail[2 * p + 1];
+    row[kv_rank + 2 * p] = a * c[p] - b * s[p];
+    row[kv_rank + 2 * p + 1] = b * c[p] + a * s[p];
+  }
+}
+
+// out = min(g, limit) * sigmoid(min(g, limit)) * clip(u, -limit, limit); limit == 0 skips the clamp.
+extern "C" __global__ void hy4_swiglu_f32(const float* __restrict__ gate, const float* __restrict__ up,
+                                          float* __restrict__ out, int64_t count, float limit) {
+  const int64_t base = (int64_t)blockIdx.x * blockDim.x * 8 + threadIdx.x;
+  float g[8], u[8];
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const int64_t i = base + (int64_t)e * blockDim.x;
+    if (i < count) {
+      g[e] = gate[i];
+      u[e] = up[i];
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    if (limit != 0.f) {
+      g[e] = fminf(g[e], limit);
+      u[e] = fminf(fmaxf(u[e], -limit), limit);
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const int64_t i = base + (int64_t)e * blockDim.x;
+    if (i < count) out[i] = (g[e] * hy4_sigmoid(g[e])) * u[e];
+  }
+}
+
+// Stable top-k of sigmoid(logits) + bias per row; weights are the selected
+// probabilities normalized by their NumPy pairwise sum. One block per row.
+extern "C" __global__ void hy4_router_topk_f32(const float* __restrict__ logits,
+                                               const float* __restrict__ bias, int64_t* __restrict__ ids,
+                                               float* __restrict__ weights, int experts, int k,
+                                               float scale) {
+  __shared__ unsigned char taken[HY4_ROUTER_MAX_EXPERTS];
+  __shared__ float probs[HY4_ROUTER_MAX_EXPERTS], picked[HY4_ROUTER_MAX_EXPERTS];
+  __shared__ unsigned long long best[HY4_BLOCK / HY4_WAVE];
+  const int lane = threadIdx.x & (HY4_WAVE - 1);
+  const int warps = blockDim.x >> 5;
+  const int row = blockIdx.x;
+  const float* source = logits + (int64_t)row * experts;
+  for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+    probs[e] = hy4_sigmoid(source[e]);
+    taken[e] = 0;
+  }
+  __syncthreads();
+  for (int choice = 0; choice < k; ++choice) {
+    unsigned long long local = 0ull;
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+      if (!taken[e]) {
+        const float score = probs[e] + (bias ? bias[e] : 0.f);
+        const unsigned long long key = ((unsigned long long)ordered(score) << 32)
+                                     | (unsigned long long)(0xffffffffu - (unsigned)e);
+        local = key > local ? key : local;
+      }
+    }
+    local = warp_max(local);
+    if (lane == 0) best[threadIdx.x >> 5] = local;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      unsigned long long winner = 0ull;
+      for (int w = 0; w < warps; ++w) winner = best[w] > winner ? best[w] : winner;
+      const unsigned e = 0xffffffffu - (unsigned)winner;
+      ids[(int64_t)row * k + choice] = (int64_t)e;
+      picked[choice] = probs[e];
+      taken[e] = 1;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    // np.sum pairwise order: eight accumulators, then ((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7)).
+    float total = 0.f;
+    if (k < 8) {
+      for (int i = 0; i < k; ++i) total += picked[i];
+    } else {
+      float r[8];
+      for (int i = 0; i < 8; ++i) r[i] = picked[i];
+      int i = 8;
+      for (; i < k - (k % 8); i += 8) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) r[j] += picked[i + j];
+      }
+      total = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+      for (; i < k; ++i) total += picked[i];
+    }
+    const float factor = (float)(scale / fmax((double)total, 6.103515625e-5));
+    for (int choice = 0; choice < k; ++choice) {
+      weights[(int64_t)row * k + choice] = picked[choice] * factor;
+    }
+  }
+}
+
+// Engram update for `rows` looked-up rows, one row per token:
+//   key[h]   = kv[n, h] + kv_bias[h]                       (h < hc)
+//   value    = kv[n, hc] + kv_bias[hc]
+//   dot      = sum(rms(x[t,h]) * rms(key[h]) * gate[h]) / sqrt(hidden)
+//   gate_h   = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot))
+//   x[t,h]  += rms(value, gamma) * (gate_h + hc_scale[h])
+// Grid (hc, rows): block (h, n) updates stream h of token token_of_row[n].
+extern "C" __global__ void hy4_engram_delta_f32(float* __restrict__ x, const float* __restrict__ kv,
+                                                const float* __restrict__ kv_bias,
+                                                const int* __restrict__ token_of_row,
+                                                const float* __restrict__ gate_weight,
+                                                const float* __restrict__ gamma,
+                                                const float* __restrict__ hc_scale, int hidden, int hc,
+                                                float eps, float sqrt_hidden) {
+  __shared__ float partial[HY4_BLOCK / HY4_WAVE], r1, r2, r3, r4;
+  const int h = blockIdx.x;
+  const int n = blockIdx.y;
+  const int t = token_of_row[n];
+  float* stream = x + (t * (int64_t)hc + h) * hidden;
+  const float* key = kv + (n * (int64_t)(hc + 1) + h) * hidden;
+  const float* value = kv + (n * (int64_t)(hc + 1) + hc) * hidden;
+  const float* key_bias = kv_bias + h * hidden;
+  const float* value_bias = kv_bias + hc * hidden;
+  const float* gate_row = gate_weight + h * hidden;
+  const float* scale_row = hc_scale + h * hidden;
+  float sx = 0.f, sk = 0.f, sv = 0.f;
+  for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+    const float a = stream[i], b = key[i] + key_bias[i], c = value[i] + value_bias[i];
+    sx += a * a;
+    sk += b * b;
+    sv += c * c;
+  }
+  sx = block_sum(sx, partial, &r1);
+  sk = block_sum(sk, partial, &r2);
+  sv = block_sum(sv, partial, &r3);
+  const float inv_x = 1.f / sqrtf(sx / hidden + eps);
+  const float inv_k = 1.f / sqrtf(sk / hidden + eps);
+  float dot = 0.f;
+  for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+    const float a = stream[i] * inv_x;
+    const float b = (key[i] + key_bias[i]) * inv_k;
+    dot += (a * b) * gate_row[i];
+  }
+  dot = block_sum(dot, partial, &r4) / sqrt_hidden;
+  const float magnitude = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+  const float gate = hy4_sigmoid(copysignf(magnitude, dot));
+  const float root = sqrtf(sv / hidden + eps);
+  for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+    const float normalized = (value[i] + value_bias[i]) * (gamma[i] / root);
+    stream[i] = stream[i] + normalized * (gate + scale_row[i]);
+  }
+}
+
+// values[t] = w_value . k[t]; gates[t] = w_gate . k[t]; one block per token.
+extern "C" __global__ void hy4_indexer_project_f32(const float* __restrict__ k, const float* __restrict__ w_value,
+                                                   const float* __restrict__ w_gate,
+                                                   float* __restrict__ values, float* __restrict__ gates,
+                                                   int width) {
+  __shared__ float source[HY4_ROUTER_MAX_EXPERTS];
+  const int t = blockIdx.x;
+  for (int i = threadIdx.x; i < width; i += blockDim.x) source[i] = k[(int64_t)t * width + i];
+  __syncthreads();
+  if (threadIdx.x < width) {
+    const int n = threadIdx.x;
+    float v = 0.f, g = 0.f;
+    for (int i = 0; i < width; ++i) {
+      v += w_value[(int64_t)n * width + i] * source[i];
+      g += w_gate[(int64_t)n * width + i] * source[i];
+    }
+    values[(int64_t)t * width + n] = v;
+    gates[(int64_t)t * width + n] = g;
+  }
+}
+
+// Record this chunk's compressor rows in the persistent pool slots. Only the
+// chunk's last position for each slot writes, so the result is order-free.
+extern "C" __global__ void hy4_indexer_slots_f32(const float* __restrict__ values, const float* __restrict__ gates,
+                                                 float* __restrict__ slots, int tokens, int width, int pool,
+                                                 int pos0) {
+  const int t = blockIdx.x;
+  const int slot = (pos0 + t) % pool;
+  if (t + pool < tokens) return;  // a later position in this chunk owns the slot
+  for (int i = threadIdx.x; i < width; i += blockDim.x) {
+    slots[slot * width + i] = values[(int64_t)t * width + i];
+    slots[(pool + slot) * width + i] = gates[(int64_t)t * width + i];
+  }
+}
+
+// Pool every group completed inside this chunk; one block per position. A
+// group's rows come from the chunk when the position is inside it and from the
+// persistent slots otherwise, because later positions overwrite the slots.
+extern "C" __global__ void hy4_pool_keys_f32(const float* __restrict__ values, const float* __restrict__ gates,
+                                             const float* __restrict__ slots, float* __restrict__ pools,
+                                             const float* __restrict__ ape, const float* __restrict__ norm,
+                                             const float* __restrict__ cos, const float* __restrict__ sin,
+                                             int width, int pool, int rope, int pos0, float eps) {
+  __shared__ float partial[HY4_BLOCK / HY4_WAVE], result, summed[HY4_ROUTER_MAX_EXPERTS];
+  const int pos = pos0 + blockIdx.x;
+  if (pos % pool != pool - 1) return;
+  const int group = pos / pool;
+  const int first = pos - pool + 1;
+  const int i = threadIdx.x;
+  if (i < width) {
+    float logits[16], maximum = -INFINITY;
+    for (int r = 0; r < pool; ++r) {
+      const int p = first + r;
+      const float gate = p >= pos0 ? gates[(int64_t)(p - pos0) * width + i] : slots[(pool + r) * width + i];
+      logits[r] = gate + ape[r * width + i];
+      maximum = fmaxf(maximum, logits[r]);
+    }
+    float total = 0.f;
+    for (int r = 0; r < pool; ++r) {
+      logits[r] = expf(logits[r] - maximum);
+      total += logits[r];
+    }
+    float mean = 0.f;
+    for (int r = 0; r < pool; ++r) {
+      const int p = first + r;
+      const float value = p >= pos0 ? values[(int64_t)(p - pos0) * width + i] : slots[r * width + i];
+      mean += value * logits[r];
+    }
+    summed[i] = mean / total;
+  }
+  __syncthreads();
+  float ss = 0.f;
+  if (i < width) ss = summed[i] * summed[i];
+  ss = block_sum(ss, partial, &result);
+  if (i < width) {
+    const float root = sqrtf(ss / width + eps);
+    const float pooled = summed[i] * (norm[i] / root);
+    const int pairs = rope / 2;
+    const int tail = width - rope;
+    if (i >= tail) {
+      const int p = (i - tail) / 2;
+      const float a = summed[i & ~1] * (norm[i & ~1] / root);
+      const float b = summed[(i & ~1) + 1] * (norm[(i & ~1) + 1] / root);
+      const float c = cos[(int64_t)(group * pool) * pairs + p];
+      const float s = sin[(int64_t)(group * pool) * pairs + p];
+      pools[(int64_t)group * width + i] = (i & 1) ? (b * c + a * s) : (a * c - b * s);
+    } else {
+      pools[(int64_t)group * width + i] = pooled;
+    }
+  }
+}
+
+// Masked sink softmax in place over scores [heads, tokens, seq], one block per
+// (head, token) row. The absolute position of cache row s is s, or
+// pos_last - ((pos_last - s) mod ring_rows) once the ring has wrapped.
+extern "C" __global__ void hy4_sink_softmax_rows_f32(float* __restrict__ scores, const float* __restrict__ sinks,
+                                                     int heads, int tokens, int seq, int pos0, int window,
+                                                     int ring_rows, float scale) {
+  __shared__ float partial[HY4_BLOCK / HY4_WAVE], mresult, sresult;
+  const int row = blockIdx.x;
+  const int head = row / tokens;
+  const int local = row - head * tokens;
+  const int target = pos0 + local;
+  const int pos_last = pos0 + tokens - 1;
+  const bool wrapped = ring_rows > 0 && pos_last >= ring_rows;
+  float* row_scores = scores + (int64_t)row * seq;
+  const float sink = sinks[head];
+
+  float local_max = -INFINITY;
+  for (int s = threadIdx.x; s < seq; s += HY4_BLOCK) {
+    const int a = wrapped ? pos_last - ((pos_last - s) % ring_rows) : s;
+    const bool ok = a <= target && (window <= 0 || target - a < window);
+    const float value = ok ? row_scores[s] * scale : -INFINITY;
+    row_scores[s] = value;
+    local_max = fmaxf(local_max, value);
+  }
+  local_max = block_max(local_max, partial, &mresult);
+  const float maximum = fmaxf(local_max, sink);
+
+  float local_sum = 0.f;
+  for (int s = threadIdx.x; s < seq; s += HY4_BLOCK) {
+    const int a = wrapped ? pos_last - ((pos_last - s) % ring_rows) : s;
+    const bool ok = a <= target && (window <= 0 || target - a < window);
+    const float value = ok ? expf(row_scores[s] - maximum) : 0.f;
+    row_scores[s] = value;
+    local_sum += value;
+  }
+  local_sum = block_sum(local_sum, partial, &sresult);
+  const float inv = 1.f / (local_sum + expf(sink - maximum));
+  for (int s = threadIdx.x; s < seq; s += HY4_BLOCK) {
+    if (row_scores[s] != 0.f) row_scores[s] = row_scores[s] * inv;
+  }
+}
+
+// x[t, h, :] = dequant_q8_0(table[token[t]]), one block per token.
+extern "C" __global__ void hy4_embed_q8_0_f32(const unsigned char* __restrict__ table, const int* __restrict__ tokens,
+                                              float* __restrict__ x, int hc, int hidden) {
+  const int t = blockIdx.x;
+  const int blocks = hidden / 32;
+  const unsigned char* row = table + (int64_t)tokens[t] * blocks * 34;
+  for (int b = threadIdx.x / 32; b < blocks; b += blockDim.x / 32) {
+    const unsigned char* block = row + b * 34;
+    const unsigned short bits = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+    const __half raw = *reinterpret_cast<const __half*>(&bits);
+    const float d = __half2float(raw);
+    const int lane = threadIdx.x & 31;
+    const float value = (float)(signed char)block[2 + lane] * d;
+    for (int h = 0; h < hc; ++h) x[(t * (int64_t)hc + h) * hidden + b * 32 + lane] = value;
+  }
+}
+
+extern "C" __global__ void hy4_add_f32(const float* __restrict__ a, const float* __restrict__ b,
+                                       float* __restrict__ out, int64_t count) {
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) out[i] = a[i] + b[i];
+}
+
+// Copy `rows` rows of `width` floats between row strides (compacts a strided slice).
+extern "C" __global__ void hy4_copy_rows_f32(const float* __restrict__ src, int64_t src_stride,
+                                             float* __restrict__ dst, int64_t dst_stride, int width,
+                                             int64_t rows) {
+  const int64_t row = blockIdx.x;
+  const float* from = src + row * src_stride;
+  float* to = dst + row * dst_stride;
+  for (int i = threadIdx.x; i < width; i += blockDim.x) to[i] = from[i];
+}
+
+// out = x * sigmoid(gate), the attention output gate.
+extern "C" __global__ void hy4_gate_mul_f32(const float* __restrict__ x, const float* __restrict__ gate,
+                                            float* __restrict__ out, int64_t count) {
+  const int64_t base = (int64_t)blockIdx.x * blockDim.x * 8 + threadIdx.x;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const int64_t i = base + (int64_t)e * blockDim.x;
+    if (i < count) out[i] = x[i] * hy4_sigmoid(gate[i]);
+  }
+}
+
+#define HY4_LAUNCH_1D(fn, blocks, threads, ...) \
+  do { \
+    hipLaunchKernelGGL(fn, dim3((unsigned)(blocks)), dim3(threads), 0, stream, __VA_ARGS__); \
+    return static_cast<int>(hipGetLastError()); \
+  } while (0)
+
+extern "C" int hipengine_hy4_rms_rows_f32(const float* x, int64_t xs, const float* w, int weight_rows, float* out,
+                                          int64_t os, int rows, int width, float eps, hipStream_t stream) {
+  if (rows <= 0 || width <= 0 || weight_rows <= 0 || (w == nullptr && weight_rows != 1)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  HY4_LAUNCH_1D(hy4_rms_rows_f32, rows, HY4_BLOCK, x, xs, w, weight_rows, out, os, width, eps);
+}
+
+extern "C" int hipengine_hy4_rms_residual_f32(float* x, const float* out, const float* post, const float* norm,
+                                              int tokens, int hidden, int hc, float eps, hipStream_t stream) {
+  if (tokens <= 0 || hidden <= 0 || hc <= 0 || hc > HY4_MIX_MAX_STREAMS) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  HY4_LAUNCH_1D(hy4_rms_residual_f32, tokens, HY4_BLOCK, x, out, post, norm, hidden, hc, eps);
+}
+
+extern "C" int hipengine_hy4_build_query_f32(const float* nope, const float* q, const float* cos,
+                                             const float* sin, float* query, int tokens, int heads, int qk,
+                                             int rope, int nope_width, int pos0, hipStream_t stream) {
+  if (tokens <= 0 || heads <= 0 || qk <= 0 || rope <= 0 || rope > qk || rope % 2 || nope_width <= 0 || pos0 < 0
+      || nope_width + rope / 2 > 1024) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  // Lanes [0, nope_width) copy the projected part; the next rope / 2 lanes rotate one pair each.
+  const int threads = ((nope_width + rope / 2) + HY4_WAVE - 1) / HY4_WAVE * HY4_WAVE;
+  HY4_LAUNCH_1D(hy4_build_query_f32, tokens * heads, threads, nope, q, cos, sin, query, heads, qk, rope,
+                nope_width, pos0);
+}
+
+extern "C" int hipengine_hy4_write_keys_f32(const float* latent, int64_t ls, const float* kr, int64_t ks,
+                                            float* keys, int64_t head_dim, int ring_rows, int kv_rank, int rope,
+                                            int pos0, const float* cos, const float* sin, int tokens,
+                                            hipStream_t stream) {
+  if (tokens <= 0 || head_dim <= 0 || kv_rank <= 0 || rope <= 0 || rope % 2 || pos0 < 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  HY4_LAUNCH_1D(hy4_write_keys_f32, tokens, HY4_BLOCK, latent, ls, kr, ks, keys, head_dim, ring_rows, kv_rank,
+                rope, pos0, cos, sin);
+}
+
+extern "C" int hipengine_hy4_swiglu_f32(const float* gate, const float* up, float* out, int64_t count, float limit,
+                                        hipStream_t stream) {
+  if (count < 0) return static_cast<int>(hipErrorInvalidValue);
+  const int64_t blocks = (count + (int64_t)HY4_BLOCK * 8 - 1) / (HY4_BLOCK * 8);
+  HY4_LAUNCH_1D(hy4_swiglu_f32, blocks, HY4_BLOCK, gate, up, out, count, limit);
+}
+
+extern "C" int hipengine_hy4_router_topk_f32(const float* logits, const float* bias, int64_t* ids, float* weights,
+                                             int rows, int experts, int k, float scale, hipStream_t stream) {
+  if (rows <= 0 || experts <= 0 || experts > HY4_ROUTER_MAX_EXPERTS || k <= 0 || k > HY4_ROUTER_MAX_EXPERTS) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  HY4_LAUNCH_1D(hy4_router_topk_f32, rows, HY4_BLOCK, logits, bias, ids, weights, experts, k, scale);
+}
+
+extern "C" int hipengine_hy4_engram_delta_f32(float* x, const float* kv, const float* kv_bias,
+                                              const int* token_of_row, const float* gate, const float* gamma,
+                                              const float* hc_scale, int rows, int hidden, int hc, float eps,
+                                              float sqrt_hidden, hipStream_t stream) {
+  if (rows <= 0 || hidden <= 0 || hc <= 0 || hc > HY4_MIX_MAX_STREAMS) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(hy4_engram_delta_f32, dim3((unsigned)hc, (unsigned)rows), dim3(HY4_BLOCK), 0, stream, x, kv,
+                     kv_bias, token_of_row, gate, gamma, hc_scale, hidden, hc, eps, sqrt_hidden);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_hy4_indexer_project_f32(const float* k, const float* w_value, const float* w_gate,
+                                                 float* values, float* gates, int tokens, int width,
+                                                 hipStream_t stream) {
+  if (tokens <= 0 || width <= 0 || width > HY4_ROUTER_MAX_EXPERTS) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  HY4_LAUNCH_1D(hy4_indexer_project_f32, tokens, HY4_BLOCK, k, w_value, w_gate, values, gates, width);
+}
+
+extern "C" int hipengine_hy4_indexer_slots_f32(const float* values, const float* gates, float* slots, int tokens,
+                                               int width, int pool, int pos0, hipStream_t stream) {
+  if (tokens <= 0 || width <= 0 || pool <= 0 || pos0 < 0) return static_cast<int>(hipErrorInvalidValue);
+  HY4_LAUNCH_1D(hy4_indexer_slots_f32, tokens, HY4_BLOCK, values, gates, slots, tokens, width, pool, pos0);
+}
+
+extern "C" int hipengine_hy4_pool_keys_f32(const float* values, const float* gates, const float* slots,
+                                           float* pools, const float* ape, const float* norm, const float* cos,
+                                           const float* sin, int tokens, int width, int pool, int rope, int pos0,
+                                           float eps, hipStream_t stream) {
+  if (tokens <= 0 || width <= 0 || pool <= 0 || rope < 0 || rope % 2 || pos0 < 0 || pool > 16) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  HY4_LAUNCH_1D(hy4_pool_keys_f32, tokens, HY4_BLOCK, values, gates, slots, pools, ape, norm, cos, sin, width, pool,
+                rope, pos0, eps);
+}
+
+extern "C" int hipengine_hy4_sink_softmax_rows_f32(float* scores, const float* sinks, int heads, int tokens,
+                                                   int seq, int pos0, int window, int ring_rows, float scale,
+                                                   hipStream_t stream) {
+  if (heads <= 0 || tokens <= 0 || seq <= 0 || pos0 < 0 || window < 0 || ring_rows < 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(hy4_sink_softmax_rows_f32, dim3((unsigned)(heads * tokens)), dim3(HY4_BLOCK), 0, stream, scores,
+                     sinks, heads, tokens, seq, pos0, window, ring_rows, scale);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_hy4_embed_q8_0_f32(const unsigned char* table, const int* tokens, float* x, int count,
+                                            int hc, int hidden, hipStream_t stream) {
+  if (count <= 0 || hc <= 0 || hidden <= 0 || hidden % 32) return static_cast<int>(hipErrorInvalidValue);
+  HY4_LAUNCH_1D(hy4_embed_q8_0_f32, count, HY4_BLOCK, table, tokens, x, hc, hidden);
+}
+
+extern "C" int hipengine_hy4_add_f32(const float* a, const float* b, float* out, int64_t count,
+                                     hipStream_t stream) {
+  if (count < 0) return static_cast<int>(hipErrorInvalidValue);
+  HY4_LAUNCH_1D(hy4_add_f32, (count + HY4_BLOCK - 1) / HY4_BLOCK, HY4_BLOCK, a, b, out, count);
+}
+
+// Fused residual update and hyper-connection gate; one block per token.
+//   out != null: x[t,h] += rms(out[t], eps, norm_prev) * post_prev[t,h]
+//   mode 0 (block gate): mixes = fn . rms(x[t]) -> [2hc]
+//                        gates[j][h] = sigmoid(mixes[j][h] * scale[j] + base[j][h])
+//                        pre[h] = gates[0][h] + hc_eps, post[t,h] = gates[1][h] * magnitude + hc_eps
+//   mode 1 (output gate): pre[h] = sigmoid(mixes[h] * scale[0] + base[h]) + hc_eps
+//   y[t] = rms(sum_h x[t,h] * pre[h], eps, stream_norm)
+// Warps split evenly across the mix outputs and across the flattened token; each
+// wavefront keeps twelve float4 weight loads in flight per round.
+template <bool VEC>
+__global__ void hy4_hc_gate_kernel(float* __restrict__ x, const float* __restrict__ out,
+                                   const float* __restrict__ post_prev, const float* __restrict__ norm_prev,
+                                   const float* __restrict__ fn, const float* __restrict__ scale,
+                                   const float* __restrict__ base, const float* __restrict__ stream_norm,
+                                   float* __restrict__ y, float* __restrict__ post, int hidden, int hc, int mode,
+                                   float eps, float hc_eps, float magnitude) {
+  __shared__ float partial[HY4_GATE_BLOCK / HY4_WAVE], dots[HY4_GATE_BLOCK / HY4_WAVE];
+  __shared__ float r1, r2, r3, pre[HY4_MIX_MAX_STREAMS];
+  const int tid = threadIdx.x;
+  const int lane = tid & (HY4_WAVE - 1);
+  const int warp = tid >> 5;
+  const int warps = blockDim.x >> 5;
+  const int token = blockIdx.x;
+  const int width = hc * hidden;
+  float* flat = x + (int64_t)token * width;
+
+  float ss = 0.f;
+  if (out) {
+    // Pass one: the norm of the block output. Pass two: update every stream and
+    // accumulate its squares in the same sweep (each thread owns its elements).
+    const float* row = out + (int64_t)token * hidden;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+      const float v = row[i];
+      ss += v * v;
+    }
+    ss = block_sum(ss, partial, &r1);
+    const float root = sqrtf(ss / hidden + eps);
+    float previous[HY4_MIX_MAX_STREAMS];
+    for (int h = 0; h < HY4_MIX_MAX_STREAMS; ++h) previous[h] = h < hc ? post_prev[token * hc + h] : 0.f;
+    ss = 0.f;
+    for (int h = 0; h < hc; ++h) {
+      float* stream = flat + h * hidden;
+      for (int i = tid; i < hidden; i += blockDim.x) {
+        const float updated = stream[i] + row[i] * (norm_prev[i] / root) * previous[h];
+        stream[i] = updated;
+        ss += updated * updated;
+      }
+    }
+  } else {
+    for (int i = tid; i < width; i += blockDim.x) {
+      const float v = flat[i];
+      ss += v * v;
+    }
+  }
+  ss = block_sum(ss, partial, &r2);
+  const float inv = 1.f / sqrtf(ss / width + eps);
+
+  const int mix_out = mode == 0 ? 2 * hc : hc;
+  const int parts = warps / mix_out;
+  const int span = width / parts;
+  const int owner = warp % mix_out;
+  const int part = warp / mix_out;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  if (VEC) {
+    const float4* row = reinterpret_cast<const float4*>(fn + (int64_t)owner * width + (int64_t)part * span);
+    const float4* values = reinterpret_cast<const float4*>(flat + (int64_t)part * span);
+    const int count = span / 4;
+    int j = lane;
+    for (; j + 352 < count; j += 384) {
+      float4 w[12], v[12];
+#pragma unroll
+      for (int u = 0; u < 12; ++u) {
+        w[u] = row[j + 32 * u];
+        v[u] = values[j + 32 * u];
+      }
+#pragma unroll
+      for (int u = 0; u < 12; ++u) {
+        a0 += w[u].x * (v[u].x * inv); a1 += w[u].y * (v[u].y * inv);
+        a2 += w[u].z * (v[u].z * inv); a3 += w[u].w * (v[u].w * inv);
+      }
+    }
+    for (; j + 96 < count; j += 128) {
+      float4 w[4], v[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        w[u] = row[j + 32 * u];
+        v[u] = values[j + 32 * u];
+      }
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        a0 += w[u].x * (v[u].x * inv); a1 += w[u].y * (v[u].y * inv);
+        a2 += w[u].z * (v[u].z * inv); a3 += w[u].w * (v[u].w * inv);
+      }
+    }
+    for (; j < count; j += HY4_WAVE) {
+      const float4 w = row[j];
+      const float4 v = values[j];
+      a0 += w.x * (v.x * inv); a1 += w.y * (v.y * inv); a2 += w.z * (v.z * inv); a3 += w.w * (v.w * inv);
+    }
+  } else {
+    const float* row = fn + (int64_t)owner * width + (int64_t)part * span;
+    const float* values = flat + (int64_t)part * span;
+    for (int j = lane; j < span; j += HY4_WAVE) a0 += row[j] * (values[j] * inv);
+  }
+  const float dot = warp_sum((a0 + a1) + (a2 + a3));
+  if (lane == 0) dots[warp] = dot;
+  __syncthreads();
+  if (tid == 0) {
+    for (int h = 0; h < hc; ++h) {
+      if (mode == 0) {
+        float first = 0.f, second = 0.f;
+        for (int p = 0; p < parts; ++p) {
+          first += dots[h + p * mix_out];
+          second += dots[hc + h + p * mix_out];
+        }
+        const float g0 = hy4_sigmoid(first * scale[0] + base[h]);
+        const float g1 = hy4_sigmoid(second * scale[1] + base[hc + h]);
+        pre[h] = g0 + hc_eps;
+        post[token * hc + h] = g1 * magnitude + hc_eps;
+      } else {
+        float total = 0.f;
+        for (int p = 0; p < parts; ++p) total += dots[h + p * mix_out];
+        pre[h] = hy4_sigmoid(total * scale[0] + base[h]) + hc_eps;
+      }
+    }
+  }
+  __syncthreads();
+  float weights[HY4_MIX_MAX_STREAMS];
+  for (int h = 0; h < HY4_MIX_MAX_STREAMS; ++h) weights[h] = h < hc ? pre[h] : 0.f;
+
+  const int per_thread = (hidden + blockDim.x - 1) / blockDim.x;
+  float summed[HY4_GATE_MAX_PER_THREAD];
+  float s2 = 0.f;
+#pragma unroll
+  for (int u = 0; u < HY4_GATE_MAX_PER_THREAD; ++u) {
+    summed[u] = 0.f;
+    if (u < per_thread) {
+      const int i = tid + u * blockDim.x;
+      if (i < hidden) {
+        float value = 0.f;
+        for (int h = 0; h < hc; ++h) value += flat[h * hidden + i] * weights[h];
+        summed[u] = value;
+        s2 += value * value;
+      }
+    }
+  }
+  s2 = block_sum(s2, partial, &r3);
+  const float root = sqrtf(s2 / hidden + eps);
+  float* target = y + (int64_t)token * hidden;
+#pragma unroll
+  for (int u = 0; u < HY4_GATE_MAX_PER_THREAD; ++u) {
+    if (u < per_thread) {
+      const int i = tid + u * blockDim.x;
+      if (i < hidden) target[i] = summed[u] * (stream_norm[i] / root);
+    }
+  }
+}
+
+// out[t, e] = sum_j w[e, j] * x[t, j] for a small FP32 weight and up to 32 rows.
+// One block covers eight output columns, one wavefront each, so the whole weight
+// streams once. When the activations fit in LDS they are staged a single time and
+// the weight row is read in long float4 runs (the decode case); larger row counts
+// walk 256-wide K tiles instead.
+template <bool STAGED>
+__global__ void hy4_f32_gemv_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                    float* __restrict__ out, int rows, int k, int n) {
+  __shared__ float tile[HY4_ROWS_MAX * HY4_GEMV_TILE];
+  const int tid = threadIdx.x;
+  const int lane = tid & (HY4_WAVE - 1);
+  const int warp = tid >> 5;
+  const int column = blockIdx.x * (blockDim.x >> 5) + warp;
+  if (column >= n) return;
+  float acc[HY4_ROWS_MAX];
+#pragma unroll
+  for (int t = 0; t < HY4_ROWS_MAX; ++t) acc[t] = 0.f;
+  const float* row = w + (int64_t)column * k;
+  if (STAGED) {
+    const int total = rows * k;
+    for (int i = tid; i < total; i += blockDim.x) tile[i] = x[i];
+    __syncthreads();
+    const float4* weights = reinterpret_cast<const float4*>(row);
+    const int count = k / 4;
+#pragma unroll
+    for (int t = 0; t < HY4_ROWS_MAX; ++t) {
+      if (t < rows) {
+        const float4* values = reinterpret_cast<const float4*>(tile + t * k);
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        int j = lane;
+        for (; j + 352 < count; j += 384) {
+          float4 wv[12], xv[12];
+#pragma unroll
+          for (int u = 0; u < 12; ++u) {
+            wv[u] = weights[j + 32 * u];
+            xv[u] = values[j + 32 * u];
+          }
+#pragma unroll
+          for (int u = 0; u < 12; ++u) {
+            a0 += wv[u].x * xv[u].x; a1 += wv[u].y * xv[u].y; a2 += wv[u].z * xv[u].z; a3 += wv[u].w * xv[u].w;
+          }
+        }
+        for (; j < count; j += HY4_WAVE) {
+          const float4 wv = weights[j];
+          const float4 xv = values[j];
+          a0 += wv.x * xv.x; a1 += wv.y * xv.y; a2 += wv.z * xv.z; a3 += wv.w * xv.w;
+        }
+        acc[t] = (a0 + a1) + (a2 + a3);
+      }
+    }
+  } else {
+    for (int c0 = 0; c0 < k; c0 += HY4_GEMV_TILE) {
+      const int width = min(HY4_GEMV_TILE, k - c0);
+      for (int i = tid; i < rows * width; i += blockDim.x) {
+        tile[i] = x[(int64_t)(i / width) * k + c0 + (i % width)];
+      }
+      __syncthreads();
+      for (int i = lane; i < width; i += HY4_WAVE) {
+        const float weight = row[c0 + i];
+#pragma unroll
+        for (int t = 0; t < HY4_ROWS_MAX; ++t) {
+          if (t < rows) acc[t] += weight * tile[t * HY4_GEMV_TILE + i];
+        }
+      }
+      __syncthreads();
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < HY4_ROWS_MAX; ++t) {
+    if (t < rows) {
+      const float value = warp_sum(acc[t]);
+      if (lane == 0) out[(int64_t)t * n + column] = value;
+    }
+  }
+}
+
+// Single-token MLA attention for one head per block. Each wavefront takes four
+// keys per step and keeps every key's float4 loads in flight, so the memory
+// system sees many independent requests instead of one key per round trip.
+// Cache row s holds absolute position s, or pos - ((pos - s) mod ring_rows) once
+// the ring has wrapped. v = (p @ keys[:, :kv_rank]) / (sum p + exp(sink - m)).
+// QN / VN are the float4 loads per lane for one key's score and value parts.
+template <int QN, int VN>
+__global__ void hy4_decode_attention_kernel(const float* __restrict__ q, const float* __restrict__ keys,
+                                            const float* __restrict__ sinks, float* __restrict__ v, int seq,
+                                            int pos, int window, int ring_rows, int kv_rank, int head_dim,
+                                            float scale) {
+  __shared__ float scores[HY4_ATTN_MAX_SEQ];
+  __shared__ float warp_m[HY4_ATTN_BLOCK / HY4_WAVE], warp_s[HY4_ATTN_BLOCK / HY4_WAVE];
+  __shared__ float reduce[(HY4_ATTN_BLOCK / HY4_WAVE) * HY4_ATTN_MAX_RANK];
+  const int tid = threadIdx.x;
+  const int lane = tid & (HY4_WAVE - 1);
+  const int warp = tid >> 5;
+  const int warps = blockDim.x >> 5;
+  const int head = blockIdx.x;
+  const int n4 = head_dim / 4;
+  const float* query = q + (int64_t)head * head_dim;
+  const float4* query4 = reinterpret_cast<const float4*>(query);
+  const float sink = sinks[head];
+  const bool wrapped = ring_rows > 0 && pos >= ring_rows;
+
+  float4 q4[QN];
+#pragma unroll
+  for (int t = 0; t < QN; ++t) q4[t] = (lane + HY4_WAVE * t < n4) ? query4[lane + HY4_WAVE * t] : make_float4(0.f, 0.f, 0.f, 0.f);
+
+  float local_max = -INFINITY;
+  for (int s0 = warp * 4; s0 < seq; s0 += warps * 4) {
+    float4 key[4][QN];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int s = s0 + u;
+      const int a = wrapped ? pos - ((pos - s) % ring_rows) : s;
+      if (s < seq && a <= pos && (window <= 0 || pos - a < window)) {
+        const float4* source = reinterpret_cast<const float4*>(keys + (int64_t)s * head_dim);
+#pragma unroll
+        for (int t = 0; t < QN; ++t) key[u][t] = (lane + HY4_WAVE * t < n4) ? source[lane + HY4_WAVE * t] : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int s = s0 + u;
+      const int a = wrapped ? pos - ((pos - s) % ring_rows) : s;
+      const bool ok = s < seq && a <= pos && (window <= 0 || pos - a < window);
+      float dot = 0.f;
+      if (ok) {
+#pragma unroll
+        for (int t = 0; t < QN; ++t) {
+          dot += key[u][t].x * q4[t].x + key[u][t].y * q4[t].y + key[u][t].z * q4[t].z + key[u][t].w * q4[t].w;
+        }
+      }
+      const float value = ok ? warp_sum(dot) * scale : -INFINITY;
+      if (lane == 0) scores[s] = value;
+      local_max = fmaxf(local_max, value);
+    }
+  }
+  if (lane == 0) warp_m[warp] = local_max;
+  __syncthreads();
+  float maximum = sink;
+  for (int w = 0; w < warps; ++w) maximum = fmaxf(maximum, warp_m[w]);
+
+  // Every lane of the warp sees the same scores, so this sum is already wave-wide.
+  float local_sum = 0.f;
+  for (int s = warp; s < seq; s += warps) {
+    const float value = scores[s] > -INFINITY ? expf(scores[s] - maximum) : 0.f;
+    scores[s] = value;
+    local_sum += value;
+  }
+  if (lane == 0) warp_s[warp] = local_sum;
+  __syncthreads();
+  float total = 0.f;
+  for (int w = 0; w < warps; ++w) total += warp_s[w];
+  const float denominator = total + expf(sink - maximum);
+
+  float4 partial[VN];
+#pragma unroll
+  for (int t = 0; t < VN; ++t) partial[t] = make_float4(0.f, 0.f, 0.f, 0.f);
+  for (int s0 = warp * 4; s0 < seq; s0 += warps * 4) {
+    float4 key[4][VN];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int s = s0 + u;
+      if (s < seq && scores[s] != 0.f) {
+        const float4* source = reinterpret_cast<const float4*>(keys + (int64_t)s * head_dim);
+#pragma unroll
+        for (int t = 0; t < VN; ++t) key[u][t] = source[lane + HY4_WAVE * t];
+      } else {
+#pragma unroll
+        for (int t = 0; t < VN; ++t) key[u][t] = make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const float p = scores[s0 + u < seq ? s0 + u : 0];
+#pragma unroll
+      for (int t = 0; t < VN; ++t) {
+        partial[t].x += p * key[u][t].x; partial[t].y += p * key[u][t].y;
+        partial[t].z += p * key[u][t].z; partial[t].w += p * key[u][t].w;
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < VN; ++t) {
+    reduce[warp * HY4_ATTN_MAX_RANK + 4 * lane + 128 * t] = partial[t].x;
+    reduce[warp * HY4_ATTN_MAX_RANK + 4 * lane + 128 * t + 1] = partial[t].y;
+    reduce[warp * HY4_ATTN_MAX_RANK + 4 * lane + 128 * t + 2] = partial[t].z;
+    reduce[warp * HY4_ATTN_MAX_RANK + 4 * lane + 128 * t + 3] = partial[t].w;
+  }
+  __syncthreads();
+  float* target = v + (int64_t)head * kv_rank;
+  for (int d = tid; d < kv_rank; d += blockDim.x) {
+    float value = 0.f;
+    for (int w = 0; w < warps; ++w) value += reduce[w * HY4_ATTN_MAX_RANK + d];
+    target[d] = value / denominator;
+  }
+}
+
+#define HY4_ATTN_DISPATCH_Q(Q) \
+  do { \
+    switch (VN) { \
+      case 1: HY4_LAUNCH_1D((hy4_decode_attention_kernel<Q, 1>), heads, HY4_ATTN_BLOCK, q, keys, sinks, v, seq, pos, window, ring_rows, kv_rank, head_dim, scale); \
+      case 2: HY4_LAUNCH_1D((hy4_decode_attention_kernel<Q, 2>), heads, HY4_ATTN_BLOCK, q, keys, sinks, v, seq, pos, window, ring_rows, kv_rank, head_dim, scale); \
+      case 3: HY4_LAUNCH_1D((hy4_decode_attention_kernel<Q, 3>), heads, HY4_ATTN_BLOCK, q, keys, sinks, v, seq, pos, window, ring_rows, kv_rank, head_dim, scale); \
+      default: HY4_LAUNCH_1D((hy4_decode_attention_kernel<Q, 4>), heads, HY4_ATTN_BLOCK, q, keys, sinks, v, seq, pos, window, ring_rows, kv_rank, head_dim, scale); \
+    } \
+  } while (0)
+
+extern "C" int hipengine_hy4_hc_gate_f32(float* x, const float* out, const float* post_prev,
+                                         const float* norm_prev, const float* fn, const float* scale,
+                                         const float* base, const float* stream_norm, float* y, float* post,
+                                         int tokens, int hidden, int hc, int mode, float eps, float hc_eps,
+                                         float magnitude, hipStream_t stream) {
+  const int mix_out = mode == 0 ? 2 * hc : (mode == 1 ? hc : 0);
+  const int width = hc * hidden;
+  if (tokens <= 0 || hidden <= 0 || hc <= 0 || hc > HY4_MIX_MAX_STREAMS || !mix_out
+      || (HY4_GATE_BLOCK / HY4_WAVE) % mix_out || hidden > HY4_GATE_MAX_PER_THREAD * HY4_GATE_BLOCK
+      || (out && (!post_prev || !norm_prev)) || (mode == 0 && !post)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int span = width / ((HY4_GATE_BLOCK / HY4_WAVE) / mix_out);
+  if (span % 128 == 0) {
+    HY4_LAUNCH_1D(hy4_hc_gate_kernel<true>, tokens, HY4_GATE_BLOCK, x, out, post_prev, norm_prev, fn, scale,
+                  base, stream_norm, y, post, hidden, hc, mode, eps, hc_eps, magnitude);
+  }
+  HY4_LAUNCH_1D(hy4_hc_gate_kernel<false>, tokens, HY4_GATE_BLOCK, x, out, post_prev, norm_prev, fn, scale,
+                base, stream_norm, y, post, hidden, hc, mode, eps, hc_eps, magnitude);
+}
+
+extern "C" int hipengine_hy4_f32_gemv_f32(const float* x, const float* w, float* out, int rows, int k, int n,
+                                          hipStream_t stream) {
+  if (rows <= 0 || rows > HY4_ROWS_MAX || k <= 0 || n <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (k % 4 == 0 && rows * k <= HY4_ROWS_MAX * HY4_GEMV_TILE) {
+    HY4_LAUNCH_1D(hy4_f32_gemv_kernel<true>, (n + 7) / 8, HY4_BLOCK, x, w, out, rows, k, n);
+  }
+  HY4_LAUNCH_1D(hy4_f32_gemv_kernel<false>, (n + 7) / 8, HY4_BLOCK, x, w, out, rows, k, n);
+}
+
+extern "C" int hipengine_hy4_decode_attention_f32(const float* q, const float* keys, const float* sinks,
+                                                  float* v, int heads, int seq, int pos, int window,
+                                                  int ring_rows, int kv_rank, int head_dim, float scale,
+                                                  hipStream_t stream) {
+  if (heads <= 0 || seq <= 0 || seq > HY4_ATTN_MAX_SEQ || pos < 0 || window < 0 || ring_rows < 0
+      || kv_rank <= 0 || kv_rank % 128 || kv_rank > HY4_ATTN_MAX_RANK || head_dim <= 0 || head_dim > 1024
+      || head_dim % 4 || head_dim < kv_rank || (window && pos >= ring_rows && ring_rows != seq)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int QN = (head_dim / 4 + HY4_WAVE - 1) / HY4_WAVE;
+  const int VN = (kv_rank / 4 + HY4_WAVE - 1) / HY4_WAVE;
+  switch (QN) {
+    case 1: HY4_ATTN_DISPATCH_Q(1);
+    case 2: HY4_ATTN_DISPATCH_Q(2);
+    case 3: HY4_ATTN_DISPATCH_Q(3);
+    case 4: HY4_ATTN_DISPATCH_Q(4);
+    case 5: HY4_ATTN_DISPATCH_Q(5);
+    case 6: HY4_ATTN_DISPATCH_Q(6);
+    case 7: HY4_ATTN_DISPATCH_Q(7);
+    default: HY4_ATTN_DISPATCH_Q(8);
+  }
+}
+
+extern "C" int hipengine_hy4_copy_rows_f32(const float* src, int64_t ss, float* dst, int64_t ds, int width,
+                                           int64_t rows, hipStream_t stream) {
+  if (rows <= 0 || width <= 0) return static_cast<int>(hipErrorInvalidValue);
+  HY4_LAUNCH_1D(hy4_copy_rows_f32, rows, HY4_BLOCK, src, ss, dst, ds, width, rows);
+}
+
+extern "C" int hipengine_hy4_gate_mul_f32(const float* x, const float* gate, float* out, int64_t count,
+                                          hipStream_t stream) {
+  if (count < 0) return static_cast<int>(hipErrorInvalidValue);
+  const int64_t blocks = (count + (int64_t)HY4_BLOCK * 8 - 1) / (HY4_BLOCK * 8);
+  HY4_LAUNCH_1D(hy4_gate_mul_f32, blocks, HY4_BLOCK, x, gate, out, count);
+}

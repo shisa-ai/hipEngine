@@ -1,0 +1,420 @@
+{
+  "source": "596b9a88807e2bab293cfde9f2f874d067476f21",
+  "tracked_diff_sha256": "e86dfea892cdf0a74aca439f1e41ba5faf99baa7227460273cdf9c8ba551b1a3",
+  "visits": {
+    "a1": {
+      "command": [
+        "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+        "-m",
+        "hipengine.server",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--quant",
+        "gguf_q4_k_m",
+        "--execution-profile",
+        "production",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18753",
+        "--served-model-name",
+        "qwen38-ud",
+        "--eager-load",
+        "--max-context-tokens",
+        "4352",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "bf16",
+        "--prefix-cache",
+        "off",
+        "--speculative-mtp-serving",
+        "opt_in",
+        "--speculative-candidate-budget",
+        "3"
+      ],
+      "launcher": "/tmp/qwen38-ud-cross.QRilQRCt/run.py hipengine ar --visit q5-shared-a1-ar --shape-only --reps 2 --source-pin 596b9a88807e2bab293cfde9f2f874d067476f21",
+      "shapes": {
+        "512": {
+          "samples": [
+            {
+              "prefill_tok_s": 218.5045158311216,
+              "post_prefill_transitions_s": 11.812904062941383,
+              "wall_s": 13.101848846999928
+            },
+            {
+              "prefill_tok_s": 312.13859441308495,
+              "post_prefill_transitions_s": 11.811704320116906,
+              "wall_s": 12.399632022948936
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 265.3215551221033,
+            "post_prefill_transitions_s": 11.812304191529144,
+            "wall_s": 12.750740434974432
+          }
+        },
+        "1024": {
+          "samples": [
+            {
+              "prefill_tok_s": 311.5480897599254,
+              "post_prefill_transitions_s": 11.574669010035874,
+              "wall_s": 14.267868662020192
+            },
+            {
+              "prefill_tok_s": 311.195595852954,
+              "post_prefill_transitions_s": 11.596961924708506,
+              "wall_s": 14.25074742292054
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 311.3718428064397,
+            "post_prefill_transitions_s": 11.58581546737219,
+            "wall_s": 14.259308042470366
+          }
+        },
+        "2049": {
+          "samples": [
+            {
+              "prefill_tok_s": 292.65642335858166,
+              "post_prefill_transitions_s": 11.191737642404947,
+              "wall_s": 18.360333187971264
+            },
+            {
+              "prefill_tok_s": 304.8741928980234,
+              "post_prefill_transitions_s": 11.200815631046899,
+              "wall_s": 18.070390966022387
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 298.76530812830254,
+            "post_prefill_transitions_s": 11.196276636725923,
+            "wall_s": 18.215362076996826
+          }
+        },
+        "4096": {
+          "samples": [
+            {
+              "prefill_tok_s": 295.05881654617224,
+              "post_prefill_transitions_s": 11.745763594403435,
+              "wall_s": 24.710724513977766
+            },
+            {
+              "prefill_tok_s": 304.94423600301496,
+              "post_prefill_transitions_s": 11.743469729264936,
+              "wall_s": 24.2619718729984
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 300.00152627459363,
+            "post_prefill_transitions_s": 11.744616661834186,
+            "wall_s": 24.486348193488084
+          }
+        }
+      }
+    },
+    "b": {
+      "command": [
+        "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+        "-m",
+        "hipengine.server",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--quant",
+        "gguf_q4_k_m",
+        "--execution-profile",
+        "production",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18753",
+        "--served-model-name",
+        "qwen38-ud",
+        "--eager-load",
+        "--max-context-tokens",
+        "4352",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "bf16",
+        "--prefix-cache",
+        "off",
+        "--speculative-mtp-serving",
+        "opt_in",
+        "--speculative-candidate-budget",
+        "3"
+      ],
+      "launcher": "/tmp/qwen38-ud-cross.QRilQRCt/run.py hipengine ar --visit q5-shared-b-ar --shape-only --reps 2 --source-pin 596b9a88807e2bab293cfde9f2f874d067476f21 --tracked-diff-sha256 e86dfea892cdf0a74aca439f1e41ba5faf99baa7227460273cdf9c8ba551b1a3",
+      "shapes": {
+        "512": {
+          "samples": [
+            {
+              "prefill_tok_s": 324.85392676701184,
+              "post_prefill_transitions_s": 11.811709812889497,
+              "wall_s": 12.335620576981455
+            },
+            {
+              "prefill_tok_s": 330.17474756463884,
+              "post_prefill_transitions_s": 11.8121228840256,
+              "wall_s": 12.309946888126433
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 327.51433716582534,
+            "post_prefill_transitions_s": 11.811916348457547,
+            "wall_s": 12.322783732553944
+          }
+        },
+        "1024": {
+          "samples": [
+            {
+              "prefill_tok_s": 330.1895462118649,
+              "post_prefill_transitions_s": 11.596034338870819,
+              "wall_s": 14.061680033104494
+            },
+            {
+              "prefill_tok_s": 329.49204810841314,
+              "post_prefill_transitions_s": 11.60305739648771,
+              "wall_s": 14.061862489907071
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 329.840797160139,
+            "post_prefill_transitions_s": 11.599545867679264,
+            "wall_s": 14.061771261505783
+          }
+        },
+        "2049": {
+          "samples": [
+            {
+              "prefill_tok_s": 308.71861134782716,
+              "post_prefill_transitions_s": 11.19776496138226,
+              "wall_s": 17.989878649823368
+            },
+            {
+              "prefill_tok_s": 322.64317349872897,
+              "post_prefill_transitions_s": 11.194922194850001,
+              "wall_s": 17.705829655984417
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 315.68089242327807,
+            "post_prefill_transitions_s": 11.196343578116132,
+            "wall_s": 17.847854152903892
+          }
+        },
+        "4096": {
+          "samples": [
+            {
+              "prefill_tok_s": 311.3611629096183,
+              "post_prefill_transitions_s": 11.721367767327713,
+              "wall_s": 24.00541771715507
+            },
+            {
+              "prefill_tok_s": 322.71387239471187,
+              "post_prefill_transitions_s": 11.72562084161705,
+              "wall_s": 23.538952064001933
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 317.0375176521651,
+            "post_prefill_transitions_s": 11.723494304472382,
+            "wall_s": 23.7721848905785
+          }
+        }
+      }
+    },
+    "a2": {
+      "command": [
+        "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+        "-m",
+        "hipengine.server",
+        "--model",
+        "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "--backend",
+        "hip_gfx1151",
+        "--quant",
+        "gguf_q4_k_m",
+        "--execution-profile",
+        "production",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18753",
+        "--served-model-name",
+        "qwen38-ud",
+        "--eager-load",
+        "--max-context-tokens",
+        "4352",
+        "--max-active-requests",
+        "1",
+        "--kv-storage",
+        "bf16",
+        "--prefix-cache",
+        "off",
+        "--speculative-mtp-serving",
+        "opt_in",
+        "--speculative-candidate-budget",
+        "3"
+      ],
+      "launcher": "/tmp/qwen38-ud-cross.QRilQRCt/run.py hipengine ar --visit q5-shared-a2-ar --shape-only --reps 2 --source-pin 596b9a88807e2bab293cfde9f2f874d067476f21",
+      "shapes": {
+        "512": {
+          "samples": [
+            {
+              "prefill_tok_s": 307.03027366471815,
+              "post_prefill_transitions_s": 11.80614386148846,
+              "wall_s": 12.432526129996404
+            },
+            {
+              "prefill_tok_s": 311.8720301346349,
+              "post_prefill_transitions_s": 11.80243431248311,
+              "wall_s": 12.409186659846455
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 309.4511518996765,
+            "post_prefill_transitions_s": 11.804289086985785,
+            "wall_s": 12.42085639492143
+          }
+        },
+        "1024": {
+          "samples": [
+            {
+              "prefill_tok_s": 311.7032390349863,
+              "post_prefill_transitions_s": 11.58992297264185,
+              "wall_s": 14.251741670072079
+            },
+            {
+              "prefill_tok_s": 311.2514985057496,
+              "post_prefill_transitions_s": 11.579541557743756,
+              "wall_s": 14.265876600984484
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 311.477368770368,
+            "post_prefill_transitions_s": 11.584732265192802,
+            "wall_s": 14.258809135528281
+          }
+        },
+        "2049": {
+          "samples": [
+            {
+              "prefill_tok_s": 292.42399223970375,
+              "post_prefill_transitions_s": 11.193110684441091,
+              "wall_s": 18.363817744888365
+            },
+            {
+              "prefill_tok_s": 304.5745944653936,
+              "post_prefill_transitions_s": 11.163771294234465,
+              "wall_s": 18.114684268133715
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 298.49929335254865,
+            "post_prefill_transitions_s": 11.178440989337778,
+            "wall_s": 18.23925100651104
+          }
+        },
+        "4096": {
+          "samples": [
+            {
+              "prefill_tok_s": 295.0098323406402,
+              "post_prefill_transitions_s": 11.731298578083473,
+              "wall_s": 24.725230659125373
+            },
+            {
+              "prefill_tok_s": 305.1214440706657,
+              "post_prefill_transitions_s": 11.726467495847952,
+              "wall_s": 24.269762974930927
+            }
+          ],
+          "median": {
+            "prefill_tok_s": 300.06563820565293,
+            "post_prefill_transitions_s": 11.728883036965712,
+            "wall_s": 24.49749681702815
+          }
+        }
+      }
+    }
+  },
+  "checks": {
+    "512": {
+      "prefill_beats_both": true,
+      "wall_nonregressive": true,
+      "decode_nonregressive": true,
+      "prefill_gain_vs_faster_control_pct": 5.837168533793302
+    },
+    "1024": {
+      "prefill_beats_both": true,
+      "wall_nonregressive": true,
+      "decode_nonregressive": true,
+      "prefill_gain_vs_faster_control_pct": 5.895589930743617
+    },
+    "2049": {
+      "prefill_beats_both": true,
+      "wall_nonregressive": true,
+      "decode_nonregressive": true,
+      "prefill_gain_vs_faster_control_pct": 5.661830150544533
+    },
+    "4096": {
+      "prefill_beats_both": true,
+      "wall_nonregressive": true,
+      "decode_nonregressive": true,
+      "prefill_gain_vs_faster_control_pct": 5.656055637693624
+    }
+  },
+  "host": "gfx1151",
+  "model": {
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null,
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97",
+      "size_bytes": 16464440224,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "exists": true,
+      "path_type": "file"
+    }
+  },
+  "power": {
+    "ac": "1",
+    "profile": "performance",
+    "dpm": "auto"
+  },
+  "kv": "bf16",
+  "id_pairs_vs_controls": 16,
+  "passed": true,
+  "qualification": {
+    "boundary_id_pairs": 8,
+    "added_q5_shared_launches_by_output_width": {
+      "10240": 192,
+      "12288": 32,
+      "6144": 192,
+      "1024": 176,
+      "17408": 160
+    },
+    "all_q5_shared_launches_by_output_width": {
+      "10240": 192,
+      "5120": 1056,
+      "12288": 32,
+      "6144": 192,
+      "1024": 176,
+      "17408": 160
+    },
+    "profiler_server_exit": 1
+  },
+  "compiler": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\n",
+  "gpu": "Radeon 8060S",
+  "regime": "single-slot HTTP, greedy AR, 128 outputs, prefix cache off",
+  "comparisons_are_diagnostic": true
+}

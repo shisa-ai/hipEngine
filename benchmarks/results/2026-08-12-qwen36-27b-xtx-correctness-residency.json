@@ -1,0 +1,313 @@
+{
+  "correctness_claim": true,
+  "created_at": "2026-08-12T07:01:59+09:00",
+  "existing_model_level_gates": {
+    "ar_exactness": "one warmup plus five exact reset/rearms at each of 512/1024/4096, PM4 zero fallback/unretired submissions, tracked zero after close",
+    "ar_matrix": "benchmarks/results/2026-08-12-qwen36-27b-xtx-engine-ar-matrix.json",
+    "mtp_exactness": "all ten prompts and B1-B3 exact to true AR; every GPU acceptance result matches CPU; tracked zero after close",
+    "natural_mtp": "benchmarks/results/2026-08-12-qwen36-27b-xtx-llama-compatible-mtp.json"
+  },
+  "focused_test_bundle": {
+    "final_selected_node_accounting": "64 passed, 5 skipped after focused repair; broad already-passing nodes were not rerun",
+    "notes": [
+      "The initial bundle established 58 passed/4 skipped; seven GPU nodes used an invalid simultaneous HIP/ROCR index filter.",
+      "Corrected GPU mapping made three 27B Q4 nodes pass, skipped one 32-GiB dense-only node on the XTX, and exposed three Q6_K auto-placement regressions.",
+      "Commit 719bd743f gates mapped-host auto placement by package-declared GGML type; all three Q3_K_M MTP nodes and all 15 mapped-host tests then pass.",
+      "Kernel registry, fusion, loading materialization, GGUF quant layout, model quant/import, and Qwen materialization bundle also passes with expected unavailable-model skips."
+    ],
+    "result": "passed"
+  },
+  "hardware": {
+    "arch": "gfx1100",
+    "gpu": "AMD Radeon RX 7900 XTX",
+    "hip_physical_index": 1,
+    "pci": "0000:10:00.0",
+    "sysfs_card": "card0",
+    "vram_total_gib": 23.984375
+  },
+  "kind": "qwen36_27b_xtx_correctness_and_runtime_residency",
+  "memory_claim": true,
+  "model": {
+    "bytes": 17106773120,
+    "path": "/models/gguf/Qwen3.6-27B-Q4_K_M.gguf",
+    "quant": "gguf_q4_k_m",
+    "sha256": "a7cbd3ecc0e3f9b333edee61ae66bc87ed713c5d49587a8355814722ed329e0f"
+  },
+  "p512_teacher_forced_oracle": {
+    "all_steps_passed": true,
+    "command": "HIP_VISIBLE_DEVICES=1 HIPENGINE_HIP_ARCH=gfx1100 HIPENGINE_COMPILER_VERSION_FILE=/tmp/hipengine-qwen36-27b-single-layout-hipcc-version.txt HIPENGINE_REQUIRE_CACHED_BUILD=1 PYTHONPATH=. uv run python scripts/gguf_eager_teacher_forced_oracle.py --model /models/gguf/Qwen3.6-27B-Q4_K_M.gguf --backend hip_gfx1100 --prompt-token-id 9707 --prompt-length 512 --decode-steps 4 --llama-completion <clean-c8e03ce81>/build-hip/bin/llama-completion --llama-tokenize <clean-c8e03ce81>/build-hip/bin/llama-tokenize --compiler-version-file /tmp/hipengine-qwen36-27b-single-layout-hipcc-version.txt --require-cached-build --json /tmp/qwen36-27b-xtx-eager-oracle-512.json",
+    "components": "predicted token, FP32 hidden seed, all layer outputs, all Conv/GDN state, and every live full-attention K/V prefix",
+    "decode_steps": 4,
+    "every_state_exact": true,
+    "every_token_external_exact": true,
+    "passed": true,
+    "predicted_token_ids": [
+      9707,
+      9707,
+      9707,
+      9707,
+      9707
+    ],
+    "production_bulk_eager_exact_external": true,
+    "raw_sha256": "13b7ab0ba470aadc621df65c5da327fcb733ae12bd0b747e99a906d908fad957",
+    "raw_source": "/tmp/qwen36-27b-xtx-eager-oracle-512.json",
+    "status": "passed_repeated_stream_valid",
+    "total_mismatches": 0
+  },
+  "deep_context_teacher_forced_oracles": {
+    "protocol": "For each context, compare four eager transitions against a freshly recomputed serial-prefix reference and the clean same-file llama.cpp token trajectory. Compare predicted token, FP32 hidden seed, every Conv/GDN state, and every live full-attention BF16 K/V prefix byte-for-byte.",
+    "1024": {
+      "status": "passed_repeated_stream_valid",
+      "hipengine_commit": "8069596eec5694f600b266455ba6d14a9289102d",
+      "bulk_eager_exact_external": true,
+      "initial_token_exact_external": true,
+      "decode_steps": 4,
+      "all_steps_state_exact": true,
+      "all_steps_token_exact_external": true,
+      "total_mismatches": 0,
+      "raw_source": "/tmp/qwen36-27b-xtx-eager-oracle-1024.json",
+      "raw_sha256": "8c4022777b0b9c1843bbf4cc4bf774e6ab67fa44d275b40896b521d5d3c280c0"
+    },
+    "4096": {
+      "status": "passed_repeated_stream_valid",
+      "hipengine_commit": "948863d9d3e40a8435f39e35be22ed1576b2826b",
+      "bulk_eager_exact_external": true,
+      "initial_token_exact_external": true,
+      "decode_steps": 4,
+      "all_steps_state_exact": true,
+      "all_steps_token_exact_external": true,
+      "total_mismatches": 0,
+      "raw_source": "/tmp/qwen36-27b-xtx-eager-oracle-4096.json",
+      "raw_sha256": "8f4bce154659279c304361d6e576427d6158bf3d69b2f938c3204a16c7be274c"
+    }
+  },
+  "pm4_eager_full_state_parity": {
+    "status": "passed",
+    "hipengine_commit": "b6a275d0182c8a4ddb3ad6b49f51c35be66cf006",
+    "contexts": [
+      512,
+      1024,
+      4096
+    ],
+    "transitions_per_context": 4,
+    "state_protocol": "From the same resident prefill state, compare each PM4 transition with eager for token, FP32 hidden seed, all 48 Conv/GDN state pairs, and all live bytes in each of 16 full-attention BF16 K/V pairs.",
+    "every_transition_state_exact": true,
+    "every_transition_token_exact": true,
+    "full_logits_exact": true,
+    "kvlivespans_exact_at_common_pre_execution_boundary": true,
+    "kvlivespans_boundary_note": "PM4 stages device row position/live count for the next append during replay; scalar eager stages the same metadata on entry to step(). Comparing both immediately before execution makes base offsets, device live counts, row positions, host max_live_count, token positions, and evict mask exact. A post-transition comparison mixed these two boundaries and was invalid; it did not indicate device-state corruption.",
+    "transport": {
+      "selected": "pm4",
+      "launches_per_context": 4,
+      "native_fallbacks": 0,
+      "unretired_submissions": 0,
+      "closed": true,
+      "executable_retired": true
+    },
+    "state_raw_sources": {
+      "512": {
+        "path": "/tmp/qwen36-27b-xtx-pm4-state-512.json",
+        "sha256": "8013ae0e71db2ce742066ef2fbf4f3387f1eeb31fb941253150c8d49751e00ae"
+      },
+      "1024": {
+        "path": "/tmp/qwen36-27b-xtx-pm4-state-1024.json",
+        "sha256": "b362e21e47e969a7111c882ad842cdfd7887b274dd7813f8dd2e9a146eea970c"
+      },
+      "4096": {
+        "path": "/tmp/qwen36-27b-xtx-pm4-state-4096.json",
+        "sha256": "d9c9aeda65e87dc26f5f277e6d34a95e42ab7ef75d9cdc8f784389e645a0bc98"
+      }
+    },
+    "logits_and_spans_raw_source": "/tmp/qwen36-27b-xtx-pm4-pretransition-metadata.json",
+    "logits_and_spans_raw_sha256": "86bbc7e047f025bc4e562e1df332dbb114892a8e53771cea9be14a18f940fbd6",
+    "performance_scope": "correctness only; the retained 128-transition PM4 versus HIP-graph speed result remains in the mapped-host/PM4 artifact"
+  },
+  "dense_mtp_transaction": {
+    "status": "passed",
+    "hipengine_commit": "8069596eec5694f600b266455ba6d14a9289102d",
+    "hardware": "AMD Radeon RX 7900 XTX",
+    "budgets": [
+      1,
+      2,
+      3
+    ],
+    "covered": [
+      "scalar-logit parity",
+      "reject",
+      "partial accept",
+      "full accept",
+      "correction",
+      "forced rollback and reseed",
+      "post-commit rollback",
+      "dynamic positions",
+      "proposal and target graph reuse",
+      "provider generation",
+      "state and KV identity",
+      "sole-T16 dispatch with zero pack8 calls"
+    ],
+    "command": "HIP_VISIBLE_DEVICES=1 <cached production llama-compatible environment> uv run pytest -q tests/test_qwen35_gguf_mtp_e2e.py::test_dense_q4_k_m_nextn_transaction_and_provider_match_scalar_ar -vv",
+    "result": "1 passed in 93.88 s"
+  },
+  "public_torch_free_lifecycle": {
+    "status": "passed",
+    "hipengine_commit": "b6a275d0182c8a4ddb3ad6b49f51c35be66cf006",
+    "hardware": "AMD Radeon RX 7900 XTX",
+    "public_ar_equals_mtp": true,
+    "repeated_mtp_deterministic": true,
+    "draft_provider_reused": true,
+    "target_session_reused": true,
+    "http_status": 200,
+    "http_speculative_route_exact": true,
+    "torch_loaded": false,
+    "torch_loaded_after_close": false,
+    "tracked_current_after_close_bytes": 0,
+    "tracked_active_after_close": 0,
+    "whole_device_peak_delta_gib": 20.412639617919922,
+    "whole_device_final_delta_bytes": 856064,
+    "raw_source": "/tmp/qwen36-27b-xtx-public-lifecycle2.json",
+    "raw_sha256": "deff63e3eab4baedbaca4612272f654bbaa97c73afef1c939f8720deae965cda",
+    "vram_raw_source": "/tmp/qwen36-27b-xtx-public-lifecycle2-vram.json",
+    "vram_raw_sha256": "656999d23a010877c1480c309b4cf0c60fb5ebe1a44b601f2781c0e50f1ef380"
+  },
+  "cancellation_failure_boundary": {
+    "status": "passed",
+    "hipengine_commit": "948863d9d3e40a8435f39e35be22ed1576b2826b",
+    "covered": "Cancellation injected during draft proposal is observed before target verification/commit; request-local MTP KV buffers are freed and poisoned draft/session owners are closed rather than pooled."
+  },
+  "pending": [],
+  "performance_claim": false,
+  "plan_residency": {
+    "draft": {
+      "alternate_layout_nbytes": 0,
+      "issues": [],
+      "logical_tensor_count": 17,
+      "resident_nbytes": 2051975168,
+      "source_nbytes": 2047633408
+    },
+    "rank2_q4": {
+      "allocation_name": "tiles",
+      "alternate_layout_nbytes": 0,
+      "layout": "gguf_q4_k_t16_v1",
+      "logical_tensor_count": 288,
+      "resident_nbytes": 10790502400
+    },
+    "target": {
+      "alternate_layout_nbytes": 0,
+      "issues": [],
+      "logical_tensor_count": 851,
+      "resident_nbytes": 17121478656,
+      "source_nbytes": 16806250496
+    }
+  },
+  "runtime_residency": {
+    "alternate_layout_nbytes": 0,
+    "distinct_nextn_shared_head_norm": {
+      "owned": true,
+      "source": "blk.64.nextn.shared_head_norm.weight"
+    },
+    "duplicate_allocation_roles": [],
+    "duplicate_payload_nbytes": 0,
+    "issues": [],
+    "memory_class_nbytes": {
+      "nextn": 293869568,
+      "root_shared": 1758105600,
+      "target": 15363373056
+    },
+    "nextn_owned_weight_count": 15,
+    "physical_nbytes": 17415348224,
+    "physical_range_count": 866,
+    "ref_count": 870,
+    "shared_roots": {
+      "lm_head": {
+        "ptrs": {
+          "tiles": 139756899926016
+        },
+        "same_object": true,
+        "source": "output.weight"
+      },
+      "token_embedding": {
+        "ptrs": {
+          "raw": 139758272652416
+        },
+        "same_object": true,
+        "source": "token_embd.weight"
+      }
+    },
+    "status": "passed",
+    "tracked_after_provider_close": {
+      "active_allocations": 217,
+      "current_allocated_bytes": 16817842308,
+      "peak_allocated_bytes": 17121850408,
+      "peak_allocations": 306,
+      "total_allocated_bytes": 17121850408,
+      "total_freed_bytes": 304008100
+    },
+    "tracked_after_target_close": {
+      "active_allocations": 0,
+      "current_allocated_bytes": 0,
+      "peak_allocated_bytes": 17121850408,
+      "peak_allocations": 306,
+      "total_allocated_bytes": 17121850408,
+      "total_freed_bytes": 17121850408
+    },
+    "tracked_live": {
+      "active_allocations": 306,
+      "current_allocated_bytes": 17121850408,
+      "peak_allocated_bytes": 17121850408,
+      "peak_allocations": 306,
+      "total_allocated_bytes": 17121850408,
+      "total_freed_bytes": 0
+    }
+  },
+  "runtime_residency_source": {
+    "command": "HIP_VISIBLE_DEVICES=1 HIPENGINE_HIP_ARCH=gfx1100 HIPENGINE_REQUIRE_CACHED_BUILD=1 PYTHONPATH=. uv run python /tmp/qwen36_27b_runtime_residency.py",
+    "raw_sha256": "fe8c75eae7861e0eba19f62ab98f0c41b5f57ac612f1d5c2d33834b702c4c08f",
+    "raw_source": "/tmp/qwen36-27b-xtx-runtime-residency.json"
+  },
+  "schema_version": 1,
+  "software": {
+    "hipengine_commit": "719bd743f6cca66a1fdb8e3e28d58514a61b0953",
+    "hipengine_dirty": false,
+    "llama_completion_sha256": "06f765cda69f22feb9275abd269fea5ef15bee58c2b5d7b3cbda6e3938e90c44",
+    "llama_cpp_commit": "c8e03ce8122b7af76f836d53efde6df1ce5ec437",
+    "llama_tokenize_sha256": "c0a3393b02dddcf822834126047fcec1bd69987ee6673186f783647c1a93dcd2",
+    "rocm_version": "HIP version: 7.2.53211-3d9ef42"
+  },
+  "status": "passed_full_ar_mtp_pm4_public_correctness_and_residency",
+  "updated_at": "2026-08-12T17:13:24Z",
+  "summary": "Focused CPU/layout/registry coverage is green after a mapped-host Q6_K auto-placement regression repair. At p512, p1024, and p4096, production bulk eager matches clean llama.cpp and four teacher-forced transitions are byte-exact to fresh serial-prefix hidden, every Conv/GDN state, and every live K/V byte. PM4 then matches eager for all of that state plus full logits and complete KVLiveSpans at the common pre-execution boundary, with zero fallback/unretired submissions and full retirement. Dense B1-B3 reject/partial/full/rollback/reseed transactions pass on the XTX and proposal-time cancellation stops before target mutation. Public dense MTP now shares public bulk-AR prompt admission, catches shifted NextN state up from retained device hidden rows, and uses serial-exact transactional verification; a 601-second all-category soak completes 408 exact AR/MTP requests with one stable provider/session, torch-free execution, zero live allocation spread, tracked close zero, and post-exit VRAM within 0.8 MiB of baseline. The live target+NextN census remains at zero duplicate payload or alternate-layout bytes.",
+  "public_ar_mtp_bulk_admission_soak": {
+    "status": "passed",
+    "hipengine_measurement_base": "dd6efa4360ac92f45d7e4f67fbc68b9b87679b61",
+    "target_prompt_admission": "public bulk prefill",
+    "draft_prompt_catchup": "shifted NextN zero then target trunk hidden rows 0..n-2",
+    "target_verifier": "transactional_serial_exact",
+    "duration_seconds": 601.0829586093314,
+    "cycles": 204,
+    "public_requests": 408,
+    "prompts": 10,
+    "categories": [
+      "code",
+      "general_en",
+      "general_ja",
+      "mixed_ja_en"
+    ],
+    "all_ar_mtp_exact": true,
+    "one_output_hash_per_prompt": true,
+    "same_draft_provider_reused": true,
+    "same_target_session_reused": true,
+    "stable_tracked_current_spread_bytes": 0,
+    "torch_loaded": false,
+    "tracked_current_after_close_bytes": 0,
+    "tracked_active_after_close": 0,
+    "peak_vram_delta_gib": 18.209484100341797,
+    "whole_device_final_delta_bytes": 827392,
+    "max_edge_temp_c": 62.0,
+    "max_junction_temp_c": 83.0,
+    "max_memory_temp_c": 94.0,
+    "max_power_w": 363.0,
+    "artifact": "benchmarks/results/2026-08-12-qwen36-27b-xtx-public-ar-mtp-soak.json",
+    "raw_parent_sha256": "726d73b29ec21aa9d7bd7d787e5e1a70cce1396faefae460b48945477f2d652d",
+    "raw_child_sha256": "b8690e5a229169cf05c9a307978636f931f3212c7def37d4882c7939ec40eb0d"
+  }
+}

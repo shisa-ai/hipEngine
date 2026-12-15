@@ -1,0 +1,108 @@
+{
+  "backend": "hip_gfx1151",
+  "host": "zbook",
+  "gpu": "Radeon 8060S",
+  "kernel": "7.3.0-5-cachyos",
+  "model_shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "kv": "fp32",
+  "quant": "gguf_q4_k_m",
+  "schema": 1,
+  "status": "complete",
+  "production_admission": false,
+  "scope": "Fixed-continuation numerical diagnosis; no task-quality verdict.",
+  "context": 2304,
+  "command": [
+    "/home/lhl/hipEngine-main/.venv/bin/python",
+    "scratch/hy4-references/rocblas_mla_value_outlier.py",
+    "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+    "benchmarks/results/2026-11-22-gfx1151-hy4-rocblas-value-categories.json",
+    "/tmp/hy4-rocblas-value-outlier.WLm66s/outlier.json"
+  ],
+  "category_report_sha256": "460fa616817861187cd4aeb3b6f36e7d548d1742d5f959a529432e000562a90f",
+  "script_sha256": "0d35cba7c4c9e2acd77da11d4890c59203e527e161fe131e434a99a9231da5ec",
+  "revision": "861c6ee0a76613533b99158bef11ea2616408993",
+  "rows": [
+    {
+      "case": "mixed_ja_en_review-p289",
+      "suite": "canonical",
+      "category": "mixed_ja_en",
+      "depth": 289,
+      "position": 290,
+      "transition": "first_decode",
+      "kl_nats": 0.02656207193078394,
+      "top1": true,
+      "teacher_top1": 406,
+      "candidate_top1": 406,
+      "max_abs_logit_delta": 1.2331228256225586,
+      "host": {
+        "ids": [
+          406,
+          6821,
+          17772,
+          220,
+          17197
+        ],
+        "logits": [
+          22.640933990478516,
+          18.12296485900879,
+          14.805538177490234,
+          13.870830535888672,
+          13.68172836303711
+        ],
+        "margin": 4.517969131469727,
+        "top1_probability": 0.9883030195780688
+      },
+      "candidate": {
+        "ids": [
+          406,
+          6821,
+          17772,
+          17197,
+          220
+        ],
+        "logits": [
+          21.899112701416016,
+          19.022300720214844,
+          14.441919326782227,
+          14.364786148071289,
+          13.935816764831543
+        ],
+        "margin": 2.876811981201172,
+        "top1_probability": 0.944949027469482
+      },
+      "top5_overlap": 5,
+      "cache": {
+        "finite": true,
+        "arrays": 78,
+        "scalars": 7132416
+      },
+      "total_variation": 0.04335399856914398
+    }
+  ],
+  "rocblas_version": "5.6.0.8d1ae90e",
+  "raw_sha256": "9dc670725b59fbf44236f658b6e46ecb6bef8150baa16f68273cfdde1f66c75c",
+  "invocation_environment": {
+    "PYTHONPATH": "$PWD"
+  }
+}

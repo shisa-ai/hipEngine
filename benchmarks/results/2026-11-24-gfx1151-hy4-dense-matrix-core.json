@@ -1,0 +1,105 @@
+{
+  "schema": 1,
+  "status": "completed-unshipped",
+  "production_admission": false,
+  "performance_claim": false,
+  "scope": "Hy4 dense Q8_0 prefill matrix-core candidates on gfx1151 (Radeon 8060S, zbook), 2026-11-24. Two candidates wired in turn into Hy4Weights._dense_launch (rows > 1): (a) FP16-operand WMMA, (b) three-plane int8 WMMA (int8 x int8 -> int32, exact int accumulation, fp32 plane scales). Measured p512 throughput, greedy outputs vs the committed baseline, teacher-forced KL vs the committed baseline (teacher = 512-token prompt + the baseline greedy continuation, 33 rows per case), and per-op error against fp64 on real weights. Tree was restored to HEAD; candidates are recorded, not shipped.",
+  "revision": "134707802c7cd74273b038ec988535b4c723824f",
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "model": {
+    "artifact": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+    "quant": "Q4_K_M",
+    "kv": "fp32"
+  },
+  "baseline": {
+    "description": "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out (rows>1) via Hy4DeviceSession; greedy ids from the committed gap-analysis artifact",
+    "prefill_tok_s_per_case": {
+      "code_merge_intervals-p512": 43.97,
+      "general_en_plan-p512": 43.65,
+      "general_ja_explain-p512": 43.73,
+      "mixed_ja_en_review-p512": 43.68
+    },
+    "decode_tok_s": 13.66,
+    "mean_prefill_tok_s": 43.76
+  },
+  "candidates": [
+    {
+      "name": "fp16_wmma_dense",
+      "wiring": "wmma_prefill_f32_f32_out (hip_gfx1100/quant/gguf_q8_0_prefill.hip) selected for Q8_0 rows>1",
+      "prefill_tok_s_per_case": {
+        "code_merge_intervals-p512": 57.65,
+        "general_en_plan-p512": 56.96,
+        "general_ja_explain-p512": 57.45,
+        "mixed_ja_en_review-p512": 57.18
+      },
+      "mean_prefill_tok_s": 57.31,
+      "speedup_vs_baseline": 1.31,
+      "greedy_ids_vs_baseline": "3 of 4 cases identical; mixed_ja_en_review diverges at output token 26",
+      "teacher_forced_kl": {
+        "mean": 0.007307,
+        "p95": 0.0111,
+        "p99": 0.0404,
+        "max": 0.7302,
+        "top1": "131/132",
+        "per_case_mean": {
+          "code_merge_intervals": 6.94e-05,
+          "general_en_plan": 0.00183,
+          "general_ja_explain": 0.000136,
+          "mixed_ja_en_review": 0.0272
+        }
+      },
+      "verdict": "rejected: greedy divergence on 1/4 prompts; mean/max KL fail the short-suite limits (mean<=1e-3, max<=5e-2)"
+    },
+    {
+      "name": "iu8_three_plane_wmma_dense",
+      "wiring": "gguf_q8_0_iu8_wmma_prefill_f32_f32 (hip_gfx1100/quant/gguf_k_gemv.hip) selected for Q8_0 rows>1; already used by qwen4_exp GR down route; GPU unit tests pass (6/6)",
+      "prefill_tok_s_per_case": {
+        "code_merge_intervals-p512": 54.2,
+        "general_en_plan-p512": 54.12,
+        "general_ja_explain-p512": 54.12,
+        "mixed_ja_en_review-p512": 54.1
+      },
+      "mean_prefill_tok_s": 54.13,
+      "speedup_vs_baseline": 1.237,
+      "decode_tok_s": 13.65,
+      "greedy_ids_vs_baseline": "identical on all 12 bench rows (4 cases x 3 repeats)",
+      "teacher_forced_kl": {
+        "mean": 0.00785,
+        "p50": 1.33e-07,
+        "p95": 0.00381,
+        "p99": 0.228,
+        "max": 0.428,
+        "top1": "132/132",
+        "per_case_mean": {
+          "code_merge_intervals": 3.59e-07,
+          "general_en_plan": 0.000103,
+          "general_ja_explain": 6.55e-07,
+          "mixed_ja_en_review": 0.0313
+        }
+      },
+      "kl_diagnosis": "Elevated rows (17, 23, 24, 27) are the same rows the 500x-noisier fp16 candidate elevates (17, 19, 23, 24, 27); general_en_plan rows are 18x lower than fp16; two cases sit at the round-off floor. Consistent with chaotic amplification of near-tie internal discrete decisions, not with per-op arithmetic error (measured <= 9.1e-6 relative on real weights). One saturated prompt (mixed_ja_en_review) drives the mean; excluding it, mean KL is 3.4e-05.",
+      "per_op_error_vs_fp64": {
+        "max_abs_err_any_shape": 1.5e-05,
+        "max_rel_err_any_shape": 9.1e-06,
+        "note": "measured on all 15 distinct Q8_0 2-D shapes in the model, x ~ N(0,1), 256 rows, vs float64 dequantized reference"
+      },
+      "verdict": "not admitted automatically: exceeds the calibration-suite mean (7.8e-3 vs 1e-3) and max-row (0.43 vs 5e-2) limits, driven entirely by one chaotic prompt; top-1 is 132/132 and three of four prompts are at the round-off floor. Decision on enabling as default belongs to the lead."
+    }
+  ],
+  "bench_commands": [
+    "python scripts/hy4_ar_bench.py --engine hipengine --model <model> --context 1024 --depths 512 --cases code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review --repeats 3 --outputs 33 --output /tmp/hy4-{fp16,iu8}-dense-p512.json"
+  ],
+  "kl_capture": "scratch/hy4-references/dense_quality_capture.py; teacher = 512-token prompt + baseline greedy continuation; 33 logit rows per case (prefill boundary + 32 decode steps); Hy4DeviceSession; teacher tokens identical across builds",
+  "wiring_patch": "diff --git a/hipengine/runtime/hy4_weights.py b/hipengine/runtime/hy4_weights.py\nindex 0c3dfa7d6..c35c9cde7 100644\n--- a/hipengine/runtime/hy4_weights.py\n+++ b/hipengine/runtime/hy4_weights.py\n@@ -12,7 +12,10 @@ from hipengine.core.memory import DeviceMemoryArena\n from hipengine.core.runtime import MemcpyKind\n from hipengine.kernels.backends import hip_target_arch_environment, hip_target_arch_for_backend, load_backend_kernel_package\n from hipengine.kernels.cpu_reference.hy4 import sigmoid\n-from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import q8_0_coltile_checked_int32_admissible\n+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (\n+    q8_0_coltile_checked_int32_admissible,\n+    gguf_q8_0_iu8_wmma_prefill_f32_f32,\n+)\n from hipengine.kernels.registry import KernelKey, is_registered, resolve\n from hipengine.loading.hy4_engram import ENGRAM_TABLE\n from hipengine.loading.hy4_gguf import Hy4ModelMap\n@@ -30,6 +33,11 @@ _DENSE_TILES = {\n     (Q.Q8_0, False): \"pack8_gemv_f32_f32_out\",\n     (Q.Q8_0, True): \"coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out\",\n }\n+# Multi-row dense projections run the three-plane int8 WMMA prefill: the fp32\n+# activation is split into three int8 planes (~2^-21 relative residual), the\n+# Q8_0 codes are used raw, and integer WMMA accumulates exactly in int32 with\n+# an fp32 final reduction. This is much closer to the FP32 reference than\n+# FP16-operand WMMA. Measured timings pending; rows == 1 stays on the GEMV path.\n _DENSE_CHECKED_VARIANT = \"coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out\"\n _ATTN_OUTPUT_ROWS8_VARIANT = \"coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out\"\n _COPY_BYTES = 8 << 20\n@@ -220,7 +228,6 @@ class Hy4Weights:\n             from hipengine.kernels.hip_gfx1100.linear.dense_gemv import build_dense_gemv\n             from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import build_gguf_k_gemv\n             from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import build_gguf_q4_k_gemv\n-\n             builders = {Q.Q8_0: build_gguf_k_gemv, Q.Q4_K: build_gguf_q4_k_gemv, Q.BF16: build_dense_gemv}\n             self._libraries = {qtype: builders[qtype]() for qtype in self._launch}\n             if self._attn_mul is not None:\n@@ -307,6 +314,14 @@ class Hy4Weights:\n     def _dense_launch(self, qtype, rows, k, n):\n         # Both raw Q8_0 leaves consume eight aligned output columns at a time.\n         if 1 <= rows <= HY4_PREFILL_ROWS and k % 32 == 0 and n % 8 == 0:\n+            if qtype == Q.Q8_0 and rows > 1:\n+                library = self._libraries.get(Q.Q8_0)\n+\n+                def launch(src, ptr, dst, rows, k, n, *, runtime=None, **kwargs):\n+                    gguf_q8_0_iu8_wmma_prefill_f32_f32(src, ptr, dst, rows, k, n,\n+                                                       runtime=runtime, library=library)\n+\n+                return launch\n             tile = self._dense_tiles.get((qtype, rows > 1))\n             if tile is not None:\n                 if (qtype == Q.Q8_0 and rows > 1 and self._dense_checked is not None\n",
+  "capture_files": [
+    "/tmp/dense-wmma-baseline.npz",
+    "/tmp/dense-wmma-candidate.npz",
+    "/tmp/dense-iu8-candidate.npz",
+    "/tmp/dense-baseline-rerun.npz"
+  ],
+  "tree_state": "restored to HEAD; candidates recorded, not merged"
+}

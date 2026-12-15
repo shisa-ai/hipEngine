@@ -1,0 +1,204 @@
+{
+  "schema": 1,
+  "kind": "qwen4exp-dp5-consumer-census",
+  "performance_claim": false,
+  "purpose": "DP-5's named prerequisite: confirm the HC mix epilogue feeds the most dense consumers before the F16 write is moved into it. Census of the single F16 staging-cast kernel and of its producers and consumers.",
+  "source": "benchmarks/results/2026-09-28-qwen4exp-current-attribution/artifact.json",
+  "source_pointer": "audit.prefill.windows[0].engagement_by_role_kernel joined to kernel_names by kernel_id",
+  "commit": "2789c19d634c2d86f6e67d5140181bcf45c71e69",
+  "case": "code-p4096 prefill, p4096 window",
+  "kernel_union_ms": 15741.963266,
+  "request_ms": 16319.888103,
+  "cast_kernel": "q8_0_f32_to_f16_kernel",
+  "cast_total_ms": 131.000655,
+  "cast_pct_of_union": 0.832175,
+  "cast_role_count": 12,
+  "cast_by_role": [
+    {
+      "role": "linear:layers.*.hc_ffn_down",
+      "ms": 42.324258,
+      "launches": 128,
+      "layers": 32,
+      "layer_first": 16,
+      "layer_last": 47
+    },
+    {
+      "role": "linear:layers.*.hc_attn_down",
+      "ms": 41.536413,
+      "launches": 128,
+      "layers": 32,
+      "layer_first": 16,
+      "layer_last": 47
+    },
+    {
+      "role": "linear:layers.*.ssm_out",
+      "ms": 14.920953,
+      "launches": 96,
+      "layers": 24,
+      "layer_first": 16,
+      "layer_last": 46
+    },
+    {
+      "role": "linear:layers.*.attn_gate",
+      "ms": 6.789094,
+      "launches": 96,
+      "layers": 24,
+      "layer_first": 16,
+      "layer_last": 46
+    },
+    {
+      "role": "linear:layers.*.shared_gate",
+      "ms": 6.742849,
+      "launches": 128,
+      "layers": 32,
+      "layer_first": 16,
+      "layer_last": 47
+    },
+    {
+      "role": "linear:layers.*.attn_output",
+      "ms": 5.118402,
+      "launches": 32,
+      "layers": 8,
+      "layer_first": 19,
+      "layer_last": 47
+    },
+    {
+      "role": "linear:layers.*.attn_qkv",
+      "ms": 5.102091,
+      "launches": 96,
+      "layers": 24,
+      "layer_first": 16,
+      "layer_last": 46
+    },
+    {
+      "role": "linear:layers.*.shared_up",
+      "ms": 3.095805,
+      "launches": 128,
+      "layers": 32,
+      "layer_first": 16,
+      "layer_last": 47
+    },
+    {
+      "role": "linear:layers.*.attn_k",
+      "ms": 2.14294,
+      "launches": 32,
+      "layers": 8,
+      "layer_first": 19,
+      "layer_last": 47
+    },
+    {
+      "role": "linear:layers.*.attn_q",
+      "ms": 1.589143,
+      "launches": 32,
+      "layers": 8,
+      "layer_first": 19,
+      "layer_last": 47
+    },
+    {
+      "role": "linear:layers.*.shared_down",
+      "ms": 0.845299,
+      "launches": 128,
+      "layers": 32,
+      "layer_first": 16,
+      "layer_last": 47
+    },
+    {
+      "role": "linear:layers.*.attn_v",
+      "ms": 0.793408,
+      "launches": 32,
+      "layers": 8,
+      "layer_first": 19,
+      "layer_last": 47
+    }
+  ],
+  "hc_down_ms": 83.860671,
+  "hc_down_pct_of_cast": 64.015,
+  "hc_down_pct_of_union": 0.532721,
+  "layer_scope": "layers 16-47 (32 layers) for the hc_*_down roles - the promoted 16-47 scope",
+  "producer_and_consumer_by_role": {
+    "linear:layers.*.hc_ffn_down": [
+      {
+        "kernel": "gguf_k_prefill_out_coltile_rowbatch_kernel<float, float, 8, ",
+        "ms": 183.643039,
+        "launches": 64
+      },
+      {
+        "kernel": "q8_0_dense_wide_kernel<_Float16, 128, 256, 64, 64, true>",
+        "ms": 128.378332,
+        "launches": 128
+      },
+      {
+        "kernel": "q8_0_f32_to_f16_kernel",
+        "ms": 42.324258,
+        "launches": 128
+      }
+    ],
+    "linear:layers.*.hc_attn_down": [
+      {
+        "kernel": "gguf_k_prefill_out_coltile_rowbatch_kernel<float, float, 8, ",
+        "ms": 182.713493,
+        "launches": 64
+      },
+      {
+        "kernel": "q8_0_dense_wide_kernel<_Float16, 128, 256, 64, 64, true>",
+        "ms": 127.53836,
+        "launches": 128
+      },
+      {
+        "kernel": "q8_0_f32_to_f16_kernel",
+        "ms": 41.536413,
+        "launches": 128
+      }
+    ]
+  },
+  "verdict": "CONFIRMED: the HC down projections are 64.0% of the cast total, the largest single block, so moving the F16 write into the HC mix epilogue first is the right order.",
+  "recoverable_estimate_ms": 87.334,
+  "recoverable_estimate_note": "SUPERSEDED by bandwidth_measurement: the whole-row 87.3 ms is an over-estimate; the defensible target is the HC pair at 55.9 ms (0.36%).",
+  "limits": "One model, one quant, one host (gfx1151), one case (code-p4096), one window, one profile, prefill only. Per-role-per-kernel join inside a marked window; diagnostic, not a wall measurement.",
+  "bandwidth_measurement": {
+    "method": "Raw rocprofv3 kernel trace filtered to the qwen4exp_prefill_p4096_ marker window; elements = Grid_Size_X*Y*Z as WORK-ITEMS (section 8 rule 2), NOT multiplied by Workgroup_Size_X. Reproduces the artifact's 1056 launches / 131.001 ms exactly.",
+    "trace": "/tmp/qwen4exp-ledger-20260928-current/role-trace/gfx1151/3033290_kernel_trace.csv",
+    "byte_model": "read F32 (4 B) + write F16 (2 B) = 6 B per element",
+    "by_launch_size": [
+      {
+        "elements_per_launch": 10485760,
+        "shape": "1024x10240 (the hc_*_down pair)",
+        "launches": 256,
+        "ms": 83.861,
+        "gb": 16.106,
+        "gbps": 192.1
+      },
+      {
+        "elements_per_launch": 2621440,
+        "shape": "1024x2560",
+        "launches": 544,
+        "ms": 26.255,
+        "gb": 8.556,
+        "gbps": 325.9
+      },
+      {
+        "elements_per_launch": 6291456,
+        "shape": "1024x6144",
+        "launches": 128,
+        "ms": 20.039,
+        "gb": 4.832,
+        "gbps": 241.1
+      },
+      {
+        "elements_per_launch": 655360,
+        "shape": "1024x640",
+        "launches": 128,
+        "ms": 0.845,
+        "gb": 0.503,
+        "gbps": 595.4
+      }
+    ],
+    "total_ms": 131.001,
+    "total_gb": 29.998,
+    "total_gbps": 229.0,
+    "total_pct_of_221_gbps_roof": 103.6,
+    "finding": "The cast's apparent bandwidth RISES as the transfer shrinks, from 192.1 GB/s at 10,485,760 elements per launch to 595.4 GB/s at 655,360 - and the total of 229.0 GB/s is 103.6% of the DRAM roof, which is impossible for pure DRAM traffic. So the small roles are partly L2-served and their 6 B/element model is NOT a DRAM model.",
+    "defensible_target": "The hc_*_down pair alone: 16.106 GB at 192.1 GB/s = 86.9% of roof, the largest transfers and the only ones plausibly DRAM-bound. Net saving 4/6 x 83.861 = 55.9 ms = 0.36% of the union.",
+    "refuted": "The whole-row 4/6 x 131.001 = 87.3 ms figure is an OVER-ESTIMATE: it applies a DRAM byte model to roles whose apparent bandwidth is above the DRAM roof, i.e. whose traffic is partly served by cache and would not be saved by eliminating the kernel."
+  }
+}

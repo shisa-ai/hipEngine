@@ -1,0 +1,2202 @@
+{
+  "host": "zbook",
+  "gpu": "AMD Radeon 8060S (gfx1151)",
+  "backend": "hip_gfx1151",
+  "kernel": "7.3.0-5-cachyos",
+  "hipcc": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/lib/python3.13/site-packages/_rocm_sdk_devel/lib/llvm/bin",
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "quant": "gguf_q4_k_m",
+  "kv": "fp32",
+  "model_shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "schema": 1,
+  "status": "complete",
+  "performance_claim": false,
+  "scope": "Operator replay; candidate outputs do not feed generation.",
+  "revision": "8f60186840ee8d293043f0b96be57ced75e2f89f",
+  "reference": "benchmarks/results/2026-11-22-gfx1151-hy4-head-fourrows-production.json",
+  "reference_sha256": "5e32363ffaba6a59e7bf7b7897a004ba7bbf8b8c29e871b5e5ef902a7f505f13",
+  "command": [
+    ".venv/bin/python",
+    "-u",
+    "scratch/hy4-references/attn_output_resident_screen.py",
+    "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+    "benchmarks/results/2026-11-22-gfx1151-hy4-head-fourrows-production.json",
+    "/tmp/hy4-attn-output-resident.jKYjcD/screen.json"
+  ],
+  "trace_command": [
+    "rocprofv3",
+    "--kernel-trace",
+    "--output-format",
+    "csv",
+    "--output-directory",
+    "/tmp/hy4-attn-output-resident.jKYjcD/trace",
+    "--",
+    ".venv/bin/python",
+    "-u",
+    "scratch/hy4-references/attn_output_resident_screen.py",
+    "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+    "benchmarks/results/2026-11-22-gfx1151-hy4-head-fourrows-production.json",
+    "/tmp/hy4-attn-output-resident.jKYjcD/traced.json"
+  ],
+  "trace_environment": {
+    "HIPENGINE_REQUIRE_CACHED_BUILD": "1",
+    "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/hy4-attn-output-resident.jKYjcD/hipcc.txt"
+  },
+  "source_sha256": {
+    "scratch/hy4-references/attn_output_resident_screen.py": "244e8f4679b7583a5de19b9995fae07163498919056bd276ff05dbea29ce6c8b",
+    "scratch/hy4-references/verify_attn_output_resident_screen.py": "14f5bbc10543dc5c1c2e3192b81c9b61392aa4a61804432ae9274ce4844d2c32",
+    "hipengine/runtime/hy4_runner.py": "68a4b2e981d33bba02cca9e6b60db18205bb8e92190b894a72b19d6e59b6ec31",
+    "hipengine/runtime/hy4_weights.py": "010171aae1ab164f6cbe954d84e4418ce489aaecdf91cb2d3cae7aff27d3e43e",
+    "hipengine/kernels/hip_gfx1100/speculative/mtp_nextn.hip": "6a94970e20153a97326882e97a807de50198db01edc026a170912840dbc6ddeb"
+  },
+  "trace_sha256": "0f03e66e5b9ff0bc90050400a9013503b9df67a6103d40fff0c5e3d2c4aecb17",
+  "raw_sha256": {
+    "screen.json": "161ed109409f83f5dbe7259bc69bd90a00a9be6d74f3194248c8908cd112d9bf",
+    "traced.json": "7858ca61f3ef0a7aca1271369d59f971e2c9f8d097a5d3186f7d45904558b0a6"
+  },
+  "summary": {
+    "exact_operands": 24,
+    "timing": {
+      "unprofiled": {
+        "all": {
+          "cases": 24,
+          "speedup": 1.0640667018058636,
+          "wins": 21
+        },
+        "32": {
+          "cases": 16,
+          "speedup": 1.0926004986330984,
+          "wins": 16
+        },
+        "64": {
+          "cases": 8,
+          "speedup": 1.0092151697783331,
+          "wins": 5
+        }
+      },
+      "profiled": {
+        "all": {
+          "cases": 24,
+          "speedup": 1.075424564245749,
+          "wins": 24
+        },
+        "32": {
+          "cases": 16,
+          "speedup": 1.0780648740077883,
+          "wins": 16
+        },
+        "64": {
+          "cases": 8,
+          "speedup": 1.07016332818739,
+          "wins": 8
+        }
+      }
+    },
+    "trace": {
+      "multiply_launches": 360,
+      "grids": {
+        "262144": 240,
+        "524288": 120
+      },
+      "median_ns": 8977.0
+    }
+  },
+  "rows": [
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "layer": 1,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "fa8e93f164039aca4586ad8502c3738b84bfffcd1385aa010a57f309ae376f68",
+      "gate_sha256": "df4e1b4a71445a5d355053de5a0723b843d39220ad56a292fb158f626b2f1120",
+      "output_sha256": "382c079c722f9459d654a8804ed95d1a52eea8a0ddf64d9b1a6d164a5cc189a4",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1639611,
+          1988527,
+          2294041,
+          2003635,
+          1633339,
+          2324017,
+          1715634,
+          1795374,
+          1795333,
+          1771259,
+          1540775,
+          1487565
+        ],
+        "resident": [
+          1658406,
+          1538531,
+          1654640,
+          1627838,
+          1540645,
+          1557997,
+          1779394,
+          1686830,
+          1646504,
+          1607580,
+          1503745,
+          1331983
+        ]
+      },
+      "speedup": 1.102358953309897
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "layer": 20,
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "gate_shape": [
+        32,
+        16384
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "14673a2a45e4a606731d54b5b13dd69d85438566933b8584b649702f2000eba2",
+      "gate_sha256": "690c9ecbcaaff9781beed30a1316761efc2978a42e800639250eb41daf823a52",
+      "output_sha256": "a44ac27b270e35409e1bd88496c1469699aa56f385ffe4f40019311b741f5caa",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "DEVICE_TO_HOST",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          4709239,
+          4602879,
+          4903855,
+          4808565,
+          4838532,
+          4715922,
+          5167621,
+          5005356,
+          4775013,
+          4622887,
+          4610022,
+          4961904
+        ],
+        "resident": [
+          4228166,
+          4891481,
+          5200842,
+          5196886,
+          4526385,
+          5053266,
+          5258401,
+          4504605,
+          5172059,
+          5139086,
+          4986039,
+          5147572
+        ]
+      },
+      "speedup": 0.9402714898386555
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 0,
+      "layer": 41,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "01475b2c73276c869927946686c82e412b3b85fb107446c57fdb43a86b578e84",
+      "gate_sha256": "059eafc7c59e14fc7b3e71b392107cf533f28cc2802b6adf07b210c1b1fabd13",
+      "output_sha256": "4a1e0232df0415ce4e7acf5f4f0461ca839ba2e98c3924c74b737c19a7892726",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1726234,
+          1781768,
+          1863522,
+          1847311,
+          1798379,
+          1833856,
+          1865035,
+          1939293,
+          1990460,
+          2042718,
+          2163836,
+          1995580
+        ],
+        "resident": [
+          1538050,
+          1542919,
+          1615686,
+          1910529,
+          1641014,
+          1641435,
+          1736684,
+          1792528,
+          1856599,
+          1845889,
+          1809090,
+          1795344
+        ]
+      },
+      "speedup": 1.0564842803436008
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "layer": 1,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "009e7b19e57d5e3a70f94caf3f14d6a668a5f53725364c0ddb9ee5c4769fd786",
+      "gate_sha256": "671fcc951ccc4c3a80e4c7b33d7a8412627f6a19baae127fc4d1889a4f398734",
+      "output_sha256": "2aa8682ab4db8a1571b6fc2b5d307a32a575d8c152ac3fc1161848dc1eea2aee",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1551315,
+          1714241,
+          1734059,
+          1817295,
+          1838716,
+          1898057,
+          1948461,
+          1974630,
+          2073767,
+          2158246,
+          1977686,
+          1926951
+        ],
+        "resident": [
+          1481403,
+          1679426,
+          1790816,
+          1805232,
+          1798059,
+          1795944,
+          1792408,
+          1780005,
+          1876266,
+          1785265,
+          1896534,
+          1900191
+        ]
+      },
+      "speedup": 1.0659511664407506
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "layer": 20,
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "gate_shape": [
+        32,
+        16384
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "e4e3a180165d650a1ad7617cc8ba64e5a05ede879f5ce5471838d57c62891ddc",
+      "gate_sha256": "cdd2867b36518384b859f7c5e1336fa2ace634152a852b4eb9998e74a8f3ba24",
+      "output_sha256": "1c19939865801e76309ff53e292f03c3388e4ea41f53f77c555c4d3ce45e16a8",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "DEVICE_TO_HOST",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          4757420,
+          5472914,
+          5534781,
+          5448739,
+          5455040,
+          5278940,
+          5489726,
+          5475599,
+          5425936,
+          5319537,
+          5340596,
+          4755987
+        ],
+        "resident": [
+          4262860,
+          4956354,
+          5469387,
+          5191847,
+          4962245,
+          5553015,
+          5390470,
+          6046692,
+          6143755,
+          5638936,
+          5254193,
+          4577672
+        ]
+      },
+      "speedup": 1.0216081993389552
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 96,
+      "layer": 41,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "4065803dadf328e6661d6754a167a19f2992f2c55807c7ea4b9a9657ef41b66f",
+      "gate_sha256": "d2ab5089d5f2f4acdec678f90e94de61ea4479934a156ab4636d781973321b5c",
+      "output_sha256": "b594582c9eaa39d630d452355ba586a52cf42ec799293bd4c24d69b9b5b0581f",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1758986,
+          1685057,
+          1709663,
+          1828706,
+          1875775,
+          1924636,
+          2015788,
+          2067866,
+          1989789,
+          1871276,
+          2018213,
+          1980391
+        ],
+        "resident": [
+          1496101,
+          1623481,
+          1620455,
+          1631826,
+          1739118,
+          1791577,
+          1801766,
+          1795944,
+          1853723,
+          1778882,
+          1701076,
+          1737605
+        ]
+      },
+      "speedup": 1.0931014636483838
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "layer": 1,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "a8ea3c15ce65e1656311027b2e7d47142e5b07087ff8b6d39f89ab1912a5374b",
+      "gate_sha256": "93d469ceac5f40142ddc660e0a3d40ec64006a8dcaa6c9118f90c63cb1876be0",
+      "output_sha256": "2c15b5fc5737265bda8b2c5ff052db14690b8bc38d4bf972759fbf0e0e74f227",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1380123,
+          1463900,
+          1484059,
+          1758233,
+          1839657,
+          1734299,
+          1776258,
+          1959232,
+          1928944,
+          1863071,
+          1880564,
+          1989559
+        ],
+        "resident": [
+          1279535,
+          1300985,
+          1408887,
+          1475333,
+          1526759,
+          1618762,
+          1686790,
+          1681911,
+          1860987,
+          1791436,
+          1793871,
+          1785165
+        ]
+      },
+      "speedup": 1.0955084008624907
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "layer": 20,
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "gate_shape": [
+        32,
+        16384
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "aa7bed503dc6a66fc2e794938e8740a9c1f5963c080d7f7f2326214bedde76e1",
+      "gate_sha256": "babac010eea6c31798e2d1742ac39135cfe024bf7277d458193a2c1d95d5a283",
+      "output_sha256": "b3c30ddc3769ba792f26259f06718ab43a9fb350722eb3ebd51bc11ea8e3df8a",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "DEVICE_TO_HOST",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          3961433,
+          4373388,
+          4716002,
+          5305038,
+          5195502,
+          5395028,
+          5365312,
+          5292054,
+          5293037,
+          4900289,
+          4626444,
+          5031404
+        ],
+        "resident": [
+          3726712,
+          3899007,
+          5251758,
+          5422820,
+          5180795,
+          5451193,
+          5536694,
+          5577330,
+          5679652,
+          5714368,
+          4585326,
+          4731271
+        ]
+      },
+      "speedup": 0.9580618549979212
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 480,
+      "layer": 41,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "5e624cd776f215fc92d3ddb44e100ba2d6bdaa571401b676fa6f0dab72b7f2ae",
+      "gate_sha256": "3c2eb6cd0102d224401345313e1f15d349e4a79cff474a347f2755ead206c0c9",
+      "output_sha256": "4d16a53fc3d0f5c2161b82f7cd22810a8452720ccca97a854703d3189fddf513",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1517231,
+          1460434,
+          1524534,
+          1504828,
+          1653347,
+          1776608,
+          1724991,
+          1781999,
+          1825119,
+          1900331,
+          2028151,
+          2019616
+        ],
+        "resident": [
+          1358713,
+          1263003,
+          1333776,
+          1399660,
+          1478158,
+          1490861,
+          1584147,
+          1593214,
+          1853413,
+          1770447,
+          1706617,
+          1697620
+        ]
+      },
+      "speedup": 1.1387284195683394
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 512,
+      "layer": 1,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "06d9f97df847d666502ff366e2312a5326d0cc9b3b07b7ecd14f47088b539c21",
+      "gate_sha256": "e40ea368db831f5541550581fd9330325b2967ed09e0044b992347008e3d37d9",
+      "output_sha256": "4edfd317e95871781abf59ef9b85ca0dd3331d63c6d2f5a3308f6d65b127875a",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1327063,
+          1335440,
+          1371848,
+          1476645,
+          1515137,
+          1610616,
+          1678645,
+          1845668,
+          1820831,
+          1876085,
+          1851199,
+          1937531
+        ],
+        "resident": [
+          1193342,
+          1279905,
+          1294613,
+          1336081,
+          1423756,
+          1568657,
+          1564209,
+          1775256,
+          1803700,
+          1860546,
+          1685126,
+          1789273
+        ]
+      },
+      "speedup": 1.049920743498126
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 512,
+      "layer": 20,
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "gate_shape": [
+        32,
+        16384
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "32ff289d425d55020a1ed82dd6a2f7df93e2b7819f1d8abec7f290a2b96b1816",
+      "gate_sha256": "5be19f22b18299de0bb3b185f71894e1cbe4b0b3173e762b23b737dddabd09e8",
+      "output_sha256": "4e6698b1bfb704fa098cddf595cda450afd22aa05afc9d3b707ee1eee0196799",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "DEVICE_TO_HOST",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          3901270,
+          4759785,
+          4987252,
+          5397783,
+          5396551,
+          5330025,
+          5300550,
+          5263000,
+          5282646,
+          5268069,
+          5251257,
+          5382283
+        ],
+        "resident": [
+          3841900,
+          4317794,
+          4623237,
+          5197546,
+          5092489,
+          5427128,
+          5033799,
+          5336798,
+          5449680,
+          4895520,
+          5501738,
+          5534019
+        ]
+      },
+      "speedup": 1.0253332471658259
+    },
+    {
+      "case": "code_topological_sort-p545",
+      "offset": 512,
+      "layer": 41,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "0c607f83d2d612372481b04176e3261cd770cc18ae840e0af39e00821d76dafb",
+      "gate_sha256": "06892bce26d1b7a54247a8a5ce24e4ec5169b1f527dc0cb1495a8d90952e8ac5",
+      "output_sha256": "2deec0ee52de2ae9ea56978537de908dbb35faf143ff88d633a9e08e892c2ef2",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1381496,
+          1419327,
+          1574268,
+          1563478,
+          1695276,
+          1745490,
+          1831702,
+          1847932,
+          1873651,
+          1924767,
+          2013353,
+          1960444
+        ],
+        "resident": [
+          1281818,
+          1293331,
+          1328246,
+          1377980,
+          1526980,
+          1529224,
+          1700616,
+          1776698,
+          1802727,
+          1824539,
+          1793340,
+          1787229
+        ]
+      },
+      "speedup": 1.1075446461744236
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "layer": 1,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "70553f5bf11d41179dc09db16bf7c1dad13194864c83a04ea56c2035f7e8fdc7",
+      "gate_sha256": "9f5cd8eb195094462bd22128ae9df435f166e48563e04601864d9834ae4992fa",
+      "output_sha256": "87b4854fcac02ec5979cc7a80aeb0fb510ce1878cb4f39f49feff3d7bc929fe1",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1684004,
+          1724391,
+          1807166,
+          1805843,
+          1785766,
+          1949083,
+          1928825,
+          2031097,
+          1997093,
+          1912534,
+          2142065,
+          1967527
+        ],
+        "resident": [
+          1571573,
+          1592984,
+          1580280,
+          1613211,
+          1706677,
+          1694515,
+          1780206,
+          1739318,
+          1861628,
+          1766790,
+          1777811,
+          1736292
+        ]
+      },
+      "speedup": 1.1157111783463634
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "layer": 20,
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "gate_shape": [
+        32,
+        16384
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "f7b60f0ad84483646c24ccf4ff9a86382160d8906271c49bcf5f5ff11e117c8b",
+      "gate_sha256": "ccbd96cf6465f6224b7a31262f55c2cd3bf662cef40d182a9dd14dfaa9aed80c",
+      "output_sha256": "df67db56005997605aa225e1238628b1dff85f5098f97053e232143313d5b50b",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "DEVICE_TO_HOST",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          4753632,
+          5330356,
+          5136702,
+          4587410,
+          4827070,
+          5210020,
+          4956293,
+          4974448,
+          5041042,
+          4886903,
+          4402803,
+          4826530
+        ],
+        "resident": [
+          4783970,
+          5381653,
+          4514553,
+          4948629,
+          4887374,
+          4251028,
+          5150970,
+          4624750,
+          4197448,
+          4127176,
+          4935233,
+          5281935
+        ]
+      },
+      "speedup": 1.0177691952638641
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 0,
+      "layer": 41,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "b13469e843b83b9bd91492303f579e0f992285e63d164064fda64c3ef4cf40db",
+      "gate_sha256": "c73ec9fd85702f92d382c9d3c7cffd3ab6868ccecd2d7eeb06937586f6f3fc29",
+      "output_sha256": "6ca213aa92590cf7dc08058672c4db5abc86f81461a0ac5dad7f3a5ae9e400e9",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1710694,
+          1855757,
+          1776539,
+          1935447,
+          1871436,
+          1933323,
+          1903517,
+          1877227,
+          1957067,
+          1899580,
+          2058979,
+          1837563
+        ],
+        "resident": [
+          1555584,
+          1720603,
+          1737104,
+          1840728,
+          1688814,
+          1700194,
+          1737134,
+          1724140,
+          1742324,
+          1738557,
+          1813618,
+          1793701
+        ]
+      },
+      "speedup": 1.0870893128219772
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "layer": 1,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "7336f2e753c22769f1a71366e179cc07c7f85bb9d221a578bd021dca8e170973",
+      "gate_sha256": "7f7004c80e85107ed651a315436b1b3efba5a6d539f2be35467a932448d0772d",
+      "output_sha256": "d45397642d90c03a62504b33f93886db96ef667a8835dc0f84fbdc2f83aca2c8",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1493727,
+          1772631,
+          1813608,
+          1857571,
+          1896053,
+          1811714,
+          1804832,
+          1944243,
+          1945766,
+          1959052,
+          1938442,
+          1853593
+        ],
+        "resident": [
+          1462758,
+          1504717,
+          1571603,
+          1584197,
+          1673364,
+          1694614,
+          1812807,
+          1846329,
+          1787389,
+          1809060,
+          1750069,
+          1751691
+        ]
+      },
+      "speedup": 1.0773600938025356
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "layer": 20,
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "gate_shape": [
+        32,
+        16384
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "92b665d41179224094fcd9742c9b5c5ef01e139a93f0dd738e222b94c837586a",
+      "gate_sha256": "e79afaa02e79b8fd2610a14dc83f25423eb64e59b8e6f53edf3a3d52438681ce",
+      "output_sha256": "955c5f6d762cfbb693e7f40b263299521bab29b5e5990a4a15e3b461fc3c2220",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "DEVICE_TO_HOST",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          4572191,
+          5546643,
+          6439049,
+          5737682,
+          5658723,
+          5588050,
+          5391902,
+          5042485,
+          4327683,
+          4584505,
+          4736821,
+          5370943
+        ],
+        "resident": [
+          5171358,
+          5545070,
+          5968977,
+          5469137,
+          5538677,
+          5214268,
+          5414474,
+          5188260,
+          4162853,
+          4166359,
+          5179493,
+          4327251
+        ]
+      },
+      "speedup": 1.034637445820862
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 96,
+      "layer": 41,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "8e3c7135f242a59bc77c95a0ce4f630c00d5933861c637387a7ffcc9eb6b1679",
+      "gate_sha256": "633ff0b9cf6fb8f7232bbd0b129ea84c76ce8bd3fda557603733e8e60d2dd69c",
+      "output_sha256": "38c8441b21710811caf7722caea4208b7ddb992f44ef3c4f729fdf7e7d44b87a",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1574749,
+          1822204,
+          1806815,
+          1969450,
+          1912454,
+          2018633,
+          2045153,
+          2015257,
+          2020487,
+          1999196,
+          2110125,
+          1991372
+        ],
+        "resident": [
+          1492544,
+          1719090,
+          1670369,
+          1725522,
+          1961726,
+          1798960,
+          1857851,
+          1947910,
+          1849996,
+          1827163,
+          1826482,
+          1799502
+        ]
+      },
+      "speedup": 1.1005476030782264
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "layer": 1,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "31eb17dd31f6443cdd7e6948dd71d4f6df4963830b0abdd4dfd966a86698a654",
+      "gate_sha256": "635994603e23f8fe72779c968b93eac07546f6898fe522a58802db0ee896b1c2",
+      "output_sha256": "7b0b5336ee06714aaad2e238658e7a0b2521570eaded4c9abbe402bec6c4e487",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1384431,
+          1334909,
+          1368281,
+          1497424,
+          1550373,
+          1885933,
+          1788050,
+          1732946,
+          1823226,
+          1924977,
+          1907704,
+          1931048
+        ],
+        "resident": [
+          1352502,
+          1188062,
+          1310994,
+          1337202,
+          1564560,
+          1519726,
+          1551265,
+          1633770,
+          1679256,
+          1659007,
+          1694454,
+          1672182
+        ]
+      },
+      "speedup": 1.1300365071850955
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "layer": 20,
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "gate_shape": [
+        32,
+        16384
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "9f7d301428d94613484b511902cba7e7a27b80de6a935e3e79172cf76740b021",
+      "gate_sha256": "38859981a0fc1265f3f4e0e3dd4c8cc5e2c0e7b3b64ec10694447d6878ea1dce",
+      "output_sha256": "b65d1d55e691a68a67d95911ec4bc129a052a9d7e5a1e7986b139db2906b8f1f",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "DEVICE_TO_HOST",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          3570118,
+          3813866,
+          3962205,
+          4179543,
+          4210462,
+          5012038,
+          5048386,
+          5033488,
+          5364701,
+          4896481,
+          5372446,
+          4563245
+        ],
+        "resident": [
+          3482213,
+          3519393,
+          3864382,
+          3907122,
+          4148476,
+          4340015,
+          4757339,
+          4560140,
+          5517639,
+          5452476,
+          4341468,
+          4316070
+        ]
+      },
+      "speedup": 1.0928411631817385
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 480,
+      "layer": 41,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "9b5c114ce0f1260730c18d377a07c72ddb64198d96e32b1fbc3fbb2904dfea3a",
+      "gate_sha256": "14fd36bff6f38cca514d257d0fd91ff0c9a394a4cb146415bd8c34e213aeff68",
+      "output_sha256": "5029e720142bc3aceeda13e96b3dda05e55ca75f71d35fc87007b00ee19e2ede",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1344947,
+          1520107,
+          1505028,
+          1659959,
+          1648538,
+          1883981,
+          1801075,
+          1927071,
+          2008093,
+          1805212,
+          1841029,
+          1831561
+        ],
+        "resident": [
+          1229390,
+          1432011,
+          1425298,
+          1460345,
+          1632738,
+          1597481,
+          1684155,
+          1833495,
+          1755789,
+          1742073,
+          1684135,
+          1703150
+        ]
+      },
+      "speedup": 1.0872550742823135
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 512,
+      "layer": 1,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "6863d110ee29778d64a68b08f3f97910876366088e9fbc6cc4e0e6d2c5c3fe43",
+      "gate_sha256": "2e194c8100381e66b95e36b7ca616c499465516f0c64f1bfa04891f9e0c30673",
+      "output_sha256": "915d5b347676c66132faddf3ac140c656776fff4b1f9c40847005df04334958d",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1360617,
+          1311785,
+          1493377,
+          1484831,
+          1520187,
+          1659218,
+          1627238,
+          1702659,
+          1757743,
+          1820591,
+          1931008,
+          1846360
+        ],
+        "resident": [
+          1137247,
+          1181470,
+          1348224,
+          1323717,
+          1400251,
+          1539332,
+          1563809,
+          1690556,
+          1624873,
+          1634842,
+          1673875,
+          1653597
+        ]
+      },
+      "speedup": 1.059074015650594
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 512,
+      "layer": 20,
+      "shape": [
+        32,
+        64,
+        512
+      ],
+      "gate_shape": [
+        32,
+        16384
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "5ef4e724f481c916dd49a0967a0cc89f1915e690ea52ef536f9b57c7a8d0bee1",
+      "gate_sha256": "7748365f25ac014e9bef31ae6feaa728eb369c8b4c9444149ced3bc4dd5a22cd",
+      "output_sha256": "c3905e215e41dfdbb18e5315285965a194408eba27c94fb96c71113c267d3f5a",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "DEVICE_TO_HOST",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            4194304
+          ],
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          3822714,
+          4420306,
+          4843952,
+          5474227,
+          5335946,
+          5575908,
+          5423060,
+          5290071,
+          5145929,
+          5361926,
+          5249615,
+          5370111
+        ],
+        "resident": [
+          3829326,
+          4032477,
+          4807053,
+          5417901,
+          5431957,
+          5673812,
+          5791173,
+          5753832,
+          5392673,
+          5084946,
+          5329705,
+          5241048
+        ]
+      },
+      "speedup": 0.9910130942968062
+    },
+    {
+      "case": "general_en_explain-p545",
+      "offset": 512,
+      "layer": 41,
+      "shape": [
+        32,
+        32,
+        512
+      ],
+      "gate_shape": [
+        32,
+        8192
+      ],
+      "output_shape": [
+        32,
+        3072
+      ],
+      "operand_sha256": "c7f1bd2bc5debe3b14c9d5a631e79229e961e410645f6e2809a0fc6e4d7a8278",
+      "gate_sha256": "017bbc8e1b1577f7fc48774103ebd5070652592de4813eeb9b86d7ade769e4a7",
+      "output_sha256": "cde9b9cf373f48287e0356ae210c86369b42dcc43c1bb0adad9519fb10632f99",
+      "copies": {
+        "host": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "DEVICE_TO_HOST",
+            1048576
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ],
+        "resident": [
+          [
+            "HOST_TO_DEVICE",
+            2097152
+          ],
+          [
+            "HOST_TO_DEVICE",
+            1048576
+          ],
+          [
+            "DEVICE_TO_HOST",
+            393216
+          ]
+        ]
+      },
+      "samples_ns": {
+        "host": [
+          1409950,
+          1513204,
+          1567536,
+          1693321,
+          1823817,
+          2105286,
+          1955395,
+          2047407,
+          2090118,
+          2143337,
+          2318867,
+          2263633
+        ],
+        "resident": [
+          1321464,
+          1335209,
+          1460755,
+          1546777,
+          1716565,
+          1748365,
+          1826472,
+          1859414,
+          1909027,
+          1979800,
+          2002132,
+          1987705
+        ]
+      },
+      "speedup": 1.1197159478879737
+    }
+  ],
+  "controls": {
+    "code_topological_sort-p545": [
+      364,
+      15434,
+      259
+    ],
+    "general_en_explain-p545": [
+      5724,
+      4869,
+      50559
+    ]
+  }
+}

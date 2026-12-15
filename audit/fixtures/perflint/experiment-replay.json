@@ -1,0 +1,485 @@
+{
+  "schema_version": 1,
+  "scope": "Known synthetic experiment identities, not measured tuning outcomes",
+  "cases": [
+    {
+      "id": "repeated-failure",
+      "kind": "experiments",
+      "input": [
+        {
+          "hypothesis": "reuse stable input",
+          "run": {
+            "schema_version": 1,
+            "run_id": "failed-a",
+            "source": {
+              "commit": "abc",
+              "dirty_fingerprint": "abc"
+            },
+            "environment": {
+              "host": "fixture",
+              "arch": "gfx1151",
+              "runtime": "fixture"
+            },
+            "scenario": {
+              "model": "fixture",
+              "quant": "q4",
+              "profile": "strict",
+              "phase": "decode",
+              "shape": {
+                "batch_width": 1,
+                "context_length": 32
+              },
+              "graph_mode": "eager",
+              "sampling": "greedy",
+              "entry_point": "LLM.generate_detailed",
+              "route": "native",
+              "route_observed": true,
+              "fallback_reasons": []
+            },
+            "work": {
+              "logical_steps": 2,
+              "useful_tokens": 2
+            },
+            "collector": {
+              "name": "rocprofv3",
+              "version": "fixture",
+              "mode": "trace"
+            },
+            "correctness": {
+              "status": "unknown",
+              "references": []
+            },
+            "observations": [
+              {
+                "metric": "hip.device_sync",
+                "value": 2,
+                "unit": "count",
+                "scope": "batch",
+                "region": "measured",
+                "coverage": "observed",
+                "method": "activity_trace",
+                "aggregation": "sum",
+                "collector": "rocprofv3"
+              }
+            ],
+            "builds": [
+              {
+                "output_sha256": {
+                  "binary": "abc"
+                }
+              }
+            ],
+            "source_changed_during_capture": false,
+            "work_valid": false,
+            "variant_manifest": {
+              "variant": "candidate"
+            },
+            "workload_identity": {
+              "prompt_sha256": "prompt",
+              "decode_tokens": 4,
+              "repetitions": 2,
+              "prefix_cache": "off"
+            }
+          }
+        },
+        {
+          "hypothesis": "reuse stable input",
+          "run": {
+            "schema_version": 1,
+            "run_id": "failed-b",
+            "source": {
+              "commit": "abc",
+              "dirty_fingerprint": "abc"
+            },
+            "environment": {
+              "host": "fixture",
+              "arch": "gfx1151",
+              "runtime": "fixture"
+            },
+            "scenario": {
+              "model": "fixture",
+              "quant": "q4",
+              "profile": "strict",
+              "phase": "decode",
+              "shape": {
+                "batch_width": 1,
+                "context_length": 32
+              },
+              "graph_mode": "eager",
+              "sampling": "greedy",
+              "entry_point": "LLM.generate_detailed",
+              "route": "native",
+              "route_observed": true,
+              "fallback_reasons": []
+            },
+            "work": {
+              "logical_steps": 2,
+              "useful_tokens": 2
+            },
+            "collector": {
+              "name": "rocprofv3",
+              "version": "fixture",
+              "mode": "trace"
+            },
+            "correctness": {
+              "status": "unknown",
+              "references": []
+            },
+            "observations": [
+              {
+                "metric": "hip.device_sync",
+                "value": 2,
+                "unit": "count",
+                "scope": "batch",
+                "region": "measured",
+                "coverage": "observed",
+                "method": "activity_trace",
+                "aggregation": "sum",
+                "collector": "rocprofv3"
+              }
+            ],
+            "builds": [
+              {
+                "output_sha256": {
+                  "binary": "abc"
+                }
+              }
+            ],
+            "source_changed_during_capture": false,
+            "work_valid": false,
+            "variant_manifest": {
+              "variant": "candidate"
+            },
+            "workload_identity": {
+              "prompt_sha256": "prompt",
+              "decode_tokens": 4,
+              "repetitions": 2,
+              "prefix_cache": "off"
+            }
+          }
+        }
+      ],
+      "expected": [
+        "PERF030"
+      ]
+    },
+    {
+      "id": "repaired-work",
+      "kind": "experiments",
+      "input": [
+        {
+          "hypothesis": "reuse stable input",
+          "run": {
+            "schema_version": 1,
+            "run_id": "before",
+            "source": {
+              "commit": "abc",
+              "dirty_fingerprint": "abc"
+            },
+            "environment": {
+              "host": "fixture",
+              "arch": "gfx1151",
+              "runtime": "fixture"
+            },
+            "scenario": {
+              "model": "fixture",
+              "quant": "q4",
+              "profile": "strict",
+              "phase": "decode",
+              "shape": {
+                "batch_width": 1,
+                "context_length": 32
+              },
+              "graph_mode": "eager",
+              "sampling": "greedy",
+              "entry_point": "LLM.generate_detailed",
+              "route": "native",
+              "route_observed": true,
+              "fallback_reasons": []
+            },
+            "work": {
+              "logical_steps": 2,
+              "useful_tokens": 2
+            },
+            "collector": {
+              "name": "rocprofv3",
+              "version": "fixture",
+              "mode": "trace"
+            },
+            "correctness": {
+              "status": "unknown",
+              "references": []
+            },
+            "observations": [
+              {
+                "metric": "hip.device_sync",
+                "value": 2,
+                "unit": "count",
+                "scope": "batch",
+                "region": "measured",
+                "coverage": "observed",
+                "method": "activity_trace",
+                "aggregation": "sum",
+                "collector": "rocprofv3"
+              }
+            ],
+            "builds": [
+              {
+                "output_sha256": {
+                  "binary": "abc"
+                }
+              }
+            ],
+            "source_changed_during_capture": false,
+            "work_valid": false,
+            "variant_manifest": {
+              "variant": "candidate"
+            },
+            "workload_identity": {
+              "prompt_sha256": "prompt",
+              "decode_tokens": 4,
+              "repetitions": 2,
+              "prefix_cache": "off"
+            }
+          }
+        },
+        {
+          "hypothesis": "reuse stable input",
+          "run": {
+            "schema_version": 1,
+            "run_id": "after",
+            "source": {
+              "commit": "abc",
+              "dirty_fingerprint": "abc"
+            },
+            "environment": {
+              "host": "fixture",
+              "arch": "gfx1151",
+              "runtime": "fixture"
+            },
+            "scenario": {
+              "model": "fixture",
+              "quant": "q4",
+              "profile": "strict",
+              "phase": "decode",
+              "shape": {
+                "batch_width": 1,
+                "context_length": 32
+              },
+              "graph_mode": "eager",
+              "sampling": "greedy",
+              "entry_point": "LLM.generate_detailed",
+              "route": "native",
+              "route_observed": true,
+              "fallback_reasons": []
+            },
+            "work": {
+              "logical_steps": 2,
+              "useful_tokens": 2
+            },
+            "collector": {
+              "name": "rocprofv3",
+              "version": "fixture",
+              "mode": "trace"
+            },
+            "correctness": {
+              "status": "unknown",
+              "references": []
+            },
+            "observations": [
+              {
+                "metric": "hip.device_sync",
+                "value": 2,
+                "unit": "count",
+                "scope": "batch",
+                "region": "measured",
+                "coverage": "observed",
+                "method": "activity_trace",
+                "aggregation": "sum",
+                "collector": "rocprofv3"
+              }
+            ],
+            "builds": [
+              {
+                "output_sha256": {
+                  "binary": "abc"
+                }
+              }
+            ],
+            "source_changed_during_capture": false,
+            "work_valid": true,
+            "variant_manifest": {
+              "variant": "candidate"
+            },
+            "workload_identity": {
+              "prompt_sha256": "prompt",
+              "decode_tokens": 4,
+              "repetitions": 2,
+              "prefix_cache": "off"
+            }
+          }
+        }
+      ],
+      "expected": []
+    },
+    {
+      "id": "changed-variant-control",
+      "kind": "experiments",
+      "input": [
+        {
+          "hypothesis": "reuse stable input",
+          "run": {
+            "schema_version": 1,
+            "run_id": "variant-a",
+            "source": {
+              "commit": "abc",
+              "dirty_fingerprint": "abc"
+            },
+            "environment": {
+              "host": "fixture",
+              "arch": "gfx1151",
+              "runtime": "fixture"
+            },
+            "scenario": {
+              "model": "fixture",
+              "quant": "q4",
+              "profile": "strict",
+              "phase": "decode",
+              "shape": {
+                "batch_width": 1,
+                "context_length": 32
+              },
+              "graph_mode": "eager",
+              "sampling": "greedy",
+              "entry_point": "LLM.generate_detailed",
+              "route": "native",
+              "route_observed": true,
+              "fallback_reasons": []
+            },
+            "work": {
+              "logical_steps": 2,
+              "useful_tokens": 2
+            },
+            "collector": {
+              "name": "rocprofv3",
+              "version": "fixture",
+              "mode": "trace"
+            },
+            "correctness": {
+              "status": "unknown",
+              "references": []
+            },
+            "observations": [
+              {
+                "metric": "hip.device_sync",
+                "value": 2,
+                "unit": "count",
+                "scope": "batch",
+                "region": "measured",
+                "coverage": "observed",
+                "method": "activity_trace",
+                "aggregation": "sum",
+                "collector": "rocprofv3"
+              }
+            ],
+            "builds": [
+              {
+                "output_sha256": {
+                  "binary": "abc"
+                }
+              }
+            ],
+            "source_changed_during_capture": false,
+            "work_valid": false,
+            "variant_manifest": {
+              "variant": "candidate"
+            },
+            "workload_identity": {
+              "prompt_sha256": "prompt",
+              "decode_tokens": 4,
+              "repetitions": 2,
+              "prefix_cache": "off"
+            }
+          }
+        },
+        {
+          "hypothesis": "reuse stable input",
+          "run": {
+            "schema_version": 1,
+            "run_id": "variant-b",
+            "source": {
+              "commit": "abc",
+              "dirty_fingerprint": "abc"
+            },
+            "environment": {
+              "host": "fixture",
+              "arch": "gfx1151",
+              "runtime": "fixture"
+            },
+            "scenario": {
+              "model": "fixture",
+              "quant": "q4",
+              "profile": "strict",
+              "phase": "decode",
+              "shape": {
+                "batch_width": 1,
+                "context_length": 32
+              },
+              "graph_mode": "eager",
+              "sampling": "greedy",
+              "entry_point": "LLM.generate_detailed",
+              "route": "native",
+              "route_observed": true,
+              "fallback_reasons": []
+            },
+            "work": {
+              "logical_steps": 2,
+              "useful_tokens": 2
+            },
+            "collector": {
+              "name": "rocprofv3",
+              "version": "fixture",
+              "mode": "trace"
+            },
+            "correctness": {
+              "status": "unknown",
+              "references": []
+            },
+            "observations": [
+              {
+                "metric": "hip.device_sync",
+                "value": 2,
+                "unit": "count",
+                "scope": "batch",
+                "region": "measured",
+                "coverage": "observed",
+                "method": "activity_trace",
+                "aggregation": "sum",
+                "collector": "rocprofv3"
+              }
+            ],
+            "builds": [
+              {
+                "output_sha256": {
+                  "binary": "abc"
+                }
+              }
+            ],
+            "source_changed_during_capture": false,
+            "work_valid": false,
+            "variant_manifest": {
+              "variant": "different-candidate"
+            },
+            "workload_identity": {
+              "prompt_sha256": "prompt",
+              "decode_tokens": 4,
+              "repetitions": 2,
+              "prefix_cache": "off"
+            }
+          }
+        }
+      ],
+      "expected": []
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+# hipEngine .gitignore
+# See AGENTS.md "What Never Gets Committed" for the rationale.
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+!hipengine/kernels/hip_gfx1100/attention/aotriton_runtime/**/*.so
+!hipengine/kernels/hip_gfx1100/attention/aotriton_runtime/**/*.so.*
+*.egg-info/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build / JIT caches (though real build cache lives in ~/.cache/hipengine/)
+build/
+dist/
+.eggs/
+
+# Local resolver state; this library checkout does not track a uv lockfile.
+uv.lock
+
+# Model weights / fixtures that are too large to track
+/models/
+/weights/
+*.safetensors
+*.gguf
+*.bin
+# (exception: small test fixtures go under tests/fixtures/ and are tracked explicitly)
+
+# Benchmark / profiler artifacts
+*.rocprof
+*.rocprofv3
+rocprof_*/
+profile_*/
+bench_*.json
+bench_*.csv
+trace_*.csv
+# Keep new raw output local; existing compact/cited tracked evidence is unaffected.
+benchmarks/**/*.log
+benchmarks/**/*-trace.csv
+benchmarks/**/trace-*.csv
+benchmarks/**/*token-tensor-trace*.jsonl
+
+# Editor / env
+.env
+.env.*
+.venv/
+venv/
+.vscode/
+.idea/
+
+# Agent-runner config / harness state (per-user, never checked in)
+.claude/
+.codex/
+.pi/
+.multiloop/
+
+# Local generated Worklog2 view
+.worklog/
+
+# Local PCM written by scripts/vibevoice_tts_quality_suite.py
+.vibevoice-tts-quality/
+
+# OS
+.DS_Store
+Thumbs.db
+
+third_party/
+
+# Raw rocprofv3 dumps live beside the artifact that cites them but are never
+# committed (see AGENTS.md "Never Committed"). Their digests go in the
+# artifact; the CSVs stay local so the worktree does not read dirty forever.
+benchmarks/results/**/role-trace/
+benchmarks/results/**/*_kernel_trace.csv
+benchmarks/results/**/*_agent_info.csv
+benchmarks/results/**/*_hip_api_trace.csv
+benchmarks/results/**/*_marker_api_trace.csv
+benchmarks/results/**/*_results.db
+
+# Cleanup audit: rows and reports are a pure function of the tracked tree,
+# recomputed by `audit/audit.py` on demand. Decisions (audit/triage/), the
+# budget and migration records are the committed state.
+audit/inventory/
+audit/findings/
+audit/runs/

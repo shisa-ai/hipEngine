@@ -1,0 +1,95 @@
+{
+ "schema": 1,
+ "kind": "qwen4exp_dense_dpp_checked_full_rows_resources",
+ "performance_claim": false,
+ "status": "diagnostic",
+ "source_commit": "83b028c60b719988e973b4b2d0d7e72bbb74ea5a",
+ "host": {
+  "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+  "arch": "gfx1151"
+ },
+ "compiler": {
+  "hip": "7.15.26333-0000000",
+  "clang": "23.0.0git",
+  "commit": "8f497e0992fb7513f7f78a6f6b6f1056c375e961"
+ },
+ "build": {
+  "cache_key": "6a62e39137715b18337383ba5cb7c2896351b2367a11946a6e18a25700de5be9",
+  "loaded_library_sha256": "e5d1cf9572a225ce5920e133616b3a474e4393f62942dd2f6c8562cc7d09bd86",
+  "device_object_sha256": "f38d594b938c58819c81ce5f265578889081755db627a5aa5ae79894e33233c2",
+  "command": "hipcc -shared -fPIC -O3 -mllvm -amdgpu-unroll-threshold-local=600 -mcumode --offload-arch=gfx1151 hipengine/kernels/hip_gfx1100/quant/gguf_k_gemv.hip"
+ },
+ "cached_metadata": {
+  "parent_dpp_long_full_false": {
+   "template": "<float,float,8,8,4,true,false,true,long,false>",
+   "vgpr": 76,
+   "sgpr": 50,
+   "private_segment_bytes": 0,
+   "lds_bytes": 512,
+   "vgpr_spills": 0,
+   "static_instructions": 872,
+   "carry_pairs": 42,
+   "shift64": 3,
+   "ds_bpermute": 0,
+   "permlanex16": 32,
+   "add_f32_dpp": 128
+  },
+  "sibling_int_full_true": {
+   "template": "<float,float,8,8,4,true,false,true,int,true>",
+   "vgpr": 73,
+   "sgpr": 54,
+   "private_segment_bytes": 0,
+   "lds_bytes": 512,
+   "vgpr_spills": 0,
+   "static_instructions": 703,
+   "carry_pairs": 13,
+   "shift64": 4,
+   "ds_bpermute": 0,
+   "permlanex16": 32,
+   "add_f32_dpp": 128
+  },
+  "wave_scale_pipelined_dpp_false": {
+   "template": "<float,float,8,8,4,true,false,false,long,false>",
+   "vgpr": 76,
+   "sgpr": 50,
+   "private_segment_bytes": 0,
+   "lds_bytes": 512,
+   "vgpr_spills": 0,
+   "static_instructions": 1035,
+   "carry_pairs": 42,
+   "shift64": 3,
+   "ds_bpermute": 128,
+   "waitcnt": 113
+  }
+ },
+ "trace": {
+  "file": "dense-checked-repair_kernel_trace.csv",
+  "sha256": "7e959844bed65c38ef78cdce8657d9e6bede96946fbce7bda26c86a9046ca240",
+  "launches": {
+   "parent": 3,
+   "sibling": 3
+  },
+  "parent_median_ns": 8008661,
+  "sibling_median_ns": 5427913,
+  "grid": {
+   "parent": "163840x128",
+   "sibling": "163840x128"
+  },
+  "vgpr_count_reported": {
+   "parent": 80,
+   "sibling": 80
+  },
+  "sgpr_count_reported": {
+   "parent": 128,
+   "sibling": 128
+  },
+  "scratch_bytes": 0,
+  "note": "rocprofv3 kernel-trace on the cached build; both templated instantiations engage with identical grid."
+ },
+ "notes": [
+  "Resource counts are from the cached device code object, not a standalone object census.",
+  "Static instruction counts are per-symbol disassembly line counts, not dynamic counts.",
+  "Register counts do not establish runtime occupancy.",
+  "The repair commit changed host-side admission only, so device resources are unchanged from the pre-repair screen."
+ ]
+}

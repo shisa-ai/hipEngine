@@ -1,0 +1,62 @@
+name: Focused performance analysis
+
+# Paused 2026-12-11 (lead decision): perflint no longer runs on pull requests.
+# Restore the pull_request trigger below to re-enable it:
+#   pull_request:
+#     paths: ['hipengine/**', 'scripts/**', 'tests/**', 'audit/**',
+#             'conftest.py', 'pyproject.toml', '.github/workflows/perflint.yml']
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perflint-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-analysis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+
+      - name: Install CPU test environment
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12
+          uv pip install -e '.[dev]'
+
+      - name: Derive changed-owner checks and advisory findings
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          uv run --no-sync python audit/audit.py perflint preflight \
+            --base "$BASE_SHA" --merge-base --format json \
+            --output "$RUNNER_TEMP/perflint-preflight.json"
+
+      - name: Execute impacted unit tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          uv run --no-sync python audit/audit.py perflint check \
+            --base "$BASE_SHA" --merge-base --tier unit --timeout 300 \
+            --results-dir "$RUNNER_TEMP/perflint-checks" \
+            --fail-on-test-failure --format json
+
+      - name: Preserve findings, coverage gaps and raw outcomes
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: perflint-cpu-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/perflint-preflight.json
+            ${{ runner.temp }}/perflint-checks/
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,450 @@
+{
+  "schema": 1,
+  "status": "diagnostic",
+  "performance_improvement_claim": false,
+  "profile_promotion_claim": false,
+  "source": "15570ec9799d9bc1bb2b0bb3ce15f73e8f6a83da",
+  "host": "gfx1151 Radeon 8060S (Ryzen AI MAX+ 395)",
+  "model": {
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null,
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97",
+      "size_bytes": 16464440224,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "exists": true,
+      "path_type": "file"
+    }
+  },
+  "power": {
+    "ac": "1",
+    "profile": "performance",
+    "dpm": "auto"
+  },
+  "server_command": [
+    "/home/lhl/miniforge3/envs/therock/bin/python3.12",
+    "-m",
+    "hipengine.server",
+    "--model",
+    "/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "--backend",
+    "hip_gfx1151",
+    "--quant",
+    "gguf_q4_k_m",
+    "--execution-profile",
+    "production",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18753",
+    "--served-model-name",
+    "qwen38-ud",
+    "--eager-load",
+    "--max-context-tokens",
+    "4352",
+    "--max-active-requests",
+    "1",
+    "--kv-storage",
+    "bf16",
+    "--prefix-cache",
+    "off",
+    "--speculative-mtp-serving",
+    "opt_in",
+    "--speculative-candidate-budget",
+    "3"
+  ],
+  "suite_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+  "heldouts_sha256": "8d86154fdb52adf5085dbf278c4097dce78d9510d1a6d04ade29a327560e5280",
+  "scope": "One short uncached ordinary HTTP visit per mode, 18 cases, greedy seed 42, 64-token cap, EOS honored; separate phase trace and per-logit tail capture.",
+  "suite": {
+    "cases": 18,
+    "matching_generated_sequences": 17,
+    "matching_prompt_hashes": 18,
+    "b3_drafted": 1156,
+    "b3_accepted": 683,
+    "b3_cycles": 391,
+    "b3_output_tokens": 1097
+  },
+  "tail_fixture": {
+    "case": "code_topological_sort",
+    "prompt_token_ids": [
+      248045,
+      846,
+      198,
+      7734,
+      264,
+      12654,
+      709,
+      70058,
+      17885,
+      37423,
+      11,
+      12454,
+      8,
+      421,
+      4523,
+      264,
+      2610,
+      1844,
+      5551,
+      20735,
+      466,
+      24096,
+      14953,
+      383,
+      264,
+      10458,
+      13,
+      28763,
+      6813,
+      364,
+      264,
+      77231,
+      321,
+      264,
+      73401,
+      4618,
+      13,
+      3301,
+      1132,
+      1970,
+      13,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      271,
+      248069,
+      271
+    ],
+    "prompt_sha256": "6b96d3ed13ffce93534436a8dfb42d4f8bb609338b0074c5a243a06b73946e7e",
+    "shared_generated_prefix": [
+      71093,
+      12305,
+      198,
+      727,
+      70058,
+      17885,
+      37423,
+      11,
+      12454,
+      1590,
+      198,
+      262,
+      4071,
+      198,
+      262,
+      24209,
+      1844,
+      5551,
+      3269,
+      383,
+      264,
+      15083,
+      4618,
+      13,
+      198,
+      1031,
+      262,
+      17167,
+      25,
+      198,
+      285,
+      7552,
+      25,
+      1103,
+      314,
+      2357,
+      45640,
+      198,
+      285,
+      12454,
+      25,
+      1103,
+      314,
+      318,
+      84,
+      11,
+      343,
+      8,
+      43716,
+      13661,
+      15083,
+      12454,
+      560,
+      1411,
+      343,
+      6987,
+      262,
+      5019,
+      25,
+      198,
+      285,
+      357,
+      1103
+    ],
+    "final_output_index": 64,
+    "final_production_ar_token": 314,
+    "final_live_b3_token": 13661,
+    "final_strict_ar_token": 13661
+  },
+  "tail": {
+    "live_cycle": {
+      "serial": 3,
+      "transaction": 40,
+      "request_ids": [
+        4
+      ],
+      "initial_position": 110,
+      "remaining": 3,
+      "rows": 3,
+      "tokens": [
+        285,
+        357,
+        1103
+      ],
+      "positions": [
+        110,
+        111,
+        112
+      ],
+      "parent_rows": [
+        -1,
+        0,
+        1
+      ],
+      "target_top1": [
+        357,
+        1103,
+        13661
+      ],
+      "accepted": [
+        357,
+        1103
+      ],
+      "commit_row": 2,
+      "commit_token": 1103,
+      "commit_position": 112,
+      "next_token": 13661,
+      "mode": "native",
+      "graph": false,
+      "allow_graph": false,
+      "device_commit": false,
+      "lm_path": "q6_rowtile_f32_logits",
+      "summary_matches_cpu": true,
+      "logits_finite": true,
+      "logits_top1": [
+        357,
+        1103,
+        13661
+      ],
+      "logits_path": "tail-3.npy"
+    },
+    "matched_live_cycles": 2,
+    "committed_cursor": 113,
+    "live_state_repeats_exactly": true,
+    "state_hash_scope": "98 entries including logical position, hidden sample, recurrent and convolution tensors and live KV",
+    "production_ar_matches_http": true,
+    "committed_state_differing_group_counts": {
+      "production_AR": 61,
+      "strict_AR": 90
+    },
+    "rows": [
+      {
+        "position": 110,
+        "output_index": 62,
+        "live": {
+          "top2": [
+            357,
+            1103
+          ],
+          "margin": 1.3053627014160156,
+          "scores": {
+            "314": 5.0795745849609375,
+            "13661": 2.110252857208252
+          }
+        },
+        "production_ar": {
+          "top2": [
+            357,
+            1103
+          ],
+          "margin": 1.291635513305664,
+          "scores": {
+            "314": 5.07684326171875,
+            "13661": 2.092743396759033
+          }
+        },
+        "strict_ar": {
+          "top2": [
+            357,
+            1103
+          ],
+          "margin": 1.3376312255859375,
+          "scores": {
+            "314": 5.085173606872559,
+            "13661": 2.14924955368042
+          }
+        },
+        "kl_strict_live": 0.0002945605635826312,
+        "kl_strict_production_ar": 0.000262794123010831,
+        "kl_production_ar_live": 3.906391922354132e-05
+      },
+      {
+        "position": 111,
+        "output_index": 63,
+        "live": {
+          "top2": [
+            1103,
+            2610
+          ],
+          "margin": 2.1270904541015625,
+          "scores": {
+            "314": 8.054940223693848,
+            "13661": 7.253787040710449
+          }
+        },
+        "production_ar": {
+          "top2": [
+            1103,
+            2610
+          ],
+          "margin": 2.127531051635742,
+          "scores": {
+            "314": 8.050430297851562,
+            "13661": 7.249220848083496
+          }
+        },
+        "strict_ar": {
+          "top2": [
+            1103,
+            2610
+          ],
+          "margin": 2.0989551544189453,
+          "scores": {
+            "314": 8.032392501831055,
+            "13661": 7.259593963623047
+          }
+        },
+        "kl_strict_live": 3.855675122680584e-05,
+        "kl_strict_production_ar": 4.1659524021297744e-05,
+        "kl_production_ar_live": 7.732938180028278e-07
+      },
+      {
+        "position": 112,
+        "output_index": 64,
+        "live": {
+          "top2": [
+            13661,
+            314
+          ],
+          "margin": 0.03996086120605469,
+          "scores": {
+            "314": 28.243967056274414,
+            "13661": 28.28392791748047
+          }
+        },
+        "production_ar": {
+          "top2": [
+            314,
+            13661
+          ],
+          "margin": 0.032016754150390625,
+          "scores": {
+            "314": 28.27747344970703,
+            "13661": 28.24545669555664
+          }
+        },
+        "strict_ar": {
+          "top2": [
+            13661,
+            314
+          ],
+          "margin": 0.05372047424316406,
+          "scores": {
+            "314": 28.204011917114258,
+            "13661": 28.257732391357422
+          }
+        },
+        "kl_strict_live": 3.377955112586618e-05,
+        "kl_strict_production_ar": 0.0009187102600237909,
+        "kl_production_ar_live": 0.0006459663319807014
+      }
+    ],
+    "capture_sha256": "76ce40d765dd0a29d4b602b0551df170197033f5c2ca820aaaffb254fbf29fd9"
+  },
+  "phase_trace": {
+    "case": "code_merge_intervals",
+    "outputs": 64,
+    "trace_exit": 1,
+    "acceptance": 0.8461538461538461,
+    "emitted_per_spec_cycle": 3.5,
+    "unprofiled_post_prefill_ms": 2225.581,
+    "traced_wall_ms": 2524.469656,
+    "trace_host_telemetry_ms": {
+      "target_ms": 2070.429664,
+      "proposal_ms": 27.742581209167838,
+      "provider_update_ms": 15.686477767303586,
+      "selected_commit_ms": 0.0
+    },
+    "graph_cycles": 17,
+    "cycles": 18,
+    "steady_median_target_ms": 115.779638,
+    "steady_median_gpu_active_ms": 111.240911,
+    "trace_sha256": {
+      "trace_kernel_trace.csv": "686837e3aeeb90d8ee3ee2bf4cd631c52fce8a5a0338fdaedfba4cbcfd803aa4"
+    },
+    "trace_target_windows": {
+      "dispatches": 21262,
+      "gpu_ms": 1982.680898,
+      "gpu_sum_ms": 2010.324059,
+      "top": {
+        "q5_k_t16_dense_rowtile_gemv_kernel": {
+          "ms": 459.883088,
+          "calls": 2249
+        },
+        "gguf_iq4_xs_local32_gemv_kernel": {
+          "ms": 420.128265,
+          "calls": 1881
+        },
+        "iq4_q4_pair_shared_rows_silu_kernel": {
+          "ms": 157.731306,
+          "calls": 234
+        },
+        "q6_k_t16_qmicro_planar_gemv_top1_stage1_kernel": {
+          "ms": 124.270519,
+          "calls": 51
+        },
+        "gguf_iq_dense_strict_kernel": {
+          "ms": 114.80559,
+          "calls": 198
+        }
+      }
+    },
+    "trace_shutdown": "Uvicorn signal-handler restoration TypeError after both successful requests drained; captured CSV and request windows audited."
+  },
+  "local_capture_root": "/tmp/qwen38-ud-cross.QRilQRCt",
+  "local_input_sha256": {
+    "nextset01.sh": "74da420f1381e5b1c8d7018e74c7ee20db3d33954ff1454b34a38951e39d8b9d",
+    "nextset02.sh": "4608701e12915e964c5aa2a091f3aefb57f40af721db114abd334248ea0b4f87",
+    "nextset02.py": "46a9d7d5bda6a3cded4ed0a5ebb9be20d82747df9dc3b03f2141e219b82549c4",
+    "nextset_observer_server.py": "b74b7048c94e25fc85af710503fed75a08c4e87bccb2e494512f43a8fbe84541",
+    "nextset_tail_replay.py": "943f834e673dd131b168c74e3253221cc9dc8fd9404c0d4c6f4b1434a4bb5709",
+    "nextset_phase_audit.py": "e4a7db4a1e6420f35df0f42aa8521c7579a9d385d6b17cd5ed04573c95047e81",
+    "runs/nextset01-short-ar/raw.json": "80dc3a88049a36ed60867be624e6769de867f2f252fe123f425ec3216807b73c",
+    "runs/nextset01-short-b3/raw.json": "61e3e5ffc14e3ab0a01560f99e15b3b9fc90cc20055e3f8ed5c4a14fa549860c",
+    "nextset02-tail-replay.json": "ac36b2d101f9392138a4d19924e76f2217cddcbbc424d28e8d7ac75688075634",
+    "nextset02-phase-audit.json": "a40fb36266eb6ebc950063af197350a1e83700a004cbb23897d768fb2e136fa1",
+    "profiles/nextset02-code_topological_sort-tail/tail-prepare.jsonl": "3685dde1996d1ca1150cabc29bf72c85cd1b45f85ae8f66c727b28ea1ed62fcf",
+    "profiles/nextset02-code_topological_sort-tail/tail-commit.jsonl": "abd3bdb9e2b777694a9ce51357748010873c35a6e957064eb3a00bed3b790022",
+    "profiles/nextset02-code_merge_intervals-trace/phase.jsonl": "b690bee3c6711006ecc8de4c5a27146f75ba49d45e2e68ca377b00eca1701b98"
+  }
+}

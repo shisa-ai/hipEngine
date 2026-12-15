@@ -1,0 +1,247 @@
+{
+  "command": "#!/usr/bin/env bash\nset -euo pipefail\nPY=\"$HOME/miniforge3/envs/therock/bin/python3.12\"\nROOT=$(\"$PY\" -m rocm_sdk path --root)\nSITE=$(dirname \"$ROOT\")\nOUT=/tmp/hipengine-perflint/integrated-prefill\nmkdir -p \"$OUT/roctx\"\n\"$PY\" - \"$OUT/roctx\" <<'PY'\nimport sys\nfrom pathlib import Path\nfrom hipengine.benchmark.roctx_discovery import default_sdk, prepare_override\nprepare_override(default_sdk(), Path(sys.argv[1]), require_file=True)\nPY\nENV=(env -i HOME=\"$HOME\" USER=\"$USER\" PATH=\"$ROOT/bin:$(dirname \"$PY\"):/usr/bin:/bin\"\n LD_LIBRARY_PATH=\"$OUT/roctx:$SITE/_rocm_sdk_core/lib:$SITE/_rocm_sdk_core/lib/rocm_sysdeps/lib:$SITE/_rocm_sdk_libraries_gfx1151/lib:$ROOT/lib\"\n HIP_PATH=\"$ROOT\" ROCM_PATH=\"$ROOT\" HIPENGINE_HIP_ARCH=gfx1151 PYTHONPATH=\"$PWD\")\nARGS=(audit/audit.py perflint capture --model /models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf\n --backend hip_gfx1151 --concurrency 1 --prompt-length 16 --decode-tokens 4\n --compiler-version-file /tmp/hipengine-perflint/hipcc-version.txt\n --cache-root \"$HOME/.cache/hipengine/build\" --require-cached-build --census-repetitions 2)\n\"${ENV[@]}\" \"$PY\" -c 'import ctypes; h=ctypes.CDLL(\"libamdhip64.so\"); n=ctypes.c_int(); assert h.hipGetDeviceCount(ctypes.byref(n)) == 0 and n.value > 0'\nfor profile in strict production; do\n \"${ENV[@]}\" \"$PY\" \"${ARGS[@]}\" --execution-profile \"$profile\" --census-quality-dir \"$OUT/$profile\" --out \"$OUT/$profile.json\"\ndone\n\"${ENV[@]}\" \"$ROOT/bin/rocprofv3\" --kernel-trace --marker-trace --hip-runtime-trace --memory-copy-trace --memory-allocation-trace --output-format csv -d \"$OUT/trace\" -- \"$PY\" \"${ARGS[@]}\" --execution-profile production --profile --out \"$OUT/traced.json\"\n\npython3 audit/audit.py perflint report --capture \"$OUT/traced.json\" --trace-dir \"$OUT/trace\" --phase decode --output \"$OUT/decode.json\"\npython3 audit/audit.py perflint report --capture \"$OUT/traced.json\" --trace-dir \"$OUT/trace\" --phase prefill --output \"$OUT/prefill.json\"\n\n.venv/bin/python audit/audit.py perflint quality --strict \"$OUT/strict.json\" --candidate \"$OUT/production.json\" --run \"$OUT/decode.json\" --output \"$OUT/binding.json\"\n\nfor phase in prefill decode; do\n .venv/bin/python audit/audit.py perflint closeout --run \"$OUT/$phase.json\" --quality-strict \"$OUT/strict.json\" --quality-candidate \"$OUT/production.json\" --output \"$OUT/closeout-$phase.json\"\ndone\n",
+  "decode_tokens": 4,
+  "entry_point": "LLM.generate_detailed",
+  "environment": {
+    "arch": "gfx1151",
+    "compiler": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin\n",
+    "device": "AMD Radeon 8060S Graphics",
+    "host": "gfx1151",
+    "policy": {
+      "GPU_MAX_HW_QUEUES": "2",
+      "HIPENGINE_REQUIRE_CACHED_BUILD": "1",
+      "HSA_SCRATCH_SINGLE_LIMIT": null
+    }
+  },
+  "inputs": [
+    {
+      "path": "/tmp/hipengine-perflint/integrated-prefill/strict.json",
+      "sha256": "ccf0a277b358dbcb71af6a7433131d7762d6a4f3e3f8ba65e148d9e7fc910802"
+    },
+    {
+      "path": "/tmp/hipengine-perflint/integrated-prefill/production.json",
+      "sha256": "2957d7467eaa6a942102f79b9dff1508aefbfe2dcca71b4b1f3485bc31671df0"
+    },
+    {
+      "path": "/tmp/hipengine-perflint/integrated-prefill/traced.json",
+      "sha256": "8cd8b7ce867be5078e911436d1fd5073bbc7f833fc0aac5492ece28a10a47cf7"
+    },
+    {
+      "path": "/tmp/hipengine-perflint/integrated-prefill/prefill.json",
+      "sha256": "8139ca1c4a48642fda5c8af6c5f33c8578ecda4c0391ab9645a287b9f6996f80"
+    },
+    {
+      "path": "/tmp/hipengine-perflint/integrated-prefill/decode.json",
+      "sha256": "da43dbc11800798289e136aa46a2cfefc4f3c0c8fb962f49217a6ecaae7bfe51"
+    },
+    {
+      "path": "/tmp/hipengine-perflint/integrated-prefill/closeout-prefill.json",
+      "sha256": "f9777b045fb2bd49b2d1871d30ced0a09c89291ce0eece7702c9a41da5caa98a"
+    },
+    {
+      "path": "/tmp/hipengine-perflint/integrated-prefill/closeout-decode.json",
+      "sha256": "c97b3c6c06d183943a101f1d6b3cc9ad2e2afcb8682410ba07ee9f51e3ca23d8"
+    }
+  ],
+  "kind": "perflint_integrated_public_validation",
+  "limitations": [
+    "Diagnostic runs are not timing evidence.",
+    "Full-profile binding and complete ownership coverage remain unknown.",
+    "Raw arrays and traces remain outside Git; hashes identify local replay inputs."
+  ],
+  "model": {
+    "fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "exists": true,
+      "path_type": "file",
+      "sample_offsets": [
+        0,
+        8231695824,
+        16463391648
+      ],
+      "sampled_bytes": 3145728,
+      "size_bytes": 16464440224,
+      "value": "f343914a95e38d8f9f56886d10de4248738ad94aabb0fa0af8fd1b00c4e82f97"
+    },
+    "path": "/home/lhl/models/gguf/Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "revision": null
+  },
+  "performance_claim": false,
+  "phases": {
+    "decode": {
+      "checks": [
+        {
+          "name": "actual_route",
+          "status": "observed"
+        },
+        {
+          "name": "completed_work",
+          "status": "observed"
+        },
+        {
+          "name": "stable_source",
+          "status": "observed"
+        },
+        {
+          "name": "loaded_builds",
+          "status": "observed"
+        },
+        {
+          "name": "independent_profile_evaluation",
+          "status": "unknown"
+        },
+        {
+          "name": "producer_capture_association",
+          "status": "unknown"
+        },
+        {
+          "name": "evaluation_to_measurement_binding",
+          "status": "unknown"
+        },
+        {
+          "name": "public_diagnostic_binding",
+          "status": "observed"
+        },
+        {
+          "name": "public_numerical_smoke",
+          "status": "passed"
+        },
+        {
+          "name": "public_repeat_determinism",
+          "status": "passed"
+        },
+        {
+          "name": "state_finiteness",
+          "status": "passed"
+        },
+        {
+          "name": "host_ownership",
+          "status": "passed"
+        },
+        {
+          "name": "device_span_consistency",
+          "status": "unknown"
+        },
+        {
+          "name": "prefill_argument_consistency",
+          "status": "passed"
+        },
+        {
+          "name": "measured_phase_device_spans",
+          "status": "passed"
+        },
+        {
+          "name": "owning_tests",
+          "status": "unknown"
+        },
+        {
+          "name": "compatible_parent",
+          "status": "unknown"
+        }
+      ],
+      "eligible_for_performance_claim": false,
+      "measurement_validity": "unknown"
+    },
+    "prefill": {
+      "checks": [
+        {
+          "name": "actual_route",
+          "status": "observed"
+        },
+        {
+          "name": "completed_work",
+          "status": "observed"
+        },
+        {
+          "name": "stable_source",
+          "status": "observed"
+        },
+        {
+          "name": "loaded_builds",
+          "status": "observed"
+        },
+        {
+          "name": "independent_profile_evaluation",
+          "status": "unknown"
+        },
+        {
+          "name": "producer_capture_association",
+          "status": "unknown"
+        },
+        {
+          "name": "evaluation_to_measurement_binding",
+          "status": "unknown"
+        },
+        {
+          "name": "public_diagnostic_binding",
+          "status": "observed"
+        },
+        {
+          "name": "public_numerical_smoke",
+          "status": "passed"
+        },
+        {
+          "name": "public_repeat_determinism",
+          "status": "passed"
+        },
+        {
+          "name": "state_finiteness",
+          "status": "passed"
+        },
+        {
+          "name": "host_ownership",
+          "status": "passed"
+        },
+        {
+          "name": "device_span_consistency",
+          "status": "unknown"
+        },
+        {
+          "name": "prefill_argument_consistency",
+          "status": "passed"
+        },
+        {
+          "name": "measured_phase_device_spans",
+          "status": "unknown"
+        },
+        {
+          "name": "owning_tests",
+          "status": "unknown"
+        },
+        {
+          "name": "compatible_parent",
+          "status": "unknown"
+        }
+      ],
+      "eligible_for_performance_claim": false,
+      "measurement_validity": "unknown"
+    }
+  },
+  "profile": "production",
+  "schema_version": 1,
+  "shape": {
+    "batch_width": 1,
+    "context_length": 16
+  },
+  "source": {
+    "commit": "332f02bdf3b34834f941fe8d59689bffc846fa06",
+    "dirty_fingerprint": "f0c3931471863d1024adbd11c97a6d195968b2c778644648e60020a9ceafba88",
+    "repo_state": {
+      "dirty": true,
+      "dirty_path_count": 0,
+      "dirty_paths": [],
+      "execution_affecting_dirty": false,
+      "execution_affecting_paths": [],
+      "git_branch": "main",
+      "hipengine_commit": "332f02bdf3b34834f941fe8d59689bffc846fa06",
+      "repo_root": "/home/lhl/hipEngine",
+      "staged_dirty": false,
+      "unstaged_dirty": false,
+      "untracked_count": 1,
+      "untracked_dirty": true,
+      "untracked_paths": [
+        "worklog/entries/20261115T091715.304391Z-lhl-model-sweep-294a6d.md"
+      ]
+    }
+  }
+}
