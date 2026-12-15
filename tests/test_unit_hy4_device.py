@@ -32,7 +32,10 @@ def test_hy4_default_selects_qualified_prefill_and_decode_without_strict_fallbac
         expert, = [s for s in plan.manifest['selections'] if s['scope'] == 'expert_decode']
         expected = 'selected_dot4_decode_f32' if plan is not strict else 'selected_wavecol_uniform_fixed_gemv_f32_f32_out'
         assert expert['selected_variant'] == expected
-    assert production.manifest['selections'] == fast.manifest['selections']
+        value, = [s for s in plan.manifest['selections'] if s['layer'] == 'attention_value']
+        assert value['selected_variant'] == ('wmma_fp16_acc32' if plan is fast else 'full_strided_solution')
+    assert [s for s in fast.manifest['selections'] if s['layer'] != 'attention_value'] == [
+        s for s in production.manifest['selections'] if s['layer'] != 'attention_value']
     assert production.strict_manifest_sha256 == strict.manifest_sha256
     assert strict.binder is None and strict.manifest['selections'] != production.manifest['selections']
 

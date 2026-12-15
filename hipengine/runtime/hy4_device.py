@@ -237,7 +237,13 @@ class Hy4DeviceSession:
                                compact=c.index_top_k * self._rank)
             other_bytes['idx_selected'] = rows * groups * 4
         if getattr(self.w, '_half_scores', None) is not None and rows > 1:
-            other_bytes['score_scratch'] = 2 * (rows * heads + self.capacity) * self._rank
+            from hipengine.kernels.hip_gfx1151.attention.hy4_value import value_scratch_bytes
+
+            scratch = 2 * (rows * heads + self.capacity) * self._rank
+            if getattr(self.w, '_pack_values', False):
+                # Scores are complete before the value product reuses the panels.
+                scratch = max(scratch, value_scratch_bytes(rows, heads, c.kv_rank, self.capacity))
+            other_bytes['score_scratch'] = scratch
         self._expert_rows_max = 0
         if self.w._expert_grouped_i8 is not None:
             # Scratch for the grouped expert path: tiles of 16 compact rows, at

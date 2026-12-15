@@ -94,6 +94,7 @@ class Hy4GGUFGenerator:
         self._fast_prefill = False
         self._fast_decode = False
         self._fast_routes = False
+        self._fast_values = False
         self._template = None
         if self.tokenizer.chat_template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -160,6 +161,10 @@ class Hy4GGUFGenerator:
                         self.weights._head_panel_planes = 1
                         self.weights._half_scores = resolve(
                             backend=self.backend, layer='attention_score', quant='fp32', variant='strided_fp16_acc32')
+                        if self._fast_values:
+                            self.weights._pack_values = True
+                            self.weights._value_product = resolve(
+                                backend=self.backend, layer='attention_value', quant='fp32', variant=_HALF_VALUE)
                     self._owner = owner.pop_all()
             self.max_sequence_length = capacity
             return capacity
@@ -306,6 +311,7 @@ _STRICT_HEAD = 'head_panel_i8_wmma_prefill_f32_f32'
 _SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
 
 
+_HALF_VALUE = 'wmma_fp16_acc32'
 _DECODE_PANEL = 'dense_panel_dot4_group16_decode_f32'
 _RAW_DECODE = 'pack8_gemv_f32_f32_out'
 _ROUTED_DECODE = 'selected_dot4_decode_f32'
@@ -317,10 +323,11 @@ def _bind_fast_prefill(generator, resolution):
     variants = {s['selected_variant'] for s in resolution.manifest['selections']}
     generator._fast_decode = _DECODE_PANEL in variants
     generator._fast_routes = _ROUTED_DECODE in variants
+    generator._fast_values = _HALF_VALUE in variants
 
 
 def register_hy4_profiles():
-    """Production and fast share the qualified device prefill and decode plan."""
+    """Fast additionally uses FP16 attention value operands during prefill."""
     from hipengine.execution_profiles import (
         ExecutionProfile, RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
         register_runtime_profile_plan, registered_runtime_profile_keys,
@@ -352,6 +359,10 @@ def register_hy4_profiles():
         routes = VariantSelection('linear', 'expert_decode',
                                   _ROUTED_DECODE if fast else _RAW_ROUTES,
                                   _RAW_ROUTES if fast else None, registry_quant='gguf_q4_k')
+        half_value = profile is ExecutionProfile.FAST
+        value = VariantSelection('attention_value', 'prefill', _HALF_VALUE if half_value else 'full_strided_solution',
+                                 'full_strided_solution' if fast else None, registry_quant='fp32')
+        selections = (selection, head, scores, value, *experts, decode, routes)
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
-            selections=(selection, head, scores, *experts, decode, routes), kv_policy='latent_fp32', graph_policy='eager',
+            selections=selections, kv_policy='latent_fp32', graph_policy='eager',
             factory=make_hy4_gfx1151, binder=_bind_fast_prefill if fast else None))

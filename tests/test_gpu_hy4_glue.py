@@ -416,6 +416,40 @@ def test_sink_softmax_rows_matches_reference(pos0, tokens, window, rows):
 
 # ---------------------------------------------------- strided attention
 
+@pytest.mark.parametrize('tokens,seq', [(1, 17), (7, 63), (33, 64), (127, 65), (128, 512), (129, 1023),
+                                        (17, 8192), (4096, 33)])
+def test_hy4_half_values(tokens, seq):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_values, value_scratch_bytes
+
+    rt = get_hip_runtime()
+    rng = _rng()
+    heads, dim, rank = 3, 576, 512
+    keys = rng.standard_normal((seq, dim), dtype=np.float32)
+    keys[:, rank:] = np.nan
+    prob = rng.random((heads, tokens, seq), dtype=np.float32)
+    prob[:, :, ::4] = 0
+    prob /= prob.sum(axis=-1, keepdims=True)
+    prob[:, 0, :] = 0
+    prob[:, 0, -1] = 1
+    out = np.full((tokens, heads, rank), np.nan, np.float32)
+    ptrs = []
+    try:
+        for array in (keys, prob, out):
+            ptrs.append(_upload(array, rt)[0])
+        ptrs.append(rt.malloc(value_scratch_bytes(tokens, heads, rank, seq)))
+        k, p, v, scratch = ptrs
+        assert half_values(None, k, p, v, tokens, heads, dim, rank, seq, scratch=scratch)
+        got = _download(v, out.shape, out.dtype, rt)
+        ref = (prob.astype(np.float64) @ keys[:, :rank].astype(np.float64)).transpose(1, 0, 2)
+        delta = got - ref
+        rel = np.linalg.norm(delta) / np.linalg.norm(ref)
+        print(tokens, seq, 'relative L2', rel, 'max abs', np.max(np.abs(delta)))
+        assert np.isfinite(got).all() and rel <= 2e-3
+    finally:
+        _release(rt, *ptrs)
+
+
 @pytest.mark.parametrize('tokens', [1, 7, 33, 63, 64, 65, 127, 128, 129, 512, 4096])
 def test_hy4_half_scores(tokens):
     from hipengine.core.hip import get_hip_runtime

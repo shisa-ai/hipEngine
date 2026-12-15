@@ -3,6 +3,11 @@ from __future__ import annotations
 
 import ctypes
 from functools import lru_cache
+from pathlib import Path
+
+from hipengine.core.build import build_hip
+from hipengine.core.ctypes_cache import signed_kernel_fn
+from hipengine.core.hip import get_hip_runtime
 
 from hipengine.core.rocblas import (
     ROCBLAS_DATATYPE_F32_R, ROCBLAS_GEMM_ALGO_SOLUTION_INDEX,
@@ -59,7 +64,31 @@ def half_scores(blas, query, keys, scores, tokens, heads, dim, seq, rectangles, 
             raise RocblasError(status, 'Hy4 FP16 score product failed')
 
 
-def full_strided_value(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq):
+def value_scratch_bytes(tokens, heads, kv_rank, seq):
+    """FP16 panels, each position axis padded independently to a 16-wide tile."""
+    return 2 * (tokens * heads + kv_rank) * ((seq + 15) // 16 * 16)
+
+
+@lru_cache(maxsize=1)
+def _value_kernel():
+    lib = build_hip(sources=[Path(__file__).with_suffix('.hip')], family='hy4_value', target_arch='gfx1151')
+    return signed_kernel_fn(lib, 'hipengine_hy4_value_wmma',
+                            (ctypes.c_void_p,) * 4 + (ctypes.c_int,) * 5 + (ctypes.c_void_p,), ctypes.c_int)
+
+
+def half_values(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq, *, scratch=None):
+    """Multiply normalized FP16 probabilities and latents, accumulating in FP32."""
+    if (not scratch or min(tokens, heads, kv_rank, seq) < 1 or kv_rank % 128 or kv_rank > head_dim
+            or heads > 65535 or seq > 16384 or tokens > 65535
+            or max(tokens * heads * max(kv_rank, seq + 15), head_dim * seq) >= 2**31):
+        return False
+    status = _value_kernel()(keys, scores, values, scratch, tokens, heads, head_dim, kv_rank, seq, 0)
+    if status:
+        get_hip_runtime().check(status)
+    return True
+
+
+def full_strided_value(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq, *, scratch=None):
     """Return True only after submitting the value GEMM. No copy or transpose."""
     if (tokens, seq, head_dim, kv_rank) != (512, 512, 576, 512) or heads not in _SOLUTIONS:
         return False

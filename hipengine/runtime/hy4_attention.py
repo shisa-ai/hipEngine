@@ -97,7 +97,8 @@ def strided_attention(blas, query, keys, scores, values, sinks, tokens, heads, h
             trans_a=False, batch=heads,
         )
     else:
-        if value_product is not None and value_product(blas, keys, scores, values, tokens, heads, head_dim, kv_rank, seq):
+        if value_product is not None and value_product(blas, keys, scores, values, tokens, heads, head_dim,
+                                                       kv_rank, seq, scratch=score_scratch):
             return
         # C[h] = K[:, :kv_rank]^T P[h]: ldc strides tokens, so values lands token-major.
         blas.sgemm_strided_batched(
