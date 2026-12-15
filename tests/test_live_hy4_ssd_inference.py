@@ -91,7 +91,10 @@ def test_hy4_forcing_tracks_public_generation(hy4_model, profile, monkeypatch):
         assert not gen.execution_profile_fell_back_to_strict
         if profile is None:
             assert gen.weights._dense_panel_planes == gen.weights._head_panel_planes == 1
-            assert gen.weights._half_scores is not None
+            from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_values, wmma_scores
+
+            assert gen.weights._half_scores is wmma_scores
+            assert gen.weights._value_product is half_values
             assert gen.weights._expert_super is not None
             assert gen.weights._decode_panel is not None
             assert gen.weights._decode_q4 is not None

@@ -94,8 +94,6 @@ class Hy4GGUFGenerator:
         self._fast_prefill = False
         self._fast_decode = False
         self._fast_routes = False
-        self._fast_values = False
-        self._score_variant = 'strided_fp16_acc32'
         self._template = None
         if self.tokenizer.chat_template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -161,11 +159,10 @@ class Hy4GGUFGenerator:
                             backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_HEAD)
                         self.weights._head_panel_planes = 1
                         self.weights._half_scores = resolve(
-                            backend=self.backend, layer='attention_score', quant='fp32', variant=self._score_variant)
-                        if self._fast_values:
-                            self.weights._pack_values = True
-                            self.weights._value_product = resolve(
-                                backend=self.backend, layer='attention_value', quant='fp32', variant=_HALF_VALUE)
+                            backend=self.backend, layer='attention_score', quant='fp32', variant=_HALF_SCORE)
+                        self.weights._pack_values = True
+                        self.weights._value_product = resolve(
+                            backend=self.backend, layer='attention_value', quant='fp32', variant=_HALF_VALUE)
                     self._owner = owner.pop_all()
             self.max_sequence_length = capacity
             return capacity
@@ -312,6 +309,7 @@ _STRICT_HEAD = 'head_panel_i8_wmma_prefill_f32_f32'
 _SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
 
 
+_HALF_SCORE = 'wmma_score_fp16_acc32'
 _HALF_VALUE = 'wmma_fp16_acc32'
 _DECODE_PANEL = 'dense_panel_dot4_group16_decode_f32'
 _RAW_DECODE = 'pack8_gemv_f32_f32_out'
@@ -324,13 +322,10 @@ def _bind_fast_prefill(generator, resolution):
     variants = {s['selected_variant'] for s in resolution.manifest['selections']}
     generator._fast_decode = _DECODE_PANEL in variants
     generator._fast_routes = _ROUTED_DECODE in variants
-    generator._fast_values = _HALF_VALUE in variants
-    generator._score_variant = next(s['selected_variant'] for s in resolution.manifest['selections']
-                                    if s['layer'] == 'attention_score')
 
 
 def register_hy4_profiles():
-    """Fast uses matrix instructions for both attention products during prefill."""
+    """Production and fast share the matrix attention prefill and decode plan."""
     from hipengine.execution_profiles import (
         ExecutionProfile, RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
         register_runtime_profile_plan, registered_runtime_profile_keys,
@@ -346,10 +341,7 @@ def register_hy4_profiles():
                                      _STRICT_PANEL if fast else None, registry_quant='gguf_q8_0')
         head = VariantSelection('linear', 'head_panel_prefill', _SINGLE_HEAD if fast else _STRICT_HEAD,
                                 _STRICT_HEAD if fast else None, registry_quant='gguf_q8_0')
-        score_variant = 'strided_fp16_acc32' if fast else 'strided_fp32'
-        if profile is ExecutionProfile.FAST:
-            score_variant = 'wmma_score_fp16_acc32'
-        scores = VariantSelection('attention_score', 'prefill', score_variant,
+        scores = VariantSelection('attention_score', 'prefill', _HALF_SCORE if fast else 'strided_fp32',
                                   'strided_fp32' if fast else None, registry_quant='fp32')
         experts = tuple(
             VariantSelection(layer, 'expert_prefill', single if fast else strict,
@@ -365,8 +357,7 @@ def register_hy4_profiles():
         routes = VariantSelection('linear', 'expert_decode',
                                   _ROUTED_DECODE if fast else _RAW_ROUTES,
                                   _RAW_ROUTES if fast else None, registry_quant='gguf_q4_k')
-        half_value = profile is ExecutionProfile.FAST
-        value = VariantSelection('attention_value', 'prefill', _HALF_VALUE if half_value else 'full_strided_solution',
+        value = VariantSelection('attention_value', 'prefill', _HALF_VALUE if fast else 'full_strided_solution',
                                  'full_strided_solution' if fast else None, registry_quant='fp32')
         selections = (selection, head, scores, value, *experts, decode, routes)
         register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
