@@ -4,7 +4,7 @@ owns: Single-desktop comparison of standard and fidelity-checked optimization fo
 ---
 # DUODISCOVER: paired optimization searches on gfx1151.local
 
-**Inkling pilot approved, calibration in progress.** Does checking a cheap
+**Inkling pilot: short decode selected.** Does checking a cheap
 benchmark's predictions help a worker deliver a faster correct engine at the
 same elapsed active time? Does that benefit depend on the coding configuration?
 
@@ -32,6 +32,29 @@ Charge both workers for launches, model latency, compilation and failed attempts
 Archive timestamped RPC events, tool results, session histories, git revisions
 and window boundaries outside the other worker's view. Never commit raw traces.
 The general design below applies except where this pilot specifies otherwise.
+
+### Frozen Inkling protocol
+
+The matched HTTP baseline found the largest decode deficit at 47 tokens,
+not 32K. Minimize production `decode_ms_per_token` at 47, confirm at 575
+and seek llama.cpp parity at both. Allow Inkling decode execution, kernels,
+dispatch, tests and experiment records. Protect decode and first-text time
+at 47, 575, 2057, 8192, 16384 and 32768 and on reserved inputs. Reject
+median regressions above 2%. Require savings above both 2% and the full
+native repeat range divided by its median. Keep 32K as the coordinator's
+historical guard series, not the short-decode score.
+
+Both private `search` branches start at `30a296427`, with TheRock HIP
+7.15.26333, two hardware queues, Bubblewrap and Jouzu `240cf3c1`. Use
+`~/duo-1215/` on gfx1151 for the private run record. `weights.sha256`
+pins Unsloth mainline UD-Q4_K_M. `http.sh` runs the matched comparator
+at llama.cpp `e1d0e16` with one warmup and four alternating measured pairs.
+`evidence/README.md` fixes the commands. Use one greedy stream, cache reuse
+and speculation off, 33024 context and 128 output tokens. Measure first text
+to stream close over 127 intervals. Keep `heldout.json` private until replay.
+Its SHA-256 is `67ca44587003761c5413d97c1a7336104bea43949059f04f5eeed674943014b8`.
+
+## Wider study (not launched)
 
 | Inference workload | `gpt-6.3-astra` medium | `dsv4.1 1017` xhigh (optional) |
 |---|---|---|
