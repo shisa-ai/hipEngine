@@ -63,7 +63,7 @@ unchanged-content upload suppression.
 from __future__ import annotations
 
 import operator
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from types import MappingProxyType
 from typing import Any, Callable, Hashable, Mapping, Sequence
 
@@ -202,6 +202,7 @@ class _StepOwners:
 
     attention: tuple[Qwen4ExpBatchAttentionRowPlan, ...]
     index: tuple[Qwen4ExpBatchQsaIndexRowPlan, ...]
+    reuse_single: bool = False
 
 
 def _block_table_copy_plan(
@@ -2283,6 +2284,8 @@ class Qwen4ExpGGUFBatchRunner:
                 f"{len(attention_states)} attention owners do not match "
                 f"{len(index_states)} index owners"
             )
+        if plan.rows == 1 and self._can_refresh_single(plan):
+            return _StepOwners((), (), reuse_single=True)
         return _StepOwners(
             attention=tuple(
                 state.validate_rows(plan.slots, plan.positions)
@@ -2290,6 +2293,51 @@ class Qwen4ExpGGUFBatchRunner:
             ),
             index=tuple(state.validate_rows(plan.slots) for state in index_states),
         )
+
+    def _can_refresh_single(self, plan: _StepPlan) -> bool:
+        """Reuse only live, unchanged page bindings. Reset clears active rows."""
+        slot = plan.slots[0]
+        position = int(plan.positions[0])
+        metadata = self._require_step_metadata()
+        for layer, (att, idx) in enumerate(zip(self.attention_states, self.index_states, strict=True)):
+            if not isinstance(att, Qwen4ExpBatchAttentionState) or not isinstance(idx, Qwen4ExpBatchQsaIndexState):
+                return False
+            att._require_open()
+            idx._require_open()
+            active = att.active
+            index = idx.active
+            views = metadata.views(layer)
+            if (active is None or index is None or idx.attention is not att
+                    or active.slot_ids != plan.slots or index.slot_ids != plan.slots
+                    or active.max_context_len != position or position >= att.max_positions
+                    or int(idx.cursor_host[slot]) != position
+                    or active.position.ptr != views.position.ptr
+                    or active.context.ptr != views.context.ptr
+                    or active.block_table.ptr != att.block_table.ptr
+                    or not np.array_equal(att.block_host[slot], att.block_table_host[0])):
+                return False
+        # These vectors carry slot IDs only. A width change, reset or failed
+        # upload invalidates the active mapping and requires normal prepare().
+        for owner in (*self.gdn_states, self.ple_state):
+            if owner is None:
+                continue
+            owner._require_open()
+            mapping = owner.active
+            if (mapping is None or mapping.slot_ids != plan.slots
+                    or mapping.indices.ptr != owner.indices.ptr
+                    or owner.indices_host[0] != slot or mapping.indices_host[0] != slot):
+                return False
+        return True
+
+    def _refresh_single(self, position: int, metadata: Qwen4ExpBatchStepMetadata) -> None:
+        """Refresh host cursors after upload, keeping the row's fixed device spans."""
+        for layer, (att, idx) in enumerate(zip(self.attention_states, self.index_states, strict=True)):
+            att.position_host[0] = position
+            att.context_host[0] = position + 1
+            att.active = replace(att.active, max_context_len=position + 1)
+            # Sparse selection may have rebound the query pointer to the append
+            # position. Restore the pre-append view, just as publish() does.
+            idx.publish_single(position, metadata.views(layer))
 
     def _require_step_metadata(self) -> Qwen4ExpBatchStepMetadata:
         metadata = self.step_metadata
@@ -2354,6 +2402,8 @@ class Qwen4ExpGGUFBatchRunner:
             ple_upload = stage_qwen4_exp_ple_rows(
                 self.resident.ple_staging, ple_rows, hidden=cfg.hidden_size
             )
+        if owner_plans.reuse_single:
+            step_metadata.stage_single(int(position_host[0]))
         for layer, attention_plan in enumerate(owner_plans.attention):
             index_plan = owner_plans.index[layer]
             step_metadata.stage(
@@ -2383,6 +2433,8 @@ class Qwen4ExpGGUFBatchRunner:
             rows=rows,
             runtime=self.runtime,
         )
+        if owner_plans.reuse_single:
+            self._refresh_single(int(position_host[0]), step_metadata)
         for layer, attention_plan in enumerate(owner_plans.attention):
             attention_states[layer].publish(
                 attention_plan, packed=step_metadata.views(layer)
@@ -2391,10 +2443,11 @@ class Qwen4ExpGGUFBatchRunner:
             self.index_states[layer].publish(
                 index_plan, packed=step_metadata.views(layer)
             )
-        for gdn_state in self.gdn_states:
-            gdn_state.prepare(plan.slots)
-        if self.ple_state is not None:
-            self.ple_state.prepare(plan.slots)
+        if not owner_plans.reuse_single:
+            for gdn_state in self.gdn_states:
+                gdn_state.prepare(plan.slots)
+            if self.ple_state is not None:
+                self.ple_state.prepare(plan.slots)
         residual_ptr = self.residual.ptr
         for layer, kind in enumerate(cfg.layer_types):
             if layer in self._ple_layers:

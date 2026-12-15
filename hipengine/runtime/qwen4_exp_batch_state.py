@@ -317,6 +317,13 @@ class Qwen4ExpBatchStepMetadata:
             self.host[parsed, column, :rows] = array
         return rows
 
+    def stage_single(self, position: int) -> None:
+        """Stage all layers for one validated row with matching index cursors."""
+        self._require_open()
+        self.host[:, STEP_POSITION_COLUMN, 0] = position
+        self.host[:, STEP_CONTEXT_COLUMN, 0] = position + 1
+        self.host[:, STEP_INDEX_POSITION_COLUMN, 0] = position - 1
+
     def upload(self, tokens: np.ndarray | None = None, ple: np.ndarray | None = None) -> None:
         """Publish all staged metadata and, when configured, the decode inputs."""
 

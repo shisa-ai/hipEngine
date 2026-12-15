@@ -598,6 +598,21 @@ class Qwen4ExpBatchQsaIndexState:
 
         return self.publish(self.validate_rows(slot_ids), packed=packed)
 
+    def publish_single(self, cursor: int, packed: Qwen4ExpBatchPackedMetadataViews) -> None:
+        """Refresh a validated single row without rebuilding its slot mapping."""
+        active = self._require_active()
+        positions = active.positions_device
+        if positions.ptr != packed.index_position.ptr:
+            positions = Tensor.from_handle(
+                packed.index_position.ptr, (1,), DType.INT64, Device("hip", 0)
+            )
+        self.active = Qwen4ExpBatchQsaIndexActiveRows(
+            rows=1, slot_ids=active.slot_ids, slots=active.slots,
+            positions=np.array([cursor - 1], dtype=np.int64),
+            blocks=np.array([cursor // self.compression_ratio], dtype=np.int64),
+            positions_device=positions,
+        )
+
     def reuse_attention_positions_after_append(self) -> None:
         """Refresh selection metadata for the full row set without a device copy."""
         active = self._require_active()
