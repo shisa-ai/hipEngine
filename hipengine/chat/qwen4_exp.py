@@ -9,6 +9,30 @@ import re
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 
+_OUTPUT_DELIMITERS = frozenset(('<tool_call>', '</tool_call>', '<think>', '</think>'))
+
+
+def decode_generated_text(tokenizer, token_ids):
+    """Keep the parser's delimiters even when GGUF marks them as controls."""
+    vocab = getattr(tokenizer, 'token_to_id', {})
+    markers = {vocab[tag]: tag for tag in _OUTPUT_DELIMITERS if tag in vocab}
+    if not markers:
+        return tokenizer.decode(token_ids, skip_special=True)
+    parts = []
+    start = 0
+    for index, token in enumerate(token_ids):
+        if token in markers:
+            if index > start:
+                parts.append(tokenizer.decode(token_ids[start:index], skip_special=True))
+            parts.append(markers[token])
+            start = index + 1
+    if not start:
+        return tokenizer.decode(token_ids, skip_special=True)
+    if start < len(token_ids):
+        parts.append(tokenizer.decode(token_ids[start:], skip_special=True))
+    return ''.join(parts)
+
+
 def _raise_template_error(message):
     raise ValueError(str(message))
 

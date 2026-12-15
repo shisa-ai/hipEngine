@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any, Sequence
 
+from hipengine.chat.qwen4_exp import decode_generated_text
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
@@ -757,7 +758,7 @@ class Qwen4ExpGGUFTextGenerator:
                     )
             outputs.append(
                 GenerationOutput(
-                    text=self.tokenizer.decode(generated, skip_special=True),
+                    text=decode_generated_text(self.tokenizer, generated),
                     generated_token_ids=tuple(generated),
                     token_logprobs=tuple(token_logprobs),
                     finish_details=finish_details_with_sampling_state(
@@ -911,7 +912,7 @@ class Qwen4ExpGGUFTextGenerator:
                     **_qwen4_exp_compact_step_kwargs(),
                 )
         return GenerationOutput(
-            text=self.tokenizer.decode(generated, skip_special=True),
+            text=decode_generated_text(self.tokenizer, generated),
             generated_token_ids=tuple(generated),
             finish_details=FinishDetails(
                 reason=reason,
@@ -1659,7 +1660,7 @@ class Qwen4ExpResidentServingRunner(
             row.next_result = results[row.request_id]
 
     def _stream_text_delta(self, row, visible, *, final):
-        text = self.generator.tokenizer.decode(visible, skip_special=True)
+        text = decode_generated_text(self.generator.tokenizer, visible)
         if not final:
             # Byte-fallback tokens may end inside a UTF-8 codepoint. Do not
             # publish a replacement character that the next token will repair.
@@ -1733,7 +1734,7 @@ class Qwen4ExpResidentServingRunner(
             telemetry = self._ar_batch_telemetry(row)
         telemetry = self._with_prefix_telemetry(row, telemetry)
         self._outputs[row.request_id] = GenerationOutput(
-            text=self.generator.tokenizer.decode(visible, skip_special=True),
+            text=decode_generated_text(self.generator.tokenizer, visible),
             generated_token_ids=tuple(row.generated_ids),
             token_logprobs=tuple(row.token_logprobs[:len(visible)]),
             finish_details=finish,

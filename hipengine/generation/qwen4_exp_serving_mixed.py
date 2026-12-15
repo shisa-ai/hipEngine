@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 import time
 
+from hipengine.chat.qwen4_exp import decode_generated_text
 from hipengine.generation.qwen4_exp_mtp_stages import prepare_proposal, consume_proposal_rows
 from hipengine.generation.registry import DecodeState, GenerationTelemetry
 from hipengine.kvcache import ClaimLifetime, ResourceClaimSet
@@ -425,7 +426,7 @@ class Qwen4ExpServingMixed:
                 if finish is not None:
                     from hipengine.generation.registry import GenerationOutput
                     row.mtp_output = GenerationOutput(
-                        text=self.generator.tokenizer.decode(row.generated_ids, skip_special=True),
+                        text=decode_generated_text(self.generator.tokenizer, row.generated_ids),
                         generated_token_ids=tuple(row.generated_ids), finish_details=finish,
                         token_logprobs=tuple(row.token_logprobs), telemetry=self._mixed_telemetry(row),
                     )
