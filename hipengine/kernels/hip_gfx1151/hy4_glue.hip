@@ -973,11 +973,11 @@ __global__ void hy4_f32_gemv_kernel(const float* __restrict__ x, const float* __
   const int lane = tid & (HY4_WAVE - 1);
   const int warp = tid >> 5;
   const int column = blockIdx.x * (blockDim.x >> 5) + warp;
-  if (column >= n) return;
+  // Tail waves still own part of the cooperative load and must reach every barrier.
   float acc[HY4_ROWS_MAX];
 #pragma unroll
   for (int t = 0; t < HY4_ROWS_MAX; ++t) acc[t] = 0.f;
-  const float* row = w + (int64_t)column * k;
+  const float* row = w + (int64_t)min(column, n - 1) * k;
   if (STAGED) {
     const int total = rows * k;
     for (int i = tid; i < total; i += blockDim.x) tile[i] = x[i];
@@ -1031,7 +1031,7 @@ __global__ void hy4_f32_gemv_kernel(const float* __restrict__ x, const float* __
   for (int t = 0; t < HY4_ROWS_MAX; ++t) {
     if (t < rows) {
       const float value = warp_sum(acc[t]);
-      if (lane == 0) out[(int64_t)t * n + column] = value;
+      if (lane == 0 && column < n) out[(int64_t)t * n + column] = value;
     }
   }
 }

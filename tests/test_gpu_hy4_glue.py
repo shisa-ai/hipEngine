@@ -578,17 +578,17 @@ def test_fused_hc_gate_first_block_has_no_residual():
 
 # ------------------------------------------------------------- FP32 router GEMV
 
-@pytest.mark.parametrize("rows", [1, 5, 32])
-def test_f32_gemv_matches_einsum(rows):
+@pytest.mark.parametrize("rows,n", [(1, 16), (1, 511), (1, 512), (2, 511), (2, 512), (5, 509), (5, 512), (32, 512)])
+def test_f32_gemv_matches_einsum(rows, n):
     from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_f32_gemv
     from hipengine.core.hip import get_hip_runtime
 
     runtime = get_hip_runtime()
     rng = _rng()
-    k, n = 3072, 512
+    k = 3072
     x = rng.standard_normal((rows, k), dtype=np.float32)
     w = (rng.standard_normal((n, k)) * .02).astype(np.float32)
-    expected = np.einsum("ij,tj->ti", w, x)
+    expected = np.einsum("ij,tj->ti", w, x, dtype=np.float64)
     x_ptr, w_ptr, out_ptr = (_upload(a, runtime)[0] for a in (x, w, np.full((rows, n), np.nan, np.float32)))
     hy4_f32_gemv(x_ptr, w_ptr, out_ptr, rows, k, n, runtime=runtime)
     np.testing.assert_allclose(_download(out_ptr, (rows, n), np.float32, runtime), expected, rtol=2e-5, atol=2e-5)
