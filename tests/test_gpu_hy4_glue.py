@@ -503,9 +503,9 @@ def test_copy_rows_and_gate_mul_match_reference():
 
 # ------------------------------------------- fused residual + hyper-connection gate
 
-@pytest.mark.parametrize("tokens", [1, 32])
+@pytest.mark.parametrize("tokens,alias", [(1, False), (1, True), (2, True), (32, False)])
 @pytest.mark.parametrize("mode", [0, 1])
-def test_fused_hc_gate_matches_residual_then_mix(tokens, mode):
+def test_fused_hc_gate_matches_residual_then_mix(tokens, alias, mode):
     from hipengine.kernels.cpu_reference.hy4 import rms, sigmoid
     from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_hc_gate
     from hipengine.core.hip import get_hip_runtime
@@ -535,7 +535,7 @@ def test_fused_hc_gate_matches_residual_then_mix(tokens, mode):
     y = np.full((tokens, hidden), np.nan, np.float32)
     post = np.full((tokens, hc), np.nan, np.float32)
     y_ptr, _ = _upload(y, runtime)
-    post_ptr, _ = _upload(post, runtime)
+    post_ptr = ptrs[2] if alias else _upload(post, runtime)[0]
     x_ptr = ptrs[0]
     hy4_hc_gate(x_ptr, ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5], ptrs[6], ptrs[7], y_ptr, post_ptr,
                 tokens, hidden, hc, mode, 1e-5, 1e-6, 2., runtime=runtime)
@@ -545,8 +545,10 @@ def test_fused_hc_gate_matches_residual_then_mix(tokens, mode):
     if mode == 0:
         np.testing.assert_allclose(actual_post, expected_post, rtol=2e-5, atol=2e-6)
     else:
-        assert np.isnan(actual_post).all()  # the output gate publishes no post weights
-    _release(runtime, *ptrs, y_ptr, post_ptr)
+        np.testing.assert_array_equal(actual_post, post_prev if alias else post)
+    _release(runtime, *ptrs, y_ptr)
+    if not alias:
+        _release(runtime, post_ptr)
 
 
 def test_fused_hc_gate_first_block_has_no_residual():
