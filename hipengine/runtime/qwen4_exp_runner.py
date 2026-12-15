@@ -176,6 +176,7 @@ from hipengine.runtime.gguf_linear import (
     _batch_rowtile_width,
     _invalidate_wide_f16_pair,
     _wide_f16_consumer_key,
+    _wide_packed_key,
     dense_f16_gemm_session,
     dense_wide_tail_session,
     wide_f16_activation_pair,
@@ -251,7 +252,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_prefill import (
 from hipengine.kvcache import KVLiveSpans
 from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW_GGUF, Qwen4ExpResidentWeights
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
-from hipengine.loading.qwen4_exp_scratch import qwen4_exp_wide_f16_activation_nbytes
+from hipengine.loading.qwen4_exp_scratch import qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.moe_graph import MoeGraphCache
 
@@ -3881,11 +3882,18 @@ def _run_qwen4_exp_gr_norm_down(
                     workspace.ptr, rows, branches, hidden, eps,
                     stream=stream, runtime=runtime,
                 )
-            gguf_q8_0_dense_wide128x128_f16in_f32_f32_out(
-                workspace.ptr, down_weight.allocation("raw").tensor.ptr,
-                scratch.low_rank.ptr, rows, width, low_rank,
-                stream=stream, runtime=runtime,
-            )
+            down = gguf_q8_0_dense_wide128x128_f16in_f32_f32_out
+            pack_kwargs = {}
+            if workspace.pack_nbytes:
+                key = KernelKey(producer.backend, 'linear', down_weight.spec.quant_key,
+                                'dense_wide128x128_f16in_f32_f32_out')
+                reader = _wide_packed_key(key, rows, width, low_rank, pack_kwargs)
+                if reader != key:
+                    down = resolve(backend=reader.backend, layer=reader.layer,
+                                   quant=reader.quant, variant=reader.variant)
+            down(workspace.ptr, down_weight.allocation("raw").tensor.ptr,
+                 scratch.low_rank.ptr, rows, width, low_rank,
+                 stream=stream, runtime=runtime, **pack_kwargs)
             return bool(scale_ptr)
     if pending_write is not None:
         _qwen4_exp_gr_flush_write(
@@ -11347,7 +11355,10 @@ class Qwen4ExpGGUFResidentModelRunner:
             self._wide_f16_activation_buffer = buffer
         return self._wide_f16_pair_scopes(
             wide_f16_activation_session(
-                workspace_ptr=buffer.ptr, workspace_nbytes=buffer.nbytes),
+                workspace_ptr=buffer.ptr, workspace_nbytes=buffer.nbytes,
+                pack_nbytes=wide_q8_pack_nbytes(
+                    self.config, context_tokens=self.max_sequence_length,
+                    prefill_chunk_size=self._prefill_workspaces[0].prefill_chunk_size)),
             enabled=bool(self.dense_f16_pair_enabled),
         )
 

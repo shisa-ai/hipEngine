@@ -224,6 +224,43 @@ def test_dense_wide_matches_the_f16_reference(
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime not available")
+@pytest.mark.parametrize('tile', ['256', '128x128'])
+@pytest.mark.parametrize('rows', [257, 2048])
+def test_transient_q8_pack_matches_raw(tile, rows):
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    k, n = 512, 256
+    raw = make_q8_0_weight(n, k)
+    x = np.random.default_rng(48).normal(size=(rows, k)).astype(np.float16)
+    y = np.empty((rows, n), dtype=np.float32)
+    variant = f'dense_wide{tile}_f16in_f32_f32_out'
+    packed = dw._WRAPPERS[variant + '_packed']
+    buffers = []
+    try:
+        for size in (x.nbytes, raw.nbytes, y.nbytes, raw.nbytes):
+            buffers.append(malloc(size))
+        dx, dwgt, dy, scratch = buffers
+        for dev, host in ((dx, x), (dwgt, raw)):
+            copy_host_to_device(dev, host_array_ptr(host), runtime=runtime)
+        args = dx.ptr, dwgt.ptr, dy.ptr, rows, k, n
+        dw._WRAPPERS[variant](*args, runtime=runtime)
+        copy_device_to_host(host_array_ptr(y), dy, runtime=runtime)
+        expected = y.copy()
+        with pytest.raises(ValueError, match='scratch'):
+            packed(*args, scratch_ptr=scratch.ptr, scratch_nbytes=raw.nbytes - 1)
+        runtime.memset(dy.ptr, 255, dy.nbytes)
+        packed(*args, scratch_ptr=scratch.ptr, scratch_nbytes=raw.nbytes, runtime=runtime)
+        copy_device_to_host(host_array_ptr(y), dy, runtime=runtime)
+        np.testing.assert_array_equal(y.view(np.uint32), expected.view(np.uint32))
+        ref = _f16_reference(x, _dequantize_weight(raw, k))
+        assert np.max(np.abs(y - ref)) <= 1e-3 * np.max(np.abs(ref))
+    finally:
+        for buffer in reversed(buffers):
+            free(buffer)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime not available")
 def test_dense_wide_rejects_a_shape_the_kernel_cannot_stage() -> None:
     """A K that is not a whole number of 64-element tiles must not launch."""
 

@@ -740,8 +740,11 @@ class WideF16ActivationWorkspace:
 
     ptr: int
     nbytes: int
+    pack_nbytes: int = 0
 
     def __post_init__(self) -> None:
+        if self.pack_nbytes < 0 or (self.pack_nbytes and (self.ptr + self.nbytes) % 16):
+            raise ValueError('invalid wide Q8 packing workspace')
         if int(self.ptr) <= 0 or int(self.nbytes) <= 0:
             raise ValueError("wide F16 activation workspace must be non-empty")
 
@@ -914,8 +917,9 @@ def wide_f16_activation_session(
     *,
     workspace_ptr: int = 0,
     workspace_nbytes: int = 0,
+    pack_nbytes: int = 0,
 ) -> Iterator[None]:
-    """Bind a bounded device workspace for the wide route's activation hoist."""
+    """Reserve the optional packing tail outside the activation and mirror span."""
 
     pair = _wide_f16_activation_pair.get()
     if pair is not None and not _owns_wide_f16_pair(pair):
@@ -924,7 +928,8 @@ def wide_f16_activation_session(
     if enabled and (int(workspace_ptr) or int(workspace_nbytes)):
         workspace = WideF16ActivationWorkspace(
             ptr=int(workspace_ptr),
-            nbytes=int(workspace_nbytes),
+            nbytes=int(workspace_nbytes) - int(pack_nbytes),
+            pack_nbytes=int(pack_nbytes),
         )
     _invalidate_wide_f16_pair()
     token = _wide_f16_activation_workspace.set(workspace)
@@ -1038,6 +1043,23 @@ def _wide_f16_activation_stage_ptr(count: int) -> int:
     return int(workspace.ptr)
 
 
+def _wide_packed_key(key, rows, k, n, kwargs):
+    """Keep short prompts and unsupported tiles on the raw-weight sibling."""
+    workspace = wide_f16_activation_workspace()
+    if (workspace is None or not workspace.pack_nbytes or not 2048 <= rows <= 4096
+            or k % 128 or n % 128 or k * n // 32 * 34 > workspace.pack_nbytes
+            or kwargs.get('library') is not None):
+        return key
+    variant = ('dense_wide128x128_f16in_f32_f32_out'
+               if key.variant == _DENSE_WIDE_LONG_K_VARIANT else key.variant)
+    packed = KernelKey(key.backend, key.layer, key.quant, variant + '_packed')
+    if not is_registered(packed):
+        return key
+    kwargs.update(scratch_ptr=workspace.ptr + workspace.nbytes,
+                  scratch_nbytes=workspace.pack_nbytes)
+    return packed
+
+
 def _launch_dense_wide_f16_staged(
     fn,
     weight: GGUFDeviceWeight,
@@ -1089,12 +1111,6 @@ def _launch_dense_wide_f16_staged(
     key = _dense_wide_f16_long_k_key(
         key, rows=rows, in_features=in_features, out_features=out_features,
     )
-    sibling = resolve(
-        backend=key.backend,
-        layer=key.layer,
-        quant=key.quant,
-        variant=key.variant,
-    )
     stage_kwargs = dict(kwargs)
     library = stage_kwargs.get("library")
     if libraries is not None:
@@ -1105,6 +1121,11 @@ def _launch_dense_wide_f16_staged(
         f32_to_f16,
     )
 
+    # Pair ownership compares the activation key. Packing changes only the
+    # weight reader and cannot overwrite a staged or mirrored activation.
+    reader = _wide_packed_key(key, rows, in_features, out_features, stage_kwargs)
+    sibling = resolve(backend=reader.backend, layer=reader.layer,
+                      quant=reader.quant, variant=reader.variant)
     mirror_ptr = lookup_f16_mirror(x_ptr, count)
     if mirror_ptr:
         # A producer already wrote half(x) for this exact buffer; read it in

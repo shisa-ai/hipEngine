@@ -113,6 +113,41 @@ def _staged_launch(monkeypatch, *, variant=SOURCE, rows=ROWS, in_features=K, lib
     return swapped, converter_calls, sibling_calls
 
 
+@pytest.mark.parametrize('rows,enabled', [(512, False), (2047, False), (2048, True), (4096, True)])
+def test_transient_pack_requires_long_rows_and_disjoint_capacity(monkeypatch, rows, enabled):
+    from hipengine.runtime import gguf_linear as linear
+
+    key = KernelKey(BACKEND, LAYER, QUANT, TARGET)
+    monkeypatch.setattr(linear, 'is_registered', lambda key: True)
+    size = 2048 * 8192 // 32 * 34
+    ptr = 0x10000000
+    for capacity in (0, size - 16, size):
+        with wide_f16_activation_session(workspace_ptr=ptr, workspace_nbytes=2**26,
+                                         pack_nbytes=capacity):
+            workspace = wide_f16_activation_workspace()
+            assert workspace.nbytes == 2**26 - capacity
+            args = {}
+            actual = linear._wide_packed_key(key, rows, 2048, 8192, args)
+            if enabled and capacity == size:
+                assert actual.variant == TARGET + '_packed'
+                assert args == dict(scratch_ptr=ptr + workspace.nbytes, scratch_nbytes=size)
+            else:
+                assert actual == key and not args
+        assert wide_f16_activation_workspace() is None
+
+
+def test_packed_long_k_uses_aligned_128_tile(monkeypatch):
+    from hipengine.runtime import gguf_linear as linear
+
+    key = KernelKey(BACKEND, LAYER, QUANT, linear._DENSE_WIDE_LONG_K_VARIANT)
+    monkeypatch.setattr(linear, 'is_registered', lambda key: True)
+    with wide_f16_activation_session(workspace_ptr=0x10000000, workspace_nbytes=2**26,
+                                     pack_nbytes=17 << 20):
+        chosen = linear._wide_packed_key(key, 4096, 4096, 2048, {})
+        assert chosen.variant == 'dense_wide128x128_f16in_f32_f32_out_packed'
+        assert linear._wide_packed_key(key, 4096, 4096, 2048, {'library': object()}) == key
+
+
 def test_variant_suffix_maps_to_the_registered_sibling():
     assert _wide_f16_activation_target_variant(SOURCE) == TARGET
     assert (

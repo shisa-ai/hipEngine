@@ -6,8 +6,15 @@ Optional MMQ, graph, verification and transaction resources are not included.
 """
 
 
+def wide_q8_pack_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):
+    """One transient 128-column tiled weight, shared by all prefill layers."""
+    if min(context_tokens, prefill_chunk_size) < 2048 or config.hidden_size != 2048:
+        return 0
+    return 8192 * 2048 // 32 * 34
+
+
 def qwen4_exp_wide_f16_activation_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):
-    """Bound the optional per-runner cast owner for dense projection inputs."""
+    """Bound the cast owner and its disjoint temporary weight storage."""
     rows = min(int(context_tokens), int(prefill_chunk_size))
     if rows <= 0:
         raise ValueError("wide F16 activation capacity must be positive")
@@ -19,7 +26,8 @@ def qwen4_exp_wide_f16_activation_nbytes(config, *, context_tokens: int, prefill
         config.attention_head_count * config.attention_key_length,
         config.expert_feed_forward_length,
     )
-    return 2 * rows * width
+    return 2 * rows * width + wide_q8_pack_nbytes(
+        config, context_tokens=context_tokens, prefill_chunk_size=prefill_chunk_size)
 
 
 def qwen4_exp_qsa_wmma_nbytes(config, *, context_tokens: int, prefill_chunk_size: int):
