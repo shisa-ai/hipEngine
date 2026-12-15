@@ -144,14 +144,16 @@ extern "C" __global__ void hy4_rms_residual_f32(float* __restrict__ x, const flo
 extern "C" __global__ void hy4_build_query_f32(const float* __restrict__ nope, const float* __restrict__ q,
                                                const float* __restrict__ cos, const float* __restrict__ sin,
                                                float* __restrict__ query, int heads, int qk, int rope, int nope_width,
-                                               int pos0) {
+                                               int pos0, const float* kv, float* key) {
   const int64_t row = blockIdx.x;
-  const int t = row / heads;
+  // A singleton decode can append one independent block for the cache row.
+  const bool write_key = kv && row == heads;
+  const int t = write_key ? 0 : row / heads;
   const int pairs = rope / 2;
-  const float* tail = q + row * qk + (qk - rope);
-  float* target = query + row * (nope_width + rope);
+  const float* tail = write_key ? kv + nope_width : q + row * qk + (qk - rope);
+  float* target = write_key ? key : query + row * (nope_width + rope);
   if (threadIdx.x < nope_width) {
-    target[threadIdx.x] = nope[row * nope_width + threadIdx.x];
+    target[threadIdx.x] = write_key ? kv[threadIdx.x] : nope[row * nope_width + threadIdx.x];
   }
   const int p = threadIdx.x - nope_width;
   if (p >= 0 && p < pairs) {
@@ -697,7 +699,19 @@ extern "C" int hipengine_hy4_build_query_f32(const float* nope, const float* q, 
   // Lanes [0, nope_width) copy the projected part; the next rope / 2 lanes rotate one pair each.
   const int threads = ((nope_width + rope / 2) + HY4_WAVE - 1) / HY4_WAVE * HY4_WAVE;
   HY4_LAUNCH_1D(hy4_build_query_f32, tokens * heads, threads, nope, q, cos, sin, query, heads, qk, rope,
-                nope_width, pos0);
+                nope_width, pos0, nullptr, nullptr);
+}
+
+extern "C" int hipengine_hy4_decode_query_key_f32(const float* nope, const float* q, const float* kv,
+                                                  const float* cos, const float* sin, float* query, float* keys,
+                                                  int heads, int qk, int rope, int rank, int pos, int ring,
+                                                  hipStream_t stream) {
+  if (!kv || !keys || heads <= 0 || rope <= 0 || rope > qk || rope % 2 || rank <= 0 || pos < 0 || ring < 0
+      || rank + rope / 2 > 1024) return static_cast<int>(hipErrorInvalidValue);
+  float* key = keys + (int64_t)(ring ? pos % ring : pos) * (rank + rope);
+  const int threads = (rank + rope / 2 + HY4_WAVE - 1) / HY4_WAVE * HY4_WAVE;
+  HY4_LAUNCH_1D(hy4_build_query_f32, heads + 1, threads, nope, q, cos, sin, query, heads, qk, rope,
+                rank, pos, kv, key);
 }
 
 extern "C" int hipengine_hy4_write_keys_f32(const float* latent, int64_t ls, const float* kr, int64_t ks,

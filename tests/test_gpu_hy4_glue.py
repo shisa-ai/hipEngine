@@ -150,6 +150,22 @@ def test_build_query_and_write_keys_match_reference():
         row[:kv_rank] = kv[t, :kv_rank]
         row[kv_rank:] = rope(kv[t, kv_rank:], pos, base)
     np.testing.assert_array_equal(actual_keys.view("u4"), expected_keys.view("u4"))
+    from hipengine.kernels.hip_gfx1151.hy4_glue import hy4_decode_query_key
+
+    for ring in (0, cache_rows):
+        cache = np.zeros((pos0 + tokens, head_dim), np.float32)
+        cache_ptr, _ = _upload(cache, runtime)
+        fused_ptr, _ = _upload(query, runtime)
+        for t, pos in enumerate(positions):
+            hy4_decode_query_key(nope_ptr + t * nope.strides[0], q_ptr + t * q.strides[0],
+                                 kv_ptr + t * kv.strides[0], cos_ptr, sin_ptr, fused_ptr + t * query.strides[0],
+                                 cache_ptr, heads, qk, rope_width, kv_rank, int(pos), ring, runtime=runtime)
+            cache[pos % ring if ring else pos] = actual_keys[pos % cache_rows]
+        np.testing.assert_array_equal(_download(fused_ptr, query.shape, np.float32, runtime).view('u4'),
+                                      actual_query.view('u4'))
+        np.testing.assert_array_equal(_download(cache_ptr, cache.shape, np.float32, runtime).view('u4'),
+                                      cache.view('u4'))
+        _release(runtime, fused_ptr, cache_ptr)
     _release(runtime, cos_ptr, sin_ptr, nope_ptr, q_ptr, query_ptr, kv_ptr, keys_ptr)
 
 

@@ -85,6 +85,13 @@ def hy4_build_query(nope, q, cos, sin, query, tokens, heads, qk, rope, nope_widt
             (nope, q, cos, sin, query, tokens, heads, qk, rope, nope_width, pos0), runtime)
 
 
+def hy4_decode_query_key(nope, q, kv, cos, sin, query, keys, heads, qk, rope, rank, pos, ring, *,
+                         library=None, runtime=None):
+    """Build one token's queries and write its contiguous [rank, rope] key row."""
+    _launch(_fn(library, 'hipengine_hy4_decode_query_key_f32', (_V,) * 7 + (_I,) * 6),
+            (nope, q, kv, cos, sin, query, keys, heads, qk, rope, rank, pos, ring), runtime)
+
+
 def hy4_write_keys(latent, latent_stride, kr, kr_stride, keys, head_dim, ring_rows, kv_rank, rope, pos0, cos, sin,
                    tokens, *, stream=0, library=None, runtime=None):
     """Store key rows `pos` (or `pos % ring_rows`): latent prefix, rotated `kr` tail."""

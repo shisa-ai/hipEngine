@@ -21,6 +21,7 @@ from hipengine.kernels.hip_gfx1151.hy4_glue import (
     FP32_EPS,
     hy4_add,
     hy4_build_query,
+    hy4_decode_query_key,
     hy4_copy_rows,
     hy4_embed_q8_0,
     hy4_decode_attention,
@@ -619,16 +620,19 @@ class Hy4DeviceSession:
         self._heads(f"blk.{i}.attn_k_b.weight", buf["q_nope_in"], buf["q_nope"], count, heads, nope, c.kv_rank)
         hy4_rms_rows(buf["kv"], self._rank, self._c(i, "attn_kv_a_norm.weight"), buf["kv"], self._rank, count,
                      c.kv_rank, c.eps, runtime=self.runtime)
-        hy4_write_keys(buf["kv"], self._rank, buf["kv"] + c.kv_rank * 4, self._rank, self._keys[i], self._rank,
-                       self._key_rows[i] if sliding else 0, c.kv_rank, c.rope, pos0, cos, sin, count,
-                       runtime=self.runtime)
-        hy4_build_query(buf["q_nope"], buf["q"], cos, sin, buf["query"], count, heads, c.qk, c.rope, c.kv_rank,
-                        pos0, runtime=self.runtime)
+        ring_rows = self._key_rows[i] if sliding else 0
+        if count == 1 and self.position >= self._prompt_length:
+            hy4_decode_query_key(buf["q_nope"], buf["q"], buf["kv"], cos, sin, buf["query"], self._keys[i],
+                                 heads, c.qk, c.rope, c.kv_rank, pos0, ring_rows, runtime=self.runtime)
+        else:
+            hy4_write_keys(buf["kv"], self._rank, buf["kv"] + c.kv_rank * 4, self._rank, self._keys[i], self._rank,
+                           ring_rows, c.kv_rank, c.rope, pos0, cos, sin, count, runtime=self.runtime)
+            hy4_build_query(buf["q_nope"], buf["q"], cos, sin, buf["query"], count, heads, c.qk, c.rope, c.kv_rank,
+                            pos0, runtime=self.runtime)
         active = self._indexer(i, count, pos0, cos, sin) if c.indexed[i] else None
         pos_last = pos0 + count - 1
         seq = min(pos_last + 1, self._key_rows[i]) if sliding else pos_last + 1
         window = c.window if sliding else 0
-        ring_rows = self._key_rows[i] if sliding else 0
         scale = float(np.float32(1 / np.sqrt(c.qk)))
         if count == 1 and (active or seq <= 2048):
             keys = self._keys[i]
