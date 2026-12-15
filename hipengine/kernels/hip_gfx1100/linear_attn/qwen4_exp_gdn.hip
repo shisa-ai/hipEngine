@@ -209,19 +209,24 @@ __global__ void qwen4_exp_gdn_prefill_sigmoid_gate_f32_kernel(
   }
 }
 
+__device__ __forceinline__ void exact_norm128_wave_reduce(int t, const float* values, float* result) {
+  float sum = (values[t] + values[t+64]) + (values[t+32] + values[t+96]);
+  for (int stride = 16; stride > 0; stride >>= 1)
+    sum += __shfl_down(sum, stride, 32);
+  if (t == 0) *result = sum;
+}
+
+__device__ __forceinline__ void exact_norm128_wave_reduce(int t, float* values) {
+  exact_norm128_wave_reduce(t, values, values);
+}
+
 __device__ inline void exact_norm128_wave_tail(float* values) {
-  if (threadIdx.x < 32) {
-    const int t = threadIdx.x;
-    float sum = (values[t] + values[t+64]) + (values[t+32] + values[t+96]);
-    for (int stride = 16; stride > 0; stride >>= 1)
-      sum += __shfl_down(sum, stride, 32);
-    if (t == 0) values[0] = sum;
-  }
+  if (threadIdx.x < 32) exact_norm128_wave_reduce(threadIdx.x, values);
   __syncthreads();
 }
 
 template <bool REGISTER_STATE = false, bool WAVE_NORM = false,
-          bool NARROW_INDEX = false>
+          bool NARROW_INDEX = false, bool PRESCALE = false>
 __global__ void __launch_bounds__(REGISTER_STATE ? 128 : 1024)
 qwen4_exp_gdn_prefill_f32_kernel(
     const float* __restrict__ conv,
@@ -285,7 +290,12 @@ qwen4_exp_gdn_prefill_f32_kernel(
     reductions[threadIdx.x] = q_sumsq;
     norm_reductions[threadIdx.x] = k_sumsq;
     __syncthreads();
-    if constexpr (WAVE_NORM) {
+    if constexpr (PRESCALE) {
+      // Each wave reduces a disjoint array; publish both with one barrier.
+      const int t = threadIdx.x;
+      if (t < 64) exact_norm128_wave_reduce(t & 31, t < 32 ? reductions : norm_reductions);
+      __syncthreads();
+    } else if constexpr (WAVE_NORM) {
       exact_norm128_wave_tail(reductions);
       exact_norm128_wave_tail(norm_reductions);
     } else {
@@ -300,6 +310,13 @@ qwen4_exp_gdn_prefill_f32_kernel(
     const float q_scale = rsqrtf(reductions[0] + 1.0e-6f)
         * rsqrtf(static_cast<float>(head_k_dim));
     const float k_scale = rsqrtf(norm_reductions[0] + 1.0e-6f);
+    if constexpr (PRESCALE) {
+      static_assert(REGISTER_STATE && WAVE_NORM);
+      // Round each FP32 product once before reusing it across value columns.
+      query[value_index] *= q_scale;
+      key[value_index] *= k_scale;
+      __syncthreads();
+    }
     const float beta = sigmoid_f32(beta_logits[token * num_v_heads + v_head]);
     const float decay = expf(
         a[v_head] * softplus_f32(alpha[token * num_v_heads + v_head] + dt_bias[v_head]));
@@ -309,15 +326,15 @@ qwen4_exp_gdn_prefill_f32_kernel(
       if constexpr (REGISTER_STATE) {
 #pragma unroll
         for (int column = 0; column < 128; ++column)
-          memory += key[column] * k_scale * saved_state[column] * decay;
+          memory += (PRESCALE ? key[column] : key[column] * k_scale) * saved_state[column] * decay;
         const float delta = (conv_row[v_offset + value_index] - memory) * beta;
 #pragma unroll
         for (int column = 0; column < 128; ++column) {
-          float next = saved_state[column] * decay + key[column] * k_scale * delta;
+          float next = saved_state[column] * decay + (PRESCALE ? key[column] : key[column] * k_scale) * delta;
           // Preserve the parent's FP32 state-store boundary before Q accumulation.
           asm volatile("" : "+v"(next));
           saved_state[column] = next;
-          core_value += query[column] * q_scale * next;
+          core_value += (PRESCALE ? query[column] : query[column] * q_scale) * next;
         }
       } else {
         for (index_t column = 0; column < head_k_dim; ++column) {
@@ -333,13 +350,19 @@ qwen4_exp_gdn_prefill_f32_kernel(
           core_value += query[column] * q_scale * next;
         }
       }
-      core[value_index] = core_value;
+      if constexpr (!PRESCALE) core[value_index] = core_value;
       norm_reductions[threadIdx.x] = core_value * core_value;
     } else {
       norm_reductions[threadIdx.x] = 0.0f;
     }
     __syncthreads();
-    if constexpr (WAVE_NORM) {
+    if constexpr (PRESCALE) {
+      // The next token can write Q/K norm inputs before the slower waves
+      // finish this epilogue. Publish the RMS sum in the unused core slot,
+      // which is not touched again until after the next token's barriers.
+      if (threadIdx.x < 32) exact_norm128_wave_reduce(threadIdx.x, norm_reductions, core);
+      __syncthreads();
+    } else if constexpr (WAVE_NORM) {
       exact_norm128_wave_tail(norm_reductions);
     } else {
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -352,12 +375,12 @@ qwen4_exp_gdn_prefill_f32_kernel(
     if (value_index < head_v_dim) {
       const index_t index = v_head * head_v_dim + value_index;
       const float inv_rms = rsqrtf(
-          norm_reductions[0] / static_cast<float>(head_v_dim) + 1.0e-6f);
-      output[token * core_width + index] = core[value_index] * inv_rms
+          (PRESCALE ? core[0] : norm_reductions[0]) / static_cast<float>(head_v_dim) + 1.0e-6f);
+      output[token * core_width + index] = (PRESCALE ? core_value : core[value_index]) * inv_rms
           * norm_weight[value_index]
           * sigmoid_f32(output_gate[token * core_width + index]);
     }
-    __syncthreads();
+    if constexpr (!PRESCALE) __syncthreads();
   }
   if constexpr (REGISTER_STATE) {
 #pragma unroll
@@ -1678,7 +1701,7 @@ extern "C" int hipengine_qwen4_exp_gdn_prefill_f32(
 }
 
 
-template <bool WAVE_NORM, bool NARROW_INDEX = false>
+template <bool WAVE_NORM, bool NARROW_INDEX = false, bool PRESCALE = false>
 int launch_register_gdn(
     const void* conv, const void* output_gate, const void* alpha,
     const void* beta_logits, const void* dt_bias, const void* a,
@@ -1699,7 +1722,11 @@ int launch_register_gdn(
     if (tokens > INT32_MAX / qkv_width)
       return static_cast<int>(hipErrorInvalidValue);
   }
-  hipLaunchKernelGGL((qwen4_exp_gdn_prefill_f32_kernel<true, WAVE_NORM, NARROW_INDEX>),
+  if constexpr (PRESCALE) {
+    if (tokens < 2 || tokens > 4096 || num_k_heads != 16 || num_v_heads != 32)
+      return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL((qwen4_exp_gdn_prefill_f32_kernel<true, WAVE_NORM, NARROW_INDEX, PRESCALE>),
       dim3(static_cast<uint32_t>(num_v_heads)), dim3(128), 640 * sizeof(float), stream,
       static_cast<const float*>(conv), static_cast<const float*>(output_gate),
       static_cast<const float*>(alpha), static_cast<const float*>(beta_logits),
@@ -1724,6 +1751,13 @@ extern "C" int hipengine_qwen4_exp_gdn_wave_norm_narrow_prefill_f32(
     int64_t t, int64_t hk, int64_t hv, int64_t dk, int64_t dv, hipStream_t s) {
   return launch_register_gdn<true, true>(c, gate, alpha, beta, dt, a, norm,
                                          state, out, t, hk, hv, dk, dv, s);
+}
+extern "C" int hipengine_qwen4_exp_gdn_prescale_prefill_f32(
+    const void* c, const void* gate, const void* alpha, const void* beta,
+    const void* dt, const void* a, const void* norm, void* state, void* out,
+    int64_t t, int64_t hk, int64_t hv, int64_t dk, int64_t dv, hipStream_t s) {
+  return launch_register_gdn<true, true, true>(c, gate, alpha, beta, dt, a, norm,
+                                              state, out, t, hk, hv, dk, dv, s);
 }
 #undef REGISTER_GDN_ENTRY
 

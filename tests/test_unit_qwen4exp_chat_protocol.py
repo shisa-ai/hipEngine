@@ -9,6 +9,32 @@ TOOLS = [{"type":"function","function":{"name":"lookup","parameters":{
     "enabled":{"type":"boolean"},"options":{"type":"object"}},"required":["key"]}}}]
 
 
+def test_resident_stream_keeps_chat_delimiters_but_not_other_control_tokens():
+    from hipengine.chat.qwen4_exp import Qwen4ExpToolParser
+    from hipengine.generation.qwen4_exp_gguf import Qwen4ExpResidentServingRunner
+    from hipengine.tokenization.gguf import Qwen4ExpGGUFTokenizer
+
+    body = '<function=lookup><parameter=key>A</parameter></function>'
+    tokenizer = Qwen4ExpGGUFTokenizer(
+        tokens=('note', body, '<think>', '</think>', '<tool_call>', '</tool_call>',
+                '<|vision_pad|>', '<|im_end|>'),
+        merges=(), token_types=(1, 1, 3, 3, 3, 3, 3, 3), eos_token_id=7,
+    )
+    owner = SimpleNamespace(generator=SimpleNamespace(tokenizer=tokenizer))
+    row = SimpleNamespace(emitted_text='')
+    ids = (2, 0, 3, 4, 1, 5, 6, 7)
+    text = ''.join(
+        Qwen4ExpResidentServingRunner._stream_text_delta(
+            owner, row, ids[:end], final=end == len(ids))
+        for end in range(1, len(ids) + 1)
+    )
+    assert text == f'<think>note</think><tool_call>{body}</tool_call>'
+    assert tokenizer.decode(ids, skip_special=True) == 'note' + body
+    parsed = Qwen4ExpToolParser().parse(text, tools=TOOLS)
+    assert parsed.content == '<think>note</think>'
+    assert json.loads(parsed.tool_calls[0].arguments) == {'key': 'A'}
+
+
 def test_embedded_template_tools_and_multiturn():
     from hipengine.chat.qwen4_exp import render_qwen4_exp_chat
     messages = [{"role":"system","content":"Be precise."},{"role":"user","content":"Find A"},

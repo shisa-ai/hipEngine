@@ -171,7 +171,8 @@ def test_step_keys_each_capture_on_the_expert_down_policy(monkeypatch):
         assert key[1] == width
         assert key[2:3 + len(POLICY_FIELDS)] == _capture_decisions(policy)
         assert key[3 + len(POLICY_FIELDS):] == (
-            (frozenset(), getattr(runner, "router_producer_variant", None),
+            (frozenset(), runner.selected_down_decode_pack8,
+             getattr(runner, "router_producer_variant", None),
              getattr(runner, "q8_down_variant", None),
              resolve_q8_selected_down(runner), resolve_q4_iu8_prefill(runner),
              resolve_q4_iu8_layers(runner),
@@ -234,7 +235,7 @@ def test_an_unbound_runner_forwards_every_parent():
     # or dropping to the output1 base.
     runner = object.__new__(Qwen4ExpGGUFBatchRunner)
     assert runner._expert_down_policy() == _capture_decisions(tuple(
-        UNBOUND_DEFAULTS[field] for field in POLICY_FIELDS)) + (frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
+        UNBOUND_DEFAULTS[field] for field in POLICY_FIELDS)) + (frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
     assert runner._expert_down_policy()[POLICY_FIELDS.index(CHAIN_GATE_FIELD)]
 
 
@@ -256,12 +257,12 @@ def test_the_policy_tuple_is_boolean_normalized():
     assert runner._expert_down_policy() == (
         True, False, True, False, False, True, False, True, True, False, False,
         resolve_expert_grid_policy(None), False, False,
-        False, True, False, False, frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
+        False, True, False, False, frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
     # The tuple is the capture key's tail, so its length is the contract a
     # reader of a recorded segment relies on.
     assert runner._expert_down_policy() == _capture_decisions(tuple(
         bool(getattr(runner, field)) for field in POLICY_FIELDS)) + (
-            frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
+            frozenset(), frozenset(), None, None, False, False, '35-47', 3, 4.0, False, False, False, 16.0, 16.0)
 
 
 # --- target/draft sharing: one publication, every owner reads it -------------

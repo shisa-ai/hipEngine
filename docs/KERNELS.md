@@ -194,7 +194,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 
 | Source | Purpose |
 | --- | --- |
-| `linear/dense_gemv.hip` | Dense matrix-vector projections and paired/residual variants. |
+| `linear/dense_gemv.hip` | Dense matrix-vector projections and paired/residual variants. On gfx1151, `dense_gemv / bf16 / k2048_rowtile8_col2_f32_hidden_f32_out` reuses weights across eight prompt rows and FP32 activations across two output columns. It loads eight BF16 weights at a time when aligned to 16 bytes and uses scalar loads otherwise. Both cases preserve the logical 256-thread reduction. The fallback is `k2048_rowtile8_f32_hidden_f32_out` when the two-column variant is unavailable. |
 | `linear/lm_head.hip` | Vocabulary projection, argmax, and top-k reductions. |
 | `quant/paro_awq_gemv.hip` | PARO packed 4-bit projections and selected-expert variants. |
 | `quant/paro_marlin_k.hip` | PARO decode projection using the Marlin-K layout. |
@@ -227,9 +227,11 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 
 | Source | Purpose |
 | --- | --- |
-| `quant/gguf_k_gemv.hip` | Raw Q5_K, Q6_K, and Q8_0 projections, including FP32 selected Q8_0 slices and their eight-column tile. |
+| `quant/gguf_k_gemv.hip` | Raw Q5_K, Q6_K, and Q8_0 projections, including `linear / selected_grouped_row4_gemv_bf16_bf16_out` for grouped Q5_K/Q6_K expert rows, `linear / selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out` for four-column K512 expert down on gfx1151, with ordered DPP wave reductions (falls back to the four-column shuffle kernel, then to the one-column reuse kernel), `linear / selected_k512_block_t32_decode_bf16_bf16_out` for exact singleton Qwen4 Q5_K/Q6_K expert down on gfx1151 (K512/N2048, eight routes, 256 experts; falls back to `selected_pack8_gemv_bf16_bf16_out`), `linear / selected_k2048_block_t32_decode_bf16_bf16_out` for exact Q5_K singleton gate/up on gfx1151 (one wave per output, K2048/N512, eight routes, 256 experts; falls back to `selected_k2048_dpp_decode_bf16_bf16_out`), and `linear / vocab_pack8_gemv_f32_f32_out` for the exact single-row Q6_K vocabulary projection. |
+| `quant/gguf_k_gemv.hip` | On gfx1151, `linear / gguf_q6_k / selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out` uses four-row, eight-column tiles for grouped K512/N2048 expert down with 256 experts. The `selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out` variant assigns adjacent output columns to adjacent lanes for stores. For sorted rows it checks complete tiles once and loads each row's four BF16 values before accumulation; it checks the last partial tile separately. Mapped rows retain per-row checks. If the coalesced variant is unavailable, dispatch falls back to the original eight-column variant. Both keep the ordered FP32 reduction and BF16 output. |
+| `quant/gguf_k_gemv.hip` | On gfx1151, `linear / gguf_q5_k / selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out` alternates shared-memory buffers for sorted K512/N2048 expert-down prefill with 256 experts and at least 8,192 routed rows. It handles complete eight-row tiles with a single bounds check and uses adjacent lanes to store adjacent columns. It keeps the ordered FP32 reduction and falls back to `selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out`. |
 | `quant/gguf_q3_k_gemv.hip` | Raw Q3_K selected-expert projections. |
-| `quant/gguf_q4_k_gemv.hip` | Raw Q4_K projections, including FP32 selected slices, eight-column tiles, wave-per-column tiles with the same 128-lane reduction order, and paired, activation, and residual composites. |
+| `quant/gguf_q4_k_gemv.hip` | Raw Q4_K projections, including FP32 selected slices, eight-column tiles, wave-per-column tiles, and paired, activation, and residual composites. On gfx1151, `linear / selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out` uses one wave per output for singleton gate/up with eight selected routes, 256 experts, K2048 and N512. It keeps the logical-128 reduction and BF16 rounding of the two-wave fallback. |
 | `quant/gguf_q4_k_moe_ffn_fused.hip` | Fused Q4_K selected-expert feed-forward chain. |
 | `quant/gguf_q4_k_prefill.hip` | Matrix-tiled Q4_K/Q6_K prefill projections. |
 | `quant/gguf_q4_k_selected_prefill.hip` | Q4_K selected-expert prefill projections. |
@@ -261,8 +263,10 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | `quant/gguf_q4_k_q8_1_selected_prefill.hip` | Q8_1 activation packing and integer Q4_K/Q6_K projections. |
 | `quant/gguf_q4_k_qmicro_dp4a_grouped.hip` | Grouped qmicro Q4_K projections using packed integer dot products. |
 | `quant/gguf_q5_1_mmq_selected_prefill.hip` | Integer Q5_1 selected-expert prefill projections. |
-| `quant/gguf_q5_k_q8_1_selected_prefill.hip` | Integer Q5_K selected-expert prefill projections. |
+| `quant/gguf_q5_k_q8_1_selected_prefill.hip` | Integer Q5_K selected-expert gate/up prefill with sparse strict-order repair. On gfx1151, `selected_dual_wmma_iu8_risk_token_packed_bf16` shares activation packing across top-8 routed experts for K2048, two 512-column projections, and 256 experts. It borrows gate scratch and unpacks aligned weights by word, loading the fifth-bit plane once per block and reusing the low-nibble words across adjacent subblocks. Unaligned weights use byte loads; other shapes use the checked compact-row kernel. `selected_dual_sparse_exact_repair_k2048_dpp_bf16` specializes the same projection geometry for up to 32,768 compact rows. One physical wave reconstructs the original four logical wave sums for each correction; the generic repair remains available for other shapes. |
 | `quant/gguf_q8_0_mmq_prefill.hip` | Integer Q8_0 prefill projections and weight packing. |
+| `quant/gguf_k_gemv.hip` | Qwen4-35B gfx1151 dense Q8_0 prefill also registers `coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out` for K512 or K4096, N2048, and complete eight-row tiles in the range 512–4096. The K512 kernel schedules independent columns first on gfx1151. The `coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out` variant groups four row tiles per output-column tile for K2048/N8192 and complete eight-row tiles in 2048–4096 rows. The `coltile8_rowbatch8_dpp_block_stage4_f32_f32_out` variant stages aligned Q8 codes and FP32 scales directly from an eight-column GGUF tile and shares them across six eight-row groups for K2048, N4096 or N8192, and row counts from 1024 to 4096 divisible by 32. The last 48-row tile suppresses stores for padded rows. On gfx1151 it loads activations using scalar row bases and one byte offset per lane, with one memory wait for two consecutive K steps. It schedules arithmetic across pairs of independent rows. It uses the grouped or checked path for unaligned weights. All three variants preserve the checked parent's FP32 operation order. |
+| `quant/gguf_k_gemv.hip` | On gfx1151, `gr_decode / gguf_q8_0` uses `gr_down_k256_col2_dpp_decode` and `gr_up_mean_k256_dpp_decode` for singleton gated-residual reads with four 2,048-wide branches and rank 256. The down projection and inject logits share one launch. Both projections preserve the pack8 reduction order; other shapes use pack8. |
 | `quant/gguf_q8_0_dp4a_gemv.hip` | Q8_0 projections using packed integer dot products. |
 | `quant/gguf_q5_k_f32_rocblas_prefill.hip` | Expand quantized weights to FP32 for prefill consumers. |
 | `quant/gguf_q6_k_f16_rocblas_prefill.hip` | Dequantize bounded Q4/Q5/Q6 tiles to F16; T16 consumers accumulate in K16 WMMA order and publish BF16 directly. Raw-Q6 diagnostics retain rocBLAS. |
@@ -276,7 +280,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | --- | --- |
 | `fused/qwen4_exp_gr.hip` | Gated branch reads, writes, and mixing. |
 | `fused/qwen4_exp_ple.hip` | Positional-embedding gating, convolution, and addition. |
-| `linear_attn/qwen4_exp_gdn.hip` | Gated delta recurrence with sigmoid output gating. |
+| `linear_attn/qwen4_exp_gdn.hip` | Gated delta recurrence with sigmoid output gating; on gfx1151 the D128, 16-key/32-value-head prefill variant reuses normalized queries and keys, with the ordered narrow kernel as fallback. |
 | `attention/qwen4_exp_qsa.hip` | Sparse-attention rotary transforms, block pooling/scoring/selection, and attention. |
 | `attention/qwen4_exp_qsa_flash.hip` | Flash-style dense prefill attention. |
 | `quant/qwen4_exp_q5_1.hip` | Raw Q5_1 selected-expert projections; `selected_pack8_chunk8_gemv` is the pack8 production sibling (eight-input runs per thread, one wave per pack). |
@@ -284,7 +288,7 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 
 | Quant/layout family | Source / wrapper | Principal registry layers | Stable notes |
 | --- | --- | --- | --- |
-| Q4_K selected prefill | `quant/gguf_q4_k_selected_prefill.{hip,py}` | `moe_linear` (`gguf_q4_k`) | Raw selected-MoE compact/tile-map ABI, paired gate/up, three-plane iu8 risk collection and sparse strict-order repair. The checked-index `selected_dual_wmma_iu8_risk_narrow_prefill_bf16_bf16_out` sibling is diagnostic: int64 host/map ABI, signed-int32 device intermediates only after complete activation/output/weight/map/risk byte-range checks. Wide iu8 and strict grouped chains remain registered; no production selector changes. |
+| Q4_K selected prefill | `quant/gguf_q4_k_selected_prefill.{hip,py}`, `quant/gguf_k_token_activation.h` | `moe_linear` (`gguf_q4_k`) | Paired gate/up with three-plane iu8 risk collection and sparse strict-order repair. The gfx1151 token-packed variant shares activation packing across top-8 experts for K2048, two 512-column projections, and 256 experts. It unpacks word-aligned weight nibbles directly into matrix operands, reusing packed words across adjacent subblocks. Unaligned weights use byte loads. Other shapes use the compact-row path. For the same projection geometry and up to 32,768 compact rows, `selected_dual_sparse_exact_repair_k2048_wave32_bf16` reconstructs the four logical wave sums in one physical wave. The generic repair remains the fallback. The checked-index narrow sibling remains diagnostic. |
 | Q4_K/Q5_1 repair diagnostics | `quant/gguf_q4_k_selected_prefill.{hip,py}`, `quant/qwen4_exp_q5_1.{hip,py}` | `moe_linear` | Explicit diagnostic interfaces: Q4 row-bitmap repair and Q4/Q5_1 j32 iu8-risk tiles. Keep their strict repair/parity tests and script consumers; no production selector chooses them. |
 | Q4_K selected FFN megakernel | `quant/gguf_q4_k_moe_ffn_fused.{hip,py}` | `moe_ffn_selected` (`gguf_q4_k`) | Whole selected gate/up → SiLU → down projection; primitive selected projections remain fallback. |
 | Qwen4Exp GR/PLE/GDN | `fused/qwen4_exp_gr.{hip,py}`, `fused/qwen4_exp_ple.{hip,py}`, `linear_attn/qwen4_exp_gdn.{hip,py}` | grouped GR read/write, sparse PLE gate/Conv/add, `gdn_recurrence_norm_gate` (`f32_state`) | Strict raw-pointer primitives for four authoritative BF16 branches, FP32 PLE history/compute, and FP32 recurrent state with sigmoid output gate. Grouped norm registers `f32_f16_publish` and strict `f32_f16_publish_unfused` variants: the publisher emits the same F32 norm and existing-cast F16 bytes into disjoint caller-owned buffers on one stream. Direct GR launches use the publisher without a publication loan; the strict norm+cast primitive remains the parity oracle. The retained `gr_gated_mean_sigmoid` owner preserves both materialized F32 gate and mixed output bit-for-bit and removes one launch through rows<=256, with registered `strict_unfused` fallback. For rows>256, the retained raw-Q8 up composite preserves each coltile8 reduction while grouping two hidden columns across four branches and emits both gate and mean: clean p508 is 91.158→91.600 tok/s and code-p1024 is 88.754→89.239 tok/s with 450/450 logits and 18/18 state/tasks exact. The primitive coltile plus GR epilogue remains fallback. GDN has c1 decode plus a row-bulk sibling that is bit-exact to serial recurrence. The GDN family also registers a T0 tile-16 raw-Q/K staging sibling for Hk16/Hv32-or-48/D128 prefill; the columnwarp parent and serial strict route remain registered fallbacks. Qwen4Exp K4 Conv now has a separately registered bulk prefill owner that emits the same contraction sequence as serial decode per row; output/state are F32-bit exact, p508 Conv compute launches fall 18,432→72 (plus 72 final-state launches), and the serial owner remains fallback. The gfx1151 recurrence trace records the bulk symbol at 17,474 ns for a five-row reduced fixture. The registered `qwen4exp_sigmoid_peer_prefill` host composite chains Qwen4Exp prepare, compact peer-wave32 recurrence, and sigmoid gate. All-layer arithmetic fails the full numerical envelope, but the named gfx1151 production profile certifies global layers 35–47 (actual GDN layers 36/37/38/40/41/42/44/45/46): the complete stack passes 448/450 top-1 with no scope failures. At p508 it replaces nine exact fused launches with 26.77 ms total peer work, reducing the traced GDN family 992.16→750.68 ms; `qwen4exp_sigmoid_strict_prefill` and c1 remain fallbacks/oracles. |
@@ -292,6 +296,8 @@ gfx1151 compilation; it does not enable every gfx1100 variant.
 | Qwen4Exp vision | `vision/qwen4_exp_vision.{hip,py}` | `vision_layernorm`, `vision_add_bias_residual`, `vision_gelu`, `vision_attention` | <=1K Qwen3-VL-compatible images/videos: merge-compatible RGB grids up to 256 patches/temporal pair, 2×2 block-major order, align-corners learned-position interpolation, frame-pair attention isolation, multiple images, odd-frame duplication, and typed placeholders. FP32 attention uses explicit vision H/W RoPE. Full 32×64 encoder matches Transformers at relative L2 1.48e-6/cosine 1.0; text QSA's registered MRoPE sibling applies interleaved T/H/W `[11,11,10]` and traces at 12,143 ns. Bounded PNG data URLs work through non-streaming chat; remote URLs/SSE/>1K remain open. |
 | Qwen4Exp raw Q5_1 experts | `quant/qwen4_exp_q5_1.{hip,py}` | selected `linear`/`moe_linear` (`gguf_q5_1`) | Strict selected-expert consumer plus exact grouped rowbatch8 and grouped-WMMA down projections for the pinned Unsloth UD-Q4_K_XL mixed quant. Exact output8 scheduling cuts full-shape grouped-down CTAs 1,310,720→163,840 and paired natural 4K 237.131→222.228 s with exact logits/control; output1 remains fallback. The current short-prefill owner iterates 512 experts through 64 worker CTAs and uses 128 physical threads to materialize the same 256 logical partials before the original reduction tree; its p512 bucket is 3.470→2.534 s with exact bits. Q5_1 grouped WMMA is not the strict owner; explicit gfx1151 Qwen4Exp `production` selects it with cooperative Q4 gate/up on the definitive maximal suffix layers 27–47. Every layer 0–26 fails final-prompt mean or p95; the 27–47 450-row/three-repeat manifest passes at mean/p95/p99/max KL 1.05e-4/3.81e-4/1.52e-3/5.59e-3 and 99.556% top-1, improving the MoE-only p508/p1012 59.401→67.243 / 58.723→66.268 tok/s. The same explicit profile adds dense-Q8 WMMA on certified layers 32–47; the combined 450-row gate passes mean/p95/p99/max KL 1.20e-4/4.93e-4/1.72e-3/8.69e-3 and 99.778% top-1, reaching 73.361/71.834 tok/s. Exact grouped/coltile fallbacks remain registered. The strict selected decode default now uses 64 physical threads to materialize the same 256 logical partials before reconstructing the original shared strides 128/64/32 and wave32 tail. The first exact t128 contraction cuts Q5 cycle-wall 692.930→410.364 ms and graph decode 11.380→12.140 tok/s; t64 is BF16-bit exact to both registered t128/t256 fallbacks, cuts its matched Q5 trace 444.699→362.525 ms, and improves graph decode 13.077→13.302 tok/s (+1.69%). The c1 default also fuses selected down with routed weighted sum: one CTA per H=2560 output preserves every route BF16 result and the original ordered `fmaf`, removes 1,806 traced launches, contracts target cycle-wall 369.241→313.535 ms, and improves 13.379→13.523 tok/s (+1.06%); the separate exact chain remains fallback. A default-off 64-thread sibling improves warm decode further but is rejected for production mean/p95 KL (`0.002565/0.007202`). |
 | Raw Q5_K/Q6_K/Q8_0 | `quant/gguf_k_gemv.{hip,py}` | `linear`, `linear_pair`, `attention_projection_quad` | Decode/prefill, BF16/F32 output, pair/quad launch contractions, rowbatch/coltile variants. The gfx1151 Qwen4Exp exact Q8/F32 owner first cut p508 26.264→14.718 s with coltile4/rowbatch8, then promotes coltile8/rowbatch4 alongside exact expert scheduling to reach 42.376 tok/s; p512 Q8 kernel wall falls 3.121→2.482 s with bit-exact full logits. Its c1 F32/F32 output-pack8 sibling reuses each activation across eight columns without changing per-output arithmetic, cuts the traced Q8 bucket 2.620→1.171 s and paired decode 5.698→6.305 tok/s; registered scalar raw Q8 remains fallback. The registered `coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out` specialization narrows the pipelined DPP leaf's offsets to int32 and drops per-row control for complete four-row groups after signed-int32 byte-range and grid admission. Exact raw dispatch selects it for admitted dense shapes; other shapes and missing registrations retain the generic DPP parent. gfx1151 Q5/Q6 W7900 policies remain disabled. |
+| Raw Q6_K vocabulary decode | `quant/gguf_k_gemv.{hip,py}` | `linear`, `vocab_pack8_k2048_pair_dpp_f32_f32_out` | gfx1151 Qwen4 single-row K2048/N248320 projection. Paired K128 steps reuse the block scale and preserve the generic pack8 reduction order. Generic pack8 remains the fallback. |
+| Raw Q8_0 fixed-K decode | `quant/gguf_k_gemv.{hip,py}` | `linear`, `pack8_gemv_fixed_dpp_f32_f32_out` | gfx1151 single-row F32 projection for the five supported K/N/thread tuples. Fixed strides and wave-local reduction preserve the original pack8 sum order. K512/N2048 and K2048/N512 use one publishing lane per output. Other shapes or thread counts use generic pack8. |
 | Q5_K/Q6_K selected prefill WMMA | `quant/gguf_k_selected_prefill.{hip,py}` | `moe_linear` | Raw-byte compact selected-MoE f16-WMMA consumers with strict raw selected-gemv fallbacks. The gfx1151 Qwen4Exp layer-2 Q5_K/Q5_K route is production-rejected/default-off: p508 Q5_K gate/up falls 279.86→16.66 ms and 20/20 category-balanced p512 pairs win by about 5%, but the complete 450-row gate fails prefill-last mean KL at 0.001179 > 0.001. Do not rescreen unchanged T2 arithmetic; the older optimized metadata-hoist sibling is a separate rejected path. |
 | Raw Q3_K selected | `quant/gguf_q3_k_gemv.{hip,py}` | `moe_linear` | Q3 selected-expert projection family. |
 | Q4_K pack8/raw | `quant/gguf_q4_k_gemv.{hip,py}` | `linear`, `linear_pair`, `linear_pair_silu`, `linear+residual` | Raw GGUF math and lossless pack8 layouts; pair/SiLU and exact rounded-BF16 residual composites where registered. Qwen4Exp c1 now resolves raw selected dual gate/up by registry capability, halves Q4 launches 94→47/token, and improves paired decode 6.065→6.223 tok/s. Its operation-complete sibling preserves both BF16 projection boundaries and the standalone SiLU/product bits, removes another 47 launches/token, and improves 6.400→6.420 tok/s. The selected default now maps logical lanes `tid`/`tid+64` onto 64 physical threads while publishing the same four strict wave sums; it contracts Q4 cycle-wall 1,076.767→814.906 ms across 1,974 launches and improves counterbalanced graph decode 12.003→13.167 tok/s (+8.84%). IDs/full logits are exact and the physical128 dual/singleton chains remain fallbacks. Above these kernels, gfx1151 now captures each complete stateless Qwen4Exp MoE chain in one self-validating request-owned graph: 48 captures/zero rejects, 192 full-logit rows exact, eager 6.511→11.515 tok/s, then exact Q5/Q4/Q5 contractions and Q5 down+weighted fusion reach 12.140/13.167/13.302/13.523 tok/s; c2 is exact and stateful GDN/QSA remain outside replay. Earlier gfx1151 production measurements used one-plane Q8_1 DP4A Q4 dual+SiLU on static layers `0,2,5,6,8,9,10,11,13–47`; measured-failing layers `1,3,4,7,12` remain exact. The physical64 owner preserves the candidate's 128 logical partials and BF16 boundaries; combined production passes 447/450 top-1 with mean/p95/p99/max KL 2.72e-4/1.40e-3/4.00e-3/5.77e-3, improves decode 13.880→15.543 tok/s, and contracts Q4 target cycle-wall 825.340→397.755 ms. Direct suffix13→calibrated43 is +0.37%. Suffix12 and all-layer DP4A are rejected at 445/450; UD-Q4_K_XL production and fast now select strict logical128/t64; the one-plane DP4A variants remain registered diagnostics (`benchmarks/results/20261022-qwen38fn-q4-decode-repair.json`). A Qwen4Exp one-layout expert replacement is rejected and removed: sampled layer-0 bits are exact and micro speed is 4.47x, but uncached load is 979 s and full-model mean/p95 KL fail at 0.002089/0.006529. Primitive projection+add fallbacks remain available. |
@@ -638,6 +644,11 @@ and Q4_K_M keep tile4; no gfx1100 execution or decode-speed claim.
 The tile4 parent remains registered as strict fallback and temporary rollback.
 Evidence: `benchmarks/results/2026-10-05-qwen4exp-router-dpp/README.md`.
 
+On gfx1151, `router_logits/f32/f32_hidden_k2048_e256_vector_dpp_exact`
+refines the tile4 route for K2048, 256 experts, and 33–4096 rows. It uses
+aligned vector operand loads and preserves the same FP32 reduction tree.
+Unaligned inputs use the dense tile4 parent.
+
 ## Qwen4Exp routed-expert F16 GEMMs
 
 `quant/qwen4_exp_routed_f16.{hip,py}` registers two routes, aliased to
@@ -646,9 +657,9 @@ gfx1151, that read the **raw** GGUF expert tensors (no repacked copy):
 - `moe_linear/{gguf_q4_k,gguf_q5_k}/selected_routed_f16_dual_silu_wmma_prefill_bf16_bf16_out`
   (Q5_K also under `linear`): gate and up in one launch with the SwiGLU
   epilogue, macro tiles of 64 or 128 grouped rows.
-- `moe_linear/{gguf_q5_1,gguf_q8_0,gguf_q4_k,gguf_q5_k}/selected_routed_f16_wmma_prefill_bf16_bf16_out`
+- `moe_linear/{gguf_q5_1,gguf_q8_0,gguf_q4_k,gguf_q5_k,gguf_q6_k}/selected_routed_f16_wmma_prefill_bf16_bf16_out`
   (Q8_0 also under `linear`): one projection, macro tiles of 16, 48 or 64
-  grouped rows (16 or 48 for the K-quants).
+  grouped rows (16 or 48 for Q4_K and Q5_K).
 
 Each block stages two 32-element K blocks of packed codes for 128 output
 rows in LDS, decodes them to F16 in registers (`1024 + q` through a byte
@@ -758,6 +769,10 @@ tile fetched while the current one multiplies, coalesced row stores,
 serves K extents that are not a multiple of 64. F16-activation entry points
 skip the conversion when an image is declared.
 
+For Hk16/Hv32/D128 bulk prefill, the gfx1151 `qwen4exp_sigmoid_prescale_prefill` variant uses separate waves to reduce query and key normalization and publishes both sums at one barrier. It keeps each output column in registers and publishes the output RMS sum separately from the next token's query and key scratch, so no barrier is needed after the output store. The narrow wave-norm variant is its strict fallback.
+
+On gfx1151, `linear_pair / f32 / gdn_coeff_pair_k2048_n32_f32_out` computes GDN alpha and beta in one launch for K2048/N32 dense FP32 weights. It uses one row per tile in singleton decode and eight rows per tile for 512–4,096 prefill rows, with the same FP32 accumulation and reduction order as the two independent projections. Other shapes and backends keep the separate projections.
+
 ## Qwen4Exp row-split GDN prefill recurrence
 
 `linear_attn/qwen4_exp_gdn.hip`
@@ -862,6 +877,15 @@ launch sites use it in every profile. The parent stays reachable through
 `tests/test_gpu_qwen4exp_gdn_norm_gate_waves.py`. Evidence:
 `benchmarks/results/2026-10-14-qwen4exp-gdn-norm-gate-waves/README.md`.
 
+## Qwen4 dense QSA head pairs
+
+`attention/paged_attn_decode.{hip,py}` registers
+`qsa_dense_prefill/bf16_kv/h256_head_pair_initial_spans_exact` on gfx1151.
+Two query heads in one KV group share paged loads while preserving the
+fixed256 per-head arithmetic. The route covers initial chunks of 320–768
+rows with 16 query heads, two KV heads, 256 dimensions, and an int32 KV
+element range. Other chunks use the existing dense attention path.
+
 ## Qwen4Exp WMMA QSA prefill attention
 
 `attention/qwen4_exp_qsa_wmma.{hip,py}` registers
@@ -932,7 +956,10 @@ for gfx1100 and its gfx1151 peer. It keeps the parent's FMA, four-wave
 publication, sigmoid and branch-mean order, changing only the published
 lane-zero reduction to `permlanex16` plus `row_shl8/4/2/1` data-parallel
 primitive (DPP) operations. The wave-scale fused parent, unscaled fused
-parent and projection/sigmoid/mean primitive chain remain available.
+parent and projection/sigmoid/mean primitive chain remain available. The
+`wave_scale_dpp_k256_full_rows_f32_exact` sibling specializes the existing
+DPP route for rank 256, hidden width 2048 and complete groups of four rows
+from 260 through 4096. On gfx1151, `wave_scale_dpp_k256_full_rows_parallel_f32_exact` computes the gates in one wave, exchanges gates and normalized inputs with lane shuffles, and sums the gated values in branch order. The serial rank-256 kernel remains the fallback; partial groups use the generic DPP kernel.
 
 The resolved profile publishes `gr_dpp_reduction` on its execution owners;
 `gr_dpp_reduction(owner, True)` selects the sibling diagnostically, only
@@ -1013,6 +1040,8 @@ TG-3.531% explicitly retained. Dense/decode kernels unchanged;not a
 statistical all-case non-regression or CPU-recovery fix.
 Production: `2026-09-07-framework-qwen4exp-qsa-head-quad-production.json`.
 
+For Qwen4-35B-A3B strict prefill, the 16-query/2-KV-head page256 route uses `strict_h256_head_quad_rows_spans`, falling back to `strict_h256_page256_wave_rows_spans` when the grouped variant is unavailable. On gfx1151, `strict_h256_head_quad_single_exp_rows_spans` replaces the four-head kernel for sparse chunks of at least 1,024 rows with selection stride 2,051. It preserves the ordered online softmax and uses the original scale calculation for nonfinite scores.
+
 H256 QSA exposes the promoted ordered-v2 c1 decode rewrite
 `strict_ordered_three_pass_v2_spans` in the source lineage: warp-tree scores on an
 eight-token grid, an exact `fmaxf` block scan with pointwise `expf` and a prefetched
@@ -1026,8 +1055,13 @@ accounting; canonical A/B 72 trajectories exact, p4096 weighted TG+14.705%
 (arithmetic-mean-rate ratio+16.516%). Evidence:
 `2026-09-08-framework-qwen4exp-qsa-ordered-v2-kernels.json`.
 
-H256 QSA batch decode selects `strict_h256_head_pair_rows_spans`
-for page256 with an even GQA ratio, with `strict_rows_spans` as fallback.
+On gfx1151, H256 QSA batch decode uses `strict_h256_ordered_dense_c1_live_count_spans`
+for one dense row with contiguous positions and an int64 KV live count.
+`strict_h256_ordered_c1_device_count_spans` handles one sparse row with device selection
+and is the fallback for a staged dense row. Both variants use page256, 16 query heads,
+two KV heads, and runner-owned workspace. The value pass uses two 128-column blocks per query head.
+Other batch rows use `strict_h256_head_pair_rows_spans` for page256
+with an even GQA ratio, or `strict_rows_spans` for other shapes.
 Two adjacent query heads share each K/V
 load but retain independent score/online-softmax state. Explicit
 `fma(acc,old_scale,score_scale*value)` preserves parent's contraction;
@@ -1098,8 +1132,10 @@ GDN registers `qwen4exp_sigmoid_wave_norm_narrow_prefill` as the gfx1151
 UD production serial owner at Hk16/Hv48/D128, 2–4096 rows. It preserves FP32
 recurrence and reduction association, with int32 element indexing checked in
 Python and the int64 host ABI. Wide-index remains outside the bound and for
-explicit plan rollback; strict primitives stay registered. Strict and Q4_K_M
-production do not select the narrow leaf. The UD manifests name disjoint
+explicit plan rollback; strict primitives stay registered. The Qwen4-35B-A3B
+strict plan selects the same leaf for Hk16/Hv32/D128 at 2–4096 rows, with the
+strict serial kernel as fallback. Flash-Next strict and Q4_K_M production do
+not select the narrow leaf. The Flash-Next UD manifests name disjoint
 bounded/outside serial scopes rather than inactive peer/tiled layer scopes.
 On host `55ea6c509d0b49eea8de7094a1023668`, synthetic complete-operation
 speedup is 1.0443x/1.0419x/1.0424x at 512/1024/4096; scratch 36→28B,

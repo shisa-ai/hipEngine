@@ -1,0 +1,612 @@
+{
+  "schema": 1,
+  "status": "diagnostic",
+  "host": {
+    "hostname": "gfx1151",
+    "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+    "kernel": "7.3.1-1-cachyos",
+    "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+    "cpu_governors": {
+      "powersave": 32
+    },
+    "gpu_clock_policies": {
+      "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.0.0",
+    "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+  },
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "fixture_sha256": "a527b38d9be7d132b29b18df7530e4dbe0b52bdc48d965b6b9b70981f1ed565a",
+  "peer_source_archive": "59b716523f1ba73be12a9f0f51eb4c072b7fa523",
+  "peer_command": [
+    "qwen4exp_llamacpp_exact_profile.py",
+    "--server-bin",
+    "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+    "--source-root",
+    "/tmp/llamacpp-qwen4-hip-59b716523",
+    "--model",
+    "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "--fixture",
+    "/tmp/qwen4-opt/strict-trace/fixture.json",
+    "--case-id",
+    "code-p512",
+    "--case-id",
+    "code-p4096",
+    "--engine-label",
+    "llama.cpp-HIP-59b716523",
+    "--trace-root",
+    "/tmp/qwen4-opt/llama-trace/trace",
+    "--output",
+    "/tmp/qwen4-opt/llama-trace/profile.json",
+    "--port",
+    "18815",
+    "--server-arg=-ngl",
+    "--server-arg=999",
+    "--server-arg=-c",
+    "--server-arg=4240",
+    "--server-arg=-b",
+    "--server-arg=4096",
+    "--server-arg=-ub",
+    "--server-arg=512",
+    "--server-arg=-fa",
+    "--server-arg=auto",
+    "--server-arg=-ctk",
+    "--server-arg=bf16",
+    "--server-arg=-ctv",
+    "--server-arg=bf16",
+    "--server-arg=--spec-type",
+    "--server-arg=none",
+    "--server-arg=-fit",
+    "--server-arg=off"
+  ],
+  "peer_profiler": [
+    "rocprofv3",
+    "--kernel-trace",
+    "--hip-trace",
+    "--memory-copy-trace",
+    "--memory-allocation-trace",
+    "--output-format",
+    "csv",
+    "--output-directory",
+    "/tmp/qwen4-opt/llama-trace/trace",
+    "--output-file",
+    "llama-exact",
+    "--",
+    "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+    "-m",
+    "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18815",
+    "--parallel",
+    "1",
+    "--no-webui",
+    "-ngl",
+    "999",
+    "-c",
+    "4240",
+    "-b",
+    "4096",
+    "-ub",
+    "512",
+    "-fa",
+    "auto",
+    "-ctk",
+    "bf16",
+    "-ctv",
+    "bf16",
+    "--spec-type",
+    "none",
+    "-fit",
+    "off"
+  ],
+  "peer_server": {
+    "binary": "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+    "binary_sha256": "0161ac0812dcb2107c61b1a1a67d0f5395ea90ed4abf51d9ace8b8750c20295e",
+    "source": {
+      "path": "/tmp/llamacpp-qwen4-hip-59b716523",
+      "head": null,
+      "tracked_clean": null
+    },
+    "source_diff_sha256": null,
+    "command": [
+      "/tmp/llamacpp-qwen4-hip-59b716523/build/bin/llama-server",
+      "-m",
+      "/home/lhl/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18815",
+      "--parallel",
+      "1",
+      "--no-webui",
+      "-ngl",
+      "999",
+      "-c",
+      "4240",
+      "-b",
+      "4096",
+      "-ub",
+      "512",
+      "-fa",
+      "auto",
+      "-ctk",
+      "bf16",
+      "-ctv",
+      "bf16",
+      "--spec-type",
+      "none",
+      "-fit",
+      "off"
+    ]
+  },
+  "peer_trace": {
+    "path": "/tmp/qwen4-opt/llama-trace/trace/llama-exact_kernel_trace.csv",
+    "bytes": 29035481,
+    "sha256": "fe681193262f6262bde21a3bb5003acc1a83edefed67446112e7e169bc6b4b93"
+  },
+  "hipengine_reference": "2026-12-04-gfx1151-qwen4-exact-routes.json (before page256 prefill)",
+  "limitations": "GPU dispatch sums, not wall time. llama.cpp one cached transition vs hipEngine mean over eight transitions; only first two emitted IDs checked cross-engine in these traces. Different arithmetic and uneven kernel families.",
+  "rows": {
+    "code-p512:prefill": {
+      "hipengine_dispatch_ms_per_phase_or_step": 3984.853994,
+      "llama_cpp_dispatch_ms": 411.331527,
+      "llama_cpp_dispatches": 5649,
+      "llama_cpp_top_families": [
+        {
+          "bucket": "llama_mmq_q8_0",
+          "total_ms": 95.493551,
+          "dispatches": 405,
+          "avg_dispatch_ms": 0.23578654567901233,
+          "share_of_total": 0.23215714024274148
+        },
+        {
+          "bucket": "other",
+          "total_ms": 61.511155,
+          "dispatches": 1347,
+          "avg_dispatch_ms": 0.04566529695619896,
+          "share_of_total": 0.14954155216018733
+        },
+        {
+          "bucket": "llama_mmq_q5_k",
+          "total_ms": 50.247141,
+          "dispatches": 46,
+          "avg_dispatch_ms": 1.0923291521739131,
+          "share_of_total": 0.12215728117528905
+        },
+        {
+          "bucket": "llama_mmq_q4_k",
+          "total_ms": 45.585474,
+          "dispatches": 48,
+          "avg_dispatch_ms": 0.949697375,
+          "share_of_total": 0.11082416738749033
+        },
+        {
+          "bucket": "llama_mmq_q6_k",
+          "total_ms": 33.808128,
+          "dispatches": 23,
+          "avg_dispatch_ms": 1.4699186086956524,
+          "share_of_total": 0.08219192009563614
+        },
+        {
+          "bucket": "llama_copy_layout",
+          "total_ms": 29.39888,
+          "dispatches": 561,
+          "avg_dispatch_ms": 0.052404420677361854,
+          "share_of_total": 0.07147246945649269
+        },
+        {
+          "bucket": "llama_rocblas_gemm",
+          "total_ms": 16.127063,
+          "dispatches": 62,
+          "avg_dispatch_ms": 0.2601139193548387,
+          "share_of_total": 0.039206970391063654
+        },
+        {
+          "bucket": "llama_quantize_q8_1",
+          "total_ms": 14.419695,
+          "dispatches": 1014,
+          "avg_dispatch_ms": 0.01422060650887574,
+          "share_of_total": 0.03505613854879643
+        },
+        {
+          "bucket": "llama_gdn",
+          "total_ms": 12.981036,
+          "dispatches": 60,
+          "avg_dispatch_ms": 0.2163506,
+          "share_of_total": 0.03155857294643987
+        },
+        {
+          "bucket": "llama_norm",
+          "total_ms": 9.705048,
+          "dispatches": 366,
+          "avg_dispatch_ms": 0.026516524590163935,
+          "share_of_total": 0.023594223547080552
+        },
+        {
+          "bucket": "llama_mmvq_q8_0",
+          "total_ms": 9.573196,
+          "dispatches": 411,
+          "avg_dispatch_ms": 0.023292447688564474,
+          "share_of_total": 0.02327367432742397
+        },
+        {
+          "bucket": "llama_flash_attn",
+          "total_ms": 5.350519,
+          "dispatches": 30,
+          "avg_dispatch_ms": 0.17835063333333334,
+          "share_of_total": 0.013007801855168763
+        }
+      ],
+      "llama_cpp_response": {
+        "prompt_n": 512,
+        "prompt_ms": 441.729,
+        "predicted_n": 1,
+        "predicted_ms": 0.001,
+        "output_token_ids": [
+          248068
+        ],
+        "output_token_ids_sha256": "83583cd2c1d734da1ad43127ec4acab7806b29827eb555b0f77a35a7ea4987e7",
+        "stop_type": "limit",
+        "truncated": false
+      },
+      "hipengine_dispatches_total": 1626
+    },
+    "code-p512:decode": {
+      "hipengine_dispatch_ms_per_phase_or_step": 35.541231375,
+      "llama_cpp_dispatch_ms": 19.843817,
+      "llama_cpp_dispatches": 2447,
+      "llama_cpp_top_families": [
+        {
+          "bucket": "llama_mmvq_q8_0",
+          "total_ms": 9.689479,
+          "dispatches": 372,
+          "avg_dispatch_ms": 0.026046986559139788,
+          "share_of_total": 0.4882870568701576
+        },
+        {
+          "bucket": "llama_mmvq_q6_k",
+          "total_ms": 2.565014,
+          "dispatches": 25,
+          "avg_dispatch_ms": 0.10260056000000001,
+          "share_of_total": 0.12926011160050507
+        },
+        {
+          "bucket": "llama_mmvq_q5_k",
+          "total_ms": 1.368767,
+          "dispatches": 32,
+          "avg_dispatch_ms": 0.04277396875,
+          "share_of_total": 0.06897700175324133
+        },
+        {
+          "bucket": "llama_mmvf",
+          "total_ms": 1.332262,
+          "dispatches": 103,
+          "avg_dispatch_ms": 0.012934582524271845,
+          "share_of_total": 0.06713738591723559
+        },
+        {
+          "bucket": "other",
+          "total_ms": 1.108666,
+          "dispatches": 590,
+          "avg_dispatch_ms": 0.0018790949152542372,
+          "share_of_total": 0.05586959404029981
+        },
+        {
+          "bucket": "llama_mmvq_q4_k",
+          "total_ms": 1.092048,
+          "dispatches": 24,
+          "avg_dispatch_ms": 0.045501999999999994,
+          "share_of_total": 0.05503215434812768
+        },
+        {
+          "bucket": "llama_quantize_q8_1",
+          "total_ms": 0.568913,
+          "dispatches": 453,
+          "avg_dispatch_ms": 0.001255878587196468,
+          "share_of_total": 0.028669534696878125
+        },
+        {
+          "bucket": "llama_gdn",
+          "total_ms": 0.544503,
+          "dispatches": 30,
+          "avg_dispatch_ms": 0.0181501,
+          "share_of_total": 0.02743942861396071
+        },
+        {
+          "bucket": "llama_copy_layout",
+          "total_ms": 0.45161,
+          "dispatches": 201,
+          "avg_dispatch_ms": 0.00224681592039801,
+          "share_of_total": 0.022758222372238162
+        },
+        {
+          "bucket": "llama_elementwise",
+          "total_ms": 0.403353,
+          "dispatches": 323,
+          "avg_dispatch_ms": 0.0012487708978328174,
+          "share_of_total": 0.02032638176415354
+        },
+        {
+          "bucket": "llama_norm",
+          "total_ms": 0.343086,
+          "dispatches": 184,
+          "avg_dispatch_ms": 0.0018645978260869566,
+          "share_of_total": 0.017289314853084967
+        },
+        {
+          "bucket": "llama_flash_attn",
+          "total_ms": 0.112011,
+          "dispatches": 20,
+          "avg_dispatch_ms": 0.00560055,
+          "share_of_total": 0.005644629760494163
+        }
+      ],
+      "llama_cpp_response": {
+        "prompt_n": 1,
+        "prompt_ms": 34.083,
+        "predicted_n": 1,
+        "predicted_ms": 0.001,
+        "output_token_ids": [
+          760
+        ],
+        "output_token_ids_sha256": "8da07ffed1a92da95b8192d8decea008aafdd2b8c07e798313272c744976c7a3",
+        "stop_type": "limit",
+        "truncated": false
+      },
+      "hipengine_dispatches_total": 9536
+    },
+    "code-p4096:prefill": {
+      "hipengine_dispatch_ms_per_phase_or_step": 35960.556089,
+      "llama_cpp_dispatch_ms": 3200.295767,
+      "llama_cpp_dispatches": 25629,
+      "llama_cpp_top_families": [
+        {
+          "bucket": "llama_mmq_q8_0",
+          "total_ms": 756.385136,
+          "dispatches": 3240,
+          "avg_dispatch_ms": 0.2334522024691358,
+          "share_of_total": 0.23634850997195347
+        },
+        {
+          "bucket": "other",
+          "total_ms": 490.545594,
+          "dispatches": 5946,
+          "avg_dispatch_ms": 0.08250009989909182,
+          "share_of_total": 0.15328133076270134
+        },
+        {
+          "bucket": "llama_mmq_q5_k",
+          "total_ms": 380.224542,
+          "dispatches": 368,
+          "avg_dispatch_ms": 1.0332188641304347,
+          "share_of_total": 0.11880918817588774
+        },
+        {
+          "bucket": "llama_mmq_q4_k",
+          "total_ms": 333.62308,
+          "dispatches": 384,
+          "avg_dispatch_ms": 0.8688101041666667,
+          "share_of_total": 0.10424757718963668
+        },
+        {
+          "bucket": "llama_copy_layout",
+          "total_ms": 291.031481,
+          "dispatches": 2223,
+          "avg_dispatch_ms": 0.13091834502923977,
+          "share_of_total": 0.09093893258272713
+        },
+        {
+          "bucket": "llama_mmq_q6_k",
+          "total_ms": 262.595911,
+          "dispatches": 184,
+          "avg_dispatch_ms": 1.4271516902173913,
+          "share_of_total": 0.08205363820049699
+        },
+        {
+          "bucket": "llama_rocblas_gemm",
+          "total_ms": 127.71529,
+          "dispatches": 496,
+          "avg_dispatch_ms": 0.25749050403225804,
+          "share_of_total": 0.039907339601839995
+        },
+        {
+          "bucket": "llama_flash_attn",
+          "total_ms": 122.611192,
+          "dispatches": 100,
+          "avg_dispatch_ms": 1.2261119200000001,
+          "share_of_total": 0.0383124563874099
+        },
+        {
+          "bucket": "llama_quantize_q8_1",
+          "total_ms": 113.051446,
+          "dispatches": 4668,
+          "avg_dispatch_ms": 0.02421839031705227,
+          "share_of_total": 0.03532531185577761
+        },
+        {
+          "bucket": "llama_gdn",
+          "total_ms": 100.552274,
+          "dispatches": 270,
+          "avg_dispatch_ms": 0.3724158296296296,
+          "share_of_total": 0.03141968159219829
+        },
+        {
+          "bucket": "llama_norm",
+          "total_ms": 76.006085,
+          "dispatches": 1640,
+          "avg_dispatch_ms": 0.0463451737804878,
+          "share_of_total": 0.023749706443929437
+        },
+        {
+          "bucket": "llama_moe_scheduler",
+          "total_ms": 39.18306,
+          "dispatches": 936,
+          "avg_dispatch_ms": 0.04186224358974359,
+          "share_of_total": 0.012243574610833774
+        }
+      ],
+      "llama_cpp_response": {
+        "prompt_n": 4096,
+        "prompt_ms": 3349.571,
+        "predicted_n": 1,
+        "predicted_ms": 0.001,
+        "output_token_ids": [
+          248068
+        ],
+        "output_token_ids_sha256": "83583cd2c1d734da1ad43127ec4acab7806b29827eb555b0f77a35a7ea4987e7",
+        "stop_type": "limit",
+        "truncated": false
+      },
+      "hipengine_dispatches_total": 13019
+    },
+    "code-p4096:decode": {
+      "hipengine_dispatch_ms_per_phase_or_step": 33.809540875,
+      "llama_cpp_dispatch_ms": 20.14854,
+      "llama_cpp_dispatches": 2526,
+      "llama_cpp_top_families": [
+        {
+          "bucket": "llama_mmvq_q8_0",
+          "total_ms": 9.778783,
+          "dispatches": 372,
+          "avg_dispatch_ms": 0.026287051075268818,
+          "share_of_total": 0.4853345701475144
+        },
+        {
+          "bucket": "llama_mmvq_q6_k",
+          "total_ms": 2.610623,
+          "dispatches": 25,
+          "avg_dispatch_ms": 0.10442491999999999,
+          "share_of_total": 0.1295688422089144
+        },
+        {
+          "bucket": "llama_mmvq_q5_k",
+          "total_ms": 1.318756,
+          "dispatches": 32,
+          "avg_dispatch_ms": 0.041211125,
+          "share_of_total": 0.06545169029617035
+        },
+        {
+          "bucket": "llama_mmvf",
+          "total_ms": 1.231276,
+          "dispatches": 103,
+          "avg_dispatch_ms": 0.011954135922330097,
+          "share_of_total": 0.061109936501602596
+        },
+        {
+          "bucket": "llama_mmvq_q4_k",
+          "total_ms": 1.07582,
+          "dispatches": 24,
+          "avg_dispatch_ms": 0.044825833333333336,
+          "share_of_total": 0.05339443949784947
+        },
+        {
+          "bucket": "other",
+          "total_ms": 0.99583,
+          "dispatches": 590,
+          "avg_dispatch_ms": 0.0016878474576271186,
+          "share_of_total": 0.04942442479703244
+        },
+        {
+          "bucket": "llama_copy_layout",
+          "total_ms": 0.797739,
+          "dispatches": 190,
+          "avg_dispatch_ms": 0.004198626315789473,
+          "share_of_total": 0.039592893579385904
+        },
+        {
+          "bucket": "llama_quantize_q8_1",
+          "total_ms": 0.511718,
+          "dispatches": 453,
+          "avg_dispatch_ms": 0.0011296203090507726,
+          "share_of_total": 0.025397274442713964
+        },
+        {
+          "bucket": "llama_gdn",
+          "total_ms": 0.492921,
+          "dispatches": 30,
+          "avg_dispatch_ms": 0.0164307,
+          "share_of_total": 0.024464353248423956
+        },
+        {
+          "bucket": "llama_elementwise",
+          "total_ms": 0.36533,
+          "dispatches": 323,
+          "avg_dispatch_ms": 0.0011310526315789474,
+          "share_of_total": 0.01813183486247639
+        },
+        {
+          "bucket": "llama_norm",
+          "total_ms": 0.295036,
+          "dispatches": 184,
+          "avg_dispatch_ms": 0.0016034565217391305,
+          "share_of_total": 0.014643046096640253
+        },
+        {
+          "bucket": "llama_topk_argsort",
+          "total_ms": 0.283216,
+          "dispatches": 110,
+          "avg_dispatch_ms": 0.0025746909090909095,
+          "share_of_total": 0.014056403094219233
+        }
+      ],
+      "llama_cpp_response": {
+        "prompt_n": 1,
+        "prompt_ms": 36.918,
+        "predicted_n": 1,
+        "predicted_ms": 0.001,
+        "output_token_ids": [
+          760
+        ],
+        "output_token_ids_sha256": "8da07ffed1a92da95b8192d8decea008aafdd2b8c07e798313272c744976c7a3",
+        "stop_type": "limit",
+        "truncated": false
+      },
+      "hipengine_dispatches_total": 9484
+    }
+  },
+  "routed_isolation": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "77aa7968833d6196b54aa858a020912746269599",
+      "tracked_clean": true
+    },
+    "manifest": "e45216ddf366c22a040bca2d3ed9ce4455b57f07be4ceac24da0543d447b9d86",
+    "protocol": "single prefill chunk, 24 strict-forced decode steps, all standard prompts and heldouts",
+    "summary": {
+      "all-f16": {
+        "cases": 18,
+        "rows": 450,
+        "mean_kl": 0.011768821625623722,
+        "max_kl": 0.31162192039026876,
+        "top1_matches": 433,
+        "max_abs_logit_delta": 4.933535575866699
+      },
+      "both-exact": {
+        "cases": 18,
+        "rows": 450,
+        "mean_kl": 0.0,
+        "max_kl": 0.0,
+        "top1_matches": 450,
+        "max_abs_logit_delta": 0.0
+      },
+      "down-f16": {
+        "cases": 18,
+        "rows": 450,
+        "mean_kl": 0.010256212775415689,
+        "max_kl": 0.365183572100978,
+        "top1_matches": 432,
+        "max_abs_logit_delta": 4.973114967346191
+      },
+      "gate-f16": {
+        "cases": 18,
+        "rows": 450,
+        "mean_kl": 0.009818620726633037,
+        "max_kl": 0.27708746647498256,
+        "top1_matches": 433,
+        "max_abs_logit_delta": 3.236398220062256
+      }
+    }
+  }
+}

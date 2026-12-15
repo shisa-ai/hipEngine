@@ -23,6 +23,7 @@ from hipengine.generation.qwen4_exp_profiles import (
     QWEN4_EXP_BACKEND,
     QWEN4_EXP_MODEL,
     QWEN4_EXP_QUANTS,
+    QWEN4_35B_A3B_QUANT,
     profile_ignored_overrides,
     qwen4_exp_gfx1151_profiles_registered,
     register_qwen4_exp_gfx1151_profiles,
@@ -170,20 +171,17 @@ def _selection_map(resolved):
 
 
 def _enable_historical_q4km_plan_for_structure_test():
-    """Inspect quarantined implementation structure, never certify its arithmetic."""
-    from dataclasses import replace
+    """The Q4_K_M production plan resolves to its own binder."""
     from hipengine import execution_profiles as profiles
 
     key = profiles.RuntimeProfileKey(
         QWEN4_EXP_MODEL, QWEN4_EXP_BACKEND, "gguf_q4_k_m", ExecutionProfile.PRODUCTION
     )
     plan = profiles._RUNTIME_PROFILE_PLANS[key]
-    assert plan.qualification_failure is not None
-    assert _resolve(ExecutionProfile.PRODUCTION).fell_back_to_strict
-    profiles.register_runtime_profile_plan(
-        model=key.model, backend=key.backend, quant=key.quant, profile=key.profile,
-        plan=replace(plan, qualification_failure=None), replace=True,
-    )
+    # The plan is no longer withheld (its 2026-09-30 failure was a retired
+    # strict-KL gate), so it resolves to its own production binder.
+    assert plan.qualification_failure is None
+    assert not _resolve(ExecutionProfile.PRODUCTION).fell_back_to_strict
 
 
 def test_historical_q4km_manifest_structure_not_qualification() -> None:
@@ -854,6 +852,153 @@ def test_qwen4_exp_profiles_cover_both_registered_quant_names() -> None:
             assert resolved.manifest["quant"] == quant
 
 
+def test_qwen4_35b_strict_binds_exact_experts_and_sparse_decode() -> None:
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    owner = SimpleNamespace(runner=SimpleNamespace())
+    resolved.binder(owner, resolved)
+    assert owner.runner.q5k_row4_prefill
+    assert owner.runner.qsa_ordered_decode and owner.runner.qsa_ordered_decode_v2
+    assert not owner.runner.routed_f16_enabled
+    rows = {(row['scope'], row['registry_quant']): row for row in resolved.manifest['selections']}
+    fixed_router = rows['prefill_rows_33_4096_k2048_e256_vector_router', 'f32']
+    assert fixed_router['selected_variant'] == 'f32_hidden_k2048_e256_vector_dpp_exact'
+    assert fixed_router['strict_fallback_variant'] == owner.runner.router_producer_variant == 'f32_hidden_token_tile4_dense_exact'
+    q4_gate = rows['qwen4exp_c1_q4k_fused_gate_up_k2048', 'gguf_q4_k']
+    assert q4_gate['selected_variant'] == 'selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out'
+    assert q4_gate['strict_fallback_variant'] == 'selected_dual_silu_logical128_t64_gemv_bf16_bf16_out'
+    q5_gate = rows['qwen4exp_c1_q5k_gate_up_k2048', 'gguf_q5_k']
+    assert q5_gate['selected_variant'] == 'selected_k2048_block_t32_decode_bf16_bf16_out'
+    assert q5_gate['strict_fallback_variant'] == 'selected_k2048_dpp_decode_bf16_bf16_out'
+    q5_down = rows['prefill_rows_ge64_exact_grouped_down_gguf_q5_k', 'gguf_q5_k']
+    assert q5_down['selected_variant'] == 'selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out'
+    assert q5_down['strict_fallback_variant'] == 'selected_grouped_k512_col4_gemv_bf16_bf16_out'
+    q5_bulk = rows['prefill_sorted_compact_rows_ge8192_exact_grouped_down_q5_k', 'gguf_q5_k']
+    assert q5_bulk['selected_variant'] == 'selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out'
+    assert q5_bulk['strict_fallback_variant'] == q5_down['selected_variant']
+    q6_down = rows['prefill_rows_ge64_exact_grouped_down_gguf_q6_k', 'gguf_q6_k']
+    assert q6_down['selected_variant'] == 'selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out'
+    assert q6_down['strict_fallback_variant'] == 'selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out'
+    assert rows['qwen4exp_c1_h256_indexed_sparse_decode_v2', 'bf16_kv']['selected_variant'] == 'strict_ordered_three_pass_v2_spans'
+
+
+def test_qwen4_35b_strict_binds_bf16_rowtile_to_runner_and_clone():
+    from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    generator = SimpleNamespace(runner=SimpleNamespace())
+    resolved.binder(generator, resolved)
+    clone = _inherit_lane_decisions(generator, SimpleNamespace())
+    variant = "k2048_rowtile8_col2_f32_hidden_f32_out"
+    for runner in (generator.runner, clone):
+        assert dict(runner.dense_f16_gemm_variants) == {"bf16": variant}
+    row = _selection_map(resolved)[("dense_gemv", "prefill_rows_512_4096_k2048_dense_bf16")]
+    assert row["strict_fallback_variant"] == "k2048_rowtile8_f32_hidden_f32_out"
+
+
+def test_qwen4_35b_strict_binds_page256_sparse_prefill_to_all_runners():
+    from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    generator = SimpleNamespace(runner=SimpleNamespace())
+    resolved.binder(generator, resolved)
+    assert generator.runner.qsa_h256_prefill_mode == "page256"
+    clone = _inherit_lane_decisions(generator, SimpleNamespace())
+    assert clone.qsa_h256_prefill_mode == "page256"
+    assert generator.runner.qsa_prefill_head_mode == clone.qsa_prefill_head_mode == "quad16"
+    assert not generator.qsa_wmma_enabled
+    rows = _selection_map(resolved)
+    base = rows[("qsa_sparse_attention", "prefill_h256_page256_sparse_rows_ge16")]
+    assert base["selected_variant"] == "strict_h256_page256_wave_rows_spans"
+    grouped = rows[("qsa_sparse_attention", "prefill_h256_page256_q16_kv2_quad")]
+    assert grouped["selected_variant"] == "strict_h256_head_quad_rows_spans"
+    assert grouped["strict_fallback_variant"] == base["selected_variant"]
+    long_quad = rows[("qsa_sparse_attention", "prefill_h256_page256_q16_kv2_quad_stride2051_rows_ge1024")]
+    assert long_quad["selected_variant"] == "strict_h256_head_quad_single_exp_rows_spans"
+    assert long_quad["strict_fallback_variant"] == grouped["selected_variant"]
+
+
+def test_qwen4_35b_strict_binds_exact_integer_and_wave_scale_prefill(monkeypatch):
+    from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    monkeypatch.setenv("HIPENGINE_QWEN4_EXP_Q5_K_IU8_EXACT", "0")
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    generator = SimpleNamespace(runner=SimpleNamespace())
+    resolved.binder(generator, resolved)
+    clone = _inherit_lane_decisions(generator, SimpleNamespace())
+    for owner in (generator, generator.runner, clone):
+        assert owner.q5k_iu8_exact_enabled and owner.q8_wave_scale_prefill
+        assert owner.raw_prefill_policy.variant == "coltile8_wave_scale_fixed_group4_stage"
+        assert owner.gr_dpp_reduction
+        assert owner.q5k_row4_prefill  # rollback keeps the exact row4 parent
+        assert not owner.routed_f16_enabled
+    assert os.environ["HIPENGINE_QWEN4_EXP_Q5_K_IU8_EXACT"] == "0"
+    rows = _selection_map(resolved)
+    assert rows["moe_linear", "prefill_rows_ge2_q5k_gate_up_exact_repair"]["selected_variant"] == (
+        "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+    )
+    assert rows["linear", "prefill_policy_qwen4exp_raw_q8_shapes"]["selected_variant"] == (
+        "coltile8_rowbatch4_wave_scale_f32_f32_out"
+    )
+    assert rows["linear", "prefill_qwen4_35b_dense_q8_complete_tiles"]["selected_variant"] == (
+        "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
+    )
+    assert rows["linear+gr_gated_mean", "qwen4exp_rows_gt256_gr_up"]["selected_variant"] == (
+        "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
+    )
+    assert rows["linear", "prefill_qwen4_35b_dense_q8_k512_or_k4096_n2048"]["selected_variant"] == (
+        "coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out"
+    )
+    assert rows["linear", "prefill_qwen4_35b_large_dense_q8_k2048_n8192"]["selected_variant"] == (
+        "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out"
+    )
+    gr_prefill = rows["linear+gr_gated_mean", "prefill_qwen4_35b_gr_up_k256_full_rows"]
+    assert gr_prefill["selected_variant"] == "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32_exact"
+    assert gr_prefill["strict_fallback_variant"] == "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact"
+    stage = rows["linear", "prefill_qwen4_35b_dense_q8_k2048_complete_32_rows"]
+    assert stage["selected_variant"] == "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out"
+    assert stage["strict_fallback_variant"] == rows["linear", "prefill_qwen4_35b_dense_q8_complete_tiles"]["selected_variant"]
+    neighbor = _resolve(ExecutionProfile.STRICT, quant="gguf_q4_k_m")
+    other = SimpleNamespace(runner=SimpleNamespace())
+    neighbor.binder(other, neighbor)
+    assert not other.runner.q5k_iu8_exact_enabled and not other.runner.q8_wave_scale_prefill
+    assert other.runner.raw_prefill_policy.variant == "coltile8"
+    assert not other.runner.gr_dpp_reduction
+
+
+def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant():
+    from hipengine.runtime.qwen4_exp_runner import qwen4_exp_lm_head_variant
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    resolved = _resolve(ExecutionProfile.STRICT, quant=QWEN4_35B_A3B_QUANT)
+    row = _selection_map(resolved)[("linear", "qwen4exp_single_row_vocab_projection")]
+    weight = SimpleNamespace(backend="hip_gfx1151", spec=SimpleNamespace(
+        layout="raw_gguf", quant_key="gguf_q6_k",
+    ))
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["selected_variant"]
+    assert row["selected_variant"] == "vocab_pack8_k2048_pair_dpp_f32_f32_out"
+    assert row["strict_fallback_variant"] == "vocab_pack8_gemv_f32_f32_out"
+    weight.backend = "hip_gfx1100"
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["strict_fallback_variant"]
+    weight.backend = "hip_gfx1151"
+    assert qwen4_exp_lm_head_variant(weight, 2, 2048, 248320) is None
+    assert qwen4_exp_lm_head_variant(weight, 1, 2560, 248320) is None
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248319) is None
+    weight.spec.layout = "dense_bf16"
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) is None
+    weight.spec.layout = "raw_gguf"
+    weight.backend = "unregistered_backend"
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) is None
+
+
 def test_binder_reports_a_pre_binder_value_it_discards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1019,7 +1164,6 @@ def _dp2_pair_admitted(monkeypatch, decision: bool, *, layer: int = 24, rows: in
 @pytest.mark.parametrize("profile,quant,enabled", [
     (ExecutionProfile.PRODUCTION, "gguf_ud_q4_k_xl", True),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", False),
-    (ExecutionProfile.BATCH_INVARIANT, "gguf_ud_q4_k_xl", False),
     (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", False),
     (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", False),
 ])
@@ -1084,9 +1228,8 @@ def test_dp2_pair_binding_reaches_a_runner_built_after_the_bind():
     (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", "quad"),
     # This plan falls back to the strict binder, whose selections keep the
     # single-head parent.
-    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", "parent"),
+    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", "quad"),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", "parent"),
-    (ExecutionProfile.BATCH_INVARIANT, "gguf_ud_q4_k_xl", "parent"),
 ])
 def test_qsa_prefill_head_mode_follows_the_binder_scope(profile, quant, expected):
     """The binder publishes the retired switch's own scope, not a manifest row.
@@ -1106,8 +1249,7 @@ def test_qsa_prefill_head_mode_follows_the_binder_scope(profile, quant, expected
     assert "HIPENGINE_QWEN4_EXP_QSA_HEAD_PAIR" not in os.environ
 
 
-@pytest.mark.parametrize('profile', [ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION,
-                                     ExecutionProfile.BATCH_INVARIANT])
+@pytest.mark.parametrize('profile', [ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION])
 def test_raw_prefill_profile_policy_ignores_ambient_and_reaches_late_runner(monkeypatch, profile):
     from hipengine.runtime.qwen4_exp_runner import RawPrefillPolicy
     from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
@@ -1185,11 +1327,10 @@ def test_no_plan_declares_the_diagnostic_pair_leaf():
 
 @pytest.mark.parametrize("profile,quant,enabled", [
     (ExecutionProfile.PRODUCTION, "gguf_ud_q4_k_xl", True),
-    # This plan falls back to the strict binder, which binds the parent leg.
-    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", False),
+    # The Q4_K_M production plan rides the same Q8 raw-MMQ lane.
+    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", True),
     (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", True),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", False),
-    (ExecutionProfile.BATCH_INVARIANT, "gguf_ud_q4_k_xl", False),
 ])
 def test_token64_dense_leg_follows_the_q8_mmq_prefill_lane(profile, quant, enabled):
     """The leg rides the profile's Q8 raw-MMQ lane, not a process-wide switch."""
@@ -1207,11 +1348,10 @@ def test_token64_dense_leg_follows_the_q8_mmq_prefill_lane(profile, quant, enabl
 
 @pytest.mark.parametrize("profile,quant,enabled", [
     (ExecutionProfile.PRODUCTION, "gguf_ud_q4_k_xl", True),
-    # This plan falls back to the strict binder, which binds the scalar parents.
-    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", False),
+    # The Q4_K_M production plan rides the same Q8 MMQ lane.
+    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", True),
     (ExecutionProfile.FAST, "gguf_ud_q4_k_xl", True),
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", False),
-    (ExecutionProfile.BATCH_INVARIANT, "gguf_ud_q4_k_xl", False),
 ])
 def test_mmq_vector_children_follow_the_q8_mmq_lane(profile, quant, enabled):
     """Both children ride the profile's lane, not a process-wide switch."""
@@ -1443,21 +1583,67 @@ def test_fast_carries_the_production_plan_until_a_route_lands_in_it() -> None:
     assert _selection_map(fast) == _selection_map(production)
 
 
-def test_fast_is_opt_in_and_registered_only_for_the_in_envelope_quant() -> None:
-    from hipengine.execution_profiles import resolve_default_execution_profile
+def test_fast_is_opt_in_and_registered_only_for_the_ud_lane_quants() -> None:
+    from hipengine.execution_profiles import (
+        MissingRuntimeProfilePlanError,
+        resolve_default_execution_profile,
+    )
 
     register_gfx1151_kernels(replace=True)
     register_qwen4_exp_gfx1151_profiles()
-    for quant in QWEN4_EXP_QUANTS:
+    for quant in (*QWEN4_EXP_QUANTS, QWEN4_35B_A3B_QUANT):
         assert (
             resolve_default_execution_profile(
                 model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant
             )
-            is (ExecutionProfile.STRICT if quant == "gguf_q4_k_m" else ExecutionProfile.PRODUCTION)
+            is ExecutionProfile.PRODUCTION
         )
-    unregistered = _resolve(ExecutionProfile.FAST, quant="gguf_q4_k_m")
-    assert unregistered.fell_back_to_strict
-    assert unregistered.source_profile is ExecutionProfile.STRICT
+    assert _resolve(ExecutionProfile.FAST, quant=QWEN4_35B_A3B_QUANT).source_profile is (
+        ExecutionProfile.FAST)
+    with pytest.raises(MissingRuntimeProfilePlanError, match="no fast execution-profile plan"):
+        _resolve(ExecutionProfile.FAST, quant="gguf_q4_k_m")
+
+
+def test_qwen4_35b_wmma_attention_is_fast_only():
+    from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST):
+        plan = _resolve(profile, quant=QWEN4_35B_A3B_QUANT)
+        owner = SimpleNamespace(runner=SimpleNamespace())
+        plan.binder(owner, plan)
+        expected = profile is ExecutionProfile.FAST
+        for runner in (owner.runner, _inherit_lane_decisions(owner, SimpleNamespace())):
+            assert runner.qsa_wmma_enabled is expected
+        for key in (("qsa_sparse_attention", "prefill_h256_page256_sparse_rows_ge16"),
+                    ("paged_attn_decode", "qwen4exp_multirow_dense_qsa")):
+            variant = _selection_map(plan)[key]["selected_variant"]
+            assert (variant == "wmma_f16_masked_prefill_f32") is expected
+
+
+def test_bf16_wmma_is_scoped_to_fast_ple_and_indexer_shapes():
+    from hipengine.runtime import gguf_linear as gl
+
+    register_gfx1151_kernels(replace=True)
+    register_qwen4_exp_gfx1151_profiles()
+    for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST):
+        plan = _resolve(profile, quant=QWEN4_35B_A3B_QUANT)
+        owner = SimpleNamespace(runner=SimpleNamespace())
+        plan.binder(owner, plan)
+        base = gl.GGUFLinearDispatch(
+            gl.KernelKey('hip_gfx1151', 'dense_gemv', 'bf16', 'f32_hidden_f32_out'), 'dense_bf16')
+        with gl.dense_f16_gemm_session(owner.runner.dense_f16_gemm_variants):
+            for rows in (1, 511, 512, 1027, 4096, 4097):
+                for cols in (128, 512, 2048, 8192):
+                    chosen = gl._dense_f16_gemm_dispatch(
+                        base, rows=rows, in_features=2048, out_features=cols)
+                    expected = 'f32_hidden_f32_out'
+                    if 512 <= rows <= 4096:
+                        expected = 'k2048_rowtile8_col2_f32_hidden_f32_out'
+                        if profile is ExecutionProfile.FAST:
+                            expected = 'f16_wmma_f32_hidden_f32_out'
+                    assert chosen.key.variant == expected
 
 
 def test_dense_f16_projection_binding_is_runner_owned() -> None:
@@ -1475,8 +1661,8 @@ def test_dense_f16_projection_binding_is_runner_owned() -> None:
                 ("f32", "f16_wmma_f32_hidden_f32_out"))
     assert first.dense_f16_gemm_variants == expected
     assert first.runner.dense_f16_gemm_variants == expected
-    assert dict(second.runner.dense_f16_gemm_variants) == {
-        "bf16": "f32_hidden_f32_out", "f32": "f32_hidden_f32_out"}
+    # Strict selects the scalar parent, which reroutes nothing.
+    assert second.runner.dense_f16_gemm_variants == ()
     clone = SimpleNamespace()
     _inherit_lane_decisions(first, clone)
     assert clone.dense_f16_gemm_variants == expected
@@ -1629,8 +1815,9 @@ def test_production_binder_publishes_the_f16_routes_and_strict_retracts_them() -
     other.binder(other_owner, other)
     assert other_owner.gr_wide is False
     assert other_owner.runner.gr_wide is False
-    assert other.fell_back_to_strict
-    assert other_owner.gdn_colwarps_layers == other_owner.runner.gdn_colwarps_layers == ""
+    assert not other.fell_back_to_strict
+    q4km_layers = ",".join(map(str, range(27, 48)))
+    assert other_owner.gdn_colwarps_layers == other_owner.runner.gdn_colwarps_layers == q4km_layers
     assert owner.gdn_colwarps_layers == all_layers
 
     production.binder(owner, production)

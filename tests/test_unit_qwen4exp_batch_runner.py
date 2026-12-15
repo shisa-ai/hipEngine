@@ -427,6 +427,7 @@ def _fake_runner(*, slots: int = 3) -> Qwen4ExpGGUFBatchRunner:
         layers=len(runner.attention_states),
         state_slots=slots,
         runtime=runner.runtime,
+        ple_width=config.hidden_size if runner._ple_layers else 0,
     )
     runner.gdn_states = (_FakeGdn(slots, runner.runtime), _FakeGdn(slots, runner.runtime))
     runner.ple_state = _FakePle(slots, runner.runtime)
@@ -435,9 +436,9 @@ def _fake_runner(*, slots: int = 3) -> Qwen4ExpGGUFBatchRunner:
     runner.qsa_scratch = SimpleNamespace(ptr=0xB00000, closed=False)
     runner.ple_scratch = SimpleNamespace(ptr=0xC00000, closed=False)
     runner.head_scratch = SimpleNamespace(ptr=0xD00000, closed=False)
-    runner.token_ids = DeviceBuffer(0xE00000, slots * 8)
+    runner.token_ids = runner.step_metadata.token_ids
     runner.embedding = DeviceBuffer(0xE10000, slots * fixture.HIDDEN * 2)
-    runner.ple_embedding = DeviceBuffer(0xE20000, slots * fixture.HIDDEN * 4)
+    runner.ple_embedding = runner.step_metadata.ple_embedding
     runner.residual = DeviceBuffer(0xE30000, slots * fixture.RESIDUAL_WIDTH * 2)
     runner.logits = DeviceBuffer(0xE40000, slots * fixture.VOCAB * 4)
     runner.argmax_ids = DeviceBuffer(0xE50000, slots * 4)
@@ -466,17 +467,6 @@ def _install_step_fakes(monkeypatch) -> list[tuple]:
         runner_module,
         "resolve",
         lambda **kwargs: _Kernel(f"embedding:{kwargs['quant']}"),
-    )
-    monkeypatch.setattr(
-        runner_module,
-        "copy_host_array_to_device",
-        lambda buffer, array, nbytes=None, runtime=None: events.append(
-            (
-                "h2d",
-                int(buffer.ptr),
-                int(nbytes if nbytes is not None else array.nbytes),
-            )
-        ),
     )
     monkeypatch.setattr(
         runner_module,
@@ -582,8 +572,11 @@ def _use_two_qsa_layers(runner: Qwen4ExpGGUFBatchRunner) -> None:
     )
     runner.index_states = (_FakeIndex(runner.state_slots, runner.runtime), _FakeIndex(runner.state_slots, runner.runtime))
     runner.step_metadata = Qwen4ExpBatchStepMetadata.allocate(
-        layers=2, state_slots=runner.state_slots, runtime=runner.runtime
+        layers=2, state_slots=runner.state_slots, runtime=runner.runtime,
+        ple_width=two_qsa.hidden_size if runner._ple_layers else 0,
     )
+    runner.token_ids = runner.step_metadata.token_ids
+    runner.ple_embedding = runner.step_metadata.ple_embedding
 
 
 def _packed_uploads(
@@ -599,7 +592,7 @@ def _packed_uploads(
     return [
         call[3]
         for call in runner.runtime.calls
-        if call[0] == "memcpy" and call[1] == metadata.buffer.ptr
+        if call[0] == "memcpy" and call[1] == metadata.upload_buffer.ptr
     ]
 
 
@@ -1380,7 +1373,7 @@ def test_step_uploads_packed_metadata_once_for_every_qsa_layer(monkeypatch) -> N
     runner.runtime.calls.clear()
     runner.step([7, 3], slots=[0, 1], owners=[owner_two, owner_zero], capture_logits=False)
     uploads = _packed_uploads(runner, metadata)
-    assert uploads == [metadata.buffer.nbytes], (
+    assert uploads == [metadata.upload_buffer.nbytes], (
         "a 2-layer step must publish its packed metadata exactly once"
     )
     # Every owner is published before the first QSA layer reads its metadata.
@@ -1454,7 +1447,7 @@ def test_step_restages_the_packed_metadata_after_slot_reuse(monkeypatch) -> None
     # retired request's row instead of leaving it in the packed copy.
     assert metadata.buffer.ptr == buffer_ptr
     assert _packed_payload(runner)[0, STEP_POSITION_COLUMN, 0] == 0
-    assert _packed_uploads(runner, metadata) == [metadata.buffer.nbytes]
+    assert _packed_uploads(runner, metadata) == [metadata.upload_buffer.nbytes]
     assert runner.position(1) == 1
 
 
@@ -1519,7 +1512,7 @@ def test_step_survives_a_failed_packed_upload_by_poisoning_its_rows(monkeypatch)
 
     def failing_memcpy(destination, source, nbytes, kind) -> None:
         calls["n"] += 1
-        if destination == metadata.buffer.ptr:
+        if destination == metadata.upload_buffer.ptr:
             raise RuntimeError("injected packed upload failure")
         real_memcpy(destination, source, nbytes, kind)
 
@@ -1604,14 +1597,10 @@ def _install_head_graph_fakes(monkeypatch, runner: Qwen4ExpGGUFBatchRunner) -> N
     def d2h(host_ptr, buffer, nbytes=None, runtime=None):
         runtime.calls.append(("d2h", int(buffer.ptr)))
 
-    def h2d(buffer, array, nbytes=None, runtime=None):
-        runtime.calls.append(("h2d", int(buffer.ptr)))
-
     monkeypatch.setattr(runner_module, "run_qwen4_exp_gr_read", gr_read)
     monkeypatch.setattr(runner_module, "launch_gguf_linear", lm_head)
     monkeypatch.setattr(runner_module, "argmax_f32_rows_i32", argmax)
     monkeypatch.setattr(runner_module, "copy_device_to_host", d2h)
-    monkeypatch.setattr(runner_module, "copy_host_array_to_device", h2d)
 
 
 def _graph_runner(
@@ -1885,35 +1874,26 @@ def test_batch_owner_declares_mixed_target_support() -> None:
 # -- host-source ownership ---------------------------------------------------
 
 
-def test_step_routes_token_and_ple_uploads_through_the_owning_array_api(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install_step_fakes(monkeypatch)
-    calls: list[tuple[object, np.ndarray, int | None]] = []
-    real_upload = runner_module.copy_host_array_to_device
-
-    def recording_upload(buffer, array, nbytes=None, *, runtime=None):
-        calls.append((buffer, array, nbytes))
-        real_upload(buffer, array, nbytes, runtime=runtime)
-
-    monkeypatch.setattr(
-        runner_module, "copy_host_array_to_device", recording_upload
-    )
+def test_step_uploads_tokens_and_ple_before_the_first_launch(monkeypatch) -> None:
+    events = _install_step_fakes(monkeypatch)
     runner = _fake_runner(slots=2)
     owner = runner.admit(0)
+    metadata = runner.step_metadata
+    original = runner.runtime.memcpy
+
+    def copy(destination, source, nbytes, kind):
+        if destination == metadata.upload_buffer.ptr:
+            events.append(("step_upload",))
+        return original(destination, source, nbytes, kind)
+
+    monkeypatch.setattr(runner.runtime, "memcpy", copy)
     runner.step([3], slots=[0], owners=[owner], capture_logits=False)
 
-    assert len(calls) == 2
-    token_buffer, tokens, token_nbytes = calls[0]
-    assert token_buffer is runner.token_ids
-    assert tokens.tolist() == [3]
-    assert tokens.flags.c_contiguous
-    assert token_nbytes == tokens.nbytes == 8
-    ple_buffer, ple_rows, ple_nbytes = calls[1]
-    assert ple_buffer is runner.ple_embedding
-    assert ple_rows.flags.c_contiguous
-    assert ple_rows.shape[0] == 1
-    assert ple_nbytes == ple_rows.nbytes
+    assert events[0] == ("step_upload",)
+    assert _packed_uploads(runner, metadata) == [metadata.upload_buffer.nbytes]
+    assert metadata._token_host[0] == 3
+    assert runner.token_ids is metadata.token_ids
+    assert runner.ple_embedding is metadata.ple_embedding
 
 
 def test_step_contiguizes_a_strided_ple_stage_without_changing_its_bytes(
@@ -1933,27 +1913,13 @@ def test_step_contiguizes_a_strided_ple_stage_without_changing_its_bytes(
     monkeypatch.setattr(
         runner_module, "stage_qwen4_exp_ple_rows", strided_stage
     )
-    calls: list[tuple[object, np.ndarray, int | None]] = []
-    real_upload = runner_module.copy_host_array_to_device
-
-    def recording_upload(buffer, array, nbytes=None, *, runtime=None):
-        calls.append((buffer, array, nbytes))
-        real_upload(buffer, array, nbytes, runtime=runtime)
-
-    monkeypatch.setattr(
-        runner_module, "copy_host_array_to_device", recording_upload
-    )
     runner = _fake_runner(slots=2)
     owner = runner.admit(0)
     runner.step([3], slots=[0], owners=[owner], capture_logits=False)
 
-    assert len(staged_ref) == 1
-    staged = staged_ref[0]
+    staged, = staged_ref
     assert not staged.flags.c_contiguous
-    ple_calls = [call for call in calls if call[0] is runner.ple_embedding]
-    assert len(ple_calls) == 1
-    _, uploaded, nbytes = ple_calls[0]
-    assert uploaded.flags.c_contiguous
-    assert nbytes == staged.nbytes
-    assert uploaded.nbytes == staged.nbytes
-    assert np.array_equal(uploaded, staged)
+    metadata = runner.step_metadata
+    packet = runner.runtime.device_read(metadata.upload_buffer.ptr, metadata.upload_buffer.nbytes)
+    uploaded = np.frombuffer(packet[:staged.nbytes], dtype=np.float32).reshape(staged.shape)
+    np.testing.assert_array_equal(uploaded, staged)

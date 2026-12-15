@@ -1,0 +1,1476 @@
+{
+  "schema": 1,
+  "status": "diagnostic",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "model_path": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+  "hardware": "AMD Radeon 8060S (gfx1151), Ryzen AI Max+ 395, 120 GiB unified",
+  "weights": {
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "shards": [
+      {
+        "bytes": 24719106144,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+      },
+      {
+        "bytes": 11520258240,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "commands": {
+    "probe": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/q5_repair_exact_ab.py",
+    "ab": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/q5_repair_native_public.py",
+    "trace": "source /tmp/gfx1151_env.sh; out=/tmp/qwen4-opt/q5-repair-native-trace; mkdir -p \"$out\"; hipcc --version > \"$out/compiler.txt\"; PYTHONPATH=. HIPENGINE_COMPILER_VERSION_FILE=\"$out/compiler.txt\" HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace --output-format csv --output-directory \"$out\" -- \"$GPY\" -u /tmp/qwen4-opt/q5_repair_native_public.py --trace"
+  },
+  "kernel_patch_sha256": "33646ea7ed7c3069c06a245e55564fe15661121daca4fcab1ec2a6eb9ce3935b",
+  "benchmark_scripts_sha256": {
+    "q5_repair_exact_ab.py": "231a8c874b1cde1f5099ef64cbb137e3119ab9cf53b1ed6dbccf1636a788b117",
+    "q5_repair_native_public.py": "61c44f12e3abada615be21e58c518eaedf145adcd51d634f4db47ce5f6b82a27"
+  },
+  "probe": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "17383aa7d5ed3c9133a386aa7cf0e4c1315a7cb1",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "1aae68bbbc438442ae83331beac0d58ebff503e751b998e6f0ced1c0ee8c15d0",
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "probes": {
+      "dpp": "5c0ef1dd74dcaa503f4ee81960a2baac30afff44dd38f3aa8ee35e953311a00b",
+      "native": "0aa0497ba4901d6a4e76818b1a7917e67d573ddaf8b2c42d165ec88d8524d5c9"
+    },
+    "chunk": 4096,
+    "rows": [
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "ms": 1214.740177,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "dpp",
+        "ms": 1174.461457,
+        "calls": {
+          "dpp": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "native",
+        "ms": 1167.815843,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "native",
+        "ms": 1168.970383,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "dpp",
+        "ms": 1180.229508,
+        "calls": {
+          "dpp": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "code-p512",
+        "tokens": 512,
+        "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "ms": 1185.184904,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "prompt_sha256": "fa234ce940e319521ecd42e14d1e38da7ff3a82ff7782f1077c9014b63bc61b9",
+        "arm": "parent",
+        "ms": 2167.916238,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "prompt_sha256": "fa234ce940e319521ecd42e14d1e38da7ff3a82ff7782f1077c9014b63bc61b9",
+        "arm": "dpp",
+        "ms": 2230.484573,
+        "calls": {
+          "dpp": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "prompt_sha256": "fa234ce940e319521ecd42e14d1e38da7ff3a82ff7782f1077c9014b63bc61b9",
+        "arm": "native",
+        "ms": 2188.349722,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "prompt_sha256": "fa234ce940e319521ecd42e14d1e38da7ff3a82ff7782f1077c9014b63bc61b9",
+        "arm": "native",
+        "ms": 2196.993426,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "prompt_sha256": "fa234ce940e319521ecd42e14d1e38da7ff3a82ff7782f1077c9014b63bc61b9",
+        "arm": "dpp",
+        "ms": 2197.288907,
+        "calls": {
+          "dpp": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_ja-p1024",
+        "tokens": 777,
+        "prompt_sha256": "fa234ce940e319521ecd42e14d1e38da7ff3a82ff7782f1077c9014b63bc61b9",
+        "arm": "parent",
+        "ms": 2209.350088,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p1024",
+        "tokens": 1024,
+        "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+        "arm": "parent",
+        "ms": 2332.06725,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p1024",
+        "tokens": 1024,
+        "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+        "arm": "dpp",
+        "ms": 2316.863282,
+        "calls": {
+          "dpp": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p1024",
+        "tokens": 1024,
+        "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+        "arm": "native",
+        "ms": 2294.042664,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p1024",
+        "tokens": 1024,
+        "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+        "arm": "native",
+        "ms": 2285.983542,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p1024",
+        "tokens": 1024,
+        "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+        "arm": "dpp",
+        "ms": 2313.366982,
+        "calls": {
+          "dpp": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p1024",
+        "tokens": 1024,
+        "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+        "arm": "parent",
+        "ms": 2316.127997,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "ms": 9774.491151,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "dpp",
+        "ms": 9739.309992,
+        "calls": {
+          "dpp": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "native",
+        "ms": 9653.13012,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "native",
+        "ms": 9638.794067,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "dpp",
+        "ms": 9735.907979,
+        "calls": {
+          "dpp": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "ms": 9737.498674,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      }
+    ]
+  },
+  "confirmation": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "17383aa7d5ed3c9133a386aa7cf0e4c1315a7cb1",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "1aae68bbbc438442ae83331beac0d58ebff503e751b998e6f0ced1c0ee8c15d0",
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "probes": {
+      "native": "0aa0497ba4901d6a4e76818b1a7917e67d573ddaf8b2c42d165ec88d8524d5c9"
+    },
+    "chunk": 4096,
+    "rows": [
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "ms": 9443.643963,
+        "warmup": true,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "native",
+        "ms": 9624.000782,
+        "warmup": true,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "native",
+        "ms": 9627.475797,
+        "warmup": false,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "ms": 9736.321589,
+        "warmup": false,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "ms": 9759.645592,
+        "warmup": false,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "native",
+        "ms": 9634.844487,
+        "warmup": false,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "native",
+        "ms": 9642.40196,
+        "warmup": false,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "ms": 9738.467749,
+        "warmup": false,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "ms": 9743.890966,
+        "warmup": true,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "native",
+        "ms": 9635.832572,
+        "warmup": true,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "native",
+        "ms": 9635.834541,
+        "warmup": false,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "ms": 9748.005797,
+        "warmup": false,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "ms": 9750.791232,
+        "warmup": false,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "native",
+        "ms": 9644.423164,
+        "warmup": false,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "native",
+        "ms": 9629.664515,
+        "warmup": false,
+        "calls": {
+          "native": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "ms": 9751.89996,
+        "warmup": false,
+        "calls": {
+          "parent": 16
+        },
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true
+      }
+    ]
+  },
+  "runner": {
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "command": [
+      "/tmp/qwen4-opt/q5_repair_native_public.py"
+    ],
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "17383aa7d5ed3c9133a386aa7cf0e4c1315a7cb1",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "ccbcf3dc4263505b16ffcd8e82340305034b0025f1e3615e8e073f05b4739c44",
+    "profile": "strict",
+    "chunk": 4096,
+    "transitions": 128,
+    "rows": [
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 9532.74152,
+        "prefill_tok_s": 429.6770232788186,
+        "decode_ms": 4089.793001,
+        "decode_tok_s": 31.297427514962877,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2616318592396917,
+            2616328125138437
+          ],
+          "decode": [
+            2616328125141382,
+            2616332214934383
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 808640512,
+          "rss_anon_bytes": 462680064,
+          "rss_file_bytes": 308441088,
+          "host_mem_available_bytes": 101108047872,
+          "host_mem_free_bytes": 22581506048,
+          "host_swap_free_bytes": 85765525504,
+          "process_read_bytes": 0,
+          "minor_faults": 5995447,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 9716.488675,
+        "prefill_tok_s": 421.5514613359028,
+        "decode_ms": 4080.113567,
+        "decode_tok_s": 31.371675787474473,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2616332216789002,
+            2616341933277677
+          ],
+          "decode": [
+            2616341933285692,
+            2616346013399259
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 809689088,
+          "rss_anon_bytes": 463728640,
+          "rss_file_bytes": 308441088,
+          "host_mem_available_bytes": 101168566272,
+          "host_mem_free_bytes": 22641958912,
+          "host_swap_free_bytes": 85765525504,
+          "process_read_bytes": 0,
+          "minor_faults": 5996265,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 9693.184906,
+        "prefill_tok_s": 422.56492986785076,
+        "decode_ms": 4071.875255,
+        "decode_tok_s": 31.435147686026056,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2616346015547078,
+            2616355708731984
+          ],
+          "decode": [
+            2616355708735971,
+            2616359780611226
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 809750528,
+          "rss_anon_bytes": 463790080,
+          "rss_file_bytes": 308441088,
+          "host_mem_available_bytes": 101151449088,
+          "host_mem_free_bytes": 22624755712,
+          "host_swap_free_bytes": 85765525504,
+          "process_read_bytes": 0,
+          "minor_faults": 5996833,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 9762.092752,
+        "prefill_tok_s": 419.5821637897095,
+        "decode_ms": 4068.12411,
+        "decode_tok_s": 31.464133477481344,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2616359782924987,
+            2616369545017739
+          ],
+          "decode": [
+            2616369545021917,
+            2616373613146027
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 809889792,
+          "rss_anon_bytes": 463929344,
+          "rss_file_bytes": 308441088,
+          "host_mem_available_bytes": 101168488448,
+          "host_mem_free_bytes": 22641295360,
+          "host_swap_free_bytes": 85765525504,
+          "process_read_bytes": 0,
+          "minor_faults": 5997395,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 9752.417554,
+        "prefill_tok_s": 419.9984237057207,
+        "decode_ms": 4054.654111,
+        "decode_tok_s": 31.56866072811112,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2616373615596394,
+            2616383368013948
+          ],
+          "decode": [
+            2616383368018065,
+            2616387422672176
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 809889792,
+          "rss_anon_bytes": 463929344,
+          "rss_file_bytes": 308441088,
+          "host_mem_available_bytes": 101141897216,
+          "host_mem_free_bytes": 22632865792,
+          "host_swap_free_bytes": 85765525504,
+          "process_read_bytes": 0,
+          "minor_faults": 5997959,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 9654.85902,
+        "prefill_tok_s": 424.2423417592275,
+        "decode_ms": 4060.254184,
+        "decode_tok_s": 31.52511990613837,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2616387425242217,
+            2616397080101237
+          ],
+          "decode": [
+            2616397080105686,
+            2616401140359870
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 809889792,
+          "rss_anon_bytes": 463929344,
+          "rss_file_bytes": 308441088,
+          "host_mem_available_bytes": 101111046144,
+          "host_mem_free_bytes": 22597754880,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 5998521,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 9651.789656,
+        "prefill_tok_s": 424.3772549947497,
+        "decode_ms": 4061.484119,
+        "decode_tok_s": 31.51557318695501,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2616401143092247,
+            2616410794881903
+          ],
+          "decode": [
+            2616410794886181,
+            2616414856370300
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 809889792,
+          "rss_anon_bytes": 463929344,
+          "rss_file_bytes": 308441088,
+          "host_mem_available_bytes": 101137809408,
+          "host_mem_free_bytes": 22623977472,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 5999083,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 9738.905552,
+        "prefill_tok_s": 420.58114006032616,
+        "decode_ms": 4053.17089,
+        "decode_tok_s": 31.58021299220374,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2616414859186203,
+            2616424598091755
+          ],
+          "decode": [
+            2616424598096123,
+            2616428651267013
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 809893888,
+          "rss_anon_bytes": 463933440,
+          "rss_file_bytes": 308441088,
+          "host_mem_available_bytes": 101137219584,
+          "host_mem_free_bytes": 22622203904,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 5999646,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 9754.225192,
+        "prefill_tok_s": 419.9205902442528,
+        "decode_ms": 4057.174757,
+        "decode_tok_s": 31.54904771581669,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2616428654246152,
+            2616438408471344
+          ],
+          "decode": [
+            2616438408475381,
+            2616442465650138
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1036648448,
+          "rss_anon_bytes": 463933440,
+          "rss_file_bytes": 535195648,
+          "host_mem_available_bytes": 101133705216,
+          "host_mem_free_bytes": 22618669056,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 6003553,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 9641.920116,
+        "prefill_tok_s": 424.8116506589817,
+        "decode_ms": 4049.80788,
+        "decode_tok_s": 31.60643758735538,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2616442468809485,
+            2616452110729601
+          ],
+          "decode": [
+            2616452110734069,
+            2616456160541949
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1036648448,
+          "rss_anon_bytes": 463933440,
+          "rss_file_bytes": 535195648,
+          "host_mem_available_bytes": 101139181568,
+          "host_mem_free_bytes": 22624137216,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 6004115,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 9648.568932,
+        "prefill_tok_s": 424.5189135163241,
+        "decode_ms": 4050.230163,
+        "decode_tok_s": 31.603142253325814,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2616456163855946,
+            2616465812424878
+          ],
+          "decode": [
+            2616465812429527,
+            2616469862659690
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1036652544,
+          "rss_anon_bytes": 463937536,
+          "rss_file_bytes": 535195648,
+          "host_mem_available_bytes": 101131272192,
+          "host_mem_free_bytes": 22616227840,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 6004678,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 9756.795686,
+        "prefill_tok_s": 419.80995931659606,
+        "decode_ms": 4052.45011,
+        "decode_tok_s": 31.585829936349295,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2616469865950214,
+            2616479622745900
+          ],
+          "decode": [
+            2616479622750268,
+            2616483675200378
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1036652544,
+          "rss_anon_bytes": 463937536,
+          "rss_file_bytes": 535195648,
+          "host_mem_available_bytes": 101139951616,
+          "host_mem_free_bytes": 22624899072,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 6005240,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 9745.174502,
+        "prefill_tok_s": 420.3105854245482,
+        "decode_ms": 4052.654314,
+        "decode_tok_s": 31.58423839847891,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2616483678682050,
+            2616493423856552
+          ],
+          "decode": [
+            2616493423860790,
+            2616497476515104
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1036652544,
+          "rss_anon_bytes": 463937536,
+          "rss_file_bytes": 535195648,
+          "host_mem_available_bytes": 101129953280,
+          "host_mem_free_bytes": 22614880256,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 6005802,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 9660.344998,
+        "prefill_tok_s": 424.00142032691406,
+        "decode_ms": 4054.815738,
+        "decode_tok_s": 31.56740238537567,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2616497480196391,
+            2616507140541389
+          ],
+          "decode": [
+            2616507140545326,
+            2616511195361064
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1036652544,
+          "rss_anon_bytes": 463937536,
+          "rss_file_bytes": 535195648,
+          "host_mem_available_bytes": 101136322560,
+          "host_mem_free_bytes": 22621245440,
+          "host_swap_free_bytes": 85765533696,
+          "process_read_bytes": 0,
+          "minor_faults": 6006364,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 9656.341308,
+        "prefill_tok_s": 424.1772188195733,
+        "decode_ms": 4054.626922,
+        "decode_tok_s": 31.56887241720929,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2616511199156866,
+            2616520855498174
+          ],
+          "decode": [
+            2616520855503374,
+            2616524910130296
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1036652544,
+          "rss_anon_bytes": 463937536,
+          "rss_file_bytes": 535195648,
+          "host_mem_available_bytes": 101131341824,
+          "host_mem_free_bytes": 22616248320,
+          "host_swap_free_bytes": 85765545984,
+          "process_read_bytes": 0,
+          "minor_faults": 6006926,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 9754.14959,
+        "prefill_tok_s": 419.9238449448467,
+        "decode_ms": 4056.418821,
+        "decode_tok_s": 31.55492705470809,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2616524914073534,
+            2616534668223124
+          ],
+          "decode": [
+            2616534668227833,
+            2616538724646654
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1036652544,
+          "rss_anon_bytes": 463937536,
+          "rss_file_bytes": 535195648,
+          "host_mem_available_bytes": 101149556736,
+          "host_mem_free_bytes": 22634459136,
+          "host_swap_free_bytes": 85765545984,
+          "process_read_bytes": 0,
+          "minor_faults": 6007488,
+          "major_faults": 0
+        },
+        "calls": {
+          "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+        }
+      }
+    ]
+  },
+  "runner_summary": {
+    "general_en-p4096": {
+      "parent": {
+        "prefill_ms": 9752.417554,
+        "prefill_tok_s": 419.9984237057207,
+        "decode_tok_s": 31.56866072811112
+      },
+      "default": {
+        "prefill_ms": 9654.85902,
+        "prefill_tok_s": 424.2423417592275,
+        "decode_tok_s": 31.51557318695501
+      }
+    },
+    "mixed_ja_en-p4096": {
+      "parent": {
+        "prefill_ms": 9754.14959,
+        "prefill_tok_s": 419.9238449448467,
+        "decode_tok_s": 31.58423839847891
+      },
+      "default": {
+        "prefill_ms": 9656.341308,
+        "prefill_tok_s": 424.1772188195733,
+        "decode_tok_s": 31.56887241720929
+      }
+    }
+  },
+  "public": [
+    {
+      "case": "code-p512",
+      "tokens": 512,
+      "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+      "output_sha256": "57817a3782d6225e565c24db192bb308fe508e56e5f94c17fa8559ce0b5f204c",
+      "arm": "parent",
+      "calls": {
+        "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+      }
+    },
+    {
+      "case": "code-p512",
+      "tokens": 512,
+      "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+      "output_sha256": "57817a3782d6225e565c24db192bb308fe508e56e5f94c17fa8559ce0b5f204c",
+      "arm": "default",
+      "calls": {
+        "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+      }
+    },
+    {
+      "case": "general_ja-p1024",
+      "tokens": 777,
+      "prompt_sha256": "fa234ce940e319521ecd42e14d1e38da7ff3a82ff7782f1077c9014b63bc61b9",
+      "output_sha256": "0ed77d5ef5b04bf41d47b07abaa5aa01a00aac5c31ddf6ca56e44022951da8aa",
+      "arm": "parent",
+      "calls": {
+        "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+      }
+    },
+    {
+      "case": "general_ja-p1024",
+      "tokens": 777,
+      "prompt_sha256": "fa234ce940e319521ecd42e14d1e38da7ff3a82ff7782f1077c9014b63bc61b9",
+      "output_sha256": "0ed77d5ef5b04bf41d47b07abaa5aa01a00aac5c31ddf6ca56e44022951da8aa",
+      "arm": "default",
+      "calls": {
+        "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+      }
+    },
+    {
+      "case": "mixed_ja_en-p1024",
+      "tokens": 1024,
+      "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+      "output_sha256": "f4316acde22849cba8034c4eebde48245d10dba798fa0856e5e7a894a348f136",
+      "arm": "parent",
+      "calls": {
+        "selected_dual_sparse_exact_repair_bf16/gguf_q5_k": 16
+      }
+    },
+    {
+      "case": "mixed_ja_en-p1024",
+      "tokens": 1024,
+      "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+      "output_sha256": "f4316acde22849cba8034c4eebde48245d10dba798fa0856e5e7a894a348f136",
+      "arm": "default",
+      "calls": {
+        "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+      }
+    }
+  ],
+  "trace": {
+    "sample": {
+      "case_id": "general_en-p4096",
+      "category": "general_en",
+      "prompt_tokens": 4096,
+      "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+      "arm": "default",
+      "repetition": 0,
+      "warmup": false,
+      "prefill_ms": 9744.231581,
+      "prefill_tok_s": 420.3512576596264,
+      "decode_ms": 4691.765015,
+      "decode_tok_s": 27.281843739141312,
+      "decode_transitions": 128,
+      "output_token_count": 129,
+      "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+      "phase_windows_ns": {
+        "prefill": [
+          2616559665139660,
+          2616569409371241
+        ],
+        "decode": [
+          2616569409376160,
+          2616574101141175
+        ]
+      },
+      "memory_after": {
+        "rss_bytes": 841285632,
+        "rss_anon_bytes": 485068800,
+        "rss_file_bytes": 318697472,
+        "host_mem_available_bytes": 101064781824,
+        "host_mem_free_bytes": 22522318848,
+        "host_swap_free_bytes": 85765545984,
+        "process_read_bytes": 0,
+        "minor_faults": 6009128,
+        "major_faults": 0
+      },
+      "calls": {
+        "selected_dual_sparse_exact_repair_k2048_dpp_bf16/gguf_q5_k": 16
+      }
+    },
+    "kernels": {
+      "void (anonymous namespace)::gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel<true>(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int const*, int const*, long, long, long, long, long, long, long)": {
+        "launches": 16,
+        "device_ms": 340.43817
+      }
+    },
+    "prefill_kernel_total_ms": 9640.385939,
+    "prefill_top_kernels_ms": {
+      "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true>": 2920.540069,
+      "q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<true, true, 4, true, 256>": 953.536159,
+      "qsa_sparse_attention_h256_wave_rows_f32_kernel<true, 1>": 808.345102,
+      "gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, 3, 16, false>": 685.34176,
+      "gguf_k_selected_grouped_k512_reuse_kernel<6, 8, false, 4, true>": 664.159185,
+      "qwen4_exp_gdn_prefill_f32_kernel<true, true, true>": 662.436048,
+      "gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short>": 536.199845,
+      "dense_gemv_f32_bf16w_f32_out_kernel": 497.811002,
+      "gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true>": 471.739664,
+      "gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel<true>": 340.43817,
+      "qwen35_paged_full_attn_decode_context_tensor_batch_kernel<true, 2, false, int, 4>": 304.406243,
+      "qwen35_router_logits_f32_token_tile_dense_exact_kernel<4>": 166.251978,
+      "gguf_q4_k_selected_dual_sparse_exact_repair_bf16_kernel": 130.923014,
+      "dense_gemv_out_kernel<float, float, false>": 126.679585,
+      "grouped_rmsnorm_bf16_f32_kernel": 84.711721
+    },
+    "decode_kernel_total_ms": 3707.908037,
+    "decode_top_kernels_ms_per_step": {
+      "gguf_k_pack8_prefill_out_kernel<float, float, 8>": 7.716167140625,
+      "gguf_k_selected_prefill_out_kernel<unsigned short, unsigned short, 5>": 3.93578384375,
+      "gguf_q4_k_selected_dual_silu_logical128_t64_kernel<unsigned short>": 3.6078343203125,
+      "gguf_k_pack8_prefill_out_kernel<float, float, 6>": 2.0498677109375,
+      "gguf_k_selected_pack8_prefill_out_kernel<unsigned short, unsigned short, 5>": 1.78915253125,
+      "qwen4_exp_gdn_decode_f32_kernel": 1.6198881171875,
+      "qwen4_exp_gr_down_pack8_decode_kernel": 1.556234125,
+      "gguf_k_selected_pack8_prefill_out_kernel<unsigned short, unsigned short, 6>": 1.2233546484375,
+      "qwen4_exp_gr_up_mean_pack8_decode_kernel": 1.177076515625,
+      "qsa_sparse_attention_paged_bf16_ordered_values_v2_f32_kernel": 1.132340515625,
+      "dense_gemv_out_kernel<float, float, false>": 0.6877183125,
+      "grouped_rmsnorm_bf16_f32_kernel": 0.3943776875,
+      "dense_gemv_f32_bf16w_f32_out_kernel": 0.3462959140625,
+      "qsa_topk_expand_f32_i64_kernel": 0.294952546875,
+      "qwen35_router_select_cast_bf16_kernel": 0.25098290625
+    }
+  },
+  "notes": [
+    "One concurrent greedy request, BF16 KV, 4096 prefill chunk, 128 decode transitions (129 output IDs including prefill root).",
+    "The strict runner uses the compact serving capture options. Warmup is one alternating pair per case; three measured repetitions per arm.",
+    "Only the registered sparse repair differs between runner A/B arms. The public smoke compares greedy output and scope, not API throughput.",
+    "The measured registered code is the working-tree patch over the recorded source commit. No claim about performance on gfx1100."
+  ]
+}

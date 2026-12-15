@@ -1,0 +1,1115 @@
+{
+  "schema": 1,
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "AMD Radeon 8060S (gfx1151) desktop",
+  "model_path": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+  "weights": {
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "shards": [
+      {
+        "bytes": 24719106144,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+      },
+      {
+        "bytes": 11520258240,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "execution_profile": "strict",
+  "commands": {
+    "screen": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q5_gate_meta_screen.py",
+    "public": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -u /tmp/qwen4-opt/q5_gate_meta_public.py --build-parent; \"$GPY\" -u /tmp/qwen4-opt/q5_gate_meta_public.py",
+    "trace": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; d=/tmp/qwen4-opt/q5-gate-meta-trace; hipcc --version > \"$d/compiler.txt\"; export HIPENGINE_COMPILER_VERSION_FILE=\"$d/compiler.txt\" HIPENGINE_REQUIRE_CACHED_BUILD=1; for arm in parent default; do flag=(); if [ \"$arm\" = parent ]; then flag=(--parent); fi; rocprofv3 --kernel-trace --output-format csv --output-directory \"$d/$arm\" -- \"$GPY\" -u /tmp/qwen4-opt/q5_gate_meta_public.py general_en-p4096 \"$d/$arm/phases.json\" --trace \"${flag[@]}\"; done",
+    "gpu_tests": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -m pytest -o addopts='' -q tests/test_gpu_qwen4exp_q5_k_iu8_exact.py",
+    "cpu_tests": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" -m pytest -o addopts='' -q tests/test_unit_qwen4_exp_profiles.py tests/test_unit_gfx1151_backend.py",
+    "isa": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; \"$GPY\" /tmp/qwen4-opt/check_q5_gate_meta_isa.py"
+  },
+  "script_sha256": {
+    "q5_gate_meta_screen.py": "fb92d733c655d6a6cc085f8b1f51744663d6b8493f046b8faf7f3ed701e1c597",
+    "q5_gate_meta_build.py": "a194756887a877a733654088d40bed76bdc5a9a932aa314d456b609ccde4ca35",
+    "q5_gate_meta_public.py": "a911bd324f9f5c86360c254898b74c0e140e860e680d51acf3bcec6bd90d4ce0",
+    "qwen4_public_phase_trace.py": "695fcc31a9266c2a5161e2b56dd8c08e1a90dde902e62470c2d4197a81fc153f",
+    "package_q5_gate_meta.py": "d6a58fdcf119e50551944cf49c47069d46fa1ae7b4a06532b767943d9986cdcc",
+    "check_q5_gate_meta_isa.py": "3f00b41dcff77529db03f72b61f1d85d8fd2828bb98aba5c2ed5f6317a126c8e",
+    "check_q6_full_tile_isa.py": "1e3233c1433c3f83bfdbd962dcfd83130c037551617c036b499c5be28038a1d4"
+  },
+  "resident": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "86425bad205b7a9f67eab9665464792634403fda",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "probe_sha256": "103ce98982e198858c5947a089922df4a386c6a4accf409f880e9970c23a7e0e",
+    "samples": [
+      {
+        "case": "code-p4096",
+        "ordinal": 0,
+        "rows": 32768,
+        "risk_count": 710879,
+        "exact_output_and_queue": true,
+        "timings_ms": {
+          "stock": [
+            22.679275512695312,
+            22.92814064025879,
+            22.93824005126953,
+            22.809438705444336,
+            22.78016471862793,
+            22.83409309387207,
+            22.677871704101562,
+            22.60440444946289,
+            22.411762237548828,
+            22.10356330871582,
+            22.08527946472168,
+            21.944576263427734
+          ],
+          "clone": [
+            22.94031524658203,
+            23.41267967224121,
+            22.83425521850586,
+            22.84210968017578,
+            22.982112884521484,
+            22.794939041137695,
+            22.57168197631836,
+            22.453899383544922,
+            22.34754180908203,
+            22.417232513427734,
+            21.95873260498047,
+            22.01123046875
+          ],
+          "paired": [
+            22.71631622314453,
+            22.889278411865234,
+            22.585588455200195,
+            22.652191162109375,
+            22.716312408447266,
+            23.458026885986328,
+            22.424083709716797,
+            22.32550048828125,
+            22.135623931884766,
+            21.91480827331543,
+            21.750219345092773,
+            23.322891235351562
+          ],
+          "swizzled": [
+            24.30954360961914,
+            23.473173141479492,
+            23.344532012939453,
+            23.388216018676758,
+            23.23244285583496,
+            24.106443405151367,
+            23.087369918823242,
+            22.929271697998047,
+            22.742002487182617,
+            22.63167381286621,
+            22.629711151123047,
+            22.420799255371094
+          ]
+        },
+        "medians_ms": {
+          "stock": 22.678573608398438,
+          "clone": 22.683310508728027,
+          "paired": 22.618889808654785,
+          "swizzled": 23.1599063873291
+        }
+      },
+      {
+        "case": "code-p4096",
+        "ordinal": 7,
+        "rows": 32768,
+        "risk_count": 704814,
+        "exact_output_and_queue": true,
+        "timings_ms": {
+          "stock": [
+            23.025846481323242,
+            22.946596145629883,
+            23.040884017944336,
+            23.963504791259766,
+            22.73235511779785,
+            22.798175811767578,
+            22.720069885253906,
+            22.512130737304688,
+            23.70822525024414,
+            22.292438507080078,
+            23.51109504699707,
+            22.04143524169922
+          ],
+          "clone": [
+            22.932641983032227,
+            23.049419403076172,
+            22.945903778076172,
+            23.565988540649414,
+            22.76628875732422,
+            22.5996150970459,
+            22.679805755615234,
+            22.516979217529297,
+            22.878860473632812,
+            22.315000534057617,
+            23.29047203063965,
+            22.035715103149414
+          ],
+          "paired": [
+            22.66762351989746,
+            22.717756271362305,
+            22.632436752319336,
+            22.54911994934082,
+            22.473617553710938,
+            22.354154586791992,
+            22.160432815551758,
+            22.275888442993164,
+            21.967147827148438,
+            22.023653030395508,
+            22.017803192138672,
+            21.724172592163086
+          ],
+          "swizzled": [
+            23.430856704711914,
+            23.430776596069336,
+            23.488283157348633,
+            23.462875366210938,
+            23.376672744750977,
+            23.105243682861328,
+            22.99608039855957,
+            23.194091796875,
+            22.77630615234375,
+            22.723047256469727,
+            22.552125930786133,
+            22.48243522644043
+          ]
+        },
+        "medians_ms": {
+          "stock": 22.87238597869873,
+          "clone": 22.822574615478516,
+          "paired": 22.315021514892578,
+          "swizzled": 23.149667739868164
+        }
+      },
+      {
+        "case": "code-p4096",
+        "ordinal": 15,
+        "rows": 32768,
+        "risk_count": 724437,
+        "exact_output_and_queue": true,
+        "timings_ms": {
+          "stock": [
+            22.92731285095215,
+            22.58647918701172,
+            22.49089241027832,
+            22.459211349487305,
+            22.225311279296875,
+            22.214651107788086,
+            22.15851593017578,
+            21.974119186401367,
+            21.87387466430664,
+            21.65000343322754,
+            21.533884048461914,
+            21.508075714111328
+          ],
+          "clone": [
+            22.712356567382812,
+            22.566312789916992,
+            22.457468032836914,
+            22.357519149780273,
+            22.244308471679688,
+            22.187763214111328,
+            22.10276222229004,
+            22.002456665039062,
+            21.828407287597656,
+            22.160511016845703,
+            21.577016830444336,
+            21.34874725341797
+          ],
+          "paired": [
+            22.28482437133789,
+            22.311233520507812,
+            22.215816497802734,
+            22.877416610717773,
+            21.95768928527832,
+            21.877180099487305,
+            21.821313858032227,
+            21.687664031982422,
+            21.772504806518555,
+            21.53036880493164,
+            21.36273193359375,
+            21.04465675354004
+          ],
+          "swizzled": [
+            22.99427604675293,
+            22.965702056884766,
+            22.948110580444336,
+            22.810972213745117,
+            23.17024803161621,
+            22.75029754638672,
+            22.62742805480957,
+            22.39447021484375,
+            23.677797317504883,
+            22.206518173217773,
+            22.02193260192871,
+            21.858623504638672
+          ]
+        },
+        "medians_ms": {
+          "stock": 22.186583518981934,
+          "clone": 22.174137115478516,
+          "paired": 21.849246978759766,
+          "swizzled": 22.780634880065918
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "ordinal": 0,
+        "rows": 32768,
+        "risk_count": 712856,
+        "exact_output_and_queue": true,
+        "timings_ms": {
+          "stock": [
+            24.14040756225586,
+            22.928791046142578,
+            22.730579376220703,
+            22.690876007080078,
+            23.8354434967041,
+            22.6633243560791,
+            22.454843521118164,
+            22.30257797241211,
+            22.255529403686523,
+            21.91938018798828,
+            21.86595916748047,
+            21.66685676574707
+          ],
+          "clone": [
+            23.178951263427734,
+            22.853452682495117,
+            22.846357345581055,
+            22.712427139282227,
+            23.392824172973633,
+            22.450056076049805,
+            22.437191009521484,
+            22.296205520629883,
+            22.311635971069336,
+            22.072265625,
+            21.841711044311523,
+            21.675880432128906
+          ],
+          "paired": [
+            22.523754119873047,
+            22.633159637451172,
+            22.461795806884766,
+            22.38701629638672,
+            22.419315338134766,
+            22.178224563598633,
+            22.066375732421875,
+            22.003976821899414,
+            21.863874435424805,
+            21.665302276611328,
+            21.68734359741211,
+            21.290157318115234
+          ],
+          "swizzled": [
+            23.34164810180664,
+            23.285341262817383,
+            23.218618392944336,
+            23.426847457885742,
+            23.241500854492188,
+            22.94698715209961,
+            23.013391494750977,
+            22.73747444152832,
+            22.499588012695312,
+            22.397836685180664,
+            22.385133743286133,
+            22.474742889404297
+          ]
+        },
+        "medians_ms": {
+          "stock": 22.559083938598633,
+          "clone": 22.443623542785645,
+          "paired": 22.122300148010254,
+          "swizzled": 22.980189323425293
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "ordinal": 7,
+        "rows": 32768,
+        "risk_count": 686983,
+        "exact_output_and_queue": true,
+        "timings_ms": {
+          "stock": [
+            22.579387664794922,
+            22.98275375366211,
+            22.901521682739258,
+            22.828815460205078,
+            22.71415901184082,
+            22.703149795532227,
+            22.53142738342285,
+            22.394067764282227,
+            22.400924682617188,
+            22.069551467895508,
+            21.992055892944336,
+            21.76825523376465
+          ],
+          "clone": [
+            23.08647918701172,
+            22.943540573120117,
+            22.901823043823242,
+            22.819868087768555,
+            22.76007652282715,
+            22.55669593811035,
+            22.602821350097656,
+            22.636966705322266,
+            22.298009872436523,
+            22.29584312438965,
+            21.90627670288086,
+            21.725135803222656
+          ],
+          "paired": [
+            22.64766502380371,
+            22.66850471496582,
+            23.76736831665039,
+            22.65792465209961,
+            22.432140350341797,
+            22.467327117919922,
+            23.52503204345703,
+            22.184236526489258,
+            21.94510841369629,
+            21.844318389892578,
+            21.727619171142578,
+            21.414392471313477
+          ],
+          "swizzled": [
+            23.399837493896484,
+            23.452695846557617,
+            23.989543914794922,
+            23.2867431640625,
+            23.27175521850586,
+            23.092500686645508,
+            23.404205322265625,
+            22.96950912475586,
+            22.828723907470703,
+            22.507883071899414,
+            22.488447189331055,
+            22.330350875854492
+          ]
+        },
+        "medians_ms": {
+          "stock": 22.555407524108887,
+          "clone": 22.61989402770996,
+          "paired": 22.44973373413086,
+          "swizzled": 23.182127952575684
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "ordinal": 15,
+        "rows": 32768,
+        "risk_count": 722786,
+        "exact_output_and_queue": true,
+        "timings_ms": {
+          "stock": [
+            22.78593635559082,
+            22.856176376342773,
+            23.18017578125,
+            22.788190841674805,
+            22.683372497558594,
+            22.647136688232422,
+            22.62117576599121,
+            22.364233016967773,
+            22.390052795410156,
+            22.049684524536133,
+            21.92775535583496,
+            21.736988067626953
+          ],
+          "clone": [
+            22.842071533203125,
+            22.95219612121582,
+            22.921220779418945,
+            22.745168685913086,
+            22.761240005493164,
+            22.478708267211914,
+            22.50940704345703,
+            22.46961212158203,
+            22.253244400024414,
+            22.08553123474121,
+            21.86455535888672,
+            21.698684692382812
+          ],
+          "paired": [
+            22.557857513427734,
+            22.55669593811035,
+            22.86086654663086,
+            22.410099029541016,
+            22.386856079101562,
+            22.243867874145508,
+            22.833776473999023,
+            23.36112403869629,
+            21.87950325012207,
+            21.757875442504883,
+            21.667707443237305,
+            21.359800338745117
+          ],
+          "swizzled": [
+            23.356355667114258,
+            23.314315795898438,
+            24.35206413269043,
+            23.22643280029297,
+            23.21537208557129,
+            23.011587142944336,
+            22.93107795715332,
+            22.817384719848633,
+            22.611919403076172,
+            22.48860740661621,
+            22.403287887573242,
+            22.271520614624023
+          ]
+        },
+        "medians_ms": {
+          "stock": 22.634156227111816,
+          "clone": 22.494057655334473,
+          "paired": 22.39847755432129,
+          "swizzled": 22.971332550048828
+        }
+      }
+    ],
+    "output_hashes": {
+      "code-p4096": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+      "general_en-p4096": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887"
+    },
+    "manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea",
+    "observed_compact_rows": {
+      "code-p4096": {
+        "32768": 16
+      },
+      "general_en-p4096": {
+        "32768": 16
+      }
+    }
+  },
+  "public_ab": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "86425bad205b7a9f67eab9665464792634403fda",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "parent": "86425bad2",
+    "parent_library_sha256": "6c50156bc7e6e2b65ab8706710fe785a134ccbf8c319e6d11f3852b2e7baf7ad",
+    "kernel_sha256": "d968e100073b96ca9a819906ece1d2f44f5eeed0dffa3f0179a0a08014d6c230",
+    "rows": [
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "warmup": true,
+        "repetition": 0,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.2746661454439163,
+          "prefill_wall_ms": 7385.560797061771,
+          "decode_wall_ms": 3081.136828754097,
+          "request_wall_ms": 10469.972291961312,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 554.5956647773489,
+        "decode_tok_s": 41.543107987112236
+      },
+      {
+        "case": "code-p4096",
+        "arm": "default",
+        "warmup": true,
+        "repetition": 1,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7708709239959717,
+          "prefill_wall_ms": 7530.697777867317,
+          "decode_wall_ms": 3007.5192702934146,
+          "request_wall_ms": 10540.987919084728,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 543.9071014160365,
+        "decode_tok_s": 42.55999330222488
+      },
+      {
+        "case": "code-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 2,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7735959738492966,
+          "prefill_wall_ms": 7544.742157217115,
+          "decode_wall_ms": 2945.488987956196,
+          "request_wall_ms": 10493.00474114716,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 542.8946297497877,
+        "decode_tok_s": 43.45628196994758
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 3,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7206563390791416,
+          "prefill_wall_ms": 7547.2601326182485,
+          "decode_wall_ms": 2956.491634249687,
+          "request_wall_ms": 10506.472423207015,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 542.7135050370977,
+        "decode_tok_s": 43.294558495337824
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 4,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.97625083476305,
+          "prefill_wall_ms": 7558.100231923163,
+          "decode_wall_ms": 2939.4603660330176,
+          "request_wall_ms": 10500.536848790944,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 541.935125800491,
+        "decode_tok_s": 43.54540768064305
+      },
+      {
+        "case": "code-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 5,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.119911067187786,
+          "prefill_wall_ms": 7543.8734497874975,
+          "decode_wall_ms": 2952.1107329055667,
+          "request_wall_ms": 10499.104093760252,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 542.9571462542733,
+        "decode_tok_s": 43.358807165752246
+      },
+      {
+        "case": "code-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 6,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.0087418854236603,
+          "prefill_wall_ms": 7525.100319180638,
+          "decode_wall_ms": 2961.4447597414255,
+          "request_wall_ms": 10489.553820807487,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 544.3116804117223,
+        "decode_tok_s": 43.222146750823114
+      },
+      {
+        "case": "code-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 7,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9298439621925354,
+          "prefill_wall_ms": 7538.276476319879,
+          "decode_wall_ms": 2940.796358976513,
+          "request_wall_ms": 10482.002679258585,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 543.3602777593575,
+        "decode_tok_s": 43.525625162480786
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "default",
+        "warmup": true,
+        "repetition": 0,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7964049950242043,
+          "prefill_wall_ms": 7516.129176132381,
+          "decode_wall_ms": 2945.8892880938947,
+          "request_wall_ms": 10464.8148692213,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 544.9613629588658,
+        "decode_tok_s": 43.45037694299129
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "warmup": true,
+        "repetition": 1,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.9215491376817226,
+          "prefill_wall_ms": 7536.328977905214,
+          "decode_wall_ms": 2961.2657614052296,
+          "request_wall_ms": 10500.516288448125,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 543.5006900585857,
+        "decode_tok_s": 43.22475938102202
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 2,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7618897147476673,
+          "prefill_wall_ms": 7547.253971919417,
+          "decode_wall_ms": 2949.6967922896147,
+          "request_wall_ms": 10499.71265392378,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 542.713948045173,
+        "decode_tok_s": 43.39429067237918
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 3,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 3.1020473688840866,
+          "prefill_wall_ms": 7508.990975562483,
+          "decode_wall_ms": 2938.089798204601,
+          "request_wall_ms": 10450.182821135968,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 545.4794143887191,
+        "decode_tok_s": 43.565720856529936
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 4,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.6458618231117725,
+          "prefill_wall_ms": 7534.435543231666,
+          "decode_wall_ms": 2942.105771973729,
+          "request_wall_ms": 10479.187177028507,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 543.637274019753,
+        "decode_tok_s": 43.50625365658776
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 5,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.676629927009344,
+          "prefill_wall_ms": 7526.833818759769,
+          "decode_wall_ms": 2967.617951333523,
+          "request_wall_ms": 10497.128400020301,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 544.186320387623,
+        "decode_tok_s": 43.13223672962424
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "warmup": false,
+        "repetition": 6,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.8409180231392384,
+          "prefill_wall_ms": 7521.5989127755165,
+          "decode_wall_ms": 2939.6813060157,
+          "request_wall_ms": 10464.121136814356,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 544.5650648883843,
+        "decode_tok_s": 43.54213490355692
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "default",
+        "warmup": false,
+        "repetition": 7,
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 2.7942508459091187,
+          "prefill_wall_ms": 7515.373541973531,
+          "decode_wall_ms": 2957.448075991124,
+          "request_wall_ms": 10475.615868810564,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "token_packed_dispatches": 16,
+        "prefill_tok_s": 545.0161561662567,
+        "decode_tok_s": 43.280556990710174
+      }
+    ],
+    "manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea"
+  },
+  "summary": {
+    "code-p4096": {
+      "parent": {
+        "prefill_tok_s": 542.7135050370977,
+        "decode_tok_s": 43.525625162480786
+      },
+      "default": {
+        "prefill_tok_s": 542.9571462542733,
+        "decode_tok_s": 43.358807165752246
+      },
+      "prefill_wall_ms_default_over_parent": [
+        0.9996663722520639,
+        0.9981176774984306,
+        0.9982520995109914
+      ],
+      "decode_wall_ms_default_over_parent": [
+        0.9962784788003355,
+        1.0043036358029285,
+        1.0070213636867051
+      ],
+      "request_wall_ms_default_over_parent": [
+        0.9987181537706122,
+        0.9998635541162015,
+        1.0007203911103595
+      ],
+      "prefill_tok_s_delta_pct": 0.044893155396796836
+    },
+    "general_en-p4096": {
+      "parent": {
+        "prefill_tok_s": 544.186320387623,
+        "decode_tok_s": 43.39429067237918
+      },
+      "default": {
+        "prefill_tok_s": 545.0161561662567,
+        "decode_tok_s": 43.50625365658776
+      },
+      "prefill_wall_ms_default_over_parent": [
+        0.994930209517356,
+        1.001009949821524,
+        0.9991723341174957
+      ],
+      "decode_wall_ms_default_over_parent": [
+        0.9960650212878307,
+        0.9914031456278496,
+        1.0060437741802373
+      ],
+      "request_wall_ms_default_over_parent": [
+        0.9952827439740171,
+        0.9982908446664557,
+        1.0010984899587763
+      ],
+      "prefill_tok_s_delta_pct": 0.15249111334560972
+    }
+  },
+  "trace": {
+    "parent": {
+      "request": {
+        "case": "general_en-p4096",
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "86425bad205b7a9f67eab9665464792634403fda",
+          "tracked_clean": false
+        },
+        "manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea",
+        "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 4.220154602080584,
+          "prefill_wall_ms": 7697.721496224403,
+          "decode_wall_ms": 3175.435327924788,
+          "request_wall_ms": 10877.376978751272,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2685439272691434,
+            2685446970412930
+          ],
+          "decode": [
+            2685446970412930,
+            2685450145848258
+          ]
+        }
+      },
+      "kernel_name": "void (anonymous namespace)::gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, true, true>(unsigned short const*, (anonymous namespace)::KTokenActivation const*, long const*, long const*, long const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int*, int*, long, float, long, long, long, long, long, long, long)",
+      "csv_sha256": "2773facb3c7fc70b84bba1bdd8b2315821cb4ad90b7ca33d1c5fc5e1e3bee7f0",
+      "calls": 16,
+      "total_ms": 351.54573,
+      "median_us": 21567.3085,
+      "resources": [
+        {
+          "lds_bytes": 16384,
+          "scratch_bytes": 0,
+          "vgpr": 232,
+          "sgpr": 128
+        }
+      ],
+      "decode_compute_dispatches": 152366,
+      "decode_copy_dispatches": 1025
+    },
+    "default": {
+      "request": {
+        "case": "general_en-p4096",
+        "source": {
+          "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+          "head": "86425bad205b7a9f67eab9665464792634403fda",
+          "tracked_clean": false
+        },
+        "manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea",
+        "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+        "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase": {
+          "schema": 1,
+          "scope": "backend wall including scheduler waits; excludes tokenization and HTTP delivery",
+          "complete": true,
+          "registered_to_prefill_ms": 4.338095895946026,
+          "prefill_wall_ms": 7689.5379717461765,
+          "decode_wall_ms": 3188.2359329611063,
+          "request_wall_ms": 10882.112000603229,
+          "cache_restore_ms": 0.0,
+          "prompt_tokens": 4096,
+          "cached_prompt_tokens": 0,
+          "new_prompt_tokens": 4096,
+          "generated_tokens": 129,
+          "decode_transitions": 128
+        },
+        "windows_ns": {
+          "prefill": [
+            2685453649321759,
+            2685461338859731
+          ],
+          "decode": [
+            2685461338859731,
+            2685464527095664
+          ]
+        }
+      },
+      "kernel_name": "void (anonymous namespace)::gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, true, true>(unsigned short const*, (anonymous namespace)::KTokenActivation const*, long const*, long const*, long const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int*, int*, long, float, long, long, long, long, long, long, long)",
+      "csv_sha256": "f3e663a02e6e64d2524fd42b779e628783ced85e9544d509565c8135e9fd2ab5",
+      "calls": 16,
+      "total_ms": 349.301513,
+      "median_us": 21467.923,
+      "resources": [
+        {
+          "lds_bytes": 16384,
+          "scratch_bytes": 0,
+          "vgpr": 224,
+          "sgpr": 128
+        }
+      ],
+      "decode_compute_dispatches": 152366,
+      "decode_copy_dispatches": 1022
+    }
+  },
+  "isa": {
+    "compared_functions": 7,
+    "changed": {
+      "_ZN12_GLOBAL__N_152gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernelItLb1ELb1EEEvPKT_PKNS_16KTokenActivationEPKlS8_S8_S8_PKhSA_PS1_PiSC_lflllllll": {
+        "parent": "32cdb592ac76024df0776e51b034d989960259169756fa98a243324fe4ac41e6",
+        "default": "ffd896b26fb607889b7685094b9be18a4365ff6e8d63f5770b59c49e1d4c86af"
+      },
+      "_ZN12_GLOBAL__N_152gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernelItLb1ELb0EEEvPKT_PKNS_16KTokenActivationEPKlS8_S8_S8_PKhSA_PS1_PiSC_lflllllll": {
+        "parent": "f8cb09e6c951bf4ad64c37e8d0cfcac41a4606217457f735d9049c114d225192",
+        "default": "b0e439d0f11e02d52f96f8f6caf3d59b8da1ad92e2488b54ab72724568ae2b87"
+      }
+    },
+    "library_sha256": {
+      "parent": "6c50156bc7e6e2b65ab8706710fe785a134ccbf8c319e6d11f3852b2e7baf7ad",
+      "default": "86d86e18b7e7e6fd66e653222ae0bb8db0c1bc78a6eecdee01f5330fc5ad4087"
+    }
+  },
+  "notes": [
+    "Single uncached request, BF16 KV, no speculation. Public timings use one warmup and three timed runs per arm and prompt.",
+    "Only the shared library called by the token-packed Q5_K gate/up wrapper differs between arms. Risk-queue order is not part of the interface; the resident check compares sorted indices and raw BF16 output.",
+    "Separate GPU profiling run. llama.cpp and Qwen3.6 were not remeasured."
+  ]
+}

@@ -1,25 +1,54 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-11-28 UTC**
+Last updated: **2026-12-05 UTC**
+
+## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
+
+4K/128, single request, BF16 KV, tok/s.
+
+| Engine | Prefill | Decode |
+| --- | ---: | ---: |
+| hipEngine public API | 549.1–550.5 | 43.91–43.94 |
+| llama.cpp HIP | 1,251.4–1,283.3 | 41.52–41.60 |
+
+Ranges are per-prompt medians for four matched prompts. hipEngine decoded 5.54–5.81% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.28–2.34× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-4af6c99e1.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
+
+Paired 4K/128 results with identical greedy outputs: [fused recurrent projections](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json) raised prefill by 0.54–0.65%; [earlier Q6_K loads](results/2026-12-05-gfx1151-qwen4-q6-actsched.json) cut expert-down GPU time by 0.82%, with prefill throughput effectively unchanged.
+
+[48-row Q8 tiles](results/2026-12-05-gfx1151-qwen4-q8-stage6.json) raised median 4K prefill by 0.08–0.35%, with identical greedy outputs. Recent decode gains: [packed uploads](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json) and [parallel Q8 writeback](results/2026-12-05-gfx1151-qwen4-q8-decode-publish.json).
+
+[Earlier kernel A/B results](HISTORY.md#qwen4-35b-a3b-optimization-history).
+
+### Same-host external reference (not measured by hipEngine)
+
+[strix.jreb.nl](https://strix.jreb.nl/) compares Qwen4-35B-A3B on the same host.
+Author-reported leaders on the 175,533-token code prompt: Ciru MASTERCLASS
+v6.0 DFlash2 168.4 decode / 4,367 prefill, Loom UD-Q4_K_XL DFlash2 118.1 /
+3,855, Gufo 0.41.0 UD-Q4_K_XL DFlash2 117.0 / 3,222, llama.cpp 1.1.1
+UD-Q4_K_XL AR 21.6 / 341. Same-file target: Gufo/Loom on UD-Q4_K_XL; the
+others use their own packs.
+
+### Qwen4 vs. Qwen3.6 public streaming
+
+| Model and quantization | Time to first token (s) | Streaming decode (tok/s) |
+| --- | ---: | ---: |
+| Qwen4-35B-A3B UD-Q4_K_XL | 7.48–7.49 | 44.10–44.25 |
+| Qwen3.6-35B-A3B UD-Q4_K_M | 4.41–4.51 | 54.75–54.82 |
+
+Both models used the same four 4,096-token prompts, BF16 KV, and single-request greedy streaming. Values are ranges of per-prompt medians. Time to first token includes serving overhead; decode covers the 128 transitions from first to last token. Both models reproduced their own outputs. [Matched streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-4af6c99e1.json). The [earlier repeated-token reference](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json) used a different timing harness.
+
+Separate warm traces on two of those prompts attributed 403–404 ms of the 599–607 ms decode gap to extra GPU kernel activity. Qwen4 issued 146,969 GPU dispatches and 10,287 host graph launches, versus 80,320 and 128 for Qwen3.6. The traces show where host calls overlap gaps in GPU activity, not what caused those gaps. [GPU and HIP runtime traces](results/2026-12-05-gfx1151-qwen4-qwen36-decode-api.json) · [Earlier phase breakdown](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
 
 ## Hy4 Flash Q4_K_M — ZBook
 
-Single-request runs on the Radeon 8060S (`gfx1151`) use SSD-backed Engram,
-FP32 latent KV and no speculation in hipEngine.
-
-At 512 input tokens, ROCm llama.cpp had **2.03× the prefill throughput** and
-hipEngine had **1.23× the decode throughput** (geometric means across four
-prompts). Both engines used the same shards and token IDs. Each request timed
-32 decode transitions. All 24 greedy continuations in two three-repeat runs
-matched llama.cpp. That comparison did not measure task quality.
+Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.
 
 | Engine | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
 | hipEngine | 120.16–122.58 | 13.64–13.66 |
 | llama.cpp (ROCm) | 243.78–248.51 | 10.99–11.17 |
 
-[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json)
-· [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
+[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json) · [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
@@ -99,50 +128,6 @@ in one short budget-three HTTP request, compared with the faster control
 trace. Generated IDs and draft accounting matched across the 18-prompt
 suite. The suite did not establish an end-to-end throughput gain.
 [Protocol and results](results/2026-11-25-gfx1151-qwen38-ud-q5-verifier-epilogue.json).
-
-## Qwen3.8-27B speculative diagnostics — ZBook
-
-A matched public streaming run on **zbook / Radeon 8060S** (`gfx1151`),
-`Q4_K_M`, production profile and BF16 KV uses all ten mtpbench prompts plus
-eight category heldouts, two repetitions and 256 greedy outputs per request.
-One request runs at a time with rotating method order and no prefix cache;
-three target owners remain resident, with AR/MTP sharing one.
-
-| Method | Pooled request tok/s | Pooled arrival transitions/s | Median first token (s) |
-| --- | ---: | ---: | ---: |
-| AR | 9.01 | 9.13 | 0.460 |
-| MTP budget 3 | 15.05 | 15.47 | 0.539 |
-| EAGLE-4 depth 3 | 14.45 | 14.98 | 0.690 |
-| DSpine budget 5 | 11.24 | 11.59 | 0.774 |
-
-Request rate divides total output tokens by external request wall time;
-arrival rate divides total output transitions by first-to-last token arrival
-time. Every method repeats exactly and runs its intended route. All three
-speculative methods produce identical IDs, but differ from production AR on
-13 of 18 prompts. These are diagnostic timings, not an AR-equivalent quality
-claim or a desktop result. MTP's request rate exceeds EAGLE-4 by 4.10% in this
-session; all methods slow in the second repetition. First-use latency is
-recorded separately and is not a process-cold measurement.
-[Commands, IDs, stream arrivals, manifests and per-category results](results/2026-11-12-qwen38-public-production-comparison.json).
-
-The short `Q4_K_M` EAGLE-4 depth sweep on **zbook / Radeon 8060S**
-(`gfx1151`, ten mtpbench prompts, 25 outputs, three repetitions) does not
-establish a winning depth. Reconstructing throughput from the saved per-prompt
-median times gives **17.94 tok/s at depth 2** and **17.87 tok/s at depth 3**;
-the previously reported depth-3 figure, 18.61 tok/s, is a median of prompt rates.
-Q8 drafter timing gains survive reaggregation within each method, but these
-harness-only measurements do not establish public serving performance or an
-EAGLE-versus-MTP ranking. The MTP suite also uses a different token denominator.
-[Reproducible correction, commands, source hashes, and evidence limitations](results/2026-11-12-qwen38-specdec-reaggregation.json).
-
-A fixed-prefix verifier diagnostic on the same host, using the public production
-owner, measures increasing cost from two through eight rows. At a 64-token
-prefix, four/six/eight rows take 122.14/149.37/167.83 ms; at 2048 tokens they take
-144.13/177.25/213.28 ms (unprofiled medians, six repetitions). All measured IDs
-match the greedy teacher and public AR. Kernel tracing attributes the short-prefix
-cost mainly to quantized projections; longer-prefix attention also grows per row.
-These are verifier-only timings, not end-to-end method rankings.
-[Protocol, selected variants, samples and kernel attribution](results/2026-11-12-qwen38-verifier-width/summary.json).
 
 ## Qwen3.8 long-context NextN graphs — Radeon 8060S
 

@@ -63,6 +63,9 @@ def _to_bf16_bits(x: np.ndarray) -> np.ndarray:
         (3, 4, 1, 256, 256, 256),
         (5, 4, 2, 256, 256, 512),
         (2, 8, 2, 256, 256, 256),
+        (320, 16, 2, 256, 256, 320),
+        (617, 16, 2, 256, 256, 617),
+        (768, 16, 2, 256, 256, 768),
     ],
 )
 def test_gpu_fullattn_context_promoted_route_is_byte_identical(
@@ -94,6 +97,7 @@ def test_gpu_fullattn_context_promoted_route_is_byte_identical(
         qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_promoted_spans,
         qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_spans,
     )
+    from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import qwen4_qsa_dense_head_pair_spans
     from hipengine.kvcache import KVLiveSpans
 
     rt = get_hip_runtime()
@@ -105,7 +109,7 @@ def test_gpu_fullattn_context_promoted_route_is_byte_identical(
     q = (rng.standard_normal((rows, nqh, hd)) * 0.3).astype(np.float32)
     k = _to_bf16_bits((rng.standard_normal((blen * block_size, nkv, hd)) * 0.3).astype(np.float32))
     v = _to_bf16_bits((rng.standard_normal((blen * block_size, nkv, hd)) * 0.3).astype(np.float32))
-    bt = np.tile(np.arange(blen, dtype=np.int32), rows)
+    bt = np.tile(np.arange(blen - 1, -1, -1, dtype=np.int32), rows)
     live = np.minimum(1 + np.arange(rows, dtype=np.int64) * (max_ctx // rows), max_ctx)
 
     bufs = []
@@ -163,6 +167,31 @@ def test_gpu_fullattn_context_promoted_route_is_byte_identical(
                 ref.view(np.uint32),
                 err_msg=f"{label} route is not byte-identical to the shipped route",
             )
+        if nqh == 16:
+            sentinel = np.full(rows * nqh * hd, np.nan, dtype=np.float32)
+            copy_host_to_device(out, host_array_ptr(sentinel), nbytes, runtime=rt)
+            qwen4_qsa_dense_head_pair_spans(
+                qb.ptr, kb.ptr, vb.ptr, out.ptr, spans, rows, max_ctx, block_size,
+                nqh, nkv, hd, scale, blen * block_size, library=lib, runtime=rt,
+            )
+            rt.device_synchronize()
+            got = read_out()
+            assert np.isfinite(got).all()
+            np.testing.assert_array_equal(got.view(np.uint32), ref.view(np.uint32))
+            # Independent float64 oracle on the last query and both KV groups.
+            pages = bt.reshape(rows, blen)[-1]
+            count = int(live[-1])
+            def unpack(cache):
+                ordered = cache.reshape(blen, block_size, nkv, hd)[pages]
+                return (ordered.reshape(-1, nkv, hd)[:count].astype(np.uint32) << 16).view(np.float32)
+            keys, values = unpack(k), unpack(v)
+            for h in (0, 9):
+                kv = h // (nqh // nkv)
+                score = keys[:, kv].astype(np.float64) @ q[-1, h].astype(np.float64) * scale
+                prob = np.exp(score - score.max())
+                expected = (prob / prob.sum()) @ values[:, kv].astype(np.float64)
+                np.testing.assert_allclose(got.reshape(rows, nqh, hd)[-1, h], expected,
+                                           rtol=1e-4, atol=1e-6)
     finally:
         for b in bufs:
             free(b, runtime=rt)

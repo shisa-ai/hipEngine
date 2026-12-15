@@ -1,0 +1,4250 @@
+{
+  "source": {
+    "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+    "head": "8c1f31d23b2eb8541349db6eb450c91d27928bee",
+    "tracked_clean": true
+  },
+  "host": {
+    "hostname": "gfx1151",
+    "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+    "kernel": "7.3.1-1-cachyos",
+    "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+    "cpu_governors": {
+      "powersave": 32
+    },
+    "gpu_clock_policies": {
+      "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.0.0",
+    "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+  },
+  "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+  "samples": [
+    {
+      "quant": "gguf_q6_k",
+      "rows": 4096,
+      "tile_rows": 48,
+      "entries": 8388608,
+      "mismatches": 6268,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32768,
+      "max_mismatch_distance_abs": 4.76837158203125e-07,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 2156,
+          "misses": 5336
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 23256,
+          "misses": 616
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 78226,
+          "misses": 12
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 255334,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 789111,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2232893,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 4238,
+          "misses": 4773
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 23848,
+          "misses": 493
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 78230,
+          "misses": 12
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 255334,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 789111,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2232893,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 8274,
+          "misses": 4267
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 26187,
+          "misses": 346
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 78462,
+          "misses": 4
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 255334,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 789111,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2232893,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 16347,
+          "misses": 3819
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 32474,
+          "misses": 276
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 80852,
+          "misses": 2
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 255356,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 789111,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2232893,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 32817,
+          "misses": 3445
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 47115,
+          "misses": 241
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 90561,
+          "misses": 1
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 256303,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 789112,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2232893,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 65489,
+          "misses": 3042
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 77988,
+          "misses": 206
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 116107,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 265767,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 789186,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2232893,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 130858,
+          "misses": 2677
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 141599,
+          "misses": 172
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 174422,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 304017,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 792854,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2232897,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 261448,
+          "misses": 2272
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 270402,
+          "misses": 135
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 297760,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 406182,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 830932,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2233230,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 524046,
+          "misses": 1897
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 531227,
+          "misses": 120
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 553179,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 639860,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 984356,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2247824,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 1048079,
+          "misses": 1501
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1053472,
+          "misses": 91
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1070015,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1135108,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1394937,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2400460,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 2095253,
+          "misses": 1094
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2098872,
+          "misses": 61
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2109879,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2153600,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 2327380,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 3012828,
+          "misses": 0
+        }
+      ],
+      "case": "code-p512",
+      "width": 512,
+      "ordinal": 0,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    },
+    {
+      "quant": "gguf_q6_k",
+      "rows": 4096,
+      "tile_rows": 48,
+      "entries": 8388608,
+      "mismatches": 6027,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32764,
+      "max_mismatch_distance_abs": 9.5367431640625e-07,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 2185,
+          "misses": 5086
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 11585,
+          "misses": 1784
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 38290,
+          "misses": 203
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 126396,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 404254,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1212325,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 4149,
+          "misses": 4594
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 12841,
+          "misses": 1516
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 38494,
+          "misses": 156
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 126398,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 404254,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1212325,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 8255,
+          "misses": 4104
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 16191,
+          "misses": 1269
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 39954,
+          "misses": 95
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 126438,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 404254,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1212325,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 16501,
+          "misses": 3726
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 23616,
+          "misses": 1137
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 45158,
+          "misses": 78
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 127255,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 404257,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1212325,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 32988,
+          "misses": 3351
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 39273,
+          "misses": 1014
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 58410,
+          "misses": 71
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 133114,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 404404,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1212325,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 66308,
+          "misses": 2998
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 71835,
+          "misses": 896
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 88620,
+          "misses": 64
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 154274,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 407647,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1212340,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 131994,
+          "misses": 2606
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 136722,
+          "misses": 767
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 151129,
+          "misses": 55
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 207499,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 431037,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1212984,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 263556,
+          "misses": 2191
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 267467,
+          "misses": 619
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 279471,
+          "misses": 43
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 326475,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 514530,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1225892,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 525922,
+          "misses": 1816
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 529013,
+          "misses": 497
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 538536,
+          "misses": 34
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 576222,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 727305,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1319267,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 1049279,
+          "misses": 1440
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1051617,
+          "misses": 379
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1058755,
+          "misses": 26
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1087058,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1200255,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1650942,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 2099269,
+          "misses": 1041
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2100829,
+          "misses": 275
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2105585,
+          "misses": 16
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2124495,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 2199827,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2501428,
+          "misses": 0
+        }
+      ],
+      "case": "code-p512",
+      "width": 512,
+      "ordinal": 12,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    },
+    {
+      "quant": "gguf_q6_k",
+      "rows": 4096,
+      "tile_rows": 48,
+      "entries": 8388608,
+      "mismatches": 7037,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32764,
+      "max_mismatch_distance_abs": 1.9073486328125e-05,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 2242,
+          "misses": 6081
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 5865,
+          "misses": 4393
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 16910,
+          "misses": 2340
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 55766,
+          "misses": 642
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 182755,
+          "misses": 32
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 566344,
+          "misses": 1
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 4347,
+          "misses": 5479
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 7649,
+          "misses": 3927
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 18002,
+          "misses": 2054
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 56018,
+          "misses": 571
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 182767,
+          "misses": 27
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 566345,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 8437,
+          "misses": 4897
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 11427,
+          "misses": 3477
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 20919,
+          "misses": 1774
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 57217,
+          "misses": 480
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 182942,
+          "misses": 21
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 566350,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 16699,
+          "misses": 4426
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 19377,
+          "misses": 3132
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 27988,
+          "misses": 1580
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 61472,
+          "misses": 417
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 184022,
+          "misses": 13
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 566399,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 33078,
+          "misses": 3956
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 35470,
+          "misses": 2784
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 43103,
+          "misses": 1388
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 73094,
+          "misses": 367
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 188730,
+          "misses": 10
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 567050,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 66156,
+          "misses": 3555
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 68268,
+          "misses": 2490
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 74977,
+          "misses": 1230
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 101184,
+          "misses": 328
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 205656,
+          "misses": 8
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 571598,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 131757,
+          "misses": 3099
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 133571,
+          "misses": 2153
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 139302,
+          "misses": 1077
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 161823,
+          "misses": 276
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 252368,
+          "misses": 8
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 590802,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 262322,
+          "misses": 2645
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 263829,
+          "misses": 1828
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 268613,
+          "misses": 920
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 287391,
+          "misses": 232
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 363044,
+          "misses": 8
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 657317,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 523898,
+          "misses": 2197
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 525129,
+          "misses": 1489
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 528976,
+          "misses": 753
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 544050,
+          "misses": 183
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 604575,
+          "misses": 7
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 844222,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 1048636,
+          "misses": 1716
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1049546,
+          "misses": 1148
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1052391,
+          "misses": 589
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1063699,
+          "misses": 144
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1109052,
+          "misses": 4
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 1289655,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 2098869,
+          "misses": 1243
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2099485,
+          "misses": 830
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2101371,
+          "misses": 424
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2108943,
+          "misses": 97
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 2139204,
+          "misses": 1
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 2259633,
+          "misses": 0
+        }
+      ],
+      "case": "code-p512",
+      "width": 512,
+      "ordinal": 23,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    },
+    {
+      "quant": "gguf_q6_k",
+      "rows": 32768,
+      "tile_rows": 64,
+      "entries": 67108864,
+      "mismatches": 48702,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32768,
+      "max_mismatch_distance_abs": 1.1444091796875e-05,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 17324,
+          "misses": 41196
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 205257,
+          "misses": 4113
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 686283,
+          "misses": 327
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2227247,
+          "misses": 77
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6842362,
+          "misses": 4
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19158033,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 33919,
+          "misses": 36614
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 209302,
+          "misses": 3105
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 686511,
+          "misses": 224
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2227274,
+          "misses": 65
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6842363,
+          "misses": 3
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19158033,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 66591,
+          "misses": 32368
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 227030,
+          "misses": 1987
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 688215,
+          "misses": 32
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2227457,
+          "misses": 5
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6842368,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19158033,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 132352,
+          "misses": 29101
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 276983,
+          "misses": 1583
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 704782,
+          "misses": 2
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2228316,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6842448,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19158033,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 263688,
+          "misses": 26125
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 392210,
+          "misses": 1384
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 776393,
+          "misses": 2
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2235118,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6843186,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19158046,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 525391,
+          "misses": 23163
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 637688,
+          "misses": 1190
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 975195,
+          "misses": 2
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2300369,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6846732,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19158402,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 1049646,
+          "misses": 20209
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1145985,
+          "misses": 1019
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1435663,
+          "misses": 1
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2586109,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6873786,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19161309,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 2099334,
+          "misses": 17281
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2179634,
+          "misses": 858
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2421391,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 3383823,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 7135392,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19175338,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 4195506,
+          "misses": 14274
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 4259744,
+          "misses": 711
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 4453060,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 5224480,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 8278708,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19283948,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 8390932,
+          "misses": 11173
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 8439000,
+          "misses": 532
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 8584129,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 9162755,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 11466377,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 20329363,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 16780948,
+          "misses": 8024
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 16813057,
+          "misses": 353
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 16909793,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 17295796,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 18833719,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 24904590,
+          "misses": 0
+        }
+      ],
+      "case": "general_en-p4096",
+      "width": 4096,
+      "ordinal": 0,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    },
+    {
+      "quant": "gguf_q6_k",
+      "rows": 32768,
+      "tile_rows": 64,
+      "entries": 67108864,
+      "mismatches": 48397,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32765,
+      "max_mismatch_distance_abs": 1.6093254089355469e-06,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 17440,
+          "misses": 41012
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 94380,
+          "misses": 14565
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 310971,
+          "misses": 1583
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1032196,
+          "misses": 11
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3298137,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 9884162,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 33836,
+          "misses": 36592
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 104664,
+          "misses": 12157
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 312396,
+          "misses": 1208
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1032199,
+          "misses": 11
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3298137,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 9884162,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 66879,
+          "misses": 32451
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 131140,
+          "misses": 10071
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 323685,
+          "misses": 666
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1032393,
+          "misses": 4
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3298137,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 9884162,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 132799,
+          "misses": 29115
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 190554,
+          "misses": 8800
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 364877,
+          "misses": 488
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1037946,
+          "misses": 2
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3298144,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 9884162,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 263336,
+          "misses": 26160
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 314788,
+          "misses": 7763
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 469979,
+          "misses": 420
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1082879,
+          "misses": 2
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3298943,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 9884163,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 525551,
+          "misses": 23258
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 570639,
+          "misses": 6766
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 706468,
+          "misses": 359
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1246940,
+          "misses": 2
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3321052,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 9884224,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 1049271,
+          "misses": 20367
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1087977,
+          "misses": 5846
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1204521,
+          "misses": 311
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1668996,
+          "misses": 1
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3500918,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 9887706,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 2096950,
+          "misses": 17454
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2129172,
+          "misses": 4919
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2226406,
+          "misses": 271
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2613680,
+          "misses": 1
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 4155518,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 9976144,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 4194108,
+          "misses": 14471
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 4219964,
+          "misses": 3968
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 4297681,
+          "misses": 223
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 4607343,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 5844566,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10695221,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 8387270,
+          "misses": 11384
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 8406687,
+          "misses": 3038
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 8464939,
+          "misses": 166
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 8697267,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 9625695,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 13316099,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 16771063,
+          "misses": 8140
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 16784041,
+          "misses": 2081
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 16822776,
+          "misses": 100
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 16977622,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 17596287,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 20068674,
+          "misses": 0
+        }
+      ],
+      "case": "general_en-p4096",
+      "width": 4096,
+      "ordinal": 12,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    },
+    {
+      "quant": "gguf_q6_k",
+      "rows": 32768,
+      "tile_rows": 64,
+      "entries": 67108864,
+      "mismatches": 55313,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32768,
+      "max_mismatch_distance_abs": 3.147125244140625e-05,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 17029,
+          "misses": 47964
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 43875,
+          "misses": 35033
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 122794,
+          "misses": 18033
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 405583,
+          "misses": 4127
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1332223,
+          "misses": 154
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4174614,
+          "misses": 2
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 33351,
+          "misses": 43269
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 58037,
+          "misses": 31254
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 131595,
+          "misses": 15779
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 407617,
+          "misses": 3627
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1332264,
+          "misses": 143
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4174614,
+          "misses": 2
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 66245,
+          "misses": 38555
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 88620,
+          "misses": 27498
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 155802,
+          "misses": 13484
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 417504,
+          "misses": 2930
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1333279,
+          "misses": 94
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4174619,
+          "misses": 2
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 131694,
+          "misses": 34708
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 151906,
+          "misses": 24550
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 212520,
+          "misses": 11844
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 452687,
+          "misses": 2463
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1341217,
+          "misses": 55
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4174818,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 262730,
+          "misses": 31208
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 280773,
+          "misses": 21900
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 334590,
+          "misses": 10540
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 549814,
+          "misses": 2153
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1380721,
+          "misses": 40
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4178836,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 524926,
+          "misses": 27761
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 540682,
+          "misses": 19370
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 587624,
+          "misses": 9342
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 776711,
+          "misses": 1897
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1521748,
+          "misses": 36
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4210995,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 1048557,
+          "misses": 24323
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1062075,
+          "misses": 16863
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1102295,
+          "misses": 8099
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1264599,
+          "misses": 1633
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1908885,
+          "misses": 29
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4368581,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 2097679,
+          "misses": 20771
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2108929,
+          "misses": 14294
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2142570,
+          "misses": 6794
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2277886,
+          "misses": 1371
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 2816415,
+          "misses": 25
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4932053,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 4194221,
+          "misses": 17333
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 4203267,
+          "misses": 11811
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 4230215,
+          "misses": 5580
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 4338433,
+          "misses": 1111
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 4769536,
+          "misses": 21
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 6483327,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 8385658,
+          "misses": 13594
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 8392412,
+          "misses": 9158
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 8412688,
+          "misses": 4314
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 8493899,
+          "misses": 842
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 8817380,
+          "misses": 16
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10108184,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 16773531,
+          "misses": 9769
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 16778048,
+          "misses": 6562
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 16791567,
+          "misses": 3042
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 16845801,
+          "misses": 556
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 17061610,
+          "misses": 12
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 17922858,
+          "misses": 0
+        }
+      ],
+      "case": "general_en-p4096",
+      "width": 4096,
+      "ordinal": 23,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    },
+    {
+      "quant": "gguf_q6_k",
+      "rows": 32768,
+      "tile_rows": 64,
+      "entries": 67108864,
+      "mismatches": 48765,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32768,
+      "max_mismatch_distance_abs": 1.7881393432617188e-06,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 17288,
+          "misses": 41376
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 206010,
+          "misses": 4073
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 689546,
+          "misses": 145
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2240438,
+          "misses": 12
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6882407,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19249125,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 33716,
+          "misses": 36960
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 210229,
+          "misses": 3069
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 689636,
+          "misses": 109
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2240440,
+          "misses": 10
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6882407,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19249125,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 66666,
+          "misses": 32958
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 228139,
+          "misses": 2081
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 691205,
+          "misses": 25
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2240470,
+          "misses": 1
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6882408,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19249125,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 131993,
+          "misses": 29678
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 277611,
+          "misses": 1664
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 707640,
+          "misses": 6
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2240770,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6882414,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19249125,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 263152,
+          "misses": 26684
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 392558,
+          "misses": 1431
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 779167,
+          "misses": 3
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2246921,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6882546,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19249126,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 524899,
+          "misses": 23737
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 638164,
+          "misses": 1255
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 977488,
+          "misses": 1
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2312217,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6883713,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19249158,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 1050295,
+          "misses": 20661
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1147174,
+          "misses": 1068
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1438470,
+          "misses": 1
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2598513,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 6908258,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19249638,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 2096844,
+          "misses": 17572
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2177452,
+          "misses": 889
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2420243,
+          "misses": 1
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 3391505,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 7169753,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19254395,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 4193558,
+          "misses": 14617
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 4258091,
+          "misses": 719
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 4452123,
+          "misses": 1
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 5230110,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 8309150,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 19352152,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 8387717,
+          "misses": 11540
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 8436115,
+          "misses": 548
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 8581457,
+          "misses": 1
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 9164984,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 11487871,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 20398843,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 16778177,
+          "misses": 8373
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 16810429,
+          "misses": 356
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 16907093,
+          "misses": 1
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 17296877,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 18848556,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 24960723,
+          "misses": 0
+        }
+      ],
+      "case": "code-p4096",
+      "width": 4096,
+      "ordinal": 0,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    },
+    {
+      "quant": "gguf_q6_k",
+      "rows": 32768,
+      "tile_rows": 64,
+      "entries": 67108864,
+      "mismatches": 47961,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32768,
+      "max_mismatch_distance_abs": 2.1457672119140625e-06,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 17501,
+          "misses": 40507
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 100690,
+          "misses": 13030
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 330932,
+          "misses": 1249
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1094486,
+          "misses": 12
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3486677,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10408127,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 33959,
+          "misses": 36241
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 110665,
+          "misses": 10801
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 332107,
+          "misses": 974
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1094490,
+          "misses": 11
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3486677,
+          "misses": 0
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10408127,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 66806,
+          "misses": 32364
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 136726,
+          "misses": 8945
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 342240,
+          "misses": 553
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1094697,
+          "misses": 4
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3486677,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10408127,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 132531,
+          "misses": 29214
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 195346,
+          "misses": 7884
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 381816,
+          "misses": 415
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1099390,
+          "misses": 1
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3486693,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10408127,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 264023,
+          "misses": 26220
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 319790,
+          "misses": 6964
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 485731,
+          "misses": 350
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1140341,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3487483,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10408129,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 525861,
+          "misses": 23309
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 574777,
+          "misses": 6122
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 720255,
+          "misses": 300
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1298092,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3506009,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10408223,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 1049391,
+          "misses": 20350
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1091312,
+          "misses": 5282
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1215970,
+          "misses": 257
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1712790,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 3669569,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10411450,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 2098586,
+          "misses": 17446
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2133594,
+          "misses": 4436
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2237572,
+          "misses": 208
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2652140,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 4300648,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10485930,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 4193696,
+          "misses": 14476
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 4221666,
+          "misses": 3582
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 4304662,
+          "misses": 170
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 4636651,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 5960617,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 11139930,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 8386107,
+          "misses": 11459
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 8407240,
+          "misses": 2765
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 8469575,
+          "misses": 123
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 8718694,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 9712411,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 13661207,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 16780284,
+          "misses": 8235
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 16794424,
+          "misses": 1932
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 16836026,
+          "misses": 74
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 17002155,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 17664327,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 20310705,
+          "misses": 0
+        }
+      ],
+      "case": "code-p4096",
+      "width": 4096,
+      "ordinal": 12,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    },
+    {
+      "quant": "gguf_q6_k",
+      "rows": 32768,
+      "tile_rows": 64,
+      "entries": 67108864,
+      "mismatches": 54960,
+      "sign_only": 0,
+      "max_mismatch_distance_bits": 32768,
+      "max_mismatch_distance_abs": 1.9073486328125e-05,
+      "thresholds": [
+        {
+          "relative_bits": 8,
+          "absolute_distance": 0.0,
+          "repair_count": 17588,
+          "misses": 47283
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 45197,
+          "misses": 34197
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 126512,
+          "misses": 17589
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 417880,
+          "misses": 4263
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1371352,
+          "misses": 167
+        },
+        {
+          "relative_bits": 8,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4287112,
+          "misses": 1
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 0.0,
+          "repair_count": 34050,
+          "misses": 42505
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 59283,
+          "misses": 30428
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 135109,
+          "misses": 15360
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 419771,
+          "misses": 3776
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1371406,
+          "misses": 156
+        },
+        {
+          "relative_bits": 16,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4287113,
+          "misses": 0
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 0.0,
+          "repair_count": 66614,
+          "misses": 37975
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 89531,
+          "misses": 26835
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 159068,
+          "misses": 13104
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 429228,
+          "misses": 3075
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1372437,
+          "misses": 111
+        },
+        {
+          "relative_bits": 32,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4287119,
+          "misses": 0
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 0.0,
+          "repair_count": 132330,
+          "misses": 34237
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 152942,
+          "misses": 24038
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 215706,
+          "misses": 11560
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 463950,
+          "misses": 2625
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1380289,
+          "misses": 79
+        },
+        {
+          "relative_bits": 64,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4287314,
+          "misses": 0
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 0.0,
+          "repair_count": 263583,
+          "misses": 30642
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 281833,
+          "misses": 21400
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 337429,
+          "misses": 10244
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 559742,
+          "misses": 2307
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1418212,
+          "misses": 59
+        },
+        {
+          "relative_bits": 128,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4291516,
+          "misses": 0
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 0.0,
+          "repair_count": 524975,
+          "misses": 27266
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 540960,
+          "misses": 18920
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 589781,
+          "misses": 9021
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 784713,
+          "misses": 2011
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1555544,
+          "misses": 48
+        },
+        {
+          "relative_bits": 256,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4322793,
+          "misses": 0
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 0.0,
+          "repair_count": 1049508,
+          "misses": 23818
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 1063165,
+          "misses": 16407
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 1105040,
+          "misses": 7814
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 1272215,
+          "misses": 1732
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 1939352,
+          "misses": 40
+        },
+        {
+          "relative_bits": 512,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 4475147,
+          "misses": 0
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 0.0,
+          "repair_count": 2099694,
+          "misses": 20335
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 2111098,
+          "misses": 13871
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 2145870,
+          "misses": 6604
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 2285242,
+          "misses": 1458
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 2842188,
+          "misses": 36
+        },
+        {
+          "relative_bits": 1024,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 5026863,
+          "misses": 0
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 0.0,
+          "repair_count": 4195294,
+          "misses": 16856
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 4204478,
+          "misses": 11373
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 4232285,
+          "misses": 5372
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 4343848,
+          "misses": 1167
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 4790077,
+          "misses": 31
+        },
+        {
+          "relative_bits": 2048,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 6560613,
+          "misses": 0
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 0.0,
+          "repair_count": 8390517,
+          "misses": 13328
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 8397419,
+          "misses": 8890
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 8418277,
+          "misses": 4170
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 8501984,
+          "misses": 889
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 8837140,
+          "misses": 25
+        },
+        {
+          "relative_bits": 4096,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 10171246,
+          "misses": 0
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 0.0,
+          "repair_count": 16778927,
+          "misses": 9533
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 5.960464477539063e-08,
+          "repair_count": 16783553,
+          "misses": 6335
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 2.384185791015625e-07,
+          "repair_count": 16797428,
+          "misses": 2921
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 9.5367431640625e-07,
+          "repair_count": 16853464,
+          "misses": 593
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 3.814697265625e-06,
+          "repair_count": 17076881,
+          "misses": 18
+        },
+        {
+          "relative_bits": 8192,
+          "absolute_distance": 1.52587890625e-05,
+          "repair_count": 17966964,
+          "misses": 0
+        }
+      ],
+      "case": "code-p4096",
+      "width": 4096,
+      "ordinal": 23,
+      "stock": "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    }
+  ],
+  "output_hashes": {
+    "code-p512": "cfa7f3ee7955066a6e51565f82da0fedc37b59b195e73f966d8bd897cdecfdf7",
+    "general_en-p4096": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+    "code-p4096": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8"
+  },
+  "probe_sha256": "a88641db71ffd4f00163e3af843cb12fc09b20b8f96042368d8518d8b9685537",
+  "original_probe_sha256": "cc1c122d6ccb74c7ab8e98281b24202a78d6970708fe9510e9cc9c1549903f1c",
+  "relative_bits": [
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192
+  ],
+  "absolute_distances": [
+    0.0,
+    5.960464477539063e-08,
+    2.384185791015625e-07,
+    9.5367431640625e-07,
+    3.814697265625e-06,
+    1.52587890625e-05
+  ],
+  "manifest": "6fd8329456241f3d02e0bc2b36d0ad9611cc88cc07f2dd7b25ed9a8c6daac4ab",
+  "schema": 1,
+  "status": "diagnostic",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "Radeon 8060S desktop (gfx1151)",
+  "command": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/qwen4_q6_midpoint_screen.py",
+  "harness_sha256": "29edf50d53d19c2bd9f7337281fc16b85863a3e3805a7e1a2ac64ce610008b9c",
+  "scope": "Stock Q6_K grouped BF16 activations and routing. Captured FP32 results round exactly to the original split probe. Observed coverage of midpoint thresholds is not a numerical bound; no repair or repair throughput was measured.",
+  "summary": {
+    "entries": 427819008,
+    "mismatches": 323430,
+    "lowest_work_zero_misses": {
+      "relative_bits": 64,
+      "absolute_distance": 1.52587890625e-05,
+      "repair_count": 71173196,
+      "misses": 0,
+      "repair_fraction": 0.16636286529840208
+    },
+    "fewest_misses_below_five_pct": {
+      "relative_bits": 1024,
+      "absolute_distance": 9.5367431640625e-07,
+      "repair_count": 17624324,
+      "misses": 3062,
+      "repair_fraction": 0.04119574789907418
+    },
+    "thresholds": [
+      {
+        "relative_bits": 8,
+        "absolute_distance": 0.0,
+        "repair_count": 110753,
+        "misses": 275841,
+        "repair_fraction": 0.00025887816560034657
+      },
+      {
+        "relative_bits": 8,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 736115,
+        "misses": 111804,
+        "repair_fraction": 0.0017206224740720262
+      },
+      {
+        "relative_bits": 8,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 2400464,
+        "misses": 41481,
+        "repair_fraction": 0.005610933490827971
+      },
+      {
+        "relative_bits": 8,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 7855326,
+        "misses": 9144,
+        "repair_fraction": 0.018361330032348633
+      },
+      {
+        "relative_bits": 8,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 24589278,
+        "misses": 357,
+        "repair_fraction": 0.057475889430326575
+      },
+      {
+        "relative_bits": 8,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 71172735,
+        "misses": 4,
+        "repair_fraction": 0.16636178773992202
+      },
+      {
+        "relative_bits": 16,
+        "absolute_distance": 0.0,
+        "repair_count": 215565,
+        "misses": 247027,
+        "repair_fraction": 0.0005038696176865522
+      },
+      {
+        "relative_bits": 16,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 796518,
+        "misses": 96750,
+        "repair_fraction": 0.0018618106842041016
+      },
+      {
+        "relative_bits": 16,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 2422080,
+        "misses": 35876,
+        "repair_fraction": 0.0056614595301011025
+      },
+      {
+        "relative_bits": 16,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 7859541,
+        "misses": 8071,
+        "repair_fraction": 0.018371182329514447
+      },
+      {
+        "relative_bits": 16,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 24589386,
+        "misses": 329,
+        "repair_fraction": 0.057476141873527974
+      },
+      {
+        "relative_bits": 16,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 71172737,
+        "misses": 2,
+        "repair_fraction": 0.16636179241479612
+      },
+      {
+        "relative_bits": 32,
+        "absolute_distance": 0.0,
+        "repair_count": 424767,
+        "misses": 219939,
+        "repair_fraction": 0.0009928661234238569
+      },
+      {
+        "relative_bits": 32,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 954991,
+        "misses": 82509,
+        "repair_fraction": 0.002232231345831179
+      },
+      {
+        "relative_bits": 32,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 2499550,
+        "misses": 29737,
+        "repair_fraction": 0.00584254077836579
+      },
+      {
+        "relative_bits": 32,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 7880738,
+        "misses": 6499,
+        "repair_fraction": 0.01842072898266362
+      },
+      {
+        "relative_bits": 32,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 24591613,
+        "misses": 226,
+        "repair_fraction": 0.05748134734583836
+      },
+      {
+        "relative_bits": 32,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 71172753,
+        "misses": 2,
+        "repair_fraction": 0.16636182981378891
+      },
+      {
+        "relative_bits": 64,
+        "absolute_distance": 0.0,
+        "repair_count": 843246,
+        "misses": 198024,
+        "repair_fraction": 0.0019710344426772173
+      },
+      {
+        "relative_bits": 64,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 1320809,
+        "misses": 73064,
+        "repair_fraction": 0.003087307892593683
+      },
+      {
+        "relative_bits": 64,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 2741339,
+        "misses": 25975,
+        "repair_fraction": 0.006407707345251944
+      },
+      {
+        "relative_bits": 64,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 7967142,
+        "misses": 5508,
+        "repair_fraction": 0.018622692893533146
+      },
+      {
+        "relative_bits": 64,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 24608595,
+        "misses": 147,
+        "repair_fraction": 0.05752104170182172
+      },
+      {
+        "relative_bits": 64,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 71173196,
+        "misses": 0,
+        "repair_fraction": 0.16636286529840208
+      },
+      {
+        "relative_bits": 128,
+        "absolute_distance": 0.0,
+        "repair_count": 1679395,
+        "misses": 177791,
+        "repair_fraction": 0.003925480094610476
+      },
+      {
+        "relative_bits": 128,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 2103810,
+        "misses": 64881,
+        "repair_fraction": 0.004917523440192728
+      },
+      {
+        "relative_bits": 128,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 3375363,
+        "misses": 23019,
+        "repair_fraction": 0.007889698533450855
+      },
+      {
+        "relative_bits": 128,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 8277326,
+        "misses": 4829,
+        "repair_fraction": 0.019347728467455097
+      },
+      {
+        "relative_bits": 128,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 24693337,
+        "misses": 109,
+        "repair_fraction": 0.057719120792314116
+      },
+      {
+        "relative_bits": 128,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 71182084,
+        "misses": 0,
+        "repair_fraction": 0.1663836404389026
+      },
+      {
+        "relative_bits": 256,
+        "absolute_distance": 0.0,
+        "repair_count": 3349556,
+        "misses": 158089,
+        "repair_fraction": 0.00782937629550111
+      },
+      {
+        "relative_bits": 256,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 3721001,
+        "misses": 57215,
+        "repair_fraction": 0.00869760560054405
+      },
+      {
+        "relative_bits": 256,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 4836515,
+        "misses": 20319,
+        "repair_fraction": 0.011305049353954839
+      },
+      {
+        "relative_bits": 256,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 9240267,
+        "misses": 4238,
+        "repair_fraction": 0.0215985424378339
+      },
+      {
+        "relative_bits": 256,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 25037287,
+        "misses": 92,
+        "repair_fraction": 0.05852308226566689
+      },
+      {
+        "relative_bits": 256,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 71250626,
+        "misses": 0,
+        "repair_fraction": 0.16654385304918476
+      },
+      {
+        "relative_bits": 512,
+        "absolute_distance": 0.0,
+        "repair_count": 6691277,
+        "misses": 138110,
+        "repair_fraction": 0.01564043877171535
+      },
+      {
+        "relative_bits": 512,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 7009580,
+        "misses": 49577,
+        "repair_fraction": 0.016384451997046377
+      },
+      {
+        "relative_bits": 512,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 7966812,
+        "misses": 17615,
+        "repair_fraction": 0.01862192153930664
+      },
+      {
+        "relative_bits": 512,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 11776561,
+        "misses": 3642,
+        "repair_fraction": 0.027526970003165452
+      },
+      {
+        "relative_bits": 512,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 26277027,
+        "misses": 77,
+        "repair_fraction": 0.061420896474052876
+      },
+      {
+        "relative_bits": 512,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 71590514,
+        "misses": 0,
+        "repair_fraction": 0.16733831985324038
+      },
+      {
+        "relative_bits": 1024,
+        "absolute_distance": 0.0,
+        "repair_count": 13376413,
+        "misses": 117967,
+        "repair_fraction": 0.031266523342506555
+      },
+      {
+        "relative_bits": 1024,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 13641577,
+        "misses": 41849,
+        "repair_fraction": 0.03188632750043682
+      },
+      {
+        "relative_bits": 1024,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 14439896,
+        "misses": 14841,
+        "repair_fraction": 0.033752347908768
+      },
+      {
+        "relative_bits": 1024,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 17624324,
+        "misses": 3062,
+        "repair_fraction": 0.04119574789907418
+      },
+      {
+        "relative_bits": 1024,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 30128420,
+        "misses": 69,
+        "repair_fraction": 0.07042328516642253
+      },
+      {
+        "relative_bits": 1024,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 72967162,
+        "misses": 0,
+        "repair_fraction": 0.17055614789326987
+      },
+      {
+        "relative_bits": 2048,
+        "absolute_distance": 0.0,
+        "repair_count": 26740249,
+        "misses": 97937,
+        "repair_fraction": 0.06250364873923507
+      },
+      {
+        "relative_bits": 2048,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 26952579,
+        "misses": 34270,
+        "repair_fraction": 0.06299995674806483
+      },
+      {
+        "relative_bits": 2048,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 27590717,
+        "misses": 12133,
+        "repair_fraction": 0.0644915641522875
+      },
+      {
+        "relative_bits": 2048,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 30140997,
+        "misses": 2461,
+        "repair_fraction": 0.07045268311220057
+      },
+      {
+        "relative_bits": 2048,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 40268890,
+        "misses": 59,
+        "repair_fraction": 0.09412599544899136
+      },
+      {
+        "relative_bits": 2048,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 77926504,
+        "misses": 0,
+        "repair_fraction": 0.18214829762776694
+      },
+      {
+        "relative_bits": 4096,
+        "absolute_distance": 0.0,
+        "repair_count": 53474195,
+        "misses": 77135,
+        "repair_fraction": 0.1249925646127439
+      },
+      {
+        "relative_bits": 4096,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 53633508,
+        "misses": 26549,
+        "repair_fraction": 0.12536494872149298
+      },
+      {
+        "relative_bits": 4096,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 54112226,
+        "misses": 9389,
+        "repair_fraction": 0.12648392191120222
+      },
+      {
+        "relative_bits": 4096,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 56025448,
+        "misses": 1875,
+        "repair_fraction": 0.13095595789890663
+      },
+      {
+        "relative_bits": 4096,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 63651118,
+        "misses": 45,
+        "repair_fraction": 0.14878048148809694
+      },
+      {
+        "relative_bits": 4096,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 93325999,
+        "misses": 0,
+        "repair_fraction": 0.2181436477922926
+      },
+      {
+        "relative_bits": 8192,
+        "absolute_distance": 0.0,
+        "repair_count": 106956321,
+        "misses": 55452,
+        "repair_fraction": 0.2500036674387315
+      },
+      {
+        "relative_bits": 8192,
+        "absolute_distance": 5.960464477539063e-08,
+        "repair_count": 107062738,
+        "misses": 18785,
+        "repair_fraction": 0.25025241047728297
+      },
+      {
+        "relative_bits": 8192,
+        "absolute_distance": 2.384185791015625e-07,
+        "repair_count": 107381518,
+        "misses": 6578,
+        "repair_fraction": 0.25099753866008684
+      },
+      {
+        "relative_bits": 8192,
+        "absolute_distance": 9.5367431640625e-07,
+        "repair_count": 108658753,
+        "misses": 1246,
+        "repair_fraction": 0.25398299507066313
+      },
+      {
+        "relative_bits": 8192,
+        "absolute_distance": 3.814697265625e-06,
+        "repair_count": 113747791,
+        "misses": 31,
+        "repair_fraction": 0.265878301040799
+      },
+      {
+        "relative_bits": 8192,
+        "absolute_distance": 1.52587890625e-05,
+        "repair_count": 133908403,
+        "misses": 0,
+        "repair_fraction": 0.31300246248058244
+      }
+    ]
+  }
+}

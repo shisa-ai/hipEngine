@@ -427,6 +427,39 @@ def test_raw_q8_mmq_guarded_sparse_correction_matches_exact_tile() -> None:
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_mmq_full_counter_cannot_write_before_index_buffer() -> None:
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    rows, hidden, cols = 1, 256, 128
+    # Place the four valid slots after a canary. A stale negative counter
+    # must not address the canary, even when every output qualifies.
+    indices = np.full(cols + 4, -1, dtype=np.int32)
+    count = np.array([-cols], dtype=np.int32)
+    buffers = []
+    try:
+        for size in (q8_mmq_d4x3_nbytes(rows, hidden), cols * (hidden // 32) * 34,
+                     rows * cols * 4, count.nbytes, indices.nbytes):
+            buf = malloc(size, runtime=runtime)
+            buffers.append(buf)
+            runtime.memset(buf.ptr, 0, size)
+        packed, weight, out, counter, slots = buffers
+        copy_host_to_device(counter, host_array_ptr(count), runtime=runtime)
+        copy_host_to_device(slots, host_array_ptr(indices), runtime=runtime)
+        gguf_q8_0_mmq128_prefill_q8_1_d4x3_guarded_f32_f32_out(
+            packed.ptr, weight.ptr, out.ptr, counter.ptr, slots.ptr + cols * 4,
+            4, float('inf'), rows, hidden, cols, runtime=runtime)
+        runtime.device_synchronize()
+        copy_device_to_host(host_array_ptr(indices), slots, runtime=runtime)
+        copy_device_to_host(host_array_ptr(count), counter, runtime=runtime)
+        assert count[0] == 0
+        assert np.all(indices == -1)
+    finally:
+        for buf in reversed(buffers):
+            free(buf, runtime=runtime)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 def test_qwen4exp_f32_mmq_chain_bounded_against_exact_f32_owner() -> None:
     """The F32 in/out MMQ chain stays near the exact coltile owner.
 
@@ -471,6 +504,7 @@ def test_qwen4exp_f32_mmq_chain_bounded_against_exact_f32_owner() -> None:
         copy_host_to_device(x_dev, host_array_ptr(x), runtime=runtime)
 
         def run_mmq() -> np.ndarray:
+            runtime.memset(count_dev.ptr, 0, count_dev.nbytes)
             gguf_q8_0_mmq128_quantize_f32_d4x3(
                 x_dev.ptr, d4_dev.ptr, rows, hidden,
                 library=library, runtime=runtime,

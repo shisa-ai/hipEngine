@@ -20,8 +20,7 @@ through the evidence artifact and the cold-path binder.
 
 ``batch_invariant`` is intentionally NOT registered. The composition-metamorphic
 gate has not passed, so ``resolve_runtime_profile(profile="batch_invariant")``
-falls back to the strict plan with ``fell_back_to_strict=True``; that flag is
-the clear fail-closed signal until the gate lands.
+raises ``MissingRuntimeProfilePlanError`` until the gate lands.
 
 Each plan carries a ``binder`` that binds the profile cold-path policy on the
 generator at construction. The generator constructor does not read these

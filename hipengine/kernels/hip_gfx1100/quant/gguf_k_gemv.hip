@@ -811,22 +811,45 @@ template <
     int COL_TILE,
     int ROW_BATCH, bool WAVE_SCALE = false,
     bool DPP_REDUCTION = false, typename index_t = int64_t,
-    bool FULL_ROWS = false>
+    bool FULL_ROWS = false, int K = 0, int N = 0, int PAIR_UNROLL = 1,
+    bool GROUP4 = false>
 __launch_bounds__(128, 2)
 __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
     const scalar_t* __restrict__ x,
     const uint8_t* __restrict__ qweight,
     out_t* __restrict__ out,
     int rows,
-    int in_features,
-    int out_features) {
+    int runtime_k,
+    int runtime_n) {
+  const int in_features = K ? K : runtime_k;
+  const int out_features = N ? N : runtime_n;
   static_assert(
       COL_TILE * ROW_BATCH == 32 || COL_TILE * ROW_BATCH == 64,
       "exact coltile screens require 32 or 64 accumulators");
-  const int out_col_base = static_cast<int>(blockIdx.x) * COL_TILE;
-  const int row_base = static_cast<int>(blockIdx.y) * ROW_BATCH;
+  unsigned col_tile = blockIdx.x;
+  unsigned row_tile = blockIdx.y;
+  if constexpr (GROUP4) {
+    // Four adjacent row tiles share one column tile's weights. The last
+    // band uses its actual height so every output tile is visited once.
+    static_assert(FULL_ROWS && COL_TILE == 8 && ROW_BATCH == 8);
+    constexpr unsigned col_tiles = 8192 / COL_TILE;
+    constexpr unsigned band_tiles = 4 * col_tiles;
+    const unsigned id = blockIdx.x + blockIdx.y * col_tiles;
+    const unsigned first = (id / band_tiles) * 4;
+    const unsigned within = id % band_tiles;
+    const unsigned remaining = rows / ROW_BATCH - first;
+    if (remaining >= 4) {
+      col_tile = within / 4;
+      row_tile = first + within % 4;
+    } else {
+      col_tile = within / remaining;
+      row_tile = first + within % remaining;
+    }
+  }
+  const int out_col_base = static_cast<int>(col_tile) * COL_TILE;
+  const int row_base = static_cast<int>(row_tile) * ROW_BATCH;
   const int tid = threadIdx.x;
-  // ``FULL_ROWS`` admits only complete four-row groups inside complete bounds,
+  // ``FULL_ROWS`` admits only complete row groups inside complete bounds,
   // so the column tile and the row batch are both whole and the generic
   // out-of-range early return is provably dead.
   if constexpr (!FULL_ROWS) {
@@ -862,47 +885,88 @@ __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
   float wb[COL_TILE];
   float xb[ROW_BATCH];
 
-  const int stride = static_cast<int>(blockDim.x);
-  int k = tid;
-  bool have_a = k < in_features;
-  if (have_a) {
-    gguf_k_coltile_load_stage<scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE,
-                              index_t, FULL_ROWS>(
-        wa, xa, weight_rows, x, row_ok, row_base, in_features, k);
-  }
-  while (have_a) {
-    const int k_b = k + stride;
-    const bool have_b = k_b < in_features;
-    if (have_b) {
-      gguf_k_coltile_load_stage<
-          scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE, index_t, FULL_ROWS>(
-          wb, xb, weight_rows, x, row_ok, row_base, in_features, k_b);
-    }
+  if constexpr (K != 0) {
+    // Complete 128-lane pairs allow unconditional loads without changing
+    // the ascending per-lane order of the FMA operations.
+    constexpr int stride = 128;
+    static_assert(FULL_ROWS && K % (2 * stride) == 0);
+    const auto load = [&](auto& w, auto& v, int k) {
+      gguf_k_coltile_load_stage<scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE,
+                                index_t, FULL_ROWS>(w, v, weight_rows, x, row_ok, row_base, K, k);
+    };
+    const auto accumulate = [&](const auto& w, const auto& v) {
+#if defined(__gfx1151__)
+      if constexpr (qtype == 8 && K == 512 && N == 2048 && ROW_BATCH == 8 && COL_TILE == 8) {
+        // Column-first issue order preserves the K order for each output.
 #pragma unroll
-    for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+        for (int c = 0; c < COL_TILE; ++c) {
 #pragma unroll
-      for (int col = 0; col < COL_TILE; ++col) {
-        acc[row_idx][col] = fmaf(xa[row_idx], wa[col], acc[row_idx][col]);
+          for (int r = 0; r < ROW_BATCH; ++r) acc[r][c] = fmaf(v[r], w[c], acc[r][c]);
+        }
+      } else
+#endif
+      {
+#pragma unroll
+        for (int r = 0; r < ROW_BATCH; ++r) {
+#pragma unroll
+          for (int c = 0; c < COL_TILE; ++c) acc[r][c] = fmaf(v[r], w[c], acc[r][c]);
+        }
       }
+    };
+    load(wa, xa, tid);
+#pragma unroll PAIR_UNROLL
+    for (int pair = 0; pair < K / (2 * stride) - 1; ++pair) {
+      load(wb, xb, tid + (2 * pair + 1) * stride);
+      accumulate(wa, xa);
+      load(wa, xa, tid + (2 * pair + 2) * stride);
+      accumulate(wb, xb);
     }
-    if (!have_b) break;
+    load(wb, xb, tid + K - stride);
+    accumulate(wa, xa);
+    accumulate(wb, xb);
+  } else {
+    const int stride = static_cast<int>(blockDim.x);
+    int k = tid;
+    bool have_a = k < in_features;
+    if (have_a) {
+      gguf_k_coltile_load_stage<scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE,
+                                index_t, FULL_ROWS>(
+          wa, xa, weight_rows, x, row_ok, row_base, in_features, k);
+    }
+    while (have_a) {
+      const int k_b = k + stride;
+      const bool have_b = k_b < in_features;
+      if (have_b) {
+        gguf_k_coltile_load_stage<
+            scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE, index_t, FULL_ROWS>(
+            wb, xb, weight_rows, x, row_ok, row_base, in_features, k_b);
+      }
+#pragma unroll
+      for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+#pragma unroll
+        for (int col = 0; col < COL_TILE; ++col) {
+          acc[row_idx][col] = fmaf(xa[row_idx], wa[col], acc[row_idx][col]);
+        }
+      }
+      if (!have_b) break;
 
-    const int k_a = k_b + stride;
-    const bool have_a_next = k_a < in_features;
-    if (have_a_next) {
-      gguf_k_coltile_load_stage<
-          scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE, index_t, FULL_ROWS>(
-          wa, xa, weight_rows, x, row_ok, row_base, in_features, k_a);
-    }
-#pragma unroll
-    for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
-#pragma unroll
-      for (int col = 0; col < COL_TILE; ++col) {
-        acc[row_idx][col] = fmaf(xb[row_idx], wb[col], acc[row_idx][col]);
+      const int k_a = k_b + stride;
+      const bool have_a_next = k_a < in_features;
+      if (have_a_next) {
+        gguf_k_coltile_load_stage<
+            scalar_t, qtype, COL_TILE, ROW_BATCH, WAVE_SCALE, index_t, FULL_ROWS>(
+            wa, xa, weight_rows, x, row_ok, row_base, in_features, k_a);
       }
+#pragma unroll
+      for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+#pragma unroll
+        for (int col = 0; col < COL_TILE; ++col) {
+          acc[row_idx][col] = fmaf(xb[row_idx], wb[col], acc[row_idx][col]);
+        }
+      }
+      k = k_a;
+      have_a = have_a_next;
     }
-    k = k_a;
-    have_a = have_a_next;
   }
 
   // The reduction is the largest single opcode class in this kernel: the five
@@ -958,6 +1022,151 @@ __global__ void gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel(
           static_cast<index_t>(row) * out_features + out_col_base + col,
           total);
     }
+  }
+}
+
+// Six groups share the aligned code tile and decoded scales. Stage each
+// directly from GGUF; the lane, FMA and reduction order are unchanged.
+__global__ __launch_bounds__(768) void q8_0_prefill_block_stage6_aligned_codes_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ w,
+    float* __restrict__ out, int n, int rows) {
+  constexpr int K = 2048, Cols = 8, Rows = 8, Groups = 6;
+  constexpr int Blocks = K / Q8_0_BLOCK;
+  constexpr int RowBytes = Blocks * Q8_0_BLOCK_BYTES;
+  alignas(16) __shared__ uint8_t codes[Cols * Blocks * Q8_0_BLOCK];
+  __shared__ float scales[Cols][Blocks];
+  __shared__ float sums[Groups][4][Rows][Cols];
+  const int tid = threadIdx.x, worker = tid % 128, group = tid / 128;
+  const int col0 = blockIdx.x * Cols, row0 = (blockIdx.y * Groups + group) * Rows;
+  const auto* raw = w + col0 * RowBytes;
+  static_assert(Cols * Blocks == 512 && Q8_0_BLOCK == 32);
+  // Groups in the padded final tile still participate in the barriers.
+  // Read a valid eight-row group and skip publication for those lanes.
+#if defined(__gfx1151__)
+  const int activation_row0 = __builtin_amdgcn_readfirstlane(row0 < rows ? row0 : rows - Rows);
+#endif
+  for (int i = tid; i < Cols * Blocks; i += 128 * Groups)
+    scales[i / Blocks][i % Blocks] = fp16_bytes_to_float(raw + i * Q8_0_BLOCK_BYTES);
+  using halfwords = uint16_t __attribute__((ext_vector_type(4)));
+  for (int i = tid; i < Cols * Blocks * 4; i += 128 * Groups) {
+    const auto* p = raw + (i / 4) * Q8_0_BLOCK_BYTES + 2 + (i % 4) * 8;
+    halfwords v;
+    __builtin_memcpy(&v, __builtin_assume_aligned(p, 2), 8);
+    __builtin_memcpy(__builtin_assume_aligned(codes + i * 8, 8), &v, 8);
+  }
+  __syncthreads();
+  float acc[Rows][Cols] = {};
+  const auto load_weights = [&](int ki, float (&weights)[Cols]) {
+    const int block = __builtin_amdgcn_readfirstlane(ki / Q8_0_BLOCK);
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+      const auto* q = codes + (c * Blocks + block) * Q8_0_BLOCK;
+      weights[c] = scales[c][block] * static_cast<float>(
+          reinterpret_cast<const int8_t*>(q)[ki & (Q8_0_BLOCK - 1)]);
+    }
+  };
+#if defined(__gfx1151__)
+  const auto load_pair = [&](int ki, float (&a)[Rows], float (&b)[Rows]) {
+    static_assert(Rows == 8 && K == 2048 && sizeof(float) == 4);
+    // Read both K steps with one wait before exposing the destination
+    // registers to the compiler. The second step is 128 floats ahead.
+    asm volatile(
+        "global_load_b32 %0, %16, %17\n\t"
+        "global_load_b32 %1, %16, %18\n\t"
+        "global_load_b32 %2, %16, %19\n\t"
+        "global_load_b32 %3, %16, %20\n\t"
+        "global_load_b32 %4, %16, %21\n\t"
+        "global_load_b32 %5, %16, %22\n\t"
+        "global_load_b32 %6, %16, %23\n\t"
+        "global_load_b32 %7, %16, %24\n\t"
+        "global_load_b32 %8, %16, %17 offset:512\n\t"
+        "global_load_b32 %9, %16, %18 offset:512\n\t"
+        "global_load_b32 %10, %16, %19 offset:512\n\t"
+        "global_load_b32 %11, %16, %20 offset:512\n\t"
+        "global_load_b32 %12, %16, %21 offset:512\n\t"
+        "global_load_b32 %13, %16, %22 offset:512\n\t"
+        "global_load_b32 %14, %16, %23 offset:512\n\t"
+        "global_load_b32 %15, %16, %24 offset:512\n\t"
+        "s_waitcnt vmcnt(0)"
+        : "=&v"(a[0]), "=&v"(a[1]), "=&v"(a[2]), "=&v"(a[3]),
+          "=&v"(a[4]), "=&v"(a[5]), "=&v"(a[6]), "=&v"(a[7]),
+          "=&v"(b[0]), "=&v"(b[1]), "=&v"(b[2]), "=&v"(b[3]),
+          "=&v"(b[4]), "=&v"(b[5]), "=&v"(b[6]), "=&v"(b[7])
+        : "v"(ki * 4),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 0) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 1) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 2) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 3) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 4) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 5) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 6) * K)),
+          "s"(reinterpret_cast<uint64_t>(x + (activation_row0 + 7) * K))
+        : "memory");
+  };
+#else
+  const auto load = [&](int ki, float (&weights)[Cols], float (&input)[Rows]) {
+    load_weights(ki, weights);
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) input[r] = x[((row0 < rows ? row0 : rows - Rows) + r) * K + ki];
+  };
+#endif
+  const auto update = [&](const float (&weights)[Cols], const float (&input)[Rows]) {
+#if defined(__gfx1151__)
+    // Pair independent rows for instruction scheduling; each output keeps its K order.
+#pragma unroll
+    for (int r = 0; r < Rows; r += 2) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) {
+        acc[r][c] = fmaf(input[r], weights[c], acc[r][c]);
+        acc[r + 1][c] = fmaf(input[r + 1], weights[c], acc[r + 1][c]);
+      }
+    }
+#else
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) acc[r][c] = fmaf(input[r], weights[c], acc[r][c]);
+    }
+#endif
+  };
+  float wa[Cols], wb[Cols], xa[Rows], xb[Rows];
+#if defined(__gfx1151__)
+#pragma unroll 1
+  for (int ki = worker; ki < K; ki += 256) {
+    load_pair(ki, xa, xb);
+    load_weights(ki, wa);
+    update(wa, xa);
+    load_weights(ki + 128, wb);
+    update(wb, xb);
+  }
+#else
+  load(worker, wa, xa);
+#pragma unroll 1
+  for (int ki = worker; ki < K - 256; ki += 256) {
+    load(ki + 128, wb, xb);
+    update(wa, xa);
+    load(ki + 256, wa, xa);
+    update(wb, xb);
+  }
+  load(K - 128 + worker, wb, xb);
+  update(wa, xa);
+  update(wb, xb);
+#endif
+  h7c_reduce_wave_accumulators_dpp<Rows, Cols>(acc);
+  if ((worker & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) sums[group][worker / 32][r][c] = acc[r][c];
+    }
+  }
+  __syncthreads();
+  if (row0 < rows && worker < Rows * Cols) {
+    const int r = worker / Cols, c = worker % Cols;
+    float total = 0.0f;
+#pragma unroll
+    for (int wave = 0; wave < 4; ++wave) total += sums[group][wave][r][c];
+    out[(row0 + r) * n + col0 + c] = total;
   }
 }
 
@@ -1195,7 +1404,7 @@ void q8_0_iu8_wmma_prefill_f32_f32_kernel(
 // waves/CU, or with a body change that lowers the accumulator cost.
 // Evidence: benchmarks/results/2026-10-04-qwen4exp-gr-row-batch-width/
 template <bool WAVE_SCALE = false, bool WRITE_GATE = true, int ROW_BATCH = 4,
-          bool DPP_REDUCTION = false, bool K320_FULL_ROWS = false>
+          bool DPP_REDUCTION = false, int FULL_K = 0, bool PARALLEL_GATE = false>
 __launch_bounds__(128, 2)
 __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
     const float* __restrict__ x,
@@ -1213,52 +1422,72 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
   const int hidden_base = static_cast<int>(blockIdx.x) * HIDDEN_TILE;
   const int row_base = static_cast<int>(blockIdx.y) * ROW_BATCH;
   const int tid = threadIdx.x;
-  if constexpr (!K320_FULL_ROWS) {
+  if constexpr (FULL_K == 0) {
     if (hidden_base >= hidden || row_base >= rows || branches != BRANCHES) return;
   }
-  const int row_bytes = (in_features / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES;
+  // The rank-256 launch checks the complete tile, K and H on the host.
+  const int width = FULL_K == 256 ? 2048 : hidden;
+  const int row_bytes = ((FULL_K == 256 ? FULL_K : in_features) / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES;
   const uint8_t* weight_rows[BRANCHES][HIDDEN_TILE];
 #pragma unroll
   for (int branch = 0; branch < BRANCHES; ++branch) {
 #pragma unroll
     for (int col = 0; col < HIDDEN_TILE; ++col) {
-      const int output = branch * hidden + hidden_base + col;
+      const int output = branch * width + hidden_base + col;
       weight_rows[branch][col] =
           qweight + static_cast<int64_t>(output) * row_bytes;
     }
   }
   float acc[ROW_BATCH][BRANCHES][HIDDEN_TILE] = {};
-  for (int k = tid; k < (K320_FULL_ROWS ? 320 : in_features); k += blockDim.x) {
-    float weights[BRANCHES][HIDDEN_TILE];
+  // Rank 256 takes exactly two ordered FMAs per lane. The compiler can
+  // unroll this fixed trip count; the generic and K320 paths keep their loop.
+  if constexpr (FULL_K == 256) {
 #pragma unroll
-    for (int branch = 0; branch < BRANCHES; ++branch) {
+    for (int tile = 0; tile < 2; ++tile) {
+      const int k = tid + tile * 128;
+      float weights[BRANCHES][HIDDEN_TILE];
 #pragma unroll
-      for (int col = 0; col < HIDDEN_TILE; ++col) {
-        weights[branch][col] = WAVE_SCALE ? q8_0_weight_wave_scale(weight_rows[branch][col], k)
-                                         : q8_0_weight(weight_rows[branch][col], k);
+      for (int branch = 0; branch < BRANCHES; ++branch) {
+#pragma unroll
+        for (int col = 0; col < HIDDEN_TILE; ++col) {
+          weights[branch][col] = q8_0_weight_wave_scale(weight_rows[branch][col], k);
+        }
       }
-    }
 #pragma unroll
-    for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
-      const int row = row_base + row_idx;
-      if constexpr (K320_FULL_ROWS) {
-        const float xv = x[static_cast<int64_t>(row) * in_features + k];
+      for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+        const float xv = x[(row_base + row_idx) * 256 + k];
 #pragma unroll
         for (int branch = 0; branch < BRANCHES; ++branch) {
 #pragma unroll
           for (int col = 0; col < HIDDEN_TILE; ++col) {
-            acc[row_idx][branch][col] =
-                fmaf(xv, weights[branch][col], acc[row_idx][branch][col]);
+            acc[row_idx][branch][col] = fmaf(xv, weights[branch][col], acc[row_idx][branch][col]);
           }
         }
-      } else if (row < rows) {
-        const float xv = x[static_cast<int64_t>(row) * in_features + k];
+      }
+    }
+  } else {
+    for (int k = tid; k < (FULL_K ? FULL_K : in_features); k += blockDim.x) {
+      float weights[BRANCHES][HIDDEN_TILE];
 #pragma unroll
-        for (int branch = 0; branch < BRANCHES; ++branch) {
+      for (int branch = 0; branch < BRANCHES; ++branch) {
 #pragma unroll
-          for (int col = 0; col < HIDDEN_TILE; ++col) {
-            acc[row_idx][branch][col] =
-                fmaf(xv, weights[branch][col], acc[row_idx][branch][col]);
+        for (int col = 0; col < HIDDEN_TILE; ++col) {
+          weights[branch][col] = WAVE_SCALE ? q8_0_weight_wave_scale(weight_rows[branch][col], k)
+                                           : q8_0_weight(weight_rows[branch][col], k);
+        }
+      }
+#pragma unroll
+      for (int row_idx = 0; row_idx < ROW_BATCH; ++row_idx) {
+        const int row = row_base + row_idx;
+        if (FULL_K != 0 || row < rows) {
+          const float xv = x[static_cast<int64_t>(row) * in_features + k];
+#pragma unroll
+          for (int branch = 0; branch < BRANCHES; ++branch) {
+#pragma unroll
+            for (int col = 0; col < HIDDEN_TILE; ++col) {
+              acc[row_idx][branch][col] =
+                  fmaf(xv, weights[branch][col], acc[row_idx][branch][col]);
+            }
           }
         }
       }
@@ -1302,10 +1531,46 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
     }
   }
   __syncthreads();
-  if (tid < ROW_BATCH * HIDDEN_TILE) {
+  if constexpr (PARALLEL_GATE) {
+    static_assert(FULL_K == 256 && ROW_BATCH == 4 && WRITE_GATE && DPP_REDUCTION);
+    constexpr int outputs = ROW_BATCH * BRANCHES * HIDDEN_TILE;
+    static_assert(outputs == 32 && BRANCHES == 4 && HIDDEN_TILE == 2);
+    if (tid < outputs) {
+      const int r = tid / (BRANCHES * HIDDEN_TILE);
+      const int b = (tid / HIDDEN_TILE) % BRANCHES;
+      const int c = tid % HIDDEN_TILE;
+      const int row = row_base + r;
+      float total = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) total += wave_sums[w][r][b][c];
+      const float sigmoid_gate = 1.0f / (1.0f + expf(-total));
+      const int base = (row * BRANCHES) * 2048 + hidden_base + c;
+      gate[base + b * 2048] = sigmoid_gate;
+      // Each group of eight lanes owns one row. Keep the whole wave active
+      // for the exchange, then let the two branch-zero lanes fold in order.
+      const int branch_zero_lane = tid & ~6;
+      const float g1 = __shfl(sigmoid_gate, branch_zero_lane + 2, 32);
+      const float g2 = __shfl(sigmoid_gate, branch_zero_lane + 4, 32);
+      const float g3 = __shfl(sigmoid_gate, branch_zero_lane + 6, 32);
+      // Load one normalized input per lane and keep the ordered FMA fold
+      // on the branch-zero lanes.
+      const float in = normalized[base + b * 2048];
+      const float in1 = __shfl(in, branch_zero_lane + 2, 32);
+      const float in2 = __shfl(in, branch_zero_lane + 4, 32);
+      const float in3 = __shfl(in, branch_zero_lane + 6, 32);
+      if (b == 0) {
+        float value = 0.0f;
+        value += in * sigmoid_gate;
+        value += in1 * g1;
+        value += in2 * g2;
+        value += in3 * g3;
+        mixed[row * 2048 + hidden_base + c] = value / static_cast<float>(BRANCHES);
+      }
+    }
+  } else if (tid < ROW_BATCH * HIDDEN_TILE) {
     const int row_idx = tid / HIDDEN_TILE;
     const int col = tid - row_idx * HIDDEN_TILE;
-    if constexpr (K320_FULL_ROWS) {
+    if constexpr (FULL_K != 0) {
       const int row = row_base + row_idx;
       float value = 0.0f;
 #pragma unroll
@@ -1315,16 +1580,17 @@ __global__ void q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel(
         for (int wave_idx = 0; wave_idx < 4; ++wave_idx) {
           total += wave_sums[wave_idx][row_idx][branch][col];
         }
-        const int64_t index = static_cast<int64_t>(row) * BRANCHES * hidden
-            + branch * hidden + hidden_base + col;
+        const auto index = (FULL_K == 256 ? row * BRANCHES * 2048 :
+            static_cast<int64_t>(row) * BRANCHES * width) + branch * width + hidden_base + col;
         const float sigmoid_gate = 1.0f / (1.0f + expf(-total));
         if (WRITE_GATE) {
           gate[index] = sigmoid_gate;
         }
         value += normalized[index] * sigmoid_gate;
       }
-      mixed[static_cast<int64_t>(row) * hidden + hidden_base + col] =
-          value / static_cast<float>(BRANCHES);
+      const auto index = (FULL_K == 256 ? row * 2048 : static_cast<int64_t>(row) * width)
+          + hidden_base + col;
+      mixed[index] = value / static_cast<float>(BRANCHES);
     } else {
       const int row = row_base + row_idx;
       if (row < rows && hidden_base + col < hidden) {
@@ -1587,7 +1853,7 @@ __global__ void gguf_q6_k_prefill_out_coltile_rowbatch_dpp_wave_reduction_full_g
   }
 }
 
-template <typename scalar_t, typename out_t, int qtype>
+template <typename scalar_t, typename out_t, int qtype, bool fixed = false>
 __launch_bounds__(256, 2)
 __global__ void gguf_k_selected_prefill_out_kernel(
     const scalar_t* __restrict__ x,
@@ -1622,7 +1888,7 @@ __global__ void gguf_k_selected_prefill_out_kernel(
       x + static_cast<int64_t>(x_row) * in_features;
 
   float acc = 0.0f;
-  for (int k = threadIdx.x; k < in_features; k += blockDim.x) {
+  const auto accumulate = [&](int k) {
     const float xv = scalar_to_float<scalar_t>(x_row_ptr[k]);
     float wv;
     if constexpr (qtype == 8) {
@@ -1633,10 +1899,133 @@ __global__ void gguf_k_selected_prefill_out_kernel(
       wv = q6_k_weight(weight_row, k);
     }
     acc += xv * wv;
+  };
+  float total = 0.0f;
+  if constexpr (fixed) {
+    // The decode launcher fixes K2048 and 128 threads. Preserve each
+    // lane's accumulation, the lane-zero tree, and the serial wave sum.
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) accumulate(threadIdx.x + 128 * i);
+    float wave_acc[1][1] = {{acc}};
+    h7c_reduce_wave_accumulators_dpp<1, 1>(wave_acc);
+    __shared__ float wave_sums[4];
+    if ((threadIdx.x & 31) == 0) wave_sums[threadIdx.x >> 5] = wave_acc[0][0];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int wave = 0; wave < 4; ++wave) total += wave_sums[wave];
+    }
+  } else {
+    for (int k = threadIdx.x; k < in_features; k += blockDim.x) accumulate(k);
+    total = reduce_block_sum(acc);
   }
-  const float total = reduce_block_sum(acc);
   if (threadIdx.x == 0) {
     store_output<out_t>(out, static_cast<int64_t>(row) * out_features + out_col, total);
+  }
+}
+
+// One wave owns each expert/output pair. Each lane holds the four logical
+// wave partials and visits its original K positions before ordered publication.
+__launch_bounds__(32, 4)
+__global__ void q5_gate_k2048_block_t32_decode_kernel(
+    const uint16_t* __restrict__ x, const int64_t* __restrict__ selected,
+    const uint8_t* __restrict__ w, uint16_t* __restrict__ y) {
+  const int64_t expert = selected[blockIdx.y];
+  if (expert < 0 || expert >= 256) return;
+  const int lane = threadIdx.x;
+  const int col = blockIdx.x;
+  const uint8_t* weights = w + (static_cast<int>(expert) * 512 + col) * 8 * Q5_K_BLOCK_BYTES;
+  float acc[1][4] = {};
+#pragma unroll 2
+  for (int b = 0; b < 8; ++b) {
+    const uint8_t* block = weights + b * Q5_K_BLOCK_BYTES;
+    const uint16_t* xb = x + b * QK_K;
+    const float d = fp16_bytes_to_float(block);
+    const float dm = fp16_bytes_to_float(block + 2);
+    const auto* scales = block + 4;
+    const unsigned high = block[16 + lane];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      // Both subblocks use the same packed byte and high-bit field.
+      const unsigned byte = block[48 + i * 32 + lane];
+      const int s0 = 2 * i;
+      const int s1 = s0 + 1;
+      const float q0 = (byte & 15u) | (((high >> s0) & 1u) << 4);
+      const float q1 = (byte >> 4) | (((high >> s1) & 1u) << 4);
+      const float w0 = d * static_cast<float>(q4_k_scale(scales, s0)) * q0
+          - dm * static_cast<float>(q4_k_min(scales, s0));
+      const float w1 = d * static_cast<float>(q4_k_scale(scales, s1)) * q1
+          - dm * static_cast<float>(q4_k_min(scales, s1));
+      acc[0][s0 & 3] += scalar_to_float<uint16_t>(xb[s0 * 32 + lane]) * w0;
+      acc[0][s1 & 3] += scalar_to_float<uint16_t>(xb[s1 * 32 + lane]) * w1;
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<1, 4>(acc);
+  if (lane == 0) {
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) total += acc[0][i];
+    store_output<uint16_t>(y, blockIdx.y * 512 + col, total);
+  }
+}
+
+// One wave materializes the pack8 parent's four logical K partitions.
+template <int Q, int C>
+__launch_bounds__(32, 4)
+__global__ void down_k512_block_t32_decode_kernel(
+    const uint16_t* __restrict__ x, const int64_t* __restrict__ selected,
+    const uint8_t* __restrict__ w, uint16_t* __restrict__ out) {
+  constexpr int B = Q == 5 ? Q5_K_BLOCK_BYTES : Q6_K_BLOCK_BYTES;
+  const int row = blockIdx.y;
+  const int64_t expert = selected[row];
+  if (expert < 0 || expert >= 256) return;
+  const int col = blockIdx.x * C;
+  const int lane = threadIdx.x;
+  const auto* input = x + row * 512;
+  const auto* weight = w + (static_cast<int>(expert) * 2048 + col) * B * 2;
+  float acc[4][C] = {};
+#pragma unroll
+  for (int b = 0; b < 2; ++b) {
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      const auto* block = weight + (c * 2 + b) * B;
+      if constexpr (Q == 5) {
+        const float d = fp16_bytes_to_float(block);
+        const float dm = fp16_bytes_to_float(block + 2);
+        const unsigned high = block[16 + lane];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+          const unsigned byte = block[48 + (s / 2) * 32 + lane];
+          const unsigned nibble = (byte >> ((s & 1) * 4)) & 15;
+          const float q = nibble | (((high >> s) & 1u) << 4);
+          const float v = d * static_cast<float>(q4_k_scale(block + 4, s)) * q
+                          - dm * static_cast<float>(q4_k_min(block + 4, s));
+          acc[s & 3][c] += scalar_to_float<uint16_t>(input[b * 256 + s * 32 + lane]) * v;
+        }
+      } else {
+        const float d = fp16_bytes_to_float(block + 208);
+        const auto* scales = reinterpret_cast<const int8_t*>(block + 192);
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+          const unsigned lo = block[(s / 4) * 64 + (s & 1) * 32 + lane];
+          const unsigned hi = block[128 + (s / 4) * 32 + lane];
+          const int q = static_cast<int>(((lo >> ((s & 2) * 2)) & 15u)
+                        | (((hi >> (2 * (s & 3))) & 3u) << 4)) - 32;
+          const float v = d * static_cast<float>(scales[s * 2 + (lane >> 4)] * q);
+          acc[s & 3][c] += scalar_to_float<uint16_t>(input[b * 256 + s * 32 + lane]) * v;
+        }
+      }
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<4, C>(acc);
+  if (lane == 0) {
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int p = 0; p < 4; ++p) sum += acc[p][c];
+      store_output<uint16_t>(out, row * 2048 + col + c, sum);
+    }
   }
 }
 
@@ -1755,10 +2144,11 @@ __global__ void gguf_k_selected_grouped_prefill_out_kernel(
   }
 }
 
-// Preserve selected GEMV's per-row arithmetic while amortizing Q5 decoding
-// over four lanes belonging to the same expert.
+// Preserve selected GEMV's per-row arithmetic while amortizing weight
+// decoding over four lanes belonging to the same expert.
+template <int qtype>
 __launch_bounds__(256, 2)
-__global__ void gguf_q5_k_selected_grouped_row4_bf16_kernel(
+__global__ void gguf_k_selected_grouped_row4_bf16_kernel(
     const uint16_t* __restrict__ x,
     const int64_t* __restrict__ expert_start,
     const int64_t* __restrict__ lane_to_row,
@@ -1771,7 +2161,9 @@ __global__ void gguf_q5_k_selected_grouped_row4_bf16_kernel(
   const int begin = static_cast<int>(expert_start[expert]);
   const int end = static_cast<int>(expert_start[expert + 1]);
   if (begin < 0 || begin >= end || end > rows) return;
-  const int row_bytes = (in_features / QK_K) * Q5_K_BLOCK_BYTES;
+  static_assert(qtype == 5 || qtype == 6);
+  const int row_bytes = (in_features / QK_K) *
+      (qtype == 5 ? Q5_K_BLOCK_BYTES : Q6_K_BLOCK_BYTES);
   const uint8_t* weight_row = weights
       + (static_cast<int64_t>(expert) * out_features + out_col) * row_bytes;
   const int lanes_per_x_row = rows / x_rows;
@@ -1785,7 +2177,8 @@ __global__ void gguf_q5_k_selected_grouped_row4_bf16_kernel(
     }
     float acc[4] = {};
     for (int k = threadIdx.x; k < in_features; k += blockDim.x) {
-      const float wv = q5_k_weight(weight_row, k);
+      const float wv = qtype == 5 ? q5_k_weight(weight_row, k)
+                                  : q6_k_weight(weight_row, k);
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
         if (dest[r] >= 0 && dest[r] < rows) {
@@ -1805,6 +2198,140 @@ __global__ void gguf_q5_k_selected_grouped_row4_bf16_kernel(
       }
       __syncthreads();
     }
+  }
+}
+
+// K512 down projection: keep the four weights owned by each thread across
+// row groups and batch the wave publications without changing either sum order.
+template <int qtype, int tile_rows, bool mapped, int cols = 1, bool dpp = false,
+          bool coalesced = false, bool pingpong = false>
+__launch_bounds__(128, 4)
+__global__ void gguf_k_selected_grouped_k512_reuse_kernel(
+    const uint16_t* __restrict__ x,
+    const int64_t* __restrict__ expert_start,
+    const int64_t* __restrict__ lane_to_row,
+    const uint8_t* __restrict__ weights,
+    uint16_t* __restrict__ output, int rows, int out_features) {
+  const int col = blockIdx.x * cols;
+  const int expert = blockIdx.y;
+  const int begin = static_cast<int>(expert_start[expert]);
+  const int end = static_cast<int>(expert_start[expert + 1]);
+  if (begin < 0 || begin >= end || end > rows) return;
+  const int tid = threadIdx.x;
+  constexpr int k = 512;
+  constexpr int bytes = 2 * (qtype == 6 ? Q6_K_BLOCK_BYTES : Q5_K_BLOCK_BYTES);
+  const uint8_t* w = weights + (static_cast<int64_t>(expert) * out_features + col) * bytes;
+  float val[cols][4];
+#pragma unroll
+  for (int c = 0; c < cols; ++c) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int at = tid + 128 * i;
+      val[c][i] = qtype == 6 ? q6_k_weight(w + c * bytes, at) : q5_k_weight(w + c * bytes, at);
+    }
+  }
+  __shared__ float buffers[pingpong ? 2 : 1][tile_rows][cols][4];
+  int buffer = 0;
+  for (int base = begin; base < end; base += tile_rows) {
+    auto& sums = buffers[buffer];
+    float acc[tile_rows][cols] = {};
+    if constexpr (!mapped && coalesced &&
+                  ((qtype == 6 && tile_rows == 4 && cols == 8) ||
+                   (qtype == 5 && tile_rows == 8 && cols == 4 && pingpong))) {
+      const auto accumulate_row = [&](int r, int row) {
+        const uint16_t* src = x + static_cast<int64_t>(row) * k + tid;
+        if constexpr (qtype == 6 && tile_rows == 4 && cols == 8 && dpp && !pingpong) {
+          // Issue the row's four independent loads before its ordered FMAs.
+          float a0 = scalar_to_float<uint16_t>(src[0]);
+          float a1 = scalar_to_float<uint16_t>(src[128]);
+          float a2 = scalar_to_float<uint16_t>(src[256]);
+          float a3 = scalar_to_float<uint16_t>(src[384]);
+          asm volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3));
+          const float a[4] = {a0, a1, a2, a3};
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int c = 0; c < cols; ++c) acc[r][c] += a[i] * val[c][i];
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float act = scalar_to_float<uint16_t>(src[128 * i]);
+#pragma unroll
+            for (int c = 0; c < cols; ++c) acc[r][c] += act * val[c][i];
+          }
+        }
+      };
+      // The validated bucket bounds cover every row in a complete tile.
+      if (end - base >= tile_rows) {
+#pragma unroll
+        for (int r = 0; r < tile_rows; ++r) accumulate_row(r, base + r);
+      } else {
+        const int remaining = end - base;
+#pragma unroll
+        for (int r = 0; r < tile_rows; ++r) {
+          if (r < remaining) accumulate_row(r, base + r);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < tile_rows; ++r) {
+        const int row = base + r < end
+            ? (mapped ? static_cast<int>(lane_to_row[base + r]) : base + r) : -1;
+        if (row >= 0 && row < rows) {
+          const uint16_t* src = x + static_cast<int64_t>(row) * k + tid;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float act = scalar_to_float<uint16_t>(src[128 * i]);
+#pragma unroll
+            for (int c = 0; c < cols; ++c) acc[r][c] += act * val[c][i];
+          }
+        }
+      }
+    }
+    // Only lane zero is published; the DPP tree preserves its sum order.
+    if constexpr (dpp) h7c_reduce_wave_accumulators_dpp<tile_rows, cols>(acc);
+#pragma unroll
+    for (int r = 0; r < tile_rows; ++r) {
+#pragma unroll
+      for (int c = 0; c < cols; ++c) {
+        if constexpr (!dpp) {
+#pragma unroll
+          for (int offset = 16; offset > 0; offset >>= 1) acc[r][c] += __shfl_down(acc[r][c], offset);
+        }
+        if ((tid & 31) == 0) sums[r][c][tid >> 5] = acc[r][c];
+      }
+    }
+    __syncthreads();
+    if constexpr (coalesced) {
+      // One lane per output lets adjacent lanes publish adjacent columns.
+      // Each lane still adds the same four wave sums in order.
+      const int r = tid / cols, c = tid % cols;
+      if (r < tile_rows && base + r < end) {
+        const int row = mapped ? static_cast<int>(lane_to_row[base + r]) : base + r;
+        if (row >= 0 && row < rows) {
+          float total = 0.0f;
+#pragma unroll
+          for (int wave = 0; wave < 4; ++wave) total += sums[r][c][wave];
+          store_output<uint16_t>(output, static_cast<int64_t>(row) * out_features + col + c, total);
+        }
+      }
+    } else if (tid < tile_rows && base + tid < end) {
+      const int row = mapped ? static_cast<int>(lane_to_row[base + tid]) : base + tid;
+      if (row >= 0 && row < rows) {
+#pragma unroll
+        for (int c = 0; c < cols; ++c) {
+          float total = 0.0f;
+#pragma unroll
+          for (int wave = 0; wave < 4; ++wave) total += sums[tid][c][wave];
+          store_output<uint16_t>(output, static_cast<int64_t>(row) * out_features + col + c, total);
+        }
+      }
+    }
+    // The next tile's publication barrier retires reads before this buffer
+    // is reused. With one buffer, readers need a separate barrier here.
+    if constexpr (pingpong) buffer ^= 1;
+    else __syncthreads();
   }
 }
 
@@ -2176,6 +2703,135 @@ __global__ void qwen4_exp_gr_up_mean_pack8_decode_kernel(
         value += normalized[base + static_cast<int64_t>(b) * hidden + column] * gate;
       }
       mixed[row * hidden + column] = value / 4.0f;
+    }
+  }
+}
+
+// Singleton rank-256 GR down and inject in one launch. Each physical lane
+// owns two logical lanes so both outputs keep the pack8 parent's FMA order.
+__global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    const float* __restrict__ inject_weight, float* __restrict__ low_rank_out,
+    float* __restrict__ inject_out) {
+  constexpr int K = 8192;
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x;
+  if (blockIdx.x == 128) {
+    __shared__ float partial[4][256];
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const int logical = tid + group * 128;
+      float acc[4] = {};
+      if (inject_weight) {
+        for (int base = logical * 8; base < K; base += 2048) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const float v = x[base + j];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+              acc[b] = fmaf(v, inject_weight[b * K + base + j], acc[b]);
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int b = 0; b < 4; ++b) partial[b][logical] = acc[b];
+    }
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+      if (tid < stride) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) partial[b][tid] += partial[b][tid + stride];
+      }
+      __syncthreads();
+    }
+    if (tid < 4) inject_out[tid] = partial[tid][0];
+    return;
+  }
+  const int col = blockIdx.x * 2;
+  const auto* w = weight + col * row_bytes;
+  float acc[2][2] = {};
+  for (int base = 0; base < K; base += 256) {
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const int k = base + group * 128 + tid;
+      const float v = x[k];
+#pragma unroll
+      for (int c = 0; c < 2; ++c) acc[group][c] += v * q8_0_weight(w + c * row_bytes, k);
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<2, 2>(acc);
+  __shared__ float wave[8][2];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) wave[group * 4 + tid / 32][c] = acc[group][c];
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float total[2] = {};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) total[c] += wave[i][c];
+    }
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const float v = total[c] * 0.25f;
+      low_rank_out[col + c] = v / (1.0f + expf(-v));
+    }
+  }
+}
+
+// One singleton workgroup produces two hidden columns across four branches.
+// Keep the parent's logical waves and their serial publication order; DPP
+// uses the same in-wave 16, 8, 4, 2, 1 addition tree.
+__global__ __launch_bounds__(128, 2) void qwen4_exp_gr_up_mean_k256_dpp_decode_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    const float* __restrict__ normalized, float* __restrict__ output) {
+  constexpr int K = 256;
+  constexpr int N = 2048;
+  constexpr int row_bytes = K / 32 * 34;
+  const int col = blockIdx.x * 2;
+  float acc[1][8] = {};
+#pragma unroll
+  for (int base = 0; base < K; base += 128) {
+    const int k = base + threadIdx.x;
+    const float v = x[k];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        acc[0][2 * b + c] += v * q8_0_weight(weight + (b * N + col + c) * row_bytes, k);
+      }
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<1, 8>(acc);
+  const int tid = threadIdx.x;
+  __shared__ float wave[4][8];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wave[tid / 32][i] = acc[0][i];
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float total[8] = {};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) total[i] += wave[w][i];
+    }
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      float v = 0.0f;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float gate = 1.0f / (1.0f + expf(-total[2 * b + c]));
+        v += normalized[b * N + col + c] * gate;
+      }
+      output[col + c] = v / 4.0f;
     }
   }
 }
@@ -5570,7 +6226,171 @@ static int launch_q8_0_iu8_wmma_prefill_f32_f32(
   return static_cast<int>(hipGetLastError());
 }
 
+// Same per-thread FMA order, wave reduction tree, and ordered wave sum as
+// raw pack8. Fixed K folds row strides; the pipeline overlaps adjacent loads
+// without regrouping any products.
+template <int K, int Threads, bool WaveScale, bool Pipeline = false>
+__global__ __launch_bounds__(Threads, 2) void gguf_q8_0_pack8_fixed_dpp_decode_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y) {
+  constexpr int Cols = 8, Waves = Threads / 32;
+  constexpr int RowBytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const int col = blockIdx.x * Cols;
+  const uint8_t* base = w + col * RowBytes;
+  float acc[1][Cols] = {};
+  const auto load = [&](int k, float (&weights)[Cols]) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+      if constexpr (WaveScale) weights[c] = q8_0_weight_wave_scale(base + c * RowBytes, k);
+      else weights[c] = q8_0_weight(base + c * RowBytes, k);
+    }
+  };
+  const auto add = [&](float v, const float (&weights)[Cols]) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) acc[0][c] += v * weights[c];
+  };
+  if constexpr (Pipeline) {
+    static_assert(K % (2 * Threads) == 0);
+    float wa[Cols], wb[Cols];
+    load(tid, wa);
+    float xa = x[tid];
+#pragma unroll 1
+    for (int p = 0; p < K / (2 * Threads) - 1; ++p) {
+      const int i = tid + 2 * p * Threads;
+      load(i + Threads, wb);
+      const float xb = x[i + Threads];
+      add(xa, wa);
+      load(i + 2 * Threads, wa);
+      xa = x[i + 2 * Threads];
+      add(xb, wb);
+    }
+    load(tid + K - Threads, wb);
+    const float xb = x[tid + K - Threads];
+    add(xa, wa);
+    add(xb, wb);
+  } else {
+#pragma unroll 1
+    for (int i = tid; i < K; i += Threads) {
+      float weights[Cols];
+      load(i, weights);
+      add(x[i], weights);
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<1, Cols>(acc);
+#if defined(__gfx1151__)
+  // Narrow projections benefit from one publisher per output. Preserve the
+  // order of the wave sums, and use consecutive sums for the eight-wave tile.
+  if constexpr (K == 512 || Threads == 256) {
+    __shared__ float partials[Waves * Cols];
+    const auto slot = [](int g, int c) {
+      if constexpr (Threads == 256) return c * Waves + g;
+      else return g * Cols + c;
+    };
+    if (lane == 0) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) partials[slot(wave, c)] = acc[0][c];
+    }
+    __syncthreads();
+    if (tid < Cols) {
+      float v = 0.0f;
+#pragma unroll
+      for (int g = 0; g < Waves; ++g) v += partials[slot(g, tid)];
+      y[col + tid] = v;
+    }
+    return;
+  }
+#endif
+  __shared__ float sums[Waves][Cols];
+  if (lane == 0) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) sums[wave][c] = acc[0][c];
+  }
+  __syncthreads();
+  if (tid == 0) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+      float v = 0.0f;
+#pragma unroll
+      for (int g = 0; g < Waves; ++g) v += sums[g][c];
+      y[col + c] = v;
+    }
+  }
+}
+
+// The two K128 steps within each Q6_K block share the super-scale.
+// Preserve the parent lane's increasing K order and ordered wave sum.
+__global__ __launch_bounds__(128, 2) void q6_k_vocab_pack8_k2048_pair_dpp_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y) {
+  constexpr int K = 2048, Blocks = K / QK_K, Cols = 8;
+  constexpr int RowBytes = Blocks * Q6_K_BLOCK_BYTES;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int c0 = blockIdx.x * Cols;
+  const auto* base = w + c0 * RowBytes;
+  float acc[1][Cols] = {};
+#pragma unroll 1
+  for (int b = 0; b < Blocks; ++b) {
+    const float x0 = x[b * QK_K + tid], x1 = x[b * QK_K + tid + 128];
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) {
+      const auto* block = base + c * RowBytes + b * Q6_K_BLOCK_BYTES;
+      const float d = fp16_bytes_to_float(block + 208);
+      const auto* scales = reinterpret_cast<const int8_t*>(block + 192);
+      const int q0 = q6_k_quant_from_block(block, tid);
+      const int q1 = q6_k_quant_from_block(block, tid + 128);
+      acc[0][c] += x0 * (d * static_cast<float>(static_cast<int>(scales[tid >> 4]) * q0));
+      acc[0][c] += x1 * (d * static_cast<float>(static_cast<int>(scales[(tid >> 4) + 8]) * q1));
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<1, Cols>(acc);
+  __shared__ float sums[4][Cols];
+  if (lane == 0) {
+#pragma unroll
+    for (int c = 0; c < Cols; ++c) sums[wave][c] = acc[0][c];
+  }
+  __syncthreads();
+  if (tid < Cols) {
+    float total = 0.0f;
+#pragma unroll
+    for (int wave_idx = 0; wave_idx < 4; ++wave_idx) total += sums[wave_idx][tid];
+    y[c0 + tid] = total;
+  }
+}
+
 }  // namespace
+
+extern "C" int hipengine_gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out(
+    const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,
+    int64_t n, int64_t threads, hipStream_t stream) {
+  if (!x || !w || !y || rows != 1 || k != 2048 || n <= 0 || n % 8 ||
+      n > INT32_MAX / (8 * Q6_K_BLOCK_BYTES) || threads != 128) {
+    return hipErrorInvalidValue;
+  }
+  hipLaunchKernelGGL(q6_k_vocab_pack8_k2048_pair_dpp_kernel, dim3(n / 8), dim3(128),
+                     0, stream, x, w, y);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out(
+    const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,
+    int64_t n, int64_t threads, hipStream_t stream) {
+  if (!x || !w || !y || rows != 1) return hipErrorInvalidValue;
+  if (k == 2048 && threads == 128 && (n == 8192 || n == 4096)) {
+    hipLaunchKernelGGL((gguf_q8_0_pack8_fixed_dpp_decode_kernel<2048, 128, true, true>),
+                       dim3(n / 8), dim3(128), 0, stream, x, w, y);
+  } else if (k == 4096 && n == 2048 && threads == 128) {
+    hipLaunchKernelGGL((gguf_q8_0_pack8_fixed_dpp_decode_kernel<4096, 128, false>),
+                       dim3(256), dim3(128), 0, stream, x, w, y);
+  } else if (k == 2048 && n == 512 && threads == 256) {
+    hipLaunchKernelGGL((gguf_q8_0_pack8_fixed_dpp_decode_kernel<2048, 256, true, true>),
+                       dim3(64), dim3(256), 0, stream, x, w, y);
+  } else if (k == 512 && n == 2048 && threads == 128) {
+    hipLaunchKernelGGL((gguf_q8_0_pack8_fixed_dpp_decode_kernel<512, 128, true>),
+                       dim3(256), dim3(128), 0, stream, x, w, y);
+  } else {
+    return hipErrorInvalidValue;
+  }
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32(
     const void* x,
@@ -5767,6 +6587,50 @@ extern "C" int hipengine_gguf_q8_0_head_fourrows_f32(
   return static_cast<int>(hipGetLastError());
 }
 
+extern "C" int hipengine_gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out(
+    const uint16_t* x, const int64_t* selected, const uint8_t* qweight, uint16_t* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !selected || !qweight || !out || x_rows != 1 || rows != 8 ||
+      experts != 256 || in_features != 2048 || out_features != 512 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL((gguf_k_selected_prefill_out_kernel<uint16_t, uint16_t, 5, true>),
+      dim3(512, 8), dim3(128), 0, stream, x, selected, qweight, out, 1, 8, 256, 2048, 512);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out(
+    const uint16_t* x, const int64_t* selected, const uint8_t* qweight, uint16_t* out,
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t in_features,
+    int64_t out_features, int64_t threads, hipStream_t stream) {
+  // The selected-GEMV ABI still requests 128 logical threads.
+  if (!x || !selected || !qweight || !out || x_rows != 1 || rows != 8 ||
+      experts != 256 || in_features != 2048 || out_features != 512 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(q5_gate_k2048_block_t32_decode_kernel, dim3(512, 8),
+      dim3(32), 0, stream, x, selected, qweight, out);
+  return static_cast<int>(hipGetLastError());
+}
+
+#define DOWN_K512_BLOCK_ENTRY(Q, C) \
+extern "C" int hipengine_gguf_q##Q##_k_selected_k512_block_t32_decode_bf16_bf16_out( \
+    const uint16_t* x, const int64_t* selected, const uint8_t* weight, uint16_t* out, \
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t k, int64_t n, \
+    int64_t threads, hipStream_t stream) { \
+  if (!x || !selected || !weight || !out || x_rows != 8 || rows != 8 || \
+      experts != 256 || k != 512 || n != 2048 || threads != 128) { \
+    return static_cast<int>(hipErrorInvalidValue); \
+  } \
+  hipLaunchKernelGGL((down_k512_block_t32_decode_kernel<Q, C>), \
+      dim3(2048 / C, 8), dim3(32), 0, stream, x, selected, weight, out); \
+  return static_cast<int>(hipGetLastError()); \
+}
+DOWN_K512_BLOCK_ENTRY(5, 2)
+DOWN_K512_BLOCK_ENTRY(6, 1)
+#undef DOWN_K512_BLOCK_ENTRY
+
 extern "C" int hipengine_gguf_q8_0_selected_gemv_f32_f32_out(
     const float* x, const int64_t* selected, const uint8_t* qweight, float* out,
     int64_t x_rows, int64_t rows, int64_t num_experts, int64_t in_features,
@@ -5775,7 +6639,8 @@ extern "C" int hipengine_gguf_q8_0_selected_gemv_f32_f32_out(
       x, selected, qweight, out, x_rows, rows, num_experts, in_features, out_features, threads, stream);
 }
 
-extern "C" int hipengine_gguf_q5_k_selected_grouped_row4_gemv_bf16_bf16_out(
+template <int qtype>
+static int launch_gguf_k_selected_grouped_row4_bf16(
     const uint16_t* x, const int64_t* expert_start, const int64_t* lane_to_row,
     const uint8_t* weights, uint16_t* output,
     int64_t x_rows, int64_t rows, int64_t experts,
@@ -5789,10 +6654,107 @@ extern "C" int hipengine_gguf_q5_k_selected_grouped_row4_gemv_bf16_bf16_out(
   }
   const dim3 grid(static_cast<unsigned int>(out_features),
                   static_cast<unsigned int>(experts));
-  gguf_q5_k_selected_grouped_row4_bf16_kernel<<<grid, threads, 0, stream>>>(
+  gguf_k_selected_grouped_row4_bf16_kernel<qtype><<<grid, threads, 0, stream>>>(
       x, expert_start, lane_to_row, weights, output, x_rows, rows, experts,
       in_features, out_features);
   return static_cast<int>(hipGetLastError());
+}
+
+#define DEFINE_SELECTED_GROUPED_ROW4(QUANT, QTYPE)                              \
+extern "C" int hipengine_gguf_##QUANT##_selected_grouped_row4_gemv_bf16_bf16_out( \
+    const uint16_t* x, const int64_t* expert_start, const int64_t* lane_to_row, \
+    const uint8_t* weights, uint16_t* output,                                  \
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t in_features,          \
+    int64_t out_features, int64_t threads, hipStream_t stream) {                \
+  return launch_gguf_k_selected_grouped_row4_bf16<QTYPE>(                        \
+      x, expert_start, lane_to_row, weights, output, x_rows, rows, experts,       \
+      in_features, out_features, threads, stream);                             \
+}
+
+DEFINE_SELECTED_GROUPED_ROW4(q5_k, 5)
+DEFINE_SELECTED_GROUPED_ROW4(q6_k, 6)
+#undef DEFINE_SELECTED_GROUPED_ROW4
+
+template <int qtype, int tile_rows, int cols, bool dpp, bool coalesced = false>
+static void launch_k512_reuse(
+    const uint16_t* x, const int64_t* starts, const int64_t* map,
+    const uint8_t* weights, uint16_t* output, int rows, int experts,
+    int out_features, hipStream_t stream) {
+  const dim3 grid(out_features / cols, experts);
+  if (map) {
+    gguf_k_selected_grouped_k512_reuse_kernel<qtype, tile_rows, true, cols, dpp, coalesced><<<grid, 128, 0, stream>>>(
+        x, starts, map, weights, output, rows, out_features);
+  } else {
+    gguf_k_selected_grouped_k512_reuse_kernel<qtype, tile_rows, false, cols, dpp, coalesced><<<grid, 128, 0, stream>>>(
+        x, starts, map, weights, output, rows, out_features);
+  }
+}
+
+template <int qtype, int cols, bool dpp, bool coalesced = false>
+static int launch_gguf_k_selected_grouped_k512_reuse(
+    const uint16_t* x, const int64_t* starts, const int64_t* map,
+    const uint8_t* weights, uint16_t* output, int64_t x_rows, int64_t rows,
+    int64_t experts, int64_t in_features, int64_t out_features, int64_t threads,
+    hipStream_t stream) {
+  if (!x || !starts || !weights || !output || rows <= 0 || rows != x_rows ||
+      rows > INT32_MAX - 8 || experts <= 0 || experts > 65535 ||
+      in_features != 512 || out_features <= 0 || out_features > INT32_MAX ||
+      out_features % cols != 0 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  // Keep the eight-column tile at four rows (32 accumulators per lane).
+  if constexpr (cols == 8) {
+    launch_k512_reuse<qtype, 4, cols, dpp, coalesced>(x, starts, map, weights, output, rows, experts, out_features, stream);
+  } else if (rows >= 8192) {
+    launch_k512_reuse<qtype, 8, cols, dpp>(x, starts, map, weights, output, rows, experts, out_features, stream);
+  } else {
+    launch_k512_reuse<qtype, 4, cols, dpp>(x, starts, map, weights, output, rows, experts, out_features, stream);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+#define DEFINE_SELECTED_GROUPED_K512_REUSE(QUANT, QTYPE, TILE, COLS, DPP)              \
+extern "C" int hipengine_gguf_##QUANT##_selected_grouped_k512_##TILE##_gemv_bf16_bf16_out( \
+    const uint16_t* x, const int64_t* expert_start, const int64_t* lane_to_row,    \
+    const uint8_t* weights, uint16_t* output,                                    \
+    int64_t x_rows, int64_t rows, int64_t experts, int64_t in_features,          \
+    int64_t out_features, int64_t threads, hipStream_t stream) {                 \
+  return launch_gguf_k_selected_grouped_k512_reuse<QTYPE, COLS, DPP>(                  \
+      x, expert_start, lane_to_row, weights, output, x_rows, rows, experts,      \
+      in_features, out_features, threads, stream);                              \
+}
+
+DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, reuse, 1, false)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, col4, 4, false)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q5_k, 5, col4_dpp, 4, true)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, reuse, 1, false)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col4, 4, false)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col4_dpp, 4, true)
+DEFINE_SELECTED_GROUPED_K512_REUSE(q6_k, 6, col8_dpp, 8, true)
+#undef DEFINE_SELECTED_GROUPED_K512_REUSE
+
+extern "C" int hipengine_gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out(
+    const uint16_t* x, const int64_t* starts, const int64_t* map,
+    const uint8_t* weights, uint16_t* output, int64_t x_rows, int64_t rows,
+    int64_t experts, int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !starts || !weights || !output || map || rows < 8192 || rows != x_rows ||
+      rows > INT32_MAX - 8 || experts <= 0 || experts > 65535 || in_features != 512 ||
+      out_features <= 0 || out_features > INT32_MAX || out_features % 4 != 0 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(out_features / 4, experts);
+  gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true, true, true><<<grid, 128, 0, stream>>>(
+      x, starts, nullptr, weights, output, rows, out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q6_k_selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out(
+    const uint16_t* x, const int64_t* expert_start, const int64_t* lane_to_row,
+    const uint8_t* weights, uint16_t* output, int64_t x_rows, int64_t rows,
+    int64_t experts, int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  return launch_gguf_k_selected_grouped_k512_reuse<6, 8, true, true>(
+      x, expert_start, lane_to_row, weights, output, x_rows, rows, experts,
+      in_features, out_features, threads, stream);
 }
 
 // PF-1 fork (b) T0 candidate: grouped selected down (Q8_0 only). Consumes the
@@ -5874,7 +6836,7 @@ HIPENGINE_GGUF_Q8_F32_ROWBATCH_EXPORT(32)
 #undef HIPENGINE_GGUF_Q8_F32_ROWBATCH_EXPORT
 
 template <bool WAVE_SCALE, bool WRITE_GATE = true, int ROW_BATCH = 4,
-          bool DPP_REDUCTION = false, bool K320_FULL_ROWS = false>
+          bool DPP_REDUCTION = false, int FULL_K = 0, bool PARALLEL_GATE = false>
 int launch_q8_gr_up_scale(
     const float* x,
     const uint8_t* qweight,
@@ -5892,13 +6854,14 @@ int launch_q8_gr_up_scale(
       in_features <= 0 ||
       in_features % Q8_0_BLOCK != 0 || branches != 4 || hidden <= 0 ||
       hidden % 2 != 0 ||
-      (K320_FULL_ROWS && (in_features != 320 || hidden != 2560 || rows % ROW_BATCH != 0)) ||
+      (FULL_K == 320 && (in_features != 320 || hidden != 2560 || rows % ROW_BATCH != 0)) ||
+      (FULL_K == 256 && (in_features != 256 || hidden != 2048 || rows > 4096 || rows % ROW_BATCH != 0)) ||
       threads != 128) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(
       (q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<WAVE_SCALE, WRITE_GATE,
-                                                                      ROW_BATCH, DPP_REDUCTION, K320_FULL_ROWS>),
+                                                                      ROW_BATCH, DPP_REDUCTION, FULL_K, PARALLEL_GATE>),
       dim3(
           static_cast<unsigned int>(hidden / 2),
           static_cast<unsigned int>((rows + ROW_BATCH - 1) / ROW_BATCH)),
@@ -5924,18 +6887,28 @@ extern "C" int NAME(const float* x, const uint8_t* qweight, const float* normali
   return launch_q8_gr_up_scale<WAVE, GATE, RB>(x, qweight, normalized, gate, mixed, rows, \
       in_features, branches, hidden, threads, stream); \
 }
-#define Q8_GR_K320_FULL_ENTRY(NAME) \
+#define Q8_GR_FULL_ENTRY(NAME, K) \
 extern "C" int NAME(const float* x, const uint8_t* qweight, const float* normalized, \
     float* gate, float* mixed, int64_t rows, int64_t in_features, int64_t branches, \
     int64_t hidden, int64_t threads, hipStream_t stream) { \
-  return launch_q8_gr_up_scale<true, true, 4, true, true>(x, qweight, normalized, gate, mixed, rows, \
+  return launch_q8_gr_up_scale<true, true, 4, true, K>(x, qweight, normalized, gate, mixed, rows, \
       in_features, branches, hidden, threads, stream); \
 }
 // The strict hyper-connection read above 256 rows launches this entry.
 Q8_GR_SCALE_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32, false, true, 4)
 Q8_GR_SCALE_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_f32, true, true, 4)
-Q8_GR_K320_FULL_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32)
-#undef Q8_GR_K320_FULL_ENTRY
+Q8_GR_FULL_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32, 320)
+Q8_GR_FULL_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32, 256)
+#undef Q8_GR_FULL_ENTRY
+
+extern "C" int hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32(
+    const float* x, const uint8_t* qweight, const float* normalized,
+    float* gate, float* mixed, int64_t rows, int64_t in_features, int64_t branches,
+    int64_t hidden, int64_t threads, hipStream_t stream) {
+  return launch_q8_gr_up_scale<true, true, 4, true, 256, true>(
+      x, qweight, normalized, gate, mixed, rows, in_features, branches, hidden, threads, stream);
+}
+
 // dead gate store removed. ``gate`` may be null.
 Q8_GR_SCALE_ENTRY(hipengine_gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_no_gate_f32, false, false, 4)
 // Widened row reuse, kept only as the measured record of a rejected lever: bit-identical
@@ -6019,6 +6992,62 @@ extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_
   return launch_gguf_k_gemv_coltile_rowbatch_pipelined_out<
       float, float, 8, 8, 8, true, true, int, true>(
       x, qweight, out, rows, in_features, out_features, threads, stream);
+}
+
+extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out(
+    const float* x, const uint8_t* qweight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !qweight || !out || rows < 512 || rows > 4096 || rows % 8 ||
+      out_features != 2048 || (in_features != 512 && in_features != 4096) || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  // Every supported shape fits int32 byte/element indexing and complete tiles.
+  const dim3 grid(2048 / 8, static_cast<unsigned int>(rows / 8));
+  if (in_features == 512) {
+    hipLaunchKernelGGL((gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<
+        float, float, 8, 8, 8, true, true, int, true, 512, 2048, 1>),
+        grid, dim3(128), 0, stream, x, qweight, out, rows, in_features, out_features);
+  } else {
+    hipLaunchKernelGGL((gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<
+        float, float, 8, 8, 8, true, true, int, true, 4096, 2048, 2>),
+        grid, dim3(128), 0, stream, x, qweight, out, rows, in_features, out_features);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out(
+    const float* x, const uint8_t* qweight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !qweight || !out || rows < 2048 || rows > 4096 || rows % 8 ||
+      in_features != 2048 || out_features != 8192 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(8192 / 8, static_cast<unsigned int>(rows / 8));
+  hipLaunchKernelGGL((gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<
+      float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, true>),
+      grid, dim3(128), 0, stream, x, qweight, out, rows, in_features, out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out(
+    const float* x, const uint8_t* qweight, float* out, int64_t rows,
+    int64_t in_features, int64_t out_features, int64_t threads, hipStream_t stream) {
+  if (!x || !qweight || !out || rows < 1024 || rows > 4096 || rows % 32 ||
+      in_features != 2048 || (out_features != 4096 && out_features != 8192) || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (reinterpret_cast<uintptr_t>(qweight) & 15) {
+    if (rows >= 2048 && out_features == 8192) {
+      return hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out(
+          x, qweight, out, rows, in_features, out_features, threads, stream);
+    }
+    return hipengine_gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out(
+        x, qweight, out, rows, in_features, out_features, threads, stream);
+  }
+  hipLaunchKernelGGL(q8_0_prefill_block_stage6_aligned_codes_kernel,
+                     dim3(out_features / 8, (rows + 47) / 48), dim3(768), 0, stream,
+                     x, qweight, out, static_cast<int>(out_features), static_cast<int>(rows));
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_gguf_q8_0_gemv_coltile8_rowbatch4_pipelined_f32_f32_out(
@@ -6516,6 +7545,28 @@ extern "C" int hipengine_qwen4_exp_gr_down_pack8_decode(
       static_cast<float*>(inject_out), static_cast<int>(width),
       static_cast<int>(low_rank), silu_scale);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode(
+    const float* normalized, const uint8_t* weight, const float* inject_weight,
+    float* low_rank_out, float* inject_out, int64_t rows, int64_t width,
+    int64_t low_rank, float scale, hipStream_t stream) {
+  if (!normalized || !weight || !low_rank_out || !inject_out || rows != 1 ||
+      width != 8192 || low_rank != 256 || scale != 0.25f) return hipErrorInvalidValue;
+  qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<129, 128, 0, stream>>>(
+      normalized, weight, inject_weight, low_rank_out, inject_out);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode(
+    const float* low_rank_in, const uint8_t* weight, const float* normalized,
+    float* mixed, int64_t rows, int64_t branches, int64_t hidden,
+    int64_t low_rank, hipStream_t stream) {
+  if (!low_rank_in || !weight || !normalized || !mixed || rows != 1 ||
+      branches != 4 || hidden != 2048 || low_rank != 256) return hipErrorInvalidValue;
+  qwen4_exp_gr_up_mean_k256_dpp_decode_kernel<<<1024, 128, 0, stream>>>(
+      low_rank_in, weight, normalized, mixed);
+  return hipGetLastError();
 }
 
 // Decode-shaped hyper-connection read, last launch: mixed[rows, hidden].

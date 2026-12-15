@@ -6,6 +6,7 @@ import pytest
 
 from hipengine import ExecutionProfile, LLM, SamplingParams
 from hipengine.execution_profiles import (
+    MissingRuntimeProfilePlanError,
     RuntimeProfilePlan,
     VariantSelection,
     manifest_sha256,
@@ -43,7 +44,7 @@ def _register_kernel(variant: str) -> None:
     )
 
 
-def test_runtime_profile_resolution_falls_back_to_registered_strict_plan() -> None:
+def test_a_named_profile_without_a_plan_is_refused_not_run_as_strict() -> None:
     _register_kernel("strict_exact")
 
     def strict_factory(**kwargs):
@@ -69,27 +70,22 @@ def test_runtime_profile_resolution_falls_back_to_registered_strict_plan() -> No
         quant="profile_test_quant",
         profile=ExecutionProfile.STRICT,
     )
-    production = resolve_runtime_profile(
-        model="profile_test_model_fallback",
-        backend="profile_test_backend",
-        quant="profile_test_quant",
-        profile=ExecutionProfile.PRODUCTION,
-    )
-    invariant = resolve_runtime_profile(
-        model="profile_test_model_fallback",
-        backend="profile_test_backend",
-        quant="profile_test_quant",
-        profile=ExecutionProfile.BATCH_INVARIANT,
-    )
-
     assert strict.fell_back_to_strict is False
-    assert production.fell_back_to_strict is True
-    assert invariant.fell_back_to_strict is True
-    assert production.factory is strict_factory
-    assert production.manifest["execution_profile"] == "production"
-    assert production.manifest["selections"][0]["selected_variant"] == "strict_exact"
-    assert production.manifest["selections"][0]["strict_fallback_variant"] == "strict_exact"
-    assert production.manifest_sha256 == manifest_sha256(production.manifest)
+    assert strict.factory is strict_factory
+
+    # A named profile with no plan is refused; it never runs strict under
+    # another profile's name.
+    for named in (ExecutionProfile.PRODUCTION, ExecutionProfile.BATCH_INVARIANT, "fast"):
+        with pytest.raises(
+            MissingRuntimeProfilePlanError,
+            match=r"no \w+ execution-profile plan is registered .*registered profiles: strict",
+        ):
+            resolve_runtime_profile(
+                model="profile_test_model_fallback",
+                backend="profile_test_backend",
+                quant="profile_test_quant",
+                profile=named,
+            )
 
 
 def test_runtime_profile_resolution_uses_certified_production_variant_and_exact_fallback() -> None:
@@ -302,30 +298,38 @@ def test_llm_explicit_profile_constructs_from_resolved_plan_and_strict_only_keep
     )
     monkeypatch.setattr(legacy, "_load_model_metadata", lambda: (index, plugin))
 
-    assert production.generate("hello", SamplingParams(max_tokens=1)) == ["hello:strict"]
-    assert production.resolved_execution_profile == "production"
-    assert production.execution_profile_manifest["execution_profile"] == "production"
-    assert len(production.execution_profile_manifest_sha256) == 64
-    assert len(production.execution_profile_strict_manifest_sha256) == 64
+    # Only a strict plan is registered: naming production fails loudly
+    # before any generator is built.
+    with pytest.raises(Exception, match="no production execution-profile plan is registered"):
+        production.generate("hello", SamplingParams(max_tokens=1))
+    assert calls == []
+
+    strict = LLM(
+        "/tmp/profile-test",
+        backend="profile_test_backend",
+        quant="profile_test_quant",
+        execution_profile="strict",
+    )
+    monkeypatch.setattr(strict, "_load_model_metadata", lambda: (index, plugin))
+    assert strict.generate("hello", SamplingParams(max_tokens=1)) == ["hello:strict"]
+    assert strict.resolved_execution_profile == "strict"
+    assert strict.execution_profile_manifest["execution_profile"] == "strict"
+    assert len(strict.execution_profile_manifest_sha256) == 64
     assert (
-        production.execution_profile_strict_manifest_sha256
-        != production.execution_profile_manifest_sha256
+        strict.execution_profile_strict_manifest_sha256
+        == strict.execution_profile_manifest_sha256
     )
-    assert production.execution_profile_fell_back_to_strict is True
-    assert production._text_generator.execution_profile == "production"
-    assert production._text_generator.execution_profile_manifest_sha256 == (
-        production.execution_profile_manifest_sha256
+    assert strict.execution_profile_fell_back_to_strict is False
+    assert strict._text_generator.execution_profile == "strict"
+    assert strict._text_generator.execution_profile_manifest_sha256 == (
+        strict.execution_profile_manifest_sha256
     )
-    assert production._text_generator.execution_profile_strict_manifest_sha256 == (
-        production.execution_profile_strict_manifest_sha256
-    )
-    assert production._text_generator._inner.execution_profile == "production"
-    assert production._text_generator.execution_profile_fell_back_to_strict is True
+    assert strict._text_generator._inner.execution_profile == "strict"
     with pytest.raises(TypeError):
-        production._resolved_execution_profile.manifest["execution_profile"] = "strict"
-    manifest_copy = production.execution_profile_manifest
-    manifest_copy["execution_profile"] = "strict"
-    assert production.execution_profile_manifest["execution_profile"] == "production"
+        strict._resolved_execution_profile.manifest["execution_profile"] = "production"
+    manifest_copy = strict.execution_profile_manifest
+    manifest_copy["execution_profile"] = "production"
+    assert strict.execution_profile_manifest["execution_profile"] == "strict"
 
     assert legacy.generate("hello", SamplingParams(max_tokens=1)) == ["hello:legacy"]
     assert legacy.resolved_execution_profile is None

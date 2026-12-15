@@ -64,6 +64,7 @@ STEM_EXAMPLES = {
     "gguf_q8_0_pack8": "gguf_q8_0_pack8_gemv_kernel<unsigned short>",
     "gguf_q8_0_rowvec8_dual_split_gemv":
         "gguf_q8_0_rowvec8_dual_split_gemv_kernel<unsigned short>",
+    "pack_q8_wide": "pack_q8_wide(unsigned int const*, unsigned int*, int)",
     "dense_wide_kernel": "q8_0_dense_wide_kernel<128, 256, 64, 64>",
     "q8_0_dense_wide_bf16_kernel": "q8_0_dense_wide_bf16_kernel<128, 256, 64, 64>",
     "q8_0_dense_split64x128_kernel": "q8_0_dense_split64x128_kernel<true>",

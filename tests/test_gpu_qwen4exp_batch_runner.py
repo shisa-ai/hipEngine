@@ -712,6 +712,41 @@ def test_batch_step_records_projection_dispatch(model) -> None:
         batch.close()
 
 
+def test_single_row_reuses_packed_views_only_for_stable_slots(two_qsa_model) -> None:
+    batch = _batch(two_qsa_model, slots=2)
+    reference = _batch(two_qsa_model, slots=2)
+    try:
+        for runner in (batch, reference):
+            runner.admit(1)
+            runner.admit(0)
+        for i, slots in enumerate(((1,), (1,), (0, 1), (1,), (1,), (1,), (1,))):
+            if i == 5:
+                for runner in (batch, reference):
+                    runner.release(1, runner.owner_of(1))
+                    runner.admit(1)
+            old = [state.active for state in batch.attention_states]
+            recurrent = [*batch.gdn_states, batch.ple_state]
+            mappings = [state.active for state in recurrent]
+            # Force the reference to rebuild its packed views on every step.
+            for state in reference.attention_states:
+                state.active = None
+            def step(runner):
+                return runner.step([i + 2] * len(slots), slots=slots,
+                                   owners=[runner.owner_of(s) for s in slots])
+            actual, expected = step(batch), step(reference)
+            assert actual.logits.tobytes() == expected.logits.tobytes()
+            assert batch.step_metadata.host.tobytes() == reference.step_metadata.host.tobytes()
+            for mapping, state in zip(mappings, recurrent, strict=True):
+                assert (mapping is state.active) == (i in (1, 4, 6))
+            for previous, state in zip(old, batch.attention_states, strict=True):
+                reused = previous is not None and previous.decode_spans is state.active.decode_spans
+                assert reused == (i in (1, 4, 6))
+                assert state.active.max_context_len == max(batch.position(s) for s in slots)
+    finally:
+        batch.close()
+        reference.close()
+
+
 def test_batch_slot_reuse_starts_from_zero_state(model) -> None:
     """Release and re-admit zero every slab, and a stale token is refused."""
 
@@ -1132,7 +1167,7 @@ def test_packed_step_metadata_uses_one_upload_and_stable_views(two_qsa_model, mo
     original_copy = metadata_module.copy_host_array_to_device
 
     def record_copy(destination, array, nbytes=None, *, runtime=None):
-        if destination.ptr == batch.step_metadata.buffer.ptr:
+        if destination.ptr == batch.step_metadata.upload_buffer.ptr:
             uploads.append(destination.ptr)
         return original_copy(destination, array, nbytes, runtime=runtime)
 

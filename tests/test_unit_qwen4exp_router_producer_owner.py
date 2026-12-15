@@ -365,7 +365,7 @@ def test_the_batch_owner_carries_the_plan_decision() -> None:
             q4_exact_grouped_all=True, q4_out4=True,
             forkb_grouped_down=False, q8_down_row4_prefill=False,
             q8_down_bundle_prefill=False, q5k_row4_prefill=False,
-            router_producer_variant=mode,
+            selected_down_decode_pack8=frozenset(), router_producer_variant=mode,
         )
         return batch.Qwen4ExpGGUFBatchRunner._expert_down_policy(owner)
 

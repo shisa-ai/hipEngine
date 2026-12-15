@@ -9,8 +9,49 @@ import re
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 
+_OUTPUT_DELIMITERS = frozenset(('<tool_call>', '</tool_call>', '<think>', '</think>'))
+
+
+def decode_generated_text(tokenizer, token_ids):
+    """Keep the parser's delimiters even when GGUF marks them as controls."""
+    vocab = getattr(tokenizer, 'token_to_id', {})
+    markers = {vocab[tag]: tag for tag in _OUTPUT_DELIMITERS if tag in vocab}
+    if not markers:
+        return tokenizer.decode(token_ids, skip_special=True)
+    parts = []
+    start = 0
+    for index, token in enumerate(token_ids):
+        if token in markers:
+            if index > start:
+                parts.append(tokenizer.decode(token_ids[start:index], skip_special=True))
+            parts.append(markers[token])
+            start = index + 1
+    if not start:
+        return tokenizer.decode(token_ids, skip_special=True)
+    if start < len(token_ids):
+        parts.append(tokenizer.decode(token_ids[start:], skip_special=True))
+    return ''.join(parts)
+
+
 def _raise_template_error(message):
     raise ValueError(str(message))
+
+
+# HuggingFace transformers extends Jinja with {% generation %} blocks. They mark
+# the assistant spans it counts as generated (return_assistant_tokens_mask) and
+# are transparent when the prompt is rendered, so each becomes a block that
+# renders its body. The whitespace-control markers move with the tag. Qwen4's
+# template carries one such block; the Flash-Next template has none.
+_GENERATION_TAG = re.compile(r"(\{%[-+]?)\s*(end)?generation\s*([-+]?%\})")
+
+
+def _jinja2_source(source):
+    return _GENERATION_TAG.sub(
+        lambda match: "{} {} {}".format(
+            match.group(1), "endif" if match.group(2) else "if true", match.group(3)
+        ),
+        source,
+    )
 
 
 @lru_cache(maxsize=8)
@@ -18,7 +59,7 @@ def _compile_template(source):
     env = ImmutableSandboxedEnvironment(trim_blocks=True,lstrip_blocks=True)
     env.globals["raise_exception"] = _raise_template_error
     env.filters["tojson"] = lambda value,**kwargs: json.dumps(value,ensure_ascii=False,**kwargs)
-    return env.from_string(source)
+    return env.from_string(_jinja2_source(source))
 
 
 def render_qwen4_exp_chat(template, messages, *, tools=None, enable_thinking=False,

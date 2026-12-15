@@ -63,7 +63,7 @@ unchanged-content upload suppression.
 from __future__ import annotations
 
 import operator
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from types import MappingProxyType
 from typing import Any, Callable, Hashable, Mapping, Sequence
 
@@ -74,7 +74,6 @@ from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
     copy_device_to_host,
-    copy_host_array_to_device,
     free,
     host_array_ptr,
     malloc,
@@ -92,6 +91,7 @@ from hipengine.kernels.registry import resolve
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     GGUF_OUTPUT_F32,
+    batch_rowtile_session,
     launch_gguf_linear,
 )
 from hipengine.runtime.moe_graph import MoeGraphCache
@@ -108,6 +108,7 @@ from hipengine.runtime.qwen4_exp_batch_ple import (
 )
 from hipengine.runtime.qwen4_exp_batch_qsa import (
     Qwen4ExpBatchQsaSelectionScratch,
+    _ordered_c1_key,
     run_qwen4_exp_batch_qsa_attention,
     run_qwen4_exp_batch_qsa_input_projections,
     run_qwen4_exp_batch_qsa_output_projection,
@@ -137,6 +138,7 @@ from hipengine.runtime.qwen4_exp_runner import (
     bind_qwen4_exp_qsa_layer,
     qwen4_exp_gr_write_bf16_bf16,
     qwen4_exp_gr_write_bf16_f32,
+    qwen4_exp_lm_head_variant,
     run_qwen4_exp_gr_read,
     run_qwen4_exp_moe,
     resolve_q8_selected_down,
@@ -200,6 +202,7 @@ class _StepOwners:
 
     attention: tuple[Qwen4ExpBatchAttentionRowPlan, ...]
     index: tuple[Qwen4ExpBatchQsaIndexRowPlan, ...]
+    reuse_single: bool = False
 
 
 def _block_table_copy_plan(
@@ -449,6 +452,7 @@ def run_qwen4_exp_batch_gdn_layer(
     *,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
     q4_pair_prefill: bool = False,
     q51_pair_prefill: bool = False,
@@ -578,6 +582,7 @@ def run_qwen4_exp_batch_gdn_layer(
             scratch,
             expert_grid_policy=expert_grid_policy,
             moe_decode_warp=moe_decode_warp,
+            selected_down_decode_pack8=selected_down_decode_pack8,
             q4_pair_prefill=q4_pair_prefill,
             q51_pair_prefill=q51_pair_prefill,
             q5k_row4_prefill=q5k_row4_prefill,
@@ -706,6 +711,7 @@ def _run_layer_ffn(
     *,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
     gr_wave_scale: bool = False,
     gr_dpp_reduction: bool = False,
@@ -799,6 +805,7 @@ def _run_layer_ffn(
         weights.moe,
         expert_grid_policy=expert_grid_policy,
         moe_decode_warp=moe_decode_warp,
+        selected_down_decode_pack8=selected_down_decode_pack8,
         routed_f16_enabled=routed_f16_enabled,
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
@@ -856,6 +863,7 @@ def run_qwen4_exp_batch_qsa_layer(
     *,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     routed_f16_enabled: bool = False,
     q4_pair_prefill: bool = False,
     q51_pair_prefill: bool = False,
@@ -993,6 +1001,7 @@ def run_qwen4_exp_batch_qsa_layer(
             scratch,
             expert_grid_policy=expert_grid_policy,
             moe_decode_warp=moe_decode_warp,
+            selected_down_decode_pack8=selected_down_decode_pack8,
             q4_pair_prefill=q4_pair_prefill,
             q51_pair_prefill=q51_pair_prefill,
             q5k_row4_prefill=q5k_row4_prefill,
@@ -1112,6 +1121,7 @@ class Qwen4ExpGGUFBatchRunner:
     # Manifest-owned selection, included in the captured segment policy key.
     routed_f16_enabled: bool = False
     moe_decode_warp: frozenset[str] = frozenset()
+    selected_down_decode_pack8: frozenset[str] = frozenset()
     # The chain's non-expertgrid fallback rung: every plan publishes the out8
     # owner, and the output1 base is a diagnostic binding on one runner.
     q51_out8: bool = True
@@ -1333,14 +1343,20 @@ class Qwen4ExpGGUFBatchRunner:
             )
             self.ple_state = ple_state
             self._owned.append(ple_state)
+        selection_stride = (
+            cfg.qsa_block_budget * cfg.qsa_compression_ratio + cfg.qsa_compression_ratio - 1
+        ) if cfg.qsa_layer_count else 1
+        ordered_key = _ordered_c1_key(
+            backend=self.backend, rows=1, device_selection=bool(cfg.qsa_layer_count),
+            selected_stride=selection_stride, head_dim=cfg.attention_key_length,
+            block_size=self.block_size, query_heads=cfg.attention_head_count,
+            kv_heads=cfg.attention_kv_head_count, workspace_bytes=16 * selection_stride * 12,
+        )
         selection = Qwen4ExpBatchQsaSelectionScratch.allocate(
-            rows=self.state_slots,
-            stride=(
-                cfg.qsa_block_budget * cfg.qsa_compression_ratio
-                + cfg.qsa_compression_ratio - 1
-            ) if cfg.qsa_layer_count else 1,
+            rows=self.state_slots, stride=selection_stride,
             index_heads=cfg.indexer_head_count,
             index_dim=cfg.indexer_key_length,
+            ordered_c1_backend=ordered_key.backend if ordered_key is not None else None,
             runtime=self.runtime,
         )
         self.selection = selection
@@ -1397,27 +1413,22 @@ class Qwen4ExpGGUFBatchRunner:
         self._owned.append(head_scratch)
         # Allocated before the pooled K/V slabs so the pool is sized from the
         # memory every other fixed allocation left, and before the QSA owners so
-        # its single buffer outlives every view they publish through.
+        # the packed decode input and metadata views outlive their consumers.
         step_metadata = Qwen4ExpBatchStepMetadata.allocate(
             layers=cfg.qsa_layer_count,
             state_slots=self.state_slots,
             runtime=self.runtime,
+            ple_width=cfg.hidden_size if self._ple_layers else 0,
         )
         self.step_metadata = step_metadata
         self._owned.append(step_metadata)
+        self.token_ids = step_metadata.token_ids
+        self.ple_embedding = step_metadata.ple_embedding
         argmax_blocks = lm_head_argmax_stage1_blocks(cfg.vocab_size, threads=256)
         buffers = _BufferGroup(
             [
                 malloc(
-                    self.state_slots * np.dtype(np.int64).itemsize,
-                    runtime=self.runtime,
-                ),
-                malloc(
                     self.state_slots * cfg.hidden_size * DType.BF16.itemsize,
-                    runtime=self.runtime,
-                ),
-                malloc(
-                    self.state_slots * cfg.hidden_size * DType.FP32.itemsize,
                     runtime=self.runtime,
                 ),
                 malloc(
@@ -1450,9 +1461,7 @@ class Qwen4ExpGGUFBatchRunner:
         )
         self._buffers = buffers
         (
-            self.token_ids,
             self.embedding,
-            self.ple_embedding,
             self.residual,
             self.logits,
             self.argmax_ids,
@@ -2171,6 +2180,7 @@ class Qwen4ExpGGUFBatchRunner:
             bool(self.q8_down_bundle_prefill),
             bool(self.q5k_row4_prefill),
             getattr(self, "moe_decode_warp", frozenset()),
+            self.selected_down_decode_pack8,
             # A named producer, not a rung: it selects the router-logit kernel
             # the captured segment bakes in, so the key carries the name itself
             # rather than a boolean collapse of it.
@@ -2245,7 +2255,7 @@ class Qwen4ExpGGUFBatchRunner:
         # slots' device state changes, so a failure poisons the rows: a retry
         # would append and advance on top of a half-applied step.
         try:
-            with _qwen4_exp_q8_tile_scope(self):
+            with _qwen4_exp_q8_tile_scope(self), batch_rowtile_session(plan.rows):
                 return self._execute_step(
                     plan,
                     tokens,
@@ -2274,6 +2284,8 @@ class Qwen4ExpGGUFBatchRunner:
                 f"{len(attention_states)} attention owners do not match "
                 f"{len(index_states)} index owners"
             )
+        if plan.rows == 1 and self._can_refresh_single(plan):
+            return _StepOwners((), (), reuse_single=True)
         return _StepOwners(
             attention=tuple(
                 state.validate_rows(plan.slots, plan.positions)
@@ -2281,6 +2293,51 @@ class Qwen4ExpGGUFBatchRunner:
             ),
             index=tuple(state.validate_rows(plan.slots) for state in index_states),
         )
+
+    def _can_refresh_single(self, plan: _StepPlan) -> bool:
+        """Reuse only live, unchanged page bindings. Reset clears active rows."""
+        slot = plan.slots[0]
+        position = int(plan.positions[0])
+        metadata = self._require_step_metadata()
+        for layer, (att, idx) in enumerate(zip(self.attention_states, self.index_states, strict=True)):
+            if not isinstance(att, Qwen4ExpBatchAttentionState) or not isinstance(idx, Qwen4ExpBatchQsaIndexState):
+                return False
+            att._require_open()
+            idx._require_open()
+            active = att.active
+            index = idx.active
+            views = metadata.views(layer)
+            if (active is None or index is None or idx.attention is not att
+                    or active.slot_ids != plan.slots or index.slot_ids != plan.slots
+                    or active.max_context_len != position or position >= att.max_positions
+                    or int(idx.cursor_host[slot]) != position
+                    or active.position.ptr != views.position.ptr
+                    or active.context.ptr != views.context.ptr
+                    or active.block_table.ptr != att.block_table.ptr
+                    or not np.array_equal(att.block_host[slot], att.block_table_host[0])):
+                return False
+        # These vectors carry slot IDs only. A width change, reset or failed
+        # upload invalidates the active mapping and requires normal prepare().
+        for owner in (*self.gdn_states, self.ple_state):
+            if owner is None:
+                continue
+            owner._require_open()
+            mapping = owner.active
+            if (mapping is None or mapping.slot_ids != plan.slots
+                    or mapping.indices.ptr != owner.indices.ptr
+                    or owner.indices_host[0] != slot or mapping.indices_host[0] != slot):
+                return False
+        return True
+
+    def _refresh_single(self, position: int, metadata: Qwen4ExpBatchStepMetadata) -> None:
+        """Refresh host cursors after upload, keeping the row's fixed device spans."""
+        for layer, (att, idx) in enumerate(zip(self.attention_states, self.index_states, strict=True)):
+            att.position_host[0] = position
+            att.context_host[0] = position + 1
+            att.active = replace(att.active, max_context_len=position + 1)
+            # Sparse selection may have rebound the query pointer to the append
+            # position. Restore the pre-append view, just as publish() does.
+            idx.publish_single(position, metadata.views(layer))
 
     def _require_step_metadata(self) -> Qwen4ExpBatchStepMetadata:
         metadata = self.step_metadata
@@ -2328,12 +2385,37 @@ class Qwen4ExpGGUFBatchRunner:
         head_scratch = self.head_scratch
         rows = plan.rows
         position_host = np.ascontiguousarray(plan.positions)
-        copy_host_array_to_device(
-            self.token_ids,
-            tokens,
-            tokens.nbytes,
-            runtime=self.runtime,
-        )
+        ple_upload = None
+        if self._ple_layers:
+            ple_rows, ple_states = ple_hash_rows(
+                tokens.tolist(),
+                positions=position_host.tolist(),
+                sequence_ids=[int(slot) for slot in plan.slots],
+                states=self._ple_hash_states,
+                eos_token_id=cfg.ple_eos_token_id,
+                layer_multipliers=cfg.ple_layer_multipliers,
+                head_offsets=cfg.ple_head_offsets,
+                head_vocab_sizes=cfg.ple_head_vocab_sizes,
+                heads_per_ngram=cfg.ple_heads_per_ngram,
+                ngram_size=cfg.ple_ngram_size,
+            )
+            ple_upload = stage_qwen4_exp_ple_rows(
+                self.resident.ple_staging, ple_rows, hidden=cfg.hidden_size
+            )
+        if owner_plans.reuse_single:
+            step_metadata.stage_single(int(position_host[0]))
+        for layer, attention_plan in enumerate(owner_plans.attention):
+            index_plan = owner_plans.index[layer]
+            step_metadata.stage(
+                layer,
+                positions=attention_plan.positions,
+                contexts=attention_plan.contexts,
+                index_positions=index_plan.positions,
+            )
+        # Publish token IDs, PLE and QSA metadata together before any launch.
+        step_metadata.upload(tokens, ple_upload)
+        if self._ple_layers:
+            self._ple_hash_states = ple_states
         embedding_kernel(
             self.token_ids.ptr,
             token_weight.allocation("raw").tensor.ptr,
@@ -2351,41 +2433,8 @@ class Qwen4ExpGGUFBatchRunner:
             rows=rows,
             runtime=self.runtime,
         )
-        if self._ple_layers:
-            ple_rows, ple_states = ple_hash_rows(
-                tokens.tolist(),
-                positions=position_host.tolist(),
-                sequence_ids=[int(slot) for slot in plan.slots],
-                states=self._ple_hash_states,
-                eos_token_id=cfg.ple_eos_token_id,
-                layer_multipliers=cfg.ple_layer_multipliers,
-                head_offsets=cfg.ple_head_offsets,
-                head_vocab_sizes=cfg.ple_head_vocab_sizes,
-                heads_per_ngram=cfg.ple_heads_per_ngram,
-                ngram_size=cfg.ple_ngram_size,
-            )
-            staged = stage_qwen4_exp_ple_rows(
-                self.resident.ple_staging, ple_rows, hidden=cfg.hidden_size
-            )
-            ple_upload = np.ascontiguousarray(staged)
-            copy_host_array_to_device(
-                self.ple_embedding,
-                ple_upload,
-                staged.nbytes,
-                runtime=self.runtime,
-            )
-            self._ple_hash_states = ple_states
-        for layer, attention_plan in enumerate(owner_plans.attention):
-            index_plan = owner_plans.index[layer]
-            step_metadata.stage(
-                layer,
-                positions=attention_plan.positions,
-                contexts=attention_plan.contexts,
-                index_positions=index_plan.positions,
-            )
-        # One upload for every QSA owner's dynamic per-step metadata. Staging is
-        # host-only, so a step that cannot stage its rows publishes nothing.
-        step_metadata.upload()
+        if owner_plans.reuse_single:
+            self._refresh_single(int(position_host[0]), step_metadata)
         for layer, attention_plan in enumerate(owner_plans.attention):
             attention_states[layer].publish(
                 attention_plan, packed=step_metadata.views(layer)
@@ -2394,10 +2443,11 @@ class Qwen4ExpGGUFBatchRunner:
             self.index_states[layer].publish(
                 index_plan, packed=step_metadata.views(layer)
             )
-        for gdn_state in self.gdn_states:
-            gdn_state.prepare(plan.slots)
-        if self.ple_state is not None:
-            self.ple_state.prepare(plan.slots)
+        if not owner_plans.reuse_single:
+            for gdn_state in self.gdn_states:
+                gdn_state.prepare(plan.slots)
+            if self.ple_state is not None:
+                self.ple_state.prepare(plan.slots)
         residual_ptr = self.residual.ptr
         for layer, kind in enumerate(cfg.layer_types):
             if layer in self._ple_layers:
@@ -2437,6 +2487,7 @@ class Qwen4ExpGGUFBatchRunner:
                     gdn_binding,
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     routed_f16_enabled=self.routed_f16_enabled,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
@@ -2499,6 +2550,7 @@ class Qwen4ExpGGUFBatchRunner:
                     qsa_binding,
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     routed_f16_enabled=self.routed_f16_enabled,
                     q4_pair_prefill=self.q4_pair_prefill,
                     q4_bundle_prefill=self.q4_bundle_prefill,
@@ -2593,6 +2645,7 @@ class Qwen4ExpGGUFBatchRunner:
                 cfg.vocab_size,
                 activation_dtype=GGUF_ACTIVATION_F32,
                 output_dtype=GGUF_OUTPUT_F32,
+                registered_variant=qwen4_exp_lm_head_variant(lm_head, rows, cfg.hidden_size, cfg.vocab_size),
                 stream=segment_stream,
                 runtime=self.runtime,
             )

@@ -1,0 +1,773 @@
+{
+  "status": "rejected",
+  "model": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+  "source": {
+    "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+    "head": "4cec79106ea43e47074f6e268d93d88d3fdbe6a3",
+    "tracked_clean": true
+  },
+  "host": {
+    "hostname": "gfx1151",
+    "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+    "kernel": "7.3.1-1-cachyos",
+    "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+    "cpu_governors": {
+      "powersave": 32
+    },
+    "gpu_clock_policies": {
+      "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.0.0",
+    "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+  },
+  "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+  "manifest": "46b39d48c7f7854b3ecf8869f1b9b874056345126921c0b77359a24f7555ff40",
+  "prefill_chunk": 512,
+  "steps": 24,
+  "repeats": 3,
+  "prompts": [
+    {
+      "case": "code-p512",
+      "category": "code",
+      "prompt_tokens": 512,
+      "prompt_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+      "dense_wide_selected": {
+        "dense-q8": 490,
+        "gdn": 0,
+        "dense-q8-plus-gdn": 240
+      }
+    },
+    {
+      "case": "code-p1024",
+      "category": "code",
+      "prompt_tokens": 1024,
+      "prompt_sha256": "0c1cebb57ff5cbf29f04c0a41ab05b547ec65fddc7606d639c9b2fafb16e831d",
+      "dense_wide_selected": {
+        "dense-q8": 480,
+        "gdn": 0,
+        "dense-q8-plus-gdn": 480
+      }
+    },
+    {
+      "case": "general_en-p512",
+      "category": "general_en",
+      "prompt_tokens": 512,
+      "prompt_sha256": "6f75ae560a9b18076c9a175b3f4fb806df50289b495c25ce68237e8af006ded6",
+      "dense_wide_selected": {
+        "dense-q8": 240,
+        "gdn": 0,
+        "dense-q8-plus-gdn": 240
+      }
+    },
+    {
+      "case": "general_en-p1024",
+      "category": "general_en",
+      "prompt_tokens": 1024,
+      "prompt_sha256": "a54b2114bbf26cc1254f1828d6ab2bd521bf9211127848427f881d791d599fe7",
+      "dense_wide_selected": {
+        "dense-q8": 480,
+        "gdn": 0,
+        "dense-q8-plus-gdn": 480
+      }
+    },
+    {
+      "case": "general_ja-p512",
+      "category": "general_ja",
+      "prompt_tokens": 512,
+      "prompt_sha256": "165270b64b0061e9f2be4449475234fd9d680d6d10ca9be2d427b69c80667295",
+      "dense_wide_selected": {
+        "dense-q8": 240,
+        "gdn": 0,
+        "dense-q8-plus-gdn": 240
+      }
+    },
+    {
+      "case": "general_ja-p1024",
+      "category": "general_ja",
+      "prompt_tokens": 1024,
+      "prompt_sha256": "1960a6f71503c527fbd8b215ec0cf9a9da6dc4615d7e53b03577426697a93e7d",
+      "dense_wide_selected": {
+        "dense-q8": 480,
+        "gdn": 0,
+        "dense-q8-plus-gdn": 480
+      }
+    },
+    {
+      "case": "mixed_ja_en-p512",
+      "category": "mixed_ja_en",
+      "prompt_tokens": 512,
+      "prompt_sha256": "32e6513f92edd6d5a14548897df15e285807d155031eed5a47a4c39e621f53e8",
+      "dense_wide_selected": {
+        "dense-q8": 240,
+        "gdn": 0,
+        "dense-q8-plus-gdn": 240
+      }
+    },
+    {
+      "case": "mixed_ja_en-p1024",
+      "category": "mixed_ja_en",
+      "prompt_tokens": 1024,
+      "prompt_sha256": "b7a7dfa527c2abecc09bc05e110afab9b6652f6248a6466759b4721e3b8d1010",
+      "dense_wide_selected": {
+        "dense-q8": 480,
+        "gdn": 0,
+        "dense-q8-plus-gdn": 480
+      }
+    }
+  ],
+  "schema": 1,
+  "command": "PYTHONPATH=. python -u /tmp/qwen4-opt/dense_prefill_gate.py",
+  "protocol": "Eight canonical 512- and 1024-token cases, 24 forced transitions and final prefill logits, three candidate repeats; diagnostic, not a task-quality or serving gate.",
+  "decision": "Keep the strict dense Q8 and gated delta-net routes. All three alternatives failed the numerical limits.",
+  "numerics": {
+    "dense-q8": {
+      "quality": {
+        "finite": true,
+        "thresholds": {
+          "mean_kl_max": 0.001,
+          "p95_kl_max": 0.005,
+          "p99_kl_max": 0.02,
+          "max_kl_max": 0.05,
+          "top1_min": 0.99,
+          "per_scope_top1_min": 0.97,
+          "review_kl": 0.02
+        },
+        "summary": {
+          "rows": 200,
+          "kl_mean": 0.018344688915942937,
+          "kl_p50": 0.004942561315266341,
+          "kl_p95": 0.07352313041046578,
+          "kl_p99": 0.17626420482007452,
+          "kl_max": 0.2194769301393677,
+          "top1_agreement": 0.925,
+          "top1_matches": 185,
+          "topk_overlap_mean": 0.925,
+          "strict_teacher_nll_mean": 0.31106700429614315,
+          "candidate_teacher_nll_mean": 0.3410263696906742,
+          "teacher_nll_delta": 0.029959365394531035,
+          "teacher_delta_p_mean": -0.010070735971108418,
+          "strict_margin_min": 0.00931549072265625,
+          "max_abs_logit_delta": 4.448911339044571,
+          "flip_eligible_rows": 107,
+          "flip_eligible_share": 0.535,
+          "top1_mismatches_flip_eligible": 15,
+          "top1_mismatches_outside_flip_eligible": 0
+        },
+        "scope_failures": [
+          {
+            "dimension": "category",
+            "value": "code"
+          },
+          {
+            "dimension": "category",
+            "value": "general_en"
+          },
+          {
+            "dimension": "category",
+            "value": "general_ja"
+          },
+          {
+            "dimension": "category",
+            "value": "mixed_ja_en"
+          },
+          {
+            "dimension": "shape",
+            "value": "c1"
+          },
+          {
+            "dimension": "transition",
+            "value": "steady"
+          }
+        ],
+        "hard_gates_passed": false,
+        "requires_outlier_review": true
+      },
+      "repeat_determinism": true,
+      "strict_logits_sha256": "44ef6c48d82e9f57de2eddbf7347c211cb324d386b4e4c6995188b248cbdb442",
+      "candidate_logits_sha256": "ceca590412e7a99ed964d0c73504a8de24bef80cd2b0b33ffef5813cb774cdff"
+    },
+    "gdn": {
+      "quality": {
+        "finite": true,
+        "thresholds": {
+          "mean_kl_max": 0.001,
+          "p95_kl_max": 0.005,
+          "p99_kl_max": 0.02,
+          "max_kl_max": 0.05,
+          "top1_min": 0.99,
+          "per_scope_top1_min": 0.97,
+          "review_kl": 0.02
+        },
+        "summary": {
+          "rows": 200,
+          "kl_mean": 0.020589604974691502,
+          "kl_p50": 0.005751879640350904,
+          "kl_p95": 0.07616426647434335,
+          "kl_p99": 0.15317366807193455,
+          "kl_max": 0.48699254182249374,
+          "top1_agreement": 0.915,
+          "top1_matches": 183,
+          "topk_overlap_mean": 0.934,
+          "strict_teacher_nll_mean": 0.31106700429614315,
+          "candidate_teacher_nll_mean": 0.3381166331758695,
+          "teacher_nll_delta": 0.02704962887972634,
+          "teacher_delta_p_mean": -0.007599001971588098,
+          "strict_margin_min": 0.00931549072265625,
+          "max_abs_logit_delta": 4.783826589584351,
+          "flip_eligible_rows": 112,
+          "flip_eligible_share": 0.56,
+          "top1_mismatches_flip_eligible": 17,
+          "top1_mismatches_outside_flip_eligible": 0
+        },
+        "scope_failures": [
+          {
+            "dimension": "category",
+            "value": "code"
+          },
+          {
+            "dimension": "category",
+            "value": "general_en"
+          },
+          {
+            "dimension": "category",
+            "value": "general_ja"
+          },
+          {
+            "dimension": "category",
+            "value": "mixed_ja_en"
+          },
+          {
+            "dimension": "shape",
+            "value": "c1"
+          },
+          {
+            "dimension": "transition",
+            "value": "steady"
+          }
+        ],
+        "hard_gates_passed": false,
+        "requires_outlier_review": true
+      },
+      "repeat_determinism": true,
+      "strict_logits_sha256": "44ef6c48d82e9f57de2eddbf7347c211cb324d386b4e4c6995188b248cbdb442",
+      "candidate_logits_sha256": "be4fcf793c2a7c5006a744d576be5c9b378cd74c9e1d709b9bb3be15b61f525e"
+    },
+    "dense-q8-plus-gdn": {
+      "quality": {
+        "finite": true,
+        "thresholds": {
+          "mean_kl_max": 0.001,
+          "p95_kl_max": 0.005,
+          "p99_kl_max": 0.02,
+          "max_kl_max": 0.05,
+          "top1_min": 0.99,
+          "per_scope_top1_min": 0.97,
+          "review_kl": 0.02
+        },
+        "summary": {
+          "rows": 200,
+          "kl_mean": 0.020558489867153362,
+          "kl_p50": 0.004524552353235361,
+          "kl_p95": 0.10105489511980048,
+          "kl_p99": 0.175026993267704,
+          "kl_max": 0.1848925624016091,
+          "top1_agreement": 0.95,
+          "top1_matches": 190,
+          "topk_overlap_mean": 0.92,
+          "strict_teacher_nll_mean": 0.31106700429614315,
+          "candidate_teacher_nll_mean": 0.3318171353151459,
+          "teacher_nll_delta": 0.02075013101900275,
+          "teacher_delta_p_mean": -0.0063551853525158145,
+          "strict_margin_min": 0.00931549072265625,
+          "max_abs_logit_delta": 6.878824710845947,
+          "flip_eligible_rows": 114,
+          "flip_eligible_share": 0.57,
+          "top1_mismatches_flip_eligible": 10,
+          "top1_mismatches_outside_flip_eligible": 0
+        },
+        "scope_failures": [
+          {
+            "dimension": "category",
+            "value": "general_en"
+          },
+          {
+            "dimension": "category",
+            "value": "general_ja"
+          },
+          {
+            "dimension": "category",
+            "value": "mixed_ja_en"
+          },
+          {
+            "dimension": "shape",
+            "value": "c1"
+          },
+          {
+            "dimension": "transition",
+            "value": "steady"
+          }
+        ],
+        "hard_gates_passed": false,
+        "requires_outlier_review": true
+      },
+      "repeat_determinism": true,
+      "strict_logits_sha256": "44ef6c48d82e9f57de2eddbf7347c211cb324d386b4e4c6995188b248cbdb442",
+      "candidate_logits_sha256": "8f5044a8b2e63eec757bf63fa781e8e65329c597dd67e39b1162629ee5513e50"
+    }
+  },
+  "timing_screen": {
+    "fixture_sha": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "model": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "77aa7968833d6196b54aa858a020912746269599",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "e45216ddf366c22a040bca2d3ed9ce4455b57f07be4ceac24da0543d447b9d86",
+    "rows": [
+      {
+        "case": "code-p512",
+        "arm": "base",
+        "repeat": -1,
+        "prefill_ms": 3917.086838,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "code-p512",
+        "arm": "dense-q8",
+        "repeat": -1,
+        "prefill_ms": 3169.484436,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 2.2628284144156095e-11,
+        "max_abs": 2.3463789224624634
+      },
+      {
+        "case": "code-p512",
+        "arm": "gdn",
+        "repeat": -1,
+        "prefill_ms": 3441.79563,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 4.985394022897625e-11,
+        "max_abs": 2.3750381469726562
+      },
+      {
+        "case": "code-p512",
+        "arm": "gr-wide",
+        "repeat": -1,
+        "prefill_ms": 3781.589829,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 5.259174557338278e-12,
+        "max_abs": 3.190650761127472
+      },
+      {
+        "case": "code-p512",
+        "arm": "gr-wide",
+        "repeat": 0,
+        "prefill_ms": 3776.407882,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 5.259174557338278e-12,
+        "max_abs": 3.190650761127472
+      },
+      {
+        "case": "code-p512",
+        "arm": "gdn",
+        "repeat": 0,
+        "prefill_ms": 3572.793897,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 4.985394022897625e-11,
+        "max_abs": 2.3750381469726562
+      },
+      {
+        "case": "code-p512",
+        "arm": "dense-q8",
+        "repeat": 0,
+        "prefill_ms": 3252.946803,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 2.2628284144156095e-11,
+        "max_abs": 2.3463789224624634
+      },
+      {
+        "case": "code-p512",
+        "arm": "base",
+        "repeat": 0,
+        "prefill_ms": 3988.335058,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "code-p512",
+        "arm": "base",
+        "repeat": 1,
+        "prefill_ms": 4000.305953,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "code-p512",
+        "arm": "dense-q8",
+        "repeat": 1,
+        "prefill_ms": 3250.958976,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 2.2628284144156095e-11,
+        "max_abs": 2.3463789224624634
+      },
+      {
+        "case": "code-p512",
+        "arm": "gdn",
+        "repeat": 1,
+        "prefill_ms": 3570.523325,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 4.985394022897625e-11,
+        "max_abs": 2.3750381469726562
+      },
+      {
+        "case": "code-p512",
+        "arm": "gr-wide",
+        "repeat": 1,
+        "prefill_ms": 3789.790302,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 5.259174557338278e-12,
+        "max_abs": 3.190650761127472
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "base",
+        "repeat": -1,
+        "prefill_ms": 7992.872671,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "dense-q8",
+        "repeat": -1,
+        "prefill_ms": 6542.804918,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 6.828488046058836e-12,
+        "max_abs": 1.8684139847755432
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "gdn",
+        "repeat": -1,
+        "prefill_ms": 7174.386268,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 5.921160014589369e-12,
+        "max_abs": 2.181169033050537
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "gr-wide",
+        "repeat": -1,
+        "prefill_ms": 7568.233355,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 3.3006362206140313e-12,
+        "max_abs": 1.6838060021400452
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "gr-wide",
+        "repeat": 0,
+        "prefill_ms": 7579.484674,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 3.3006362206140313e-12,
+        "max_abs": 1.6838060021400452
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "gdn",
+        "repeat": 0,
+        "prefill_ms": 7138.413468,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 5.921160014589369e-12,
+        "max_abs": 2.181169033050537
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "dense-q8",
+        "repeat": 0,
+        "prefill_ms": 6527.455295,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 6.828488046058836e-12,
+        "max_abs": 1.8684139847755432
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "base",
+        "repeat": 0,
+        "prefill_ms": 7981.791913,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "base",
+        "repeat": 1,
+        "prefill_ms": 7967.194617,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "dense-q8",
+        "repeat": 1,
+        "prefill_ms": 6513.070165,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 6.828488046058836e-12,
+        "max_abs": 1.8684139847755432
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "gdn",
+        "repeat": 1,
+        "prefill_ms": 7150.376954,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 5.921160014589369e-12,
+        "max_abs": 2.181169033050537
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "gr-wide",
+        "repeat": 1,
+        "prefill_ms": 7554.867467,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 3.3006362206140313e-12,
+        "max_abs": 1.6838060021400452
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "base",
+        "repeat": -1,
+        "prefill_ms": 35915.052363,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "dense-q8",
+        "repeat": -1,
+        "prefill_ms": 30164.25663,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 1.9805590022939409e-10,
+        "max_abs": 2.5626373291015625
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "gdn",
+        "repeat": -1,
+        "prefill_ms": 32712.684421,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 7.030905354060406e-12,
+        "max_abs": 2.6052732467651367
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "gr-wide",
+        "repeat": -1,
+        "prefill_ms": 34348.742776,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 2.3197807583418356e-11,
+        "max_abs": 1.9026505649089813
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "qsa-page256",
+        "repeat": -1,
+        "prefill_ms": 32363.862274,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "qsa-page256",
+        "repeat": 0,
+        "prefill_ms": 32359.77974,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "gr-wide",
+        "repeat": 0,
+        "prefill_ms": 34347.790589,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 2.3197807583418356e-11,
+        "max_abs": 1.9026505649089813
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "gdn",
+        "repeat": 0,
+        "prefill_ms": 32728.438037,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 7.030905354060406e-12,
+        "max_abs": 2.6052732467651367
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "dense-q8",
+        "repeat": 0,
+        "prefill_ms": 30156.547003,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 1.9805590022939409e-10,
+        "max_abs": 2.5626373291015625
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "base",
+        "repeat": 0,
+        "prefill_ms": 35988.973384,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "base",
+        "repeat": 1,
+        "prefill_ms": 35911.359387,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "dense-q8",
+        "repeat": 1,
+        "prefill_ms": 30180.524738,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 1.9805590022939409e-10,
+        "max_abs": 2.5626373291015625
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "gdn",
+        "repeat": 1,
+        "prefill_ms": 32745.928272,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 7.030905354060406e-12,
+        "max_abs": 2.6052732467651367
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "gr-wide",
+        "repeat": 1,
+        "prefill_ms": 34375.731693,
+        "first_token": 248068,
+        "bit_exact": false,
+        "repeat_exact": true,
+        "kl_nats": 2.3197807583418356e-11,
+        "max_abs": 1.9026505649089813
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "qsa-page256",
+        "repeat": 1,
+        "prefill_ms": 32410.184519,
+        "first_token": 248068,
+        "bit_exact": true,
+        "repeat_exact": true,
+        "kl_nats": 0.0,
+        "max_abs": 0.0
+      }
+    ]
+  }
+}

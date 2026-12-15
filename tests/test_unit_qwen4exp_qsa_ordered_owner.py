@@ -752,7 +752,6 @@ def _bind(monkeypatch, profile_name, *, quant="gguf_ud_q4_k_xl",
 @pytest.mark.parametrize("profile_name,expected", [
     (ExecutionProfile.PRODUCTION, True),
     (ExecutionProfile.STRICT, False),
-    (ExecutionProfile.BATCH_INVARIANT, False),
 ])
 def test_the_binder_publishes_the_plan_decision_and_writes_no_switch(
     monkeypatch: pytest.MonkeyPatch, profile_name, expected,
@@ -776,18 +775,19 @@ def test_the_binder_publishes_on_the_runner_it_finds(
 def test_a_production_request_on_a_non_ud_lane_keeps_the_non_ordered_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only the UD plan has a production binder; every other lane is strict.
+    """The Q4_K_M production plan publishes its own manifest's decision.
 
-    The retired switch was written by the binder that actually bound, so a
-    production request that falls back to the strict binder carried ``0``. The
-    owner publication keeps that per-lane result rather than the requested
+    The owner publication follows the plan that bound, never the requested
     profile name.
     """
 
     generator, profile = _bind(
         monkeypatch, ExecutionProfile.PRODUCTION, quant="gguf_q4_k_m")
-    assert profile.binder.__name__ == "_strict_binder"
-    assert getattr(generator, FIELD) is False
+    assert profile.binder.__name__ == "_production_binder"
+    assert getattr(generator, FIELD) is any(
+        row["scope"] == "qwen4exp_c1_h256_indexed_sparse_decode"
+        and row["selected_variant"] == "strict_ordered_three_pass_spans"
+        for row in profile.manifest["selections"])
     assert RETIRED_ENV not in os.environ
 
 

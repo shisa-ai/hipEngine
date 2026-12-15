@@ -1,3 +1,164 @@
+- **2026-12-05** — Radeon 8060S desktop, four matched 4K/128 prompts: Qwen4-35B-A3B `UD-Q4_K_XL` public prefill rose from 547.6–548.8 to 549.1–550.5 tok/s and decode from 43.68–43.74 to 43.91–43.94 since the prior peer run. hipEngine led llama.cpp HIP decode by 5.54–5.81%; llama.cpp prefilled 2.28–2.34× faster. Qwen3.6 `UD-Q4_K_M` led both streaming metrics. [Engine comparison](results/2026-12-05-gfx1151-qwen4-peer-4k-4af6c99e1.json) · [Model comparison](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-4af6c99e1.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: 48-row Q8 tiles cut 70 traced prefill calls from 1,508.76 to 1,486.22 ms. Median public 4K/128 prefill rose 0.08–0.35% on Japanese and code, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage6.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: parallel writeback cut the traced time for two narrow Q8 decode projections from 126.74 to 124.78 ms (−1.54%). Median public 4K/128 decode rose by 0.06–0.24% on two prompts, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-decode-publish.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: packing decode inputs cut host-to-device calls from 384 to 128 per 128 transitions. Public 4K decode rose from 43.73 to 43.92 tok/s on English (+0.44%) and was effectively flat on code (43.54 → 43.56), with identical greedy outputs. [Paired timings and copy census](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json).
+
+- **2026-12-05** — Radeon 8060S desktop, two 4K/128 prompts: warm GPU traces attribute 403–404 ms of Qwen4's 599–607 ms decode gap versus Qwen3.6 to extra kernel activity. No runtime change. [GPU and HIP runtime traces](results/2026-12-05-gfx1151-qwen4-qwen36-decode-api.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: loading BF16 activations before accumulation cut 24 traced Q6_K expert-down prefill calls from 579.29 to 574.52 ms (−0.82%). Public 4K/128 prefill was effectively flat (550.55 → 550.64 tok/s on code, 549.86 → 549.92 on English), with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q6-actsched.json).
+
+- **2026-12-05** — Radeon 8060S desktop, four matched 4K/128 prompts: Qwen4-35B-A3B `UD-Q4_K_XL` public prefill rose from 541.1–542.2 to 547.6–548.8 tok/s (+1.08–1.34% by prompt) since the previous peer run. hipEngine led llama.cpp HIP decode by 5.04–5.22%; llama.cpp still prefilled 2.30–2.35× faster. Qwen3.6-35B-A3B `UD-Q4_K_M` still leads on time to first token and streaming decode. [Engine comparison](results/2026-12-05-gfx1151-qwen4-peer-4k-a75567092.json) · [Model comparison](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-a75567092.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: pairing the recurrent alpha and beta projections raised public 4K prefill from 543.63–546.22 to 547.14–549.15 tok/s (+0.54–0.65%) on code and English prompts. Median decode rose by 0.15–0.33%, and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: complete eight-row tiles and coalesced stores for Q5_K expert down cut 16 traced 4K prefill calls from 460.62 to 420.67 ms (−8.67%). Public prefill rose from 543.77–544.31 to 546.64–547.24 tok/s (+0.53–0.54%) on English and code, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q5-full-tile.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing packed Q4_K words across subblocks cut 24 traced 4K prefill calls from 543.62 to 536.72 ms (−1.27%). Median public prefill rose from 544.81 to 545.25 tok/s on code (+0.08%) and from 543.11 to 544.21 tok/s on English (+0.20%), with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q4-gate-pair.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing packed Q5_K words across subblocks cut 16 traced 4K prefill calls from 360.56 to 351.41 ms (−2.54%). Public prefill rose from 540.42–541.28 to 542.49–543.45 tok/s (+0.38–0.40%) on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q5-gate-pair.json).
+
+- **2026-12-05** — Radeon 8060S desktop, four matched 4K/128 prompts: Qwen4-35B-A3B `UD-Q4_K_XL` prefill rose from 528.2–529.4 to 541.1–542.2 tok/s (+2.41–2.44% by prompt) after Q4_K and Q5_K weight unpacking changes. hipEngine decoded 4.00–4.75% faster than llama.cpp HIP, which prefilled 2.32–2.38× faster. Qwen3.6-35B-A3B `UD-Q4_K_M` still leads on time to first token and streaming decode. [Engine comparison](results/2026-12-05-gfx1151-qwen4-peer-4k-2b4575858.json) · [Model comparison](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-2b4575858.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: word-aligned Q5_K gate/up unpacking with one fifth-bit plane load per block cut 16 traced 4K prefill dispatches from 480.97 to 362.44 ms (−24.65%). Public prefill rose from 531.77–532.90 to 540.80–542.57 tok/s (+1.70–1.81%) on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q5-gate-word.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: word-aligned Q4_K gate/up unpacking cut 24 traced 4K prefill dispatches from 615.98 to 546.49 ms (−11.28%). Public prefill rose from 527.84–529.01 to 532.73–534.06 tok/s (+0.93–0.95%) on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q4-gate-word.json).
+
+- **2026-12-05** — Radeon 8060S desktop, four matched 4K/128 prompts: Qwen4-35B-A3B `UD-Q4_K_XL` public prefill increased from 524.9–525.9 to 528.2–529.4 tok/s (+0.61–0.78% by prompt) since the preceding comparison. hipEngine leads llama.cpp HIP decode by 4.58–4.79%, but llama.cpp prefills 2.38–2.43× as fast. Qwen3.6-35B-A3B `UD-Q4_K_M` leads both streaming metrics. [Engine comparison](results/2026-12-05-gfx1151-qwen4-peer-4k-f7d6485e7.json) · [Model comparison](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-f7d6485e7.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: one-exponential softmax cut ten long sparse-attention dispatches from 329.22 to 308.14 ms (−6.40%) in a public 4K/128 trace. Code prefill rose from 525.78 to 527.52 tok/s, Japanese prefill was flat, and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-single-exp.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: column-first scheduling cut 40 fixed K512 Q8 prefill dispatches from 126.08 to 125.74 ms (−0.27%) in a public 4K/128 trace. Paired public throughput was effectively unchanged, and greedy outputs matched. [Timings and traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-fma.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: pairing independent Q8 rows cut 70 traced prefill calls from 1,544.50 to 1,504.32 ms (−2.60%). Public 4K prefill rose from 526.22–527.00 to 528.68–528.94 tok/s (+0.32–0.52%) on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-fma.json).
+
+- **2026-12-05** — Radeon 8060S desktop, four matched 4K/128 prompts: Qwen4-35B-A3B `UD-Q4_K_XL` prefill rose from 507.8–508.7 to 524.9–525.9 tok/s since the previous peer run (+3.24–3.46%). hipEngine leads llama.cpp HIP decode by 4.70–4.86%, but llama.cpp still prefills 2.39–2.44× as fast. Qwen3.6-35B-A3B `UD-Q4_K_M` still leads both streaming metrics. [Engine comparison](results/2026-12-05-gfx1151-qwen4-peer-4k-a21553a26.json) · [Model comparison](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-a21553a26.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: specializing complete Q6_K expert-down tiles cut 24 traced public 4K prefill calls from 601.31 to 580.38 ms (−3.48%). Public prefill rose from 524.93–525.47 to 526.28–526.47 tok/s (+0.19–0.26%) on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q6-full-tile.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: distributed gated-residual input loads cut the 80 affected public 4K prefill dispatches from 895.55 to 886.01 ms (−1.07%). Paired public throughput was effectively unchanged and greedy outputs matched. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-input.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-weight BF16 loads cut 22 prefill dispatches from 293.21 to 218.70 ms (−25.41%) in a public 4K/128 trace. In a separate A/B, prefill rose from 515.94–519.19 to 522.32–524.30 tok/s (+0.98–1.24%) on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-bf16-vec.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: pairing Q8 activation loads cut 70 prefill launches from 1,563.47 to 1,537.81 ms (−1.64%) in a public 4K/128 trace. Prefill rose from 517.78–518.39 to 518.53–519.01 tok/s on two prompts with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-pairact.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: scalar row bases for Q8 activation loads raised public 4K/128 prefill from 508.66–509.16 to 517.22–517.33 tok/s (+1.60–1.68%). All six paired prefill and full-request times improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-stage4-sbase.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: removing the final per-token barrier cut the 30 recurrent launches from 613.86 to 603.10 ms (−1.75%) in a public 4K/128 trace. Public prefill throughput was effectively flat on two prompts, with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-rms-slot.json).
+
+- **2026-12-05** — Radeon 8060S desktop, four matched 4K/128 prompts: Qwen4-35B-A3B `UD-Q4_K_XL` prefill rose 1.67–1.80% since the previous comparison. hipEngine leads llama.cpp HIP decode by 4.65–4.83%, while llama.cpp leads prefill by 2.47–2.53×. In a separate streaming comparison, Qwen3.6-35B-A3B `UD-Q4_K_M` reaches the first token 1.79–1.83× sooner and decodes 1.25× faster. [llama.cpp timings](results/2026-12-05-gfx1151-qwen4-peer-4k-d379dc48c.json) · [Qwen3.6 timings](results/2026-12-05-gfx1151-qwen4-qwen36-stream-4k-d379dc48c.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: two-head dense attention cut public prefill median latency 0.16–0.71% across 512–768-token prompts with 128 decode transitions and identical greedy output. In the 512-token trace, the ten dense attention launches took 18.28 → 14.66 ms. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-qsa-dense-head-pair.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exchanging gated-residual values within one wave raised public 4K/128 prefill from 506.53–507.56 to 507.85–508.89 tok/s (+0.26%). All six timed pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-gr-wave-gate.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: the fixed 256-expert router raised public 4K/128 prefill from 502.88–502.92 to 506.12–506.59 tok/s (+0.64–0.73%). All six pairs improved with identical greedy outputs. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-router-fixed.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: publishing Q and K normalization together reduced recurrent kernel time from 624.51 to 610.91 ms (−2.18%) across 30 launches in a public 4K/128 trace. Public prefill throughput was effectively flat on two prompts, with identical greedy outputs. [Timings and traces](results/2026-12-05-gfx1151-qwen4-gdn-joint-norm.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: staging aligned Q8 codes raised public 4K/128 prefill from 500.92–501.43 to 503.47–503.52 tok/s (+0.42–0.51%). All 12 timed prefill pairs, including the Japanese repeat, improved with identical greedy output. [Paired timings and traces](results/2026-12-05-gfx1151-qwen4-q8-aligned-codes.json).
+
+- **2026-12-05** — Radeon 8060S desktop: on two warm public 4K/128 prompts, Qwen4-35B-A3B `UD-Q4_K_XL` decoded at 43.83–43.86 tok/s versus 54.89–54.92 for Qwen3.6-35B-A3B `UD-Q4_K_M`. GPU kernels accounted for 60–64% of the profiled decode wall-time gap. [Phase traces](results/2026-12-05-gfx1151-qwen4-qwen36-stream-kernel-trace.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: alternating shared-memory buffers in Q5_K expert down raised public 4K/128 prefill from 498.2–499.7 to 499.6–501.0 tok/s (+0.25–0.27%) on two prompts with identical greedy outputs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-down-pingpong.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: after the expert repair and vocabulary projection changes, hipEngine 4K/128 medians rose 3.77–3.88% in prefill and 1.65–1.90% in decode versus its previous four-prompt run. hipEngine decoded 4.73–4.90% faster than llama.cpp; llama.cpp prefilled 2.52–2.58× faster. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-post-repair-head.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: removing one synchronous upload per dense decode transition raised median decode 46.63→46.77 tok/s at 512 prompt tokens (+0.31%) and 46.20→46.55 tok/s at 777 (+0.76%). [Timings and copy counts](results/2026-12-05-gfx1151-qwen4-qsa-dense-live-count.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: the specialized Q6_K vocabulary projection raised public 4K/128 decode from 42.85–42.88 to 43.54–43.56 tok/s (+1.54–1.64%), with identical greedy outputs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q6-head-fixed.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q4_K repair raised public 4K/128 prefill from 496.0–496.8 to 500.2–500.3 tok/s (+0.68–0.87%) with identical greedy outputs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q4-wave32-repair.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q5_K repair raised public 4K/128 prefill from 481.0–481.5 to 495.2–495.5 tok/s (+2.84–3.00%) with identical output. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q5-wave32-repair.json).
+
+- **2026-12-05** — Radeon 8060S desktop: on four identical 4K/128 prompts, Qwen3.6-35B-A3B `UD-Q4_K_M` reached the first token 1.90–1.94× sooner and streamed decode 1.27× faster than Qwen4-35B-A3B `UD-Q4_K_XL`. [Matched public streaming timings](results/2026-12-05-gfx1151-qwen4-qwen36-public-stream-4k.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: after the Q8 changes, hipEngine led llama.cpp HIP decode by 2.95–3.19% across all four matched 4K/128 prompts, reversing its earlier 0.02–0.74% deficit. llama.cpp remained 2.61–2.67× faster at prefill. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-post-q8.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing converted Q8 scales raised public 4K/128 prefill from 479.6–480.3 to 481.5–482.6 tok/s (+0.39–0.50%) with identical greedy outputs. [Paired timings and GPU traces](results/2026-12-05-gfx1151-qwen4-q8-shared-scale.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: fixed-size Q8 projections raised 4K/128 public decode from 41.67 to 42.89 tok/s (+2.91%) on English and from 41.64 to 42.91 tok/s (+3.06%) on the mixed-language rerun, with identical outputs. [Initial brackets, rerun, and GPU traces](results/2026-12-05-gfx1151-qwen4-q8-fixed-decode.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: same-host 4K/128 refresh measured 479.0–480.3 prefill tok/s on hipEngine, up 4.27–4.44% from the prior matched run. llama.cpp HIP remained 2.61–2.68× faster at prefill; its decode medians led by less than 1% on every prompt. [Matched timings and GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: two-column BF16 projections raised public 4K/128 prefill from 474.0–474.7 to 478.8–479.9 tok/s (+1.01–1.10%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-bf16-coltile.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: parallel sigmoid gates raised public 4K/128 prefill from 471.7–472.7 to 474.3–475.5 tok/s (+0.54–0.59%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-gr-parallel-gate.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: coalesced Q6_K expert-down writes raised public 4K/128 prefill from 470.6–471.6 to 472.3–472.9 tok/s (+0.27–0.35%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-q6-down-coalesced.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing raw Q8 weights across four row groups raised public 4K/128 prefill from 468.9–469.1 to 470.5–471.6 tok/s (+0.31–0.58%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-q8-block-stage.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: ordered width-one attention raised public decode throughput by 10.0–46.8% at 512–1,840 prompt tokens with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-qsa-dense-c1.json).
+
+- **2026-12-05** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing normalized query and key values raised paired public 4K/128 prefill from 467.1–468.1 to 469.1–470.2 tok/s (+0.43–0.44%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-05-gfx1151-qwen4-gdn-prescale.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing Q4_K activation packing raised paired public 4K/128 prefill from 460.5–462.3 to 466.4–468.2 tok/s (+1.29–1.30%), with identical greedy outputs and no extra allocation. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-q4-token-pack.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing Q5_K activation packing raised paired public 4K/128 prefill from 460.5–460.7 to 463.2–463.4 tok/s (+0.59–0.60%) with identical greedy outputs and no extra allocation. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-q5-token-pack.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: on four matched 4K/128 prompts, hipEngine decode medians led llama.cpp HIP by 0.2–0.4%; llama.cpp prefill was 2.73–2.80× faster. Each engine repeated its own greedy outputs; none matched across engines. [Same-host refresh](results/2026-12-04-gfx1151-qwen4-peer-4k-refresh.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: tiling the fused gated-residual down projection raised paired public 4K/128 decode from 41.24–41.29 to 41.79–41.95 tok/s (+1.3–1.6%), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-gr-down-fused.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-column Q6_K expert down raised paired public 4K/128 prefill from 456.9–458.0 to 460.4–460.5 tok/s (+0.5–0.8%), with identical greedy outputs and decode medians within 0.4%. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-q6-down-col8.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: an ordered wave reduction in the gated-residual up projection raised paired public 4K/128 decode from 41.01–41.14 to 41.39–41.51 tok/s (+0.9% on both prompts), with identical greedy outputs. [Paired timings and GPU trace](results/2026-12-04-gfx1151-qwen4-gr-up-only-decode.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing the per-layer embedding slot map removed one synchronous upload per decode step. Paired public 4K/128 medians moved from 40.35–40.53 to 40.48–40.87 tok/s, with identical output IDs and overlapping samples on one prompt. [Timings and copy counts](results/2026-12-04-gfx1151-qwen4-ple-slot.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing device buffers for all-sparse attention raised public 4K/128 decode from 39.55–39.63 to 40.49–40.51 tok/s (+2.2–2.4%) with the same greedy outputs. [Paired timings and copy trace](results/2026-12-04-gfx1151-qwen4-qsa-copyfree.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: tiling the ordered sparse-attention value pass raised paired public 4K/128 decode from 38.89–39.14 to 39.97–40.10 tok/s (+2.4–2.8%) with the same greedy outputs. [A/B timings and default dispatch trace](results/2026-12-04-gfx1151-qwen4-qsa-value-tile.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: splitting public single-row sparse attention into ordered passes raised matched 4K/128 decode from 26.78 to 38.13–39.01 tok/s (+42.4–45.7%), with identical greedy outputs. [Public timings and GPU trace](results/2026-12-04-gfx1151-qwen4-qsa-public-ordered.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: sharing key/value reads across four query heads raised matched 4K prefill from 431.5–432.6 to 455.6 tok/s (+5.3–5.6%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-qsa-quad16.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: reusing BF16 projection weights across eight prompt rows raised matched 4K prefill from 427.7–428.1 to 432.1–432.9 tok/s (+0.9–1.2%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-bf16-rowtile.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q5_K/Q6_K expert down raised matched 4K/128 decode from 37.88–38.30 to 39.40–39.47 tok/s (+3.1–4.0%), with unchanged greedy outputs. [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-down-k512-block.json).
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q5_K gate/up raised matched 4K/128 decode from 35.18–35.33 to 37.94–38.28 tok/s (+7.4–8.8%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q5k-gate-block.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: single-wave Q4_K gate/up raised matched 4K/128 decode from 32.44–32.45 to 35.16–35.31 tok/s. [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q4k-gate-decode.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: grouping dense Q8 workgroups raised matched 4K/128 prefill from 427.8–428.2 to 429.0–429.1 tok/s. [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q8-group4.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: fixed-shape dense Q8 raised matched 4K/128 prefill from 424.6–424.9 to 427.8–428.3 tok/s (+0.7–0.8%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q8-fixed.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: fixed-length Q5_K gate/up raised 4K/128 decode from 31.58 to 32.51–32.52 tok/s (+2.9%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q5k-gate-decode.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: specialized Q5_K rounding repair raised 4K/128 prefill from 420 to 424 tok/s (about +1%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q5k-repair-native.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: ordered reductions in grouped Q5_K/Q6_K expert down raised 4K/128 prefill from 382 to 420 tok/s (about +10%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-expert-down-dpp.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: the exact rank-256 gated residual specialization raised 4K/128 prefill from 374 to 382 tok/s (about +2%). [Matched timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-gr-k256.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: four-column grouped Q5_K/Q6_K expert down raised matched 4K runner prefill from 342.9 to 375.7 tok/s (+9.6%), with bit-identical logits. [Timings and public dispatch](results/2026-12-04-gfx1151-qwen4-expert-down-col4.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-column Q5_K/Q6_K expert down raised matched 4K/128 decode from 29.64 to 31.49 tok/s (+6.2%), with bit-identical logits. [Timings and public dispatch](results/2026-12-04-gfx1151-qwen4-selected-down-decode.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: three-plane Q4_K gate/up with rounding repair raised matched 4K runner prefill from 283.9 to 340.9 tok/s (+20.1%), with bit-identical logits. [Timings and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q4-repair.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: register-state gated delta-net raised matched 4K runner prefill from 239.3 to 283.9 tok/s (+18.7%), with bit-identical logits through 12 decode steps. [Timings, parity, and dispatch evidence](results/2026-12-04-gfx1151-qwen4-gdn-register.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exact dense Q8 tiling and gated residual reduction raised 4K runner prefill from 207.6 to 239.5 tok/s (+15.4%). [Matched runner, API and dispatch evidence](results/2026-12-04-gfx1151-qwen4-q8-schedule.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: Q5_K/Q6_K expert-down weight reuse raised 4K runner prefill from 159.2 to 206.5 tok/s (+29.7%), with bit-identical logits through 12 decode steps. [Matched runner, API and dispatch evidence](results/2026-12-04-gfx1151-qwen4-expert-down-reuse.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exact Q5_K integer repair and Q8 wave scheduling raised 4K runner prefill from 126.7 to 157.4 tok/s (+24.2%), with bit-identical logits through 16 decode steps. [Matched runner, API and dispatch evidence](results/2026-12-04-gfx1151-qwen4-exact-integer-prefill.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: eight-column FP32 Q6_K output projection raised short-context runner decode from 26.45 to 29.20 tok/s (+10.4%), with bit-identical logits. [Matched timings and public dispatch](results/2026-12-04-gfx1151-qwen4-q6-head.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exact page256 sparse attention raised 4K prefill from 113.9 to 126.4 tok/s (+11.0%) across four categories. [Matched timings and public dispatch trace](results/2026-12-04-gfx1151-qwen4-qsa-prefill.json).
+
+- **2026-12-04** — Qwen4-35B-A3B `UD-Q4_K_XL`, Radeon 8060S desktop: exact grouped experts and ordered sparse decode raised 4K/8 runner throughput from 77.5/15.8 to 113.8/27.1 prefill/decode tok/s (+46.7%/+72.2%) in a short matched diagnostic. [Timings, parity, and dispatch traces](results/2026-12-04-gfx1151-qwen4-exact-routes.json).
+
+- **2026-12-04** — First Qwen4-35B-A3B `UD-Q4_K_XL` diagnostic on the Radeon 8060S desktop: at 4K, hipEngine strict measured 78.5 prefill / 16.4 decode tok/s vs. llama.cpp HIP at 1,273.7 / 41.6 on the same weights and prompt IDs. [Both passes and output checks](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json).
+
 - **2026-11-28** — Staging each wide dense projection's inputs once raised Hy4 prefill from 112–114 to 120–123 tok/s on the ZBook p512 suite. The matched speed ratio rose 7.3%; all 680 teacher-forced rows were bit-identical to the previous build. [Both runs and GPU timings](results/2026-11-28-gfx1151-hy4-staged-dense.json).
 
 - **2026-11-28** — With grouped experts, 512-row Hy4 prefill chunks raised throughput from 105–110 to 112–114 tok/s on the ZBook p512 suite. The speed ratio against llama.cpp rose from 0.437 to 0.460 on both runs; peak GTT use rose by 0.64 GiB. [Timings and accuracy](results/2026-11-28-gfx1151-hy4-chunk512-p512.json).

@@ -1,4 +1,4 @@
-"""Cold artifact selection must not confuse UD storage with Q4_K_M metadata."""
+"""Cold artifact selection follows geometry and tensor types, never file metadata or identity."""
 from __future__ import annotations
 
 import json
@@ -36,17 +36,37 @@ def test_auto_quant_uses_all_shards_not_filename_or_file_type(monkeypatch):
     assert llm.quant == 'auto'
 
 
+def _embedding(rows):
+    return next(row for row in rows if row[0] == 'token_embd.weight')
+
+
 @pytest.mark.parametrize('mutation', [
-    lambda rows: rows.pop(),
-    lambda rows: rows[0].__setitem__(1, 999),
-    lambda rows: rows[0][2].__setitem__(0, 123),
-    lambda rows: rows.append(rows[0]),
+    lambda rows: rows.pop(0),
+    lambda rows: _embedding(rows).__setitem__(1, 30),
+    lambda rows: rows.append(list(rows[0])),
+    lambda rows: next(r for r in rows if r[0] == 'blk.11.attn_q.weight').__setitem__(1, 14),
 ])
-def test_auto_unknown_inventory_fails_closed(monkeypatch, mutation):
+def test_auto_quant_follows_capability_not_inventory_identity(monkeypatch, mutation):
+    # A different tensor inventory in the same geometry and expert storage
+    # class inherits the family plan: no digest or known-good list decides.
     first, _ = _shards(monkeypatch, mutation=mutation)
+    assert QWEN4_EXP_GGUF.resolve_default_quant(first, model_path='/renamed/model.gguf') == 'gguf_ud_q4_k_xl'
+
+
+def test_flash_next_without_q5_1_down_experts_selects_the_q4_k_m_plan(monkeypatch):
+    def all_q6_k_down(rows):
+        for row in rows:
+            if row[0].endswith('.ffn_down_exps.weight'):
+                row[1] = 14
+    first, _ = _shards(monkeypatch, mutation=all_q6_k_down)
+    assert QWEN4_EXP_GGUF.resolve_default_quant(first, model_path='/renamed/model.gguf') == 'gguf_q4_k_m'
+
+
+def test_an_undeclared_geometry_needs_an_explicit_quant(monkeypatch):
+    first, _ = _shards(monkeypatch, mutation=lambda rows: _embedding(rows)[2].__setitem__(1, 3072))
     llm = LLM('/renamed/model.gguf')
     llm._weight_index, llm._model_plugin = first, QWEN4_EXP_GGUF
-    with pytest.raises(ValueError, match='explicit.*quant'):
+    with pytest.raises(ValueError, match='hidden size 3072.*explicit quant'):
         _ = llm.resolved_quant
     assert llm._resolved_quant is None
 

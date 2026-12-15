@@ -27,7 +27,7 @@ def test_unbound_default_ignores_retired_family_input(monkeypatch, raw):
     assert 'EXACT_EXPERT_GRID' not in inspect.getsource(runtime.resolve_expert_grid_policy)
 
 
-@pytest.mark.parametrize('profile', ['strict', 'production', 'batch_invariant'])
+@pytest.mark.parametrize('profile', ['strict', 'production'])
 def test_profiles_publish_both_families_without_process_writes(monkeypatch, profile):
     import os
     from hipengine.execution_profiles import resolve_runtime_profile
@@ -79,7 +79,7 @@ def test_batch_capture_key_includes_policy():
         q51_fold_pair_prefill=False, q51_exact_grouped_down=True, q51_wmma_down=False,
         q51_out8=True, q4_exact_grouped_gate=True, q4_exact_grouped_all=True, q4_out4=True,
         forkb_grouped_down=False, q8_down_row4_prefill=False, q8_down_bundle_prefill=False,
-        q5k_row4_prefill=False)
+        q5k_row4_prefill=False, selected_down_decode_pack8=frozenset())
     method = batch.Qwen4ExpGGUFBatchRunner._expert_down_policy
     owner.expert_grid_policy = runtime.ExpertGridPolicy(False, True)
     before = method(owner)

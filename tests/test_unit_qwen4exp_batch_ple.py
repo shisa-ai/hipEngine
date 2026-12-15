@@ -219,6 +219,36 @@ def test_prepare_publishes_the_row_to_slot_mapping(fixture: Fixture) -> None:
     assert fixture.runtime.copies[-1] == (fixture.state.indices.ptr, 2 * 8)
 
 
+def test_prepare_reuses_unchanged_slot_ids_after_reset(fixture: Fixture) -> None:
+    state = fixture.state
+    state.prepare([3, 0])
+    before = len(fixture.runtime.copies)
+    state.reset_slot(0)
+    assert state.active is None
+    assert state.prepare([3, 0]).slot_ids == (3, 0)
+    assert len(fixture.runtime.copies) == before
+    assert state.prepare([0, 3]).slot_ids == (0, 3)
+    assert fixture.runtime.copies[before:] == [(state.indices.ptr, 16)]
+
+
+def test_prepare_reuploads_after_an_uncertain_copy_failure(fixture: Fixture, monkeypatch) -> None:
+    state = fixture.state
+    state.prepare([3, 1])
+
+    def fail(*args):
+        raise RuntimeError("injected upload failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(fixture.runtime, "memcpy", fail)
+        with pytest.raises(RuntimeError, match="injected upload failure"):
+            state.prepare([1, 3])
+    before = len(fixture.runtime.copies)
+    assert state.active is None
+    assert state.prepare([3]).slot_ids == (3,)
+    assert state.prepare([3, 1]).slot_ids == (3, 1)
+    assert fixture.runtime.copies[before:] == [(state.indices.ptr, 8), (state.indices.ptr, 16)]
+
+
 def test_one_dispatch_per_stage_for_the_prepared_rows(fixture, recorder) -> None:
     active = fixture.state.prepare([3, 1])
     output = _run(fixture, recorder)

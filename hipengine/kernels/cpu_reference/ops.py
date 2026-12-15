@@ -536,6 +536,12 @@ def gguf_q6_k_embedding(token_ids: ArrayLike, qweight: ArrayLike) -> np.ndarray:
     return _gguf_k_embedding(token_ids, qweight, GGMLQuantizationType.Q6_K)
 
 
+def gguf_iq4_nl_embedding(token_ids: ArrayLike, qweight: ArrayLike) -> np.ndarray:
+    """Reference embedding lookup over raw GGUF ``block_iq4_nl`` rows."""
+
+    return _gguf_k_embedding(token_ids, qweight, GGMLQuantizationType.IQ4_NL)
+
+
 def gguf_q4_k_pack8_gemv(
     x: ArrayLike,
     qweight: ArrayLike,
@@ -2526,6 +2532,11 @@ def register_cpu_reference_kernels(*, replace: bool = True) -> None:
     register(
         KernelKey("cpu_reference", "embedding", "gguf_q6_k", "lookup_f32_out"),
         gguf_q6_k_embedding,
+        replace=replace,
+    )
+    register(
+        KernelKey("cpu_reference", "embedding", "gguf_iq4_nl", "lookup_f32_out"),
+        gguf_iq4_nl_embedding,
         replace=replace,
     )
     register(

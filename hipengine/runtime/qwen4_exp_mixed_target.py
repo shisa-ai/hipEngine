@@ -371,6 +371,7 @@ class Qwen4ExpMixedTargetPass:
                     residual.ptr, mixed.ptr, binding, scratch, rows=rows,
                     expert_grid_policy=getattr(batch, 'expert_grid_policy', None),
                     moe_decode_warp=getattr(batch, "moe_decode_warp", frozenset()),
+                    selected_down_decode_pack8=getattr(batch, "selected_down_decode_pack8", frozenset()),
                     routed_f16_enabled=getattr(batch, "routed_f16_enabled", False),
                     gr_wave_scale=getattr(batch, "gr_wave_scale", False),
                     gr_dpp_reduction=getattr(batch, "gr_dpp_reduction", False),

@@ -1,0 +1,2399 @@
+{
+  "schema": 1,
+  "status": "diagnostic",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "model_path": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+  "hardware": "AMD Radeon 8060S (gfx1151), Ryzen AI Max+ 395, 120 GiB unified",
+  "weights": {
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "shards": [
+      {
+        "bytes": 24719106144,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+      },
+      {
+        "bytes": 11520258240,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "commands": {
+    "resident": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/q4_gate_native_screen.py",
+    "probe": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/q4_gate_native_ab.py",
+    "ab": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/q4_gate_decode_public.py",
+    "trace": "source /tmp/gfx1151_env.sh; out=/tmp/qwen4-opt/q4-gate-decode-registered-trace; mkdir -p \"$out\"; hipcc --version > \"$out/compiler.txt\"; PYTHONPATH=. HIPENGINE_COMPILER_VERSION_FILE=\"$out/compiler.txt\" HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace --output-format csv --output-directory \"$out\" -- \"$GPY\" -u /tmp/qwen4-opt/q4_gate_decode_public.py --trace"
+  },
+  "kernel_patch_sha256": "3d26144dab043a5f4b17016aac7690b664a3f4b2db9b3bbd9d37d0596a968878",
+  "benchmark_scripts_sha256": {
+    "q4_gate_native_screen.py": "153ff1a547f6994bc7be435e66316e2972aa26cf1c34423c904a29ce8d8140ec",
+    "q4_gate_native_ab.py": "d58331f2666510605a3af85d48ee53754399ad68964c7dc27b032876f2dbe551",
+    "q4_gate_decode_public.py": "fca66b9739aaf779c35758dac25b016bb74e7aca5b066af561c26a79d5728430"
+  },
+  "resident_screen": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "73c0eb9cd6cc84ffbc30381366bce141510ad5c8",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "597d61d1ebc1abe38525e844f77d85d9c78e758afcb5bd1d36df6ef8dfb6cb11",
+    "slots": [
+      "layers.0.expert_gate",
+      "layers.1.expert_gate",
+      "layers.10.expert_gate",
+      "layers.11.expert_gate",
+      "layers.12.expert_gate",
+      "layers.13.expert_gate",
+      "layers.14.expert_gate",
+      "layers.15.expert_gate",
+      "layers.16.expert_gate",
+      "layers.17.expert_gate",
+      "layers.18.expert_gate",
+      "layers.19.expert_gate",
+      "layers.2.expert_gate",
+      "layers.20.expert_gate",
+      "layers.21.expert_gate",
+      "layers.22.expert_gate",
+      "layers.23.expert_gate",
+      "layers.3.expert_gate",
+      "layers.4.expert_gate",
+      "layers.5.expert_gate",
+      "layers.6.expert_gate",
+      "layers.7.expert_gate",
+      "layers.8.expert_gate",
+      "layers.9.expert_gate"
+    ],
+    "arms": {
+      "parent": {
+        "exact": true,
+        "mismatches": 0,
+        "ms": [
+          3.789876937866211,
+          3.8254220485687256,
+          3.8134799003601074,
+          3.8365628719329834,
+          3.8121180534362793,
+          3.8567609786987305,
+          3.8702659606933594,
+          3.8484649658203125,
+          3.8848938941955566
+        ],
+        "median_ms": 3.8365628719329834
+      },
+      "fixed64": {
+        "exact": true,
+        "mismatches": 0,
+        "ms": [
+          3.740182876586914,
+          3.6935338973999023,
+          3.754448890686035,
+          3.713892936706543,
+          3.7675530910491943,
+          3.741584062576294,
+          3.7532870769500732,
+          3.7049560546875,
+          3.7603800296783447
+        ],
+        "median_ms": 3.741584062576294
+      },
+      "fixed32": {
+        "exact": true,
+        "mismatches": 0,
+        "ms": [
+          4.199845790863037,
+          4.237596035003662,
+          4.209943771362305,
+          4.117410182952881,
+          4.229741096496582,
+          4.17736291885376,
+          4.195677757263184,
+          4.130956172943115,
+          4.195597171783447
+        ],
+        "median_ms": 4.195677757263184
+      },
+      "block64": {
+        "exact": true,
+        "mismatches": 0,
+        "ms": [
+          3.154884099960327,
+          3.204576015472412,
+          3.1542820930480957,
+          3.1384520530700684,
+          3.192634105682373,
+          3.223572015762329,
+          3.1895480155944824,
+          3.1743199825286865,
+          3.151597023010254
+        ],
+        "median_ms": 3.1743199825286865
+      },
+      "block32": {
+        "exact": true,
+        "mismatches": 0,
+        "ms": [
+          1.143226981163025,
+          1.1495579481124878,
+          1.152804970741272,
+          1.155689001083374,
+          1.1481549739837646,
+          1.1496789455413818,
+          1.14751398563385,
+          1.152683973312378,
+          1.1369340419769287
+        ],
+        "median_ms": 1.1495579481124878
+      }
+    }
+  },
+  "probe": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "73c0eb9cd6cc84ffbc30381366bce141510ad5c8",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "manifest": "597d61d1ebc1abe38525e844f77d85d9c78e758afcb5bd1d36df6ef8dfb6cb11",
+    "chunk": 4096,
+    "parity_steps": 24,
+    "parity": [
+      {
+        "case": "code-p512",
+        "arm": "parent",
+        "calls": {
+          "layers.0.expert_gate": 2,
+          "layers.1.expert_gate": 2,
+          "layers.2.expert_gate": 2,
+          "layers.3.expert_gate": 2,
+          "layers.4.expert_gate": 2,
+          "layers.5.expert_gate": 2,
+          "layers.6.expert_gate": 2,
+          "layers.7.expert_gate": 2,
+          "layers.8.expert_gate": 2,
+          "layers.9.expert_gate": 2,
+          "layers.10.expert_gate": 2,
+          "layers.11.expert_gate": 2,
+          "layers.12.expert_gate": 2,
+          "layers.13.expert_gate": 2,
+          "layers.14.expert_gate": 2,
+          "layers.15.expert_gate": 2,
+          "layers.16.expert_gate": 2,
+          "layers.17.expert_gate": 2,
+          "layers.18.expert_gate": 2,
+          "layers.19.expert_gate": 2,
+          "layers.20.expert_gate": 2,
+          "layers.21.expert_gate": 2,
+          "layers.22.expert_gate": 2,
+          "layers.23.expert_gate": 2
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true
+      },
+      {
+        "case": "code-p512",
+        "arm": "block32",
+        "calls": {
+          "layers.0.expert_gate": 2,
+          "layers.1.expert_gate": 2,
+          "layers.2.expert_gate": 2,
+          "layers.3.expert_gate": 2,
+          "layers.4.expert_gate": 2,
+          "layers.5.expert_gate": 2,
+          "layers.6.expert_gate": 2,
+          "layers.7.expert_gate": 2,
+          "layers.8.expert_gate": 2,
+          "layers.9.expert_gate": 2,
+          "layers.10.expert_gate": 2,
+          "layers.11.expert_gate": 2,
+          "layers.12.expert_gate": 2,
+          "layers.13.expert_gate": 2,
+          "layers.14.expert_gate": 2,
+          "layers.15.expert_gate": 2,
+          "layers.16.expert_gate": 2,
+          "layers.17.expert_gate": 2,
+          "layers.18.expert_gate": 2,
+          "layers.19.expert_gate": 2,
+          "layers.20.expert_gate": 2,
+          "layers.21.expert_gate": 2,
+          "layers.22.expert_gate": 2,
+          "layers.23.expert_gate": 2
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "parent",
+        "calls": {
+          "layers.0.expert_gate": 2,
+          "layers.1.expert_gate": 2,
+          "layers.2.expert_gate": 2,
+          "layers.3.expert_gate": 2,
+          "layers.4.expert_gate": 2,
+          "layers.5.expert_gate": 2,
+          "layers.6.expert_gate": 2,
+          "layers.7.expert_gate": 2,
+          "layers.8.expert_gate": 2,
+          "layers.9.expert_gate": 2,
+          "layers.10.expert_gate": 2,
+          "layers.11.expert_gate": 2,
+          "layers.12.expert_gate": 2,
+          "layers.13.expert_gate": 2,
+          "layers.14.expert_gate": 2,
+          "layers.15.expert_gate": 2,
+          "layers.16.expert_gate": 2,
+          "layers.17.expert_gate": 2,
+          "layers.18.expert_gate": 2,
+          "layers.19.expert_gate": 2,
+          "layers.20.expert_gate": 2,
+          "layers.21.expert_gate": 2,
+          "layers.22.expert_gate": 2,
+          "layers.23.expert_gate": 2
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "block32",
+        "calls": {
+          "layers.0.expert_gate": 2,
+          "layers.1.expert_gate": 2,
+          "layers.2.expert_gate": 2,
+          "layers.3.expert_gate": 2,
+          "layers.4.expert_gate": 2,
+          "layers.5.expert_gate": 2,
+          "layers.6.expert_gate": 2,
+          "layers.7.expert_gate": 2,
+          "layers.8.expert_gate": 2,
+          "layers.9.expert_gate": 2,
+          "layers.10.expert_gate": 2,
+          "layers.11.expert_gate": 2,
+          "layers.12.expert_gate": 2,
+          "layers.13.expert_gate": 2,
+          "layers.14.expert_gate": 2,
+          "layers.15.expert_gate": 2,
+          "layers.16.expert_gate": 2,
+          "layers.17.expert_gate": 2,
+          "layers.18.expert_gate": 2,
+          "layers.19.expert_gate": 2,
+          "layers.20.expert_gate": 2,
+          "layers.21.expert_gate": 2,
+          "layers.22.expert_gate": 2,
+          "layers.23.expert_gate": 2
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p1024",
+        "arm": "parent",
+        "calls": {
+          "layers.0.expert_gate": 2,
+          "layers.1.expert_gate": 2,
+          "layers.2.expert_gate": 2,
+          "layers.3.expert_gate": 2,
+          "layers.4.expert_gate": 2,
+          "layers.5.expert_gate": 2,
+          "layers.6.expert_gate": 2,
+          "layers.7.expert_gate": 2,
+          "layers.8.expert_gate": 2,
+          "layers.9.expert_gate": 2,
+          "layers.10.expert_gate": 2,
+          "layers.11.expert_gate": 2,
+          "layers.12.expert_gate": 2,
+          "layers.13.expert_gate": 2,
+          "layers.14.expert_gate": 2,
+          "layers.15.expert_gate": 2,
+          "layers.16.expert_gate": 2,
+          "layers.17.expert_gate": 2,
+          "layers.18.expert_gate": 2,
+          "layers.19.expert_gate": 2,
+          "layers.20.expert_gate": 2,
+          "layers.21.expert_gate": 2,
+          "layers.22.expert_gate": 2,
+          "layers.23.expert_gate": 2
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p1024",
+        "arm": "block32",
+        "calls": {
+          "layers.0.expert_gate": 2,
+          "layers.1.expert_gate": 2,
+          "layers.2.expert_gate": 2,
+          "layers.3.expert_gate": 2,
+          "layers.4.expert_gate": 2,
+          "layers.5.expert_gate": 2,
+          "layers.6.expert_gate": 2,
+          "layers.7.expert_gate": 2,
+          "layers.8.expert_gate": 2,
+          "layers.9.expert_gate": 2,
+          "layers.10.expert_gate": 2,
+          "layers.11.expert_gate": 2,
+          "layers.12.expert_gate": 2,
+          "layers.13.expert_gate": 2,
+          "layers.14.expert_gate": 2,
+          "layers.15.expert_gate": 2,
+          "layers.16.expert_gate": 2,
+          "layers.17.expert_gate": 2,
+          "layers.18.expert_gate": 2,
+          "layers.19.expert_gate": 2,
+          "layers.20.expert_gate": 2,
+          "layers.21.expert_gate": 2,
+          "layers.22.expert_gate": 2,
+          "layers.23.expert_gate": 2
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "calls": {
+          "layers.0.expert_gate": 2,
+          "layers.1.expert_gate": 2,
+          "layers.2.expert_gate": 2,
+          "layers.3.expert_gate": 2,
+          "layers.4.expert_gate": 2,
+          "layers.5.expert_gate": 2,
+          "layers.6.expert_gate": 2,
+          "layers.7.expert_gate": 2,
+          "layers.8.expert_gate": 2,
+          "layers.9.expert_gate": 2,
+          "layers.10.expert_gate": 2,
+          "layers.11.expert_gate": 2,
+          "layers.12.expert_gate": 2,
+          "layers.13.expert_gate": 2,
+          "layers.14.expert_gate": 2,
+          "layers.15.expert_gate": 2,
+          "layers.16.expert_gate": 2,
+          "layers.17.expert_gate": 2,
+          "layers.18.expert_gate": 2,
+          "layers.19.expert_gate": 2,
+          "layers.20.expert_gate": 2,
+          "layers.21.expert_gate": 2,
+          "layers.22.expert_gate": 2,
+          "layers.23.expert_gate": 2
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "block32",
+        "calls": {
+          "layers.0.expert_gate": 2,
+          "layers.1.expert_gate": 2,
+          "layers.2.expert_gate": 2,
+          "layers.3.expert_gate": 2,
+          "layers.4.expert_gate": 2,
+          "layers.5.expert_gate": 2,
+          "layers.6.expert_gate": 2,
+          "layers.7.expert_gate": 2,
+          "layers.8.expert_gate": 2,
+          "layers.9.expert_gate": 2,
+          "layers.10.expert_gate": 2,
+          "layers.11.expert_gate": 2,
+          "layers.12.expert_gate": 2,
+          "layers.13.expert_gate": 2,
+          "layers.14.expert_gate": 2,
+          "layers.15.expert_gate": 2,
+          "layers.16.expert_gate": 2,
+          "layers.17.expert_gate": 2,
+          "layers.18.expert_gate": 2,
+          "layers.19.expert_gate": 2,
+          "layers.20.expert_gate": 2,
+          "layers.21.expert_gate": 2,
+          "layers.22.expert_gate": 2,
+          "layers.23.expert_gate": 2
+        },
+        "logits_exact": true,
+        "state_exact": true,
+        "ids_exact": true
+      }
+    ],
+    "samples": [
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 1176.105655,
+        "prefill_tok_s": 435.33503799027307,
+        "decode_ms": 3953.224789,
+        "decode_tok_s": 32.37862930440104,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620513964931569,
+            2620515141037224
+          ],
+          "decode": [
+            2620515141042965,
+            2620519094267754
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1250824192,
+          "rss_anon_bytes": 528465920,
+          "rss_file_bytes": 684347392,
+          "host_mem_available_bytes": 101014085632,
+          "host_mem_free_bytes": 22098939904,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6148704,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "block32",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 1196.76145,
+        "prefill_tok_s": 427.82126713723943,
+        "decode_ms": 3613.534325,
+        "decode_tok_s": 35.42238387343947,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620519096311291,
+            2620520293072741
+          ],
+          "decode": [
+            2620520293078272,
+            2620523906612597
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1250824192,
+          "rss_anon_bytes": 528465920,
+          "rss_file_bytes": 684347392,
+          "host_mem_available_bytes": 101022400512,
+          "host_mem_free_bytes": 22106046464,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6148744,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "block32",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 1201.948381,
+        "prefill_tok_s": 425.97503195106015,
+        "decode_ms": 3569.810883,
+        "decode_tok_s": 35.85624118340725,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620523908809643,
+            2620525110758024
+          ],
+          "decode": [
+            2620525110762102,
+            2620528680572985
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1250824192,
+          "rss_anon_bytes": 528465920,
+          "rss_file_bytes": 684347392,
+          "host_mem_available_bytes": 100993200128,
+          "host_mem_free_bytes": 22076588032,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6148744,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 1193.014349,
+        "prefill_tok_s": 429.16499741110823,
+        "decode_ms": 3891.38396,
+        "decode_tok_s": 32.89318178718093,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620528682796159,
+            2620529875810508
+          ],
+          "decode": [
+            2620529875814164,
+            2620533767198124
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1250824192,
+          "rss_anon_bytes": 528465920,
+          "rss_file_bytes": 684347392,
+          "host_mem_available_bytes": 100962598912,
+          "host_mem_free_bytes": 22045937664,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6148744,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 1192.744974,
+        "prefill_tok_s": 429.2619220041249,
+        "decode_ms": 3885.304927,
+        "decode_tok_s": 32.944647178267665,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620533769626634,
+            2620534962371608
+          ],
+          "decode": [
+            2620534962375646,
+            2620538847680573
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1250824192,
+          "rss_anon_bytes": 528465920,
+          "rss_file_bytes": 684347392,
+          "host_mem_available_bytes": 100986814464,
+          "host_mem_free_bytes": 22070104064,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6148744,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "block32",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 1193.950309,
+        "prefill_tok_s": 428.82856693494097,
+        "decode_ms": 3555.273771,
+        "decode_tok_s": 36.00285329475405,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620538850296865,
+            2620540044247174
+          ],
+          "decode": [
+            2620540044267142,
+            2620543599540913
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1250824192,
+          "rss_anon_bytes": 528465920,
+          "rss_file_bytes": 684347392,
+          "host_mem_available_bytes": 101009977344,
+          "host_mem_free_bytes": 22093221888,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6148744,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "block32",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 1192.600857,
+        "prefill_tok_s": 429.31379513506425,
+        "decode_ms": 3560.672345,
+        "decode_tok_s": 35.9482669557454,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620543602100910,
+            2620544794701767
+          ],
+          "decode": [
+            2620544794705925,
+            2620548355378270
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1250824192,
+          "rss_anon_bytes": 528465920,
+          "rss_file_bytes": 684347392,
+          "host_mem_available_bytes": 100997079040,
+          "host_mem_free_bytes": 22080225280,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6148744,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 1198.079967,
+        "prefill_tok_s": 427.35043912139804,
+        "decode_ms": 3890.569694,
+        "decode_tok_s": 32.90006607448786,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620548358171084,
+            2620549556251051
+          ],
+          "decode": [
+            2620549556254297,
+            2620553446823991
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1250824192,
+          "rss_anon_bytes": 528465920,
+          "rss_file_bytes": 684347392,
+          "host_mem_available_bytes": 100987871232,
+          "host_mem_free_bytes": 22070145024,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6148744,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 9567.425132,
+        "prefill_tok_s": 428.11936790601897,
+        "decode_ms": 3949.907205,
+        "decode_tok_s": 32.40582458189673,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620553449972893,
+            2620563017398025
+          ],
+          "decode": [
+            2620563017402604,
+            2620566967309809
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1356865536,
+          "rss_anon_bytes": 536924160,
+          "rss_file_bytes": 781930496,
+          "host_mem_available_bytes": 100972232704,
+          "host_mem_free_bytes": 22054367232,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6150693,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "block32",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 9551.403778,
+        "prefill_tok_s": 428.8374876826404,
+        "decode_ms": 3640.024054,
+        "decode_tok_s": 35.164602788638604,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620566970671100,
+            2620576522074878
+          ],
+          "decode": [
+            2620576522079867,
+            2620580162103921
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1356996608,
+          "rss_anon_bytes": 537055232,
+          "rss_file_bytes": 781930496,
+          "host_mem_available_bytes": 101008064512,
+          "host_mem_free_bytes": 22090108928,
+          "host_swap_free_bytes": 85765976064,
+          "process_read_bytes": 0,
+          "minor_faults": 6150744,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "block32",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 9560.304676,
+        "prefill_tok_s": 428.43822857262256,
+        "decode_ms": 3652.87483,
+        "decode_tok_s": 35.040894078486666,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620580165695374,
+            2620589726000050
+          ],
+          "decode": [
+            2620589726010359,
+            2620593378885189
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1356996608,
+          "rss_anon_bytes": 537055232,
+          "rss_file_bytes": 781930496,
+          "host_mem_available_bytes": 100986028032,
+          "host_mem_free_bytes": 22067974144,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6150796,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 9548.68016,
+        "prefill_tok_s": 428.9598071530757,
+        "decode_ms": 3942.876273,
+        "decode_tok_s": 32.46361060744348,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620593382684202,
+            2620602931364362
+          ],
+          "decode": [
+            2620602931369111,
+            2620606874245384
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1357778944,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 781930496,
+          "host_mem_available_bytes": 100974071808,
+          "host_mem_free_bytes": 22055952384,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6150848,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 9559.399187,
+        "prefill_tok_s": 428.4788112594172,
+        "decode_ms": 3942.727328,
+        "decode_tok_s": 32.464836990117114,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620606878028126,
+            2620616437427313
+          ],
+          "decode": [
+            2620616437430920,
+            2620620380158248
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1357778944,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 781930496,
+          "host_mem_available_bytes": 100975755264,
+          "host_mem_free_bytes": 22057578496,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6150899,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "block32",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 9565.860964,
+        "prefill_tok_s": 428.18937212393297,
+        "decode_ms": 3640.025075,
+        "decode_tok_s": 35.16459292522868,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620620384014177,
+            2620629949875141
+          ],
+          "decode": [
+            2620629949880221,
+            2620633589905296
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1357778944,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 781930496,
+          "host_mem_available_bytes": 100942876672,
+          "host_mem_free_bytes": 22024577024,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6150950,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "block32",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 9558.95997,
+        "prefill_tok_s": 428.49849908933135,
+        "decode_ms": 3629.651052,
+        "decode_tok_s": 35.26509798496189,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620633593924953,
+            2620643152884923
+          ],
+          "decode": [
+            2620643152889021,
+            2620646782540073
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1357778944,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 781930496,
+          "host_mem_available_bytes": 100975656960,
+          "host_mem_free_bytes": 22057299968,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6151001,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 9556.664816,
+        "prefill_tok_s": 428.6014084267534,
+        "decode_ms": 3958.224672,
+        "decode_tok_s": 32.3377298174751,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620646786857089,
+            2620656343521905
+          ],
+          "decode": [
+            2620656343526244,
+            2620660301750916
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1357778944,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 781930496,
+          "host_mem_available_bytes": 100917145600,
+          "host_mem_free_bytes": 21998698496,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6151052,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 9564.07751,
+        "prefill_tok_s": 428.26921840787134,
+        "decode_ms": 3956.694931,
+        "decode_tok_s": 32.35023226004684,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2620660306013519,
+            2620669870091029
+          ],
+          "decode": [
+            2620669870095498,
+            2620673826790429
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1444483072,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 868634624,
+          "host_mem_available_bytes": 100957192192,
+          "host_mem_free_bytes": 22038638592,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6152320,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "block32",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 9557.465496,
+        "prefill_tok_s": 428.56550219451606,
+        "decode_ms": 3633.906472,
+        "decode_tok_s": 35.22380143414984,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2620673831274528,
+            2620683388740024
+          ],
+          "decode": [
+            2620683388743912,
+            2620687022650384
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1444483072,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 868634624,
+          "host_mem_available_bytes": 100980744192,
+          "host_mem_free_bytes": 22062030848,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6152371,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "block32",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 9556.332577,
+        "prefill_tok_s": 428.6163093421608,
+        "decode_ms": 3620.501145,
+        "decode_tok_s": 35.354221659830465,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2620687027183965,
+            2620696583516542
+          ],
+          "decode": [
+            2620696583520840,
+            2620700204021985
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1444483072,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 868634624,
+          "host_mem_available_bytes": 100975087616,
+          "host_mem_free_bytes": 22056321024,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6152422,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 9552.217452,
+        "prefill_tok_s": 428.80095858186286,
+        "decode_ms": 3950.72019,
+        "decode_tok_s": 32.39915606374543,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2620700208669410,
+            2620709760886862
+          ],
+          "decode": [
+            2620709760891550,
+            2620713711611740
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1444483072,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 868634624,
+          "host_mem_available_bytes": 100967841792,
+          "host_mem_free_bytes": 22048952320,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6152473,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 9560.710378,
+        "prefill_tok_s": 428.42004809864767,
+        "decode_ms": 3937.738696,
+        "decode_tok_s": 32.50596595706664,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2620713716528661,
+            2620723277239039
+          ],
+          "decode": [
+            2620723277243006,
+            2620727214981702
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1444483072,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 868634624,
+          "host_mem_available_bytes": 101005959168,
+          "host_mem_free_bytes": 22087000064,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6152524,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "block32",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 9555.382539,
+        "prefill_tok_s": 428.6589242536656,
+        "decode_ms": 3634.694337,
+        "decode_tok_s": 35.21616623907046,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2620727219928549,
+            2620736775311088
+          ],
+          "decode": [
+            2620736775314915,
+            2620740410009252
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1444483072,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 868634624,
+          "host_mem_available_bytes": 101000495104,
+          "host_mem_free_bytes": 22081417216,
+          "host_swap_free_bytes": 85765984256,
+          "process_read_bytes": 0,
+          "minor_faults": 6152575,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "block32",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 9562.501986,
+        "prefill_tok_s": 428.3397803207526,
+        "decode_ms": 3629.24399,
+        "decode_tok_s": 35.269053376595934,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2620740415047040,
+            2620749977549026
+          ],
+          "decode": [
+            2620749977553163,
+            2620753606797153
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1444483072,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 868634624,
+          "host_mem_available_bytes": 101005611008,
+          "host_mem_free_bytes": 22086533120,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 6152626,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 9555.387663,
+        "prefill_tok_s": 428.65869438875535,
+        "decode_ms": 3939.461423,
+        "decode_tok_s": 32.4917510938652,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2620753612093606,
+            2620763167481269
+          ],
+          "decode": [
+            2620763167484815,
+            2620767106946238
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1444483072,
+          "rss_anon_bytes": 537837568,
+          "rss_file_bytes": 868634624,
+          "host_mem_available_bytes": 101008822272,
+          "host_mem_free_bytes": 22089736192,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 6152677,
+          "major_faults": 0
+        }
+      }
+    ]
+  },
+  "runner": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "73c0eb9cd6cc84ffbc30381366bce141510ad5c8",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "profile": "strict",
+    "command": [
+      "/tmp/qwen4-opt/q4_gate_decode_public.py"
+    ],
+    "chunk": 4096,
+    "manifest": "ade72cb62622fd5df0b5b59c69898b6a9fe91295460052e4a09873d773c33035",
+    "rows": [
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 1249.275725,
+        "prefill_tok_s": 409.83746802572347,
+        "decode_ms": 3885.717054,
+        "decode_tok_s": 32.94115300243886,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620937368225800,
+            2620938617501525
+          ],
+          "decode": [
+            2620938617504480,
+            2620942503221534
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 861114368,
+          "rss_anon_bytes": 448204800,
+          "rss_file_bytes": 375332864,
+          "host_mem_available_bytes": 101311766528,
+          "host_mem_free_bytes": 22348509184,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5994931,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 1155.239662,
+        "prefill_tok_s": 443.1980798803288,
+        "decode_ms": 3527.440839,
+        "decode_tok_s": 36.286930339074644,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620942503864722,
+            2620943659104384
+          ],
+          "decode": [
+            2620943659107169,
+            2620947186548008
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 865308672,
+          "rss_anon_bytes": 452399104,
+          "rss_file_bytes": 375332864,
+          "host_mem_available_bytes": 101317877760,
+          "host_mem_free_bytes": 22354579456,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5995484,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 1167.912058,
+        "prefill_tok_s": 438.3891719354096,
+        "decode_ms": 3562.727259,
+        "decode_tok_s": 35.92753267223928,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620947187480378,
+            2620948355392436
+          ],
+          "decode": [
+            2620948355396313,
+            2620951918123572
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 869502976,
+          "rss_anon_bytes": 456593408,
+          "rss_file_bytes": 375332864,
+          "host_mem_available_bytes": 101306527744,
+          "host_mem_free_bytes": 22343163904,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5995997,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 1228.579902,
+        "prefill_tok_s": 416.7413117913759,
+        "decode_ms": 3892.880275,
+        "decode_tok_s": 32.880538562157554,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620951920305068,
+            2620953148884970
+          ],
+          "decode": [
+            2620953148889068,
+            2620957041769343
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 869502976,
+          "rss_anon_bytes": 456593408,
+          "rss_file_bytes": 375332864,
+          "host_mem_available_bytes": 101316820992,
+          "host_mem_free_bytes": 22353379328,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5995997,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 1198.438787,
+        "prefill_tok_s": 427.22248775147494,
+        "decode_ms": 3891.158551,
+        "decode_tok_s": 32.89508724004703,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620957043872992,
+            2620958242311779
+          ],
+          "decode": [
+            2620958242316267,
+            2620962133474818
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 869507072,
+          "rss_anon_bytes": 456597504,
+          "rss_file_bytes": 375332864,
+          "host_mem_available_bytes": 101341171712,
+          "host_mem_free_bytes": 22377734144,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5995998,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 1198.002264,
+        "prefill_tok_s": 427.3781572753355,
+        "decode_ms": 3565.241506,
+        "decode_tok_s": 35.90219618631356,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620962135732356,
+            2620963333734620
+          ],
+          "decode": [
+            2620963333738527,
+            2620966898980033
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 869507072,
+          "rss_anon_bytes": 456597504,
+          "rss_file_bytes": 375332864,
+          "host_mem_available_bytes": 101347848192,
+          "host_mem_free_bytes": 22384402432,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5995998,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 1196.495501,
+        "prefill_tok_s": 427.9163603808653,
+        "decode_ms": 3573.868601,
+        "decode_tok_s": 35.81553053298727,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620966901234265,
+            2620968097729766
+          ],
+          "decode": [
+            2620968097749413,
+            2620971671618014
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 869507072,
+          "rss_anon_bytes": 456597504,
+          "rss_file_bytes": 375332864,
+          "host_mem_available_bytes": 101333204992,
+          "host_mem_free_bytes": 22369677312,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5995998,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "code-p512",
+        "category": "code",
+        "prompt_tokens": 512,
+        "prompt_token_ids_sha256": "4ea99919370c0cc80a798432e0985f19d71beeecf9b6d486cb68eb16c58159b7",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 1200.750956,
+        "prefill_tok_s": 426.3998270762151,
+        "decode_ms": 3890.972146,
+        "decode_tok_s": 32.896663146660316,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "66efc3e63e4c5eba2075c354cc2b60edcd67caeab07b3cc2b2bcf6cccb73262a",
+        "phase_windows_ns": {
+          "prefill": [
+            2620971674067222,
+            2620972874818178
+          ],
+          "decode": [
+            2620972874838557,
+            2620976765810703
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 869507072,
+          "rss_anon_bytes": 456597504,
+          "rss_file_bytes": 375332864,
+          "host_mem_available_bytes": 101331349504,
+          "host_mem_free_bytes": 22367805440,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5995998,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 9613.753069,
+        "prefill_tok_s": 426.0562935829655,
+        "decode_ms": 3955.539483,
+        "decode_tok_s": 32.35968204845751,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620976768680300,
+            2620986382433369
+          ],
+          "decode": [
+            2620986382437356,
+            2620990337976839
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1067069440,
+          "rss_anon_bytes": 469741568,
+          "rss_file_bytes": 559751168,
+          "host_mem_available_bytes": 101092880384,
+          "host_mem_free_bytes": 22129258496,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5999405,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 9567.559237,
+        "prefill_tok_s": 428.1133671124612,
+        "decode_ms": 3665.541083,
+        "decode_tok_s": 34.91981050045702,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2620990340928369,
+            2620999908487606
+          ],
+          "decode": [
+            2620999908491584,
+            2621003574032667
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1067069440,
+          "rss_anon_bytes": 469741568,
+          "rss_file_bytes": 559751168,
+          "host_mem_available_bytes": 101093937152,
+          "host_mem_free_bytes": 22130212864,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5999456,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 9560.819504,
+        "prefill_tok_s": 428.4151581657137,
+        "decode_ms": 3640.006492,
+        "decode_tok_s": 35.16477244788386,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2621003577188781,
+            2621013138008285
+          ],
+          "decode": [
+            2621013138012192,
+            2621016778018684
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1067069440,
+          "rss_anon_bytes": 469741568,
+          "rss_file_bytes": 559751168,
+          "host_mem_available_bytes": 101081427968,
+          "host_mem_free_bytes": 22117588992,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5999507,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 9547.887467,
+        "prefill_tok_s": 428.995420626484,
+        "decode_ms": 3950.129478,
+        "decode_tok_s": 32.404001112593406,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2621016781390905,
+            2621026329278372
+          ],
+          "decode": [
+            2621026329283372,
+            2621030279412850
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1067134976,
+          "rss_anon_bytes": 469807104,
+          "rss_file_bytes": 559751168,
+          "host_mem_available_bytes": 100993323008,
+          "host_mem_free_bytes": 22029385728,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5999565,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 9554.745802,
+        "prefill_tok_s": 428.6874904764735,
+        "decode_ms": 3944.711299,
+        "decode_tok_s": 32.44850897769084,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2621030282764612,
+            2621039837510414
+          ],
+          "decode": [
+            2621039837514572,
+            2621043782225871
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1067270144,
+          "rss_anon_bytes": 469942272,
+          "rss_file_bytes": 559751168,
+          "host_mem_available_bytes": 100784582656,
+          "host_mem_free_bytes": 21820641280,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5999616,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 9565.87658,
+        "prefill_tok_s": 428.1886731179214,
+        "decode_ms": 3626.760669,
+        "decode_tok_s": 35.29320285567484,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2621043785787186,
+            2621053351663766
+          ],
+          "decode": [
+            2621053351668064,
+            2621056978428733
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1067270144,
+          "rss_anon_bytes": 469942272,
+          "rss_file_bytes": 559751168,
+          "host_mem_available_bytes": 101085118464,
+          "host_mem_free_bytes": 22121123840,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5999669,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 9559.714918,
+        "prefill_tok_s": 428.4646597868349,
+        "decode_ms": 3650.830869,
+        "decode_tok_s": 35.06051213899715,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2621056982107319,
+            2621066541822237
+          ],
+          "decode": [
+            2621066541827457,
+            2621070192658326
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1067274240,
+          "rss_anon_bytes": 469946368,
+          "rss_file_bytes": 559751168,
+          "host_mem_available_bytes": 101099823104,
+          "host_mem_free_bytes": 22135689216,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5999721,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 9553.868441,
+        "prefill_tok_s": 428.7268581616844,
+        "decode_ms": 3937.370539,
+        "decode_tok_s": 32.50900537100809,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2621070196391123,
+            2621079750259564
+          ],
+          "decode": [
+            2621079750263030,
+            2621083687633569
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1067274240,
+          "rss_anon_bytes": 469946368,
+          "rss_file_bytes": 559751168,
+          "host_mem_available_bytes": 101086973952,
+          "host_mem_free_bytes": 22122766336,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 5999772,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 0,
+        "warmup": true,
+        "prefill_ms": 9559.254378,
+        "prefill_tok_s": 428.48530209915504,
+        "decode_ms": 3941.991939,
+        "decode_tok_s": 32.47089339113943,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2621083691528060,
+            2621093250782438
+          ],
+          "decode": [
+            2621093250786025,
+            2621097192777964
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1279938560,
+          "rss_anon_bytes": 469946368,
+          "rss_file_bytes": 772415488,
+          "host_mem_available_bytes": 101091844096,
+          "host_mem_free_bytes": 22127554560,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 6002962,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "default",
+        "repetition": 1,
+        "warmup": true,
+        "prefill_ms": 9572.934607,
+        "prefill_tok_s": 427.8729739786261,
+        "decode_ms": 3632.867379,
+        "decode_tok_s": 35.233876342393174,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2621097196964072,
+            2621106769898679
+          ],
+          "decode": [
+            2621106769902326,
+            2621110402769705
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1279938560,
+          "rss_anon_bytes": 469946368,
+          "rss_file_bytes": 772415488,
+          "host_mem_available_bytes": 101014601728,
+          "host_mem_free_bytes": 22050193408,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 6003013,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "default",
+        "repetition": 2,
+        "warmup": false,
+        "prefill_ms": 9556.545094,
+        "prefill_tok_s": 428.60677783769796,
+        "decode_ms": 3626.032216,
+        "decode_tok_s": 35.30029309590668,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2621110407222393,
+            2621119963767487
+          ],
+          "decode": [
+            2621119963773408,
+            2621123589805624
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1279938560,
+          "rss_anon_bytes": 469946368,
+          "rss_file_bytes": 772415488,
+          "host_mem_available_bytes": 101094182912,
+          "host_mem_free_bytes": 22129623040,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 6003064,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 3,
+        "warmup": false,
+        "prefill_ms": 9563.606552,
+        "prefill_tok_s": 428.2903084447174,
+        "decode_ms": 3947.476593,
+        "decode_tok_s": 32.42577808491137,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2621123594186097,
+            2621133157792649
+          ],
+          "decode": [
+            2621133157797017,
+            2621137105273610
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1279938560,
+          "rss_anon_bytes": 469946368,
+          "rss_file_bytes": 772415488,
+          "host_mem_available_bytes": 101081812992,
+          "host_mem_free_bytes": 22117048320,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 6003115,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 4,
+        "warmup": false,
+        "prefill_ms": 9567.875068,
+        "prefill_tok_s": 428.09923529407024,
+        "decode_ms": 3937.550457,
+        "decode_tok_s": 32.50751994109621,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2621137109754923,
+            2621146677629991
+          ],
+          "decode": [
+            2621146677634479,
+            2621150615184936
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1279938560,
+          "rss_anon_bytes": 469946368,
+          "rss_file_bytes": 772415488,
+          "host_mem_available_bytes": 101061730304,
+          "host_mem_free_bytes": 22096830464,
+          "host_swap_free_bytes": 85765988352,
+          "process_read_bytes": 0,
+          "minor_faults": 6003166,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "default",
+        "repetition": 5,
+        "warmup": false,
+        "prefill_ms": 9557.352191,
+        "prefill_tok_s": 428.5705829546739,
+        "decode_ms": 3622.245495,
+        "decode_tok_s": 35.33719627139739,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2621150619840295,
+            2621160177192486
+          ],
+          "decode": [
+            2621160177197084,
+            2621163799442579
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1280720896,
+          "rss_anon_bytes": 470728704,
+          "rss_file_bytes": 772415488,
+          "host_mem_available_bytes": 101084327936,
+          "host_mem_free_bytes": 22136168448,
+          "host_swap_free_bytes": 85766148096,
+          "process_read_bytes": 0,
+          "minor_faults": 6003217,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "default",
+        "repetition": 6,
+        "warmup": false,
+        "prefill_ms": 9566.195949,
+        "prefill_tok_s": 428.17437796976907,
+        "decode_ms": 3625.110313,
+        "decode_tok_s": 35.30927032509314,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2621163804094301,
+            2621173370290250
+          ],
+          "decode": [
+            2621173370293817,
+            2621176995404130
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1280720896,
+          "rss_anon_bytes": 470728704,
+          "rss_file_bytes": 772415488,
+          "host_mem_available_bytes": 101042675712,
+          "host_mem_free_bytes": 22094381056,
+          "host_swap_free_bytes": 85766148096,
+          "process_read_bytes": 0,
+          "minor_faults": 6003268,
+          "major_faults": 0
+        }
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "arm": "parent",
+        "repetition": 7,
+        "warmup": false,
+        "prefill_ms": 9566.568938,
+        "prefill_tok_s": 428.1576839665063,
+        "decode_ms": 3945.622446,
+        "decode_tok_s": 32.4410157717356,
+        "decode_transitions": 128,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2621177000223036,
+            2621186566791974
+          ],
+          "decode": [
+            2621186566795991,
+            2621190512418437
+          ]
+        },
+        "memory_after": {
+          "rss_bytes": 1280720896,
+          "rss_anon_bytes": 470728704,
+          "rss_file_bytes": 772415488,
+          "host_mem_available_bytes": 101046657024,
+          "host_mem_free_bytes": 22098239488,
+          "host_swap_free_bytes": 85766148096,
+          "process_read_bytes": 0,
+          "minor_faults": 6003319,
+          "major_faults": 0
+        }
+      }
+    ]
+  },
+  "runner_summary": {
+    "code-p512": {
+      "parent": {
+        "prefill_ms": 1200.750956,
+        "prefill_tok_s": 426.3998270762151,
+        "decode_tok_s": 32.89508724004703
+      },
+      "default": {
+        "prefill_ms": 1196.495501,
+        "prefill_tok_s": 427.9163603808653,
+        "decode_tok_s": 35.90219618631356
+      }
+    },
+    "general_en-p4096": {
+      "parent": {
+        "prefill_ms": 9553.868441,
+        "prefill_tok_s": 428.7268581616844,
+        "decode_tok_s": 32.44850897769084
+      },
+      "default": {
+        "prefill_ms": 9560.819504,
+        "prefill_tok_s": 428.4151581657137,
+        "decode_tok_s": 35.16477244788386
+      }
+    },
+    "mixed_ja_en-p4096": {
+      "parent": {
+        "prefill_ms": 9566.568938,
+        "prefill_tok_s": 428.1576839665063,
+        "decode_tok_s": 32.4410157717356
+      },
+      "default": {
+        "prefill_ms": 9557.352191,
+        "prefill_tok_s": 428.5705829546739,
+        "decode_tok_s": 35.30927032509314
+      }
+    }
+  },
+  "public": [
+    {
+      "case": "general_en-p4096",
+      "variant": "selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out",
+      "distinct_pairs": 24,
+      "calls": 48,
+      "output_sha256": "eafee79de1093a8196bb9e4c882e9a88cbc496e7c4aa4f94690efa59371d2920",
+      "manifest": "ade72cb62622fd5df0b5b59c69898b6a9fe91295460052e4a09873d773c33035"
+    }
+  ],
+  "trace": {
+    "sample": {
+      "case_id": "general_en-p4096",
+      "category": "general_en",
+      "prompt_tokens": 4096,
+      "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+      "arm": "default",
+      "repetition": 0,
+      "warmup": false,
+      "prefill_ms": 9698.673804,
+      "prefill_tok_s": 422.32578214051256,
+      "decode_ms": 4103.235157,
+      "decode_tok_s": 31.19489746563409,
+      "decode_transitions": 128,
+      "output_token_count": 129,
+      "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+      "phase_windows_ns": {
+        "prefill": [
+          2621206742026109,
+          2621216440699913
+        ],
+        "decode": [
+          2621216440705864,
+          2621220543941021
+        ]
+      },
+      "memory_after": {
+        "rss_bytes": 845258752,
+        "rss_anon_bytes": 488693760,
+        "rss_file_bytes": 318988288,
+        "host_mem_available_bytes": 100987396096,
+        "host_mem_free_bytes": 22011330560,
+        "host_swap_free_bytes": 85766148096,
+        "process_read_bytes": 0,
+        "minor_faults": 6007984,
+        "major_faults": 0
+      }
+    },
+    "kernels": {
+      "(anonymous namespace)::q4_k_selected_dual_silu_logical128_k2048_t32_kernel(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*)": {
+        "launches": 3096,
+        "device_ms": 145.988581
+      }
+    },
+    "prefill_kernel_total_ms": 9593.050048,
+    "prefill_top_kernels_ms": {
+      "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, true>": 1271.13716,
+      "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, false>": 967.431861,
+      "q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<true, true, 4, true, 256>": 965.723208,
+      "qsa_sparse_attention_h256_wave_rows_f32_kernel<true, 1>": 812.651791,
+      "gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, 3, 16, false>": 687.459803,
+      "qwen4_exp_gdn_prefill_f32_kernel<true, true, true>": 666.188334,
+      "gguf_k_selected_grouped_k512_reuse_kernel<6, 8, false, 4, true>": 663.280219,
+      "gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short>": 537.86377,
+      "dense_gemv_f32_bf16w_f32_out_kernel": 498.128613,
+      "gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true>": 477.190357,
+      "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 4096, 2048, 2, false>": 471.128233,
+      "gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel<true>": 341.093453,
+      "qwen35_paged_full_attn_decode_context_tensor_batch_kernel<true, 2, false, int, 4>": 307.199352,
+      "qwen35_router_logits_f32_token_tile_dense_exact_kernel<4>": 168.011087,
+      "gguf_q4_k_selected_dual_sparse_exact_repair_bf16_kernel": 131.935805
+    },
+    "decode_kernel_total_ms": 3284.818963,
+    "decode_top_kernels_ms_per_step": {
+      "gguf_k_pack8_prefill_out_kernel<float, float, 8>": 7.731286828125,
+      "gguf_k_selected_prefill_out_kernel<unsigned short, unsigned short, 5, true>": 3.09804778125,
+      "gguf_k_pack8_prefill_out_kernel<float, float, 6>": 2.0481044375,
+      "gguf_k_selected_pack8_prefill_out_kernel<unsigned short, unsigned short, 5>": 1.7896479921875,
+      "qwen4_exp_gdn_decode_f32_kernel": 1.6176452890625,
+      "qwen4_exp_gr_down_pack8_decode_kernel": 1.554008546875,
+      "gguf_k_selected_pack8_prefill_out_kernel<unsigned short, unsigned short, 6>": 1.22323240625,
+      "qwen4_exp_gr_up_mean_pack8_decode_kernel": 1.1779477109375,
+      "q4_k_selected_dual_silu_logical128_k2048_t32_kernel": 1.1405357890625,
+      "qsa_sparse_attention_paged_bf16_ordered_values_v2_f32_kernel": 1.1310152421875,
+      "dense_gemv_out_kernel<float, float, false>": 0.6866297578125,
+      "grouped_rmsnorm_bf16_f32_kernel": 0.3917228515625,
+      "dense_gemv_f32_bf16w_f32_out_kernel": 0.3456696875,
+      "qsa_topk_expand_f32_i64_kernel": 0.2948658359375,
+      "qwen35_router_select_cast_bf16_kernel": 0.2496519375
+    }
+  },
+  "notes": [
+    "One concurrent greedy request, BF16 KV, 4096 prefill chunk, 128 decode transitions (129 output IDs including prefill root).",
+    "The strict runner uses the compact serving capture options. Warmup is one alternating pair per case; three measured repetitions per arm.",
+    "Only the registered gate/up decode projection differs between runner A/B arms. The public smoke compares greedy output and scope, not API throughput.",
+    "The cold profiler run includes one extra eager reference pass for each MoE graph capture. Its dispatch count and device duration include that pass; the throughput medians are unprofiled and graph-warm.",
+    "The measured registered code is the working-tree patch over the recorded source commit. No claim about performance on gfx1100."
+  ]
+}

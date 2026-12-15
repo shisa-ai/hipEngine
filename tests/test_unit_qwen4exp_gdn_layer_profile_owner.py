@@ -15,8 +15,8 @@ ENV = 'HIPENGINE_QWEN4_EXP_GDN_COLWARPS_LAYERS'
 @pytest.mark.parametrize('profile,quant,layers', [
     (ExecutionProfile.PRODUCTION, 'gguf_ud_q4_k_xl', ','.join(map(str, range(48)))),
     (ExecutionProfile.STRICT, 'gguf_ud_q4_k_xl', ''),
-    (ExecutionProfile.BATCH_INVARIANT, 'gguf_ud_q4_k_xl', ''),
-    (ExecutionProfile.PRODUCTION, 'gguf_q4_k_m', ''),
+    (ExecutionProfile.PRODUCTION, 'gguf_q4_k_m', ','.join(map(str, range(27, 48)))),
+    (ExecutionProfile.FAST, 'gguf_qwen4_35b_a3b_ud_q4_k_xl', ','.join(map(str, range(48)))),
 ])
 def test_every_bind_publishes_its_scope_without_process_write(monkeypatch, profile, quant, layers):
     monkeypatch.setenv(ENV, '999')

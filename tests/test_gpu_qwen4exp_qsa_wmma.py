@@ -32,8 +32,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
     qwen4_exp_qsa_wmma_selection_mask,
 )
 
-HEADS, KV_HEADS, DIM, RATIO = 24, 2, 256, 4
-Q_WIDTH = HEADS * DIM
+KV_HEADS, DIM, RATIO = 2, 256, 4
 KV_WIDTH = KV_HEADS * DIM
 BLOCK_SIZE = 16
 
@@ -73,19 +72,20 @@ def _paged(linear: np.ndarray, table: np.ndarray) -> np.ndarray:
 def _reference(q, k, v, start, visible):
     """visible(row_position) -> boolean mask over key positions."""
 
-    out = np.zeros((q.shape[0], HEADS, DIM), dtype=np.float64)
-    q64 = q.reshape(q.shape[0], HEADS, DIM).astype(np.float64) / 16.0
+    heads = q.shape[1] // DIM
+    out = np.zeros((q.shape[0], heads, DIM), dtype=np.float64)
+    q64 = q.reshape(q.shape[0], heads, DIM).astype(np.float64) / 16.0
     k64 = k.reshape(-1, KV_HEADS, DIM).astype(np.float64)
     v64 = v.reshape(-1, KV_HEADS, DIM).astype(np.float64)
     for row in range(q.shape[0]):
         keys = np.flatnonzero(visible(start + row))
-        for head in range(HEADS):
-            kv_head = head // (HEADS // KV_HEADS)
+        for head in range(heads):
+            kv_head = head // (heads // KV_HEADS)
             scores = k64[keys, kv_head] @ q64[row, head]
             weights = np.exp(scores - scores.max())
             weights /= weights.sum()
             out[row, head] = weights @ v64[keys, kv_head]
-    return out.reshape(q.shape[0], Q_WIDTH)
+    return out.reshape(q.shape)
 
 
 def _run(q, k_bits, v_bits, start, rows, selection=None):
@@ -106,7 +106,7 @@ def _run(q, k_bits, v_bits, start, rows, selection=None):
         : paged_len * BLOCK_SIZE
     ]
     sentinel = np.float32(-321.0)
-    out_host = np.full((rows + 1, Q_WIDTH), sentinel, dtype=np.float32)
+    out_host = np.full((rows + 1, q.shape[1]), sentinel, dtype=np.float32)
     buffers = []
 
     def upload(arr):
@@ -151,6 +151,7 @@ def _run(q, k_bits, v_bits, start, rows, selection=None):
         qwen4_exp_qsa_wmma_attention_f32(
             q_dev.ptr, k16.ptr, v16.ptr, out_dev.ptr,
             rows=rows, start_position=start, mask_ptr=mask_ptr, mask_words=words,
+            query_heads=q.shape[1] // DIM,
             library=library, runtime=runtime,
         )
         runtime.device_synchronize()
@@ -164,10 +165,10 @@ def _run(q, k_bits, v_bits, start, rows, selection=None):
     return out_host[:rows], k16_host
 
 
-def _inputs(start, rows, seed):
+def _inputs(start, rows, seed, heads):
     rng = np.random.default_rng(seed)
     context = start + rows
-    q = (rng.standard_normal((rows, Q_WIDTH)) * 1.5).astype(np.float32)
+    q = (rng.standard_normal((rows, heads * DIM)) * 1.5).astype(np.float32)
     k_bits = _to_bf16(rng.standard_normal((context, KV_WIDTH)).astype(np.float32))
     v_bits = _to_bf16(rng.standard_normal((context, KV_WIDTH)).astype(np.float32))
     return q, k_bits, v_bits
@@ -181,8 +182,9 @@ def _check(actual, reference):
 
 
 @pytest.mark.parametrize("start,rows", [(0, 50), (30, 20), (0, 16), (7, 1)])
-def test_dense_window_matches_reference(start, rows) -> None:
-    q, k_bits, v_bits = _inputs(start, rows, seed=start * 31 + rows)
+@pytest.mark.parametrize('heads', [16, 24])
+def test_dense_window_matches_reference(start, rows, heads) -> None:
+    q, k_bits, v_bits = _inputs(start, rows, seed=start * 31 + rows, heads=heads)
     actual, k16 = _run(q, k_bits, v_bits, start, rows)
     k, v = _from_bf16(k_bits), _from_bf16(v_bits)
     # The gather is exact: every BF16 value here is representable in F16.
@@ -195,8 +197,9 @@ def test_dense_window_matches_reference(start, rows) -> None:
 
 
 @pytest.mark.parametrize("start,rows,keep", [(100, 37, 0.3), (64, 8, 0.6), (257, 5, 0.1)])
-def test_sparse_window_matches_reference(start, rows, keep) -> None:
-    q, k_bits, v_bits = _inputs(start, rows, seed=start + rows)
+@pytest.mark.parametrize('heads', [16, 24])
+def test_sparse_window_matches_reference(start, rows, keep, heads) -> None:
+    q, k_bits, v_bits = _inputs(start, rows, seed=start + rows, heads=heads)
     context = start + rows
     rng = np.random.default_rng(context)
     stride = context + 8

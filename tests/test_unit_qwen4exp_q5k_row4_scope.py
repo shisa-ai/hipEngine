@@ -34,6 +34,88 @@ def test_missing_either_registration_keeps_the_parent(monkeypatch):
         weights, rows=131, backend="fake", published=True)
 
 
+@pytest.mark.parametrize("overrides,expected", [
+    ({}, "gguf_q5_k"),
+    ({"quant": "gguf_q6_k"}, "gguf_q6_k"),
+    ({"quant": "gguf_q8_0"}, None),
+    ({"rows": 63}, None),
+    ({"in_features": 640}, None),
+    ({"map_ready": False}, None),
+    ({"published": False}, None),
+])
+def test_grouped_k_down_needs_a_current_map_and_supported_shape(monkeypatch, overrides, expected):
+    monkeypatch.setattr(module, "is_registered", lambda key: True)
+    args = dict(backend="fake", quant="gguf_q5_k", rows=64, in_features=512,
+                out_features=2560, experts=512, map_ready=True, published=True)
+    args.update(overrides)
+    key = module._qwen4_exp_k_grouped_down_key(**args)
+    assert (None if key is None else key.quant) == expected
+    if key is not None:
+        assert key.variant == "selected_grouped_row4_gemv_bf16_bf16_out"
+        monkeypatch.setattr(module, "is_registered", lambda key: False)
+        assert module._qwen4_exp_k_grouped_down_key(**args) is None
+
+
+@pytest.mark.parametrize("shape,expected", [
+    ({}, "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"),
+    ({"in_features": 768}, "selected_grouped_row4_gemv_bf16_bf16_out"),
+    ({"out_features": 2560}, "selected_grouped_row4_gemv_bf16_bf16_out"),
+    ({"experts": 512}, "selected_grouped_row4_gemv_bf16_bf16_out"),
+    ({"rows": 63}, None),
+])
+def test_k512_down_reuse_checks_geometry_and_falls_back(monkeypatch, shape, expected):
+    monkeypatch.setattr(module, "is_registered", lambda key: "col8" not in key.variant)
+    args = dict(backend="fake", quant="gguf_q6_k", rows=259, in_features=512,
+                out_features=2048, experts=256, map_ready=True, published=True)
+    key = module._qwen4_exp_k_grouped_down_key(**(args | shape))
+    assert (key.variant if key else None) == expected
+    monkeypatch.setattr(module, "is_registered", lambda key: "dpp" not in key.variant)
+    assert module._qwen4_exp_k_grouped_down_key(**args).variant == (
+        "selected_grouped_k512_col4_gemv_bf16_bf16_out"
+    )
+    monkeypatch.setattr(module, "is_registered", lambda key: not any(tile in key.variant for tile in ("col4", "col8")))
+    assert module._qwen4_exp_k_grouped_down_key(**args).variant == (
+        "selected_grouped_k512_reuse_gemv_bf16_bf16_out"
+    )
+    monkeypatch.setattr(module, "is_registered", lambda key: "k512" not in key.variant)
+    assert module._qwen4_exp_k_grouped_down_key(**args).variant == (
+        "selected_grouped_row4_gemv_bf16_bf16_out"
+    )
+
+
+def test_grouped_down_prefers_registered_col8_and_keeps_col4_fallback(monkeypatch):
+    col8 = "selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out"
+    col4 = "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"
+    coalesced = "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+    keys = {("gguf_q6_k", coalesced), ("gguf_q6_k", col8), ("gguf_q6_k", col4), ("gguf_q5_k", col4)}
+    monkeypatch.setattr(module, "is_registered", lambda key: (key.quant, key.variant) in keys)
+    args = dict(backend="fake", rows=777, in_features=512, out_features=2048,
+                experts=256, map_ready=True, published=True)
+    assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q6_k", **args).variant == coalesced
+    keys.remove(("gguf_q6_k", coalesced))
+    assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q6_k", **args).variant == col8
+    assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q5_k", **args).variant == col4
+    keys.remove(("gguf_q6_k", col8))
+    assert module._qwen4_exp_k_grouped_down_key(quant="gguf_q6_k", **args).variant == col4
+
+
+@pytest.mark.parametrize("rows,sorted_rows,want_pingpong", [
+    (777, True, False), (1023, True, False), (1024, True, True),
+    (1025, True, True), (4096, True, True), (4096, False, False),
+])
+def test_q5k_pingpong_requires_sorted_bulk_rows(monkeypatch, rows, sorted_rows, want_pingpong):
+    parent = "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"
+    pingpong = "selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out"
+    available = {parent, pingpong}
+    monkeypatch.setattr(module, "is_registered", lambda key: key.variant in available)
+    args = dict(backend="fake", quant="gguf_q5_k", rows=rows, in_features=512,
+                out_features=2048, experts=256, map_ready=True, published=True,
+                sorted_top_k=8 if sorted_rows else None)
+    assert module._qwen4_exp_k_grouped_down_key(**args).variant == (pingpong if want_pingpong else parent)
+    available.remove(pingpong)
+    assert module._qwen4_exp_k_grouped_down_key(**args).variant == parent
+
+
 def test_nested_scopes_restore_each_owner_after_failure():
     owner = SimpleNamespace(q5k_row4_prefill=True)
     neighbor = SimpleNamespace(q5k_row4_prefill=False)

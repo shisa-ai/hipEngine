@@ -1,0 +1,260 @@
+{
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "hardware": "Radeon 8060S (gfx1151)",
+  "source": {
+    "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+    "head": "f79a8b9eef99a56494bb44fb7e3ba15be705028a",
+    "tracked_clean": true
+  },
+  "host": {
+    "hostname": "gfx1151",
+    "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+    "kernel": "7.3.1-1-cachyos",
+    "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+    "cpu_governors": {
+      "powersave": 32
+    },
+    "gpu_clock_policies": {
+      "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+    },
+    "rocm_platform": "10.0.0",
+    "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+  },
+  "manifest": "6fd8329456241f3d02e0bc2b36d0ad9611cc88cc07f2dd7b25ed9a8c6daac4ab",
+  "probe_sha256": "19203887f8fa57e003a47544cc964f49387dd7caa43a84d8d7e8ddb8ee382b74",
+  "parent": "gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out",
+  "shape": [
+    4096,
+    2048
+  ],
+  "samples": [
+    {
+      "rows": 512,
+      "slots": [
+        "layers.0.ssm_out",
+        "layers.26.ssm_out",
+        "layers.9.ssm_out",
+        "layers.11.attn_output",
+        "layers.3.attn_output",
+        "layers.7.attn_output"
+      ],
+      "roles": {
+        "ssm_out": 30,
+        "attn_output": 10
+      },
+      "exact": true,
+      "times_ms": {
+        "parent": [
+          1.480271816253662,
+          1.574381987253825,
+          1.5721707344055176,
+          1.5384807586669922,
+          1.5750160217285156,
+          1.5595200856526692,
+          1.5275135040283203,
+          1.6205415725708008,
+          1.5213619867960613
+        ],
+        "stage2": [
+          2.1525939305623374,
+          2.0822752316792807,
+          2.1450791358947754,
+          2.140290101369222,
+          2.086996873219808,
+          2.1319680213928223,
+          2.085928122202555,
+          2.0783139864603677,
+          2.0432279904683432
+        ],
+        "stage4": [
+          1.6956159273783367,
+          1.691274642944336,
+          1.7787116368611653,
+          1.6956156094868977,
+          1.691347599029541,
+          1.771037260691325,
+          1.6881616910298665,
+          1.776046593983968,
+          1.7786515553792317
+        ]
+      },
+      "medians_ms": {
+        "parent": 1.5595200856526692,
+        "stage2": 2.086996873219808,
+        "stage4": 1.6956159273783367
+      }
+    },
+    {
+      "rows": 1056,
+      "slots": [
+        "layers.0.ssm_out",
+        "layers.26.ssm_out",
+        "layers.9.ssm_out",
+        "layers.11.attn_output",
+        "layers.3.attn_output",
+        "layers.7.attn_output"
+      ],
+      "roles": {
+        "ssm_out": 30,
+        "attn_output": 10
+      },
+      "exact": true,
+      "times_ms": {
+        "parent": [
+          3.437178293863932,
+          3.491339365641276,
+          3.44322935740153,
+          3.378006935119629,
+          3.4073286056518555,
+          3.567856788635254,
+          3.320458730061849,
+          3.404930750528971,
+          3.2946770985921225
+        ],
+        "stage2": [
+          4.404073397318522,
+          4.351166725158691,
+          4.387882232666016,
+          4.390947977701823,
+          4.329672813415527,
+          4.384609540303548,
+          4.2971986134847,
+          4.2791446050008135,
+          4.252073923746745
+        ],
+        "stage4": [
+          3.5781497955322266,
+          3.594733238220215,
+          3.778197924296061,
+          3.565038045247396,
+          3.5474913914998374,
+          3.704833984375,
+          3.5380140940348306,
+          3.6103893915812173,
+          3.5822970072428384
+        ]
+      },
+      "medians_ms": {
+        "parent": 3.4073286056518555,
+        "stage2": 4.351166725158691,
+        "stage4": 3.5822970072428384
+      }
+    },
+    {
+      "rows": 2048,
+      "slots": [
+        "layers.0.ssm_out",
+        "layers.26.ssm_out",
+        "layers.9.ssm_out",
+        "layers.11.attn_output",
+        "layers.3.attn_output",
+        "layers.7.attn_output"
+      ],
+      "roles": {
+        "ssm_out": 30,
+        "attn_output": 10
+      },
+      "exact": true,
+      "times_ms": {
+        "parent": [
+          6.648018519083659,
+          6.846937815348308,
+          6.542373021443685,
+          6.480035781860352,
+          6.41163444519043,
+          6.391957600911458,
+          6.259616216023763,
+          6.302910486857097,
+          6.058631896972656
+        ],
+        "stage2": [
+          8.464067459106445,
+          8.37793223063151,
+          8.348562876383463,
+          8.557615280151367,
+          8.26310920715332,
+          8.217671076456705,
+          8.174877166748047,
+          8.117262522379557,
+          8.054210662841797
+        ],
+        "stage4": [
+          6.942851384480794,
+          7.108221054077148,
+          6.973836263020833,
+          6.848868052164714,
+          6.9262269337972,
+          6.905614852905273,
+          6.7363637288411455,
+          6.726846059163411,
+          6.630485534667969
+        ]
+      },
+      "medians_ms": {
+        "parent": 6.41163444519043,
+        "stage2": 8.26310920715332,
+        "stage4": 6.905614852905273
+      }
+    },
+    {
+      "rows": 4096,
+      "slots": [
+        "layers.0.ssm_out",
+        "layers.26.ssm_out",
+        "layers.9.ssm_out",
+        "layers.11.attn_output",
+        "layers.3.attn_output",
+        "layers.7.attn_output"
+      ],
+      "roles": {
+        "ssm_out": 30,
+        "attn_output": 10
+      },
+      "exact": true,
+      "times_ms": {
+        "parent": [
+          13.3044802347819,
+          12.9910036722819,
+          12.853005727132162,
+          12.63387934366862,
+          12.028978983561197,
+          12.113049825032553,
+          11.943064371744791,
+          12.015679677327475,
+          12.021317799886068
+        ],
+        "stage2": [
+          16.701883951822918,
+          16.82419204711914,
+          16.35077667236328,
+          16.286322275797527,
+          16.110458374023438,
+          15.788668314615885,
+          15.687338511149088,
+          15.692674001057943,
+          15.585721333821615
+        ],
+        "stage4": [
+          13.807462056477865,
+          13.722630818684896,
+          14.104452768961588,
+          13.297840118408203,
+          13.098218282063803,
+          13.429767608642578,
+          13.27926508585612,
+          12.93566640218099,
+          12.924198150634766
+        ]
+      },
+      "medians_ms": {
+        "parent": 12.113049825032553,
+        "stage2": 16.110458374023438,
+        "stage4": 13.297840118408203
+      }
+    }
+  ],
+  "schema": 1,
+  "status": "rejected",
+  "command": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -X faulthandler -u /tmp/qwen4-opt/q8_stage_k4096_screen.py",
+  "scope": "Isolated resident-weight GPU-event screen. No public wall claim or runtime change."
+}

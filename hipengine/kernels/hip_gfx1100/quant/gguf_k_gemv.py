@@ -336,6 +336,8 @@ def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
     _row_batch: int = 4,
     _dpp: bool = False,
     _k320_full_rows: bool = False,
+    _k256_full_rows: bool = False,
+    _parallel_gate: bool = False,
 ) -> None:
     """Launch exact raw-Q8 GR up, sigmoid gate, and branch mean.
 
@@ -369,9 +371,16 @@ def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
                              _row_batch != 4 or in_features != 320 or
                              hidden != 2560 or rows % 4 != 0):
         raise ValueError("K320 full-row requires DPP, K320, H2560, and rows divisible by 4")
+    if _k256_full_rows and (not _dpp or _k320_full_rows or in_features != 256 or
+                            hidden != 2048 or rows > 4096 or rows % 4 != 0):
+        raise ValueError("K256 full-row requires DPP, K256, H2048, and complete row groups through 4096")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
-    if _dpp:
+    if _parallel_gate and not _k256_full_rows:
+        raise ValueError("parallel gate requires the K256 full-row kernel")
+    if _k256_full_rows:
+        tail = "wave_scale_dpp_k256_full_rows_parallel_f32" if _parallel_gate else "wave_scale_dpp_k256_full_rows_f32"
+    elif _dpp:
         tail = "wave_scale_dpp_k320_full_rows_f32" if _k320_full_rows else "wave_scale_dpp_f32"
     elif _no_gate:
         tail = "no_gate_f32"
@@ -421,6 +430,27 @@ def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_
     """K320/full-row DPP screen arm; parent arithmetic and ABI are unchanged."""
     gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
         *args, **kwargs, _wave_scale=True, _dpp=True, _k320_full_rows=True
+    )
+
+
+def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32(
+    *args, **kwargs
+):
+    """Launch the complete-row rank-256 DPP sibling with ordered parent arithmetic."""
+    gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
+        *args, **kwargs, _wave_scale=True, _dpp=True, _k256_full_rows=True
+    )
+
+
+GR_UP_K256_PARALLEL_PREFILL_VARIANT = "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32_exact"
+
+
+def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32(
+    *args, **kwargs
+):
+    """Evaluate the rank-256 sigmoid gates in parallel before the ordered branch fold."""
+    gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
+        *args, **kwargs, _wave_scale=True, _dpp=True, _k256_full_rows=True, _parallel_gate=True
     )
 
 
@@ -622,6 +652,60 @@ gguf_q8_0_selected_grouped_row4_register_gemv_bf16_bf16_out = _make_selected_gro
 gguf_q5_k_selected_grouped_row4_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
     "gguf_q5_k", _symbol("gguf_q5_k", "selected_grouped_row4_gemv_bf16_bf16_out")
 )
+gguf_q6_k_selected_grouped_row4_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", "selected_grouped_row4_gemv_bf16_bf16_out")
+)
+gguf_q5_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", "selected_grouped_k512_reuse_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+gguf_q6_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", "selected_grouped_k512_reuse_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+
+
+gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", "selected_grouped_k512_col4_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", "selected_grouped_k512_col4_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+
+
+gguf_q5_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+gguf_q6_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out"),
+    required_geometry=(512, 128),
+)
+
+
+Q5_GROUPED_K512_PINGPONG_VARIANT = "selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out"
+gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", Q5_GROUPED_K512_PINGPONG_VARIANT),
+    required_geometry=(512, 128),
+)
+
+
+Q6_GROUPED_K512_COL8_DPP_VARIANT = "selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out"
+gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", Q6_GROUPED_K512_COL8_DPP_VARIANT),
+    required_geometry=(512, 128),
+)
+
+
+Q6_GROUPED_K512_COL8_COALESCED_VARIANT = "selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out"
+gguf_q6_k_selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out = _make_selected_grouped_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", Q6_GROUPED_K512_COL8_COALESCED_VARIANT),
+    required_geometry=(512, 128),
+)
+
+
 def gguf_q8_0_head_pairrows_f32(
     x_ptr: int, qweight_ptr: int, out_ptr: int, tokens: int, heads: int,
     in_features: int, out_features: int, *, stream: int = 0,
@@ -745,6 +829,20 @@ gguf_q5_k_pair_wave32x2_swar_pair_fixed_meta_gemv_decode_bf16_f32_out = (
     )
 )
 gguf_q5_k_selected_gemv_bf16_bf16_out = _make_selected_wrapper("gguf_q5_k", _symbol("gguf_q5_k", "selected_gemv_bf16_bf16_out"))
+gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out = _make_selected_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", "selected_k2048_dpp_decode_bf16_bf16_out"),
+)
+DOWN_K512_DECODE_BLOCK_VARIANT = "selected_k512_block_t32_decode_bf16_bf16_out"
+gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out = _make_selected_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", DOWN_K512_DECODE_BLOCK_VARIANT),
+)
+gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out = _make_selected_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", DOWN_K512_DECODE_BLOCK_VARIANT),
+)
+Q5_GATE_DECODE_BLOCK_VARIANT = "selected_k2048_block_t32_decode_bf16_bf16_out"
+gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out = _make_selected_wrapper(
+    "gguf_q5_k", _symbol("gguf_q5_k", Q5_GATE_DECODE_BLOCK_VARIANT),
+)
 gguf_q5_k_selected_silu_gemv_bf16_bf16_out = _make_selected_silu_wrapper(
     "gguf_q5_k", _symbol("gguf_q5_k", "selected_silu_gemv_bf16_bf16_out")
 )
@@ -767,6 +865,13 @@ gguf_q6_k_gemv_fp16_fp16_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "
 gguf_q6_k_gemv_bf16_f32_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "gemv_bf16_f32_out"))
 gguf_q6_k_gemv_bf16_fp16_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "gemv_bf16_fp16_out"))
 gguf_q6_k_gemv_bf16_bf16_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "gemv_bf16_bf16_out"))
+gguf_q6_k_vocab_pack8_gemv_f32_f32_out = _make_pack8_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", "pack8_gemv_f32_f32_out")
+)
+Q6_VOCAB_FIXED_DECODE_VARIANT = "vocab_pack8_k2048_pair_dpp_f32_f32_out"
+gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out = _make_pack8_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", Q6_VOCAB_FIXED_DECODE_VARIANT)
+)
 gguf_q6_k_pack8_gemv_bf16_f32_out = _make_pack8_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "pack8_gemv_bf16_f32_out"))
 gguf_q6_k_pack8_gemv_bf16_bf16_out = _make_pack8_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "pack8_gemv_bf16_bf16_out"))
 gguf_q6_k_pair_pack8_gemv_decode_bf16_f32_out = _make_unequal_dual_pack8_wrapper(
@@ -1123,6 +1228,10 @@ def register_gguf_k_gemv_kernels(*, replace: bool = True) -> None:
     register(KernelKey("hip_gfx1100", "linear+gr_gated_mean", "gguf_q8_0",
                        "coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32_exact"),
              gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32,
+             replace=replace)
+    register(KernelKey("hip_gfx1100", "linear+gr_gated_mean", "gguf_q8_0",
+                       "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact"),
+             gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32,
              replace=replace)
     # ROW_BATCH 8/16 are deliberately NOT registered. They are bit-exact and measured
     # slower at every shape (0.833-0.844x / 0.430-0.437x, occupancy-bound: 130 and 256
@@ -1762,6 +1871,47 @@ def qwen4_exp_gr_down_pack8_decode(
     ))
 
 
+GR_DOWN_K256_COL2_DPP_VARIANT = "gr_down_k256_col2_dpp_decode"
+GR_UP_K256_DPP_VARIANT = "gr_up_mean_k256_dpp_decode"
+
+
+def qwen4_exp_gr_down_k256_col2_dpp_decode(
+    normalized_ptr: int, down_q8_ptr: int, inject_weight_ptr: int,
+    low_rank_ptr: int, inject_ptr: int, rows: int, width: int, low_rank: int,
+    silu_scale: float, *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Exact singleton rank-256 GR down and inject, with two output columns per block."""
+    if (rows, width, low_rank, silu_scale) != (1, 8192, 256, 0.25):
+        raise ValueError("tiled GR down requires one row, width 8192, rank 256 and scale 0.25")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode",
+                    [_VOID] * 5 + [_I64] * 3 + [_F32, _VOID])
+    _check_launch(runtime, fn(
+        normalized_ptr, down_q8_ptr, inject_weight_ptr or None, low_rank_ptr,
+        inject_ptr, rows, width, low_rank, float(silu_scale), stream,
+    ))
+
+
+def qwen4_exp_gr_up_mean_k256_dpp_decode(
+    low_rank_ptr: int, up_q8_ptr: int, normalized_ptr: int, mixed_ptr: int,
+    rows: int, branches: int, hidden: int, low_rank: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Exact rank-256 singleton GR up with an ordered wave reduction."""
+    if (rows, branches, hidden, low_rank) != (1, 4, 2048, 256):
+        raise ValueError("tiled GR up requires one row, four branches, hidden 2048 and rank 256")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode",
+                    [_VOID] * 4 + [_I64] * 4 + [_VOID])
+    _check_launch(runtime, fn(
+        low_rank_ptr, up_q8_ptr, normalized_ptr, mixed_ptr, rows, branches,
+        hidden, low_rank, stream,
+    ))
+
+
 def qwen4_exp_gr_up_mean_pack8_decode(
     low_rank_ptr: int,
     up_q8_ptr: int,
@@ -1969,6 +2119,96 @@ def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows
     )
 
 
+Q8_FIXED_DECODE_VARIANT = "pack8_gemv_fixed_dpp_f32_f32_out"
+Q8_FIXED_DECODE_THREADS = {
+    (2048, 8192): 128,
+    (2048, 4096): 128,
+    (4096, 2048): 128,
+    (2048, 512): 256,
+    (512, 2048): 128,
+}
+
+
+def gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    if rows != 1 or threads != Q8_FIXED_DECODE_THREADS.get((in_features, out_features)):
+        raise ValueError("fixed Q8 decode requires one row and a supported (K, N, threads) tuple")
+    _launch(
+        "gguf_q8_0", _symbol("gguf_q8_0", Q8_FIXED_DECODE_VARIANT),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
+Q8_FIXED_PREFILL_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out"
+
+
+def q8_0_fixed_prefill_admissible(rows: int, k: int, n: int) -> bool:
+    return 512 <= rows <= 4096 and rows % 8 == 0 and k in (512, 4096) and n == 2048
+
+
+def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Use the checked eight-row parent arithmetic without K-tail checks."""
+    if not q8_0_fixed_prefill_admissible(rows, in_features, out_features) or threads != 128:
+        raise ValueError("fixed Q8 requires K=512 or 4096, N=2048, complete 8-row tiles in 512–4096 rows and 128 threads")
+    _launch(
+        "gguf_q8_0", _symbol("gguf_q8_0", f"gemv_{Q8_FIXED_PREFILL_VARIANT}"),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
+Q8_GROUP4_PREFILL_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out"
+
+
+def q8_0_group4_prefill_admissible(rows: int, k: int, n: int) -> bool:
+    return 2048 <= rows <= 4096 and rows % 8 == 0 and k == 2048 and n == 8192
+
+
+def gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Group workgroups over four row tiles without changing their arithmetic."""
+    if not q8_0_group4_prefill_admissible(rows, in_features, out_features) or threads != 128:
+        raise ValueError("grouped Q8 requires K=2048, N=8192, complete 8-row tiles in 2048–4096 rows and 128 threads")
+    _launch(
+        "gguf_q8_0", _symbol("gguf_q8_0", f"gemv_{Q8_GROUP4_PREFILL_VARIANT}"),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
+Q8_BLOCK_STAGE_PREFILL_VARIANT = "coltile8_rowbatch8_dpp_block_stage4_f32_f32_out"
+
+
+def q8_0_block_stage_prefill_admissible(rows: int, k: int, n: int) -> bool:
+    return 1024 <= rows <= 4096 and rows % 32 == 0 and k == 2048 and n in (4096, 8192)
+
+
+def gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out(
+    x_ptr: int, qweight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 128, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Reuse a raw Q8 tile across six ordered eight-row output groups."""
+    if not q8_0_block_stage_prefill_admissible(rows, in_features, out_features) or threads != 128:
+        raise ValueError("block-staged Q8 requires K=2048, N=4096 or 8192, 1024–4096 rows divisible by 32, and 128 logical threads")
+    _launch(
+        "gguf_q8_0", _symbol("gguf_q8_0", f"gemv_{Q8_BLOCK_STAGE_PREFILL_VARIANT}"),
+        x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features,
+        threads=threads, stream=stream, library=library, runtime=runtime,
+    )
+
+
 gguf_q8_0_iu8_wmma_prefill_f32_f32_t = _make_wrapper(
     "gguf_q8_0",
     "hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32_t",
@@ -2046,6 +2286,7 @@ _WRAPPERS = {
         "wave32x2_swar_pair_fixed_meta_gemv_decode_bf16_bf16_out": gguf_q5_k_wave32x2_swar_pair_fixed_meta_gemv_decode_bf16_bf16_out,
         "selected_gemv_bf16_bf16_out": gguf_q5_k_selected_gemv_bf16_bf16_out,
         "selected_grouped_row4_gemv_bf16_bf16_out": gguf_q5_k_selected_grouped_row4_gemv_bf16_bf16_out,
+        "selected_grouped_k512_reuse_gemv_bf16_bf16_out": gguf_q5_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out,
         "selected_silu_gemv_bf16_bf16_out": gguf_q5_k_selected_silu_gemv_bf16_bf16_out,
         "selected_pack8_gemv_bf16_bf16_out": gguf_q5_k_selected_pack8_gemv_bf16_bf16_out,
         "selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out": gguf_q5_k_selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out,
@@ -2076,10 +2317,13 @@ _WRAPPERS = {
         "gemv_bf16_f32_out": gguf_q6_k_gemv_bf16_f32_out,
         "gemv_bf16_fp16_out": gguf_q6_k_gemv_bf16_fp16_out,
         "gemv_bf16_bf16_out": gguf_q6_k_gemv_bf16_bf16_out,
+        "vocab_pack8_gemv_f32_f32_out": gguf_q6_k_vocab_pack8_gemv_f32_f32_out,
         "pack8_gemv_bf16_f32_out": gguf_q6_k_pack8_gemv_bf16_f32_out,
         "pack8_gemv_bf16_bf16_out": gguf_q6_k_pack8_gemv_bf16_bf16_out,
         "standalone_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out": gguf_q6_k_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out,
         "selected_gemv_bf16_bf16_out": gguf_q6_k_selected_gemv_bf16_bf16_out,
+        "selected_grouped_row4_gemv_bf16_bf16_out": gguf_q6_k_selected_grouped_row4_gemv_bf16_bf16_out,
+        "selected_grouped_k512_reuse_gemv_bf16_bf16_out": gguf_q6_k_selected_grouped_k512_reuse_gemv_bf16_bf16_out,
         "selected_silu_gemv_bf16_bf16_out": gguf_q6_k_selected_silu_gemv_bf16_bf16_out,
         "selected_pack8_gemv_bf16_bf16_out": gguf_q6_k_selected_pack8_gemv_bf16_bf16_out,
         "selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out": gguf_q6_k_selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out,
@@ -2134,6 +2378,7 @@ __all__ = [
     "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_f32",
     "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_f32",
     "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k320_full_rows_f32",
+    "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32",
     "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch8_f32",
     "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch8_wave_scale_f32",
     "gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch16_wave_scale_f32",
@@ -2209,8 +2454,10 @@ __all__ = [
     "gguf_q6_k_gemv_dpp_wave_reduction_full_group_compute_coltile2_rowbatch16_bf16_f32_out",
     "gguf_q6_k_gemv_dpp_wave_reduction_full_group_compute_coltile4_rowbatch8_bf16_bf16_out",
     "gguf_q6_k_pair_pack8_gemv_decode_bf16_f32_out",
+    "gguf_q6_k_vocab_pack8_gemv_f32_f32_out",
     "gguf_q6_k_wave32x2_fixed_meta_gemv_decode_bf16_bf16_out",
     "gguf_q6_k_selected_gemv_bf16_bf16_out",
+    "gguf_q6_k_selected_grouped_row4_gemv_bf16_bf16_out",
     "gguf_q6_k_selected_silu_gemv_bf16_bf16_out",
     "gguf_q6_k_selected_pack8_q8_1_dp4a_gemv_bf16_bf16_out",
     "gguf_q6_k_prefill_f32_f32_out",

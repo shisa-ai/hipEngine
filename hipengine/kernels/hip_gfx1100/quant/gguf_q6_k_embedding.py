@@ -1,4 +1,4 @@
-"""Raw-pointer wrappers for GGUF Q4_K/Q5_K/Q6_K/Q8_0 token embedding lookup."""
+"""Raw-pointer wrappers for GGUF Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL token embedding lookup."""
 
 from __future__ import annotations
 
@@ -176,6 +176,37 @@ def gguf_q8_0_embedding_bf16_out(
     )
 
 
+def gguf_iq4_nl_embedding_bf16_out(
+    token_ids_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    hidden_size: int,
+    vocab_size: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch GGUF IQ4_NL embedding lookup into BF16-bit output."""
+
+    _launch_embedding(
+        "gguf_iq4_nl",
+        "hipengine_gguf_iq4_nl_embedding_bf16_out",
+        token_ids_ptr,
+        qweight_ptr,
+        out_ptr,
+        rows,
+        hidden_size,
+        vocab_size,
+        threads=threads,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
 def _launch_embedding(
     quant: str,
     symbol: str,
@@ -241,12 +272,17 @@ def register_gguf_q6_k_embedding_kernels(*, replace: bool = True) -> None:
         gguf_q8_0_embedding_bf16_out,
         replace=replace,
     )
+    register(
+        KernelKey("hip_gfx1100", "embedding", "gguf_iq4_nl", "lookup_bf16_out"),
+        gguf_iq4_nl_embedding_bf16_out,
+        replace=replace,
+    )
 
 
 def _validate(quant: str, rows: int, hidden_size: int, vocab_size: int, threads: int) -> None:
     if rows <= 0:
         raise ValueError("rows must be positive")
-    block_size = 32 if quant == "gguf_q8_0" else 256
+    block_size = 32 if quant in ("gguf_q8_0", "gguf_iq4_nl") else 256
     if hidden_size <= 0 or hidden_size % block_size != 0:
         raise ValueError(
             f"hidden_size must be positive and divisible by GGUF {quant} block size {block_size}"
@@ -267,6 +303,7 @@ __all__ = [
     "gguf_q5_k_embedding_bf16_out",
     "gguf_q6_k_embedding_bf16_out",
     "gguf_q8_0_embedding_bf16_out",
+    "gguf_iq4_nl_embedding_bf16_out",
     "plan_gguf_q6_k_embedding_build",
     "register_gguf_q6_k_embedding_kernels",
 ]

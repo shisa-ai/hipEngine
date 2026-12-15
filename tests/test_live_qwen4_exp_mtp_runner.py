@@ -10,7 +10,10 @@ from hipengine.core.memory import copy_device_to_host, host_array_ptr
 from hipengine.kernels.cpu_reference.qwen4_exp import qwen4_exp_mtp_fuse_inputs
 from hipengine.loading.gguf import GGUFReader, discover_gguf_files
 from hipengine.loading.qwen4_exp_gguf import qwen4_exp_gguf_config_from_metadata
-from hipengine.loading.qwen4_exp_mtp_gguf import build_qwen4_exp_mtp_gguf_map
+from hipengine.loading.qwen4_exp_mtp_gguf import (
+    QWEN4_35B_MTP_LAYOUT,
+    build_qwen4_exp_mtp_gguf_map,
+)
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.loading.qwen4_exp_mtp_materialize import (
     materialize_qwen4_exp_mtp_weights,
@@ -28,6 +31,13 @@ _TARGET = Path(
 _SIDECAR = Path(
     "/models/gguf/Qwen3.8-Flash-Next-MTP-Q8_0/"
     "mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
+)
+_TARGET_35B = Path(
+    "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL"
+)
+_SIDECAR_35B = Path(
+    "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/MTP/"
+    "mtp-Qwen4-35B-A3B-Q8_0.gguf"
 )
 
 
@@ -194,6 +204,88 @@ def test_real_qwen4_exp_mtp_draft_is_deterministic_and_transactional() -> None:
         assert [row.token_id for row in debug] == [row.token_id for row in chain]
         assert all(row.logits is not None for row in debug)
         assert all(row.hidden_seed is not None for row in debug)
+    finally:
+        if runner is not None:
+            runner.close()
+        resident.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.skipif(
+    not (_TARGET_35B.exists() and _SIDECAR_35B.exists()),
+    reason="real Qwen4-35B-A3B target and MTP sidecar are local-only",
+)
+def test_real_qwen4_35b_mtp_draft_uses_the_merged_hyper_connection_layout() -> None:
+    from hipengine.core.hip import get_hip_runtime
+
+    runtime = get_hip_runtime()
+    target_reader = GGUFReader(discover_gguf_files(_TARGET_35B)[0])
+    target_config = qwen4_exp_gguf_config_from_metadata(target_reader.info)
+    reader = GGUFReader(_SIDECAR_35B)
+    model_map = build_qwen4_exp_mtp_gguf_map(
+        (reader.info,), layout=QWEN4_35B_MTP_LAYOUT,
+    )
+    plan = plan_qwen4_exp_mtp_residency(model_map)
+    resident = materialize_qwen4_exp_mtp_weights(
+        (reader,), plan=plan, backend="hip_gfx1151", runtime=runtime
+    )
+    runner = None
+    try:
+        runner = Qwen4ExpGGUFMTPDraftRunner(
+            resident,
+            target_config=target_config,
+            max_sequence_length=16,
+            backend="hip_gfx1151",
+            runtime=runtime,
+        )
+        token_id = 248_068
+        rng = np.random.default_rng(4040)
+        hidden = _bf16_values(
+            rng.normal(0.0, 0.25, size=target_config.residual_width).astype(np.float32)
+        )
+        runner._fuse_inputs(token_id, hidden)
+        fused_bits = np.empty(
+            (target_config.residual_branch_count, 2 * target_config.hidden_size),
+            dtype=np.uint16,
+        )
+        copy_device_to_host(
+            host_array_ptr(fused_bits),
+            runner.fused_input,
+            fused_bits.nbytes,
+            runtime=runtime,
+        )
+        fused_gpu = (fused_bits.astype(np.uint32) << 16).view(np.float32)
+        embedding = _bf16_values(
+            dequantize_gguf_data(
+                np.asarray(reader.tensor_data("token_embd.weight")[token_id]),
+                GGMLQuantizationType.Q8_0,
+            ).astype(np.float32)
+        )
+        fused_ref = qwen4_exp_mtp_fuse_inputs(
+            embedding,
+            hidden,
+            np.asarray(reader.tensor_data("blk.40.nextn.enorm.weight"), dtype=np.float32),
+            np.asarray(reader.tensor_data("blk.40.nextn.hnorm.weight"), dtype=np.float32),
+            branches=target_config.residual_branch_count,
+            eps=target_config.attention_rms_epsilon,
+        )
+        np.testing.assert_allclose(
+            fused_gpu,
+            _bf16_values(fused_ref),
+            rtol=1e-2,
+            atol=2e-3,
+        )
+
+        runner.reset()
+        first = runner.forward(token_id, hidden)
+        runner.reset()
+        repeat = runner.forward(token_id, hidden)
+
+        assert first.token_id == repeat.token_id
+        assert np.isfinite(first.logits).all()
+        assert np.isfinite(first.hidden_seed).all()
+        np.testing.assert_array_equal(first.logits, repeat.logits)
+        np.testing.assert_array_equal(first.hidden_seed, repeat.hidden_seed)
     finally:
         if runner is not None:
             runner.close()

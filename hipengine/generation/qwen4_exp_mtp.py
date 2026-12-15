@@ -15,6 +15,7 @@ from hipengine.generation.qwen4_exp_mtp_stages import (
     prepare_proposal,
     verify_proposal_rows,
 )
+from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
@@ -736,7 +737,7 @@ def make_qwen4_exp_mtp_provider(
 
 
 def register_qwen4_exp_mtp_providers(*, replace: bool = True) -> None:
-    for quant in ("gguf_q4_k_m", "gguf_ud_q4_k_xl"):
+    for quant in ("gguf_q4_k_m", "gguf_ud_q4_k_xl", QWEN4_35B_A3B_QUANT):
         register_speculative_provider(
             SpeculativeProviderKey(
                 provider=_PROVIDER,

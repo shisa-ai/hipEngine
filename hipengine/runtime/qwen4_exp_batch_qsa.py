@@ -58,6 +58,7 @@ from typing import Any
 
 import numpy as np
 
+from hipengine.core.dtype import DType
 from hipengine.core.hip import HipRuntime, get_hip_runtime
 from hipengine.core.memory import (
     DeviceBuffer,
@@ -73,6 +74,9 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
     qwen35_write_paged_kv_f32_batch_spans,
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+    QSA_ORDERED_C1_MAX_STRIDE,
+    QSA_ORDERED_C1_VARIANT,
+    QSA_ORDERED_DENSE_C1_VARIANT,
     qwen4_exp_qsa_gate_context_f32,
     qwen4_exp_qsa_norm_mrope_rows_f32,
     qwen4_exp_qsa_norm_rope_rows_f32,
@@ -81,6 +85,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     qwen4_exp_qsa_split_norm_mrope_rows_f32,
     qwen4_exp_qsa_split_norm_rope_rows_f32,
 )
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
     GGUF_OUTPUT_F32,
@@ -144,6 +149,8 @@ class Qwen4ExpBatchQsaSelectionScratch:
     # selection overwrote is restored to the arange when it is dense again.
     row_is_arange: np.ndarray | None = None
     device_counts: np.ndarray | None = None
+    ordered_c1_workspace: DeviceBuffer | None = None
+    ordered_c1_backend: str | None = None
 
     @classmethod
     def allocate(
@@ -153,6 +160,7 @@ class Qwen4ExpBatchQsaSelectionScratch:
         stride: int,
         index_heads: int,
         index_dim: int,
+        ordered_c1_backend: str | None = None,
         runtime: HipRuntime | None = None,
     ) -> "Qwen4ExpBatchQsaSelectionScratch":
         parsed_rows = _positive(rows, "rows")
@@ -188,6 +196,8 @@ class Qwen4ExpBatchQsaSelectionScratch:
                 buffers[1], counts_host, counts_host.nbytes,
                 runtime=active_runtime,
             )
+            if ordered_c1_backend is not None and 1 <= parsed_stride <= QSA_ORDERED_C1_MAX_STRIDE:
+                buffers.append(malloc(16 * parsed_stride * 12, runtime=active_runtime))
         except BaseException:
             _free_pending(buffers, active_runtime)
             raise
@@ -205,6 +215,8 @@ class Qwen4ExpBatchQsaSelectionScratch:
             _pending_free=buffers,
             row_is_arange=np.ones(parsed_rows, dtype=bool),
             device_counts=counts_host.copy(),
+            ordered_c1_workspace=buffers[3] if len(buffers) == 4 else None,
+            ordered_c1_backend=ordered_c1_backend,
         )
 
     def close(self) -> None:
@@ -454,8 +466,9 @@ def run_qwen4_exp_batch_qsa_mixed_token_mixer(
     ``selected_counts`` already hold one selection per row in this step's row
     order, at the owner's own ``output_stride``. Those device buffers go straight
     to the attention kernel -- the same device-resident selection the c1 owner
-    hands its kernel -- and no selection metadata is copied to or from the host.
-    A mixed or dense-only row set keeps the host-staged path unchanged, because
+    hands its kernel. Selection reads the existing device query and attention
+    position buffers directly, with no intervening copy. A mixed or dense-only
+    row set keeps the host-staged path unchanged, because
     only a sparse row has a device selection to reuse and the staging buffer is
     what carries a dense row's all-visible selection.
 
@@ -765,42 +778,36 @@ def run_qwen4_exp_batch_qsa_attention(
             stream=stream,
             runtime=active_runtime,
         )
-        # ``select_active`` scores the sparse group only, so it is published as
-        # its own row set; the full set is restored before returning. It indexes
-        # its query rows by that group's own order, so each sparse row's prepared
-        # query is gathered into it first.
-        query_bytes = index_heads * index_dim * 4
-        for subset_row, row in enumerate(sparse_rows):
-            active_runtime.memcpy(
-                selection.query_row_ptr(subset_row),
-                scratch.index_query.ptr + row * query_bytes,
-                query_bytes,
-                MemcpyKind.DEVICE_TO_DEVICE,
-            )
-        subset_slots = [slot_ids[row] for row in sparse_rows]
-        index_state.prepare(subset_slots)
-        if sparse_rows == tuple(range(count)):
-            # Every row is sparse, so the sparse group *is* the row set: the
-            # owner's own buffers already hold one selection per row in this
-            # step's row order, at the owner's own stride. Handing them to the
-            # attention kernel is what the c1 owner does, and it keeps the whole
-            # selection on device instead of staging it through host memory.
+        if len(sparse_rows) == count:
+            # The sparse group already matches the query and attention row order.
+            # Reuse their device buffers instead of copying or republishing rows.
+            index_state.reuse_attention_positions_after_append()
             device_selection = index_state.select_active_device(
-                selection.queries.ptr,
+                scratch.index_query.ptr,
                 key_norm_weight_ptr=weights.index_k_norm_weight_ptr,
                 rotary_dim=index_rotary_dim,
                 theta=theta,
                 eps=eps,
                 stream=stream,
             )
-            if device_selection.slot_ids != tuple(subset_slots):
+            if device_selection.slot_ids != slot_ids:
                 raise RuntimeError(
                     "QSA device selection covers slots "
                     f"{list(device_selection.slot_ids)} for the prepared sparse "
-                    f"group {subset_slots}; the selection cannot be attributed "
+                    f"group {slot_ids}; the selection cannot be attributed "
                     "to these rows"
                 )
         else:
+            # Mixed rows need compact queries and positions in sparse-subset order.
+            query_bytes = index_heads * index_dim * 4
+            for subset_row, row in enumerate(sparse_rows):
+                active_runtime.memcpy(
+                    selection.query_row_ptr(subset_row),
+                    scratch.index_query.ptr + row * query_bytes,
+                    query_bytes,
+                    MemcpyKind.DEVICE_TO_DEVICE,
+                )
+            index_state.prepare([slot_ids[row] for row in sparse_rows])
             device_selection = None
             sparse_counts, sparse_positions = index_state.select_active(
                 selection.queries.ptr,
@@ -810,10 +817,27 @@ def run_qwen4_exp_batch_qsa_attention(
                 eps=eps,
                 stream=stream,
             )
-        index_state.prepare(slot_ids)
+            index_state.prepare(slot_ids)
     else:
         device_selection = None
-    if device_selection is None:
+    workspace = selection.ordered_c1_workspace
+    workspace_bytes = 0 if workspace is None else workspace.nbytes
+    selected_stride = selection.stride if device_selection is None else device_selection.stride
+    ordered_key = _ordered_c1_key(
+        backend=selection.ordered_c1_backend, rows=count, device_selection=device_selection is not None,
+        dense_selection=not sparse_rows,
+        selected_stride=selected_stride, head_dim=head_dim, block_size=attention_state.block_size,
+        query_heads=query_heads, kv_heads=kv_heads, workspace_bytes=workspace_bytes,
+    )
+    if (ordered_key is not None and not sparse_rows
+            and active.decode_spans.live_counts.dtype == DType.INT64):
+        dense_key = KernelKey(ordered_key.backend, ordered_key.layer, ordered_key.quant,
+                              QSA_ORDERED_DENSE_C1_VARIANT)
+        if is_registered(dense_key):
+            ordered_key = dense_key
+    if ordered_key is not None and ordered_key.variant == QSA_ORDERED_DENSE_C1_VARIANT:
+        selected_positions_ptr = selected_counts_ptr = 0
+    elif device_selection is None:
         _stage_selection(
             selection,
             rows=count,
@@ -825,19 +849,20 @@ def run_qwen4_exp_batch_qsa_attention(
         )
         selected_positions_ptr = selection.positions.ptr
         selected_counts_ptr = selection.counts.ptr
-        selected_stride = selection.stride
     else:
-        # ``stride`` is the index owner's, which is the stride its selection
-        # kernel wrote; the selection scratch only has to cover it.
         selected_positions_ptr = device_selection.positions_ptr
         selected_counts_ptr = device_selection.counts_ptr
-        selected_stride = device_selection.stride
-    attention_fn, _ = batch_qsa_attention_implementation(
-        head_dim=head_dim,
-        block_size=attention_state.block_size,
-        query_heads=query_heads,
-        kv_heads=kv_heads,
-    )
+    workspace_args = {}
+    if ordered_key is not None:
+        assert workspace is not None
+        attention_fn = resolve(backend=ordered_key.backend, layer=ordered_key.layer,
+                               quant=ordered_key.quant, variant=ordered_key.variant)
+        workspace_args = {"workspace_ptr": workspace.ptr, "workspace_bytes": workspace.nbytes}
+    else:
+        attention_fn, _ = batch_qsa_attention_implementation(
+            head_dim=head_dim, block_size=attention_state.block_size,
+            query_heads=query_heads, kv_heads=kv_heads,
+        )
     attention_fn(
         scratch.query.ptr,
         attention_state.key_cache.ptr,
@@ -855,6 +880,7 @@ def run_qwen4_exp_batch_qsa_attention(
         scale=head_dim**-0.5,
         stream=stream,
         runtime=active_runtime,
+        **workspace_args,
     )
     qwen4_exp_qsa_gate_context_f32(
         scratch.context.ptr,
@@ -1362,6 +1388,20 @@ def _is_finite_positive(value: object, name: str) -> bool:
     except OverflowError:
         return False
     return math.isfinite(parsed) and parsed > 0.0
+
+
+def _ordered_c1_key(
+    *, backend: str | None, rows: int, device_selection: bool, selected_stride: int,
+    head_dim: int, block_size: int, query_heads: int, kv_heads: int, workspace_bytes: int,
+    dense_selection: bool = False,
+) -> KernelKey | None:
+    if (backend is None or not (device_selection or dense_selection)
+            or (rows, head_dim, block_size, query_heads, kv_heads)
+            != (1, 256, 256, 16, 2) or not 1 <= selected_stride <= QSA_ORDERED_C1_MAX_STRIDE
+            or workspace_bytes < query_heads * selected_stride * 12):
+        return None
+    key = KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT)
+    return key if is_registered(key) else None
 
 
 def batch_qsa_attention_implementation(

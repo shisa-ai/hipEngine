@@ -1,0 +1,197 @@
+{
+ "schema": 1,
+ "kind": "qwen4exp_roundoff_controls",
+ "created_at": "2026-12-10T17:04:12Z",
+ "model_root": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+ "suite": "long",
+ "suite_paths": [
+  "benchmarks/prompts/qwen4exp-long-context-gate.jsonl"
+ ],
+ "protocol": {
+  "controls": 0,
+  "control_seed": 1,
+  "decode_steps": 24,
+  "rows_per_prompt": 25,
+  "total_rows": 100,
+  "prefill_chunk_size": 4096,
+  "control_basis": "prompt_embedding_row_one_bf16_ulp",
+  "short_limits": {
+   "mean_kl_max": 0.001,
+   "max_kl_max": 0.05
+  },
+  "control_mean_kl_cap": 0.01
+ },
+ "profile_manifest": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea",
+ "candidate_route": "routed_f16",
+ "aggregate_controls": [],
+ "candidate": {
+  "rows": 100.0,
+  "kl_mean": 0.024871104681802914,
+  "kl_p95": 0.07907399556461178,
+  "kl_max": 0.3474548662876048,
+  "top1_matches": 96.0,
+  "max_abs_logit_delta": 4.0101964473724365,
+  "flip_eligible_rows": 54.0,
+  "top1_mismatches_flip_eligible": 4.0
+ },
+ "per_prompt": {
+  "long_context_code": {
+   "category": "code",
+   "prompt_tokens": 2358,
+   "rows": 25,
+   "controls": [],
+   "hair_trigger": false,
+   "hair_trigger_basis": null,
+   "control_kl_mean_max": null,
+   "control_kl_max_max": null,
+   "control_top1_min": null,
+   "candidate": {
+    "kl_mean": 0.02964667566166798,
+    "kl_p95": 0.09100614424188816,
+    "kl_max": 0.2509098226609412,
+    "top1_matches": 23,
+    "rows": 25,
+    "max_abs_logit_delta": 3.528521776199341,
+    "flip_eligible_rows": 18,
+    "top1_mismatches_flip_eligible": 2
+   }
+  },
+  "long_context_general_en": {
+   "category": "general_en",
+   "prompt_tokens": 2572,
+   "rows": 25,
+   "controls": [],
+   "hair_trigger": false,
+   "hair_trigger_basis": null,
+   "control_kl_mean_max": null,
+   "control_kl_max_max": null,
+   "control_top1_min": null,
+   "candidate": {
+    "kl_mean": 0.048959796168894024,
+    "kl_p95": 0.2540722371658011,
+    "kl_max": 0.3474548662876048,
+    "top1_matches": 25,
+    "rows": 25,
+    "max_abs_logit_delta": 4.0101964473724365,
+    "flip_eligible_rows": 18,
+    "top1_mismatches_flip_eligible": 0
+   }
+  },
+  "long_context_general_ja": {
+   "category": "general_ja",
+   "prompt_tokens": 1981,
+   "rows": 25,
+   "controls": [],
+   "hair_trigger": false,
+   "hair_trigger_basis": null,
+   "control_kl_mean_max": null,
+   "control_kl_max_max": null,
+   "control_top1_min": null,
+   "candidate": {
+    "kl_mean": 0.00897343437861967,
+    "kl_p95": 0.0430505711966196,
+    "kl_max": 0.05517230682302301,
+    "top1_matches": 24,
+    "rows": 25,
+    "max_abs_logit_delta": 2.7499938011169434,
+    "flip_eligible_rows": 8,
+    "top1_mismatches_flip_eligible": 1
+   }
+  },
+  "long_context_mixed_ja_en": {
+   "category": "mixed_ja_en",
+   "prompt_tokens": 2089,
+   "rows": 25,
+   "controls": [],
+   "hair_trigger": false,
+   "hair_trigger_basis": null,
+   "control_kl_mean_max": null,
+   "control_kl_max_max": null,
+   "control_top1_min": null,
+   "candidate": {
+    "kl_mean": 0.011904512518030003,
+    "kl_p95": 0.062264840457255194,
+    "kl_max": 0.07799283807175075,
+    "top1_matches": 24,
+    "rows": 25,
+    "max_abs_logit_delta": 2.834038734436035,
+    "flip_eligible_rows": 10,
+    "top1_mismatches_flip_eligible": 1
+   }
+  }
+ },
+ "hair_trigger_prompts": [],
+ "hair_trigger_count": 0,
+ "strict_states": {
+  "long_context_code": {
+   "finite": true
+  },
+  "long_context_general_en": {
+   "finite": true
+  },
+  "long_context_general_ja": {
+   "finite": true
+  },
+  "long_context_mixed_ja_en": {
+   "finite": true
+  }
+ },
+ "candidate_state": {
+  "finite": true
+ },
+ "elapsed_seconds": 48.9,
+ "source": {
+  "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+  "head": "36c894e4deceb6ea15bdc53dd156cdfaefd9e062",
+  "tracked_clean": true
+ },
+ "host": {
+  "hostname": "gfx1151",
+  "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+  "kernel": "7.3.1-1-cachyos",
+  "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+  "cpu_governors": {
+   "powersave": 32
+  },
+  "gpu_clock_policies": {
+   "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+  },
+  "rocm_platform": "10.0.0",
+  "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+ },
+ "model": {
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+  "shards": [
+   {
+    "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "bytes": 24719106144,
+    "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+   },
+   {
+    "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "bytes": 11520258240,
+    "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+   }
+  ],
+  "note": "The 2026-12-09 update grafts the updated MTP block into shard 1 (revision baa46a43 -> 252c8a4e). The AR path reproduces the 2026-12-04 strict and routed-F16 trajectories bit for bit, including the 0.01176882162562372 mean KL, so only the MTP block changed."
+ },
+ "command": [
+  "roundoff_controls.py",
+  "--suite",
+  "long",
+  "--controls",
+  "0",
+  "--decode-steps",
+  "24",
+  "--max-sequence-length",
+  "16640",
+  "--prefill-chunk-size",
+  "4096",
+  "--routed-f16"
+ ],
+ "limitations": [
+  "Candidate-only run against strict on the four 2K-class long-context prompts; the control floor is the 2026-12-11 long-gate artifact.",
+  "One prompt (long_context_general_en) carries most of the drift."
+ ]
+}

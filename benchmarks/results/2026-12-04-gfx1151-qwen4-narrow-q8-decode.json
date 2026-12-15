@@ -1,0 +1,2162 @@
+{
+  "schema": 1,
+  "status": "diagnostic",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "model_path": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+  "hardware": "AMD Radeon 8060S (gfx1151), Ryzen AI Max+ 395, 120 GiB unified",
+  "weights": {
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "shards": [
+      {
+        "bytes": 24719106144,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+      },
+      {
+        "bytes": 11520258240,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "patch_sha256": "6804c68e41d3447599b82703bfedb93493d0952ce356dfce655c90b21262edb4",
+  "commands": {
+    "resident": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/q8_planar_decode_screen.py",
+    "pilot": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/q8_native_decode_ab.py",
+    "ab": "source /tmp/gfx1151_env.sh; PYTHONPATH=. \"$GPY\" -u /tmp/qwen4-opt/q8_narrow_decode_registered.py",
+    "trace": "source /tmp/gfx1151_env.sh; base=/tmp/qwen4-opt/q8-narrow-registered-trace; mkdir -p \"$base\"; hipcc --version > \"$base/compiler.txt\"; PYTHONPATH=. HIPENGINE_COMPILER_VERSION_FILE=\"$base/compiler.txt\" HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace --output-format csv --output-directory \"$base/$arm\" -- \"$GPY\" -u /tmp/qwen4-opt/q8_narrow_decode_registered.py --trace; add --parent for the parent capture"
+  },
+  "script_sha256": {
+    "q8_planar_decode.inc": "cc7ace43ff1f8c8aa28d102ed90b4e18a1f44bf3515c2f884e20101e5c93bdc1",
+    "q8_planar_decode_screen.py": "3557a77307404c921536a3a69edd2757e0ada44561a45a20584049ec94cb30b9",
+    "q8_native_decode_ab.py": "3e0ef4bcb5a4259ab2c94f97171a9a23be5835d625a74fecdb26448022388790",
+    "q8_narrow_decode_registered.py": "459f7caf03226a092fd3b1815543fe1838d368e8e2ca2c47b141dfff5f5fa22a"
+  },
+  "resident_screen": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "0a677ba291eb920d6564a799ec2fc6f352606cb0",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "8853be35be81a99016965db047da9dea907bc4a71eaa081b45aba93d1bdf7ce0",
+    "probe_sha256": "9119b4d7b4f8884b637a097779f881c9bffca278f474893246741028bcf72136",
+    "samples": [
+      {
+        "k": 2048,
+        "n": 8192,
+        "threads": 128,
+        "slots": [
+          "layers.0.attn_qkv",
+          "layers.10.attn_qkv",
+          "layers.12.attn_qkv",
+          "layers.14.attn_qkv",
+          "layers.16.attn_qkv",
+          "layers.18.attn_qkv",
+          "layers.2.attn_qkv",
+          "layers.21.attn_qkv",
+          "layers.23.attn_q",
+          "layers.25.attn_qkv",
+          "layers.27.attn_q",
+          "layers.29.attn_qkv",
+          "layers.30.attn_qkv",
+          "layers.32.attn_qkv",
+          "layers.34.attn_qkv",
+          "layers.36.attn_qkv"
+        ],
+        "pack_ms": 18.897925037890673,
+        "extra_bytes": 285212672,
+        "arms": {
+          "parent": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              88.27681094408035,
+              88.23921531438828,
+              88.17034214735031,
+              88.82718533277512,
+              88.33815902471542,
+              88.56170624494553,
+              88.21229636669159,
+              88.70509266853333,
+              88.28242123126984,
+              88.77900242805481
+            ],
+            "median_us": 88.31029012799263
+          },
+          "raw4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              86.39765530824661,
+              87.36571669578552,
+              86.35380864143372,
+              86.58548444509506,
+              87.14967221021652,
+              87.36195415258408,
+              86.23671531677246,
+              86.2598717212677,
+              86.58800274133682,
+              87.0300754904747
+            ],
+            "median_us": 86.58674359321594
+          },
+          "raw8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              87.39577978849411,
+              87.43270486593246,
+              87.57922053337097,
+              87.85348385572433,
+              87.46026456356049,
+              87.18787133693695,
+              87.55356073379517,
+              87.26051449775696,
+              89.30184692144394,
+              87.19789236783981
+            ],
+            "median_us": 87.44648471474648
+          },
+          "plane4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              154.72202003002167,
+              153.63247692584991,
+              155.00317513942719,
+              154.52727675437927,
+              155.83033859729767,
+              154.48220074176788,
+              154.07519042491913,
+              155.1133692264557,
+              153.42208743095398,
+              154.9612134695053
+            ],
+            "median_us": 154.62464839220047
+          },
+          "plane8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              161.24112904071808,
+              160.46716272830963,
+              161.03509068489075,
+              159.38766300678253,
+              160.8441174030304,
+              160.700723528862,
+              160.22484004497528,
+              160.47967970371246,
+              160.89673340320587,
+              159.91179645061493
+            ],
+            "median_us": 160.59020161628723
+          }
+        }
+      },
+      {
+        "k": 2048,
+        "n": 4096,
+        "threads": 128,
+        "slots": [
+          "layers.0.attn_gate",
+          "layers.1.attn_gate",
+          "layers.10.attn_gate",
+          "layers.12.attn_gate",
+          "layers.13.attn_gate",
+          "layers.14.attn_gate",
+          "layers.16.attn_gate",
+          "layers.17.attn_gate",
+          "layers.18.attn_gate",
+          "layers.2.attn_gate",
+          "layers.20.attn_gate",
+          "layers.21.attn_gate",
+          "layers.22.attn_gate",
+          "layers.24.attn_gate",
+          "layers.25.attn_gate",
+          "layers.26.attn_gate"
+        ],
+        "pack_ms": 3.403143025934696,
+        "extra_bytes": 142606336,
+        "arms": {
+          "parent": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              42.719483375549316,
+              42.744532227516174,
+              42.98311099410057,
+              42.805265635252,
+              42.71760955452919,
+              42.74454712867737,
+              42.70821809768677,
+              42.76393726468086,
+              42.70821809768677,
+              43.40139031410217
+            ],
+            "median_us": 42.74453967809677
+          },
+          "raw4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              44.63934525847435,
+              45.39075121283531,
+              45.06514221429825,
+              44.76895183324814,
+              44.5917509496212,
+              44.66439038515091,
+              44.75204646587372,
+              44.68442127108574,
+              46.929892152547836,
+              46.667516231536865
+            ],
+            "median_us": 44.76049914956093
+          },
+          "raw8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              41.943032294511795,
+              42.03882813453674,
+              42.03571751713753,
+              42.0638732612133,
+              41.98624938726425,
+              41.954297572374344,
+              42.07954555749893,
+              42.72637516260147,
+              43.86976733803749,
+              42.75581240653992
+            ],
+            "median_us": 42.05135069787502
+          },
+          "plane4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              99.17287528514862,
+              99.50975328683853,
+              100.02634674310684,
+              100.12590885162354,
+              100.35820305347443,
+              100.31499713659286,
+              99.67003017663956,
+              98.63998740911484,
+              101.0826900601387,
+              101.52413696050644
+            ],
+            "median_us": 100.07612779736519
+          },
+          "plane8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              111.965611577034,
+              112.2329831123352,
+              111.20668798685074,
+              112.51600086688995,
+              111.94118857383728,
+              112.24237829446793,
+              111.86790466308594,
+              112.71762102842331,
+              111.59177869558334,
+              113.15532773733139
+            ],
+            "median_us": 112.0992973446846
+          }
+        }
+      },
+      {
+        "k": 4096,
+        "n": 2048,
+        "threads": 128,
+        "slots": [
+          "layers.0.ssm_out",
+          "layers.10.ssm_out",
+          "layers.12.ssm_out",
+          "layers.14.ssm_out",
+          "layers.16.ssm_out",
+          "layers.18.ssm_out",
+          "layers.2.ssm_out",
+          "layers.21.ssm_out",
+          "layers.23.attn_output",
+          "layers.25.ssm_out",
+          "layers.27.attn_output",
+          "layers.29.ssm_out",
+          "layers.30.ssm_out",
+          "layers.32.ssm_out",
+          "layers.34.ssm_out",
+          "layers.36.ssm_out"
+        ],
+        "pack_ms": 2.9495018534362316,
+        "extra_bytes": 142606336,
+        "arms": {
+          "parent": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              42.94993728399277,
+              43.33565756678581,
+              42.950548231601715,
+              42.983733117580414,
+              42.9699532687664,
+              43.15279796719551,
+              42.967453598976135,
+              43.12587529420853,
+              43.04385930299759,
+              43.01692172884941
+            ],
+            "median_us": 43.00032742321491
+          },
+          "raw4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              44.61054503917694,
+              44.53101381659508,
+              44.51098293066025,
+              44.54917088150978,
+              44.5328913629055,
+              44.82031241059303,
+              44.58673298358917,
+              44.5585623383522,
+              44.60615664720535,
+              45.362576842308044
+            ],
+            "median_us": 44.57264766097069
+          },
+          "raw8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              42.306218296289444,
+              42.41892322897911,
+              42.32814162969589,
+              42.3055924475193,
+              42.328763753175735,
+              42.351920157670975,
+              42.411405593156815,
+              42.39699989557266,
+              42.3387810587883,
+              42.30434447526932
+            ],
+            "median_us": 42.33377240598202
+          },
+          "plane4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              148.6913561820984,
+              148.22925627231598,
+              148.23737740516663,
+              149.07395839691162,
+              148.85352551937103,
+              148.12278747558594,
+              148.94558489322662,
+              147.86042273044586,
+              146.72265946865082,
+              148.8228440284729
+            ],
+            "median_us": 148.4643667936325
+          },
+          "plane8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              141.61309599876404,
+              141.75021648406982,
+              141.42774045467377,
+              140.7364308834076,
+              141.25490188598633,
+              141.20231568813324,
+              141.4872109889984,
+              140.79591631889343,
+              141.16661250591278,
+              140.9750133752823
+            ],
+            "median_us": 141.22860878705978
+          }
+        }
+      },
+      {
+        "k": 2048,
+        "n": 512,
+        "threads": 256,
+        "slots": [
+          "layers.0.shared_gate",
+          "layers.11.attn_k",
+          "layers.13.shared_gate",
+          "layers.15.shared_gate",
+          "layers.18.shared_gate",
+          "layers.2.shared_gate",
+          "layers.22.shared_gate",
+          "layers.24.shared_gate",
+          "layers.27.attn_k",
+          "layers.29.shared_gate",
+          "layers.30.shared_gate",
+          "layers.32.shared_gate",
+          "layers.35.attn_k",
+          "layers.37.shared_gate",
+          "layers.39.shared_gate",
+          "layers.6.shared_gate"
+        ],
+        "pack_ms": 1.3670241460204124,
+        "extra_bytes": 17825792,
+        "arms": {
+          "parent": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              5.695062689483166,
+              5.984359420835972,
+              5.970562342554331,
+              5.7125939056277275,
+              5.958671681582928,
+              5.665624979883432,
+              5.983093753457069,
+              5.729500204324722,
+              5.9730783104896545,
+              5.702562630176544
+            ],
+            "median_us": 5.844085942953825
+          },
+          "raw4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              4.901062697172165,
+              4.893562290817499,
+              4.912952892482281,
+              4.909843672066927,
+              4.901062697172165,
+              4.924859385937452,
+              4.906703252345324,
+              4.941765684634447,
+              4.89167170599103,
+              4.859124775975943
+            ],
+            "median_us": 4.903882974758744
+          },
+          "raw8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              4.947406239807606,
+              5.241703242063522,
+              4.970578011125326,
+              4.959296900779009,
+              4.95179696008563,
+              5.248593632131815,
+              4.973703064024448,
+              5.223546642810106,
+              4.949906375259161,
+              5.239828024059534
+            ],
+            "median_us": 4.972140537574887
+          },
+          "plane4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              7.954921573400497,
+              7.639328017830849,
+              8.161546662449837,
+              7.636827882379293,
+              8.153405971825123,
+              7.646218873560429,
+              8.152156136929989,
+              7.658124901354313,
+              8.130859583616257,
+              8.118984289467335
+            ],
+            "median_us": 8.036952931433916
+          },
+          "plane8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              7.2247968055307865,
+              7.606140803545713,
+              7.166562601923943,
+              7.526624947786331,
+              7.21728103235364,
+              7.258609402924776,
+              7.24357832223177,
+              7.538515608757734,
+              7.311843801289797,
+              7.502812426537275
+            ],
+            "median_us": 7.2852266021072865
+          }
+        }
+      },
+      {
+        "k": 512,
+        "n": 2048,
+        "threads": 128,
+        "slots": [
+          "layers.0.shared_down",
+          "layers.10.shared_down",
+          "layers.12.shared_down",
+          "layers.14.shared_down",
+          "layers.16.shared_down",
+          "layers.18.shared_down",
+          "layers.2.shared_down",
+          "layers.21.shared_down",
+          "layers.23.shared_down",
+          "layers.25.shared_down",
+          "layers.27.shared_down",
+          "layers.29.shared_down",
+          "layers.30.shared_down",
+          "layers.32.shared_down",
+          "layers.34.shared_down",
+          "layers.36.shared_down"
+        ],
+        "pack_ms": 0.4567056894302368,
+        "extra_bytes": 17825792,
+        "arms": {
+          "parent": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              5.539140664041042,
+              5.721984431147575,
+              5.6938123889267445,
+              5.575468763709068,
+              5.646218545734882,
+              5.5510313250124454,
+              5.680031143128872,
+              5.6374529376626015,
+              5.681265611201525,
+              5.592984147369862
+            ],
+            "median_us": 5.641835741698742
+          },
+          "raw4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              5.133375059813261,
+              5.1565468311309814,
+              5.108952987939119,
+              5.111468955874443,
+              5.113968625664711,
+              5.115843843668699,
+              5.1208436489105225,
+              5.105827935039997,
+              5.157796666026115,
+              5.125859286636114
+            ],
+            "median_us": 5.118343746289611
+          },
+          "raw8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              4.83968760818243,
+              4.949906375259161,
+              4.839078057557344,
+              4.8384531401097775,
+              4.833437502384186,
+              4.961187485605478,
+              4.840327892452478,
+              4.951781127601862,
+              4.850968718528748,
+              4.950531292706728
+            ],
+            "median_us": 4.845648305490613
+          },
+          "plane4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              6.555421743541956,
+              6.365062668919563,
+              6.646828260272741,
+              6.372577976435423,
+              6.5886094234883785,
+              6.366312503814697,
+              6.60614063963294,
+              6.360671948641539,
+              6.635577883571386,
+              6.642452906817198
+            ],
+            "median_us": 6.572015583515167
+          },
+          "plane8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              5.467750132083893,
+              5.645593628287315,
+              5.412031430751085,
+              5.582968704402447,
+              5.442093592137098,
+              5.450218915939331,
+              5.457109306007624,
+              5.554796662181616,
+              5.457734223455191,
+              5.564187653362751
+            ],
+            "median_us": 5.462742177769542
+          }
+        }
+      },
+      {
+        "k": 8192,
+        "n": 256,
+        "threads": 256,
+        "slots": [
+          "layers.0.hc_attn_down",
+          "layers.10.hc_ffn_down",
+          "layers.13.hc_attn_down",
+          "layers.15.hc_ffn_down",
+          "layers.18.hc_attn_down",
+          "layers.2.hc_ffn_down",
+          "layers.22.hc_attn_down",
+          "layers.24.hc_ffn_down",
+          "layers.27.hc_attn_down",
+          "layers.29.hc_ffn_down",
+          "layers.31.hc_attn_down",
+          "layers.33.hc_ffn_down",
+          "layers.36.hc_attn_down",
+          "layers.38.hc_ffn_down",
+          "layers.5.hc_attn_down",
+          "layers.7.hc_ffn_down"
+        ],
+        "pack_ms": 1.5014964155852795,
+        "extra_bytes": 35651584,
+        "arms": {
+          "parent": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              18.162813037633896,
+              18.256735056638718,
+              18.285546451807022,
+              18.238577991724014,
+              18.30245368182659,
+              18.341265618801117,
+              18.23732815682888,
+              18.422672525048256,
+              18.184108659625053,
+              18.27928051352501
+            ],
+            "median_us": 18.268007785081863
+          },
+          "raw4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              15.734516084194183,
+              15.857234597206116,
+              15.884172171354294,
+              15.897313132882118,
+              15.928000211715698,
+              15.966828912496567,
+              15.92550054192543,
+              15.836577862501144,
+              15.872890129685402,
+              15.929250046610832
+            ],
+            "median_us": 15.890742652118206
+          },
+          "raw8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              16.4414681494236,
+              16.56356267631054,
+              16.536016017198563,
+              16.544155776500702,
+              16.56106300652027,
+              16.644969582557678,
+              16.653718426823616,
+              16.57170243561268,
+              16.60614088177681,
+              16.65060967206955
+            ],
+            "median_us": 16.56763255596161
+          },
+          "plane4": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              28.618061915040016,
+              28.237968683242798,
+              27.996249496936798,
+              28.185375034809113,
+              28.331264853477478,
+              28.26237492263317,
+              28.303077444434166,
+              28.25549989938736,
+              28.36068719625473,
+              28.291797265410423
+            ],
+            "median_us": 28.277086094021797
+          },
+          "plane8": {
+            "exact": true,
+            "num_equal": 48,
+            "us": [
+              24.61867220699787,
+              24.42142181098461,
+              24.55606311559677,
+              24.735765531659126,
+              24.201015010476112,
+              24.28492158651352,
+              24.325624108314514,
+              24.428311735391617,
+              24.06200021505356,
+              24.44334328174591
+            ],
+            "median_us": 24.424866773188114
+          }
+        }
+      }
+    ]
+  },
+  "probe": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "0a677ba291eb920d6564a799ec2fc6f352606cb0",
+      "tracked_clean": true
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "8853be35be81a99016965db047da9dea907bc4a71eaa081b45aba93d1bdf7ce0",
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "probe_sha256": "9119b4d7b4f8884b637a097779f881c9bffca278f474893246741028bcf72136",
+    "parity": [
+      {
+        "case": "code-p512",
+        "arm": "parent",
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true,
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40,
+          "8192x256": 0
+        }
+      },
+      {
+        "case": "code-p512",
+        "arm": "native",
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true,
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40,
+          "8192x256": 0
+        }
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "parent",
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true,
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40,
+          "8192x256": 0
+        }
+      },
+      {
+        "case": "general_ja-p1024",
+        "arm": "native",
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true,
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40,
+          "8192x256": 0
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "parent",
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true,
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40,
+          "8192x256": 0
+        }
+      },
+      {
+        "case": "general_en-p4096",
+        "arm": "native",
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true,
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40,
+          "8192x256": 0
+        }
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "parent",
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true,
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40,
+          "8192x256": 0
+        }
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "arm": "native",
+        "exact": true,
+        "ids_exact": true,
+        "state_exact": true,
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40,
+          "8192x256": 0
+        }
+      }
+    ],
+    "samples": [
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 0,
+        "prefill_ms": 8969.957603,
+        "prefill_tok_s": 456.635380152755,
+        "decode_ms": 3195.753616,
+        "prefill_host_enqueue_ms": 8969.869307,
+        "prefill_device_drain_ms": 0.088296,
+        "decode_host_enqueue_ms": 3195.720174,
+        "decode_device_drain_ms": 0.033442,
+        "decode_host_enqueue_ms_per_step": 24.966563859375,
+        "decode_device_drain_ms_per_step": 0.000261265625,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.05315033022245,
+        "client_wall_s": 12.165711219,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626049852177544,
+            2626058822135147
+          ],
+          "decode": [
+            2626058822140487,
+            2626062017894103
+          ]
+        },
+        "arm": "parent",
+        "warmup": true
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 1,
+        "prefill_ms": 8971.061988,
+        "prefill_tok_s": 456.57916593140817,
+        "decode_ms": 3154.815828,
+        "prefill_host_enqueue_ms": 8970.997778,
+        "prefill_device_drain_ms": 0.06421,
+        "decode_host_enqueue_ms": 3154.781544,
+        "decode_device_drain_ms": 0.034284,
+        "decode_host_enqueue_ms_per_step": 24.6467308125,
+        "decode_device_drain_ms_per_step": 0.00026784375,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.572891407466344,
+        "client_wall_s": 12.125877816000001,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626062019574265,
+            2626070990636253
+          ],
+          "decode": [
+            2626070990642004,
+            2626074145457832
+          ]
+        },
+        "arm": "native",
+        "warmup": true
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 2,
+        "prefill_ms": 8957.283221,
+        "prefill_tok_s": 457.28151035763705,
+        "decode_ms": 3160.916023,
+        "prefill_host_enqueue_ms": 8957.227155,
+        "prefill_device_drain_ms": 0.056066,
+        "decode_host_enqueue_ms": 3160.884313,
+        "decode_device_drain_ms": 0.03171,
+        "decode_host_enqueue_ms_per_step": 24.6944086953125,
+        "decode_device_drain_ms_per_step": 0.000247734375,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.49459051383346,
+        "client_wall_s": 12.118199244,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626074147313223,
+            2626083104596444
+          ],
+          "decode": [
+            2626083104600742,
+            2626086265516765
+          ]
+        },
+        "arm": "native",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 3,
+        "prefill_ms": 8948.485945,
+        "prefill_tok_s": 457.73106480528753,
+        "decode_ms": 3150.474357,
+        "prefill_host_enqueue_ms": 8948.423447,
+        "prefill_device_drain_ms": 0.062498,
+        "decode_host_enqueue_ms": 3150.444171,
+        "decode_device_drain_ms": 0.030186,
+        "decode_host_enqueue_ms_per_step": 24.6128450859375,
+        "decode_device_drain_ms_per_step": 0.000235828125,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.62880236291985,
+        "client_wall_s": 12.098960302,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626086267289530,
+            2626095215775475
+          ],
+          "decode": [
+            2626095215780193,
+            2626098366254550
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 4,
+        "prefill_ms": 8951.132972,
+        "prefill_tok_s": 457.59570467924897,
+        "decode_ms": 3169.583413,
+        "prefill_host_enqueue_ms": 8951.069814,
+        "prefill_device_drain_ms": 0.063158,
+        "decode_host_enqueue_ms": 3169.550842,
+        "decode_device_drain_ms": 0.032571,
+        "decode_host_enqueue_ms_per_step": 24.762115953125,
+        "decode_device_drain_ms_per_step": 0.0002544609375,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.383855958801995,
+        "client_wall_s": 12.120716385,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626098368163411,
+            2626107319296383
+          ],
+          "decode": [
+            2626107319301312,
+            2626110488884725
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 5,
+        "prefill_ms": 8957.525483,
+        "prefill_tok_s": 457.2691428870145,
+        "decode_ms": 3140.798524,
+        "prefill_host_enqueue_ms": 8957.461152,
+        "prefill_device_drain_ms": 0.064331,
+        "decode_host_enqueue_ms": 3140.767255,
+        "decode_device_drain_ms": 0.031269,
+        "decode_host_enqueue_ms_per_step": 24.5372441796875,
+        "decode_device_drain_ms_per_step": 0.0002442890625,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.75396719079711,
+        "client_wall_s": 12.098324006999999,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626110490928769,
+            2626119448454252
+          ],
+          "decode": [
+            2626119448458760,
+            2626122589257284
+          ]
+        },
+        "arm": "native",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 6,
+        "prefill_ms": 8967.211478,
+        "prefill_tok_s": 456.77522048510343,
+        "decode_ms": 3134.303567,
+        "prefill_host_enqueue_ms": 8967.147268,
+        "prefill_device_drain_ms": 0.06421,
+        "decode_host_enqueue_ms": 3134.268681,
+        "decode_device_drain_ms": 0.034886,
+        "decode_host_enqueue_ms_per_step": 24.4864740703125,
+        "decode_device_drain_ms_per_step": 0.000272546875,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.83841825267591,
+        "client_wall_s": 12.101515045,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626122591523275,
+            2626131558734753
+          ],
+          "decode": [
+            2626131558738360,
+            2626134693041927
+          ]
+        },
+        "arm": "native",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 7,
+        "prefill_ms": 8964.469677,
+        "prefill_tok_s": 456.9149261008762,
+        "decode_ms": 3166.22234,
+        "prefill_host_enqueue_ms": 8964.404395,
+        "prefill_device_drain_ms": 0.065282,
+        "decode_host_enqueue_ms": 3166.191182,
+        "decode_device_drain_ms": 0.031158,
+        "decode_host_enqueue_ms_per_step": 24.735868609375,
+        "decode_device_drain_ms_per_step": 0.000243421875,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.42672505431189,
+        "client_wall_s": 12.130692017,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626134695388549,
+            2626143659858226
+          ],
+          "decode": [
+            2626143659862274,
+            2626146826084614
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 0,
+        "prefill_ms": 8969.19365,
+        "prefill_tok_s": 456.67427416956264,
+        "decode_ms": 3172.883491,
+        "prefill_host_enqueue_ms": 8969.136773,
+        "prefill_device_drain_ms": 0.056877,
+        "decode_host_enqueue_ms": 3172.852272,
+        "decode_device_drain_ms": 0.031219,
+        "decode_host_enqueue_ms_per_step": 24.787908375,
+        "decode_device_drain_ms_per_step": 0.0002438984375,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.34185319539046,
+        "client_wall_s": 12.142077141,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626146828489375,
+            2626155797683025
+          ],
+          "decode": [
+            2626155797686952,
+            2626158970570443
+          ]
+        },
+        "arm": "parent",
+        "warmup": true
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 1,
+        "prefill_ms": 8965.222948,
+        "prefill_tok_s": 456.87653544787224,
+        "decode_ms": 3159.441759,
+        "prefill_host_enqueue_ms": 8965.158307,
+        "prefill_device_drain_ms": 0.064641,
+        "decode_host_enqueue_ms": 3159.408898,
+        "decode_device_drain_ms": 0.032861,
+        "decode_host_enqueue_ms_per_step": 24.682882015625,
+        "decode_device_drain_ms_per_step": 0.0002567265625,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.51348616741506,
+        "client_wall_s": 12.124664706999999,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626158973402846,
+            2626167938625794
+          ],
+          "decode": [
+            2626167938629601,
+            2626171098071360
+          ]
+        },
+        "arm": "native",
+        "warmup": true
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 2,
+        "prefill_ms": 8963.132229,
+        "prefill_tok_s": 456.98310538669614,
+        "decode_ms": 3151.227663,
+        "prefill_host_enqueue_ms": 8963.054844,
+        "prefill_device_drain_ms": 0.077385,
+        "decode_host_enqueue_ms": 3151.184562,
+        "decode_device_drain_ms": 0.043101,
+        "decode_host_enqueue_ms_per_step": 24.618629390625,
+        "decode_device_drain_ms_per_step": 0.0003367265625,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.61908998289979,
+        "client_wall_s": 12.114359892,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626171100821680,
+            2626180063953909
+          ],
+          "decode": [
+            2626180063958027,
+            2626183215185690
+          ]
+        },
+        "arm": "native",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 3,
+        "prefill_ms": 8970.691951,
+        "prefill_tok_s": 456.5979996162282,
+        "decode_ms": 3186.656288,
+        "prefill_host_enqueue_ms": 8970.626368,
+        "prefill_device_drain_ms": 0.065583,
+        "decode_host_enqueue_ms": 3186.625621,
+        "decode_device_drain_ms": 0.030667,
+        "decode_host_enqueue_ms_per_step": 24.8955126640625,
+        "decode_device_drain_ms_per_step": 0.0002395859375,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.167494838401595,
+        "client_wall_s": 12.157348239000001,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626183218048471,
+            2626192188740422
+          ],
+          "decode": [
+            2626192188744981,
+            2626195375401269
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 4,
+        "prefill_ms": 8971.71532,
+        "prefill_tok_s": 456.5459172416095,
+        "decode_ms": 3181.678723,
+        "prefill_host_enqueue_ms": 8971.639237,
+        "prefill_device_drain_ms": 0.076083,
+        "decode_host_enqueue_ms": 3181.643076,
+        "decode_device_drain_ms": 0.035647,
+        "decode_host_enqueue_ms_per_step": 24.85658653125,
+        "decode_device_drain_ms_per_step": 0.0002784921875,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.230334720693925,
+        "client_wall_s": 12.153394043,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626195378130279,
+            2626204349845599
+          ],
+          "decode": [
+            2626204349850127,
+            2626207531528850
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 5,
+        "prefill_ms": 8960.825476,
+        "prefill_tok_s": 457.10074490016774,
+        "decode_ms": 3170.868243,
+        "prefill_host_enqueue_ms": 8960.716872,
+        "prefill_device_drain_ms": 0.108604,
+        "decode_host_enqueue_ms": 3170.835962,
+        "decode_device_drain_ms": 0.032281,
+        "decode_host_enqueue_ms_per_step": 24.772155953125,
+        "decode_device_drain_ms_per_step": 0.0002521953125,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.36749249438934,
+        "client_wall_s": 12.131693719,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626207534404755,
+            2626216495230231
+          ],
+          "decode": [
+            2626216495234048,
+            2626219666102291
+          ]
+        },
+        "arm": "native",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 6,
+        "prefill_ms": 8977.360138,
+        "prefill_tok_s": 456.2588485965004,
+        "decode_ms": 3160.829648,
+        "prefill_host_enqueue_ms": 8977.300617,
+        "prefill_device_drain_ms": 0.059521,
+        "decode_host_enqueue_ms": 3160.795675,
+        "decode_device_drain_ms": 0.033973,
+        "decode_host_enqueue_ms_per_step": 24.6937162109375,
+        "decode_device_drain_ms_per_step": 0.0002654140625,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.495697096802225,
+        "client_wall_s": 12.138189786,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626219669121785,
+            2626228646481923
+          ],
+          "decode": [
+            2626228646486362,
+            2626231807316010
+          ]
+        },
+        "arm": "native",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 7,
+        "prefill_ms": 8973.455773,
+        "prefill_tok_s": 456.457367553351,
+        "decode_ms": 3169.419803,
+        "prefill_host_enqueue_ms": 8973.359252,
+        "prefill_device_drain_ms": 0.096521,
+        "decode_host_enqueue_ms": 3169.388584,
+        "decode_device_drain_ms": 0.031219,
+        "decode_host_enqueue_ms_per_step": 24.7608483125,
+        "decode_device_drain_ms_per_step": 0.0002438984375,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.385940631418464,
+        "client_wall_s": 12.142875575999998,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626231810577169,
+            2626240784032942
+          ],
+          "decode": [
+            2626240784036799,
+            2626243953456602
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      }
+    ]
+  },
+  "runner": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "0a677ba291eb920d6564a799ec2fc6f352606cb0",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "command": [
+      "/tmp/qwen4-opt/q8_narrow_decode_registered.py"
+    ],
+    "profile": "strict",
+    "chunk": 4096,
+    "rows": [
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 0,
+        "prefill_ms": 8779.718742,
+        "prefill_tok_s": 466.52975116455053,
+        "decode_ms": 3050.943036,
+        "prefill_host_enqueue_ms": 8779.655082,
+        "prefill_device_drain_ms": 0.06366,
+        "decode_host_enqueue_ms": 3050.901999,
+        "decode_device_drain_ms": 0.041037,
+        "decode_host_enqueue_ms_per_step": 23.8351718671875,
+        "decode_device_drain_ms_per_step": 0.0003206015625,
+        "decode_transitions": 128,
+        "decode_tok_s": 41.9542411935088,
+        "client_wall_s": 11.830661778,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626573316272425,
+            2626582095991167
+          ],
+          "decode": [
+            2626582095993892,
+            2626585146936928
+          ]
+        },
+        "arm": "parent",
+        "warmup": true
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 1,
+        "prefill_ms": 8949.859718,
+        "prefill_tok_s": 457.6608046450276,
+        "decode_ms": 3221.710533,
+        "prefill_host_enqueue_ms": 8949.781431,
+        "prefill_device_drain_ms": 0.078287,
+        "decode_host_enqueue_ms": 3221.669396,
+        "decode_device_drain_ms": 0.041137,
+        "decode_host_enqueue_ms_per_step": 25.16929215625,
+        "decode_device_drain_ms_per_step": 0.0003213828125,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.7304471301488,
+        "client_wall_s": 12.171570250999999,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626585149123731,
+            2626594098983449
+          ],
+          "decode": [
+            2626594098988388,
+            2626597320698921
+          ]
+        },
+        "arm": "default",
+        "warmup": true
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 2,
+        "prefill_ms": 8963.143676,
+        "prefill_tok_s": 456.9825217649451,
+        "decode_ms": 3253.183275,
+        "prefill_host_enqueue_ms": 8963.075618,
+        "prefill_device_drain_ms": 0.068058,
+        "decode_host_enqueue_ms": 3253.119876,
+        "decode_device_drain_ms": 0.063399,
+        "decode_host_enqueue_ms_per_step": 25.41499903125,
+        "decode_device_drain_ms_per_step": 0.0004953046875,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.34607711273199,
+        "client_wall_s": 12.216326951,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626597323218369,
+            2626606286362045
+          ],
+          "decode": [
+            2626606286365932,
+            2626609539549207
+          ]
+        },
+        "arm": "default",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 3,
+        "prefill_ms": 8976.445347,
+        "prefill_tok_s": 456.3053460097003,
+        "decode_ms": 3255.345871,
+        "prefill_host_enqueue_ms": 8976.381687,
+        "prefill_device_drain_ms": 0.06366,
+        "decode_host_enqueue_ms": 3255.306788,
+        "decode_device_drain_ms": 0.039083,
+        "decode_host_enqueue_ms_per_step": 25.43208428125,
+        "decode_device_drain_ms_per_step": 0.0003053359375,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.31993867081167,
+        "client_wall_s": 12.231791218,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626609542068093,
+            2626618518513440
+          ],
+          "decode": [
+            2626618518517728,
+            2626621773863599
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 4,
+        "prefill_ms": 8970.987388,
+        "prefill_tok_s": 456.58296270475154,
+        "decode_ms": 3229.114672,
+        "prefill_host_enqueue_ms": 8970.921865,
+        "prefill_device_drain_ms": 0.065523,
+        "decode_host_enqueue_ms": 3229.074417,
+        "decode_device_drain_ms": 0.040255,
+        "decode_host_enqueue_ms_per_step": 25.2271438828125,
+        "decode_device_drain_ms_per_step": 0.0003144921875,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.63934793332108,
+        "client_wall_s": 12.200102059999999,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626621776558947,
+            2626630747546335
+          ],
+          "decode": [
+            2626630747550923,
+            2626633976665595
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 5,
+        "prefill_ms": 8956.698038,
+        "prefill_tok_s": 457.3113866987775,
+        "decode_ms": 3221.150376,
+        "prefill_host_enqueue_ms": 8956.618168,
+        "prefill_device_drain_ms": 0.07987,
+        "decode_host_enqueue_ms": 3221.110701,
+        "decode_device_drain_ms": 0.039675,
+        "decode_host_enqueue_ms_per_step": 25.1649273515625,
+        "decode_device_drain_ms_per_step": 0.0003099609375,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.73735624194901,
+        "client_wall_s": 12.177848414,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626633979467983,
+            2626642936166021
+          ],
+          "decode": [
+            2626642936170179,
+            2626646157320555
+          ]
+        },
+        "arm": "default",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 6,
+        "prefill_ms": 8961.933189,
+        "prefill_tok_s": 457.0442463270633,
+        "decode_ms": 3211.628729,
+        "prefill_host_enqueue_ms": 8961.854882,
+        "prefill_device_drain_ms": 0.078307,
+        "decode_host_enqueue_ms": 3211.588483,
+        "decode_device_drain_ms": 0.040246,
+        "decode_host_enqueue_ms_per_step": 25.0905350234375,
+        "decode_device_drain_ms_per_step": 0.000314421875,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.855167206657526,
+        "client_wall_s": 12.173561917999999,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626646160224584,
+            2626655122157773
+          ],
+          "decode": [
+            2626655122161800,
+            2626658333790529
+          ]
+        },
+        "arm": "default",
+        "warmup": false
+      },
+      {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 7,
+        "prefill_ms": 8947.286445,
+        "prefill_tok_s": 457.79242960182216,
+        "decode_ms": 3146.344631,
+        "prefill_host_enqueue_ms": 8947.226582,
+        "prefill_device_drain_ms": 0.059863,
+        "decode_host_enqueue_ms": 3146.304275,
+        "decode_device_drain_ms": 0.040356,
+        "decode_host_enqueue_ms_per_step": 24.5805021484375,
+        "decode_device_drain_ms_per_step": 0.00031528125,
+        "decode_transitions": 128,
+        "decode_tok_s": 40.68212958582286,
+        "client_wall_s": 12.093631076,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626658336787332,
+            2626667284073777
+          ],
+          "decode": [
+            2626667284077484,
+            2626670430422115
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 0,
+        "prefill_ms": 8968.079346,
+        "prefill_tok_s": 456.7310169737653,
+        "decode_ms": 3229.980837,
+        "prefill_host_enqueue_ms": 8968.015927,
+        "prefill_device_drain_ms": 0.063419,
+        "decode_host_enqueue_ms": 3229.940571,
+        "decode_device_drain_ms": 0.040266,
+        "decode_host_enqueue_ms_per_step": 25.2339107109375,
+        "decode_device_drain_ms_per_step": 0.000314578125,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.62871808208192,
+        "client_wall_s": 12.198060183,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626670433545826,
+            2626679401625172
+          ],
+          "decode": [
+            2626679401629169,
+            2626682631610006
+          ]
+        },
+        "arm": "parent",
+        "warmup": true
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 1,
+        "prefill_ms": 8964.510506,
+        "prefill_tok_s": 456.91284507486745,
+        "decode_ms": 3230.305422,
+        "prefill_host_enqueue_ms": 8964.446055,
+        "prefill_device_drain_ms": 0.064451,
+        "decode_host_enqueue_ms": 3230.265878,
+        "decode_device_drain_ms": 0.039544,
+        "decode_host_enqueue_ms_per_step": 25.236452171875,
+        "decode_device_drain_ms_per_step": 0.0003089375,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.624736140507274,
+        "client_wall_s": 12.194815928,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626682634914836,
+            2626691599425342
+          ],
+          "decode": [
+            2626691599429439,
+            2626694829734861
+          ]
+        },
+        "arm": "default",
+        "warmup": true
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 2,
+        "prefill_ms": 8998.119772,
+        "prefill_tok_s": 455.2062101624579,
+        "decode_ms": 3238.110683,
+        "prefill_host_enqueue_ms": 8998.052957,
+        "prefill_device_drain_ms": 0.066815,
+        "decode_host_enqueue_ms": 3238.070548,
+        "decode_device_drain_ms": 0.040135,
+        "decode_host_enqueue_ms_per_step": 25.29742615625,
+        "decode_device_drain_ms_per_step": 0.0003135546875,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.52922322019343,
+        "client_wall_s": 12.236230455000001,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626694833185425,
+            2626703831305197
+          ],
+          "decode": [
+            2626703831309435,
+            2626707069420118
+          ]
+        },
+        "arm": "default",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 3,
+        "prefill_ms": 8947.856015,
+        "prefill_tok_s": 457.7632891201592,
+        "decode_ms": 3214.535954,
+        "prefill_host_enqueue_ms": 8947.797886,
+        "prefill_device_drain_ms": 0.058129,
+        "decode_host_enqueue_ms": 3214.509114,
+        "decode_device_drain_ms": 0.02684,
+        "decode_host_enqueue_ms_per_step": 25.113352453125,
+        "decode_device_drain_ms_per_step": 0.0002096875,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.819122209762035,
+        "client_wall_s": 12.162391969,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626707073043266,
+            2626716020899281
+          ],
+          "decode": [
+            2626716020903549,
+            2626719235439503
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 4,
+        "prefill_ms": 8972.961243,
+        "prefill_tok_s": 456.4825244503734,
+        "decode_ms": 3221.683551,
+        "prefill_host_enqueue_ms": 8972.860704,
+        "prefill_device_drain_ms": 0.100539,
+        "decode_host_enqueue_ms": 3221.644588,
+        "decode_device_drain_ms": 0.038963,
+        "decode_host_enqueue_ms_per_step": 25.16909834375,
+        "decode_device_drain_ms_per_step": 0.0003043984375,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.7307798775796,
+        "client_wall_s": 12.194644794,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626719239122363,
+            2626728212083606
+          ],
+          "decode": [
+            2626728212088164,
+            2626731433771715
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 5,
+        "prefill_ms": 8967.354715,
+        "prefill_tok_s": 456.76792434099673,
+        "decode_ms": 3221.124116,
+        "prefill_host_enqueue_ms": 8967.290815,
+        "prefill_device_drain_ms": 0.0639,
+        "decode_host_enqueue_ms": 3221.084642,
+        "decode_device_drain_ms": 0.039474,
+        "decode_host_enqueue_ms_per_step": 25.164723765625,
+        "decode_device_drain_ms_per_step": 0.000308390625,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.73768019810138,
+        "client_wall_s": 12.188478831000001,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626731437495502,
+            2626740404850217
+          ],
+          "decode": [
+            2626740404854675,
+            2626743625978791
+          ]
+        },
+        "arm": "default",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 6,
+        "prefill_ms": 8975.061566,
+        "prefill_tok_s": 456.3756994733912,
+        "decode_ms": 3227.71634,
+        "prefill_host_enqueue_ms": 8974.99984,
+        "prefill_device_drain_ms": 0.061726,
+        "decode_host_enqueue_ms": 3227.676345,
+        "decode_device_drain_ms": 0.039995,
+        "decode_host_enqueue_ms_per_step": 25.2162214453125,
+        "decode_device_drain_ms_per_step": 0.0003124609375,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.656520746181805,
+        "client_wall_s": 12.202777906,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626743630118649,
+            2626752605180215
+          ],
+          "decode": [
+            2626752605183731,
+            2626755832900071
+          ]
+        },
+        "arm": "default",
+        "warmup": false
+      },
+      {
+        "case_id": "mixed_ja_en-p4096",
+        "category": "mixed_ja_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "repetition": 7,
+        "prefill_ms": 8966.041862,
+        "prefill_tok_s": 456.8348066006386,
+        "decode_ms": 3224.391646,
+        "prefill_host_enqueue_ms": 8965.977992,
+        "prefill_device_drain_ms": 0.06387,
+        "decode_host_enqueue_ms": 3224.350879,
+        "decode_device_drain_ms": 0.040767,
+        "decode_host_enqueue_ms_per_step": 25.1902412421875,
+        "decode_device_drain_ms_per_step": 0.0003184921875,
+        "decode_transitions": 128,
+        "decode_tok_s": 39.69741087711527,
+        "client_wall_s": 12.190433508,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "35869785861210980212d8c697e695b8086903f8276d8641cc8f8fb7d7746847",
+        "phase_windows_ns": {
+          "prefill": [
+            2626755837079813,
+            2626764803121675
+          ],
+          "decode": [
+            2626764803125662,
+            2626768027517308
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      }
+    ],
+    "public": [
+      {
+        "case": "general_en-p4096",
+        "variant": "pack8_gemv_narrow_dpp_f32_f32_out",
+        "weights_by_shape": {
+          "2048x512": 100,
+          "512x2048": 40
+        },
+        "calls": 280,
+        "output_sha256": "eafee79de1093a8196bb9e4c882e9a88cbc496e7c4aa4f94690efa59371d2920"
+      }
+    ],
+    "manifest": "8853be35be81a99016965db047da9dea907bc4a71eaa081b45aba93d1bdf7ce0"
+  },
+  "runner_summary": {
+    "general_en-p4096": {
+      "parent": {
+        "prefill_tok_s": 456.58296270475154,
+        "decode_tok_s": 39.63934793332108,
+        "prefill_ms": 8970.987388,
+        "decode_ms": 3229.114672
+      },
+      "default": {
+        "prefill_tok_s": 457.0442463270633,
+        "decode_tok_s": 39.73735624194901,
+        "prefill_ms": 8961.933189,
+        "decode_ms": 3221.150376
+      },
+      "paired_decode_ms_delta": [
+        -2.1625960000001214,
+        -7.964296000000104,
+        65.28409800000009
+      ]
+    },
+    "mixed_ja_en-p4096": {
+      "parent": {
+        "prefill_tok_s": 456.8348066006386,
+        "decode_tok_s": 39.7307798775796,
+        "prefill_ms": 8966.041862,
+        "decode_ms": 3221.683551
+      },
+      "default": {
+        "prefill_tok_s": 456.3756994733912,
+        "decode_tok_s": 39.656520746181805,
+        "prefill_ms": 8975.061566,
+        "decode_ms": 3227.71634
+      },
+      "paired_decode_ms_delta": [
+        23.574728999999934,
+        -0.5594350000001214,
+        3.3246939999999086
+      ]
+    }
+  },
+  "trace": {
+    "parent": {
+      "sample": {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 0,
+        "prefill_ms": 9076.826541,
+        "prefill_tok_s": 451.25903656948594,
+        "decode_ms": 3382.505196,
+        "prefill_host_enqueue_ms": 9076.73543,
+        "prefill_device_drain_ms": 0.091111,
+        "decode_host_enqueue_ms": 3382.451545,
+        "decode_device_drain_ms": 0.053651,
+        "decode_host_enqueue_ms_per_step": 26.4254026953125,
+        "decode_device_drain_ms_per_step": 0.0004191484375,
+        "decode_transitions": 128,
+        "decode_tok_s": 37.84177483344803,
+        "client_wall_s": 12.459331737000001,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626783679698396,
+            2626792756524937
+          ],
+          "decode": [
+            2626792756530077,
+            2626796139035273
+          ]
+        },
+        "arm": "parent",
+        "warmup": false
+      },
+      "breakdown": {
+        "pack8:T128:grid131072": {
+          "launches": 5120,
+          "device_ms": 459.023715
+        },
+        "pack8:T128:grid65536": {
+          "launches": 3840,
+          "device_ms": 165.405045
+        },
+        "pack8:T128:grid32768": {
+          "launches": 10280,
+          "device_ms": 262.751897
+        },
+        "pack8:T256:grid16384": {
+          "launches": 12880,
+          "device_ms": 100.398359
+        }
+      },
+      "decode_top_ms_per_step": {
+        "gguf_k_pack8_prefill_out_kernel<float, float, 8>": 7.7154610625,
+        "gguf_k_pack8_prefill_out_kernel<float, float, 6>": 2.04132646875,
+        "qwen4_exp_gdn_decode_f32_kernel": 1.6300404140625,
+        "qwen4_exp_gr_down_pack8_decode_kernel": 1.551426375,
+        "qwen4_exp_gr_up_mean_pack8_decode_kernel": 1.1765630234375,
+        "q4_k_selected_dual_silu_logical128_k2048_t32_kernel": 1.1377021796875,
+        "qsa_sparse_attention_paged_bf16_ordered_values_v2_f32_kernel": 1.1305767421875,
+        "q5_gate_k2048_block_t32_decode_kernel": 0.888621421875,
+        "down_k512_block_t32_decode_kernel<6, 1>": 0.79627696875,
+        "dense_gemv_out_kernel<float, float, false>": 0.6866788515625,
+        "down_k512_block_t32_decode_kernel<5, 2>": 0.445920359375,
+        "grouped_rmsnorm_bf16_f32_kernel": 0.3910844375,
+        "dense_gemv_f32_bf16w_f32_out_kernel": 0.3441031953125,
+        "qsa_topk_expand_f32_i64_kernel": 0.2950952109375,
+        "qwen35_router_select_cast_bf16_kernel": 0.24936909375,
+        "qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel": 0.230064671875
+      }
+    },
+    "default": {
+      "sample": {
+        "case_id": "general_en-p4096",
+        "category": "general_en",
+        "prompt_tokens": 4096,
+        "prompt_token_ids_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "repetition": 0,
+        "prefill_ms": 9071.192438,
+        "prefill_tok_s": 451.5393128296459,
+        "decode_ms": 3338.382042,
+        "prefill_host_enqueue_ms": 9071.118459,
+        "prefill_device_drain_ms": 0.073979,
+        "decode_host_enqueue_ms": 3338.345794,
+        "decode_device_drain_ms": 0.036248,
+        "decode_host_enqueue_ms_per_step": 26.080826515625,
+        "decode_device_drain_ms_per_step": 0.0002831875,
+        "decode_transitions": 128,
+        "decode_tok_s": 38.34192683450817,
+        "client_wall_s": 12.40957448,
+        "output_token_count": 129,
+        "output_token_ids_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+        "phase_windows_ns": {
+          "prefill": [
+            2626799568248294,
+            2626808639440732
+          ],
+          "decode": [
+            2626808639445651,
+            2626811977827693
+          ]
+        },
+        "arm": "default",
+        "warmup": false
+      },
+      "breakdown": {
+        "pack8:T128:grid131072": {
+          "launches": 5120,
+          "device_ms": 458.869905
+        },
+        "pack8:T128:grid65536": {
+          "launches": 3840,
+          "device_ms": 165.115659
+        },
+        "pack8:T128:grid32768": {
+          "launches": 5120,
+          "device_ms": 223.087202
+        },
+        "narrow:T256:grid32768": {
+          "launches": 12880,
+          "device_ms": 88.586403
+        },
+        "narrow:T128:grid32768": {
+          "launches": 5160,
+          "device_ms": 36.056874
+        }
+      },
+      "decode_top_ms_per_step": {
+        "gguf_k_pack8_prefill_out_kernel<float, float, 8>": 6.617755984375,
+        "gguf_k_pack8_prefill_out_kernel<float, float, 6>": 2.0418240234375,
+        "qwen4_exp_gdn_decode_f32_kernel": 1.6294690390625,
+        "qwen4_exp_gr_down_pack8_decode_kernel": 1.550766609375,
+        "qwen4_exp_gr_up_mean_pack8_decode_kernel": 1.178101421875,
+        "q4_k_selected_dual_silu_logical128_k2048_t32_kernel": 1.1393200859375,
+        "qsa_sparse_attention_paged_bf16_ordered_values_v2_f32_kernel": 1.1319579609375,
+        "q5_gate_k2048_block_t32_decode_kernel": 0.8882125703125,
+        "down_k512_block_t32_decode_kernel<6, 1>": 0.795415046875,
+        "q8_narrow_dpp_decode_kernel<256, 4>": 0.6920812734375,
+        "dense_gemv_out_kernel<float, float, false>": 0.6849722734375,
+        "down_k512_block_t32_decode_kernel<5, 2>": 0.445907171875,
+        "grouped_rmsnorm_bf16_f32_kernel": 0.3920945625,
+        "dense_gemv_f32_bf16w_f32_out_kernel": 0.3465625,
+        "qsa_topk_expand_f32_i64_kernel": 0.295136328125,
+        "q8_narrow_dpp_decode_kernel<128, 8>": 0.281694328125
+      }
+    }
+  },
+  "trace_transition_buckets": {
+    "2048x512": {
+      "affected_launches": 12880,
+      "parent_bucket_launches": 12880,
+      "default_parent_bucket_launches": 0,
+      "combined_device_delta_ms_per_step": -0.09228090625
+    },
+    "512x2048": {
+      "affected_launches": 5160,
+      "parent_bucket_launches": 10280,
+      "default_parent_bucket_launches": 5120,
+      "combined_device_delta_ms_per_step": -0.0281861015625
+    }
+  },
+  "notes": [
+    "One request, 4096-row chunk, BF16 KV, compact greedy capture, three measured unprofiled repetitions per case and arm after a warmup pair.",
+    "Parent arm suppresses only the new registry key; no graph captures contain these dense projections. No prepared or duplicated weights in the registered path.",
+    "ROCm parent workgroup/grid buckets can include other projections with the same grid. The trace reports the combined parent and candidate bucket delta, not a per-projection bandwidth claim.",
+    "The matched public request confirms selection and output IDs, not API throughput. No performance claim on gfx1100."
+  ]
+}

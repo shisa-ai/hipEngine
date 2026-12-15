@@ -143,15 +143,12 @@ def test_production_resolution_incumbent_route_with_strict_fallbacks() -> None:
         assert item["strict_fallback_variant"]
 
 
-def test_batch_invariant_fails_closed_to_strict() -> None:
+def test_batch_invariant_is_refused_until_its_plan_is_registered() -> None:
+    from hipengine.execution_profiles import MissingRuntimeProfilePlanError
+
     _register()
-    resolved = _resolution(ExecutionProfile.BATCH_INVARIANT)
-    assert resolved.profile is ExecutionProfile.BATCH_INVARIANT
-    assert resolved.fell_back_to_strict is True
-    assert resolved.source_profile is ExecutionProfile.STRICT
-    # Selections are the strict (exact/unfused) set.
-    for item in resolved.manifest["selections"]:
-        assert item["strict_fallback_variant"] == item["selected_variant"]
+    with pytest.raises(MissingRuntimeProfilePlanError, match="no batch_invariant execution-profile plan"):
+        _resolution(ExecutionProfile.BATCH_INVARIANT)
 
 
 def test_manifest_hash_is_stable_across_resolutions() -> None:

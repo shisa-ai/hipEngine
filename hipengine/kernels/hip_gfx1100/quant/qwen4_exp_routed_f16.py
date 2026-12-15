@@ -1,6 +1,6 @@
 """Wide-tile routed-expert F16 WMMA GEMMs over raw GGUF expert weights.
 
-The kernels read the raw Q4_K / Q5_K / Q5_1 / Q8_0 expert tensors directly,
+The kernels read the raw Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0 expert tensors directly,
 decode each weight tile to F16 once per ``tile_rows`` grouped rows, and
 accumulate in F32 with no repair pass. Inputs and outputs are BF16 rows in
 the grouped (expert-sorted) order produced by the grouped MoE scheduler.
@@ -32,6 +32,7 @@ ROUTED_F16_GGML_TYPES = {
     "gguf_q8_0": 8,
     "gguf_q4_k": 12,
     "gguf_q5_k": 13,
+    "gguf_q6_k": 14,
 }
 ROUTED_F16_GATE_UP_VARIANT = "selected_routed_f16_dual_silu_wmma_prefill_bf16_bf16_out"
 ROUTED_F16_LINEAR_VARIANT = "selected_routed_f16_wmma_prefill_bf16_bf16_out"
@@ -41,8 +42,9 @@ _LINEAR_TILE_ROWS = {
     "gguf_q8_0": (16, 48, 64),
     "gguf_q4_k": (16, 48),
     "gguf_q5_k": (16, 48),
+    "gguf_q6_k": (16, 48, 64),
 }
-_K_BLOCK = {"gguf_q5_1": 64, "gguf_q8_0": 64, "gguf_q4_k": 256, "gguf_q5_k": 256}
+_K_BLOCK = {"gguf_q5_1": 64, "gguf_q8_0": 64, "gguf_q4_k": 256, "gguf_q5_k": 256, "gguf_q6_k": 256}
 
 
 def plan_qwen4_exp_routed_f16_build(
@@ -278,6 +280,7 @@ qwen4_exp_q5_1_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q5_1")
 qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q8_0")
 qwen4_exp_q4_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q4_k")
 qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q5_k")
+qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q6_k")
 
 
 def register_qwen4_exp_routed_f16_kernels(*, replace: bool = False) -> None:
@@ -295,6 +298,7 @@ def register_qwen4_exp_routed_f16_kernels(*, replace: bool = False) -> None:
         ("gguf_q8_0", qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out),
         ("gguf_q4_k", qwen4_exp_q4_k_routed_f16_linear_bf16_bf16_out),
         ("gguf_q5_k", qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out),
+        ("gguf_q6_k", qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out),
     ):
         register(
             KernelKey("hip_gfx1100", "moe_linear", quant, ROUTED_F16_LINEAR_VARIANT),
@@ -329,6 +333,7 @@ __all__ = [
     "qwen4_exp_q5_1_routed_f16_linear_bf16_bf16_out",
     "qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out",
     "qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out",
+    "qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out",
     "qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out",
     "qwen4_exp_routed_f16_tile_map",
     "register_qwen4_exp_routed_f16_kernels",

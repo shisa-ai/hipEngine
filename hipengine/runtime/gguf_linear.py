@@ -26,10 +26,24 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import lookup_f16_mirror
 from hipengine.kernels.hip_gfx1100.linear.dense_f16_gemm import (
     register_dense_f16_gemm_kernels,
 )
-from hipengine.kernels.hip_gfx1100.linear.dense_gemv import register_dense_gemv_kernels
+from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+    DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
+    DENSE_BF16_K2048_ROWTILE8_VARIANT,
+    dense_bf16_k2048_rowtile8_admissible,
+    register_dense_gemv_kernels,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    Q8_BLOCK_STAGE_PREFILL_VARIANT,
+    Q8_FIXED_DECODE_THREADS,
+    Q8_FIXED_DECODE_VARIANT,
+    Q8_FIXED_PREFILL_VARIANT,
+    Q8_GROUP4_PREFILL_VARIANT,
     gguf_q8_0_dual_gemv_bf16_bf16_out,
+    q8_0_block_stage_prefill_admissible,
+    q8_0_coltile_checked_int32_admissible,
     q8_0_coltile_dpp_checked_full_rows_qualified,
+    q8_0_fixed_prefill_admissible,
+    q8_0_group4_prefill_admissible,
     register_gguf_k_gemv_kernels,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
@@ -726,8 +740,11 @@ class WideF16ActivationWorkspace:
 
     ptr: int
     nbytes: int
+    pack_nbytes: int = 0
 
     def __post_init__(self) -> None:
+        if self.pack_nbytes < 0 or (self.pack_nbytes and (self.ptr + self.nbytes) % 16):
+            raise ValueError('invalid wide Q8 packing workspace')
         if int(self.ptr) <= 0 or int(self.nbytes) <= 0:
             raise ValueError("wide F16 activation workspace must be non-empty")
 
@@ -900,8 +917,9 @@ def wide_f16_activation_session(
     *,
     workspace_ptr: int = 0,
     workspace_nbytes: int = 0,
+    pack_nbytes: int = 0,
 ) -> Iterator[None]:
-    """Bind a bounded device workspace for the wide route's activation hoist."""
+    """Reserve the optional packing tail outside the activation and mirror span."""
 
     pair = _wide_f16_activation_pair.get()
     if pair is not None and not _owns_wide_f16_pair(pair):
@@ -910,7 +928,8 @@ def wide_f16_activation_session(
     if enabled and (int(workspace_ptr) or int(workspace_nbytes)):
         workspace = WideF16ActivationWorkspace(
             ptr=int(workspace_ptr),
-            nbytes=int(workspace_nbytes),
+            nbytes=int(workspace_nbytes) - int(pack_nbytes),
+            pack_nbytes=int(pack_nbytes),
         )
     _invalidate_wide_f16_pair()
     token = _wide_f16_activation_workspace.set(workspace)
@@ -1024,6 +1043,23 @@ def _wide_f16_activation_stage_ptr(count: int) -> int:
     return int(workspace.ptr)
 
 
+def _wide_packed_key(key, rows, k, n, kwargs):
+    """Keep short prompts and unsupported tiles on the raw-weight sibling."""
+    workspace = wide_f16_activation_workspace()
+    if (workspace is None or not workspace.pack_nbytes or not 2048 <= rows <= 4096
+            or k % 128 or n % 128 or k * n // 32 * 34 > workspace.pack_nbytes
+            or kwargs.get('library') is not None):
+        return key
+    variant = ('dense_wide128x128_f16in_f32_f32_out'
+               if key.variant == _DENSE_WIDE_LONG_K_VARIANT else key.variant)
+    packed = KernelKey(key.backend, key.layer, key.quant, variant + '_packed')
+    if not is_registered(packed):
+        return key
+    kwargs.update(scratch_ptr=workspace.ptr + workspace.nbytes,
+                  scratch_nbytes=workspace.pack_nbytes)
+    return packed
+
+
 def _launch_dense_wide_f16_staged(
     fn,
     weight: GGUFDeviceWeight,
@@ -1075,12 +1111,6 @@ def _launch_dense_wide_f16_staged(
     key = _dense_wide_f16_long_k_key(
         key, rows=rows, in_features=in_features, out_features=out_features,
     )
-    sibling = resolve(
-        backend=key.backend,
-        layer=key.layer,
-        quant=key.quant,
-        variant=key.variant,
-    )
     stage_kwargs = dict(kwargs)
     library = stage_kwargs.get("library")
     if libraries is not None:
@@ -1091,6 +1121,11 @@ def _launch_dense_wide_f16_staged(
         f32_to_f16,
     )
 
+    # Pair ownership compares the activation key. Packing changes only the
+    # weight reader and cannot overwrite a staged or mirrored activation.
+    reader = _wide_packed_key(key, rows, in_features, out_features, stage_kwargs)
+    sibling = resolve(backend=reader.backend, layer=reader.layer,
+                      quant=reader.quant, variant=reader.variant)
     mirror_ptr = lookup_f16_mirror(x_ptr, count)
     if mirror_ptr:
         # A producer already wrote half(x) for this exact buffer; read it in
@@ -1140,7 +1175,7 @@ def _wide_f16_consumer_key(
                                          out_features=out_features)
     dispatch = _raw_k_prefill_rowbatch_dispatch(dispatch, rows=rows, in_features=in_features,
         out_features=out_features, row_batch=raw_k_prefill_rowbatch(),
-        variant="coltile8" if raw_k_prefill_variant() == "coltile8_wave_scale" else raw_k_prefill_variant())
+        variant=_raw_k_base_geometry(raw_k_prefill_variant()))
     dispatch = _q8_dense_wide_dispatch(dispatch, rows=rows, in_features=in_features,
                                         out_features=out_features, weight=weight)
     dispatch = _raw_k_staged_f32_dispatch(dispatch, weight=weight)
@@ -1314,12 +1349,30 @@ _RAW_K_PREFILL_VARIANTS = frozenset(
         "coltile",
         "coltile8",
         "coltile8_wave_scale",
+        "coltile8_wave_scale_checked",
+        "coltile8_wave_scale_fixed",
+        "coltile8_wave_scale_fixed_group4",
+        "coltile8_wave_scale_fixed_group4_stage",
         "coltile8x8",
         "coltile16",
         "coltile16x4",
         "coltile32",
     }
 )
+_RAW_K_GROUP4_VARIANTS = frozenset({"coltile8_wave_scale_fixed_group4", "coltile8_wave_scale_fixed_group4_stage"})
+_RAW_K_FIXED_VARIANTS = _RAW_K_GROUP4_VARIANTS | {"coltile8_wave_scale_fixed"}
+_RAW_K_CHECKED_VARIANTS = _RAW_K_FIXED_VARIANTS | {"coltile8_wave_scale_checked"}
+_RAW_K_WAVE_SCALE_VARIANTS = _RAW_K_CHECKED_VARIANTS | {"coltile8_wave_scale"}
+_QWEN4_CHECKED_Q8_SHAPES = frozenset({
+    (2048, 8192), (2048, 4096), (4096, 2048),
+    (2048, 512), (512, 2048), (8192, 256),
+})
+
+
+def _raw_k_base_geometry(variant: str) -> str:
+    return "coltile8" if variant in _RAW_K_WAVE_SCALE_VARIANTS else variant
+
+
 # Default None means no execution owner selected a slab yet; owners that
 # explicitly disable row reuse set 0 and keep it.
 _raw_k_prefill_rowbatch: ContextVar[int | None] = ContextVar(
@@ -3195,32 +3248,34 @@ def _dense_f16_gemm_dispatch(
     rows: int,
     in_features: int,
     out_features: int,
+    threads: int | None = None,
 ) -> GGUFLinearDispatch:
-    """Route multi-row FP32 projections over uncompressed weights to F16 WMMA.
-
-    Selected by the owning runner's manifest. The scalar FP32 GEMV owner
-    stays the dispatch for every other profile, for decode-shaped rows, and
-    for K extents the WMMA stage cannot tile.
-    """
-
-    if (
-        dict(_dense_f16_gemm_variants.get()).get(dispatch.key.quant) != _DENSE_F16_GEMM_VARIANT
-        or dispatch.abi != "dense_bf16"
-        or dispatch.key.layer != "dense_gemv"
-        or dispatch.key.variant != "f32_hidden_f32_out"
-        or rows < _DENSE_F16_GEMM_MIN_ROWS
-        or out_features < _DENSE_F16_GEMM_MIN_OUT_FEATURES
-        or in_features <= 0
-        or in_features % 32
-    ):
+    """Route FP32 projections over dense weights per the owning manifest."""
+    if (dispatch.abi != "dense_bf16" or dispatch.key.layer != "dense_gemv"
+            or dispatch.key.variant != "f32_hidden_f32_out"):
         return dispatch
-    key = KernelKey(
-        dispatch.key.backend,
-        dispatch.key.layer,
-        dispatch.key.quant,
-        _DENSE_F16_GEMM_VARIANT,
-    )
-    if not is_registered(key):
+    variants = dict(_dense_f16_gemm_variants.get())
+    variant = variants.get(dispatch.key.quant)
+    if (variant == DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT
+            and threads in (None, 0, 256)
+            and dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features)):
+        scope = "bf16_wide" if out_features >= 2048 else "bf16_indexer"
+        variant = variants.get(scope, variant)
+    if variant in (DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT, DENSE_BF16_K2048_ROWTILE8_VARIANT):
+        if threads not in (None, 0, 256) or not dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features):
+            return dispatch
+        if variant == DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT and not is_registered(
+            KernelKey(dispatch.key.backend, dispatch.key.layer, dispatch.key.quant, variant)
+        ):
+            variant = DENSE_BF16_K2048_ROWTILE8_VARIANT
+    elif variant == _DENSE_F16_GEMM_VARIANT:
+        if (rows < _DENSE_F16_GEMM_MIN_ROWS or out_features < _DENSE_F16_GEMM_MIN_OUT_FEATURES
+                or in_features <= 0 or in_features % 32):
+            return dispatch
+    else:
+        return dispatch
+    key = KernelKey(dispatch.key.backend, dispatch.key.layer, dispatch.key.quant, variant)
+    if variant == _DENSE_F16_GEMM_VARIANT and not is_registered(key):
         _ensure_linear_kernel_registered(key)
     if not is_registered(key):
         return dispatch
@@ -3702,6 +3757,25 @@ def _q4_t16_dual_rowtile_silu_dispatch(
     )
     _ensure_linear_kernel_registered(candidate)
     return candidate if is_registered(candidate) else None
+
+
+_batch_rowtile_width: ContextVar[int] = ContextVar("batch_rowtile_width", default=0)
+
+
+@contextlib.contextmanager
+def batch_rowtile_session(rows: int) -> Iterator[None]:
+    """Bind the physical decode width, not an expert or prefill row count."""
+    token = _batch_rowtile_width.set(rows)
+    try:
+        yield
+    finally:
+        _batch_rowtile_width.reset(token)
+
+
+def _batch_rowtile_groups(rows: int) -> list[tuple[int, int]] | None:
+    if _ROWTILE_MAX_ROWS < rows <= 2 * _ROWTILE_MAX_ROWS and rows == _batch_rowtile_width.get():
+        return _rowtile8_row_chunks(rows)
+    return None
 
 
 def _rowtile_dispatch(
@@ -4433,17 +4507,33 @@ def _raw_k_coltile_pipelined_dispatch(
     Every other shape keeps the plain DPP leaf, which stays the owner of decode
     rows, prefill tails and all unqualified Q8_0 dense geometry.
 
-    All rewrites are ``is_registered``-guarded, so the chain degrades in order:
-    checked full-rows -> DPP -> pipelined -> wave-scale parent -> unscaled exact
-    parent.
+    The Qwen4-35B policy tries the fixed-K/N or grouped-order eight-row leaf
+    on their respective supported shapes, then the same checked full-row
+    fallback. All rewrites are ``is_registered``-guarded.
     """
     if dispatch.abi != "raw" or dispatch.key.variant != "coltile8_rowbatch4_wave_scale_f32_f32_out":
         return dispatch
     preferred: list[str] = []
     if _q8_dpp_reduction_raw() != "0":
-        # The DPP family flag governs both DPP leaves: the checked full-rows
-        # sibling is a narrowing of the plain DPP leaf, not a separate family.
-        if q8_0_coltile_dpp_checked_full_rows_qualified(rows, in_features, out_features):
+        # The owner can disable the whole DPP family, including checked tiles.
+        policy = raw_k_prefill_variant()
+        if (policy in _RAW_K_CHECKED_VARIANTS and 512 <= rows <= 4096
+                and (in_features, out_features) in _QWEN4_CHECKED_Q8_SHAPES):
+            if (policy == "coltile8_wave_scale_fixed_group4_stage"
+                    and q8_0_block_stage_prefill_admissible(rows, in_features, out_features)):
+                preferred.append(Q8_BLOCK_STAGE_PREFILL_VARIANT)
+            if (policy in _RAW_K_GROUP4_VARIANTS
+                    and q8_0_group4_prefill_admissible(rows, in_features, out_features)):
+                preferred.append(Q8_GROUP4_PREFILL_VARIANT)
+            if (policy in _RAW_K_FIXED_VARIANTS
+                    and q8_0_fixed_prefill_admissible(rows, in_features, out_features)):
+                preferred.append(Q8_FIXED_PREFILL_VARIANT)
+            for batch in (8, 4):
+                if q8_0_coltile_checked_int32_admissible(rows, in_features, out_features, 8, batch):
+                    preferred.append(
+                        f"coltile8_rowbatch{batch}_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
+                    )
+        elif q8_0_coltile_dpp_checked_full_rows_qualified(rows, in_features, out_features):
             preferred.append(
                 "coltile8_rowbatch4_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
             )
@@ -5741,8 +5831,17 @@ def _launch_gguf_linear_impl(
         _wmma_scope,
         _weight_layer_index(weight) if not _wmma_scope.is_empty else None,
     )
+    fixed_q8_decode = False
+    if rows == 1 and registered_variant is None and activation_dtype == output_dtype == "f32":
+        fixed_threads = Q8_FIXED_DECODE_THREADS.get((in_features, out_features))
+        if fixed_threads is not None:
+            effective_threads = threads or _pack8_gemv_decode_threads(
+                rows=rows, out_features=out_features, variant="pack8_gemv_f32_f32_out",
+            ) or 128
+            fixed_q8_decode = effective_threads == fixed_threads
     cache_key = (
         generation(),
+        fixed_q8_decode,
         _dense_wide_key,
         _staged_f32_key,
         _wmma_scope_key,
@@ -5786,6 +5885,7 @@ def _launch_gguf_linear_impl(
         has_raw_weight_sidecar,
         f16w_sidecar,
         _dense_f16_gemm_variants.get(),
+        threads not in (None, 0, 256),
     )
     cached = _DISPATCH_RESOLVE_CACHE.get(cache_key)
     if cached is None:
@@ -5897,6 +5997,7 @@ def _launch_gguf_linear_impl(
             rows=rows,
             in_features=in_features,
             out_features=out_features,
+            threads=threads,
         )
         dispatch = _dense_bf16_wmma_dispatch(
             dispatch,
@@ -5958,10 +6059,10 @@ def _launch_gguf_linear_impl(
             in_features=in_features,
             out_features=out_features,
             row_batch=raw_k_rowbatch,
-            variant="coltile8" if raw_k_variant == "coltile8_wave_scale" else raw_k_variant,
+            variant=_raw_k_base_geometry(raw_k_variant),
         )
         dispatch = _raw_k_wave_scale_dispatch(
-            dispatch, enabled=raw_k_variant == "coltile8_wave_scale")
+            dispatch, enabled=raw_k_variant in _RAW_K_WAVE_SCALE_VARIANTS)
         dispatch = _q8_dense_wide_dispatch(
             dispatch,
             rows=rows,
@@ -6026,6 +6127,12 @@ def _launch_gguf_linear_impl(
         # Off unless explicitly bound, and it never claims a dispatch the exact
         # chain would otherwise own. See the docstring for the gate it owes.
         dispatch = _raw_k_staged_f32_dispatch(dispatch, weight=weight)
+        if fixed_q8_decode and dispatch.abi == "raw" and (
+            dispatch.key.layer, dispatch.key.quant, dispatch.key.variant
+        ) == ("linear", "gguf_q8_0", "pack8_gemv_f32_f32_out"):
+            candidate = replace(dispatch.key, variant=Q8_FIXED_DECODE_VARIANT)
+            if is_registered(candidate):
+                dispatch = GGUFLinearDispatch(candidate, dispatch.abi)
         _ensure_linear_kernel_registered(dispatch.key)
         fn = resolve(
             backend=dispatch.key.backend,
@@ -6043,6 +6150,39 @@ def _launch_gguf_linear_impl(
         )
         _DISPATCH_RESOLVE_CACHE[cache_key] = cached
     abi, fn, dispatch_backend, layer, quant, variant = cached
+    # Only split the scalar F32 fallback. Keep specialized projections and
+    # explicit variants intact. Resolve children normally so telemetry and
+    # variant-scoped libraries describe the kernels that actually launch.
+    if (
+        f_rowtile and abi == "raw" and variant == "prefill_f32_f32_out"
+        and registered_variant is None and not threads and out_features % 8 == 0
+    ):
+        groups = _batch_rowtile_groups(rows)
+        if groups is not None:
+            parent = GGUFLinearDispatch(KernelKey(dispatch_backend, layer, quant, variant), abi)
+            child = _rowtile_dispatch(
+                parent, rows=groups[0][0], in_features=in_features, use_rowtile=True,
+            )
+            if child != parent and is_registered(child.key):
+                tile = resolve(
+                    backend=dispatch_backend, layer=layer, quant=quant, variant=child.key.variant,
+                )
+                tile_kwargs = {"stream": stream, "runtime": runtime}
+                tile_library = _variant_scoped_library(libraries, child.key)
+                if tile_library is not None:
+                    tile_kwargs["library"] = tile_library
+                _invalidate_wide_f16_pair()
+                for count, base in groups:
+                    _record_gguf_linear_dispatch(
+                        backend=dispatch_backend, layer=layer, quant=quant, variant=child.key.variant,
+                        abi=abi, rows=count, in_features=in_features, out_features=out_features,
+                        activation_dtype=activation_dtype, output_dtype=output_dtype,
+                    )
+                    _LAUNCH_ABI[abi](
+                        tile, weight, x_ptr + base * in_features * 4, out_ptr + base * out_features * 4,
+                        count, in_features, out_features, tile_kwargs,
+                    )
+                return
     iq_staged_variant = None
     if (
         abi == "raw"

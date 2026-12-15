@@ -322,13 +322,9 @@ class Qwen4ExpBatchQsaIndexState:
             raise ValueError(
                 f"max_positions {capacity} holds no complete {ratio}-token index block"
             )
-        if complete_blocks < budget:
-            # ``topk_expand_rows_f32_i64`` requires score_stride >= budget, so a
-            # narrower index space could not even be scanned by the selection.
-            raise ValueError(
-                f"max_positions {capacity} gives {complete_blocks} complete index "
-                f"blocks, fewer than the selection budget {budget}"
-            )
+        # Short slots are dense-only. select_active_device rejects rows with
+        # <= budget complete blocks before launching top-k, so its score
+        # stride requirement applies only to slots that can become sparse.
         if total_positions - 1 > _QSA_INDEX_MAX_PHYSICAL_POSITION:
             raise ValueError(
                 f"total physical positions {total_positions} exceed the int32 "
@@ -601,6 +597,41 @@ class Qwen4ExpBatchQsaIndexState:
         """
 
         return self.publish(self.validate_rows(slot_ids), packed=packed)
+
+    def publish_single(self, cursor: int, packed: Qwen4ExpBatchPackedMetadataViews) -> None:
+        """Refresh a validated single row without rebuilding its slot mapping."""
+        active = self._require_active()
+        positions = active.positions_device
+        if positions.ptr != packed.index_position.ptr:
+            positions = Tensor.from_handle(
+                packed.index_position.ptr, (1,), DType.INT64, Device("hip", 0)
+            )
+        self.active = Qwen4ExpBatchQsaIndexActiveRows(
+            rows=1, slot_ids=active.slot_ids, slots=active.slots,
+            positions=np.array([cursor - 1], dtype=np.int64),
+            blocks=np.array([cursor // self.compression_ratio], dtype=np.int64),
+            positions_device=positions,
+        )
+
+    def reuse_attention_positions_after_append(self) -> None:
+        """Refresh selection metadata for the full row set without a device copy."""
+        active = self._require_active()
+        attention = self.attention.active
+        if attention is None or active.slot_ids != attention.slot_ids:
+            raise RuntimeError("QSA index must match the full attention row set")
+        cursors = self.cursor_host[active.slots]
+        positions = cursors - 1
+        if not np.array_equal(positions, self.attention.position_host[:active.rows]):
+            raise RuntimeError("QSA index query positions do not match the appended attention rows")
+        # The append used this same device vector to write each new index key.
+        self.active = Qwen4ExpBatchQsaIndexActiveRows(
+            rows=active.rows,
+            slot_ids=active.slot_ids,
+            slots=active.slots,
+            positions=positions,
+            blocks=cursors // self.compression_ratio,
+            positions_device=attention.position,
+        )
 
     def partition_rows(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Split active rows into ``(dense, sparse)`` row-index groups.

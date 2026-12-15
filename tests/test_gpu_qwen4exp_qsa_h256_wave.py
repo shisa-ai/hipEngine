@@ -52,14 +52,15 @@ def test_h256_wave_registration_and_reject_wrong_dimension():
 
 
 class Fixture:
-    def __init__(self, rows, stride, edge=False, page256=False):
+    def __init__(self, rows, stride, edge=False, page256=False, query_heads=24):
         self.rows, self.stride = rows, stride
+        self.query_heads = query_heads
         self.page256 = page256
         self.runtime = get_hip_runtime()
         self.allocations = []
         rng = np.random.default_rng(506)
         capacity = 4352
-        self.query = rng.normal(0, 0.4, (rows, 24, 256)).astype(np.float32)
+        self.query = rng.normal(0, 0.4, (rows, self.query_heads, 256)).astype(np.float32)
         self.key = float_array_to_bf16_bits(rng.normal(0, 0.4, (capacity, 2, 256)).astype(np.float32))
         self.value = float_array_to_bf16_bits(rng.normal(0, 0.4, (capacity, 2, 256)).astype(np.float32))
         self.tables = np.stack([rng.permutation(17) for _ in range(rows)]).astype(np.int32)
@@ -100,7 +101,7 @@ class Fixture:
         target = self.output if candidate else self.parent
         fn(self.dq.ptr, self.dk.ptr, self.dv.ptr, self.ds.ptr, self.dc.ptr,
            target.ptr, self.spans, rows=self.rows, selected_stride=self.stride,
-           block_size=256, query_heads=24, kv_heads=2, head_dim=256,
+           block_size=256, query_heads=self.query_heads, kv_heads=2, head_dim=256,
            library=self.library, runtime=self.runtime)
         self.runtime.device_synchronize()
 

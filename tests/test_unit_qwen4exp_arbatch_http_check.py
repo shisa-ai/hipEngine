@@ -37,6 +37,17 @@ def _body(decode: object, *, available: bool = True) -> dict:
     return {"object": "hipengine.decode_telemetry", "available": available, "decode": decode}
 
 
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('alpha beta gamma delta epsilon.', ('alpha', ' beta gamma')),
+    ("I'm sorry, but I cannot repeat that.", ("I'm", ' sorry, but')),
+    ('one  two three four', ('one', '  two three')),
+    ('short', None),
+    ('', None),
+])
+def test_stop_probe_uses_an_actual_interior_sequence(text, expected) -> None:
+    assert harness.stop_probe(text) == expected
+
+
 def test_width_delta_reports_per_width_step_counts() -> None:
     before = _body({"ar_batch": {"step_widths": {"1": 2}}})
     after = _body({"ar_batch": {"step_widths": {"1": 2, "4": 17}}})

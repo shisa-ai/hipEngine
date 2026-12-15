@@ -16,10 +16,45 @@ from hipengine.execution_profiles import (
     registered_runtime_profile_keys,
     resolve_runtime_profile,
 )
+from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import QSA_HEAD_QUAD_SINGLE_EXP_VARIANT
+from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+    DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
+    DENSE_BF16_K2048_ROWTILE8_VARIANT,
+)
+from hipengine.kernels.hip_gfx1100.moe.router import QWEN4_ROUTER_FIXED_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    DOWN_K512_DECODE_BLOCK_VARIANT,
+    GR_UP_K256_PARALLEL_PREFILL_VARIANT,
+    Q5_GATE_DECODE_BLOCK_VARIANT,
+    Q5_GROUPED_K512_PINGPONG_VARIANT,
+    Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
+    Q6_GROUPED_K512_COL8_DPP_VARIANT,
+    Q6_VOCAB_FIXED_DECODE_VARIANT,
+    Q8_BLOCK_STAGE_PREFILL_VARIANT,
+    Q8_FIXED_PREFILL_VARIANT,
+    Q8_GROUP4_PREFILL_VARIANT,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import Q4_GATE_DECODE_NATIVE_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_selected_prefill import (
+    Q4K_REPAIR_WAVE32_VARIANT,
+    Q4K_RISK_TOKEN_PACKED_VARIANT,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+    Q5K_RISK_TOKEN_PACKED_VARIANT,
+)
+from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
+from hipengine.loading.qwen4_exp_gguf import QWEN3_8_FLASH_NEXT, QWEN4_35B_A3B
 
 QWEN4_EXP_MODEL = "qwen4_exp_gguf"
 QWEN4_EXP_BACKEND = "hip_gfx1151"
 QWEN4_EXP_QUANTS = ("gguf_q4_k_m", "gguf_ud_q4_k_xl")
+#: Plan key for the Qwen4-35B-A3B geometry. Its plans are the Flash-Next UD
+#: plans re-expressed on its own scopes: the strict plan adds its exact
+#: shape-specific routes, and production takes the UD production lane.
+QWEN4_35B_A3B_QUANT = QWEN4_35B_A3B_UD_Q4_K_XL
+#: Quants the binder runs on the UD production lane (arithmetic recovery plus
+#: the F16-operand route composition) rather than the integer Q4_K_M lane.
+UD_LANE_QUANTS = ("gguf_ud_q4_k_xl", QWEN4_35B_A3B_QUANT)
 PRODUCTION_MOE_PREFILL_ENV = "HIPENGINE_QWEN4_EXP_PRODUCTION_MOE_PREFILL"
 Q8_MMQ_PREFILL_ENV = "HIPENGINE_QWEN4_EXP_Q8_MMQ_PREFILL"
 Q8_WMMA_LAYERS_ENV = "HIPENGINE_QWEN4_EXP_Q8_WMMA_LAYERS"
@@ -30,7 +65,7 @@ Q8_WMMA_LAYERS_ENV = "HIPENGINE_QWEN4_EXP_Q8_WMMA_LAYERS"
 # arithmetic-recovery plan. The complete composition passes the calibrated
 # production envelope against strict, and every route keeps its strict
 # fallback.
-F16_ROUTE_QUANTS = ("gguf_ud_q4_k_xl",)
+F16_ROUTE_QUANTS = ("gguf_ud_q4_k_xl", QWEN4_35B_A3B_QUANT)
 # The opt-in fast profile is where a reduced-precision route lands before its
 # production gate. It carries no route beyond the production plan at present.
 FAST_QUANTS = F16_ROUTE_QUANTS
@@ -185,6 +220,7 @@ _ROUTER_DPP_EVIDENCE = (
 # the owner publication makes inert is still reported.
 _ROUTER_VARIANT_ENV = "HIPENGINE_QWEN4_EXP_ROUTER_VARIANT"
 _ROUTER_TILE4_VARIANT = "f32_hidden_token_tile4_dense_exact"
+_ROUTER_PRODUCER_SCOPE = "qwen4exp_multirow_f32_router"
 _ROUTER_WARP_REDUCE_VARIANT = "f32_hidden_warp_reduce_dense_exact"
 _ROUTER_DPP_VARIANT = "f32_hidden_token_tile4_dpp_exact"
 # One-barrier ordered DPP passed the natural-input/full-state canonical gate
@@ -212,6 +248,8 @@ def _selected_router_producer_variant(*, recovery: bool = False) -> str:
 _GDN_WIDE_VARIANT = "qwen4exp_sigmoid_wave_norm_prefill"
 _GDN_NARROW_VARIANT = "qwen4exp_sigmoid_wave_norm_narrow_prefill"
 _GDN_NARROW_SCOPE = "prefill_rows_2_4096_serial_gdn_hk16_hv48_d128"
+_GDN_PRESCALE_VARIANT = "qwen4exp_sigmoid_prescale_prefill"
+_QWEN4_GDN_NARROW_SCOPE = "prefill_rows_2_4096_serial_gdn_hk16_hv32_d128"
 # The tile-16 GDN prefill leaf is request-local generator/runner state
 # (``gdn_tile16_variant``), published from the plan's own tiled-GDN selection.
 # ``None`` keeps the directly imported tile-16 parent, which is what the strict
@@ -251,6 +289,11 @@ _DENSE_WIDE_TAIL_EVIDENCE = (
 
 
 _DENSE_F16_GEMM_SCOPE = "prefill_rows_ge64_n_ge16_k_multiple32_dense_projection"
+_PLE_WIDE_SCOPE = "prefill_rows_512_4096_k2048_n2048_or_8192_dense_bf16"
+_INDEXER_SCOPE = "prefill_rows_512_4096_k2048_n128_or_512_dense_bf16"
+_BF16_PROJECTION_SCOPES = {_PLE_WIDE_SCOPE: "bf16_wide", _INDEXER_SCOPE: "bf16_indexer"}
+_DENSE_BF16_K2048_ROWTILE8_SCOPE = "prefill_rows_512_4096_k2048_dense_bf16"
+_DENSE_F16_GEMM_PARENT = "f32_hidden_f32_out"
 
 
 def _dense_f16_gemm_selections(*, production: bool) -> tuple[VariantSelection, ...]:
@@ -487,8 +530,8 @@ def _strict_selections(*, recovery: bool = False) -> tuple[VariantSelection, ...
         ),
         _selection(
             "router_logits",
-            "qwen4exp_multirow_f32_router",
-            "f32_hidden_token_tile4_dense_exact",
+            _ROUTER_PRODUCER_SCOPE,
+            _ROUTER_TILE4_VARIANT,
             "f32_hidden",
             "f32",
             evidence=_ROUTER_F32_TILE4_EVIDENCE,
@@ -565,6 +608,209 @@ def _strict_selections(*, recovery: bool = False) -> tuple[VariantSelection, ...
              _gr_wide_projection_selection(production=False),
              *_dense_f16_gemm_selections(production=False))
     return selections
+
+
+_QWEN4_35B_EXACT_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-routes.json"
+_GROUPED_ROW4 = "selected_grouped_row4_gemv_bf16_bf16_out"
+_SELECTED_DOWN_DECODE_SCOPE = "qwen4exp_c1_routed_down_pack8"
+_SELECTED_DOWN_DECODE_PACK8 = "selected_pack8_gemv_bf16_bf16_out"
+_QSA_PREFILL_SCOPE = "prefill_h256_page256_sparse_rows_ge16"
+_QSA_PREFILL_PAGE256 = "strict_h256_page256_wave_rows_spans"
+_QSA_PREFILL_QUAD16_SCOPE = "prefill_h256_page256_q16_kv2_quad"
+_QSA_PREFILL_QUAD = "strict_h256_head_quad_rows_spans"
+_QWEN4_35B_QSA_PREFILL_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-prefill.json"
+_QWEN4_35B_REPAIR_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-exact-integer-prefill.json"
+_Q4K_REPAIR_SCOPE = "prefill_qwen4_q4k_gate_up_exact_repair"
+_Q4K_IU8 = "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+_Q4K_REPAIR_FALLBACK = "selected_dual_grouped_rowbatch8_out4_expertgrid64_bf16_bf16_out"
+_QWEN4_35B_Q4_REPAIR_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-q4-repair.json"
+_Q5K_REPAIR_SCOPE = "prefill_rows_ge2_q5k_gate_up_exact_repair"
+_Q5K_IU8 = "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+_Q8_RAW_PREFILL_SCOPE = "prefill_policy_qwen4exp_raw_q8_shapes"
+_Q8_WAVE_SCALE = "coltile8_rowbatch4_wave_scale_f32_f32_out"
+_Q8_CHECKED_SCOPE = "prefill_qwen4_35b_dense_q8_complete_tiles"
+_Q8_FIXED_SCOPE = "prefill_qwen4_35b_dense_q8_k512_or_k4096_n2048"
+_Q8_GROUP4_SCOPE = "prefill_qwen4_35b_large_dense_q8_k2048_n8192"
+_Q8_BLOCK_STAGE_SCOPE = "prefill_qwen4_35b_dense_q8_k2048_complete_32_rows"
+_Q8_CHECKED_VARIANT = "coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out"
+_QWEN4_35B_Q8_SCHEDULE_EVIDENCE = "benchmarks/results/2026-12-04-gfx1151-qwen4-q8-schedule.json"
+_ORDERED_SCOPE = "qwen4exp_c1_h256_indexed_sparse_decode"
+_ORDERED_V1 = "strict_ordered_three_pass_spans"
+_ORDERED_V2 = "strict_ordered_three_pass_v2_spans"
+
+
+def _qwen4_35b_exact_selections() -> tuple[VariantSelection, ...]:
+    replacements = {
+        "ungrouped_prefill_rows_ge64_q5k_gate_up": _GROUPED_ROW4,
+        _ORDERED_SCOPE: _ORDERED_V1,
+        _ORDERED_SCOPE + "_v2": _ORDERED_V2,
+        _QSA_PREFILL_SCOPE: _QSA_PREFILL_PAGE256,
+        _Q8_RAW_PREFILL_SCOPE: _Q8_WAVE_SCALE,
+        _GR_DPP_SCOPE: _GR_DPP_VARIANT,
+    }
+    evidence_by_scope = {
+        _QSA_PREFILL_SCOPE: _QWEN4_35B_QSA_PREFILL_EVIDENCE,
+        _Q8_RAW_PREFILL_SCOPE: _QWEN4_35B_REPAIR_EVIDENCE,
+        _GR_DPP_SCOPE: _QWEN4_35B_Q8_SCHEDULE_EVIDENCE,
+    }
+    return tuple(
+        replace(row, selected_variant=replacements[row.scope], evidence_artifact=(
+            evidence_by_scope.get(row.scope, _QWEN4_35B_EXACT_EVIDENCE)
+        ))
+        if row.scope in replacements else row
+        for row in _strict_selections()
+    ) + (
+        _selection("router_logits", "prefill_rows_33_4096_k2048_e256_vector_router",
+                   QWEN4_ROUTER_FIXED_VARIANT, _ROUTER_TILE4_VARIANT, "f32",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-router-fixed.json"),
+        _selection("linear", "prefill_rows_ge64_exact_grouped_down_gguf_q5_k",
+                   "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out",
+                   "selected_grouped_k512_col4_gemv_bf16_bf16_out", "gguf_q5_k",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-expert-down-dpp.json"),
+        _selection("linear", "prefill_sorted_compact_rows_ge8192_exact_grouped_down_q5_k",
+                   Q5_GROUPED_K512_PINGPONG_VARIANT,
+                   "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out", "gguf_q5_k",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q5-down-pingpong.json"),
+        _selection("linear", "prefill_rows_ge64_exact_grouped_down_gguf_q6_k",
+                   Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
+                   Q6_GROUPED_K512_COL8_DPP_VARIANT, "gguf_q6_k",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q6-down-coalesced.json"),
+    ) + tuple(
+        _selection("linear", f"{_SELECTED_DOWN_DECODE_SCOPE}_{quant}", DOWN_K512_DECODE_BLOCK_VARIANT,
+                   _SELECTED_DOWN_DECODE_PACK8, quant,
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-down-k512-block.json")
+        for quant in ("gguf_q5_k", "gguf_q6_k")
+    ) + (
+        _selection("qsa_sparse_attention", _QSA_PREFILL_QUAD16_SCOPE,
+                   _QSA_PREFILL_QUAD, _QSA_PREFILL_PAGE256, "bf16_kv",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-qsa-quad16.json"),
+        _selection("qsa_sparse_attention", "prefill_h256_page256_q16_kv2_quad_stride2051_rows_ge1024",
+                   QSA_HEAD_QUAD_SINGLE_EXP_VARIANT, _QSA_PREFILL_QUAD, "bf16_kv",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-qsa-single-exp.json"),
+        *(_selection("dense_gemv", scope, DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
+                     DENSE_BF16_K2048_ROWTILE8_VARIANT, "bf16")
+          for scope in _BF16_PROJECTION_SCOPES),
+        _selection("dense_gemv", _DENSE_BF16_K2048_ROWTILE8_SCOPE,
+                   DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT, DENSE_BF16_K2048_ROWTILE8_VARIANT, "bf16",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-bf16-coltile.json"),
+        _selection("linear", "qwen4exp_c1_q4k_fused_gate_up_k2048", Q4_GATE_DECODE_NATIVE_VARIANT,
+                   "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out", "gguf_q4_k",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q4k-gate-decode.json"),
+        _selection("linear", "qwen4exp_c1_q5k_gate_up_k2048",
+                   Q5_GATE_DECODE_BLOCK_VARIANT, "selected_k2048_dpp_decode_bf16_bf16_out",
+                   "gguf_q5_k", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q5k-gate-block.json"),
+        _selection("gdn_recurrence_norm_gate", _QWEN4_GDN_NARROW_SCOPE, _GDN_PRESCALE_VARIANT,
+                   _GDN_NARROW_VARIANT, "f32_state",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-gdn-prescale.json"),
+        _selection("linear+gr_gated_mean", "prefill_qwen4_35b_gr_up_k256_full_rows",
+                   GR_UP_K256_PARALLEL_PREFILL_VARIANT,
+                   "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact", "gguf_q8_0",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-gr-parallel-gate.json"),
+        _selection("linear", _Q8_CHECKED_SCOPE, _Q8_CHECKED_VARIANT,
+                   "coltile8_rowbatch4_wave_scale_pipelined_dpp_f32_f32_out", "gguf_q8_0",
+                   evidence=_QWEN4_35B_Q8_SCHEDULE_EVIDENCE),
+        _selection("linear", _Q8_FIXED_SCOPE, Q8_FIXED_PREFILL_VARIANT, _Q8_CHECKED_VARIANT,
+                   "gguf_q8_0", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q8-fixed.json"),
+        _selection("linear", _Q8_GROUP4_SCOPE, Q8_GROUP4_PREFILL_VARIANT, _Q8_CHECKED_VARIANT,
+                   "gguf_q8_0", evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q8-group4.json"),
+        _selection("linear", _Q8_BLOCK_STAGE_SCOPE, Q8_BLOCK_STAGE_PREFILL_VARIANT, _Q8_CHECKED_VARIANT,
+                   "gguf_q8_0", evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q8-block-stage.json"),
+        _selection("moe_linear", _Q4K_REPAIR_SCOPE, _Q4K_IU8, _Q4K_REPAIR_FALLBACK,
+                   "gguf_q4_k", evidence=_QWEN4_35B_Q4_REPAIR_EVIDENCE),
+        _selection("moe_linear", _Q4K_REPAIR_SCOPE + "_token_packed_2048_512_top8",
+                   Q4K_RISK_TOKEN_PACKED_VARIANT, _Q4K_IU8, "gguf_q4_k",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q4-token-pack.json"),
+        _selection("moe_linear", _Q4K_REPAIR_SCOPE + "_epilogue",
+                   "selected_dual_sparse_exact_repair_bf16", _Q4K_REPAIR_FALLBACK,
+                   "gguf_q4_k", evidence=_QWEN4_35B_Q4_REPAIR_EVIDENCE),
+        _selection("moe_linear", _Q4K_REPAIR_SCOPE + "_epilogue_k2048_wave32",
+                   Q4K_REPAIR_WAVE32_VARIANT, "selected_dual_sparse_exact_repair_bf16",
+                   "gguf_q4_k", evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q4-wave32-repair.json"),
+        _selection("moe_linear", _Q5K_REPAIR_SCOPE, _Q5K_IU8, _GROUPED_ROW4,
+                   "gguf_q5_k", evidence=_QWEN4_35B_REPAIR_EVIDENCE),
+        _selection("moe_linear", _Q5K_REPAIR_SCOPE + "_token_packed_2048_512_top8",
+                   Q5K_RISK_TOKEN_PACKED_VARIANT, _Q5K_IU8, "gguf_q5_k",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q5-token-pack.json"),
+        _selection("moe_linear", _Q5K_REPAIR_SCOPE + "_epilogue",
+                   "selected_dual_sparse_exact_repair_k2048_dpp_bf16",
+                   "selected_dual_sparse_exact_repair_bf16", "gguf_q5_k",
+                   evidence="benchmarks/results/2026-12-04-gfx1151-qwen4-q5k-repair-native.json"),
+        _selection("linear", "qwen4exp_single_row_vocab_projection",
+                   Q6_VOCAB_FIXED_DECODE_VARIANT, "vocab_pack8_gemv_f32_f32_out", "gguf_q6_k",
+                   evidence="benchmarks/results/2026-12-05-gfx1151-qwen4-q6-head-fixed.json"),
+    )
+
+
+#: Flash-Next UD production scopes that name Flash-Next's own GDN head
+#: geometry (hv48). Qwen4-35B-A3B selects its serial GDN owner on its own hv32
+#: scope, so these rows would only shadow that choice.
+_FLASH_NEXT_ONLY_PRODUCTION_SCOPES = frozenset({
+    _GDN_NARROW_SCOPE,
+    "prefill_rows_gt4096_serial_gdn_hk16_hv48_d128",
+})
+
+
+def _ud_production_overrides(
+    *, gdn_prefill_variant: str | None = None,
+) -> dict[tuple[str, str], VariantSelection]:
+    """The UD production plan's choices that differ from its strict plan."""
+
+    strict = {(row.layer, row.scope): row for row in _strict_selections(recovery=True)}
+    return {
+        (row.layer, row.scope): row
+        for row in _f16_route_selections(gdn_prefill_variant=gdn_prefill_variant)
+        if row.scope not in _FLASH_NEXT_ONLY_PRODUCTION_SCOPES
+        and row.selected_variant != strict[(row.layer, row.scope)].selected_variant
+    }
+
+
+def _qwen4_35b_strict_selections() -> tuple[VariantSelection, ...]:
+    """Qwen4-35B-A3B exact routes plus the strict rows of every UD production scope.
+
+    The production plan may only select scopes the strict plan declares, so a
+    UD production scope that the exact plan does not name enters here with the
+    UD strict plan's own selection.
+    """
+
+    exact = _qwen4_35b_exact_selections()
+    named = {(row.layer, row.scope) for row in exact}
+    ud_strict = {(row.layer, row.scope): row for row in _strict_selections(recovery=True)}
+    return exact + tuple(
+        ud_strict[key] for key in _ud_production_overrides() if key not in named
+    )
+
+
+def _qwen4_35b_production_selections(
+    *, gdn_prefill_variant: str | None = None,
+) -> tuple[VariantSelection, ...]:
+    """The UD production lane on Qwen4-35B-A3B's own strict plan.
+
+    Every scope the UD production plan changes relative to its strict plan
+    takes the production choice; every other scope keeps the Qwen4-35B exact
+    route. A new model in the family inherits the family's production plan:
+    the routes' dispatch-time guards decide which shapes they cover.
+    """
+
+    overrides = _ud_production_overrides(gdn_prefill_variant=gdn_prefill_variant)
+    # The 35B production plan keeps the strict dense projection. The F16 WMMA
+    # dense projection is inside the operator gate, but the model-quality gate
+    # measured mixed_ja_en +0.0129 with the strict projection; the fast route
+    # measured +0.0282. The GDN rowsplit prefill stays: rolling it back costs
+    # about 62% of prefill. See
+    # benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate-dense-f16.json.
+    for quant in ("bf16", "f32"):
+        key = ("dense_gemv", f"{_DENSE_F16_GEMM_SCOPE}_{quant}")
+        if key in overrides:
+            row = overrides[key]
+            overrides[key] = replace(
+                row, selected_variant=row.strict_fallback_variant
+            )
+    # Every production row falls back to this plan's own strict selection.
+    return tuple(
+        replace(overrides.get((row.layer, row.scope), row),
+                strict_fallback_variant=row.selected_variant)
+        for row in _qwen4_35b_strict_selections()
+    )
 
 
 def _recovery_gdn_scopes(
@@ -736,7 +982,7 @@ def _production_selections(
         ),
         _selection(
             "router_logits",
-            "qwen4exp_multirow_f32_router",
+            _ROUTER_PRODUCER_SCOPE,
             _ROUTER_UD_LOGITS_SELECTED_VARIANT if recovery else _ROUTER_LOGITS_SELECTED_VARIANT,
             "f32_hidden_token_tile4_dense_exact",
             "f32",
@@ -1169,29 +1415,31 @@ def _gdn_colwarps_prefill_enabled(
 
     if not production:
         return False
-    if quant == "gguf_ud_q4_k_xl" and _GDN_COLWARPS_PREFILL_FLAG in recovery_flags:
+    if quant in UD_LANE_QUANTS and _GDN_COLWARPS_PREFILL_FLAG in recovery_flags:
         return False
     return True
 
 
-def _publish_q4_planes(generator: Any) -> None:
-    """Capture the existing process-selected plane count for this binding."""
+def _publish_q4_planes(generator: Any, *, fixed: int | None = None) -> None:
+    """Publish the qualified plane count, or keep the historical binding."""
     from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q4_iu8_planes
-    planes = _qwen4_exp_q4_iu8_planes(
-        os.environ.get('HIPENGINE_QWEN4_EXP_Q4_IU8_PLANES', '3'))
+    env = 'HIPENGINE_QWEN4_EXP_Q4_IU8_PLANES'
+    if fixed is not None:
+        _record_owner_transport(generator, env, str(fixed))
+    planes = _qwen4_exp_q4_iu8_planes(fixed if fixed is not None else os.environ.get(env, '3'))
     generator.q4_iu8_planes = planes
     runner = getattr(generator, 'runner', None)
     if runner is not None:
         runner.q4_iu8_planes = planes
 
 
-def _publish_q4_risk_mult(generator: Any) -> None:
-    """Publish the existing 1.0 multiplier for both profile binders."""
-    _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_Q4_IU8_RISK_MULT', '1.0')
-    generator.q4_iu8_risk_mult = 1.0
+def _publish_q4_risk_mult(generator: Any, multiplier: float = 1.0) -> None:
+    """Publish the repair multiplier without changing ambient input."""
+    _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_Q4_IU8_RISK_MULT', str(multiplier))
+    generator.q4_iu8_risk_mult = multiplier
     runner = getattr(generator, 'runner', None)
     if runner is not None:
-        runner.q4_iu8_risk_mult = 1.0
+        runner.q4_iu8_risk_mult = multiplier
 
 
 def _publish_q4_layers(generator: Any, *, production: bool) -> None:
@@ -1207,7 +1455,7 @@ def _publish_q4_layers(generator: Any, *, production: bool) -> None:
 def _publish_q4_prefill(generator: Any, *, production: bool, quant: str | None) -> None:
     """Publish the plain-Q4 prefill choice after the existing UD recovery."""
     enabled = production and not (
-        quant == 'gguf_ud_q4_k_xl' and 'Q4_IU8_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
+        quant in UD_LANE_QUANTS and 'Q4_IU8_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_Q4_IU8_PREFILL', '1' if enabled else '0')
     generator.q4_iu8_prefill_enabled = enabled
     runner = getattr(generator, 'runner', None)
@@ -1247,7 +1495,7 @@ def _publish_gr_iu8(generator: Any, *, production: bool, quant: str | None) -> N
     from hipengine.runtime.qwen4_exp_runner import GRIU8Policy
     def enabled(flag):
         return production and not (
-            quant == 'gguf_ud_q4_k_xl' and flag in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
+            quant in UD_LANE_QUANTS and flag in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
     policy = GRIU8Policy(enabled('GR_IU8'), enabled('GR_IU8_DOWN'))
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_GR_IU8', '1' if policy.up else '0')
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_GR_IU8_DOWN', '1' if policy.down else '0')
@@ -1260,7 +1508,7 @@ def _publish_gr_iu8(generator: Any, *, production: bool, quant: str | None) -> N
 def _publish_selected_q8_down(generator: Any, *, production: bool, quant: str | None) -> None:
     """Publish the gate after the UD recovery and restoration decisions."""
     enabled = production
-    if production and quant == 'gguf_ud_q4_k_xl':
+    if production and quant in UD_LANE_QUANTS:
         flag = 'Q8_0_SELECTED_WMMA_DOWN'
         if flag in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS:
             enabled = False
@@ -1277,7 +1525,7 @@ def _publish_flash_prefill(generator: Any, *, production: bool, quant: str | Non
     """Publish the effective pair after the UD arithmetic-recovery decision."""
     from hipengine.runtime.qwen4_exp_runner import QSAFlashPrefillPolicy
     enabled = production and not (
-        quant == 'gguf_ud_q4_k_xl' and 'QSA_FLASH_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
+        quant in UD_LANE_QUANTS and 'QSA_FLASH_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
     layers = ','.join(map(str, PRODUCTION_QSA_FLASH_PREFILL_LAYERS)) if production else ''
     policy = QSAFlashPrefillPolicy(enabled, layers)
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_QSA_FLASH_PREFILL', '1' if enabled else '0')
@@ -1347,12 +1595,47 @@ def _publish_q4_dp4a_decode(
         runner.q4_dp4a_decode_enabled, runner.q4_dp4a_decode_layers = pair
 
 
+#: The geometry each artifact quant's storage layout belongs to. A plan is
+#: certified on that geometry's shapes and tensor types.
+_LAYOUT_GEOMETRIES = {
+    "gguf_q4_k_m": QWEN3_8_FLASH_NEXT,
+    "gguf_ud_q4_k_xl": QWEN3_8_FLASH_NEXT,
+    QWEN4_35B_A3B_QUANT: QWEN4_35B_A3B,
+}
+_LAYOUT_QUANT_SUGGESTION = {
+    QWEN3_8_FLASH_NEXT: "gguf_ud_q4_k_xl",
+    QWEN4_35B_A3B: QWEN4_35B_A3B_QUANT,
+}
+
+
+def _check_layout_geometry(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
+    """Refuse a plan that belongs to another geometry's storage layout.
+
+    An explicit quant is not checked against the artifact's tensor inventory, so
+    naming the Flash-Next layout for a Qwen4 file would otherwise bind routes
+    certified on other shapes. Omitting the quant resolves it from the header.
+    """
+
+    quant = str(resolved.manifest.get("quant"))
+    layout_geometry = _LAYOUT_GEOMETRIES.get(quant)
+    config = getattr(getattr(getattr(generator, "_resident", None), "plan", None), "config", None)
+    artifact_geometry = getattr(config, "geometry", None)
+    if layout_geometry is None or not artifact_geometry or artifact_geometry == layout_geometry:
+        return
+    raise ValueError(
+        f"quant {quant!r} is the {layout_geometry} storage layout, but this artifact is "
+        f"{artifact_geometry!r}: pass quant={_LAYOUT_QUANT_SUGGESTION.get(artifact_geometry, '<its layout>')!r} "
+        "or omit quant so it resolves from the artifact"
+    )
+
+
 def _bind(
     generator: Any,
     resolved: ResolvedRuntimeProfile,
     *,
     production: bool,
 ) -> None:
+    _check_layout_geometry(generator, resolved)
     generator._profile_ignored_overrides = {}
     if getattr(generator, 'runner', None) is not None:
         generator.runner._profile_ignored_overrides = {}
@@ -1367,7 +1650,7 @@ def _bind(
         # Sparse PLE mmap reads must not trigger sequential readahead. The
         # mapping owns the hint across remaps; explicit full-table warming
         # temporarily restores sequential access.
-        qualified = production and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl"
+        qualified = production and resolved.manifest.get("quant") in UD_LANE_QUANTS
         mode = "random" if qualified else "normal"
         table.configure_mapping_access(mode)
     _publish_production_moe_prefill(generator, production)
@@ -1406,7 +1689,7 @@ def _bind(
         production
         and resolved.profile is ExecutionProfile.PRODUCTION
         and not resolved.fell_back_to_strict
-        and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl"
+        and resolved.manifest.get("quant") in UD_LANE_QUANTS
     )
     # The token64 dense leg follows the Q8 raw-MMQ prefill lane the profile
     # already binds: production (and the fast route that shares this binder)
@@ -1432,24 +1715,32 @@ def _bind(
     # switch. Same condition the retired switch published: the production
     # binder's lanes group four heads, and every plan that falls back to the
     # strict binder - Q4_K_M, strict and batch-invariant - keeps the parent.
-    # The dispatch-time selector still guards the leaf on the page256 wave
-    # variant and Hq24/Hkv2. Note this is the fallback selection, not the owner
+    # The dispatch selector guards the page256 variant and head geometry.
+    # On legacy production profiles this is the fallback selection, not the owner
     # that runs: the production profiles also bind
     # qsa_wmma_enabled=True, and the mixer launches the head-grouped
     # rows owner only when WMMA attention does not own the chunk. The resolved
     # manifest names that WMMA owner for the same scope, which is why this value
     # follows the binder rather than the manifest row.
     qsa_prefill_head_mode = "quad" if production else "parent"
-    # Scalar H256 sparse-prefill fallback; WMMA still owns eligible chunks.
-    qsa_h256_prefill_mode = "page256" if production else "parent"
+    if any(row["scope"] == _QSA_PREFILL_QUAD16_SCOPE and row["selected_variant"] == _QSA_PREFILL_QUAD
+           for row in resolved.manifest["selections"]):
+        qsa_prefill_head_mode = "quad16"
+    # Scalar H256 sparse prefill; WMMA still owns eligible production chunks.
+    qsa_h256_prefill_mode = "page256" if production or any(
+        row["scope"] == _QSA_PREFILL_SCOPE and row["selected_variant"] == _QSA_PREFILL_PAGE256
+        for row in resolved.manifest["selections"]
+    ) else "parent"
     # QSA ordered sparse decode prerequisite, published as request-local state
     # on the owning runner rather than a process-wide switch. It is the route
     # selector for the c1 H256 indexed sparse decode scope: the dispatch-time
     # selector still guards it on head_dim 256, and the ordered-v2 leaf below it
-    # keeps its own decision. The binder publishes what the retired switch
-    # bound - on for every production plan, off for the strict binder that every
-    # plan falling back to it runs.
-    qsa_ordered_decode = bool(production)
+    # keeps its own decision. The Qwen4-35B strict plan also names the ordered
+    # route after a bit-exact comparison with its single-pass fallback.
+    qsa_ordered_decode = any(
+        row["scope"] == _ORDERED_SCOPE and row["selected_variant"] == _ORDERED_V1
+        for row in resolved.manifest["selections"]
+    )
     # QSA ordered-v2 sparse decode, published as request-local state on the
     # owning runner rather than a process-wide switch. It is the c1 H256
     # indexed sparse decode leaf of the ordered route: the ordered prerequisite
@@ -1457,10 +1748,10 @@ def _bind(
     # runs, the fused coefficients+values sibling stays a separate diagnostic,
     # and the dispatch-time selector still guards the leaf on head_dim 256 and a
     # selection of 1..4096 positions with the registered v1 parent as fallback.
-    # The binder publishes what the retired switch bound - on for every
-    # production plan, the v1 parent on the strict binder that every plan
-    # falling back to it runs.
-    qsa_ordered_decode_v2 = bool(production)
+    qsa_ordered_decode_v2 = any(
+        row["scope"] == _ORDERED_SCOPE + "_v2" and row["selected_variant"] == _ORDERED_V2
+        for row in resolved.manifest["selections"]
+    )
     # Q5_1 down M1 sibling of the expertgrid64 exact grouped down owner,
     # published as request-local state on the owning runner rather than a
     # process-wide switch. It is the parent rung of the pair2/fold ladder that
@@ -1531,7 +1822,11 @@ def _bind(
     q8_down_row4_prefill = bool(production)
     # Token-major Q5_K gate/up row4 retains its row/registry guards and the
     # grouped-chain preemptors; only its selection moves off process state.
-    q5k_row4_prefill = bool(production)
+    q5k_row4_prefill = production or any(
+        row["scope"] == "ungrouped_prefill_rows_ge64_q5k_gate_up"
+        and row["selected_variant"] == _GROUPED_ROW4
+        for row in resolved.manifest["selections"]
+    )
     # Q8_0 down bundle sibling of the row4 expert-down owner, published as
     # request-local state on the owning runner rather than a process-wide
     # switch. The row4 rung it replaces publishes alongside it. The dispatch-time
@@ -1563,32 +1858,23 @@ def _bind(
     # False.
     q8_mapped_down = bool(production)
     # GDN serial-prefill owner, published as request-local state on the owning
-    # runner rather than a process-wide switch. The production binder publishes
-    # the manifest row the plan already declares for the checked-index scope -
-    # the narrow leaf on the UD lane, the wide leaf on a rolled-back or
-    # non-recovered plan - and the strict binder (which every plan that falls
-    # back to it runs) keeps the register parent. The dispatch-time selector
-    # still guards the narrow leaf on its Hk16/Hv48/D128 2..4096-row bounds and
-    # on the registry carrying it.
-    gdn_prefill_variant = (
-        next(
-            (row["selected_variant"] for row in resolved.manifest["selections"]
-             if row["layer"] == "gdn_recurrence_norm_gate"
-             and row["scope"] == _GDN_NARROW_SCOPE),
-            _GDN_WIDE_VARIANT,
-        )
-        if production
-        else None
+    # runner rather than a process-wide switch. Qwen4 declares its own
+    # 32-value-head scope; Flash-Next keeps the existing production fallback.
+    gdn_prefill_variant = next(
+        (row["selected_variant"] for row in resolved.manifest["selections"]
+         if row["layer"] == "gdn_recurrence_norm_gate"
+         and (row["scope"] == _QWEN4_GDN_NARROW_SCOPE
+              or (production and row["scope"] == _GDN_NARROW_SCOPE))),
+        _GDN_WIDE_VARIANT if production else None,
     )
     # The router-logit producer is the plan's own decision, published as
     # request-local runner state rather than the retired
     # ``HIPENGINE_QWEN4_EXP_ROUTER_VARIANT`` key. The manifest always declares
-    # it (tile4 on strict and Q4_K_M, the F16-operand GEMM on the UD plan), so
-    # the launch selection cannot disagree with the resolved plan; a gate arm
-    # names a different producer on the runner it measures.
+    # the base producer. Shape-specific exact variants refine that choice
+    # at launch; a gate arm can name a different producer on its runner.
     router_producer_variant = next(
         row["selected_variant"] for row in resolved.manifest["selections"]
-        if row["layer"] == "router_logits"
+        if row["layer"] == "router_logits" and row["scope"] == _ROUTER_PRODUCER_SCOPE
     )
     # GDN peer prefill owner's layer scope, published as request-local state on
     # the owning runner rather than the retired
@@ -1601,7 +1887,7 @@ def _bind(
     # parent stays ahead of it inside its own gate.
     gdn_peer_prefill_layers = (
         ",".join(map(str, PRODUCTION_GDN_PEER_PREFILL_LAYERS))
-        if production and resolved.manifest.get("quant") != "gguf_ud_q4_k_xl"
+        if production and resolved.manifest.get("quant") not in UD_LANE_QUANTS
         else None
     )
     # Profile choices publish directly on generator/runner owners.
@@ -1612,13 +1898,24 @@ def _bind(
     generator.dense_wide_tail_variant = (
         next(row["selected_variant"] for row in resolved.manifest["selections"]
              if row["scope"] == _DENSE_WIDE_TAIL_SCOPE)
-        if production and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl"
+        if production and resolved.manifest.get("quant") in UD_LANE_QUANTS
         else _DENSE_WIDE_TAIL_PARENT
     )
+    # Keep wide and indexer K2048 overrides separate from the general route.
+    # One general reroute per registry quant; the dispatcher reads the last. A row
+    # that selects the scalar parent reroutes nothing, so it is not published:
+    # it cannot shadow another scope's route for the same quant.
     generator.dense_f16_gemm_variants = tuple(
         (row["registry_quant"], row["selected_variant"])
         for row in resolved.manifest["selections"]
-        if row["scope"].startswith(_DENSE_F16_GEMM_SCOPE + "_")
+        if (row["scope"].startswith(_DENSE_F16_GEMM_SCOPE + "_")
+            or row["scope"] == _DENSE_BF16_K2048_ROWTILE8_SCOPE)
+        and row["selected_variant"] != _DENSE_F16_GEMM_PARENT
+    ) + tuple(
+        (_BF16_PROJECTION_SCOPES[row["scope"]], row["selected_variant"])
+        for row in resolved.manifest["selections"]
+        if row["scope"] in _BF16_PROJECTION_SCOPES
+        and row["selected_variant"] == "f16_wmma_f32_hidden_f32_out"
     )
     generator.dense_f16_pair_enabled = dp2_pair_enabled
     generator.dense_mmq_token64_enabled = dense_mmq_token64_enabled
@@ -1645,7 +1942,9 @@ def _bind(
     generator.gdn_prefill_variant = gdn_prefill_variant
     _record_owner_transport(generator, _ROUTER_VARIANT_ENV, router_producer_variant)
     generator.router_producer_variant = router_producer_variant
-    generator.gdn_register_prefill = production
+    generator.gdn_register_prefill = production or gdn_prefill_variant in (
+        _GDN_NARROW_VARIANT, _GDN_PRESCALE_VARIANT,
+    )
     generator.gdn_peer_prefill_layers = gdn_peer_prefill_layers
     generator.q51_down_m1 = q51_down_m1
     generator.q51_pair_prefill = production
@@ -1680,10 +1979,36 @@ def _bind(
     generator.q4_bundle_prefill = production
     generator.q4_pair_prefill = production
     from hipengine.runtime.qwen4_exp_runner import ExpertGridPolicy, RawPrefillPolicy
-    generator.raw_prefill_policy = RawPrefillPolicy()
+    checked_q8 = any(
+        row["scope"] == _Q8_CHECKED_SCOPE and row["selected_variant"] == _Q8_CHECKED_VARIANT
+        for row in resolved.manifest["selections"]
+    )
+    fixed_q8 = any(
+        row["scope"] == _Q8_FIXED_SCOPE and row["selected_variant"] == Q8_FIXED_PREFILL_VARIANT
+        for row in resolved.manifest["selections"]
+    )
+    group4_q8 = any(
+        row["scope"] == _Q8_GROUP4_SCOPE and row["selected_variant"] == Q8_GROUP4_PREFILL_VARIANT
+        for row in resolved.manifest["selections"]
+    )
+    if checked_q8:
+        variant = "coltile8_wave_scale_checked"
+        if fixed_q8:
+            variant = "coltile8_wave_scale_fixed_group4" if group4_q8 else "coltile8_wave_scale_fixed"
+            if group4_q8 and any(
+                row["scope"] == _Q8_BLOCK_STAGE_SCOPE and row["selected_variant"] == Q8_BLOCK_STAGE_PREFILL_VARIANT
+                for row in resolved.manifest["selections"]
+            ):
+                variant = "coltile8_wave_scale_fixed_group4_stage"
+        generator.raw_prefill_policy = RawPrefillPolicy(variant=variant)
+    else:
+        generator.raw_prefill_policy = RawPrefillPolicy()
     generator.expert_grid_policy = ExpertGridPolicy()
     generator.q8_dpp_reduction_enabled = True
-    generator.q8_wave_scale_prefill = production
+    generator.q8_wave_scale_prefill = production or any(
+        row["scope"] == _Q8_RAW_PREFILL_SCOPE and row["selected_variant"] == _Q8_WAVE_SCALE
+        for row in resolved.manifest["selections"]
+    )
     generator.gr_wave_scale = production
     # The compact F16 Q4_K dual gate/up tile pair: every plan publishes 16/16,
     # which is what the retired process keys were pinned to. ``None`` on either
@@ -1699,6 +2024,11 @@ def _bind(
     generator.q8_wmma_tiles = (64, 32)
     generator.forkb_grouped_down = forkb_grouped_down
     generator.q5k_row4_prefill = q5k_row4_prefill
+    generator.selected_down_decode_pack8 = frozenset(
+        row["registry_quant"] for row in resolved.manifest["selections"]
+        if row["scope"].startswith(_SELECTED_DOWN_DECODE_SCOPE + "_")
+        and row["selected_variant"] in (_SELECTED_DOWN_DECODE_PACK8, DOWN_K512_DECODE_BLOCK_VARIANT)
+    )
     generator.q8_down_row4_prefill = q8_down_row4_prefill
     generator.q8_down_bundle_prefill = q8_down_bundle_prefill
     generator.q8_down_register = q8_down_register
@@ -1719,7 +2049,7 @@ def _bind(
         runner.gdn_decode_rowsplit = generator.gdn_decode_rowsplit
         runner.gdn_prefill_variant = gdn_prefill_variant
         runner.router_producer_variant = router_producer_variant
-        runner.gdn_register_prefill = production
+        runner.gdn_register_prefill = generator.gdn_register_prefill
         runner.gdn_peer_prefill_layers = gdn_peer_prefill_layers
         runner.q51_down_m1 = q51_down_m1
         runner.q51_pair_prefill = production
@@ -1739,29 +2069,37 @@ def _bind(
         runner.raw_prefill_policy = generator.raw_prefill_policy
         runner.expert_grid_policy = generator.expert_grid_policy
         runner.q8_dpp_reduction_enabled = generator.q8_dpp_reduction_enabled
-        runner.q8_wave_scale_prefill = production
+        runner.q8_wave_scale_prefill = generator.q8_wave_scale_prefill
         runner.gr_wave_scale = production
         runner.q4_tile_m = 16
         runner.q4_tile_n = 16
         runner.q8_wmma_tiles = (64, 32)
         runner.forkb_grouped_down = forkb_grouped_down
         runner.q5k_row4_prefill = q5k_row4_prefill
+        runner.selected_down_decode_pack8 = generator.selected_down_decode_pack8
         runner.q8_down_row4_prefill = q8_down_row4_prefill
         runner.q8_down_bundle_prefill = q8_down_bundle_prefill
         runner.q8_down_register = q8_down_register
         runner.q8_mapped_down = q8_mapped_down
-    if production and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl":
+    if production and resolved.manifest.get("quant") in UD_LANE_QUANTS:
         _publish_q4_dp4a_decode(
             generator, False, q4_dp4a_decode_layers)
         _publish_production_moe_prefill(generator, False)
         _publish_q8_mmq_prefill(generator, False)
-    _publish_q4_planes(generator)
-    _publish_q4_risk_mult(generator)
+    qwen4_q4_repair = any(
+        row["scope"] == _Q4K_REPAIR_SCOPE and row["selected_variant"] == _Q4K_IU8
+        for row in resolved.manifest["selections"]
+    )
+    _publish_q4_planes(generator, fixed=3 if qwen4_q4_repair else None)
+    _publish_q4_risk_mult(generator, 4.0 if qwen4_q4_repair else 1.0)
     _publish_q4_layers(generator, production=production)
     _publish_q4_prefill(generator, production=production, quant=resolved.manifest.get('quant'))
-    _publish_q4_iu8(generator, production)
+    _publish_q4_iu8(generator, production or qwen4_q4_repair)
     _publish_q51_iu8(generator, production)
-    _publish_q5k_iu8(generator, production)
+    _publish_q5k_iu8(generator, production or any(
+        row["scope"] == _Q5K_REPAIR_SCOPE and row["selected_variant"] == _Q5K_IU8
+        for row in resolved.manifest["selections"]
+    ))
     _publish_gr_iu8(generator, production=production, quant=resolved.manifest.get('quant'))
     _publish_selected_q8_down(generator, production=production, quant=resolved.manifest.get('quant'))
     _publish_flash_prefill(generator, production=production, quant=resolved.manifest.get('quant'))
@@ -1836,7 +2174,7 @@ def _bind(
     _publish_q8_down_variant(
         generator,
         PRODUCTION_Q8_QSA_RESTORED_FLAGS["Q8_DOWN_VARIANT"]
-        if production and resolved.manifest.get("quant") == "gguf_ud_q4_k_xl"
+        if production and resolved.manifest.get("quant") in UD_LANE_QUANTS
         else _Q8_DOWN_WMMA_VARIANT,
     )
     if production:
@@ -1849,6 +2187,12 @@ def _bind(
             configure()
 
 
+#: Production plans withheld on a model-quality gate failure
+#: (EXECUTION-PROFILES section 4.2). A withheld plan is never the default and a
+#: named request for it is refused; its routes stay available as ``fast``.
+_WITHHELD_PRODUCTION: dict[str, str] = {}
+
+
 def _strict_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
     _bind(generator, resolved, production=False)
 
@@ -1858,8 +2202,22 @@ def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None
 
 
 def _plan_selections(
-    quant: str, *, gdn_prefill_variant: str | None = None,
+    quant: str, *, gdn_prefill_variant: str | None = None, fast: bool = False,
 ) -> tuple[VariantSelection, ...]:
+    if quant == QWEN4_35B_A3B_QUANT:
+        rows = _qwen4_35b_production_selections(gdn_prefill_variant=gdn_prefill_variant)
+        if fast:
+            return tuple(
+                replace(row, selected_variant="f16_wmma_f32_hidden_f32_out")
+                if row.scope in _BF16_PROJECTION_SCOPES else row for row in rows
+            )
+        # All-length 16-head WMMA failed mixed-language gold NLL. Keep the
+        # scalar production route until the wide-chunk policy passes the
+        # quality_gate.py and task checks on the production composition.
+        return tuple(
+            replace(row, selected_variant=row.strict_fallback_variant)
+            if row.selected_variant == _QSA_WMMA_VARIANT else row for row in rows
+        )
     if quant in F16_ROUTE_QUANTS:
         return _f16_route_selections(gdn_prefill_variant=gdn_prefill_variant)
     return _production_selections(
@@ -1873,7 +2231,10 @@ def _wanted_keys() -> set[RuntimeProfileKey]:
         _key(quant, profile)
         for quant in QWEN4_EXP_QUANTS
         for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION)
-    } | {_key(quant, ExecutionProfile.FAST) for quant in FAST_QUANTS}
+    } | {_key(quant, ExecutionProfile.FAST) for quant in FAST_QUANTS} | {
+        _key(QWEN4_35B_A3B_QUANT, profile)
+        for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION)
+    }
 
 
 def _key(quant: str, profile: ExecutionProfile) -> RuntimeProfileKey:
@@ -1931,16 +2292,19 @@ def register_qwen4_exp_gfx1151_profiles(
         return False
     if existing & wanted:
         raise RuntimeError("Qwen4Exp gfx1151 profile registry is partially populated")
-    for quant in QWEN4_EXP_QUANTS:
+    strict_plans = {
+        quant: _strict_selections(recovery=quant == "gguf_ud_q4_k_xl")
+        for quant in QWEN4_EXP_QUANTS
+    }
+    strict_plans[QWEN4_35B_A3B_QUANT] = _qwen4_35b_strict_selections()
+    for quant, strict_selections in strict_plans.items():
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
             backend=QWEN4_EXP_BACKEND,
             quant=quant,
             profile=ExecutionProfile.STRICT,
             plan=RuntimeProfilePlan(
-                selections=_strict_selections(
-                    recovery=quant == "gguf_ud_q4_k_xl",
-                ),
+                selections=strict_selections,
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",
                 binder=_strict_binder,
@@ -1958,11 +2322,7 @@ def register_qwen4_exp_gfx1151_profiles(
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",
                 binder=_production_binder,
-                qualification_failure=(
-                    "Numerical envelope failed: "
-                    "benchmarks/results/2026-09-30-qwen4exp-gdn-multicolumn-q4km/gate.json"
-                    if quant == "gguf_q4_k_m" else None
-                ),
+                qualification_failure=_WITHHELD_PRODUCTION.get(quant),
             ),
         )
     for quant in FAST_QUANTS:
@@ -1973,7 +2333,7 @@ def register_qwen4_exp_gfx1151_profiles(
             profile=ExecutionProfile.FAST,
             plan=RuntimeProfilePlan(
                 selections=_plan_selections(
-                    quant, gdn_prefill_variant=gdn_prefill_variant,
+                    quant, gdn_prefill_variant=gdn_prefill_variant, fast=True,
                 ),
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",
@@ -1999,6 +2359,8 @@ __all__ = [
     "QWEN4_EXP_BACKEND",
     "QWEN4_EXP_MODEL",
     "QWEN4_EXP_QUANTS",
+    "QWEN4_35B_A3B_QUANT",
+    "UD_LANE_QUANTS",
     "qwen4_exp_gfx1151_profiles_registered",
     "register_qwen4_exp_gfx1151_profiles",
 ]

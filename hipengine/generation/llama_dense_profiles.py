@@ -22,9 +22,9 @@ plan's factory passes ``execution_profile="strict"`` to the backend's registered
 generator factory, so the generator is constructed strict rather than patched
 after construction.
 
-``batch_invariant`` and ``fast`` are not registered. Naming either resolves to
-the strict plan with ``fell_back_to_strict=True``, which is the fail-closed
-behavior those profiles document for a combination with no plan of their own.
+``batch_invariant`` and ``fast`` are not registered. Naming either raises
+``MissingRuntimeProfilePlanError``: an explicit profile request runs its own
+plan or fails, never runs strict under another name.
 
 Kernel registrations: ``resolve_runtime_profile`` refuses a plan that names a
 variant the registry does not hold. No backend package calls

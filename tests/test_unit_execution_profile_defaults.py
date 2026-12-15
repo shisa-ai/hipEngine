@@ -73,10 +73,18 @@ def test_certified_combination_defaults_to_production(
     )
 
 
-def test_failed_qwen4exp_plan_defaults_to_strict():
+@pytest.mark.parametrize(
+    ("quant", "expected"),
+    [
+        ("gguf_q4_k_m", ExecutionProfile.PRODUCTION),
+        ("gguf_ud_q4_k_xl", ExecutionProfile.PRODUCTION),
+        ("gguf_qwen4_35b_a3b_ud_q4_k_xl", ExecutionProfile.PRODUCTION),
+    ],
+)
+def test_qwen4exp_defaults_follow_the_model_quality_gate(quant, expected):
     assert resolve_default_execution_profile(
-        model="qwen4_exp_gguf", backend="hip_gfx1151", quant="gguf_q4_k_m"
-    ) is ExecutionProfile.STRICT
+        model="qwen4_exp_gguf", backend="hip_gfx1151", quant=quant
+    ) is expected
 
 
 @pytest.mark.parametrize(("model", "backend", "quant"), UNCERTIFIED_COMBINATIONS)

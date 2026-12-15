@@ -183,17 +183,13 @@ def test_omitted_profile_keeps_the_tiled_default() -> None:
 
 
 @pytest.mark.parametrize("profile", ["production", "batch_invariant", "fast"])
-def test_absent_profiles_fall_back_to_strict(profile: str) -> None:
+def test_absent_profiles_are_refused_not_run_as_strict(profile: str) -> None:
+    from hipengine.execution_profiles import MissingRuntimeProfilePlanError
+
     _register()
     for backend in LLAMA_DENSE_BACKENDS:
-        resolved = _resolution(profile, backend)
-        assert resolved.profile.value == profile
-        assert resolved.source_profile is ExecutionProfile.STRICT
-        assert resolved.fell_back_to_strict is True
-        assert resolved.qualification_failure is None
-        for item in resolved.manifest["selections"]:
-            assert item["selected_variant"] == ATTENTION_STRICT_VARIANT
-            assert item["strict_fallback_variant"] == ATTENTION_STRICT_VARIANT
+        with pytest.raises(MissingRuntimeProfilePlanError, match=f"no {profile} execution-profile plan"):
+            _resolution(profile, backend)
 
 
 @pytest.mark.parametrize("backend", LLAMA_DENSE_BACKENDS)

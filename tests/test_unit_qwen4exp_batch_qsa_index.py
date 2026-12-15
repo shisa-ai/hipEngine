@@ -114,7 +114,7 @@ def recorder(monkeypatch) -> Recorder:
 
 
 class Fixture:
-    def __init__(self) -> None:
+    def __init__(self, *, budget: int = BUDGET) -> None:
         self.runtime = FakeRuntime()
         self.attention = Qwen4ExpBatchAttentionState.allocate(
             state_slots=SLOTS,
@@ -129,7 +129,7 @@ class Fixture:
             index_heads=INDEX_HEADS,
             index_dim=INDEX_DIM,
             compression_ratio=RATIO,
-            block_budget=BUDGET,
+            block_budget=budget,
             runtime=self.runtime,
         )
 
@@ -217,6 +217,26 @@ def test_owner_builds_disjoint_per_slot_member_maps(fixture: Fixture) -> None:
     ]
 
 
+@pytest.mark.parametrize('budget', [COMPLETE_BLOCKS, COMPLETE_BLOCKS + 1, 512])
+def test_dense_only_slots_never_dispatch_sparse_selection(budget, recorder: Recorder):
+    owner = Fixture(budget=budget)
+    try:
+        state = owner.state
+        assert state.block_budget == budget
+        assert state.complete_blocks == COMPLETE_BLOCKS
+        _fill(state, 1, MAX_POSITIONS)
+        _fill(state, 0, 3)
+        owner.admit([1, 0], [MAX_POSITIONS - 1, 2])
+        assert state.partition_rows() == ((0, 1), ())
+        with pytest.raises(ValueError, match='dense attention covers this context'):
+            state.select_active(
+                0x9000, key_norm_weight_ptr=0xA000, rotary_dim=INDEX_DIM, theta=100.0
+            )
+        assert recorder.calls == []
+    finally:
+        owner.close()
+
+
 def test_allocate_rejects_geometry_the_selection_cannot_address() -> None:
     runtime = FakeRuntime()
     attention = Qwen4ExpBatchAttentionState.allocate(
@@ -229,7 +249,6 @@ def test_allocate_rejects_geometry_the_selection_cannot_address() -> None:
     )
     cases = [
         (dict(compression_ratio=MAX_POSITIONS * 2), ValueError, "no complete"),
-        (dict(block_budget=COMPLETE_BLOCKS + 1), ValueError, "fewer than the selection budget"),
         (dict(index_heads=0), ValueError, "index_heads"),
         (dict(index_dim=-1), ValueError, "index_dim"),
         (dict(compression_ratio=0), ValueError, "compression_ratio"),

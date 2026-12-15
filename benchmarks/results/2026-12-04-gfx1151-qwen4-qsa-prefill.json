@@ -1,0 +1,578 @@
+{
+  "schema": 1,
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+  "weights": {
+    "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+    "shards": [
+      {
+        "bytes": 24719106144,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+      },
+      {
+        "bytes": 11520258240,
+        "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "hardware": "AMD Radeon 8060S (gfx1151), Ryzen AI Max+ 395, 120 GiB unified",
+  "status": "diagnostic",
+  "protocol": "Same residency, two samples per arm in parent/page256/page256/parent order. Warm model/JIT cache. FP32 final prefill logits and four following decode rows compared bitwise on every run.",
+  "commands": {
+    "timing_ab": "PYTHONPATH=. python -u /tmp/qwen4-opt/qsa_prefill_verify.py",
+    "public": "PYTHONPATH=. python -u /tmp/qwen4-opt/qsa_prefill_verify.py --public",
+    "public_trace": "PYTHONPATH=. HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace --output-format csv -d /tmp/qwen4-opt/qsa-prefill/public-trace -- python -u /tmp/qwen4-opt/qsa_prefill_verify.py --public",
+    "gpu_guard": "python -m pytest -q tests/test_gpu_qwen4exp_qsa_h256_wave.py tests/test_gpu_qwen4exp_qsa_poisoned_padding.py -o addopts=''"
+  },
+  "summary": {
+    "code-p4096": {
+      "prompt_tokens": 4096,
+      "median_ms": {
+        "parent": 35890.402472999995,
+        "page256": 32437.1835585
+      },
+      "median_tok_s": {
+        "parent": 114.12521782338277,
+        "page256": 126.27483494715014
+      },
+      "speedup_pct": 10.645865441036717
+    },
+    "general_en-p4096": {
+      "prompt_tokens": 4096,
+      "median_ms": {
+        "parent": 35867.9031275,
+        "page256": 32310.634567
+      },
+      "median_tok_s": {
+        "parent": 114.19680669482983,
+        "page256": 126.7694074997645
+      },
+      "speedup_pct": 11.009590520803837
+    },
+    "general_ja-p4096": {
+      "prompt_tokens": 4096,
+      "median_ms": {
+        "parent": 36012.794934000005,
+        "page256": 32440.313703
+      },
+      "median_tok_s": {
+        "parent": 113.73735383512067,
+        "page256": 126.26265077150632
+      },
+      "speedup_pct": 11.012474366638546
+    },
+    "mixed_ja_en-p4096": {
+      "prompt_tokens": 4096,
+      "median_ms": {
+        "parent": 36047.3942695,
+        "page256": 32365.7612975
+      },
+      "median_tok_s": {
+        "parent": 113.62818542103776,
+        "page256": 126.55348849515192
+      },
+      "speedup_pct": 11.37508535071714
+    },
+    "below-sparse-threshold": {
+      "prompt_tokens": 2047,
+      "median_ms": {
+        "parent": 16022.497096,
+        "page256": 16000.4607135
+      },
+      "median_tok_s": {
+        "parent": 127.75786369223506,
+        "page256": 127.9338161977357
+      },
+      "speedup_pct": 0.1377234249349213
+    },
+    "partial-sparse-chunk": {
+      "prompt_tokens": 2701,
+      "median_ms": {
+        "parent": 22453.863527499998,
+        "page256": 21233.900991
+      },
+      "median_tok_s": {
+        "parent": 120.29110253974756,
+        "page256": 127.20225083204544
+      },
+      "speedup_pct": 5.745352853519847
+    }
+  },
+  "timings": {
+    "source": {
+      "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+      "head": "77aa7968833d6196b54aa858a020912746269599",
+      "tracked_clean": false
+    },
+    "host": {
+      "hostname": "gfx1151",
+      "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+      "kernel": "7.3.1-1-cachyos",
+      "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+      "cpu_governors": {
+        "powersave": 32
+      },
+      "gpu_clock_policies": {
+        "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+      },
+      "rocm_platform": "10.0.0",
+      "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+    },
+    "manifest": "46b39d48c7f7854b3ecf8869f1b9b874056345126921c0b77359a24f7555ff40",
+    "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+    "model": "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+    "chunk": 512,
+    "rows": [
+      {
+        "case": "code-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "index": 0,
+        "arm": "parent",
+        "prefill_ms": 35740.728844,
+        "ids": [
+          248068,
+          760,
+          1156,
+          579,
+          1876
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "code-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "index": 1,
+        "arm": "page256",
+        "prefill_ms": 32377.671142,
+        "ids": [
+          248068,
+          760,
+          1156,
+          579,
+          1876
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "code-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "index": 2,
+        "arm": "page256",
+        "prefill_ms": 32496.695975,
+        "ids": [
+          248068,
+          760,
+          1156,
+          579,
+          1876
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "code-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+        "index": 3,
+        "arm": "parent",
+        "prefill_ms": 36040.076102,
+        "ids": [
+          248068,
+          760,
+          1156,
+          579,
+          1876
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "index": 0,
+        "arm": "parent",
+        "prefill_ms": 35870.992419,
+        "ids": [
+          248068,
+          760,
+          1156,
+          682,
+          3106
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "index": 1,
+        "arm": "page256",
+        "prefill_ms": 32352.032773,
+        "ids": [
+          248068,
+          760,
+          1156,
+          682,
+          3106
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "index": 2,
+        "arm": "page256",
+        "prefill_ms": 32269.236361,
+        "ids": [
+          248068,
+          760,
+          1156,
+          682,
+          3106
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "general_en-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+        "index": 3,
+        "arm": "parent",
+        "prefill_ms": 35864.813836,
+        "ids": [
+          248068,
+          760,
+          1156,
+          682,
+          3106
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "general_ja-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "index": 0,
+        "arm": "parent",
+        "prefill_ms": 36036.870964,
+        "ids": [
+          248068,
+          760,
+          1156,
+          579,
+          1876
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "general_ja-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "index": 1,
+        "arm": "page256",
+        "prefill_ms": 32462.763214,
+        "ids": [
+          248068,
+          760,
+          1156,
+          579,
+          1876
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "general_ja-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "index": 2,
+        "arm": "page256",
+        "prefill_ms": 32417.864192,
+        "ids": [
+          248068,
+          760,
+          1156,
+          579,
+          1876
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "general_ja-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "13bde7cae91b24eec51008e5c580f9713542f108db970336549c930da4e89d87",
+        "index": 3,
+        "arm": "parent",
+        "prefill_ms": 35988.718904,
+        "ids": [
+          248068,
+          760,
+          1156,
+          579,
+          1876
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "index": 0,
+        "arm": "parent",
+        "prefill_ms": 36076.865117,
+        "ids": [
+          248068,
+          760,
+          1156,
+          682,
+          3106
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "index": 1,
+        "arm": "page256",
+        "prefill_ms": 32382.197315,
+        "ids": [
+          248068,
+          760,
+          1156,
+          682,
+          3106
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "index": 2,
+        "arm": "page256",
+        "prefill_ms": 32349.32528,
+        "ids": [
+          248068,
+          760,
+          1156,
+          682,
+          3106
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "mixed_ja_en-p4096",
+        "prompt_tokens": 4096,
+        "prompt_sha256": "d74cef6a5d25af32dfaa5dce89652944fd30b6ef8dfd783d4d83bbf37ff4da51",
+        "index": 3,
+        "arm": "parent",
+        "prefill_ms": 36017.923422,
+        "ids": [
+          248068,
+          760,
+          1156,
+          682,
+          3106
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true
+      },
+      {
+        "case": "below-sparse-threshold",
+        "prompt_tokens": 2047,
+        "prompt_sha256": "59ee9986674ed48a521252198616e9eda9125799e5061a3b9acab27a4c346a2e",
+        "index": 0,
+        "arm": "parent",
+        "prefill_ms": 16041.866572,
+        "ids": [
+          1328,
+          11,
+          869,
+          681,
+          1608
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true,
+        "prompt_prefix_source": "code-p4096"
+      },
+      {
+        "case": "below-sparse-threshold",
+        "prompt_tokens": 2047,
+        "prompt_sha256": "59ee9986674ed48a521252198616e9eda9125799e5061a3b9acab27a4c346a2e",
+        "index": 1,
+        "arm": "page256",
+        "prefill_ms": 15998.870345,
+        "ids": [
+          1328,
+          11,
+          869,
+          681,
+          1608
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true,
+        "prompt_prefix_source": "code-p4096"
+      },
+      {
+        "case": "below-sparse-threshold",
+        "prompt_tokens": 2047,
+        "prompt_sha256": "59ee9986674ed48a521252198616e9eda9125799e5061a3b9acab27a4c346a2e",
+        "index": 2,
+        "arm": "page256",
+        "prefill_ms": 16002.051082,
+        "ids": [
+          1328,
+          11,
+          869,
+          681,
+          1608
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true,
+        "prompt_prefix_source": "code-p4096"
+      },
+      {
+        "case": "below-sparse-threshold",
+        "prompt_tokens": 2047,
+        "prompt_sha256": "59ee9986674ed48a521252198616e9eda9125799e5061a3b9acab27a4c346a2e",
+        "index": 3,
+        "arm": "parent",
+        "prefill_ms": 16003.12762,
+        "ids": [
+          1328,
+          11,
+          869,
+          681,
+          1608
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true,
+        "prompt_prefix_source": "code-p4096"
+      },
+      {
+        "case": "partial-sparse-chunk",
+        "prompt_tokens": 2701,
+        "prompt_sha256": "ba4aae26d4e950fcfe480417f235a86292c7b8cc0a4c8283c844fafe31b7c70d",
+        "index": 0,
+        "arm": "parent",
+        "prefill_ms": 22461.503973,
+        "ids": [
+          348,
+          19139,
+          611,
+          19315,
+          271
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true,
+        "prompt_prefix_source": "general_en-p4096"
+      },
+      {
+        "case": "partial-sparse-chunk",
+        "prompt_tokens": 2701,
+        "prompt_sha256": "ba4aae26d4e950fcfe480417f235a86292c7b8cc0a4c8283c844fafe31b7c70d",
+        "index": 1,
+        "arm": "page256",
+        "prefill_ms": 21259.155224,
+        "ids": [
+          348,
+          19139,
+          611,
+          19315,
+          271
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true,
+        "prompt_prefix_source": "general_en-p4096"
+      },
+      {
+        "case": "partial-sparse-chunk",
+        "prompt_tokens": 2701,
+        "prompt_sha256": "ba4aae26d4e950fcfe480417f235a86292c7b8cc0a4c8283c844fafe31b7c70d",
+        "index": 2,
+        "arm": "page256",
+        "prefill_ms": 21208.646758,
+        "ids": [
+          348,
+          19139,
+          611,
+          19315,
+          271
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true,
+        "prompt_prefix_source": "general_en-p4096"
+      },
+      {
+        "case": "partial-sparse-chunk",
+        "prompt_tokens": 2701,
+        "prompt_sha256": "ba4aae26d4e950fcfe480417f235a86292c7b8cc0a4c8283c844fafe31b7c70d",
+        "index": 3,
+        "arm": "parent",
+        "prefill_ms": 22446.223082,
+        "ids": [
+          348,
+          19139,
+          611,
+          19315,
+          271
+        ],
+        "full_logit_rows": 5,
+        "bit_exact": true,
+        "prompt_prefix_source": "general_en-p4096"
+      }
+    ]
+  },
+  "public": {
+    "case": "code-p4096",
+    "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+    "ids": [
+      248068,
+      760,
+      1156,
+      579,
+      1876,
+      369,
+      264,
+      6552,
+      11173
+    ],
+    "manifest": "46b39d48c7f7854b3ecf8869f1b9b874056345126921c0b77359a24f7555ff40",
+    "profile": "strict",
+    "dispatches": {
+      "qsa_sparse_attention_h256_wave_rows_f32_kernel<true, 1>": {
+        "launches": 10,
+        "kernel_ms": 801.993708
+      },
+      "qsa_sparse_attention_h256_wave_rows_f32_kernel<true, 2>": {
+        "launches": 80,
+        "kernel_ms": 115.51699700000002
+      }
+    },
+    "note": "Single-head page256 launches are prefill; two-head page256 launches are the separate batch decoder."
+  },
+  "guards": {
+    "gpu_passed": 18,
+    "cpu_passed": 130
+  },
+  "worklog": "worklog/entries/20261204T135040.689616Z-lhl-qwen4-35b-a3b-1c935f.md"
+}

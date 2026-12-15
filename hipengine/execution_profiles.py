@@ -100,6 +100,9 @@ class ResolvedRuntimeProfile:
     strict_manifest_sha256: str
     factory: Callable[..., Any] | None
     binder: Callable[[Any, "ResolvedRuntimeProfile"], None] | None
+    #: True when the registered plan leaves one or more scopes on their strict
+    #: selection. A named profile with no plan never resolves: it raises
+    #: ``MissingRuntimeProfilePlanError`` instead of running strict.
     fell_back_to_strict: bool
     source_profile: ExecutionProfile
     qualification_failure: str | None = None
@@ -113,6 +116,25 @@ class ResolvedRuntimeProfile:
 
         selected_factory = self.factory or base_factory
         generator = selected_factory(**factory_kwargs)
+        try:
+            self._bind_generator(generator)
+        except BaseException as error:
+            # The factory has already materialized the resident weights and the
+            # device state. A failed bind must release them, or the next load in
+            # this process starts from a leaked engine.
+            close = getattr(generator, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as close_error:
+                    error.add_note(
+                        "generator close after the failed bind also failed: "
+                        f"{close_error!r}"
+                    )
+            raise
+        return generator
+
+    def _bind_generator(self, generator: Any) -> None:
         if self.binder is not None:
             self.binder(generator, self)
         for name, value in (
@@ -132,7 +154,6 @@ class ResolvedRuntimeProfile:
                 raise TypeError(
                     "profile-aware generator must accept immutable profile metadata"
                 ) from exc
-        return generator
 
 
 class DuplicateRuntimeProfilePlanError(ValueError):
@@ -406,19 +427,8 @@ def _resolved_selections(
     if requested is ExecutionProfile.STRICT:
         return strict_plan.selections, False
     if requested_plan is None:
-        return (
-            tuple(
-                VariantSelection(
-                    layer=item.layer,
-                    scope=item.scope,
-                    selected_variant=item.selected_variant,
-                    strict_fallback_variant=item.selected_variant,
-                    evidence_artifact=item.evidence_artifact,
-                    registry_quant=item.registry_quant,
-                )
-                for item in strict_plan.selections
-            ),
-            True,
+        raise MissingRuntimeProfilePlanError(
+            f"no {requested.value} execution-profile plan to resolve"
         )
 
     overrides = {_selection_key(item): item for item in requested_plan.selections}
@@ -570,7 +580,26 @@ def resolve_runtime_profile(
             raise MissingRuntimeProfilePlanError(
                 "strict execution-profile plan failed qualification: " + qualification_failure
             )
-        requested_plan = None
+        raise MissingRuntimeProfilePlanError(
+            f"the {requested.value} execution-profile plan for "
+            f"({model_key}, {backend_key}, {quant_key}) is withheld: "
+            f"{qualification_failure}. Omit the profile to run this "
+            "combination's default plan"
+        )
+    if requested is not ExecutionProfile.STRICT and requested_plan is None:
+        # An explicit request runs or fails loudly: running the strict plan
+        # under another profile's name would be a silent downgrade.
+        registered = sorted(
+            key.profile.value
+            for key in _RUNTIME_PROFILE_PLANS
+            if (key.model, key.backend, key.quant) == (model_key, backend_key, quant_key)
+        )
+        raise MissingRuntimeProfilePlanError(
+            f"no {requested.value} execution-profile plan is registered for "
+            f"({model_key}, {backend_key}, {quant_key}); registered profiles: "
+            f"{', '.join(registered)}. Omit the profile to run this combination's "
+            "default plan"
+        )
     selections, fell_back = _resolved_selections(
         requested=requested,
         strict_plan=strict_plan,

@@ -77,10 +77,21 @@ Q8_BLOCK_BYTES = 34
 D4_STRIDE_BYTES = 36 * 4  # per 256-K block
 
 
+def _reset_risk_count(runtime, ptr: int, stream: int, rows: int, outputs: int) -> None:
+    # The stress threshold marks every output, even after the index buffer
+    # fills. A cumulative signed counter wraps after 42 calls at 4096×12288.
+    if rows * outputs > np.iinfo(np.int32).max:
+        raise ValueError("MMQ output count exceeds the int32 risk counter")
+    runtime.memset_async(ptr, 0, 4, stream)
+    runtime.device_synchronize()  # Keep the reset outside the timed interval.
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rows", type=int, action="append", default=[1024])
     p.add_argument("--pairs", type=int, default=12)
+    p.add_argument("--risk-threshold", type=float, default=1e30,
+                   help="Default stresses all outputs; use 0 for the Qwen4 F32 policy.")
     p.add_argument("--seed", type=int, default=20260910)
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
@@ -94,7 +105,7 @@ def main() -> None:
     report = {
         "schema": 1, "kind": "qwen4exp_q8_mmq_tile_screen",
         "pairs": a.pairs, "seed": a.seed, "rows_sweep": a.rows,
-        "tiles": list(TILES), "cases": [],
+        "tiles": list(TILES), "cases": [], "risk_threshold": a.risk_threshold,
         "note": "bit-identical outputs verified per geometry vs the 128x128 tile",
     }
     allocations = []
@@ -106,6 +117,8 @@ def main() -> None:
     try:
         for name, k, n in GEOMETRIES:
             for rows in a.rows:
+                if rows * n > np.iinfo(np.int32).max:
+                    p.error("MMQ output count exceeds the int32 risk counter")
                 x = (rng.standard_normal((rows, k)) * 0.5).astype(np.float32)
                 blocks = k // Q8_QK
                 qs = rng.integers(-127, 128, size=(n, blocks, Q8_QK), dtype=np.int8)
@@ -129,8 +142,15 @@ def main() -> None:
                 out_buf = malloc(rows * n * 4, runtime=runtime); allocations.append(out_buf)
                 count_buf = malloc(4, runtime=runtime); allocations.append(count_buf)
                 indices_buf = malloc(16, runtime=runtime); allocations.append(indices_buf)
-                zero = np.zeros(1, dtype=np.int32)
-                copy_host_to_device(count_buf, host_array_ptr(zero), runtime=runtime)
+
+                def measure(fn, packed):
+                    _reset_risk_count(runtime, count_buf.ptr, stream, rows, n)
+                    start = time.perf_counter()
+                    fn(packed.ptr, w_buf.ptr, out_buf.ptr, count_buf.ptr,
+                       indices_buf.ptr, 4, a.risk_threshold, rows, k, n,
+                       stream=stream, library=library, runtime=runtime)
+                    runtime.device_synchronize()
+                    return time.perf_counter() - start
 
                 gguf_q8_0_mmq128_quantize_f32_d4x3(
                     x_buf.ptr, d4_buf.ptr, rows, k, stream=stream,
@@ -156,10 +176,7 @@ def main() -> None:
                         def fn(*args, _t=tile, **kw):
                             return gguf_q8_0_mmq128_tile_raw_vec4_q8_1_d4x3_guarded_f32_f32_out(
                                 *args, _tile=_t, **kw)
-                    fn(d4_buf.ptr, w_buf.ptr, out_buf.ptr, count_buf.ptr,
-                       indices_buf.ptr, 4, 1e30, rows, k, n,
-                       stream=stream, library=library, runtime=runtime)
-                    runtime.device_synchronize()
+                    measure(fn, d4_buf)
                     got = np.empty(rows * n, dtype=np.float32)
                     copy_device_to_host(host_array_ptr(got), out_buf, runtime=runtime)
                     if ref_out is None:
@@ -167,14 +184,7 @@ def main() -> None:
                         exact = True
                     else:
                         exact = bool(np.array_equal(got, ref_out))
-                    times = []
-                    for _ in range(a.pairs):
-                        t0 = time.perf_counter()
-                        fn(d4_buf.ptr, w_buf.ptr, out_buf.ptr, count_buf.ptr,
-                           indices_buf.ptr, 4, 1e30, rows, k, n,
-                           stream=stream, library=library, runtime=runtime)
-                        runtime.device_synchronize()
-                        times.append(time.perf_counter() - t0)
+                    times = [measure(fn, d4_buf) for _ in range(a.pairs)]
                     med = statistics.median(times) * 1e6
                     gflop = 2.0 * rows * k * n / 1e9
                     case["tiles"][tile] = {
@@ -192,20 +202,10 @@ def main() -> None:
                     qfn(x_buf.ptr, pd4_buf.ptr, rows, k, stream=stream,
                         library=library, runtime=runtime)
                     runtime.device_synchronize()
-                    mfn(pd4_buf.ptr, w_buf.ptr, out_buf.ptr, count_buf.ptr,
-                        indices_buf.ptr, 4, 1e30, rows, k, n,
-                        stream=stream, library=library, runtime=runtime)
-                    runtime.device_synchronize()
+                    measure(mfn, pd4_buf)
                     got = np.empty(rows * n, dtype=np.float32)
                     copy_device_to_host(host_array_ptr(got), out_buf, runtime=runtime)
-                    times = []
-                    for _ in range(a.pairs):
-                        t0 = time.perf_counter()
-                        mfn(pd4_buf.ptr, w_buf.ptr, out_buf.ptr, count_buf.ptr,
-                            indices_buf.ptr, 4, 1e30, rows, k, n,
-                            stream=stream, library=library, runtime=runtime)
-                        runtime.device_synchronize()
-                        times.append(time.perf_counter() - t0)
+                    times = [measure(mfn, pd4_buf) for _ in range(a.pairs)]
                     med = statistics.median(times) * 1e6
                     diff = np.abs(got - ref_out)
                     rel = diff / np.maximum(np.abs(ref_out), 1e-6)

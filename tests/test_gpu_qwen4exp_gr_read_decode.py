@@ -17,7 +17,9 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import (
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_f32
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     gguf_q8_0_pack8_gemv_f32_f32_out,
+    qwen4_exp_gr_down_k256_col2_dpp_decode,
     qwen4_exp_gr_down_pack8_decode,
+    qwen4_exp_gr_up_mean_k256_dpp_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
 )
 from tests.test_gpu_gguf_k_gemv import make_q8_0_weight
@@ -39,7 +41,7 @@ def _bf16(values):
     return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def run_read(rows, hidden, low_rank, *, inject=True, iters=0):
+def run_read(rows, hidden, low_rank, *, inject=True, iters=0, dpp_up=False, dpp_down=False):
     runtime = get_hip_runtime()
     rng = np.random.default_rng(rows * 11 + hidden + low_rank)
     width = 4 * hidden
@@ -86,11 +88,13 @@ def run_read(rows, hidden, low_rank, *, inject=True, iters=0):
             qwen4_exp_grouped_rmsnorm_bf16_f32(
                 dev["residual"].ptr, dev["norm_weight"].ptr, dev["plane"].ptr,
                 rows, 4, hidden, runtime=runtime)
-            qwen4_exp_gr_down_pack8_decode(
+            down = qwen4_exp_gr_down_k256_col2_dpp_decode if dpp_down else qwen4_exp_gr_down_pack8_decode
+            down(
                 dev["plane"].ptr, dev["down"].ptr,
                 dev["inject_weight"].ptr if inject else 0, dev["low_c"].ptr,
                 dev["inject_c"].ptr, rows, width, low_rank, 0.25, runtime=runtime)
-            qwen4_exp_gr_up_mean_pack8_decode(
+            up = qwen4_exp_gr_up_mean_k256_dpp_decode if dpp_up else qwen4_exp_gr_up_mean_pack8_decode
+            up(
                 dev["low_c"].ptr, dev["up"].ptr, dev["plane"].ptr, dev["mixed_c"].ptr,
                 rows, 4, hidden, low_rank, runtime=runtime)
 
@@ -125,6 +129,22 @@ def test_decode_read_is_bit_identical_to_the_chain(rows, hidden, low_rank, injec
     np.testing.assert_array_equal(out["low_c"], out["low_p"])
     np.testing.assert_array_equal(out["inject_c"], out["inject_p"])
     np.testing.assert_array_equal(out["mixed_c"], out["mixed_p"])
+    assert np.isfinite(out["mixed_c"].view(np.float32)).all()
+
+
+@pytest.mark.parametrize("inject", [True, False])
+def test_singleton_dpp_up_is_bit_identical_to_the_chain(inject):
+    out, _ = run_read(1, 2048, 256, inject=inject, dpp_up=True)
+    for name in ("low", "inject", "mixed"):
+        np.testing.assert_array_equal(out[name + "_c"], out[name + "_p"])
+    assert np.isfinite(out["mixed_c"].view(np.float32)).all()
+
+
+@pytest.mark.parametrize("inject", [True, False])
+def test_singleton_dpp_down_is_bit_identical_to_the_chain(inject):
+    out, _ = run_read(1, 2048, 256, inject=inject, dpp_down=True)
+    for name in ("low", "inject", "mixed"):
+        np.testing.assert_array_equal(out[name + "_c"], out[name + "_p"])
     assert np.isfinite(out["mixed_c"].view(np.float32)).all()
 
 

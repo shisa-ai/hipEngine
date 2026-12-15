@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any, Sequence
 
+from hipengine.chat.qwen4_exp import decode_generated_text
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
@@ -49,6 +50,7 @@ from hipengine.loading.qwen4_exp_materialize import (
     materialize_qwen4_exp_weights,
     plan_qwen4_exp_residency,
 )
+from hipengine.models.qwen4_exp import QWEN4_35B_A3B_UD_Q4_K_XL
 from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGGUFResidentModelRunner
 from hipengine.tokenization.gguf import Qwen4ExpGGUFTokenizer
 
@@ -270,6 +272,7 @@ class Qwen4ExpGGUFTextGenerator:
         self.forkb_grouped_down = False
         self.qsa_h256_prefill_mode = "parent"
         self.q5k_row4_prefill = False
+        self.selected_down_decode_pack8: frozenset[str] = frozenset()
         self.q8_down_row4_prefill = False
         self.q8_down_bundle_prefill = False
         self.q8_down_register = False
@@ -334,8 +337,14 @@ class Qwen4ExpGGUFTextGenerator:
             vision_reserve = 0 if vision_plan is None else int(vision_plan.device_weight_bytes)
             if free_bytes < vision_reserve:
                 raise MemoryError("Qwen4Exp vision weights exceed available device memory")
-            native_context = getattr(
-                model_plugin,"native_context_length",model_map.config.context_length)
+            # The artifact's header decides its native context; a plugin may
+            # only bound it.
+            native_context = min(
+                model_map.config.context_length,
+                int(getattr(
+                    model_plugin, "native_context_length", model_map.config.context_length
+                )),
+            )
             if prefill_chunk_size is None:
                 # Capacity guard (ledger RT-1/RT-3): take the largest chunk whose
                 # admission still yields the requested context, and fall back a
@@ -749,7 +758,7 @@ class Qwen4ExpGGUFTextGenerator:
                     )
             outputs.append(
                 GenerationOutput(
-                    text=self.tokenizer.decode(generated, skip_special=True),
+                    text=decode_generated_text(self.tokenizer, generated),
                     generated_token_ids=tuple(generated),
                     token_logprobs=tuple(token_logprobs),
                     finish_details=finish_details_with_sampling_state(
@@ -903,7 +912,7 @@ class Qwen4ExpGGUFTextGenerator:
                     **_qwen4_exp_compact_step_kwargs(),
                 )
         return GenerationOutput(
-            text=self.tokenizer.decode(generated, skip_special=True),
+            text=decode_generated_text(self.tokenizer, generated),
             generated_token_ids=tuple(generated),
             finish_details=FinishDetails(
                 reason=reason,
@@ -1102,6 +1111,7 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
     runner.forkb_grouped_down = bool(
         getattr(generator, "forkb_grouped_down", False))
     runner.q5k_row4_prefill = bool(getattr(generator, "q5k_row4_prefill", False))
+    runner.selected_down_decode_pack8 = getattr(generator, "selected_down_decode_pack8", frozenset())
     runner.q8_down_row4_prefill = bool(
         getattr(generator, "q8_down_row4_prefill", False))
     runner.q8_down_bundle_prefill = bool(
@@ -1650,7 +1660,7 @@ class Qwen4ExpResidentServingRunner(
             row.next_result = results[row.request_id]
 
     def _stream_text_delta(self, row, visible, *, final):
-        text = self.generator.tokenizer.decode(visible, skip_special=True)
+        text = decode_generated_text(self.generator.tokenizer, visible)
         if not final:
             # Byte-fallback tokens may end inside a UTF-8 codepoint. Do not
             # publish a replacement character that the next token will repair.
@@ -1724,7 +1734,7 @@ class Qwen4ExpResidentServingRunner(
             telemetry = self._ar_batch_telemetry(row)
         telemetry = self._with_prefix_telemetry(row, telemetry)
         self._outputs[row.request_id] = GenerationOutput(
-            text=self.generator.tokenizer.decode(visible, skip_special=True),
+            text=decode_generated_text(self.generator.tokenizer, visible),
             generated_token_ids=tuple(row.generated_ids),
             token_logprobs=tuple(row.token_logprobs[:len(visible)]),
             finish_details=finish,
@@ -2049,6 +2059,13 @@ register_text_generator(
 )
 register_text_generator(
     model="qwen4_exp_gguf",backend="hip_gfx1151",quant="gguf_ud_q4_k_xl",
+    factory=make_qwen4_exp_ud_q4_k_xl_generator_gfx1151,
+)
+# Qwen4-35B-A3B's UD-Q4_K_XL is a second storage layout of the same architecture
+# (Q6_K / Q5_K down experts, IQ4_NL embeddings, merged tensors). It constructs
+# through the same generator; its execution-profile plans are registered apart.
+register_text_generator(
+    model="qwen4_exp_gguf",backend="hip_gfx1151",quant=QWEN4_35B_A3B_UD_Q4_K_XL,
     factory=make_qwen4_exp_ud_q4_k_xl_generator_gfx1151,
 )
 

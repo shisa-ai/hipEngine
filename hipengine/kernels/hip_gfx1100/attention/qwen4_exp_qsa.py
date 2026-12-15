@@ -15,6 +15,10 @@ from hipengine.kvcache import KVLiveSpans
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_qsa.hip")
 _OUTPUT_NAME = "qwen4_exp_qsa.so"
+QSA_HEAD_QUAD_SINGLE_EXP_VARIANT = "strict_h256_head_quad_single_exp_rows_spans"
+QSA_ORDERED_C1_VARIANT = "strict_h256_ordered_c1_device_count_spans"
+QSA_ORDERED_DENSE_C1_VARIANT = "strict_h256_ordered_dense_c1_live_count_spans"
+QSA_ORDERED_C1_MAX_STRIDE = 4096
 _ARGS_SPLIT = (
     ctypes.c_void_p,
     ctypes.c_void_p,
@@ -813,6 +817,7 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
     _page256: bool = False,
     _head_pair: bool = False,
     _head_quad: bool = False,
+    _single_exp: bool = False,
 ) -> None:
     """Exact H256 parent reduction mapped to eight coordinates per wave lane."""
     if spans.spans_mode != "uniform" or spans.storage_dtype != DType.BF16:
@@ -829,12 +834,16 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
         raise ValueError("head pair requires page256 and even GQA ratio")
     if _head_quad and (block_size !=256 or (query_heads//kv_heads)%4):
         raise ValueError("head quad requires page256 and GQA ratio divisible by4")
+    if _single_exp and (rows < 1024 or selected_stride != 2051 or query_heads != 16 or kv_heads != 2):
+        raise ValueError("single-exp head quad requires at least 1024 rows, stride 2051, and 16 query/2 KV heads")
     if spans.live_counts.numel != rows or spans.base_offsets.numel % rows:
         raise ValueError("row QSA spans must provide one table and live count per row")
     library = library or build_qwen4_exp_qsa(load=True)
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(
         library, (
+            "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32"
+            if _single_exp else
             "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_rows_f32"
             if _head_quad else
             "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32"
@@ -863,6 +872,56 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_pair_rows_f32(*args, **k
 def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_rows_f32(*args, **kwargs) -> None:
     qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
         *args, **kwargs, _page256=True, _head_quad=True)
+
+
+def qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32(*args, **kwargs) -> None:
+    qwen4_exp_qsa_sparse_attention_paged_bf16_h256_wave_rows_f32(
+        *args, **kwargs, _page256=True, _head_quad=True, _single_exp=True)
+
+
+def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
+    query_ptr: int, key_cache_ptr: int, value_cache_ptr: int,
+    positions_ptr: int, counts_ptr: int, output_ptr: int, spans: KVLiveSpans,
+    *, workspace_ptr: int, workspace_bytes: int, rows: int, selected_stride: int,
+    block_size: int, query_heads: int, kv_heads: int, head_dim: int,
+    scale: float | None = None, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None, _dense: bool = False,
+) -> None:
+    """Run exact split-pass H256 attention over one device-selected row."""
+    if (spans.spans_mode != "uniform" or spans.storage_dtype != DType.BF16
+            or spans.live_counts.numel != 1):
+        raise ValueError("ordered c1 QSA requires one uniform BF16 KV span")
+    if (rows, block_size, query_heads, kv_heads, head_dim) != (1, 256, 16, 2, 256):
+        raise ValueError("ordered c1 QSA requires one H256/page256 row with 16 query and two KV heads")
+    if not 1 <= selected_stride <= QSA_ORDERED_C1_MAX_STRIDE:
+        raise ValueError("ordered c1 QSA selection stride is out of bounds")
+    plane_bytes = query_heads * selected_stride * DType.FP32.itemsize
+    if workspace_ptr <= 0 or workspace_bytes < 3 * plane_bytes:
+        raise ValueError("ordered c1 QSA workspace is missing or undersized")
+    library = library or build_qwen4_exp_qsa(load=True)
+    runtime = runtime or get_hip_runtime()
+    if _dense:
+        if spans.live_counts.dtype != DType.INT64 or spans.token_positions is not None or spans.evict_mask is not None:
+            raise ValueError("ordered dense c1 QSA requires contiguous positions and an int64 live count")
+        positions_ptr, counts_ptr = 0, spans.live_counts.ptr
+    symbol = ("hipengine_qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32" if _dense else
+              "hipengine_qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32")
+    fn = signed_kernel_fn(
+        library, symbol,
+        (ctypes.c_void_p,) * 9 + (ctypes.c_int64,) * 4 + (ctypes.c_float, ctypes.c_void_p),
+        ctypes.c_int,
+    )
+    _check_launch(runtime, fn(
+        query_ptr, key_cache_ptr, value_cache_ptr, positions_ptr, spans.base_offsets.ptr,
+        workspace_ptr, workspace_ptr + plane_bytes, output_ptr, counts_ptr, selected_stride,
+        spans.base_offsets.numel, query_heads, kv_heads,
+        head_dim ** -0.5 if scale is None else float(scale), stream,
+    ))
+
+
+def qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32(*args, **kwargs) -> None:
+    """Attend contiguous positions using the live count already in the KV span."""
+    qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(*args, **kwargs, _dense=True)
 
 
 def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(

@@ -17,7 +17,6 @@ LAYERS = 'HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE_LAYERS'
 @pytest.mark.parametrize('profile,quant,enabled,layers', [
     (ExecutionProfile.PRODUCTION, 'gguf_ud_q4_k_xl', True, frozenset(range(48))),
     (ExecutionProfile.STRICT, 'gguf_ud_q4_k_xl', False, None),
-    (ExecutionProfile.BATCH_INVARIANT, 'gguf_ud_q4_k_xl', False, None),
     (ExecutionProfile.PRODUCTION, 'gguf_q4_k_m', False, None),
 ])
 def test_binder_publishes_policy_without_process_writes(monkeypatch, profile, quant, enabled, layers):

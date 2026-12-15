@@ -30,8 +30,10 @@ from hipengine.kernels.hip_gfx1100.attention.laguna_kv import (
     laguna_swa_f16_projection_head_kv_nontemporal_tile2_bf16_spans,
 )
 from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import (
+    QSA_DENSE_HEAD_PAIR_VARIANT,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_spans,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_threads_spans,
+    qwen4_qsa_dense_head_pair_spans,
 )
 from hipengine.kernels.hip_gfx1100.fused.gguf_iq4_q4_pair import (
     gguf_iq4_q4_pair_silu_bf16_bf16_out,
@@ -1999,11 +2001,71 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
 
     import_gfx1100_kernel_modules()
 
+    from hipengine.kernels.hip_gfx1100.moe.router import (
+        QWEN4_ROUTER_FIXED_VARIANT,
+        qwen4_router_logits_f32_k2048_e256_vector_dpp_exact,
+    )
+
+    router_key = KernelKey(_capability("BACKEND"), "router_logits", "f32", QWEN4_ROUTER_FIXED_VARIANT)
+    if replace or not is_registered(router_key):
+        register(router_key, qwen4_router_logits_f32_k2048_e256_vector_dpp_exact, replace=replace)
+
+    dense_pair_key = KernelKey(_capability("BACKEND"), "qsa_dense_prefill", "bf16_kv", QSA_DENSE_HEAD_PAIR_VARIANT)
+    if replace or not is_registered(dense_pair_key):
+        register(dense_pair_key, qwen4_qsa_dense_head_pair_spans, replace=replace)
+
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+        DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
+        DENSE_BF16_K2048_ROWTILE8_VARIANT,
+        QWEN4_GDN_COEFF_PAIR_VARIANT,
+        dense_gemv_bf16w_k2048_rowtile8,
+        dense_gemv_bf16w_k2048_rowtile8_col2,
+        qwen4_gdn_coeff_pair_f32,
+    )
+    coeff_key = KernelKey(_capability("BACKEND"), "linear_pair", "f32", QWEN4_GDN_COEFF_PAIR_VARIANT)
+    if replace or not is_registered(coeff_key):
+        register(coeff_key, qwen4_gdn_coeff_pair_f32, replace=replace)
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q5_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
+        gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out,
+        gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
+        Q5_GROUPED_K512_PINGPONG_VARIANT,
+        DOWN_K512_DECODE_BLOCK_VARIANT,
+        GR_DOWN_K256_COL2_DPP_VARIANT,
+        GR_UP_K256_DPP_VARIANT,
+        GR_UP_K256_PARALLEL_PREFILL_VARIANT,
+        Q5_GATE_DECODE_BLOCK_VARIANT,
+        Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
+        Q6_GROUPED_K512_COL8_DPP_VARIANT,
+        qwen4_exp_gr_down_k256_col2_dpp_decode,
+        qwen4_exp_gr_up_mean_k256_dpp_decode,
+        gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32,
+        gguf_q5_k_selected_pack8_gemv_bf16_bf16_out,
+        gguf_q6_k_selected_pack8_gemv_bf16_bf16_out,
+        gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out,
+        gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out,
+        gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out,
+        gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out,
+        gguf_q6_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out,
+        gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
+        gguf_q6_k_selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out,
+        gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out,
+        Q6_VOCAB_FIXED_DECODE_VARIANT,
+        Q8_BLOCK_STAGE_PREFILL_VARIANT,
+        Q8_FIXED_DECODE_VARIANT,
+        gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out,
+        Q8_FIXED_PREFILL_VARIANT,
+        Q8_GROUP4_PREFILL_VARIANT,
+        gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out,
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
+        gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out,
+        gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out,
         gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
+        gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out,
     )
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
+        Q4_GATE_DECODE_NATIVE_VARIANT,
+        gguf_q4_k_selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out,
         gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out,
         gguf_q4_k_selected_wavecol_pairrows_routebranch_f32,
         gguf_q4_k_selected_wavecol_uniform_fixed_gemv_f32_f32_out,
@@ -2018,6 +2080,14 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
             if replace or not is_registered(key):
                 register(key, launch, replace=replace)
 
+    for variant, launch in (
+        (DENSE_BF16_K2048_ROWTILE8_VARIANT, dense_gemv_bf16w_k2048_rowtile8),
+        (DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT, dense_gemv_bf16w_k2048_rowtile8_col2),
+    ):
+        key = KernelKey(_capability("BACKEND"), "dense_gemv", "bf16", variant)
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
+
     from hipengine.kernels.hip_gfx1151.hy4_routed_sum import hy4_routed_sum
     from hipengine.kernels.hip_gfx1100.speculative.mtp_nextn import mtp_mul_f32
 
@@ -2025,15 +2095,123 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     if replace or not is_registered(mul_key):
         register(mul_key, mtp_mul_f32, replace=replace)
 
+    q6_vocab_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q6_k", Q6_VOCAB_FIXED_DECODE_VARIANT)
+    if replace or not is_registered(q6_vocab_key):
+        register(q6_vocab_key, gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out, replace=replace)
+
     for variant, launch in (
         ("head_pairrows_f32", gguf_q8_0_head_pairrows_f32),
         ("head_fourrows_f32", gguf_q8_0_head_fourrows_f32),
+        (Q8_FIXED_DECODE_VARIANT, gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out),
         ("coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out",
          gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out),
+        (Q8_FIXED_PREFILL_VARIANT,
+         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_fixed_f32_f32_out),
+        (Q8_GROUP4_PREFILL_VARIANT,
+         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out),
+        (Q8_BLOCK_STAGE_PREFILL_VARIANT, gguf_q8_0_gemv_coltile8_rowbatch8_dpp_block_stage4_f32_f32_out),
     ):
         key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", variant)
         if replace or not is_registered(key):
             register(key, launch, replace=replace)
+
+    for variant, launch in (
+        (GR_DOWN_K256_COL2_DPP_VARIANT, qwen4_exp_gr_down_k256_col2_dpp_decode),
+        (GR_UP_K256_DPP_VARIANT, qwen4_exp_gr_up_mean_k256_dpp_decode),
+    ):
+        key = KernelKey(_capability("BACKEND"), "gr_decode", "gguf_q8_0", variant)
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
+
+    gr_prefill_key = KernelKey(_capability("BACKEND"), "linear+gr_gated_mean", "gguf_q8_0",
+                               GR_UP_K256_PARALLEL_PREFILL_VARIANT)
+    if replace or not is_registered(gr_prefill_key):
+        register(gr_prefill_key,
+                 gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_parallel_f32,
+                 replace=replace)
+
+    for quant, shuffle, dpp in (
+        ("gguf_q5_k", gguf_q5_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
+         gguf_q5_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out),
+        ("gguf_q6_k", gguf_q6_k_selected_grouped_k512_col4_gemv_bf16_bf16_out,
+         gguf_q6_k_selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out),
+    ):
+        for tile, launch in (("col4", shuffle), ("col4_dpp", dpp)):
+            key = KernelKey(_capability("BACKEND"), "linear", quant,
+                            f"selected_grouped_k512_{tile}_gemv_bf16_bf16_out")
+            if replace or not is_registered(key):
+                register(key, launch, replace=replace)
+
+    q5_pingpong = KernelKey(_capability("BACKEND"), "linear", "gguf_q5_k", Q5_GROUPED_K512_PINGPONG_VARIANT)
+    if replace or not is_registered(q5_pingpong):
+        register(q5_pingpong, gguf_q5_k_selected_grouped_k512_col4_dpp_pingpong_gemv_bf16_bf16_out, replace=replace)
+
+    for variant, launch in (
+        (Q6_GROUPED_K512_COL8_DPP_VARIANT, gguf_q6_k_selected_grouped_k512_col8_dpp_gemv_bf16_bf16_out),
+        (Q6_GROUPED_K512_COL8_COALESCED_VARIANT, gguf_q6_k_selected_grouped_k512_col8_dpp_coalesced_gemv_bf16_bf16_out),
+    ):
+        key = KernelKey(_capability("BACKEND"), "linear", "gguf_q6_k", variant)
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
+
+    for quant, launch in (
+        ("gguf_q5_k", gguf_q5_k_selected_k512_block_t32_decode_bf16_bf16_out),
+        ("gguf_q6_k", gguf_q6_k_selected_k512_block_t32_decode_bf16_bf16_out),
+    ):
+        key = KernelKey(_capability("BACKEND"), "linear", quant, DOWN_K512_DECODE_BLOCK_VARIANT)
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
+
+    for quant, launch in (
+        ("gguf_q5_k", gguf_q5_k_selected_pack8_gemv_bf16_bf16_out),
+        ("gguf_q6_k", gguf_q6_k_selected_pack8_gemv_bf16_bf16_out),
+    ):
+        key = KernelKey(_capability("BACKEND"), "linear", quant, "selected_batch_pack8_bf16_bf16_out")
+        if replace or not is_registered(key):
+            register(key, launch, replace=replace)
+
+    gate_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q5_k",
+                         "selected_k2048_dpp_decode_bf16_bf16_out")
+    if replace or not is_registered(gate_key):
+        register(gate_key, gguf_q5_k_selected_k2048_dpp_decode_bf16_bf16_out, replace=replace)
+    block_gate_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q5_k", Q5_GATE_DECODE_BLOCK_VARIANT)
+    if replace or not is_registered(block_gate_key):
+        register(block_gate_key, gguf_q5_k_selected_k2048_block_t32_decode_bf16_bf16_out, replace=replace)
+
+    fused_gate_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", Q4_GATE_DECODE_NATIVE_VARIANT)
+    if replace or not is_registered(fused_gate_key):
+        register(fused_gate_key, gguf_q4_k_selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out,
+                 replace=replace)
+
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+        Q5K_REPAIR_NATIVE_VARIANT,
+        Q5K_RISK_TOKEN_PACKED_VARIANT,
+        gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16,
+        gguf_q5_k_selected_dual_wmma_iu8_risk_token_packed_bf16,
+    )
+
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_selected_prefill import (
+        Q4K_REPAIR_WAVE32_VARIANT,
+        Q4K_RISK_TOKEN_PACKED_VARIANT,
+        gguf_q4_k_selected_dual_sparse_exact_repair_k2048_wave32_bf16,
+        gguf_q4_k_selected_dual_wmma_iu8_risk_token_packed_bf16,
+    )
+
+    q4_pack_key = KernelKey(_capability("BACKEND"), "moe_linear", "gguf_q4_k", Q4K_RISK_TOKEN_PACKED_VARIANT)
+    if replace or not is_registered(q4_pack_key):
+        register(q4_pack_key, gguf_q4_k_selected_dual_wmma_iu8_risk_token_packed_bf16, replace=replace)
+
+    q4_repair_key = KernelKey(_capability("BACKEND"), "moe_linear", "gguf_q4_k", Q4K_REPAIR_WAVE32_VARIANT)
+    if replace or not is_registered(q4_repair_key):
+        register(q4_repair_key, gguf_q4_k_selected_dual_sparse_exact_repair_k2048_wave32_bf16, replace=replace)
+
+    packed_key = KernelKey(_capability("BACKEND"), "moe_linear", "gguf_q5_k", Q5K_RISK_TOKEN_PACKED_VARIANT)
+    if replace or not is_registered(packed_key):
+        register(packed_key, gguf_q5_k_selected_dual_wmma_iu8_risk_token_packed_bf16, replace=replace)
+
+    repair_key = KernelKey(_capability("BACKEND"), "moe_linear", "gguf_q5_k", Q5K_REPAIR_NATIVE_VARIANT)
+    if replace or not is_registered(repair_key):
+        register(repair_key, gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16, replace=replace)
 
     pair_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_wavecol_pairrows_f32")
     if replace or not is_registered(pair_key):
@@ -2103,6 +2281,7 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
         qwen4_exp_gdn_decode_rowsplit_f32,
         qwen4_exp_gdn_prefill_rowsplit_f32,
+        qwen4_exp_gdn_prescale_prefill_f32,
         qwen4_exp_gdn_prefill_tiled16_dpp_f32,
         qwen4_exp_gdn_prefill_tiled16_multi_f32,
     )
@@ -2122,6 +2301,10 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     ):
         if replace or not is_registered(warp_key):
             register(warp_key, warp_fn, replace=replace)
+    prescale_key = KernelKey(_capability("BACKEND"), "gdn_recurrence_norm_gate", "f32_state",
+                             "qwen4exp_sigmoid_prescale_prefill")
+    if replace or not is_registered(prescale_key):
+        register(prescale_key, qwen4_exp_gdn_prescale_prefill_f32, replace=replace)
     rowsplit_key = KernelKey(
         _capability("BACKEND"), "gdn_recurrence_norm_gate", "f32_state",
         "qwen4exp_gdn_rowsplit_prefill",
@@ -2136,6 +2319,25 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         register(
             rowsplit_decode_key, qwen4_exp_gdn_decode_rowsplit_f32, replace=replace
         )
+    from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+        QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
+        QSA_ORDERED_C1_VARIANT,
+        QSA_ORDERED_DENSE_C1_VARIANT,
+        qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32,
+        qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32,
+        qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32,
+    )
+    quad_single_exp_key = KernelKey(
+        _capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
+    )
+    if replace or not is_registered(quad_single_exp_key):
+        register(quad_single_exp_key, qwen4_exp_qsa_sparse_attention_paged_bf16_h256_head_quad_single_exp_rows_f32, replace=replace)
+    ordered_c1_key = KernelKey(_capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT)
+    if replace or not is_registered(ordered_c1_key):
+        register(ordered_c1_key, qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32, replace=replace)
+    dense_c1_key = KernelKey(_capability("BACKEND"), "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_DENSE_C1_VARIANT)
+    if replace or not is_registered(dense_c1_key):
+        register(dense_c1_key, qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32, replace=replace)
     dpp_key = KernelKey(
         _capability("BACKEND"), "gdn_recurrence_norm_gate", "f32_state",
         "qwen4exp_gdn_tiled16_dpp_prefill",

@@ -271,6 +271,35 @@ def resolve_speculative_provider(
         raise KeyError(f"unregistered speculative provider: {key}") from exc
 
 
+def speculative_provider_registered(
+    *,
+    provider: str,
+    target_model: str,
+    backend: str,
+    quant: str,
+) -> bool:
+    """Return whether ``resolve_speculative_provider`` would find a provider.
+
+    The lookup is the resolver's: the exact key, then the quantization-agnostic
+    registration. This is for a caller that may decline an automatic
+    attachment; a requested provider still goes through the resolver and fails
+    by name.
+    """
+
+    register_builtin_speculative_providers()
+    for key in (
+        SpeculativeProviderKey(
+            provider=provider, target_model=target_model, backend=backend, quant=quant,
+        ),
+        SpeculativeProviderKey(
+            provider=provider, target_model=target_model, backend=backend, quant=QUANT_AGNOSTIC,
+        ),
+    ):
+        if key in _REGISTRY:
+            return True
+    return False
+
+
 def resolve_speculative_provider_candidate_budget(
     provider: str,
     *,
@@ -378,4 +407,5 @@ __all__ = [
     "registered_speculative_providers",
     "resolve_speculative_provider",
     "resolve_speculative_provider_candidate_budget",
+    "speculative_provider_registered",
 ]

@@ -58,12 +58,17 @@ _SYMBOL_BF16_VIRTUAL256_ROWTILE_OUT = "hipengine_dense_gemv_virtual256_rowtile_o
 _SYMBOL_BF16_ROWTILE_OUT = "hipengine_dense_gemv_rowtile_out_bf16"
 _SYMBOL_BF16_F32W_BF16_OUT = "hipengine_dense_gemv_bf16_f32w_bf16_out"
 _SYMBOL_F32_BF16W_F32_OUT = "hipengine_dense_gemv_f32_bf16w_f32_out"
+DENSE_BF16_K2048_ROWTILE8_VARIANT = "k2048_rowtile8_f32_hidden_f32_out"
+DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT = "k2048_rowtile8_col2_f32_hidden_f32_out"
+_SYMBOL_BF16_K2048_ROWTILE8 = "hipengine_dense_gemv_bf16w_k2048_rowtile8"
+_SYMBOL_BF16_K2048_ROWTILE8_COL2 = "hipengine_dense_gemv_bf16w_k2048_rowtile8_col2"
 _SYMBOL_BF16_F32W_PAIR_BF16_OUT = "hipengine_dense_pair_gemv_bf16_f32w_bf16_out"
 _SYMBOL_BF16_F32W_PAIR_ROWTILE2_BF16_OUT = (
     "hipengine_dense_pair_gemv_bf16_f32w_bf16_out_rowtile2"
 )
 _SYMBOL_FP16_OUT = "hipengine_dense_gemv_out_fp16"
 _SYMBOL_F32_OUT = "hipengine_dense_gemv_out_f32"
+QWEN4_GDN_COEFF_PAIR_VARIANT = "gdn_coeff_pair_k2048_n32_f32_out"
 _SYMBOL_DENSE_PREFILL_BF16_OUT = "hipengine_dense_prefill_gemm_out_bf16"
 _SYMBOL_DENSE_PREFILL_WMMA_OUT_BF16 = "hipengine_dense_prefill_wmma_out_bf16"
 _SYMBOL_DENSE_PREFILL_WMMA_OUT_BF16_M64 = "hipengine_dense_prefill_wmma_out_bf16_m64"
@@ -375,6 +380,48 @@ def dense_gemv_f32_bf16w_f32_out(
         runtime.check(int(err))
 
 
+def dense_bf16_k2048_rowtile8_admissible(rows: int, in_features: int, out_features: int) -> bool:
+    return 512 <= rows <= 4096 and in_features == 2048 and out_features in (128, 512, 2048, 8192)
+
+
+def dense_gemv_bf16w_k2048_rowtile8(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Run the exact two-wave tile with the parent's logical 256 threads."""
+    _launch_bf16_k2048_rowtile8(_SYMBOL_BF16_K2048_ROWTILE8, x_ptr, weight_ptr, out_ptr,
+                              rows, in_features, out_features, threads, stream, library, runtime)
+
+
+def dense_gemv_bf16w_k2048_rowtile8_col2(
+    x_ptr: int, weight_ptr: int, out_ptr: int, rows: int, in_features: int, out_features: int,
+    *, threads: int = 256, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Share FP32 activations across two columns with the same ordered reduction."""
+    _launch_bf16_k2048_rowtile8(_SYMBOL_BF16_K2048_ROWTILE8_COL2, x_ptr, weight_ptr, out_ptr,
+                              rows, in_features, out_features, threads, stream, library, runtime)
+
+
+def _launch_bf16_k2048_rowtile8(symbol, x_ptr, weight_ptr, out_ptr, rows, in_features,
+                               out_features, threads, stream, library, runtime):
+    if not dense_bf16_k2048_rowtile8_admissible(rows, in_features, out_features) or threads != 256:
+        raise ValueError("unsupported BF16 K2048 rowtile8 geometry")
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(library, symbol, _ARGTYPES_DENSE_GEMV_SINGLE, ctypes.c_int)
+    runtime.check(int(fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)))
+
+
 def dense_gemv_bf16_f32w_bf16_out(
     x_ptr: int,
     weight_ptr: int,
@@ -600,6 +647,21 @@ def dense_gemv_out_f32(
     err = fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
+
+
+def qwen4_gdn_coeff_pair_f32(
+    x_ptr: int, alpha_weight_ptr: int, beta_weight_ptr: int,
+    alpha_ptr: int, beta_ptr: int, rows: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Project both recurrent coefficients with the original FP32 dot order."""
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, "hipengine_qwen4_gdn_coeff_pair_f32",
+        (ctypes.c_void_p,) * 5 + (ctypes.c_int, ctypes.c_void_p), ctypes.c_int,
+    )
+    runtime.check(fn(x_ptr, alpha_weight_ptr, beta_weight_ptr, alpha_ptr, beta_ptr, rows, stream))
 
 
 def dense_gemv_out_bf16_wmma(

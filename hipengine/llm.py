@@ -16,7 +16,10 @@ from typing import Any
 
 from hipengine.kvcache.dms_config import DMSConfig
 from hipengine.speculative.candidate_budget import resolve_explicit_candidate_budget_env
-from hipengine.speculative.registry import resolve_speculative_provider_candidate_budget
+from hipengine.speculative.registry import (
+    resolve_speculative_provider_candidate_budget,
+    speculative_provider_registered,
+)
 from hipengine.speculative.serving import SpeculativeMTPStaticEligibility
 
 AUTO_QUANT = "auto"
@@ -487,6 +490,10 @@ class LLM:
         self.mtp_hot_vocab = mtp_hot_vocab
         self.speculative_candidate_budget = candidate_budget
         self.speculative_adaptive_depth = speculative_adaptive_depth
+        # Set when a speculative head found beside the target was not attached
+        # because the registry holds no provider for the loaded layout. Plain
+        # decoding is unaffected; an explicit request still fails by name.
+        self.speculative_auto_attach: dict[str, Any] | None = None
         # An omitted budget resolves from capability data when the resident
         # generator loads; ``requested`` keeps the caller's intent for reporting.
         self.speculative_candidate_budget_requested = candidate_budget
@@ -1693,6 +1700,25 @@ class LLM:
             speculative_mtp_serving=self.speculative_mtp_serving,
         )
         if effective_provider is not None:
+            declined = _automatic_provider_decline_reason(
+                requested=(
+                    self.speculative_provider is not None
+                    or self.draft_model is not None
+                    or self.speculative_candidate_budget_requested is not None
+                ),
+                provider=effective_provider,
+                target_model=model_plugin.name,
+                backend=backend,
+                quant=quant,
+            )
+            if declined is not None:
+                self.speculative_auto_attach = {
+                    "provider": effective_provider,
+                    "draft_model": effective_draft_model,
+                    "declined": declined,
+                }
+                effective_provider = None
+        if effective_provider is not None:
             provider_budget = self.speculative_candidate_budget
             if provider_budget is None:
                 provider_budget = resolve_speculative_provider_candidate_budget(
@@ -1975,6 +2001,31 @@ class LLM:
         self._model_plugin = plugin
         return index, plugin
 
+
+
+def _automatic_provider_decline_reason(
+    *,
+    requested: bool,
+    provider: str,
+    target_model: str,
+    backend: str,
+    quant: str,
+) -> str | None:
+    """Return why an automatically discovered provider is not attached, or ``None``.
+
+    A head found beside the target is not a request. When the registry holds no
+    provider for the target's model, backend, and quantization, plain decoding
+    stays available. A requested provider keeps failing by name through the
+    resolver instead of being downgraded.
+    """
+
+    if requested:
+        return None
+    if speculative_provider_registered(
+        provider=provider, target_model=target_model, backend=backend, quant=quant,
+    ):
+        return None
+    return "no speculative provider registered for this model, backend, and quantization"
 
 
 def _resolve_speculative_owner(

@@ -66,6 +66,39 @@ def test_registry_resolves_new_variants_and_keeps_incumbents() -> None:
     ) is getattr(q4, PARENT)
 
 
+def test_wave32_repair_dispatch_keeps_generic_fallback():
+    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+    from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q4k_repair_key
+
+    register_gfx1151_kernels(replace=True)
+    parent = "selected_dual_sparse_exact_repair_bf16"
+    candidate = "selected_dual_sparse_exact_repair_k2048_wave32_bf16"
+    shape = dict(compact=32768, hidden=2048, ffn=512, experts=256)
+    assert _qwen4_exp_q4k_repair_key("hip_gfx1151", **shape).variant == candidate
+    assert _qwen4_exp_q4k_repair_key("hip_gfx1100", **shape).variant == parent
+    for override in ({"compact": 32769}, {"hidden": 2560}, {"ffn": 640}, {"experts": 128}):
+        assert _qwen4_exp_q4k_repair_key("hip_gfx1151", **(shape | override)).variant == parent
+
+
+def test_token_pack_dispatch_keeps_checked_and_two_plane_fallbacks():
+    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+    from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q4k_prefill_key
+
+    register_gfx1151_kernels(replace=True)
+    shape = dict(rows=777, hidden=2048, ffn=512, experts=256, top_k=8, planes=3)
+    packed = _qwen4_exp_q4k_prefill_key("hip_gfx1151", **shape)
+    assert packed.variant == "selected_dual_wmma_iu8_risk_token_packed_bf16"
+    assert resolve(backend=packed.backend, layer=packed.layer, quant=packed.quant,
+                   variant=packed.variant) is q4.gguf_q4_k_selected_dual_wmma_iu8_risk_token_packed_bf16
+    checked = "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out"
+    for geometry in ({"rows": 1}, {"rows": 4097}, {"hidden": 2560}, {"top_k": 4},
+                     {"ffn": 640}, {"experts": 512}):
+        assert _qwen4_exp_q4k_prefill_key("hip_gfx1151", **(shape | geometry)).variant == checked
+    assert _qwen4_exp_q4k_prefill_key("hip_gfx1100", **shape).variant == checked
+    two_plane = _qwen4_exp_q4k_prefill_key("hip_gfx1151", **(shape | {"planes": 2}))
+    assert two_plane.variant == "selected_dual_wmma_iu8_risk_p2_prefill_bf16_bf16_out"
+
+
 def _upload(array: np.ndarray, runtime, allocations):
     host = np.ascontiguousarray(array)
     device = malloc(host.nbytes, runtime=runtime)
@@ -86,6 +119,53 @@ def _download(device, shape, dtype, runtime):
     return host
 
 
+@pytest.mark.skipif(not hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize("grid_blocks", [1, 7])
+def test_wave32_repair_matches_generic_and_cpu(grid_blocks):
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from tests.test_gpu_gguf_q4_k_gemv import make_q4_k_weight
+
+    runtime = get_hip_runtime()
+    library = q4.build_gguf_q4_k_selected_prefill(load=True)
+    rng = np.random.default_rng(135)
+    x = (rng.normal(0, 0.2, (3, 2048)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+    gate = make_q4_k_weight(512, 2048)
+    up = np.ascontiguousarray(gate[::-1])
+    starts = np.r_[0, 2, 2, np.full(254, 3)].astype(np.int64)
+    valid = np.array([0, 511, 512, 2047, 2048, 3071], np.int32)
+    risks = np.r_[valid, np.array([-1, 3072], np.int32)]
+    sentinel = np.full((3, 1024), 0x7FC1, np.uint16)
+    allocations = []
+    try:
+        dx, ds, da, db, dc, di = [_upload(v, runtime, allocations) for v in (
+            x, starts, np.stack([gate, up, gate]), np.stack([up, gate, up]),
+            np.array([risks.size], np.int32), risks,
+        )]
+        outputs = []
+        for repair in (q4.gguf_q4_k_selected_dual_sparse_exact_repair_bf16,
+                       q4.gguf_q4_k_selected_dual_sparse_exact_repair_k2048_wave32_bf16):
+            dy = _upload(sentinel, runtime, allocations)
+            repair(dx.ptr, ds.ptr, da.ptr, db.ptr, dy.ptr, dc.ptr, di.ptr,
+                   risks.size, 3, 2048, 512, 512, 256, grid_blocks=grid_blocks,
+                   runtime=runtime, library=library)
+            outputs.append(_download(dy, sentinel.shape, np.uint16, runtime))
+        np.testing.assert_array_equal(*outputs)
+        mask = np.ones(sentinel.size, dtype=bool)
+        mask[valid] = False
+        np.testing.assert_array_equal(outputs[1].ravel()[mask], sentinel.ravel()[mask])
+
+        def f32(bits):
+            return (np.asarray(bits, np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+        decoded = [dequantize_gguf_data(w, GGMLQuantizationType.Q4_K) for w in (gate, up)]
+        expected = [decoded[col // 512][col % 512].astype(np.float64) @ f32(x[row])
+                    for row, col in (divmod(i, 1024) for i in valid)]
+        np.testing.assert_allclose(f32(outputs[1].ravel()[valid]), expected, rtol=0.005, atol=0.005)
+    finally:
+        for ptr in reversed(allocations):
+            free(ptr, runtime=runtime)
+
+
 def _run_chain(
     fixture,
     runtime,
@@ -93,6 +173,9 @@ def _run_chain(
     *,
     risk_multiplier: float,
     allocations: list,
+    tokens: np.ndarray | None = None,
+    lanes: np.ndarray | None = None,
+    weight_offset: int = 0,
 ) -> tuple[np.ndarray, int]:
     """Run candidate risk prefill + sparse exact repair; return (out, risks)."""
 
@@ -100,8 +183,13 @@ def _run_chain(
     d_start = _upload(fixture.expert_start_compact, runtime, allocations)
     d_wmma = _upload(fixture.expert_start_wmma, runtime, allocations)
     d_tile = _upload(fixture.tile_expert, runtime, allocations)
-    d_qa = _upload(fixture.qweight_a, runtime, allocations)
-    d_qb = _upload(fixture.qweight_b, runtime, allocations)
+
+    def upload_weight(weight):
+        if weight_offset:
+            weight = np.pad(weight.view(np.uint8).ravel(), (weight_offset, 0))
+        return _upload(weight, runtime, allocations).ptr + weight_offset
+
+    qa, qb = map(upload_weight, (fixture.qweight_a, fixture.qweight_b))
     total = fixture.out_features_a + fixture.out_features_b
     d_out = _alloc(fixture.compact_rows * total, np.uint16, runtime, allocations)
     capacity = fixture.compact_rows * total
@@ -109,15 +197,26 @@ def _run_chain(
     d_risk_indices = _alloc(capacity, np.int32, runtime, allocations)
     zero = np.zeros(1, dtype=np.int32)
     copy_host_to_device(d_risk_count, host_array_ptr(zero), runtime=runtime)
-    q4.gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out(
-        dx.ptr, d_start.ptr, d_wmma.ptr, d_tile.ptr, d_qa.ptr, d_qb.ptr,
+    launch = q4.gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out
+    source = dx
+    pack_args = {}
+    if tokens is not None:
+        assert lanes is not None
+        launch = q4.gguf_q4_k_selected_dual_wmma_iu8_risk_token_packed_bf16
+        source = _upload(tokens, runtime, allocations)
+        pack_args = dict(
+            workspace_ptr=_alloc(len(tokens) * 8192, np.uint8, runtime, allocations).ptr,
+            sorted_lanes_ptr=_upload(lanes, runtime, allocations).ptr,
+        )
+    launch(
+        source.ptr, d_start.ptr, d_wmma.ptr, d_tile.ptr, qa, qb,
         d_out.ptr, d_risk_count.ptr, d_risk_indices.ptr, capacity,
         risk_multiplier, fixture.compact_rows, fixture.in_features,
         fixture.out_features_a, fixture.out_features_b, fixture.num_experts,
-        fixture.wmma_total_rows, library=library, runtime=runtime,
+        fixture.wmma_total_rows, library=library, runtime=runtime, **pack_args,
     )
     q4.gguf_q4_k_selected_dual_sparse_exact_repair_bf16(
-        dx.ptr, d_start.ptr, d_qa.ptr, d_qb.ptr, d_out.ptr,
+        dx.ptr, d_start.ptr, qa, qb, d_out.ptr,
         d_risk_count.ptr, d_risk_indices.ptr, capacity, fixture.compact_rows,
         fixture.in_features, fixture.out_features_a, fixture.out_features_b,
         fixture.num_experts, library=library, runtime=runtime,
@@ -148,6 +247,46 @@ def _run_parent(fixture, runtime, library, *, allocations: list) -> np.ndarray:
     b = _download(d_out_b, (fixture.compact_rows, fixture.out_features_b),
                   np.uint16, runtime)
     return np.concatenate([a, b], axis=1)
+
+
+@pytest.mark.skipif(not hip_available(), reason="HIP runtime is not available")
+def test_token_packed_chain_matches_checked_and_pair2():
+    from hipengine.kernels.backends import selected_device_arches
+    from tests._gguf_synthetic_weights import make_q4_k_weight
+    from unittest.mock import patch
+
+    if "gfx1151" not in selected_device_arches():
+        pytest.skip("native token-pack variant targets gfx1151")
+    counts = [5] * 4 + [0] + [3] * 4
+    with patch("tests.test_gpu_gguf_q4_k_selected_wmma_prefill.make_q4_k_weight", make_q4_k_weight):
+        fixture = _build_compact_fixture(counts=counts, in_features=2048,
+                                         out_features_a=512, out_features_b=512, dtype="bf16")
+    tokens = fixture.x_host[:4].copy()
+    tokens[0, :32] = 0x1000  # tiny finite values force row repair
+    tokens[1, 36] = 0x7F80   # nonfinite value forces row repair
+    lanes = np.random.default_rng(247).permutation(32).astype(np.int64)
+    fixture = dataclasses.replace(
+        fixture, x_host=tokens[lanes >> 3], num_experts=256,
+        expert_start_compact=np.pad(fixture.expert_start_compact, (0, 256 - len(counts)), mode="edge"),
+        expert_start_wmma=np.pad(fixture.expert_start_wmma, (0, 256 - len(counts)), mode="edge"),
+    )
+    runtime = get_hip_runtime()
+    library = q4.build_gguf_q4_k_selected_prefill(load=True)
+    allocations = []
+    try:
+        args = dict(risk_multiplier=4, allocations=allocations)
+        checked, n_checked = _run_chain(fixture, runtime, library, **args)
+        packed_args = dict(tokens=tokens, lanes=lanes, **args)
+        packed, n_packed = _run_chain(fixture, runtime, library, **packed_args)
+        unaligned, n_unaligned = _run_chain(fixture, runtime, library, **packed_args, weight_offset=1)
+        strict = _run_parent(fixture, runtime, library, allocations=allocations)
+        np.testing.assert_array_equal(packed, checked)
+        np.testing.assert_array_equal(packed, strict)
+        np.testing.assert_array_equal(packed, unaligned)
+        assert n_unaligned == n_packed == n_checked >= 16 * 1024
+    finally:
+        for buffer in reversed(allocations):
+            free(buffer, runtime=runtime)
 
 
 _FIXTURE_CASES = [

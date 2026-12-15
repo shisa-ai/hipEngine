@@ -258,6 +258,17 @@ def test_qwen4_exp_mtp_provider_is_registered_for_operational_quant() -> None:
     assert callable(factory)
 
 
+def test_qwen4_exp_mtp_provider_is_registered_for_the_35b_quant() -> None:
+    register_builtin_speculative_providers()
+    factory = resolve_speculative_provider(
+        provider="qwen4_exp_mtp",
+        target_model="qwen4_exp_gguf",
+        backend="hip_gfx1151",
+        quant="gguf_qwen4_35b_a3b_ud_q4_k_xl",
+    )
+    assert callable(factory)
+
+
 # --- compact proposals are the provider's own contract ----------------------
 
 

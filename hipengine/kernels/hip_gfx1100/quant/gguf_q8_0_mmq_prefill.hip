@@ -467,9 +467,9 @@ __global__ void q8_0_raw_mmq_tile_q8_1_d4_kernel(
               if (at_risk) {
                 const unsigned long long lower_lanes =
                     lane == 0 ? 0 : ((1ULL << lane) - 1ULL);
-                const int slot =
-                    wave_base + __popcll(risk_mask & lower_lanes);
-                if (slot < max_risks) {
+                const unsigned slot =
+                    static_cast<unsigned>(wave_base) + __popcll(risk_mask & lower_lanes);
+                if (slot < static_cast<unsigned>(max_risks)) {
                   risk_indices[slot] = static_cast<int>(output_idx);
                 }
               }

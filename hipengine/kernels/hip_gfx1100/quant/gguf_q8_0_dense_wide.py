@@ -364,6 +364,41 @@ _VARIANTS = {
 _WRAPPERS = {
     variant: _make_wrapper(symbol, variant) for variant, symbol in _VARIANTS.items()
 }
+
+
+def _packed_wrapper(tile: int):
+    def packed(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features, *,
+               scratch_ptr, scratch_nbytes, stream=0, library=None, runtime=None,
+               threads=256):
+        """Pack raw Q8 into caller-owned, same-stream scratch before the GEMM."""
+        k, n = in_features, out_features
+        if not (0 < rows <= 0x7fffffff and k > 0 and n > 0 and k % 128 == n % 128 == 0):
+            raise ValueError("packed Q8 requires positive rows and full 128-column tiles")
+        size = k * n // 32 * 34
+        if size // 4 > 0x7fffffff or scratch_nbytes < size or scratch_ptr <= 0 or scratch_ptr % 16:
+            raise ValueError("invalid packed Q8 scratch capacity or alignment")
+        for ptr, count in ((x_ptr, rows * k * 2), (qweight_ptr, size), (out_ptr, rows * n * 4)):
+            if ptr <= 0 or (ptr < scratch_ptr + size and scratch_ptr < ptr + count):
+                raise ValueError("packed Q8 requires valid operands disjoint from scratch")
+        library = library or build_gguf_q8_0_dense_wide(load=True)
+        runtime = runtime or get_hip_runtime()
+        symbol = 'hipengine_gguf_q8_0_pack_wide'
+        pack = getattr(library, symbol)
+        pack.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        pack.restype = ctypes.c_int
+        launch_census.record_launch('gguf_q8_0', symbol, rows, k, n)
+        err = pack(qweight_ptr, scratch_ptr, k, n, stream)
+        if err != HIP_SUCCESS:
+            runtime.check(err)
+        _launch('hipengine_gguf_q8_0_dense_wide_packed', x_ptr, scratch_ptr, out_ptr,
+                rows, k, n, threads=tile, stream=stream, library=library, runtime=runtime)
+
+    return packed
+
+
+_WRAPPERS['dense_wide256_f16in_f32_f32_out_packed'] = _packed_wrapper(256)
+_WRAPPERS['dense_wide128x128_f16in_f32_f32_out_packed'] = _packed_wrapper(128)
+
 # The 128x128 F16 tile from a build without CU mode. Same kernel source and
 # arithmetic as ``dense_wide128x128_f16in_f32_f32_out``; only the wave
 # placement differs. Measured on gfx1151 at 4096 rows, K=6144, N=2560: 3.47 ms

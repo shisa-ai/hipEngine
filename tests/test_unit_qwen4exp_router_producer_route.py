@@ -52,6 +52,21 @@ def test_runner_selects_the_dpp_producer(monkeypatch) -> None:
     ) == runner._ROUTER_PRODUCER_DPP_VARIANT
 
 
+@pytest.mark.parametrize('rows,k,n,available,fast', [
+    (1,2048,256,True,False), (32,2048,256,True,False), (33,2048,256,True,True),
+    (777,2048,256,True,True), (4096,2048,256,True,True), (4097,2048,256,True,False),
+    (777,2560,256,True,False), (777,2048,512,True,False), (777,2048,256,False,False),
+])
+def test_fixed_router_replaces_only_supported_tile4(rows, k, n, available, fast, monkeypatch):
+    parent = runner._ROUTER_PRODUCER_TILE4_VARIANT
+    variant = 'f32_hidden_k2048_e256_vector_dpp_exact'
+    monkeypatch.setattr(runner, 'is_registered', lambda key: available and key.variant == variant)
+    select = runner._qwen4_exp_router_geometry_variant
+    assert select(parent, 'mock', rows, k, n) == (variant if fast else parent)
+    assert select(runner._ROUTER_PRODUCER_DPP_VARIANT, 'mock', rows, k, n) == runner._ROUTER_PRODUCER_DPP_VARIANT
+    assert select(None, 'mock', rows, k, n) is None
+
+
 def test_runner_rejects_an_unrecognized_variant() -> None:
     with pytest.raises(ValueError, match="router_producer_variant"):
         runner._qwen4_exp_router_producer_variant(1024, requested="f32_hidden_not_a_variant")

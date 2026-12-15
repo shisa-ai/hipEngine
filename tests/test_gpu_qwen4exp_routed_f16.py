@@ -1,6 +1,6 @@
 """The wide-tile routed-expert F16 WMMA GEMMs match the CPU reference.
 
-The kernels read raw GGUF Q4_K / Q5_K / Q5_1 / Q8_0 expert tensors, decode to
+The kernels read raw GGUF Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0 expert tensors, decode to
 F16 once per macro tile of grouped rows, and accumulate in F32. They change
 arithmetic relative to the exact grouped owners, so the oracle is the F32 CPU
 reference on fixture inputs: the outer safety floor plus a relative-error
@@ -28,6 +28,7 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     qwen4_exp_q5_1_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out,
     qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out,
+    qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_routed_f16_tile_map,
     routed_f16_tile_capacity,
@@ -37,6 +38,7 @@ from tests._gguf_synthetic_weights import (
     make_q4_k_weight,
     make_q5_k_weight,
     make_q5_1_weight,
+    make_q6_k_weight,
     make_q8_0_weight,
 )
 
@@ -288,6 +290,8 @@ def test_gate_up_reads_token_rows_through_the_lane_map(
          GGMLQuantizationType.Q4_K, 512, (16, 48)),
         (make_q5_k_weight, qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out,
          GGMLQuantizationType.Q5_K, 512, (16, 48)),
+        (make_q6_k_weight, qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out,
+         GGMLQuantizationType.Q6_K, 512, (16, 48, 64)),
     ],
 )
 @pytest.mark.parametrize("out_features", [128, 200, 257])

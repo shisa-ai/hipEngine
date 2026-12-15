@@ -39,6 +39,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_flash import (
     qwen4_exp_qsa_flash_prefill,
 )
 from hipengine.kernels.hip_gfx1100.attention.paged_attn_decode import (
+    QSA_DENSE_HEAD_PAIR_VARIANT,
     qwen35_paged_full_attn_decode_context_bf16_batch_fixed256_promoted_spans,
     qwen35_paged_full_attn_decode_context_bf16_batch_spans,
     qwen35_paged_full_attn_decode_context_bf16_spans,
@@ -48,6 +49,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
     qwen35_write_paged_kv_f32_spans,
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+    QSA_HEAD_QUAD_SINGLE_EXP_VARIANT,
     qwen4_exp_qsa_gate_context_f32,
     qwen4_exp_qsa_gate_context_strided_f32,
     qwen4_exp_qsa_norm_rope_f32,
@@ -112,9 +114,12 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     routed_f16_tile_capacity,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
+    Q4_GATE_DECODE_NATIVE_VARIANT,
     gguf_q4_k_quantize_bf16_q8_1,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_selected_prefill import (
+    Q4K_REPAIR_WAVE32_VARIANT,
+    Q4K_RISK_TOKEN_PACKED_VARIANT,
     gguf_q4_k_selected_dual_grouped_rowbatch8_bf16_bf16_out,
     gguf_q4_k_selected_dual_grouped_rowbatch8_out4_bf16_bf16_out,
     gguf_q4_k_selected_dual_grouped_rowbatch8_out4_expertgrid64_bf16_bf16_out,
@@ -168,8 +173,10 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_ple import (
 from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.runtime.gguf_linear import (
     GGUF_ACTIVATION_F32,
+    _batch_rowtile_width,
     _invalidate_wide_f16_pair,
     _wide_f16_consumer_key,
+    _wide_packed_key,
     dense_f16_gemm_session,
     dense_wide_tail_session,
     wide_f16_activation_pair,
@@ -204,13 +211,24 @@ from hipengine.kernels.cpu_reference.qwen4_exp import (
     qsa_prepare_index_keys,
     qsa_select_positions,
 )
+from hipengine.kernels.hip_gfx1100.moe.router import QWEN4_ROUTER_FIXED_VARIANT
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.kernels.registry import generation as _registry_generation
+from hipengine.kernels.hip_gfx1100.linear.dense_gemv import QWEN4_GDN_COEFF_PAIR_VARIANT
 from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
     declare_f16_mirror,
     invalidate_f16_mirror,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    DOWN_K512_DECODE_BLOCK_VARIANT,
+    GR_DOWN_K256_COL2_DPP_VARIANT,
+    GR_UP_K256_DPP_VARIANT,
+    GR_UP_K256_PARALLEL_PREFILL_VARIANT,
+    Q5_GATE_DECODE_BLOCK_VARIANT,
+    Q5_GROUPED_K512_PINGPONG_VARIANT,
+    Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
+    Q6_GROUPED_K512_COL8_DPP_VARIANT,
+    Q6_VOCAB_FIXED_DECODE_VARIANT,
     qwen4_exp_gr_down_pack8_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
 )
@@ -232,11 +250,25 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_prefill import (
     wmma_tile_policy,
 )
 from hipengine.kvcache import KVLiveSpans
-from hipengine.loading.qwen4_exp_materialize import Qwen4ExpResidentWeights
+from hipengine.loading.qwen4_exp_materialize import LAYOUT_DENSE_F32, LAYOUT_RAW_GGUF, Qwen4ExpResidentWeights
 from hipengine.loading.qwen4_exp_gguf import Qwen4ExpGGUFConfig
-from hipengine.loading.qwen4_exp_scratch import qwen4_exp_wide_f16_activation_nbytes
+from hipengine.loading.qwen4_exp_scratch import qwen4_exp_wide_f16_activation_nbytes, wide_q8_pack_nbytes
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
 from hipengine.runtime.moe_graph import MoeGraphCache
+
+
+def qwen4_exp_lm_head_variant(
+    weight: GGUFDeviceWeight, rows: int, in_features: int, out_features: int,
+) -> str | None:
+    """Use the registered eight-column leaf at the single-row vocabulary shape."""
+    if (rows, in_features, out_features) != (1, 2048, 248320):
+        return None
+    if weight.spec.layout != LAYOUT_RAW_GGUF:
+        return None
+    for variant in (Q6_VOCAB_FIXED_DECODE_VARIANT, "vocab_pack8_gemv_f32_f32_out"):
+        if is_registered(KernelKey(weight.backend, "linear", weight.spec.quant_key, variant)):
+            return variant
+    return None
 
 
 def _launch_qwen4_exp_dense_pair(
@@ -257,6 +289,34 @@ def _launch_qwen4_exp_dense_pair(
             launch_gguf_linear(weight, x_ptr, output, rows, in_features, n,
                 activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
                 stream=stream, runtime=runtime)
+
+
+def try_qwen4_exp_gdn_coeff_pair(
+    alpha, beta, x_ptr: int, alpha_ptr: int, beta_ptr: int,
+    rows: int, hidden: int, heads: int, *, stream=0, runtime=None,
+) -> bool:
+    """Use the exact paired projection when its registered layout fits."""
+    if (hidden, heads) != (2048, 32) or (rows != 1 and not 512 <= rows <= 4096):
+        return False
+    backend = getattr(alpha, "backend", None)
+    if not backend or backend != getattr(beta, "backend", None):
+        return False
+    for weight in (alpha, beta):
+        spec = getattr(weight, "spec", None)
+        if (getattr(spec, "layout", None), getattr(spec, "quant_key", None)) != (LAYOUT_DENSE_F32, "f32"):
+            return False
+        if getattr(getattr(spec, "source", None), "shape", None) != (heads, hidden):
+            return False
+    key = KernelKey(backend, "linear_pair", "f32", QWEN4_GDN_COEFF_PAIR_VARIANT)
+    if not is_registered(key):
+        return False
+    a_ptr, b_ptr = (w.allocation().tensor.ptr for w in (alpha, beta))
+    if (x_ptr | a_ptr | b_ptr) & 15:
+        return False
+    resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)(
+        x_ptr, a_ptr, b_ptr, alpha_ptr, beta_ptr, rows, stream=stream, runtime=runtime,
+    )
+    return True
 
 
 def _qwen4_exp_layer_scope_contains(slot_path: str, scope: str | None) -> bool:
@@ -537,16 +597,27 @@ def gdn_register_prefill(runner: Any, enabled: bool):
 
 def qwen4_exp_gdn_register_prefill_selected(
     *, backend: str, rows: int, num_k_heads: int, num_v_heads: int, head_dim: int,
-    published: bool = False,
+    published: bool = False, variant: str | None = None,
 ) -> bool:
-    return (
-        rows >= 2 and (num_k_heads, num_v_heads, head_dim) == (16, 48, 128)
-        and published
-        and is_registered(KernelKey(
-            backend, "gdn_recurrence_norm_gate", "f32_state",
-            "qwen4exp_sigmoid_register_prefill",
-        ))
-    )
+    if not published or rows < 2:
+        return False
+    geometry = (num_k_heads, num_v_heads, head_dim)
+    if geometry == (16, 32, 128):
+        if rows > 4096 or variant not in (GDN_PREFILL_NARROW_VARIANT, GDN_PREFILL_PRESCALE_VARIANT):
+            return False
+        if variant == GDN_PREFILL_PRESCALE_VARIANT:
+            key = KernelKey(backend, "gdn_recurrence_norm_gate", "f32_state", variant)
+            return is_registered(_qwen4_exp_gdn_prefill_key(
+                KernelKey(backend, key.layer, key.quant, GDN_PREFILL_PARENT_VARIANT),
+                rows=rows, num_k_heads=num_k_heads, num_v_heads=num_v_heads,
+                head_dim=head_dim, variant=variant,
+            ))
+        required = GDN_PREFILL_NARROW_VARIANT
+    elif geometry == (16, 48, 128):
+        required = GDN_PREFILL_PARENT_VARIANT
+    else:
+        return False
+    return is_registered(KernelKey(backend, "gdn_recurrence_norm_gate", "f32_state", required))
 
 
 def qwen4_exp_gdn_tile16_prefill_selected(
@@ -3028,14 +3099,21 @@ def _qwen4_exp_qsa_ordered_decode_leaf(
 
 
 def _qwen4_exp_qsa_prefill_head_key(
-    key: KernelKey, *, query_heads: int, kv_heads: int, mode: str | None
+    key: KernelKey, *, query_heads: int, kv_heads: int, mode: str | None,
+    rows: int = 0, selected_stride: int = 0,
 ) -> KernelKey:
+    expected_query_heads = 16 if mode == "quad16" else 24
     if (key.variant != "strict_h256_page256_wave_rows_spans"
-            or query_heads != 24 or kv_heads != 2):
+            or query_heads != expected_query_heads or kv_heads != 2):
         return key
-    variant = _QSA_HEAD_VARIANTS.get(str(mode))
+    variant = _QSA_HEAD_VARIANTS.get("quad" if mode == "quad16" else str(mode))
     if variant is None:
         return key
+    # The original quad schedule is faster for short sparse chunks.
+    if mode == "quad16" and rows >= 1024 and selected_stride == 2051:
+        long_quad = KernelKey(key.backend, key.layer, key.quant, QSA_HEAD_QUAD_SINGLE_EXP_VARIANT)
+        if is_registered(long_quad):
+            return long_quad
     candidate = KernelKey(key.backend, key.layer, key.quant, variant)
     return candidate if is_registered(candidate) else key
 
@@ -3331,6 +3409,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             head_dim=head_dim,
             compression_ratio=index_state.compression_ratio,
             context_tokens=start + count,
+            query_rows=count,
         )
     )
     if qsa_wmma:
@@ -3366,6 +3445,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 scratch.wmma_k_f16.ptr,
                 scratch.wmma_v_f16.ptr,
                 scratch.context.ptr,
+                query_heads=query_heads,
                 rows=dense_rows,
                 start_position=start,
                 stream=stream,
@@ -3418,6 +3498,16 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             kv_capacity_tokens = attention_state.key_cache.nbytes // (
                 kv_heads * head_dim * 2
             )
+            if 320 <= dense_rows <= 768 and start == 0:
+                key = _qwen4_exp_qsa_dense_head_pair_key(
+                    str(weights.projections["attn_q"].backend), start=start,
+                    rows=dense_rows, block_size=attention_state.block_size,
+                    query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim,
+                    capacity=kv_capacity_tokens,
+                )
+                if key is not None:
+                    dense_attention = resolve(backend=key.backend, layer=key.layer,
+                                              quant=key.quant, variant=key.variant)
         else:
             dense_attention = qwen35_paged_full_attn_decode_context_bf16_batch_spans
             kv_capacity_tokens = 0
@@ -3575,6 +3665,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 scratch.wmma_k_f16.ptr,
                 scratch.wmma_v_f16.ptr,
                 scratch.context.ptr + dense_rows * q_width * DType.FP32.itemsize,
+                query_heads=query_heads,
                 rows=sparse_rows,
                 start_position=start + dense_rows,
                 mask_ptr=scratch.wmma_mask.ptr,
@@ -3591,7 +3682,8 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
             sparse_key=_qwen4_exp_qsa_prefill_head_key(
                 KernelKey(backend,"qsa_sparse_attention","bf16_kv",
                           qwen4_exp_qsa_h256_wave_prefill_variant(h256_mode)),
-                query_heads=query_heads,kv_heads=kv_heads,mode=head_mode)
+                query_heads=query_heads, kv_heads=kv_heads, mode=head_mode,
+                rows=sparse_rows, selected_stride=metadata.selection_capacity)
             sparse_attention_rows = resolve(
                 backend=sparse_key.backend,layer=sparse_key.layer,
                 quant=sparse_key.quant,variant=sparse_key.variant)
@@ -3790,11 +3882,18 @@ def _run_qwen4_exp_gr_norm_down(
                     workspace.ptr, rows, branches, hidden, eps,
                     stream=stream, runtime=runtime,
                 )
-            gguf_q8_0_dense_wide128x128_f16in_f32_f32_out(
-                workspace.ptr, down_weight.allocation("raw").tensor.ptr,
-                scratch.low_rank.ptr, rows, width, low_rank,
-                stream=stream, runtime=runtime,
-            )
+            down = gguf_q8_0_dense_wide128x128_f16in_f32_f32_out
+            pack_kwargs = {}
+            if workspace.pack_nbytes:
+                key = KernelKey(producer.backend, 'linear', down_weight.spec.quant_key,
+                                'dense_wide128x128_f16in_f32_f32_out')
+                reader = _wide_packed_key(key, rows, width, low_rank, pack_kwargs)
+                if reader != key:
+                    down = resolve(backend=reader.backend, layer=reader.layer,
+                                   quant=reader.quant, variant=reader.variant)
+            down(workspace.ptr, down_weight.allocation("raw").tensor.ptr,
+                 scratch.low_rank.ptr, rows, width, low_rank,
+                 stream=stream, runtime=runtime, **pack_kwargs)
             return bool(scale_ptr)
     if pending_write is not None:
         _qwen4_exp_gr_flush_write(
@@ -3890,7 +3989,14 @@ def run_qwen4_exp_gr_read(
             residual_ptr, norm_weight_ptr, scratch.normalized.ptr, rows, branches,
             hidden, eps, stream=stream, runtime=active_runtime,
         )
-        qwen4_exp_gr_down_pack8_decode(
+        singleton_k256 = (rows, branches, hidden, low_rank) == (1, 4, 2048, 256)
+        down = qwen4_exp_gr_down_pack8_decode
+        if singleton_k256:
+            key = KernelKey(str(down_weight.backend), "gr_decode", down_weight.spec.quant_key,
+                            GR_DOWN_K256_COL2_DPP_VARIANT)
+            if is_registered(key):
+                down = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+        down(
             scratch.normalized.ptr,
             down_weight.allocation("raw").tensor.ptr,
             0 if inject_weight is None else inject_weight.allocation("raw").tensor.ptr,
@@ -3903,7 +4009,13 @@ def run_qwen4_exp_gr_read(
             stream=stream,
             runtime=active_runtime,
         )
-        qwen4_exp_gr_up_mean_pack8_decode(
+        up = qwen4_exp_gr_up_mean_pack8_decode
+        if singleton_k256:
+            key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
+                            GR_UP_K256_DPP_VARIANT)
+            if is_registered(key):
+                up = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+        up(
             scratch.low_rank.ptr,
             up_weight.allocation("raw").tensor.ptr,
             scratch.normalized.ptr,
@@ -4122,6 +4234,10 @@ def run_qwen4_exp_gr_read(
         fused_up_key = _qwen4_exp_gr_wave_scale_key(
             fused_up_key, rows=rows, branches=branches,
             published=gr_wave_scale, dpp=gr_dpp_reduction)
+        fused_up_key = _qwen4_exp_gr_k256_full_rows_key(
+            fused_up_key, rows=rows, branches=branches, low_rank=low_rank,
+            hidden=hidden,
+        )
         fused_up_key = _qwen4_exp_gr_k320_full_rows_key(
             fused_up_key, rows=rows, branches=branches, low_rank=low_rank,
             hidden=hidden,
@@ -4229,6 +4345,19 @@ def _qwen4_exp_qsa_dense_fixed256_enabled(rows: int) -> bool:
     return rows >= 2
 
 
+def _qwen4_exp_qsa_dense_head_pair_key(
+    backend: str, *, start: int, rows: int, block_size: int, query_heads: int,
+    kv_heads: int, head_dim: int, capacity: int,
+) -> KernelKey | None:
+    # Head sharing regresses long/continuation contexts and the 128-row public case.
+    if (start != 0 or not 320 <= rows <= 768
+        or (block_size, query_heads, kv_heads, head_dim) != (256, 16, 2, 256)
+        or not rows <= capacity <= (2**31 - 1) // 512):
+        return None
+    key = KernelKey(backend, "qsa_dense_prefill", "bf16_kv", QSA_DENSE_HEAD_PAIR_VARIANT)
+    return key if is_registered(key) else None
+
+
 def _qwen4_exp_q51_register_cache_key(
     key: KernelKey, *, rows: int, in_features: int, published: bool = False,
 ) -> KernelKey:
@@ -4264,6 +4393,7 @@ def _qwen4_exp_q51_register_cache_key(
 GDN_PREFILL_PARENT_VARIANT = "qwen4exp_sigmoid_register_prefill"
 GDN_PREFILL_WIDE_VARIANT = "qwen4exp_sigmoid_wave_norm_prefill"
 GDN_PREFILL_NARROW_VARIANT = "qwen4exp_sigmoid_wave_norm_narrow_prefill"
+GDN_PREFILL_PRESCALE_VARIANT = "qwen4exp_sigmoid_prescale_prefill"
 _GDN_PREFILL_UNSET = object()
 
 
@@ -5230,10 +5360,16 @@ def _qwen4_exp_gdn_prefill_key(
     if key.variant != GDN_PREFILL_PARENT_VARIANT:
         return key
     variant = str(variant or "")
+    if variant == GDN_PREFILL_PRESCALE_VARIANT:
+        if 2 <= rows <= 4096 and (num_k_heads, num_v_heads, head_dim) == (16, 32, 128):
+            prescale = KernelKey(key.backend, key.layer, key.quant, variant)
+            if is_registered(prescale):
+                return prescale
+        variant = GDN_PREFILL_NARROW_VARIANT
     if variant not in (GDN_PREFILL_WIDE_VARIANT, GDN_PREFILL_NARROW_VARIANT):
         return key
     if (variant == GDN_PREFILL_NARROW_VARIANT and 2 <= rows <= 4096
-            and (num_k_heads, num_v_heads, head_dim) == (16, 48, 128)):
+            and num_k_heads == 16 and num_v_heads in (32, 48) and head_dim == 128):
         narrow = KernelKey(key.backend, key.layer, key.quant,
                            GDN_PREFILL_NARROW_VARIANT)
         if is_registered(narrow):
@@ -5415,6 +5551,33 @@ def _qwen4_exp_q51_fold128_key(
     return candidate if is_registered(candidate) else key
 
 
+def _qwen4_exp_k_grouped_down_key(
+    *, backend: str, quant: str, rows: int, in_features: int,
+    out_features: int, experts: int, map_ready: bool, published: bool,
+    sorted_top_k: int | None = None,
+) -> KernelKey | None:
+    """Reuse a live expert map for exact Q5_K/Q6_K down projection."""
+    if not published or not map_ready or rows < 64 or in_features % 256:
+        return None
+    if quant not in {"gguf_q5_k", "gguf_q6_k"}:
+        return None
+    if (in_features, out_features, experts) == (512, 2048, 256):
+        if sorted_top_k is not None and rows * sorted_top_k >= 8192:
+            key = KernelKey(backend, "linear", quant, Q5_GROUPED_K512_PINGPONG_VARIANT)
+            if is_registered(key):
+                return key
+        for variant in (Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
+                        Q6_GROUPED_K512_COL8_DPP_VARIANT,
+                        "selected_grouped_k512_col4_dpp_gemv_bf16_bf16_out",
+                        "selected_grouped_k512_col4_gemv_bf16_bf16_out",
+                        "selected_grouped_k512_reuse_gemv_bf16_bf16_out"):
+            key = KernelKey(backend, "linear", quant, variant)
+            if is_registered(key):
+                return key
+    key = KernelKey(backend, "linear", quant, "selected_grouped_row4_gemv_bf16_bf16_out")
+    return key if is_registered(key) else None
+
+
 def _qwen4_exp_mapped_down_key(*, backend: str, quant: str, rows: int,
                               map_ready: bool, published: bool = False) -> KernelKey | None:
     """Select the token-major mapped Q8_0 expert-down owner for this call.
@@ -5541,6 +5704,25 @@ def _qwen4_exp_gr_wave_scale_key(
     return candidate if is_registered(candidate) else key
 
 
+
+
+def _qwen4_exp_gr_k256_full_rows_key(
+    key: KernelKey, *, rows: int, branches: int, low_rank: int, hidden: int,
+) -> KernelKey:
+    """Select the exact DPP sibling for complete native rank-256 tiles."""
+    if (
+        key.variant != "coltile2_branch4_rowbatch4_wave_scale_dpp_f32_exact"
+        or not 256 < rows <= 4096
+        or rows % 4 != 0
+        or (low_rank, hidden, branches) != (256, 2048, 4)
+    ):
+        return key
+    for variant in (GR_UP_K256_PARALLEL_PREFILL_VARIANT,
+                    "coltile2_branch4_rowbatch4_wave_scale_dpp_k256_full_rows_f32_exact"):
+        candidate = KernelKey(key.backend, key.layer, key.quant, variant)
+        if is_registered(candidate):
+            return candidate
+    return key
 
 
 def _qwen4_exp_gr_k320_full_rows_key(
@@ -5938,6 +6120,16 @@ def _qwen4_exp_router_producer_variant(
         # DPP producer serves those widths.
         return _ROUTER_PRODUCER_DPP_VARIANT
     return requested
+
+
+def _qwen4_exp_router_geometry_variant(
+    variant: str | None, backend: str, rows: int, hidden: int, experts: int,
+) -> str | None:
+    if variant == _ROUTER_PRODUCER_TILE4_VARIANT and 33 <= rows <= 4096 and (hidden, experts) == (2048, 256):
+        key = KernelKey(backend, "router_logits", "f32", QWEN4_ROUTER_FIXED_VARIANT)
+        if is_registered(key):
+            return key.variant
+    return variant
 
 
 @contextlib.contextmanager
@@ -6604,6 +6796,57 @@ def raw_prefill_policy(owner: Any, policy: RawPrefillPolicy | None):
                 target.raw_prefill_policy = previous
 
 
+def _qwen4_exp_q4k_prefill_key(
+    backend: str, *, rows: int, hidden: int, ffn: int, experts: int, top_k: int, planes: int,
+) -> KernelKey:
+    if planes == 3 and 2 <= rows <= 4096 and (hidden, ffn, experts, top_k) == (2048, 512, 256, 8):
+        key = KernelKey(backend, "moe_linear", "gguf_q4_k", Q4K_RISK_TOKEN_PACKED_VARIANT)
+        if is_registered(key):
+            return key
+    variant = ("selected_dual_wmma_iu8_risk_p2_prefill_bf16_bf16_out" if planes == 2 else
+               "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out")
+    return KernelKey(backend, "moe_linear", "gguf_q4_k", variant)
+
+
+def _qwen4_exp_q5k_prefill_key(
+    backend: str, *, rows: int, hidden: int, ffn: int, experts: int, top_k: int,
+) -> KernelKey:
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+        Q5K_RISK_CHECKED_VARIANT,
+        Q5K_RISK_TOKEN_PACKED_VARIANT,
+    )
+
+    if 2 <= rows <= 4096 and (hidden, ffn, experts, top_k) == (2048, 512, 256, 8):
+        key = KernelKey(backend, "moe_linear", "gguf_q5_k", Q5K_RISK_TOKEN_PACKED_VARIANT)
+        if is_registered(key):
+            return key
+    return KernelKey(backend, "moe_linear", "gguf_q5_k", Q5K_RISK_CHECKED_VARIANT)
+
+
+def _qwen4_exp_q4k_repair_key(
+    backend: str, *, compact: int, hidden: int, ffn: int, experts: int,
+) -> KernelKey:
+    if 0 < compact <= 32768 and (hidden, ffn, experts) == (2048, 512, 256):
+        key = KernelKey(backend, "moe_linear", "gguf_q4_k", Q4K_REPAIR_WAVE32_VARIANT)
+        if is_registered(key):
+            return key
+    return KernelKey(backend, "moe_linear", "gguf_q4_k", "selected_dual_sparse_exact_repair_bf16")
+
+
+def _qwen4_exp_q5k_repair_key(
+    backend: str, *, compact: int, hidden: int, ffn: int, experts: int,
+) -> KernelKey:
+    from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+        Q5K_REPAIR_NATIVE_VARIANT,
+    )
+
+    if 0 < compact <= 32768 and (hidden, ffn, experts) == (2048, 512, 256):
+        key = KernelKey(backend, "moe_linear", "gguf_q5_k", Q5K_REPAIR_NATIVE_VARIANT)
+        if is_registered(key):
+            return key
+    return KernelKey(backend, "moe_linear", "gguf_q5_k", "selected_dual_sparse_exact_repair_bf16")
+
+
 def _qwen4_exp_q5_k_iu8_risk_multiplier(multiplier: float | None = None) -> float:
     """Kahan-bound multiplier for the exact Q5_K iu8 risk criterion.
 
@@ -6748,7 +6991,13 @@ def q51_iu8_exact_enabled(owner: Any, enabled: bool | None):
 # scopes the fast plan declares.
 _ROUTED_F16_MIN_ROWS = {"gguf_q4_k": 2, "gguf_q5_k": 64}
 _ROUTED_F16_GATE_UP_QUANTS = frozenset({"gguf_q4_k", "gguf_q5_k"})
-_ROUTED_F16_DOWN_QUANTS = frozenset({"gguf_q5_1", "gguf_q8_0"})
+# (K alignment, largest macro tile): match the raw kernel ABI.
+_ROUTED_F16_DOWN_LAYOUTS = {
+    "gguf_q5_1": (64, 64),
+    "gguf_q8_0": (64, 64),
+    "gguf_q5_k": (256, 48),
+    "gguf_q6_k": (256, 64),
+}
 
 
 @contextlib.contextmanager
@@ -7205,6 +7454,71 @@ def _qwen4_exp_selected_gemv_variant(quant_key: str) -> str:
     return "selected_gemv_bf16_bf16_out"
 
 
+def _batch_selected_pack8_variant(
+    *, backend: str, quant: str, rows: int, selected_rows: int, experts: int,
+) -> str | None:
+    """Only the physical AR step owns this route, not a same-size prefill."""
+    if not (2 <= rows <= 16 and rows == _batch_rowtile_width.get()
+            and selected_rows == 8 * rows and experts == 256):
+        return None
+    key = KernelKey(backend, "linear", quant, "selected_batch_pack8_bf16_bf16_out")
+    return key.variant if is_registered(key) else None
+
+
+def _qwen4_exp_selected_gate_decode_variant(
+    *, backend: str, quant: str, rows: int, selected_rows: int,
+    in_features: int, out_features: int, experts: int,
+) -> str:
+    """Use the exact fixed-K singleton or packed batch gate/up leaf."""
+    if rows > 1 and (in_features, out_features) == (2048, 512):
+        batch = _batch_selected_pack8_variant(
+            backend=backend, quant=quant, rows=rows, selected_rows=selected_rows, experts=experts,
+        )
+        if batch is not None:
+            return batch
+    if (rows, selected_rows, in_features, out_features, experts) == (1, 8, 2048, 512, 256):
+        for variant in (Q5_GATE_DECODE_BLOCK_VARIANT, "selected_k2048_dpp_decode_bf16_bf16_out"):
+            if is_registered(KernelKey(backend, "linear", quant, variant)):
+                return variant
+    return _qwen4_exp_selected_gemv_variant(quant)
+
+
+def _qwen4_exp_fused_gate_decode_key(
+    *, backend: str, gate_quant: str, up_quant: str, rows: int, selected_rows: int,
+    in_features: int, out_features: int, experts: int,
+) -> KernelKey | None:
+    if rows != 1 or gate_quant != up_quant:
+        return None
+    if (selected_rows, in_features, out_features, experts) == (8, 2048, 512, 256):
+        key = KernelKey(backend, "linear", gate_quant, Q4_GATE_DECODE_NATIVE_VARIANT)
+        if is_registered(key):
+            return key
+    key = KernelKey(backend, "linear", gate_quant, "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out")
+    return key if is_registered(key) else None
+
+
+def _qwen4_exp_selected_down_decode_variant(
+    *, backend: str, quant: str, rows: int, selected_rows: int, in_features: int,
+    out_features: int, experts: int, published: frozenset[str],
+) -> str:
+    """Select the exact singleton or packed batch down projection."""
+    if rows > 1 and (in_features, out_features) == (512, 2048):
+        batch = _batch_selected_pack8_variant(
+            backend=backend, quant=quant, rows=rows, selected_rows=selected_rows, experts=experts,
+        )
+        if batch is not None:
+            return batch
+    if (rows, in_features, out_features, experts) == (1, 512, 2048, 256) and quant in published:
+        if selected_rows == 8:
+            key = KernelKey(backend, "linear", quant, DOWN_K512_DECODE_BLOCK_VARIANT)
+            if is_registered(key):
+                return key.variant
+        key = KernelKey(backend, "linear", quant, "selected_pack8_gemv_bf16_bf16_out")
+        if is_registered(key):
+            return key.variant
+    return _qwen4_exp_selected_gemv_variant(quant)
+
+
 def run_qwen4_exp_moe(
     mixed_ptr: int,
     weights: Mapping[str, GGUFDeviceWeight],
@@ -7215,6 +7529,7 @@ def run_qwen4_exp_moe(
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
     q5k_row4_prefill: bool = False,
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
     production_moe_prefill_enabled: bool | None = None,
@@ -7393,6 +7708,7 @@ def run_qwen4_exp_moe(
                 q4_pair_prefill=q4_pair_prefill,
                 q4_bundle_prefill=q4_bundle_prefill,
                 q5k_row4_prefill=q5k_row4_prefill,
+                selected_down_decode_pack8=selected_down_decode_pack8,
                 q4_dp4a_decode_enabled=q4_dp4a_enabled,
                 q4_dp4a_decode_layers=q4_dp4a_layers,
                 production_moe_prefill_enabled=production_moe_prefill_enabled,
@@ -7438,7 +7754,7 @@ def run_qwen4_exp_moe(
             )
 
         graph_cache.run(
-            (graph_key, moe_decode_warp),
+            (graph_key, moe_decode_warp, selected_down_decode_pack8),
             eager=eager,
             out_ptr=scratch.output.ptr,
             out_nbytes=rows * hidden * DType.BF16.itemsize,
@@ -7462,8 +7778,10 @@ def run_qwen4_exp_moe(
         raise ValueError("missing Qwen4Exp MoE weights: " + ", ".join(missing))
     backend = str(weights["expert_gate"].backend)
     _ensure_qwen4_exp_moe_backend(backend)
-    router_variant = _qwen4_exp_router_producer_variant(
-        rows, router_producer_variant)
+    router_variant = _qwen4_exp_router_geometry_variant(
+        _qwen4_exp_router_producer_variant(rows, router_producer_variant),
+        backend, rows, hidden, experts,
+    )
     if router_variant is not None:
         router_logits = resolve(
             backend=backend,
@@ -7509,9 +7827,10 @@ def run_qwen4_exp_moe(
         out_features: int,
         *,
         selected_ptr: int | None = None,
+        variant: str | None = None,
     ) -> None:
         weight = weights[slot]
-        variant = _qwen4_exp_selected_gemv_variant(weight.spec.quant_key)
+        variant = variant or _qwen4_exp_selected_gemv_variant(weight.spec.quant_key)
         function = resolve(
             backend=backend,
             layer="linear",
@@ -7551,10 +7870,12 @@ def run_qwen4_exp_moe(
         exact_grouped_all=q4_exact_grouped_all,
         exact_grouped_down=exact_grouped_down,
     )
-    # #15 Q5_K bundle KL-shaving variant: default-off exact iu8-risk+repair
-    # selected Q5_K gate/up route (the layer-2 Q5_K layer).
+    # Exact integer WMMA plus sparse repair only owns the raw Q5_K pair.
+    # Enabling it must not change grouping for other gate/up quants.
     q5_k_iu8_exact = (
         _qwen4_exp_q5k_iu8_exact_enabled(q5k_iu8_exact_enabled)
+        and weights["expert_gate"].spec.quant_key == "gguf_q5_k"
+        and weights["expert_up"].spec.quant_key == "gguf_q5_k"
         and rows >= 2
         and hidden % 256 == 0
         and ffn % 128 == 0
@@ -7565,14 +7886,16 @@ def run_qwen4_exp_moe(
     }
     # The down GEMM reads the grouped SwiGLU rows the paired gate/up writes,
     # so the two are selected together.
+    down_quant = weights["expert_down"].spec.quant_key
+    down_alignment, down_tile_max = _ROUTED_F16_DOWN_LAYOUTS.get(down_quant, (1, 0))
     routed_f16 = (
         routed_f16_enabled
         and len(gate_quants) == 1
         and gate_quants <= _ROUTED_F16_GATE_UP_QUANTS
         and rows >= _ROUTED_F16_MIN_ROWS[weights["expert_gate"].spec.quant_key]
         and hidden % 256 == 0
-        and weights["expert_down"].spec.quant_key in _ROUTED_F16_DOWN_QUANTS
-        and ffn % 64 == 0
+        and down_tile_max > 0
+        and ffn % down_alignment == 0
     )
     grouped_prefill = (
         routed_f16
@@ -7749,20 +8072,33 @@ def run_qwen4_exp_moe(
                     risk_count.ptr, 0, DType.INT32.itemsize, stream
                 )
                 risk_capacity = compact * 2 * ffn
-                iu8_gate_up_variant = (
-                    "selected_dual_wmma_iu8_risk_p2_prefill_bf16_bf16_out"
-                    if _qwen4_exp_q4_iu8_planes(q4_iu8_planes) == 2
-                    else "selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out")
+                risk_key = _qwen4_exp_q4k_prefill_key(
+                    backend, rows=rows, hidden=hidden, ffn=ffn, experts=experts, top_k=top_k,
+                    planes=_qwen4_exp_q4_iu8_planes(q4_iu8_planes),
+                )
                 iu8_risk_gate_up = resolve(
-                    backend=backend, layer="moe_linear", quant="gguf_q4_k",
-                    variant=iu8_gate_up_variant,
+                    backend=risk_key.backend, layer=risk_key.layer, quant=risk_key.quant,
+                    variant=risk_key.variant,
+                )
+                gate_input = scratch.expert_down.ptr
+                token_pack = {}
+                if risk_key.variant == Q4K_RISK_TOKEN_PACKED_VARIANT:
+                    # Combined output uses group_gate_up. The idle expert-up
+                    # buffer supplies exactly 8 KiB per source token.
+                    gate_input = scratch.hidden_bf16.ptr
+                    token_pack = {
+                        "workspace_ptr": scratch.expert_up.ptr,
+                        "sorted_lanes_ptr": scratch.group_sorted_lanes.ptr,
+                    }
+                repair_key = _qwen4_exp_q4k_repair_key(
+                    backend, compact=compact, hidden=hidden, ffn=ffn, experts=experts,
                 )
                 sparse_exact_repair = resolve(
-                    backend=backend, layer="moe_linear", quant="gguf_q4_k",
-                    variant="selected_dual_sparse_exact_repair_bf16",
+                    backend=repair_key.backend, layer=repair_key.layer, quant=repair_key.quant,
+                    variant=repair_key.variant,
                 )
                 iu8_risk_gate_up(
-                    scratch.expert_down.ptr,
+                    gate_input,
                     scratch.group_expert_start.ptr,
                     scratch.group_wmma_expert_start.ptr,
                     scratch.group_tile_expert.ptr,
@@ -7781,6 +8117,7 @@ def run_qwen4_exp_moe(
                     static_tiles * 16,
                     stream=stream,
                     runtime=active_runtime,
+                    **token_pack,
                 )
                 sparse_exact_repair(
                     scratch.expert_down.ptr,
@@ -7940,11 +8277,7 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
-        elif (
-            weights["expert_gate"].spec.quant_key == "gguf_q5_k"
-            and weights["expert_up"].spec.quant_key == "gguf_q5_k"
-            and q5_k_iu8_exact
-        ):
+        elif q5_k_iu8_exact:
             # #15 Q5_K KL-shaving variant: exact iu8-risk+repair gate/up for
             # the Q5_K layer(s), mirroring the Q4_K production route. The
             # 3-plane activation quantization, Kahan-bounded risk collection
@@ -7969,16 +8302,35 @@ def run_qwen4_exp_moe(
                 risk_count.ptr, 0, DType.INT32.itemsize, stream
             )
             risk_capacity = compact * 2 * ffn
+            from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
+                Q5K_RISK_TOKEN_PACKED_VARIANT,
+            )
+            risk_key = _qwen4_exp_q5k_prefill_key(
+                backend, rows=rows, hidden=hidden, ffn=ffn, experts=experts, top_k=top_k,
+            )
             i8_risk_gate_up = resolve(
-                backend=backend, layer="moe_linear", quant="gguf_q5_k",
-                variant="selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out",
+                backend=risk_key.backend, layer=risk_key.layer, quant=risk_key.quant,
+                variant=risk_key.variant,
+            )
+            gate_input = scratch.expert_down.ptr
+            token_pack = {}
+            if risk_key.variant == Q5K_RISK_TOKEN_PACKED_VARIANT:
+                # Combined gate/up publishes to group_gate_up; expert_up is
+                # idle here and provides exactly 8 KiB per source token.
+                gate_input = scratch.hidden_bf16.ptr
+                token_pack = {
+                    "workspace_ptr": scratch.expert_up.ptr,
+                    "sorted_lanes_ptr": scratch.group_sorted_lanes.ptr,
+                }
+            repair_key = _qwen4_exp_q5k_repair_key(
+                backend, compact=compact, hidden=hidden, ffn=ffn, experts=experts,
             )
             sparse_repair = resolve(
-                backend=backend, layer="moe_linear", quant="gguf_q5_k",
-                variant="selected_dual_sparse_exact_repair_bf16",
+                backend=repair_key.backend, layer=repair_key.layer, quant=repair_key.quant,
+                variant=repair_key.variant,
             )
             i8_risk_gate_up(
-                scratch.expert_down.ptr,
+                gate_input,
                 scratch.group_expert_start.ptr,
                 scratch.group_wmma_expert_start.ptr,
                 scratch.group_tile_expert.ptr,
@@ -7997,6 +8349,7 @@ def run_qwen4_exp_moe(
                 wmma_total_rows,
                 stream=stream,
                 runtime=active_runtime,
+                **token_pack,
             )
             sparse_repair(
                 scratch.expert_down.ptr,
@@ -8053,7 +8406,9 @@ def run_qwen4_exp_moe(
                 runtime=active_runtime,
             )
         if routed_f16:
-            down_tile_rows = _routed_f16_down_tile_rows(compact, experts)
+            down_tile_rows = min(
+                down_tile_max, _routed_f16_down_tile_rows(compact, experts)
+            )
             down_capacity = _routed_f16_tile_map(
                 scratch,
                 compact=compact,
@@ -8351,6 +8706,20 @@ def run_qwen4_exp_moe(
                     hidden,
                     selected_ptr=scratch.group_sorted_experts.ptr,
                 )
+        elif (grouped_down_key := _qwen4_exp_k_grouped_down_key(
+            backend=backend, quant=down_quant, rows=rows, in_features=ffn,
+            out_features=hidden, experts=experts, map_ready=True, published=q5k_row4_prefill,
+            sorted_top_k=top_k,
+        )) is not None:
+            resolve(
+                backend=grouped_down_key.backend, layer=grouped_down_key.layer,
+                quant=grouped_down_key.quant, variant=grouped_down_key.variant,
+            )(
+                scratch.expert_intermediate.ptr, scratch.group_expert_start.ptr,
+                None, weights["expert_down"].allocation("raw").tensor.ptr,
+                scratch.expert_down.ptr, compact, compact, experts, ffn, hidden,
+                stream=stream, runtime=active_runtime,
+            )
         else:
             selected_projection(
                 "expert_down",
@@ -8383,11 +8752,10 @@ def run_qwen4_exp_moe(
             gate_weight.spec.quant_key,
             "selected_dual_gemv_bf16_bf16_out",
         )
-        fused_key = KernelKey(
-            backend,
-            "linear",
-            gate_weight.spec.quant_key,
-            "selected_dual_silu_logical128_t64_gemv_bf16_bf16_out",
+        fused_key = _qwen4_exp_fused_gate_decode_key(
+            backend=backend, gate_quant=gate_weight.spec.quant_key,
+            up_quant=up_weight.spec.quant_key, rows=rows, selected_rows=compact,
+            in_features=hidden, out_features=ffn, experts=experts,
         )
         dp4a_key = _qwen4_exp_q4_dp4a_decode_key(
             backend, gate_weight.spec.quant_key)
@@ -8408,11 +8776,7 @@ def run_qwen4_exp_moe(
             enabled=q4_dp4a_enabled,
             layers=q4_dp4a_layers,
         ) and is_registered(dp4a_key)
-        fused_silu = bool(
-            rows == 1
-            and gate_weight.spec.quant_key == up_weight.spec.quant_key
-            and is_registered(fused_key)
-        )
+        fused_silu = fused_key is not None
         mapped_gate_up_ready = False
         if use_dp4a:
             gguf_q4_k_quantize_bf16_q8_1(
@@ -8449,7 +8813,7 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
-        elif fused_silu:
+        elif fused_key is not None:
             resolve(
                 backend=fused_key.backend,
                 layer=fused_key.layer,
@@ -8534,14 +8898,16 @@ def run_qwen4_exp_moe(
                         stream=stream, runtime=active_runtime,
                     )
             else:
-                selected_projection(
-                    "expert_gate", scratch.hidden_bf16.ptr, scratch.expert_gate.ptr,
-                    rows, compact, hidden, ffn,
-                )
-                selected_projection(
-                    "expert_up", scratch.hidden_bf16.ptr, scratch.expert_up.ptr,
-                    rows, compact, hidden, ffn,
-                )
+                for slot, output in (("expert_gate", scratch.expert_gate),
+                                     ("expert_up", scratch.expert_up)):
+                    selected_projection(
+                        slot, scratch.hidden_bf16.ptr, output.ptr, rows, compact, hidden, ffn,
+                        variant=_qwen4_exp_selected_gate_decode_variant(
+                            backend=backend, quant=weights[slot].spec.quant_key,
+                            rows=rows, selected_rows=compact, in_features=hidden,
+                            out_features=ffn, experts=experts,
+                        ),
+                    )
         if not fused_silu and not use_dp4a:
             silu_mul_separate_out_bf16(
                 scratch.expert_gate.ptr,
@@ -8585,7 +8951,11 @@ def run_qwen4_exp_moe(
                 runtime=active_runtime,
             )
         else:
-            mapped_key = _qwen4_exp_mapped_down_key(
+            mapped_key = _qwen4_exp_k_grouped_down_key(
+                backend=backend, quant=down_weight.spec.quant_key, rows=rows,
+                in_features=ffn, out_features=hidden, experts=experts,
+                map_ready=mapped_gate_up_ready, published=q5k_row4_prefill,
+            ) or _qwen4_exp_mapped_down_key(
                 backend=backend,quant=down_weight.spec.quant_key,rows=rows,
                 map_ready=mapped_gate_up_ready,published=q8_mapped_down)
             if mapped_key is not None:
@@ -8602,6 +8972,11 @@ def run_qwen4_exp_moe(
                 selected_projection(
                     "expert_down", scratch.expert_intermediate.ptr,
                     scratch.expert_down.ptr, compact, compact, ffn, hidden,
+                    variant=_qwen4_exp_selected_down_decode_variant(
+                        backend=backend, quant=down_weight.spec.quant_key, rows=rows,
+                        selected_rows=compact, in_features=ffn, out_features=hidden,
+                        experts=experts, published=selected_down_decode_pack8,
+                    ),
                 )
             if rows == 1:
                 weighted_sum_out_bf16_f32w(
@@ -8680,6 +9055,7 @@ def run_qwen4_exp_dense_qsa_layer(
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
     q5k_row4_prefill: bool = False,
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
     production_moe_prefill_enabled: bool | None = None,
@@ -8847,6 +9223,7 @@ def run_qwen4_exp_dense_qsa_layer(
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
         q5k_row4_prefill=q5k_row4_prefill,
+        selected_down_decode_pack8=selected_down_decode_pack8,
         q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
         q4_dp4a_decode_layers=q4_dp4a_decode_layers,
         production_moe_prefill_enabled=production_moe_prefill_enabled,
@@ -9203,6 +9580,7 @@ def run_qwen4_exp_gdn_layer(
     q4_pair_prefill: bool = False,
     q4_bundle_prefill: bool = False,
     q5k_row4_prefill: bool = False,
+    selected_down_decode_pack8: frozenset[str] = frozenset(),
     q4_dp4a_decode_enabled: bool | None = None,
     q4_dp4a_decode_layers: frozenset[int] | None = None,
     production_moe_prefill_enabled: bool | None = None,
@@ -9499,6 +9877,7 @@ def run_qwen4_exp_gdn_layer(
         q4_pair_prefill=q4_pair_prefill,
         q4_bundle_prefill=q4_bundle_prefill,
         q5k_row4_prefill=q5k_row4_prefill,
+        selected_down_decode_pack8=selected_down_decode_pack8,
         q4_dp4a_decode_enabled=q4_dp4a_decode_enabled,
         q4_dp4a_decode_layers=q4_dp4a_decode_layers,
         production_moe_prefill_enabled=production_moe_prefill_enabled,
@@ -9726,6 +10105,17 @@ _GDN_STATE_ROWS_CAPTURE: contextvars.ContextVar[Mapping[int, tuple[int, int]] | 
 )
 
 
+def _launch_qwen4_exp_gdn_coefficients_separately(
+    weights, mixed_ptr, scratch, rows, hidden, heads, *, stream, runtime,
+):
+    for slot, output in (("ssm_alpha", scratch.alpha), ("ssm_beta", scratch.beta)):
+        launch_gguf_linear(
+            weights[slot], mixed_ptr, output.ptr, rows, hidden, heads,
+            activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
+            stream=stream, runtime=runtime,
+        )
+
+
 def run_qwen4_exp_gdn_token_mixer(
     mixed_ptr: int,
     weights: Mapping[str, GGUFDeviceWeight],
@@ -9810,21 +10200,13 @@ def run_qwen4_exp_gdn_token_mixer(
         scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
         stream=stream, runtime=active_runtime,
     )
-    for slot, output, out_features in (
-        ("ssm_alpha", scratch.alpha, num_v_heads),
-        ("ssm_beta", scratch.beta, num_v_heads),
+    if not try_qwen4_exp_gdn_coeff_pair(
+        weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
+        scratch.beta.ptr, rows, hidden, num_v_heads, stream=stream, runtime=active_runtime,
     ):
-        launch_gguf_linear(
-            weights[slot],
-            mixed_ptr,
-            output.ptr,
-            rows,
-            hidden,
-            out_features,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            stream=stream,
-            runtime=active_runtime,
+        _launch_qwen4_exp_gdn_coefficients_separately(
+            weights, mixed_ptr, scratch, rows, hidden, num_v_heads,
+            stream=stream, runtime=active_runtime,
         )
     if rows == 1:
         qwen35_linear_attn_conv_decode_f32(
@@ -10018,7 +10400,7 @@ def run_qwen4_exp_gdn_token_mixer(
             serial_prefill = qwen4_exp_gdn_prefill_f32
             backend = str(weights["attn_qkv"].backend)
             if qwen4_exp_gdn_register_prefill_selected(
-                published=gdn_register_prefill,
+                published=gdn_register_prefill, variant=prefill_variant,
                 backend=backend, rows=rows, num_k_heads=num_k_heads,
                 num_v_heads=num_v_heads, head_dim=head_dim,
             ):
@@ -10638,6 +11020,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     q8_down_row4_prefill: bool = False
     # Q5_K token-major gate/up row4, published by the profile binder.
     q5k_row4_prefill: bool = False
+    selected_down_decode_pack8: frozenset[str] = frozenset()
     # Q8_0 down bundle selection, published by the profile binder for the row4
     # ladder's rows>=512 scope: True on a production plan, False on every plan
     # that keeps the row4 parent. The register sibling downstream replaces it in
@@ -10972,7 +11355,10 @@ class Qwen4ExpGGUFResidentModelRunner:
             self._wide_f16_activation_buffer = buffer
         return self._wide_f16_pair_scopes(
             wide_f16_activation_session(
-                workspace_ptr=buffer.ptr, workspace_nbytes=buffer.nbytes),
+                workspace_ptr=buffer.ptr, workspace_nbytes=buffer.nbytes,
+                pack_nbytes=wide_q8_pack_nbytes(
+                    self.config, context_tokens=self.max_sequence_length,
+                    prefill_chunk_size=self._prefill_workspaces[0].prefill_chunk_size)),
             enabled=bool(self.dense_f16_pair_enabled),
         )
 
@@ -11781,6 +12167,17 @@ class Qwen4ExpGGUFResidentModelRunner:
 
         return MappingProxyType(dict(self._ple_hash_states))
 
+    def _launch_single_row_head(self, hidden_ptr: int) -> None:
+        cfg = self.config
+        weight = self.resident.weight("root.lm_head")
+        launch_gguf_linear(
+            weight, hidden_ptr, self.logits_buffer.ptr, 1, cfg.hidden_size, cfg.vocab_size,
+            activation_dtype=GGUF_ACTIVATION_F32,
+            output_dtype=GGUF_OUTPUT_F32,
+            registered_variant=qwen4_exp_lm_head_variant(weight, 1, cfg.hidden_size, cfg.vocab_size),
+            runtime=self.runtime,
+        )
+
     def _finish_lm_head(
         self,
         *,
@@ -12022,6 +12419,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     top_k=cfg.expert_used_count,
                     runtime=self.runtime,
                     q5k_row4_prefill=self.q5k_row4_prefill,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     moe_graph_cache=self.moe_graph_cache,
                     moe_graph_key=q4_dp4a_decode_graph_key(
                         "gdn", layer, q4_dp4a_decision),
@@ -12098,6 +12496,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     top_k=cfg.expert_used_count,
                     runtime=self.runtime,
                     q5k_row4_prefill=self.q5k_row4_prefill,
+                    selected_down_decode_pack8=self.selected_down_decode_pack8,
                     moe_graph_cache=self.moe_graph_cache,
                     moe_graph_key=q4_dp4a_decode_graph_key(
                         "qsa", layer, q4_dp4a_decision),
@@ -12181,17 +12580,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             rows=1, branches=cfg.residual_branch_count, hidden=cfg.hidden_size,
             low_rank=cfg.residual_low_rank, runtime=self.runtime,
         )
-        launch_gguf_linear(
-            self.resident.weight("root.lm_head"),
-            head_read.mixed.ptr,
-            self.logits_buffer.ptr,
-            1,
-            cfg.hidden_size,
-            cfg.vocab_size,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            runtime=self.runtime,
-        )
+        self._launch_single_row_head(head_read.mixed.ptr)
         result = self._finish_lm_head(
             capture_logits=capture_logits,
             hidden_seeds=hidden_seeds,
@@ -12743,17 +13132,7 @@ class Qwen4ExpGGUFResidentModelRunner:
             low_rank=cfg.residual_low_rank,
             runtime=self.runtime,
         )
-        launch_gguf_linear(
-            self.resident.weight("root.lm_head"),
-            head_read.mixed.ptr,
-            self.logits_buffer.ptr,
-            1,
-            cfg.hidden_size,
-            cfg.vocab_size,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            runtime=self.runtime,
-        )
+        self._launch_single_row_head(head_read.mixed.ptr)
         return self._finish_lm_head(
             capture_logits=capture_logits,
             hidden_seeds=(

@@ -89,10 +89,10 @@ def test_ud_manifest_binder_and_outside_parent():
 @pytest.mark.parametrize("profile,quant,expected,binder,fell_back", [
     (ExecutionProfile.STRICT, "gguf_ud_q4_k_xl", None, "_strict_binder", False),
     (ExecutionProfile.STRICT, "gguf_q4_k_m", None, "_strict_binder", False),
-    # The Q4_K_M production plan fails its qualification envelope and resolves
-    # through the strict binder, so the executed scope publishes the parent
-    # even though the requested profile label is production.
-    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", None, "_strict_binder", True),
+    # The Q4_K_M production plan declares no narrow scope, so its production
+    # binder keeps the wide serial owner.
+    (ExecutionProfile.PRODUCTION, "gguf_q4_k_m", "qwen4exp_sigmoid_wave_norm_prefill",
+     "_production_binder", False),
 ])
 def test_other_profiles_do_not_admit_narrow(profile, quant, expected, binder, fell_back, monkeypatch):
     import os
@@ -174,7 +174,7 @@ def test_rollback_registration_is_fixed_and_matching_requests_repeat():
     (4096,16,48,128,NARROW), (4097,16,48,128,WIDE),
     (2**31,16,48,128,WIDE), (1,16,48,128,WIDE),
     (0,16,48,128,WIDE), (512,8,48,128,WIDE),
-    (512,16,32,128,WIDE), (512,16,48,64,WIDE),
+    (512,16,32,128,NARROW), (4097,16,32,128,WIDE), (512,16,48,64,WIDE),
 ])
 def test_runtime_shape_boundary(rows,hk,hv,d,expected,monkeypatch):
     monkeypatch.setattr(runner, "is_registered", lambda key: True)

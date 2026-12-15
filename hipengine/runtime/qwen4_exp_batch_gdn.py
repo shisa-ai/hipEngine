@@ -79,7 +79,7 @@ from hipengine.runtime.gguf_linear import (
     launch_gguf_linear,
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
-from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGDNScratch
+from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGDNScratch, try_qwen4_exp_gdn_coeff_pair
 
 # The indexed recurrence owner is compiled for this head geometry only; the
 # conv owner has no such bound but is always paired with it here.
@@ -447,8 +447,6 @@ def run_qwen4_exp_batch_gdn_input_projections(
     for slot, output, out_features in (
         ("attn_qkv", scratch.qkv, plan.qkv_width),
         ("attn_gate", scratch.gate, plan.core_width),
-        ("ssm_alpha", scratch.alpha, state.num_v_heads),
-        ("ssm_beta", scratch.beta, state.num_v_heads),
     ):
         launch_gguf_linear(
             weights[slot],
@@ -461,6 +459,18 @@ def run_qwen4_exp_batch_gdn_input_projections(
             output_dtype=GGUF_OUTPUT_F32,
             stream=stream,
             runtime=plan.runtime,
+        )
+    if try_qwen4_exp_gdn_coeff_pair(
+        weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
+        scratch.beta.ptr, plan.rows, hidden, state.num_v_heads,
+        stream=stream, runtime=plan.runtime,
+    ):
+        return
+    for slot, output in (("ssm_alpha", scratch.alpha), ("ssm_beta", scratch.beta)):
+        launch_gguf_linear(
+            weights[slot], mixed_ptr, output.ptr, plan.rows, hidden, state.num_v_heads,
+            activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
+            stream=stream, runtime=plan.runtime,
         )
 
 

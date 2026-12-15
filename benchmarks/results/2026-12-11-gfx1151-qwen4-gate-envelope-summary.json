@@ -1,0 +1,182 @@
+{
+ "schema": 1,
+ "kind": "qwen4_gate_roundoff_envelope_summary",
+ "created_at": "2026-12-11T02:10:00Z",
+ "status": "diagnostic",
+ "model": {
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+  "shards": [
+   {
+    "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "bytes": 24719106144,
+    "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+   },
+   {
+    "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "bytes": 11520258240,
+    "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+   }
+  ],
+  "note": "The 2026-12-09 update grafts the updated MTP block into shard 1 (revision baa46a43 -> 252c8a4e). The AR path reproduces the 2026-12-04 strict and routed-F16 trajectories bit for bit, including the 0.01176882162562372 mean KL, so only the MTP block changed."
+ },
+ "source": {
+  "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+  "head": "36c894e4deceb6ea15bdc53dd156cdfaefd9e062",
+  "tracked_clean": true
+ },
+ "host": {
+  "hostname": "gfx1151",
+  "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+  "kernel": "7.3.1-1-cachyos",
+  "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+  "cpu_governors": {
+   "powersave": 32
+  },
+  "gpu_clock_policies": {
+   "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+  },
+  "rocm_platform": "10.0.0",
+  "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+ },
+ "question": "EXECUTION-PROFILES 6.1 compares a candidate against the reference's own one-BF16-ulp round-off drift. The Qwen4 screens never ran that control. This artifact measures the control on both suites the gate uses, and places the routed-F16 candidate against it.",
+ "short_suite": {
+  "prompts": 18,
+  "rows": 450,
+  "prompt_tokens": "39-71",
+  "decode_steps": 24,
+  "prefill_chunk_size": 512,
+  "fixed_limits": {
+   "mean_kl_max": 0.001,
+   "max_kl_max": 0.05,
+   "top1_min": 0.99,
+   "per_scope_top1_min": 0.97
+  },
+  "controls": {
+   "n": 5,
+   "mean_kl": {
+    "min": 0.0072932958837320025,
+    "median": 0.009062796404998906,
+    "max": 0.011201416466436366
+   },
+   "p95_kl": {
+    "min": 0.03118936282957408,
+    "median": 0.03664895428047769,
+    "max": 0.047216366923301584
+   },
+   "max_kl": {
+    "min": 0.23643367196733006,
+    "median": 0.4585640778932554,
+    "max": 1.2233676053420224
+   },
+   "top1_matches": {
+    "min": 433.0,
+    "median": 436.0,
+    "max": 439.0
+   }
+  },
+  "candidate_routed_f16": {
+   "mean_kl": 0.01176882162562372,
+   "p95_kl": 0.06359660701812186,
+   "max_kl": 0.31162192039026876,
+   "top1_matches": 433,
+   "rows": 450,
+   "flip_eligible_rows": 149,
+   "top1_mismatches_outside_flip_eligible": 0
+  },
+  "hair_trigger_prompts": 18,
+  "hair_trigger_basis": "Every one of the 18 prompts has at least one control above the mean limit 1e-3; the controls' aggregate mean is 7.3e-3 to 1.12e-2, 7-11x the limit.",
+  "verdict": "The fixed mean limit and the 99% top-1 floor are unreachable on this model: the reference's own one-ulp drift exceeds both. The candidate sits 5% above the worst control mean, 35% above the worst control p95, inside the control max range, and equal to the worst control top-1 (433/450)."
+ },
+ "long_suite": {
+  "prompts": 4,
+  "rows": 100,
+  "prompt_tokens": "1981-2572",
+  "decode_steps": 24,
+  "prefill_chunk_size": 4096,
+  "controls": {
+   "n": 5,
+   "mean_kl": {
+    "min": 0.009056330240995116,
+    "median": 0.013082300742940221,
+    "max": 0.015374010809881423
+   },
+   "p95_kl": {
+    "min": 0.03489518849280042,
+    "median": 0.04599675745890223,
+    "max": 0.05738968735791173
+   },
+   "max_kl": {
+    "min": 0.10847328402308487,
+    "median": 0.2771185146406348,
+    "max": 0.4516478778112882
+   },
+   "top1_matches": {
+    "min": 94,
+    "median": 97,
+    "max": 98
+   }
+  },
+  "candidate_routed_f16": {
+   "mean_kl": 0.024871104681802914,
+   "p95_kl": 0.07907399556461178,
+   "max_kl": 0.3474548662876048,
+   "top1_matches": 96,
+   "rows": 100
+  },
+  "gate_status_as_written": "invalid",
+  "gate_invalid_reason": "controls_round_off_sized=false: the median control mean KL 0.01308 exceeds the 1e-2 cap.",
+  "verdict": "The candidate is outside the round-off floor on mean (1.9x the median control) and p95 (1.7x), inside it on max and top-1. The floor would reject it on mean/p95 if the measurement were valid."
+ },
+ "prefill_4k_ab": {
+  "cases": {
+   "code-p4096": {
+    "strict_median_ms": 7497.88389,
+    "routed_median_ms": 5784.500051,
+    "ratio": 0.7714843462319874,
+    "strict_tok_s": 546.2874672496429,
+    "routed_tok_s": 708.0992244596663,
+    "first_token_match": true
+   },
+   "general_en-p4096": {
+    "strict_median_ms": 7491.717306,
+    "routed_median_ms": 5810.675953,
+    "ratio": 0.775613349471465,
+    "strict_tok_s": 546.7371275100807,
+    "routed_tok_s": 704.9093828550656,
+    "first_token_match": true
+   },
+   "general_ja-p4096": {
+    "strict_median_ms": 7489.388431,
+    "routed_median_ms": 5805.134004,
+    "ratio": 0.7751145580821324,
+    "strict_tok_s": 546.9071390456768,
+    "routed_tok_s": 705.5823340473572,
+    "first_token_match": true
+   },
+   "mixed_ja_en-p4096": {
+    "strict_median_ms": 7494.901681,
+    "routed_median_ms": 5808.563474,
+    "ratio": 0.7750019574939904,
+    "strict_tok_s": 546.504834130592,
+    "routed_tok_s": 705.1657468037166,
+    "first_token_match": true
+   }
+  },
+  "mean_strict_ms": 7493.472827,
+  "mean_routed_ms": 5802.2183705,
+  "mean_strict_tok_s": 546.6091419839981,
+  "mean_routed_tok_s": 705.9391720414515,
+  "first_token_match_all": true
+ },
+ "harness_gaps": [
+  "scripts/qwen4exp_long_context_gate.py calls bind_candidate_owners, which binds no routed_f16 arm, so --candidate qwen4_35b_routed_f16 ran strict and reported KL 0.0. The layer-2 gate binds routed_f16 separately and is unaffected.",
+  "No committed harness runs the 6.1 round-off control on the short suite; the 2026-12-04/05 Qwen4 screens judged 512-4096-token prompts against the short-prompt limits and never ran it."
+ ],
+ "artifacts": [
+  "2026-12-11-gfx1151-qwen4-short-roundoff-routed-f16.json",
+  "2026-12-11-gfx1151-qwen4-long-gate-routed-f16.json",
+  "2026-12-11-gfx1151-qwen4-long-candidate-routed-f16.json",
+  "2026-12-11-gfx1151-qwen4-routed-4k-prefill-ab.json"
+ ]
+}

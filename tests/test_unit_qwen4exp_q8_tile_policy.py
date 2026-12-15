@@ -472,7 +472,7 @@ def test_the_state_row_verify_pass_binds_for_the_whole_entry() -> None:
 def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
     step_source = inspect.getsource(
         batch_module.Qwen4ExpGGUFBatchRunner.step)
-    assert f"with {SCOPE}(self):" in step_source
+    assert f"with {SCOPE}(self), batch_rowtile_session(plan.rows):" in step_source
     assert "self._execute_step(" in step_source
 
     owner = object.__new__(batch_module.Qwen4ExpGGUFBatchRunner)
@@ -546,8 +546,13 @@ def test_the_prefill_final_head_stays_rows_one() -> None:
         if isinstance(node, ast.Call)
         and getattr(node.func, "id", None) == "run_qwen4_exp_gr_read"
     ]
+    heads = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and getattr(node.func, "attr", None) == "_launch_single_row_head"]
+    assert len(heads) == 1
+    head = ast.parse(textwrap.dedent(inspect.getsource(
+        runner_module.Qwen4ExpGGUFResidentModelRunner._launch_single_row_head)))
     launches = [
-        node for node in ast.walk(tree)
+        node for node in ast.walk(head)
         if isinstance(node, ast.Call)
         and getattr(node.func, "id", None) == "launch_gguf_linear"
     ]

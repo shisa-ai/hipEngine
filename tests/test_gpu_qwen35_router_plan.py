@@ -546,6 +546,35 @@ def test_router_logits_f32_token_tile4_is_bit_exact_to_dense(
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+@pytest.mark.parametrize("tokens,unaligned", [(33, False), (777, False), (4096, False), (777, True)])
+def test_qwen4_fixed_router_preserves_logits_and_fallback(router_library, tokens, unaligned):
+    rng = np.random.default_rng(13 + tokens)
+    hidden = rng.normal(0, .1, (tokens, 2048)).astype(np.float32)
+    hidden[::17] = 0
+    weight = rng.normal(0, .1, (256, 2048)).astype(np.float32)
+    expected = np.empty((tokens, 256), dtype=np.float32)
+    actual = np.empty_like(expected)
+    source = np.concatenate((np.zeros(1, dtype=np.float32), hidden.ravel())) if unaligned else hidden
+    buffers = [malloc(arr.nbytes) for arr in (source, weight, expected, actual)]
+    try:
+        for buf, arr in zip(buffers[:2], (source, weight), strict=True):
+            copy_host_to_device(buf, host_array_ptr(arr), arr.nbytes)
+        hidden_ptr = buffers[0].ptr + (4 if unaligned else 0)
+        for fn, buf, arr in zip((qwen35_router_logits_f32_f32w_token_tile4_dense_exact,
+                                  router_module.qwen4_router_logits_f32_k2048_e256_vector_dpp_exact),
+                                 buffers[2:], (expected, actual), strict=True):
+            fn(hidden_ptr, buffers[1].ptr, buf.ptr, tokens, 2048, 256, library=router_library)
+            copy_device_to_host(host_array_ptr(arr), buf, arr.nbytes)
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+        sample = np.linspace(0, tokens - 1, 17, dtype=int)
+        cpu = hidden[sample].astype(np.float64) @ weight.astype(np.float64).T
+        np.testing.assert_allclose(actual[sample], cpu, atol=1e-6, rtol=2e-5)
+    finally:
+        for buf in reversed(buffers):
+            free(buf)
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
 def test_router_logits_f32_f32w_matches_cpu(router_library) -> None:
     rng = np.random.default_rng(20260702)
     tokens = 2

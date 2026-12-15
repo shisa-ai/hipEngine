@@ -13,6 +13,8 @@
 #include <hip/hip_runtime.h>
 #include <cfloat>
 #include <stdint.h>
+#include <type_traits>
+#include "gguf_k_token_activation.h"
 
 #ifndef HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS
 #define HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS 2
@@ -159,10 +161,12 @@ bool valid_selected_dual_common(
     int64_t tile_m,
     int64_t tile_n);
 
-template <typename scalar_t>
+template <typename scalar_t, bool token_packed, bool word_packed_weights>
 __launch_bounds__(128, 2)
 __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
     const scalar_t* __restrict__ x,
+    const KTokenActivation* __restrict__ packed,
+    const int64_t* __restrict__ sorted_lanes,
     const int64_t* __restrict__ expert_start_compact,
     const int64_t* __restrict__ expert_start_wmma,
     const int64_t* __restrict__ tile_expert,
@@ -260,50 +264,56 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
       const int64_t local_row = tile_row_in_expert + actrow;
       const bool row_valid = local_row < expert_count;
       const int64_t compact_row = row_valid ? (compact_base + local_row) : 0;
-      const scalar_t* row_ptr =
-          x + compact_row * in_features + blk * QK_K + sub * Q5_K_SUBBLOCK;
-      float vals[32];
-      float amax = 0.0f;
+      if constexpr (token_packed) {
+        stage_k_token_activation<16, IU8_LDS_ROW_STRIDE>(
+            packed, sorted_lanes, row_valid, compact_row, in_features, blk, sub,
+            actrow, lds_row_atrisk, lds_q8a, lds_da, lds_sumq8a);
+      } else {
+        const scalar_t* row_ptr =
+            x + compact_row * in_features + blk * QK_K + sub * Q5_K_SUBBLOCK;
+        float vals[32];
+        float amax = 0.0f;
 #pragma unroll
-      for (int l = 0; l < 32; ++l) {
-        const float v = row_valid ? scalar_to_float(row_ptr[l]) : 0.0f;
-        vals[l] = v;
-        amax = fmaxf(amax, fabsf(v));
-        if (!isfinite(v)) {
+        for (int l = 0; l < 32; ++l) {
+          const float v = row_valid ? scalar_to_float(row_ptr[l]) : 0.0f;
+          vals[l] = v;
+          amax = fmaxf(amax, fabsf(v));
+          if (!isfinite(v)) {
+            lds_row_atrisk[actrow] = 1;
+          }
+        }
+        if (row_valid && amax > 0.0f && amax < IU8_ATRISK_AMAX_FLOOR) {
           lds_row_atrisk[actrow] = 1;
         }
-      }
-      if (row_valid && amax > 0.0f && amax < IU8_ATRISK_AMAX_FLOOR) {
-        lds_row_atrisk[actrow] = 1;
-      }
-      float work[32];
+        float work[32];
 #pragma unroll
-      for (int l = 0; l < 32; ++l) work[l] = vals[l];
+        for (int l = 0; l < 32; ++l) work[l] = vals[l];
 #pragma unroll
-      for (int plane = 0; plane < IU8_ACT_PLANES; ++plane) {
-        float plane_max = 0.0f;
+        for (int plane = 0; plane < IU8_ACT_PLANES; ++plane) {
+          float plane_max = 0.0f;
 #pragma unroll
-        for (int l = 0; l < 32; ++l) plane_max = fmaxf(plane_max, fabsf(work[l]));
-        const float da = plane_max > 0.0f ? plane_max / 127.0f : 0.0f;
-        lds_da[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = da;
-        int8_t* dst = lds_q8a + plane * 16 * IU8_LDS_ROW_STRIDE +
-                      actrow * IU8_LDS_ROW_STRIDE + sub * Q5_K_SUBBLOCK;
-        int qsum = 0;
-        if (da > 0.0f) {
-          const float inv = 1.0f / da;
+          for (int l = 0; l < 32; ++l) plane_max = fmaxf(plane_max, fabsf(work[l]));
+          const float da = plane_max > 0.0f ? plane_max / 127.0f : 0.0f;
+          lds_da[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = da;
+          int8_t* dst = lds_q8a + plane * 16 * IU8_LDS_ROW_STRIDE +
+                        actrow * IU8_LDS_ROW_STRIDE + sub * Q5_K_SUBBLOCK;
+          int qsum = 0;
+          if (da > 0.0f) {
+            const float inv = 1.0f / da;
 #pragma unroll
-          for (int l = 0; l < 32; ++l) {
-            int q = __float2int_rn(work[l] * inv);
-            q = max(-127, min(127, q));
-            dst[l] = static_cast<int8_t>(q);
-            qsum += q;
-            work[l] = fmaf(-static_cast<float>(q), da, work[l]);
+            for (int l = 0; l < 32; ++l) {
+              int q = __float2int_rn(work[l] * inv);
+              q = max(-127, min(127, q));
+              dst[l] = static_cast<int8_t>(q);
+              qsum += q;
+              work[l] = fmaf(-static_cast<float>(q), da, work[l]);
+            }
+          } else {
+#pragma unroll
+            for (int l = 0; l < 32; ++l) dst[l] = 0;
           }
-        } else {
-#pragma unroll
-          for (int l = 0; l < 32; ++l) dst[l] = 0;
+          lds_sumq8a[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = qsum;
         }
-        lds_sumq8a[plane * 16 * Q5_K_SUBBLOCKS + actrow * Q5_K_SUBBLOCKS + sub] = qsum;
       }
     }
     __syncthreads();
@@ -331,14 +341,42 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
         }
       }
     }
+    uint32_t high[8]{};
+    uint32_t low[2][4]{};
+    if constexpr (word_packed_weights) {
+      static_assert(Q5_K_BLOCK_BYTES % 4 == 0 && Q5_K_QH_OFFSET % 4 == 0 &&
+                    Q5_K_QS_OFFSET % 4 == 0);
+      // The same fifth-bit plane supplies all eight subblocks.
+      if (wcol_valid) {
+        __builtin_memcpy(high, __builtin_assume_aligned(block_ptr + Q5_K_QH_OFFSET, 4), sizeof(high));
+      }
+    }
 #pragma unroll 1
     for (int sub = 0; sub < Q5_K_SUBBLOCKS; ++sub) {
-      // Weight bytes are the raw Q5_K q values (0..31) exactly; the
-      // min-offset term is reconstructed per subblock from the staged
-      // activation q8 sums (llama mul_mat_q ds-trick), so the weight path has
-      // no requantization error at all.
+      // The unsigned values written to B are the original 5-bit weights.
       int8_t wq8[32];
-      if (wcol_valid) {
+      iu8_int32x4 packed_fragments[2]{};
+      if constexpr (word_packed_weights) {
+        if (wcol_valid) {
+          // Adjacent subblocks use opposite nibbles of the same 32 bytes.
+          if ((sub & 1) == 0) {
+            const uint8_t* qs = block_ptr + Q5_K_QS_OFFSET + (sub >> 1) * 32;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+              __builtin_memcpy(low[half], __builtin_assume_aligned(qs + half * 16, 4), sizeof(low[half]));
+            }
+          }
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const uint32_t lo = (low[half][i] >> ((sub & 1) * 4)) & 0x0f0f0f0fu;
+              const uint32_t hi = ((high[half * 4 + i] >> sub) & 0x01010101u) << 4;
+              packed_fragments[half][i] = lo | hi;
+            }
+          }
+        }
+      } else if (wcol_valid) {
 #pragma unroll
         for (int l = 0; l < 32; ++l) {
           wq8[l] = static_cast<int8_t>(gguf_q5_k_quant(block_ptr, sub, l));
@@ -359,11 +397,13 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
         }
 #pragma unroll
         for (int khalf = 0; khalf < 2; ++khalf) {
-          signed char bbytes[16];
-#pragma unroll
-          for (int j = 0; j < 16; ++j) bbytes[j] = wq8[khalf * 16 + j];
           iu8_int32x4 b_frag;
-          {
+          if constexpr (word_packed_weights) {
+            b_frag = packed_fragments[khalf];
+          } else {
+            signed char bbytes[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) bbytes[j] = wq8[khalf * 16 + j];
             int32_t words[4];
             memcpy(words, bbytes, 16);
             b_frag = (iu8_int32x4){words[0], words[1], words[2], words[3]};
@@ -446,6 +486,31 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
   }
 }
 
+template <int Ctrl>
+__device__ inline float repair_dpp_move(float value) {
+  union { float f; int i; } bits;
+  bits.f = value;
+  bits.i = __builtin_amdgcn_mov_dpp(bits.i, Ctrl, 0xf, 0xf, true);
+  return bits.f;
+}
+
+// Keep the published lane-zero order of the 16/8/4/2/1 shuffle tree.
+__device__ inline float repair_dpp_wave_sum(float value) {
+  union { float f; uint32_t u; } bits;
+  bits.f = value;
+  bits.u = __builtin_amdgcn_permlanex16(
+      bits.u, bits.u, 0x76543210U, 0xFEDCBA98U, false, false);
+  value += bits.f;
+  value += repair_dpp_move<0x108>(value);
+  value += repair_dpp_move<0x104>(value);
+  value += repair_dpp_move<0x102>(value);
+  float result;
+  asm volatile(
+      "v_add_f32_dpp %0, %1, %1 row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+      : "=v"(result) : "v"(value));
+  return result;
+}
+
 // Sparse exact repair for the Q5_K iu8-WMMA selected dual gate/up prefill.
 //
 // For each queued at-risk output index (compact_row * out_features_total +
@@ -455,6 +520,7 @@ __global__ void gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel(
 // per-element fp32 dequant product x[k] * q5_k_weight(k), then the
 // reduce_block_sum order (shuffle tree per warp, serial wave-0..3 sum by
 // thread 0) and the bf16 publication.
+template <bool native>
 __launch_bounds__(128, 2)
 __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
     const uint16_t* __restrict__ input,
@@ -472,54 +538,53 @@ __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
     int64_t expert_stride,
     int64_t num_experts) {
   __shared__ float wave_sums[4];
-  const int64_t out_features_total = out_features_a + out_features_b;
-  const int count = static_cast<int>(
-      max(static_cast<int64_t>(*risk_count), static_cast<int64_t>(0)));
-  const int bounded = static_cast<int>(
-      min(static_cast<int64_t>(count), max_risks));
-  const int blocks_per_row = static_cast<int>(in_features / QK_K);
-  const int64_t row_bytes =
-      static_cast<int64_t>(blocks_per_row) * Q5_K_BLOCK_BYTES;
+  using index_t = typename std::conditional<native, int, int64_t>::type;
+  const index_t out_a = native ? 512 : out_features_a;
+  const index_t out_b = native ? 512 : out_features_b;
+  const index_t out_features_total = out_a + out_b;
+  const index_t rows = static_cast<index_t>(compact_rows);
+  const index_t features = native ? 2048 : in_features;
+  const int count = max(*risk_count, 0);
+  const int bounded = static_cast<int>(min(static_cast<index_t>(count),
+                                           static_cast<index_t>(max_risks)));
+  const index_t row_bytes = (features / QK_K) * Q5_K_BLOCK_BYTES;
   for (int slot = static_cast<int>(blockIdx.x); slot < bounded;
        slot += static_cast<int>(gridDim.x)) {
-    const int64_t idx = risk_indices[slot];
-    if (idx < 0 || idx >= compact_rows * out_features_total) continue;
-    const int64_t compact_row = idx / out_features_total;
-    const int64_t global_col = idx - compact_row * out_features_total;
+    const index_t idx = risk_indices[slot];
+    if (idx < 0 || idx >= rows * out_features_total) continue;
+    const index_t compact_row = idx / out_features_total;
+    const index_t global_col = idx % out_features_total;
     if (global_col >= out_features_total) continue;
     // Locate the owning expert with a binary search over group starts.
-    int64_t lo = 0;
-    int64_t hi = num_experts;  // first start greater than compact_row
+    index_t lo = 0;
+    index_t hi = native ? 256 : num_experts;  // first start greater than compact_row
     while (lo < hi) {
-      const int64_t mid = (lo + hi) >> 1;
+      const index_t mid = (lo + hi) >> 1;
       if (expert_start[mid] <= compact_row) {
         lo = mid + 1;
       } else {
         hi = mid;
       }
     }
-    const int64_t expert = lo - 1;
-    if (expert < 0 || expert >= num_experts) continue;
+    const index_t expert = lo - 1;
+    if (expert < 0 || (!native && expert >= num_experts)) continue;
     if (compact_row < expert_start[expert] ||
         compact_row >= expert_start[expert + 1]) {
       continue;
     }
-    const bool use_b = global_col >= out_features_a;
-    const int64_t local_col =
-        use_b ? (global_col - out_features_a) : global_col;
-    const int64_t local_out_features = use_b ? out_features_b : out_features_a;
-    if (local_col >= local_out_features) continue;
-    const int64_t expert_stride_eff =
-        expert_stride > 0 ? expert_stride : local_out_features;
-    const uint8_t* __restrict__ weight_row =
-        (use_b ? qweight_b : qweight_a) +
-        expert * (expert_stride_eff * row_bytes) + local_col * row_bytes;
-    const uint16_t* x_row = input + compact_row * in_features;
+    const bool use_b = global_col >= out_a;
+    const index_t local_col = native ? (global_col & 511) : (use_b ? global_col - out_a : global_col);
+    const index_t local_out_features = use_b ? out_b : out_a;
+    if (!native && local_col >= local_out_features) continue;
+    const index_t expert_stride_eff = native ? 512 : (expert_stride > 0 ? expert_stride : local_out_features);
+    const uint8_t* __restrict__ weight_row = (use_b ? qweight_b : qweight_a) +
+        (expert * expert_stride_eff + local_col) * row_bytes;
+    const uint16_t* x_row = input + compact_row * features;
 
-    // Parent arithmetic: strided per-thread k, fp32 element product.
+    // Both variants retain the same per-thread FP32 product sequence.
     float acc = 0.0f;
-    for (int k = static_cast<int>(threadIdx.x); k < static_cast<int>(in_features);
-         k += static_cast<int>(blockDim.x)) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const auto accumulate = [&](int k) {
       const int block_idx = k / QK_K;
       const int within = k - block_idx * QK_K;
       const int subblock = within >> 5;
@@ -535,10 +600,17 @@ __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
           dmin * static_cast<float>(gguf_q5_k_min(scales, subblock));
       const float xv = bf16_bits_to_float(x_row[k]);
       acc += xv * wv;
-    }
+    };
+    if constexpr (native) {
+#pragma unroll 4
+      for (int i = 0; i < 16; ++i) accumulate(tid + 128 * i);
+      acc = repair_dpp_wave_sum(acc);
+    } else {
+      for (int k = tid; k < static_cast<int>(in_features); k += static_cast<int>(blockDim.x)) {
+        accumulate(k);
+      }
 #pragma unroll
-    for (int delta = 16; delta > 0; delta >>= 1) {
-      acc += __shfl_down(acc, delta);
+      for (int delta = 16; delta > 0; delta >>= 1) acc += __shfl_down(acc, delta);
     }
     if ((threadIdx.x & 31) == 0) {
       wave_sums[threadIdx.x >> 5] = acc;
@@ -550,10 +622,63 @@ __global__ void gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel(
       for (int wave = 0; wave < 4; ++wave) {
         total += wave_sums[wave];
       }
-      out[compact_row * out_features_total + global_col] =
-          float_to_bf16_bits(total);
+      out[idx] = float_to_bf16_bits(total);
     }
     __syncthreads();
+  }
+}
+
+// One physical wave reconstructs the four logical waves of the native
+// parent, preserving the K traversal and the ordered sum of wave totals.
+__global__ __launch_bounds__(32) void gguf_q5_k_sparse_exact_repair_wave32_kernel(
+    const uint16_t* __restrict__ input, const int64_t* __restrict__ starts,
+    const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
+    uint16_t* __restrict__ output, const int* __restrict__ count,
+    const int* __restrict__ indices, int capacity, int rows) {
+  constexpr int K = 2048, N = 1024, RowBytes = K / QK_K * Q5_K_BLOCK_BYTES;
+  const int lane = threadIdx.x;
+  const int bound = min(max(*count, 0), capacity);
+  const int stride = gridDim.x;
+  for (int slot = blockIdx.x; slot < bound; slot += stride) {
+    const int idx = indices[slot];
+    if (idx < 0 || idx >= rows * N) continue;
+    const int row = idx / N, col = idx % N;
+    int lo = 0, hi = 256;
+    while (lo < hi) {
+      const int mid = (lo + hi) >> 1;
+      if (starts[mid] <= row) lo = mid + 1;
+      else hi = mid;
+    }
+    const int expert = lo - 1;
+    if (expert < 0 || row < starts[expert] || row >= starts[expert + 1]) continue;
+    const auto* weight = (col >= 512 ? up : gate) + (expert * 512 + (col & 511)) * RowBytes;
+    const auto* x = input + row * K;
+    float acc[4] = {};
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+#pragma unroll
+      for (int v = 0; v < 4; ++v) {
+        const int k = i * 128 + v * 32 + lane;
+        const int subblock = (i & 1) * 4 + v;
+        const auto* block = weight + (i / 2) * Q5_K_BLOCK_BYTES;
+        const float d = fp16_bytes_to_float(block);
+        const float dmin = fp16_bytes_to_float(block + 2);
+        const uint8_t* scales = block + 4;
+        const uint8_t q = gguf_q5_k_quant(block, subblock, lane);
+        const float w = d * static_cast<float>(gguf_q5_k_scale(scales, subblock)) *
+                static_cast<float>(q) -
+            dmin * static_cast<float>(gguf_q5_k_min(scales, subblock));
+        acc[v] += bf16_bits_to_float(x[k]) * w;
+      }
+    }
+#pragma unroll
+    for (int v = 0; v < 4; ++v) acc[v] = repair_dpp_wave_sum(acc[v]);
+    if (lane == 0) {
+      float total = 0.0f;
+#pragma unroll
+      for (int v = 0; v < 4; ++v) total += acc[v];
+      output[idx] = float_to_bf16_bits(total);
+    }
   }
 }
 
@@ -583,7 +708,7 @@ bool valid_selected_dual_common(
       wmma_total_rows >= 0 && (wmma_total_rows % 16) == 0;
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool token_packed = false>
 static int launch_selected_dual_wmma_iu8_risk(
     const scalar_t* x,
     const int64_t* expert_start_compact,
@@ -603,7 +728,9 @@ static int launch_selected_dual_wmma_iu8_risk(
     int64_t expert_stride,
     int64_t num_experts,
     int64_t wmma_total_rows,
-    hipStream_t stream) {
+    hipStream_t stream,
+    KTokenActivation* packed = nullptr,
+    const int64_t* sorted_lanes = nullptr) {
   if (!valid_selected_dual_common(
           x, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
           qweight_b, out, compact_rows, in_features, out_features_a,
@@ -630,16 +757,38 @@ static int launch_selected_dual_wmma_iu8_risk(
   const dim3 grid(
       static_cast<unsigned int>((out_features_total + 127) / 128),
       static_cast<unsigned int>(row_tiles));
-  hipLaunchKernelGGL(
-      (gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<scalar_t>),
-      grid, block, 0, stream,
-      x, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
-      qweight_b, out, risk_count, risk_indices, max_risks, risk_multiplier,
-      compact_rows, in_features, out_features_a, out_features_b, expert_stride,
-      num_experts, wmma_total_rows);
-  return static_cast<int>(hipGetLastError());
+  if constexpr (token_packed) {
+    if (packed == nullptr || sorted_lanes == nullptr || compact_rows % 8 != 0 ||
+        compact_rows > 32768 || in_features != 2048 || out_features_a != 512 ||
+        out_features_b != 512 || num_experts != 256 || expert_stride != 0) {
+      return static_cast<int>(hipErrorInvalidValue);
+    }
+    const int count = static_cast<int>((compact_rows / 8) * (2048 / 32));
+    hipLaunchKernelGGL(gguf_k_pack_token_iu8, dim3((count + 127) / 128),
+                       block, 0, stream, x, packed, count);
+    if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+  }
+  const auto launch = [&](auto word_packed) {
+    hipLaunchKernelGGL(
+        (gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<
+            scalar_t, token_packed, decltype(word_packed)::value>),
+        grid, block, 0, stream,
+        x, packed, sorted_lanes, expert_start_compact, expert_start_wmma, tile_expert, qweight_a,
+        qweight_b, out, risk_count, risk_indices, max_risks, risk_multiplier,
+        compact_rows, in_features, out_features_a, out_features_b, expert_stride,
+        num_experts, wmma_total_rows);
+    return static_cast<int>(hipGetLastError());
+  };
+  if constexpr (token_packed) {
+    // The token-packed route requires native, unpadded expert strides.
+    if (((reinterpret_cast<uintptr_t>(qweight_a) | reinterpret_cast<uintptr_t>(qweight_b)) & 3u) == 0) {
+      return launch(std::true_type{});
+    }
+  }
+  return launch(std::false_type{});
 }
 
+template <bool native = false>
 static int launch_selected_dual_sparse_exact_repair_bf16(
     const uint16_t* input,
     const int64_t* expert_start,
@@ -665,7 +814,7 @@ static int launch_selected_dual_sparse_exact_repair_bf16(
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(
-      (gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel),
+      (gguf_q5_k_selected_dual_sparse_exact_repair_bf16_kernel<native>),
       dim3(static_cast<unsigned int>(grid_blocks)), dim3(128), 0, stream,
       input, expert_start, qweight_a, qweight_b, out, risk_count,
       risk_indices, max_risks, compact_rows, in_features, out_features_a,
@@ -716,6 +865,41 @@ extern "C" int hipengine_gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_bf16_bf16
       stream);
 }
 
+extern "C" int hipengine_gguf_q5_k_selected_dual_wmma_iu8_risk_token_packed_bf16(
+    const void* input,
+    const void* expert_start_compact,
+    const void* expert_start_wmma,
+    const void* tile_expert,
+    const void* qweight_a,
+    const void* qweight_b,
+    void* output,
+    void* risk_count,
+    void* risk_indices,
+    int64_t max_risks,
+    float risk_multiplier,
+    int64_t compact_rows,
+    int64_t in_features,
+    int64_t out_features_a,
+    int64_t out_features_b,
+    int64_t expert_stride,
+    int64_t num_experts,
+    int64_t wmma_total_rows,
+    hipStream_t stream,
+    void* workspace,
+    const void* sorted_lanes) {
+  return launch_selected_dual_wmma_iu8_risk<uint16_t, true>(
+      static_cast<const uint16_t*>(input),
+      static_cast<const int64_t*>(expert_start_compact),
+      static_cast<const int64_t*>(expert_start_wmma),
+      static_cast<const int64_t*>(tile_expert),
+      static_cast<const uint8_t*>(qweight_a), static_cast<const uint8_t*>(qweight_b),
+      static_cast<uint16_t*>(output), static_cast<int*>(risk_count),
+      static_cast<int*>(risk_indices), max_risks, risk_multiplier,
+      compact_rows, in_features, out_features_a, out_features_b, expert_stride,
+      num_experts, wmma_total_rows, stream, static_cast<KTokenActivation*>(workspace),
+      static_cast<const int64_t*>(sorted_lanes));
+}
+
 extern "C" int hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_bf16(
     const void* input,
     const void* expert_start,
@@ -750,4 +934,39 @@ extern "C" int hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_bf16(
       num_experts,
       grid_blocks,
       stream);
+}
+
+extern "C" int hipengine_gguf_q5_k_selected_dual_sparse_exact_repair_k2048_dpp_bf16(
+    const void* input, const void* expert_start, const void* gate, const void* up,
+    void* output, const void* risk_count, const void* risk_indices,
+    int64_t max_risks, int64_t compact_rows, int64_t in_features,
+    int64_t out_features_a, int64_t out_features_b, int64_t expert_stride,
+    int64_t num_experts, int64_t grid_blocks, hipStream_t stream) {
+  if (compact_rows <= 0 || compact_rows > 32768 || in_features != 2048 ||
+      out_features_a != 512 || out_features_b != 512 || expert_stride != 0 ||
+      num_experts != 256 || max_risks < 0 || max_risks > compact_rows * 1024 ||
+      grid_blocks <= 0 || grid_blocks > INT32_MAX - 32768 * 1024) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (!input || !expert_start || !gate || !up || !output || !risk_count || !risk_indices) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  // Widen the grid to keep the number of physical waves constant, unless
+  // doing so could overflow the device's signed grid-stride loop.
+  if (grid_blocks <= (INT32_MAX - 32768 * 1024) / 4) {
+    hipLaunchKernelGGL(gguf_q5_k_sparse_exact_repair_wave32_kernel,
+        dim3(static_cast<unsigned int>(grid_blocks * 4)), dim3(32), 0, stream,
+        static_cast<const uint16_t*>(input), static_cast<const int64_t*>(expert_start),
+        static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+        static_cast<uint16_t*>(output), static_cast<const int*>(risk_count),
+        static_cast<const int*>(risk_indices), static_cast<int>(max_risks),
+        static_cast<int>(compact_rows));
+    return static_cast<int>(hipGetLastError());
+  }
+  return launch_selected_dual_sparse_exact_repair_bf16<true>(
+      static_cast<const uint16_t*>(input), static_cast<const int64_t*>(expert_start),
+      static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up),
+      static_cast<uint16_t*>(output), static_cast<const int*>(risk_count),
+      static_cast<const int*>(risk_indices), max_risks, compact_rows, in_features,
+      out_features_a, out_features_b, expert_stride, num_experts, grid_blocks, stream);
 }

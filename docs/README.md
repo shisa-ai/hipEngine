@@ -52,6 +52,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | [`PLAN.md`](PLAN.md) | **normative** | Architecture, plugin boundaries, phase roadmap, LoC budgets, and the invariants that define hipEngine. |
 | [`PREFILL-WILKIN-INDEPENDENT-AUDIT.md`](PREFILL-WILKIN-INDEPENDENT-AUDIT.md) | closed | The September 2026 independent source and evidence audit of the prefill and Wilkin work. |
 | [`PRODUCTION-ACCURACY-RECALIBRATION-PROPOSAL-2026-09-16.md`](PRODUCTION-ACCURACY-RECALIBRATION-PROPOSAL-2026-09-16.md) | closed | The predeclared 2026-09-16 accuracy recalibration proposal, frozen before its measurements. |
+| [`QWEN4-35B-EXTERNAL-MECHANISMS.md`](QWEN4-35B-EXTERNAL-MECHANISMS.md) | current | The 2026-12-12 Qwen4-35B external-engine mechanism comparison, the gap decomposition, and the ranked adopt list under hipEngine's accuracy gate. |
 | [`QWEN4EXP-CROSS-ENGINE-CAMPAIGN-REPORT.md`](QWEN4EXP-CROSS-ENGINE-CAMPAIGN-REPORT.md) | closed | Evidence and direction from the 2026-10-13 Qwen4Exp cross-engine gap campaign. |
 | [`QWEN4EXP-CROSS-ENGINE-GAP-MATRIX.md`](QWEN4EXP-CROSS-ENGINE-GAP-MATRIX.md) | closed | The 2026-10-13 Qwen4Exp cross-engine gap investigation plan for the UD-Q4_K_XL GGUF on gfx1151. |
 | [`QWEN4EXP-HTTP-COVERAGE.md`](QWEN4EXP-HTTP-COVERAGE.md) | current | The Qwen3.8 Flash-Next HTTP surface coverage and the evidence each served feature rests on. |
@@ -75,8 +76,8 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | Directory | Contents | Files |
 | --- | --- | --- |
 | [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 54 |
-| [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 80 |
-| [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 12 |
+| [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 81 |
+| [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 13 |
 | [`archive/`](archive/) | History: superseded documents and closed proposals. Read only for a specific past decision; nothing here binds. | 26 |
 <!-- END GENERATED: sections -->
 

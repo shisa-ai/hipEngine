@@ -7,6 +7,8 @@ import pytest
 
 from hipengine.loading.gguf import GGUFModelInfo, GGUFReader, GGUFTensorInfo
 from hipengine.loading.qwen4_exp_mtp_gguf import (
+    FLASH_NEXT_MTP_LAYOUT,
+    QWEN4_35B_MTP_LAYOUT,
     Qwen4ExpMTPGGUFError,
     _expected_qtypes,
     _expected_shapes,
@@ -17,11 +19,15 @@ from hipengine.loading.qwen4_exp_mtp_gguf import (
 from hipengine.loading.qwen4_exp_mtp_materialize import (
     plan_qwen4_exp_mtp_residency,
 )
-from hipengine.quant.gguf import GGMLQuantizationType
+from hipengine.quant.gguf import GGMLQuantizationType, nbytes_for_shape
 
 _REAL_SIDECAR = Path(
     "/models/gguf/Qwen3.8-Flash-Next-MTP-Q8_0/"
     "mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
+)
+_REAL_35B_SIDECAR = Path(
+    "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/MTP/"
+    "mtp-Qwen4-35B-A3B-Q8_0.gguf"
 )
 
 
@@ -57,23 +63,41 @@ def _tensor(name: str, shape: tuple[int, ...], qtype: str) -> GGUFTensorInfo:
         ggml_type=int(quant),
         ggml_type_name=qtype,
         n_elements=prod(shape),
-        nbytes=prod(shape),
+        nbytes=nbytes_for_shape(shape, quant),
         offset=0,
         data_offset=0,
         byte_shape=shape,
     )
 
 
+def _metadata_35b() -> dict[str, object]:
+    metadata = _metadata()
+    metadata.update({
+        "qwen4exp.block_count": 41,
+        "qwen4exp.context_length": 1_048_576,
+        "qwen4exp.embedding_length": 2_048,
+        "qwen4exp.hyper_connection.low_rank": 256,
+        "qwen4exp.attention.head_count": 16,
+        "qwen4exp.expert_count": 256,
+        "qwen4exp.expert_used_count": 8,
+        "qwen4exp.expert_feed_forward_length": 512,
+        "qwen4exp.expert_shared_feed_forward_length": 512,
+        "qwen4exp.attention.compress_ratios": [0, 0, 0, 4] * 10 + [4],
+    })
+    return metadata
+
+
 def _info(
     *,
+    layout=FLASH_NEXT_MTP_LAYOUT,
     drop: set[str] | None = None,
     extra: GGUFTensorInfo | None = None,
     replace: GGUFTensorInfo | None = None,
 ) -> GGUFModelInfo:
-    qtypes = _expected_qtypes()
+    qtypes = _expected_qtypes(layout)
     tensors = [
         _tensor(name, shape, qtypes[name])
-        for name, shape in _expected_shapes().items()
+        for name, shape in _expected_shapes(layout).items()
         if not drop or name not in drop
     ]
     if replace is not None:
@@ -84,7 +108,11 @@ def _info(
         path=Path("mtp-Qwen3.8-Flash-Next-Q8_0.gguf"),
         version=3,
         alignment=32,
-        metadata=_metadata(),
+        metadata=(
+            _metadata_35b()
+            if layout is QWEN4_35B_MTP_LAYOUT
+            else _metadata()
+        ),
         tensors=tuple(tensors),
         tensor_data_offset=0,
     )
@@ -138,6 +166,41 @@ def test_qwen4_exp_mtp_map_rejects_missing_extra_shape_and_qtype_drift() -> None
         ))
 
 
+def test_qwen4_35b_mtp_map_splits_merged_hyper_connections() -> None:
+    model_map = build_qwen4_exp_mtp_gguf_map(
+        (_info(layout=QWEN4_35B_MTP_LAYOUT),), layout=QWEN4_35B_MTP_LAYOUT,
+    )
+
+    assert model_map.validation.passed
+    assert len(required_qwen4_exp_mtp_tensor_names(QWEN4_35B_MTP_LAYOUT)) == 32
+    assert len(model_map.tensor_refs) == 34
+    assert model_map.config.block_count == 41
+    assert model_map.config.block_id == 40
+    assert model_map.config.residual_width == 8_192
+    assert model_map.weight("root.head_hc_norm").tensor.name == (
+        "blk.40.nextn.hc_head_norm.weight"
+    )
+    down = model_map.weight("layers.0.hc_attn_down")
+    inject = model_map.weight("layers.0.hc_attn_inject")
+    assert down.tensor.shape == (256, 8_192)
+    assert inject.tensor.shape == (4, 8_192)
+    assert down.source.name == "blk.40.hc_attn_down_inject.weight"
+    assert (down.row_start, down.row_count) == (0, 256)
+    assert (inject.row_start, inject.row_count) == (256, 4)
+    plan = plan_qwen4_exp_mtp_residency(model_map)
+    assert len(plan.specs) == 34
+
+
+def test_qwen4_35b_mtp_metadata_is_not_accepted_by_the_flash_next_layout() -> None:
+    validation = validate_qwen4_exp_mtp_gguf(
+        (_info(layout=QWEN4_35B_MTP_LAYOUT),), layout=FLASH_NEXT_MTP_LAYOUT,
+    )
+
+    assert validation.passed is False
+    assert "block_count=41, expected 49" in validation.metadata_errors
+    assert "hidden_size=2048, expected 2560" in validation.metadata_errors
+
+
 @pytest.mark.skipif(not _REAL_SIDECAR.exists(), reason="pinned Qwen4Exp MTP sidecar is local-only")
 def test_pinned_qwen4_exp_mtp_sidecar_header_matches_contract() -> None:
     reader = GGUFReader(_REAL_SIDECAR)
@@ -148,3 +211,21 @@ def test_pinned_qwen4_exp_mtp_sidecar_header_matches_contract() -> None:
     assert len(model_map.tensor_refs) == 34
     assert plan.raw_payload_bytes == 4_126_482_432
     assert plan.device_weight_bytes == 4_126_482_432
+
+
+@pytest.mark.skipif(
+    not _REAL_35B_SIDECAR.exists(),
+    reason="pinned Qwen4-35B-A3B MTP sidecar is local-only",
+)
+def test_pinned_qwen4_35b_mtp_sidecar_header_matches_contract() -> None:
+    reader = GGUFReader(_REAL_35B_SIDECAR)
+    model_map = build_qwen4_exp_mtp_gguf_map(
+        (reader.info,), layout=QWEN4_35B_MTP_LAYOUT,
+    )
+    plan = plan_qwen4_exp_mtp_residency(model_map)
+
+    assert model_map.validation.passed
+    assert model_map.config.block_id == 40
+    assert len(model_map.tensor_refs) == 34
+    assert plan.raw_payload_bytes == sum(t.nbytes for t in reader.info.tensors)
+    assert plan.device_weight_bytes == plan.raw_payload_bytes

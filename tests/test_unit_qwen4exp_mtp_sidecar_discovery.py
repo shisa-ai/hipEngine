@@ -28,7 +28,9 @@ def contract(monkeypatch):
     monkeypatch.setattr(
         mtp_gguf,
         "validate_qwen4_exp_mtp_gguf",
-        lambda infos: SimpleNamespace(passed=infos[0].path.name.startswith("mtp-ok")),
+        lambda infos, *, layout: SimpleNamespace(
+            passed=layout == mtp_gguf.FLASH_NEXT_MTP_LAYOUT and infos[0].path.name.startswith("mtp-ok")
+        ),
     )
 
 

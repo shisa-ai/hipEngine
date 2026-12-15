@@ -776,6 +776,37 @@ def test_packed_metadata_with_no_layers_allocates_but_rejects_every_layer() -> N
         metadata.close()
 
 
+@pytest.mark.parametrize("ple_width", [0, 4])
+def test_decode_inputs_and_qsa_share_one_upload(ple_width: int) -> None:
+    metadata, runtime = _allocate_packed(layers=1, ple_width=ple_width)
+    try:
+        packet = metadata.upload_buffer
+        views = metadata.views(0)
+        for width in (SLOTS, 1, 2):
+            ids = np.arange(11, 11 + width, dtype=np.int64)
+            ple = np.arange(width * ple_width * 2, dtype=np.float32).reshape(
+                width, ple_width * 2
+            )[:, ::2] if ple_width else None
+            metadata.stage(0, positions=ids, contexts=ids + 1, index_positions=ids - 1)
+            metadata.upload(ids, ple)
+            payload = runtime.copies_to(packet)[-1]
+            def read(view, dtype):
+                offset = view.ptr - packet.ptr
+                return np.frombuffer(payload[offset:offset + view.nbytes], dtype=dtype)
+            np.testing.assert_array_equal(read(metadata.token_ids, np.int64)[:width], ids)
+            np.testing.assert_array_equal(read(views.position, np.int64)[:width], ids)
+            if ple_width:
+                np.testing.assert_array_equal(
+                    read(metadata.ple_embedding, np.float32).reshape(SLOTS, ple_width)[:width], ple
+                )
+            assert metadata.views(0) is views
+        assert len(runtime.copies) == 3
+        assert all(dst == packet.ptr and n == packet.nbytes for dst, _, n in runtime.copies)
+    finally:
+        metadata.close()
+    assert runtime.freed == [packet.ptr]
+
+
 def test_attention_owner_publishes_through_packed_views_without_its_own_upload() -> None:
     runtime = FakeRuntime()
     metadata = Qwen4ExpBatchStepMetadata.allocate(

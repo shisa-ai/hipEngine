@@ -96,6 +96,7 @@ __device__ __forceinline__ int wide_stage_byte(const uint32_t (&words)[17], int 
 // Values are packed two-at-a-time into 32-bit LDS writes: 64 individual 16-bit
 // stores would be twice the store traffic, and the paired f32->f16 conversion
 // is a single instruction on RDNA3.
+template <bool PACKED>
 __device__ __forceinline__ void wide_dq_q8_0_tile(const uint4 w0,
                                                   const uint4 w1,
                                                   const uint4 w3,
@@ -104,12 +105,10 @@ __device__ __forceinline__ void wide_dq_q8_0_tile(const uint4 w0,
                                                   half_t* __restrict__ dst) {
   const uint32_t words[17] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w,
                               w3.x, w3.y, w3.z, w3.w, w4.x, w4.y, w4.z, w4.w, w2};
-  const uint16_t d0_bits = static_cast<uint16_t>(wide_stage_byte(words, 0) |
-                                                (wide_stage_byte(words, 1) << 8));
-  const uint16_t d1_bits = static_cast<uint16_t>(wide_stage_byte(words, 34) |
-                                                (wide_stage_byte(words, 35) << 8));
-  const float d0 = wide_half_bits_to_float(d0_bits);
-  const float d1 = wide_half_bits_to_float(d1_bits);
+  const float d0 = wide_half_bits_to_float(static_cast<uint16_t>(PACKED ? w2 : w0.x));
+  const float d1 = wide_half_bits_to_float(static_cast<uint16_t>((PACKED ? w2 : w3.x) >> 16));
+  constexpr int q0 = PACKED ? 0 : 2;
+  constexpr int q1 = PACKED ? 32 : 36;
   uint32_t* out = reinterpret_cast<uint32_t*>(dst);
 #pragma unroll
   for (int m = 0; m < Q8_0_BLOCK / 2; ++m) {
@@ -117,14 +116,10 @@ __device__ __forceinline__ void wide_dq_q8_0_tile(const uint4 w0,
       half_t h[2];
       uint32_t u;
     } p0, p1;
-    p0.h[0] = static_cast<half_t>(
-        d0 * static_cast<float>(static_cast<int8_t>(wide_stage_byte(words, 2 + 2 * m))));
-    p0.h[1] = static_cast<half_t>(
-        d0 * static_cast<float>(static_cast<int8_t>(wide_stage_byte(words, 2 + 2 * m + 1))));
-    p1.h[0] = static_cast<half_t>(
-        d1 * static_cast<float>(static_cast<int8_t>(wide_stage_byte(words, 36 + 2 * m))));
-    p1.h[1] = static_cast<half_t>(
-        d1 * static_cast<float>(static_cast<int8_t>(wide_stage_byte(words, 36 + 2 * m + 1))));
+    p0.h[0] = static_cast<half_t>(d0 * static_cast<int8_t>(wide_stage_byte(words, q0 + 2 * m)));
+    p0.h[1] = static_cast<half_t>(d0 * static_cast<int8_t>(wide_stage_byte(words, q0 + 2 * m + 1)));
+    p1.h[0] = static_cast<half_t>(d1 * static_cast<int8_t>(wide_stage_byte(words, q1 + 2 * m)));
+    p1.h[1] = static_cast<half_t>(d1 * static_cast<int8_t>(wide_stage_byte(words, q1 + 2 * m + 1)));
     out[m] = p0.u;
     out[Q8_0_BLOCK / 2 + m] = p1.u;
   }
@@ -353,7 +348,7 @@ __device__ __noinline__ void wide_split_range_fallback(
 // column, ``M`` the hidden width.
 template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL,
           int WMMA_REP = 1, bool SPLIT = false, bool PADDED = false,
-          bool GRMEAN = false>
+          bool GRMEAN = false, bool PACKED = false>
 __device__ __forceinline__ void wide_tile_gemm(
     const uint8_t* __restrict__ w_base,  // first weight row of this block
     const size_t wrow_bytes,
@@ -409,7 +404,18 @@ __device__ __forceinline__ void wide_tile_gemm(
 #pragma unroll
     for (int i = 0; i < A_ITEMS; ++i) {
       const int row = tid + i * WIDE_THREADS;
-      if (row < BM && row < a_rows) {
+      if constexpr (PACKED) {
+        static_assert(BM == 128 && !GRMEAN && !SPLIT);
+        if (row < BM) {
+          const uint8_t* p = w_base + static_cast<size_t>(ks) * BM * 68;
+          const uint4* v = reinterpret_cast<const uint4*>(p) + row;
+          a0[i] = v[0];
+          a1[i] = v[BM];
+          a3[i] = v[2 * BM];
+          a4[i] = v[3 * BM];
+          a2[i] = reinterpret_cast<const uint32_t*>(p + BM * 64)[row];
+        }
+      } else if (row < BM && row < a_rows) {
         size_t wrow = static_cast<size_t>(row);
         if constexpr (GRMEAN) {
           wrow = static_cast<size_t>((row >> 4) & 3) * M + m0 + (row >> 6) * 16 +
@@ -471,7 +477,7 @@ __device__ __forceinline__ void wide_tile_gemm(
                                 As + row * WIDE_LDS_STRIDE,
                                 As_lo + row * WIDE_LDS_STRIDE, range_miss);
         } else {
-          wide_dq_q8_0_tile(a0[i], a1[i], a3[i], a4[i], a2[i],
+          wide_dq_q8_0_tile<PACKED>(a0[i], a1[i], a3[i], a4[i], a2[i],
                             As + row * WIDE_LDS_STRIDE);
         }
       }
@@ -719,7 +725,7 @@ __device__ __forceinline__ void wide_tile_gemm(
 // rows. Only publication remains predicated. This measurement sibling tests
 // tail-control liveness without changing the valid-row K accumulation order.
 template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL,
-          int WMMA_REP = 1, bool PADDED = false>
+          int WMMA_REP = 1, bool PADDED = false, bool PACKED = false>
 __global__ void __launch_bounds__(WIDE_THREADS, 1)
 q8_0_dense_wide_kernel(const x_t* __restrict__ x,
                        const uint8_t* __restrict__ qweight,
@@ -735,7 +741,7 @@ q8_0_dense_wide_kernel(const x_t* __restrict__ x,
   const size_t wrow_bytes =
       static_cast<size_t>(in_features / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES;
 
-  wide_tile_gemm<x_t, BM, BN, WTM, WTN, TAIL, WMMA_REP, false, PADDED>(
+  wide_tile_gemm<x_t, BM, BN, WTM, WTN, TAIL, WMMA_REP, false, PADDED, false, PACKED>(
       qweight + static_cast<size_t>(m0) * wrow_bytes, wrow_bytes,
       out_features - m0, x, in_features, out, out_features, rows, t0, m0, As, Bs);
 }
@@ -955,7 +961,7 @@ __global__ void q8_0_f32_to_f16_kernel(const float* __restrict__ x,
 }  // namespace
 
 template <typename x_t, int BM, int BN, int WTM, int WTN, bool TAIL,
-          int WMMA_REP = 1, bool PADDED = false>
+          int WMMA_REP = 1, bool PADDED = false, bool PACKED = false>
 int wide_launch_tail(const void* x,
                      const void* qweight,
                      void* out,
@@ -965,7 +971,7 @@ int wide_launch_tail(const void* x,
                      hipStream_t stream) {
   const dim3 grid(static_cast<unsigned int>((out_features + BM - 1) / BM),
                   static_cast<unsigned int>((rows + BN - 1) / BN));
-  hipLaunchKernelGGL((q8_0_dense_wide_kernel<x_t, BM, BN, WTM, WTN, TAIL, WMMA_REP, PADDED>),
+  hipLaunchKernelGGL((q8_0_dense_wide_kernel<x_t, BM, BN, WTM, WTN, TAIL, WMMA_REP, PADDED, PACKED>),
                      grid, dim3(WIDE_THREADS), 0, stream,
                      static_cast<const x_t*>(x),
                      static_cast<const uint8_t*>(qweight),
@@ -974,6 +980,52 @@ int wide_launch_tail(const void* x,
                      static_cast<int>(in_features),
                      static_cast<int>(out_features));
   return static_cast<int>(hipGetLastError());
+}
+
+// Each 128 x 64 tile has four planes of 128 uint4 payloads and a plane
+// of paired scales. Each wave reads contiguous vectors rather than striding K.
+__global__ void pack_q8_wide(const uint32_t* w, uint32_t* out, int tiles) {
+  const int group = blockIdx.x * blockDim.x + threadIdx.x;
+  const int row = group / tiles;
+  const int lane = row % 128;
+  const uint32_t* src = w + group * 17;
+  uint32_t* base = out + ((row / 128) * tiles + group % tiles) * (128 * 17);
+  uint32_t a[17];
+#pragma unroll
+  for (int i = 0; i < 17; ++i) a[i] = src[i];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    base[(i / 4) * 512 + lane * 4 + i % 4] =
+        i < 8 ? ((a[i] >> 16) | (a[i + 1] << 16)) : a[i + 1];
+  }
+  base[2048 + lane] = (a[0] & 0xffffu) | (a[8] & 0xffff0000u);
+}
+
+extern "C" int hipengine_gguf_q8_0_pack_wide(
+    const uint32_t* w, uint32_t* out, int k, int n, hipStream_t stream) {
+  if (!w || !out || k <= 0 || n <= 0 || k % 128 || n % 128 ||
+      static_cast<int64_t>(n) * (k / 64) > INT32_MAX / 17)
+    return static_cast<int>(hipErrorInvalidValue);
+  hipLaunchKernelGGL(pack_q8_wide, dim3(n * (k / 64) / 256), dim3(256), 0,
+                     stream, w, out, k / 64);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_dense_wide_packed(
+    const void* x, const void* w, void* out, int64_t rows, int64_t k,
+    int64_t n, int64_t tile, hipStream_t stream) {
+  if (!x || !w || !out || rows <= 0 || rows > INT32_MAX || k <= 0 || n <= 0 ||
+      k > INT32_MAX || n > INT32_MAX || k % 128 || n % 128)
+    return static_cast<int>(hipErrorInvalidValue);
+  if (tile == 128) {
+    return rows % 128
+        ? wide_launch_tail<half_t, 128, 128, 64, 32, true, 1, false, true>(x, w, out, rows, k, n, stream)
+        : wide_launch_tail<half_t, 128, 128, 64, 32, false, 1, false, true>(x, w, out, rows, k, n, stream);
+  }
+  if (tile != 256) return static_cast<int>(hipErrorInvalidValue);
+  return rows % 256
+      ? wide_launch_tail<half_t, 128, 256, 64, 64, true, 1, false, true>(x, w, out, rows, k, n, stream)
+      : wide_launch_tail<half_t, 128, 256, 64, 64, false, 1, false, true>(x, w, out, rows, k, n, stream);
 }
 
 // The tail-free instantiation has no per-fragment predication at all; the tail

@@ -1,4 +1,5 @@
-// Routed-expert F16 WMMA GEMMs over raw GGUF Q4_K / Q5_K / Q5_1 / Q8_0 weights.
+// Routed-expert F16 WMMA GEMMs over raw GGUF Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0.
+// Q6_K unpacking follows gguf_q6_k_f16_rocblas_prefill.hip at 90b1424ee.
 //
 // The kernel body (RoutedF16GEMMKernel and its decode helpers) is ported from
 // gufo v0.12.0 (commit 88090afb, MIT License, Copyright (c) 2026 gufo
@@ -30,6 +31,7 @@ enum class WeightType : std::uint32_t {
   kQ8_0 = 8,
   kQ4_K = 12,
   kQ5_K = 13,
+  kQ6_K = 14,
 };
 
 __device__ __forceinline__ float SigmoidF(float x) {
@@ -95,7 +97,7 @@ __device__ __forceinline__ uint4 Bf16x8ToHalves(const uint4& v) {
 }
 
 // A code becomes a half through a byte permute into the mantissa of 1024.0
-// (0x6400 | q = 1024 + q exactly for q < 32, the half's unit being 1 there),
+// (0x6400 | q = 1024 + q exactly for byte codes),
 // a packed subtract of 1024 (exact), then one packed FMA:
 //
 //     w = q * scale + bias
@@ -115,11 +117,28 @@ constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
 /// block_q5_K: the Q4_K header, 32 high-bit bytes (bit s of byte j is the
 /// fifth bit of element j of K block s), then the Q4_K nibble layout.
 constexpr std::size_t kQ5KBlockBytes = 176;
+constexpr std::size_t kQ6KBlockBytes = 210;
+
+// Raw Q6_K blocks are only two-byte aligned. Expand each four-code group
+// to one byte per code while fetching so the LDS read matches Q8_0.
+__device__ __forceinline__ uint4 Q6Codes(
+    const std::uint8_t* low, const std::uint8_t* high, int quarter) {
+  uint4 l, h;
+  __builtin_memcpy(&l, low, 16);
+  __builtin_memcpy(&h, high, 16);
+  const auto merge = [=](std::uint32_t ql, std::uint32_t qh) {
+    return ((ql >> ((quarter & 2) ? 4 : 0)) & 0x0F0F0F0FU) |
+           (((qh >> (quarter * 2)) & 0x03030303U) << 4);
+  };
+  return make_uint4(merge(l.x, h.x), merge(l.y, h.y),
+                    merge(l.z, h.z), merge(l.w, h.w));
+}
 
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
          : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
+         : kType == WeightType::kQ6_K ? (k / 256) * kQ6KBlockBytes
          : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
                                       : (k / 32) * sizeof(Q8_0Block);
 }
@@ -177,11 +196,13 @@ __launch_bounds__(256) __global__
   constexpr int kWaveRowTiles = BM / 128;  // 16-row tiles per wave
   constexpr bool kQ5 = kType == WeightType::kQ5_1;
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
+  constexpr bool kQ6K = kType == WeightType::kQ6_K;
   constexpr bool kQ8 = kType == WeightType::kQ8_0;
+  constexpr bool kByteCodes = kQ8 || kQ6K;
   constexpr bool kKQuant = kType == WeightType::kQ4_K || kQ5K;
   // 16-byte code chunks per row and stage: Q4_K's nibble pair and Q5_1's
-  // two nibble blocks are two, Q8_0's two byte blocks are four.
-  constexpr int kChunks = kQ8 ? 2 * BK : BK;
+  // two nibble blocks are two, Q8_0 and expanded Q6_K take four.
+  constexpr int kChunks = kByteCodes ? 2 * BK : BK;
 
   // LDS plan (bytes): the code plane holds BM rows x kChunks 16-byte chunks
   // with the chunks of nearby rows permuted so a fragment read (one row per
@@ -319,6 +340,19 @@ __launch_bounds__(256) __global__
         f_dm[u] = *reinterpret_cast<const std::uint16_t*>(blk);
         __builtin_memcpy(&f_codes[u], blk + 2, 16);
         __builtin_memcpy(&f_codes_hi[u], blk + 18, 16);
+      } else if constexpr (kQ6K) {
+        const int kb = kb0 + f_c;
+        const int group = kb & 7;
+        const int quarter = group & 3;
+        const auto* blk = f_ptr[u] + (kb / 8) * kQ6KBlockBytes;
+        const auto* ql = blk + (group / 4) * 64 + (quarter & 1) * 32;
+        const auto* qh = blk + 128 + (group / 4) * 32;
+        f_codes[u] = Q6Codes(ql, qh, quarter);
+        f_codes_hi[u] = Q6Codes(ql + 16, qh + 16, quarter);
+        const auto* scales = reinterpret_cast<const std::int8_t*>(blk + 192);
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk + 208));
+        f_dm[u] = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(
+            d * scales[2 * group], d * scales[2 * group + 1]));
       } else {
         constexpr int kBlockChunks = kQ5K ? 11 : 9;
         constexpr int kCodeChunk = kQ5K ? 3 : 1;
@@ -395,17 +429,18 @@ __launch_bounds__(256) __global__
     for (int u = 0; u < kWaveRowTiles; ++u) {
       const int row = (tid >> 1) + (u * 128);
       std::uint32_t scale_bias = 0;
-      if constexpr (kQ8) {
+      if constexpr (kByteCodes) {
         s_codes[swizzle(row, 2 * f_c)] = f_codes[u];
         s_codes[swizzle(row, (2 * f_c) + 1)] = f_codes_hi[u];
-        scale_bias = f_live[u] ? f_dm[u] : 0U;  // half2 (d, 0)
+        // Q6_K holds two independent scales; Q8_0 holds (d, 0).
+        scale_bias = f_live[u] ? f_dm[u] : 0U;
       } else {
         s_codes[swizzle(row, f_c)] = f_codes[u];
       }
       if constexpr (kQ5K) {
         s_high[(f_c * BM) + row] = f_high[u];
       }
-      if constexpr (kQ8) {
+      if constexpr (kByteCodes) {
       } else if constexpr (kQ5) {
         s_high[(f_c * BM) + row] = f_high[u];
         const __half2 dm = __builtin_bit_cast(__half2, f_dm[u]);
@@ -453,11 +488,11 @@ __launch_bounds__(256) __global__
     }
   }
 
-  const __half2 magic =
-      __floats2half2_rn(kQ8 ? -1152.0F : -1024.0F, kQ8 ? -1152.0F : -1024.0F);
+  constexpr float kCenter = kQ8 ? -1152.0F : kQ6K ? -1056.0F : -1024.0F;
+  const __half2 magic = __floats2half2_rn(kCenter, kCenter);
   const auto compute_stage = [&]() {
     uint4 raw[kWaveRowTiles][BK];
-    if constexpr (!kQ8) {
+    if constexpr (!kByteCodes) {
 #pragma unroll
       for (int u = 0; u < kWaveRowTiles; ++u) {
         const int row = (wave_id * 16) + (u * 128) + sub_lane;
@@ -479,17 +514,17 @@ __launch_bounds__(256) __global__
         const __half2 scale2 = __low2half2(sb);
         const __half2 bias2 = __high2half2(sb);
         std::uint32_t nib[8];
-        if constexpr (kQ8) {
-          // Q8_0: the block's 32 signed bytes are chunks 2 kb and 2 kb + 1;
-          // flipping the sign bit carries q + 128, which the 1152 magic
-          // takes back out.
+        if constexpr (kByteCodes) {
+          // Q8_0: flip the signed byte's sign bit and subtract 128 via
+          // the magic constant. Q6_K bytes already hold unsigned codes;
+          // its magic constant subtracts 32.
           const uint4 c0 = s_codes[swizzle(row, 2 * kb)];
           const uint4 c1 = s_codes[swizzle(row, (2 * kb) + 1)];
           const std::uint32_t words[8] = {c0.x, c0.y, c0.z, c0.w,
                                           c1.x, c1.y, c1.z, c1.w};
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
-            nib[i] = words[i] ^ 0x80808080U;
+            nib[i] = kQ8 ? words[i] ^ 0x80808080U : words[i];
           }
         } else if constexpr (kQ5) {
           // Q5_1: K block kb's 16 bytes are chunk kb; elements 0-15 take
@@ -525,14 +560,19 @@ __launch_bounds__(256) __global__
         __half2 h[16];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+          if constexpr (kQ6K) {
+            CodesToHalves(nib[i], magic, i < 4 ? scale2 : bias2,
+                          __floats2half2_rn(0.0F, 0.0F), h[2 * i], h[2 * i + 1]);
+          } else {
+            CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+          }
         }
         __builtin_memcpy(&a_lo[u], &h[0], 32);
         __builtin_memcpy(&a_hi[u], &h[8], 32);
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
-        if constexpr (kPair || ((kQ5 || kQ8) && BN >= 48)) {
+        if constexpr (kPair || ((kQ5 || kByteCodes) && BN >= 48)) {
           // Keep one token tile's LDS fragments live at a time. Hoisting
           // all eight tiles spills registers and defeats the wider tile's
           // reuse of each weight decode. This is a compiler barrier only.
@@ -885,6 +925,17 @@ extern "C" int hipengine_qwen4_exp_routed_f16_linear_bf16(
                                                  out, um, uk, cap, stream);
     if (tile_rows == 64)
       return LaunchSingle<WeightType::kQ8_0, 64>(w, x, tiles, n_tiles, bounds,
+                                                 out, um, uk, cap, stream);
+  }
+  if (type == WeightType::kQ6_K && k % 256 == 0) {
+    if (tile_rows == 16)
+      return LaunchSingle<WeightType::kQ6_K, 16>(w, x, tiles, n_tiles, bounds,
+                                                 out, um, uk, cap, stream);
+    if (tile_rows == 48)
+      return LaunchSingle<WeightType::kQ6_K, 48>(w, x, tiles, n_tiles, bounds,
+                                                 out, um, uk, cap, stream);
+    if (tile_rows == 64)
+      return LaunchSingle<WeightType::kQ6_K, 64>(w, x, tiles, n_tiles, bounds,
                                                  out, um, uk, cap, stream);
   }
   if ((type == WeightType::kQ4_K || type == WeightType::kQ5_K) &&

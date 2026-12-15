@@ -45,10 +45,12 @@ def qsa_wmma_mask_words(context_tokens: int) -> int:
 
 def qsa_wmma_geometry_supported(
     *, query_heads: int, kv_heads: int, head_dim: int, compression_ratio: int,
-    context_tokens: int,
+    context_tokens: int, query_rows: int = 0,
 ) -> bool:
+    # Match the wide projection window's lower bound. For 16 heads, using
+    # F16 attention on short chunks failed the mixed-language quality gate.
     return (
-        query_heads == QSA_WMMA_QUERY_HEADS
+        (query_heads == QSA_WMMA_QUERY_HEADS or (query_heads == 16 and query_rows >= 512))
         and kv_heads == QSA_WMMA_KV_HEADS
         and head_dim == QSA_WMMA_HEAD_DIM
         and compression_ratio == QSA_WMMA_BLOCK_RATIO
@@ -190,6 +192,7 @@ def qwen4_exp_qsa_wmma_attention_f32(
     *,
     rows: int,
     start_position: int,
+    query_heads: int = QSA_WMMA_QUERY_HEADS,
     mask_ptr: int = 0,
     mask_words: int = 0,
     stream: int = 0,
@@ -202,6 +205,8 @@ def qwen4_exp_qsa_wmma_attention_f32(
     its masked four-token blocks plus its own incomplete tail block.
     """
 
+    if query_heads not in (16, QSA_WMMA_QUERY_HEADS):
+        raise ValueError('QSA WMMA attention requires 16 or 24 query heads')
     if rows <= 0 or start_position < 0:
         raise ValueError("QSA WMMA attention needs positive rows")
     if mask_ptr and not 0 < mask_words <= QSA_WMMA_MAX_MASK_WORDS:
@@ -209,7 +214,7 @@ def qwen4_exp_qsa_wmma_attention_f32(
     _call(
         _SYMBOL_ATTENTION,
         [ctypes.c_void_p] * 4 + [ctypes.c_int64, ctypes.c_void_p]
-        + [ctypes.c_int64] * 2 + [ctypes.c_void_p],
+        + [ctypes.c_int64] * 3 + [ctypes.c_void_p],
         (
             ctypes.c_void_p(query_ptr),
             ctypes.c_void_p(k_f16_ptr),
@@ -219,6 +224,7 @@ def qwen4_exp_qsa_wmma_attention_f32(
             ctypes.c_void_p(out_ptr),
             ctypes.c_int64(rows),
             ctypes.c_int64(start_position),
+            ctypes.c_int64(query_heads),
             ctypes.c_void_p(stream),
         ),
         library,

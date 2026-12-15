@@ -1,0 +1,1097 @@
+{
+ "schema": 1,
+ "kind": "qwen4exp_long_context_profile_gate",
+ "status": "invalid",
+ "created_at": "2026-12-10T16:53:36.909757+00:00",
+ "wall_seconds": 503.6,
+ "performance_claim": false,
+ "source": {
+  "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+  "head": "36c894e4deceb6ea15bdc53dd156cdfaefd9e062",
+  "tracked_clean": true
+ },
+ "host": {
+  "hostname": "gfx1151",
+  "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+  "kernel": "7.3.1-1-cachyos",
+  "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+  "cpu_governors": {
+   "powersave": 32
+  },
+  "gpu_clock_policies": {
+   "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+  },
+  "rocm_platform": "10.0.0",
+  "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+ },
+ "command": [
+  "qwen4exp_long_context_gate.py",
+  "--model-root",
+  "/models/gguf/unsloth-Qwen4-35B-A3B-UD-Q4_K_XL/UD-Q4_K_XL",
+  "--candidate",
+  "qwen4_35b_routed_f16",
+  "--controls",
+  "5",
+  "--candidate-repeats",
+  "2",
+  "--decode-steps",
+  "24",
+  "--max-sequence-length",
+  "16640",
+  "--prefill-chunk-size",
+  "4096",
+  "--output",
+  "/tmp/qwen4-opt/gate-20261211/long-gate-routed-f16.json"
+ ],
+ "candidate": {
+  "id": "qwen4_35b_routed_f16",
+  "name": "qwen4_35b_routed_f16",
+  "arm_kind": "c1",
+  "batch_width": null,
+  "base_profile": "strict",
+  "q4_iu8_prefill_enabled": false,
+  "q4_iu8_prefill_override": null,
+  "q4_iu8_layers": "",
+  "q4_iu8_layers_override": null,
+  "q4_iu8_planes": 3,
+  "q4_iu8_planes_override": null,
+  "q4_iu8_risk_mult": 4.0,
+  "q4_iu8_risk_mult_override": null,
+  "gr_wide": false,
+  "gr_wide_override": null,
+  "q8_down_variant": "selected_grouped_wmma_prefill_bf16_bf16_out",
+  "q8_down_variant_override": null,
+  "gdn_tile16_variant": null,
+  "gdn_tile16_variant_override": null,
+  "gdn_colwarps_prefill": false,
+  "gdn_colwarps_prefill_override": null,
+  "environment": {},
+  "manifest_sha256": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea",
+  "batch_manifest_sha256": null
+ },
+ "strict_manifest_sha256": "6fd20ef692b5885dd3d5d04b4ba72868dce518df20c4ab17041fd641313bc0ea",
+ "protocol": {
+  "numeric_prompts": "/home/lhl/hipEngine-qwen4-35b-a3b/benchmarks/prompts/qwen4exp-long-context-gate.jsonl",
+  "numeric_prompts_sha256": "5225953524288ce829ab301ab33ca97f13f9951fafaf952b19d2d5a49b2d9525",
+  "retrieval_prompts": "/home/lhl/hipEngine-qwen4-35b-a3b/benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl",
+  "retrieval_prompts_sha256": "5fa44488321b39911854ee46581c56ebfbdd105a01d02789b8bec797bf383ba1",
+  "prompt_tokens": {
+   "long_context_code": 2358,
+   "long_context_general_en": 2572,
+   "long_context_general_ja": 1981,
+   "long_context_mixed_ja_en": 2089,
+   "long_retrieval_en_p8192": 8165,
+   "long_retrieval_ja_p8192": 8176,
+   "long_retrieval_en_p16384": 16337,
+   "long_retrieval_ja_p16384": 16357
+  },
+  "decode_steps": 24,
+  "controls": 5,
+  "control_seed": 1,
+  "control_perturbation": "one BF16 ulp in one element of one prompt embedding row",
+  "control_basis": "prompt_embedding_row_one_bf16_ulp",
+  "control_application": "runner.prefill(embedding_overrides=...)",
+  "candidate_repeats": 2,
+  "batch_width": null,
+  "batch_widths_supported": [
+   1,
+   2
+  ],
+  "batch_state_repeats": null,
+  "prefill_chunk_size": 4096,
+  "max_sequence_length": 16640,
+  "control_mean_kl_cap": 0.01
+ },
+ "numeric": {
+  "candidate": {
+   "rows": 100,
+   "kl_mean": 0.0,
+   "kl_p50": 0.0,
+   "kl_p95": 0.0,
+   "kl_p99": 0.0,
+   "kl_max": 0.0,
+   "top1_agreement": 1.0,
+   "top1_matches": 100,
+   "topk_overlap_mean": 1.0,
+   "strict_teacher_nll_mean": 0.35331743498573365,
+   "candidate_teacher_nll_mean": 0.35331743498573365,
+   "teacher_nll_delta": 0.0,
+   "teacher_delta_p_mean": 0.0,
+   "strict_margin_min": 0.025379180908203125,
+   "max_abs_logit_delta": 0.0,
+   "flip_eligible_rows": 0,
+   "flip_eligible_share": 0.0,
+   "top1_mismatches_flip_eligible": 0,
+   "top1_mismatches_outside_flip_eligible": 0,
+   "diagnostics": {
+    "gating": false,
+    "rows": 100,
+    "sequence_count": 4,
+    "uncertainty_note": "Wilson intervals assume independent identically distributed rows; token rows can be correlated. Sequence counts are coverage, not independent sample counts. Do not pool deterministic repeats.",
+    "top1_flips": {
+     "rows": 100,
+     "flips": 0,
+     "rate": 0.0,
+     "wilson95_iid_rows": {
+      "low": 3.469446951953614e-18,
+      "high": 0.03699349820698568
+     }
+    },
+    "margin_buckets": [
+     {
+      "lower_inclusive": 0.0,
+      "upper_exclusive": 0.05,
+      "rows": 3,
+      "flips": 0,
+      "rate": 0.0,
+      "wilson95_iid_rows": {
+       "low": 5.551115123125783e-17,
+       "high": 0.5614970317550454
+      }
+     },
+     {
+      "lower_inclusive": 0.05,
+      "upper_exclusive": 0.5,
+      "rows": 13,
+      "flips": 0,
+      "rate": 0.0,
+      "wilson95_iid_rows": {
+       "low": 0.0,
+       "high": 0.22809537235419838
+      }
+     },
+     {
+      "lower_inclusive": 0.5,
+      "upper_exclusive": 2.0,
+      "rows": 35,
+      "flips": 0,
+      "rate": 0.0,
+      "wilson95_iid_rows": {
+       "low": 6.938893903907228e-18,
+       "high": 0.09890099232440402
+      }
+     },
+     {
+      "lower_inclusive": 2.0,
+      "upper_exclusive": null,
+      "rows": 49,
+      "flips": 0,
+      "rate": 0.0,
+      "wilson95_iid_rows": {
+       "low": 6.938893903907228e-18,
+       "high": 0.07269781922049637
+      }
+     }
+    ],
+    "total_variation": {
+     "mean": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "p05": 0.0,
+     "p50": 0.0,
+     "p95": 0.0,
+     "p99": 0.0
+    },
+    "entropy_delta_nats": {
+     "mean": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "p05": 0.0,
+     "p50": 0.0,
+     "p95": 0.0,
+     "p99": 0.0
+    },
+    "max_probability_delta": {
+     "mean": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "p05": 0.0,
+     "p50": 0.0,
+     "p95": 0.0,
+     "p99": 0.0
+    }
+   }
+  },
+  "controls": [
+   {
+    "rows": 100,
+    "kl_mean": 0.014525416991302047,
+    "kl_p50": 0.0034908686409662213,
+    "kl_p95": 0.04599675745890223,
+    "kl_p99": 0.12926505811643393,
+    "kl_max": 0.32528605940252886,
+    "top1_agreement": 0.96,
+    "top1_matches": 96,
+    "topk_overlap_mean": 0.9480000000000001,
+    "strict_teacher_nll_mean": 0.35331743498573365,
+    "candidate_teacher_nll_mean": 0.36021804278385083,
+    "teacher_nll_delta": 0.0069006077981171865,
+    "teacher_delta_p_mean": -0.0041302541566072114,
+    "strict_margin_min": 0.025379180908203125,
+    "max_abs_logit_delta": 3.9612927436828613,
+    "flip_eligible_rows": 51,
+    "flip_eligible_share": 0.51,
+    "top1_mismatches_flip_eligible": 4,
+    "top1_mismatches_outside_flip_eligible": 0,
+    "diagnostics": {
+     "gating": false,
+     "rows": 100,
+     "sequence_count": 4,
+     "uncertainty_note": "Wilson intervals assume independent identically distributed rows; token rows can be correlated. Sequence counts are coverage, not independent sample counts. Do not pool deterministic repeats.",
+     "top1_flips": {
+      "rows": 100,
+      "flips": 4,
+      "rate": 0.04,
+      "wilson95_iid_rows": {
+       "low": 0.01566330399154761,
+       "high": 0.0983707143588792
+      }
+     },
+     "margin_buckets": [
+      {
+       "lower_inclusive": 0.0,
+       "upper_exclusive": 0.05,
+       "rows": 3,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 5.551115123125783e-17,
+        "high": 0.5614970317550454
+       }
+      },
+      {
+       "lower_inclusive": 0.05,
+       "upper_exclusive": 0.5,
+       "rows": 13,
+       "flips": 4,
+       "rate": 0.3076923076923077,
+       "wilson95_iid_rows": {
+        "low": 0.12680703655710518,
+        "high": 0.5763065681945096
+       }
+      },
+      {
+       "lower_inclusive": 0.5,
+       "upper_exclusive": 2.0,
+       "rows": 35,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.09890099232440402
+       }
+      },
+      {
+       "lower_inclusive": 2.0,
+       "upper_exclusive": null,
+       "rows": 49,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.07269781922049637
+       }
+      }
+     ],
+     "total_variation": {
+      "mean": 0.041797853374294515,
+      "min": 7.56520791612866e-08,
+      "max": 0.33706309824724606,
+      "p05": 7.068938213282594e-06,
+      "p50": 0.02724421427063918,
+      "p95": 0.12457379310350916,
+      "p99": 0.23013755178147796
+     },
+     "entropy_delta_nats": {
+      "mean": 0.003017144046032031,
+      "min": -0.3674262544145912,
+      "max": 0.592251067596131,
+      "p05": -0.15343019518010784,
+      "p50": -8.385116088022561e-05,
+      "p95": 0.18029158139704587,
+      "p99": 0.2959376967885359
+     },
+     "max_probability_delta": {
+      "mean": -0.002410888012009076,
+      "min": -0.21737443090263475,
+      "max": 0.19395357432315646,
+      "p05": -0.07926397700569018,
+      "p50": 1.2595993337249922e-06,
+      "p95": 0.07359290848640386,
+      "p99": 0.10723601371695682
+     }
+    }
+   },
+   {
+    "rows": 100,
+    "kl_mean": 0.010024365455430879,
+    "kl_p50": 0.0035755488273489008,
+    "kl_p95": 0.04946697688535903,
+    "kl_p99": 0.0769002179950262,
+    "kl_max": 0.11093304178183994,
+    "top1_agreement": 0.97,
+    "top1_matches": 97,
+    "topk_overlap_mean": 0.96,
+    "strict_teacher_nll_mean": 0.35331743498573365,
+    "candidate_teacher_nll_mean": 0.357976940763986,
+    "teacher_nll_delta": 0.00465950577825236,
+    "teacher_delta_p_mean": -0.0035735406147195704,
+    "strict_margin_min": 0.025379180908203125,
+    "max_abs_logit_delta": 3.3625617027282715,
+    "flip_eligible_rows": 53,
+    "flip_eligible_share": 0.53,
+    "top1_mismatches_flip_eligible": 3,
+    "top1_mismatches_outside_flip_eligible": 0,
+    "diagnostics": {
+     "gating": false,
+     "rows": 100,
+     "sequence_count": 4,
+     "uncertainty_note": "Wilson intervals assume independent identically distributed rows; token rows can be correlated. Sequence counts are coverage, not independent sample counts. Do not pool deterministic repeats.",
+     "top1_flips": {
+      "rows": 100,
+      "flips": 3,
+      "rate": 0.03,
+      "wilson95_iid_rows": {
+       "low": 0.010254524024038925,
+       "high": 0.0845193642905276
+      }
+     },
+     "margin_buckets": [
+      {
+       "lower_inclusive": 0.0,
+       "upper_exclusive": 0.05,
+       "rows": 3,
+       "flips": 2,
+       "rate": 0.6666666666666666,
+       "wilson95_iid_rows": {
+        "low": 0.20765960080204765,
+        "high": 0.9385080552796037
+       }
+      },
+      {
+       "lower_inclusive": 0.05,
+       "upper_exclusive": 0.5,
+       "rows": 13,
+       "flips": 1,
+       "rate": 0.07692307692307693,
+       "wilson95_iid_rows": {
+        "low": 0.013710421242556586,
+        "high": 0.3331395092109959
+       }
+      },
+      {
+       "lower_inclusive": 0.5,
+       "upper_exclusive": 2.0,
+       "rows": 35,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.09890099232440402
+       }
+      },
+      {
+       "lower_inclusive": 2.0,
+       "upper_exclusive": null,
+       "rows": 49,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.07269781922049637
+       }
+      }
+     ],
+     "total_variation": {
+      "mean": 0.03533521603832015,
+      "min": 6.516262123511301e-08,
+      "max": 0.2217533337144866,
+      "p05": 8.604726196988205e-06,
+      "p50": 0.02832548137116718,
+      "p95": 0.10253256542365913,
+      "p99": 0.15278376109899203
+     },
+     "entropy_delta_nats": {
+      "mean": 0.0037481793747422987,
+      "min": -0.21327252983074452,
+      "max": 0.47776890085912127,
+      "p05": -0.14361679759755341,
+      "p50": -5.7264299838224164e-06,
+      "p95": 0.09703746445112203,
+      "p99": 0.33825636350376054
+     },
+     "max_probability_delta": {
+      "mean": -0.0026723513584325574,
+      "min": -0.2146381085720383,
+      "max": 0.10477054221656107,
+      "p05": -0.05860708824666646,
+      "p50": 2.5640605905152825e-06,
+      "p95": 0.053744558603482186,
+      "p99": 0.10198597080280314
+     }
+    }
+   },
+   {
+    "rows": 100,
+    "kl_mean": 0.009056330240995116,
+    "kl_p50": 0.002646294641289139,
+    "kl_p95": 0.03489518849280042,
+    "kl_p99": 0.05908624829316106,
+    "kl_max": 0.10847328402308487,
+    "top1_agreement": 0.97,
+    "top1_matches": 97,
+    "topk_overlap_mean": 0.9520000000000001,
+    "strict_teacher_nll_mean": 0.35331743498573365,
+    "candidate_teacher_nll_mean": 0.35200506142527005,
+    "teacher_nll_delta": -0.0013123735604635978,
+    "teacher_delta_p_mean": 0.001223176044134665,
+    "strict_margin_min": 0.025379180908203125,
+    "max_abs_logit_delta": 3.4939831495285034,
+    "flip_eligible_rows": 49,
+    "flip_eligible_share": 0.49,
+    "top1_mismatches_flip_eligible": 3,
+    "top1_mismatches_outside_flip_eligible": 0,
+    "diagnostics": {
+     "gating": false,
+     "rows": 100,
+     "sequence_count": 4,
+     "uncertainty_note": "Wilson intervals assume independent identically distributed rows; token rows can be correlated. Sequence counts are coverage, not independent sample counts. Do not pool deterministic repeats.",
+     "top1_flips": {
+      "rows": 100,
+      "flips": 3,
+      "rate": 0.03,
+      "wilson95_iid_rows": {
+       "low": 0.010254524024038925,
+       "high": 0.0845193642905276
+      }
+     },
+     "margin_buckets": [
+      {
+       "lower_inclusive": 0.0,
+       "upper_exclusive": 0.05,
+       "rows": 3,
+       "flips": 2,
+       "rate": 0.6666666666666666,
+       "wilson95_iid_rows": {
+        "low": 0.20765960080204765,
+        "high": 0.9385080552796037
+       }
+      },
+      {
+       "lower_inclusive": 0.05,
+       "upper_exclusive": 0.5,
+       "rows": 13,
+       "flips": 1,
+       "rate": 0.07692307692307693,
+       "wilson95_iid_rows": {
+        "low": 0.013710421242556586,
+        "high": 0.3331395092109959
+       }
+      },
+      {
+       "lower_inclusive": 0.5,
+       "upper_exclusive": 2.0,
+       "rows": 35,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.09890099232440402
+       }
+      },
+      {
+       "lower_inclusive": 2.0,
+       "upper_exclusive": null,
+       "rows": 49,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.07269781922049637
+       }
+      }
+     ],
+     "total_variation": {
+      "mean": 0.032755394933784314,
+      "min": 7.797605847259966e-08,
+      "max": 0.17336591623686812,
+      "p05": 7.001506431145816e-06,
+      "p50": 0.025388782050934512,
+      "p95": 0.09351365928828445,
+      "p99": 0.13036325093523268
+     },
+     "entropy_delta_nats": {
+      "mean": -0.01494071315662332,
+      "min": -0.41749706938276976,
+      "max": 0.2407860909993298,
+      "p05": -0.16100723201258227,
+      "p50": -0.0013771082667783535,
+      "p95": 0.11699028158398202,
+      "p99": 0.20235426849197635
+     },
+     "max_probability_delta": {
+      "mean": 0.004118124861665128,
+      "min": -0.09403684356949527,
+      "max": 0.10463342459029468,
+      "p05": -0.054233191549567,
+      "p50": 1.8771180348597927e-05,
+      "p95": 0.05917604886841462,
+      "p99": 0.09731001555879654
+     }
+    }
+   },
+   {
+    "rows": 100,
+    "kl_mean": 0.015374010809881423,
+    "kl_p50": 0.0026101396588581994,
+    "kl_p95": 0.05738968735791173,
+    "kl_p99": 0.13588952663831022,
+    "kl_max": 0.4516478778112882,
+    "top1_agreement": 0.94,
+    "top1_matches": 94,
+    "topk_overlap_mean": 0.9540000000000001,
+    "strict_teacher_nll_mean": 0.35331743498573365,
+    "candidate_teacher_nll_mean": 0.38223318310695925,
+    "teacher_nll_delta": 0.028915748121225604,
+    "teacher_delta_p_mean": -0.011903627949207083,
+    "strict_margin_min": 0.025379180908203125,
+    "max_abs_logit_delta": 4.150378465652466,
+    "flip_eligible_rows": 50,
+    "flip_eligible_share": 0.5,
+    "top1_mismatches_flip_eligible": 6,
+    "top1_mismatches_outside_flip_eligible": 0,
+    "diagnostics": {
+     "gating": false,
+     "rows": 100,
+     "sequence_count": 4,
+     "uncertainty_note": "Wilson intervals assume independent identically distributed rows; token rows can be correlated. Sequence counts are coverage, not independent sample counts. Do not pool deterministic repeats.",
+     "top1_flips": {
+      "rows": 100,
+      "flips": 6,
+      "rate": 0.06,
+      "wilson95_iid_rows": {
+       "low": 0.027786123963188192,
+       "high": 0.1247681544589592
+      }
+     },
+     "margin_buckets": [
+      {
+       "lower_inclusive": 0.0,
+       "upper_exclusive": 0.05,
+       "rows": 3,
+       "flips": 1,
+       "rate": 0.3333333333333333,
+       "wilson95_iid_rows": {
+        "low": 0.06149194472039615,
+        "high": 0.7923403991979523
+       }
+      },
+      {
+       "lower_inclusive": 0.05,
+       "upper_exclusive": 0.5,
+       "rows": 13,
+       "flips": 4,
+       "rate": 0.3076923076923077,
+       "wilson95_iid_rows": {
+        "low": 0.12680703655710518,
+        "high": 0.5763065681945096
+       }
+      },
+      {
+       "lower_inclusive": 0.5,
+       "upper_exclusive": 2.0,
+       "rows": 35,
+       "flips": 1,
+       "rate": 0.02857142857142857,
+       "wilson95_iid_rows": {
+        "low": 0.005061491855444189,
+        "high": 0.14533087233613676
+       }
+      },
+      {
+       "lower_inclusive": 2.0,
+       "upper_exclusive": null,
+       "rows": 49,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.07269781922049637
+       }
+      }
+     ],
+     "total_variation": {
+      "mean": 0.04043769807855851,
+      "min": 3.570451342651344e-07,
+      "max": 0.4373159545723209,
+      "p05": 1.904468461992371e-05,
+      "p50": 0.016318198938896016,
+      "p95": 0.13853099291778187,
+      "p99": 0.20081493215497823
+     },
+     "entropy_delta_nats": {
+      "mean": 0.014491015001532605,
+      "min": -0.34093005938939536,
+      "max": 0.6968345863368421,
+      "p05": -0.1107090168450305,
+      "p50": 0.00019486752051895047,
+      "p95": 0.15849413216251665,
+      "p99": 0.4521754071554476
+     },
+     "max_probability_delta": {
+      "mean": -0.007614396192154297,
+      "min": -0.22816154328066723,
+      "max": 0.10470094177170519,
+      "p05": -0.0755013352974635,
+      "p50": 4.728690772282107e-10,
+      "p95": 0.06128957806364125,
+      "p99": 0.077764813875625
+     }
+    }
+   },
+   {
+    "rows": 100,
+    "kl_mean": 0.013082300742940221,
+    "kl_p50": 0.0026711608762454877,
+    "kl_p95": 0.04100272605760278,
+    "kl_p99": 0.16789483433062063,
+    "kl_max": 0.2771185146406348,
+    "top1_agreement": 0.98,
+    "top1_matches": 98,
+    "topk_overlap_mean": 0.9520000000000001,
+    "strict_teacher_nll_mean": 0.35331743498573365,
+    "candidate_teacher_nll_mean": 0.3571187610607213,
+    "teacher_nll_delta": 0.0038013260749876765,
+    "teacher_delta_p_mean": -0.003339107178008964,
+    "strict_margin_min": 0.025379180908203125,
+    "max_abs_logit_delta": 4.501011282205582,
+    "flip_eligible_rows": 52,
+    "flip_eligible_share": 0.52,
+    "top1_mismatches_flip_eligible": 2,
+    "top1_mismatches_outside_flip_eligible": 0,
+    "diagnostics": {
+     "gating": false,
+     "rows": 100,
+     "sequence_count": 4,
+     "uncertainty_note": "Wilson intervals assume independent identically distributed rows; token rows can be correlated. Sequence counts are coverage, not independent sample counts. Do not pool deterministic repeats.",
+     "top1_flips": {
+      "rows": 100,
+      "flips": 2,
+      "rate": 0.02,
+      "wilson95_iid_rows": {
+       "low": 0.005501967550162343,
+       "high": 0.0700117907285439
+      }
+     },
+     "margin_buckets": [
+      {
+       "lower_inclusive": 0.0,
+       "upper_exclusive": 0.05,
+       "rows": 3,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 5.551115123125783e-17,
+        "high": 0.5614970317550454
+       }
+      },
+      {
+       "lower_inclusive": 0.05,
+       "upper_exclusive": 0.5,
+       "rows": 13,
+       "flips": 2,
+       "rate": 0.15384615384615385,
+       "wilson95_iid_rows": {
+        "low": 0.043258178358081184,
+        "high": 0.4223463101948254
+       }
+      },
+      {
+       "lower_inclusive": 0.5,
+       "upper_exclusive": 2.0,
+       "rows": 35,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.09890099232440402
+       }
+      },
+      {
+       "lower_inclusive": 2.0,
+       "upper_exclusive": null,
+       "rows": 49,
+       "flips": 0,
+       "rate": 0.0,
+       "wilson95_iid_rows": {
+        "low": 6.938893903907228e-18,
+        "high": 0.07269781922049637
+       }
+      }
+     ],
+     "total_variation": {
+      "mean": 0.037513927850518686,
+      "min": 7.221014917531228e-08,
+      "max": 0.2972761288855574,
+      "p05": 1.065797098792733e-05,
+      "p50": 0.022673219211280196,
+      "p95": 0.11344673609744417,
+      "p99": 0.1808189046239145
+     },
+     "entropy_delta_nats": {
+      "mean": 0.0032132001472850785,
+      "min": -0.5054031656445281,
+      "max": 0.3785141418902611,
+      "p05": -0.17268453000745157,
+      "p50": 4.952153154701329e-05,
+      "p95": 0.1857754062915485,
+      "p99": 0.3424444187834703
+     },
+     "max_probability_delta": {
+      "mean": -0.0030119995391724706,
+      "min": -0.11238936237859498,
+      "max": 0.11904443534906833,
+      "p05": -0.0800697876601324,
+      "p50": 4.410179184621832e-07,
+      "p95": 0.058953816237677176,
+      "p99": 0.07575001869345073
+     }
+    }
+   }
+  ],
+  "control_perturbations": [
+   {
+    "long_context_code": {
+     "position": 1115,
+     "element": 1048,
+     "ulp_step": 1
+    },
+    "long_context_general_en": {
+     "position": 1216,
+     "element": 1048,
+     "ulp_step": 1
+    },
+    "long_context_general_ja": {
+     "position": 936,
+     "element": 1048,
+     "ulp_step": 1
+    },
+    "long_context_mixed_ja_en": {
+     "position": 988,
+     "element": 1048,
+     "ulp_step": 1
+    }
+   },
+   {
+    "long_context_code": {
+     "position": 1974,
+     "element": 535,
+     "ulp_step": -1
+    },
+    "long_context_general_en": {
+     "position": 2153,
+     "element": 535,
+     "ulp_step": -1
+    },
+    "long_context_general_ja": {
+     "position": 1658,
+     "element": 535,
+     "ulp_step": -1
+    },
+    "long_context_mixed_ja_en": {
+     "position": 1748,
+     "element": 535,
+     "ulp_step": -1
+    }
+   },
+   {
+    "long_context_code": {
+     "position": 1912,
+     "element": 175,
+     "ulp_step": -1
+    },
+    "long_context_general_en": {
+     "position": 2086,
+     "element": 175,
+     "ulp_step": -1
+    },
+    "long_context_general_ja": {
+     "position": 1606,
+     "element": 175,
+     "ulp_step": -1
+    },
+    "long_context_mixed_ja_en": {
+     "position": 1694,
+     "element": 175,
+     "ulp_step": -1
+    }
+   },
+   {
+    "long_context_code": {
+     "position": 1712,
+     "element": 1931,
+     "ulp_step": 1
+    },
+    "long_context_general_en": {
+     "position": 1867,
+     "element": 1931,
+     "ulp_step": 1
+    },
+    "long_context_general_ja": {
+     "position": 1438,
+     "element": 1931,
+     "ulp_step": 1
+    },
+    "long_context_mixed_ja_en": {
+     "position": 1516,
+     "element": 1931,
+     "ulp_step": 1
+    }
+   },
+   {
+    "long_context_code": {
+     "position": 1581,
+     "element": 1648,
+     "ulp_step": -1
+    },
+    "long_context_general_en": {
+     "position": 1724,
+     "element": 1648,
+     "ulp_step": -1
+    },
+    "long_context_general_ja": {
+     "position": 1328,
+     "element": 1648,
+     "ulp_step": -1
+    },
+    "long_context_mixed_ja_en": {
+     "position": 1400,
+     "element": 1648,
+     "ulp_step": -1
+    }
+   }
+  ]
+ },
+ "batch": null,
+ "retrieval": {
+  "strict_correct": 16,
+  "candidate_correct": 16,
+  "answers": 16,
+  "strict": {
+   "long_retrieval_en_p8192": {
+    "correct": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "correct_count": 4,
+    "gold_nll_mean": 0.0003020826798311158,
+    "answer_nll_mean": 2.3799642280735524e-05
+   },
+   "long_retrieval_ja_p8192": {
+    "correct": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "correct_count": 4,
+    "gold_nll_mean": 0.0025900419123315466,
+    "answer_nll_mean": 0.0002397555889753057
+   },
+   "long_retrieval_en_p16384": {
+    "correct": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "correct_count": 4,
+    "gold_nll_mean": 3.739478321213974e-05,
+    "answer_nll_mean": 1.24710739788501e-05
+   },
+   "long_retrieval_ja_p16384": {
+    "correct": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "correct_count": 4,
+    "gold_nll_mean": 0.00375868044206991,
+    "answer_nll_mean": 0.00035123318963549
+   }
+  },
+  "candidate": {
+   "long_retrieval_en_p8192": {
+    "correct": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "correct_count": 4,
+    "gold_nll_mean": 0.0003020826798311158,
+    "answer_nll_mean": 2.3799642280735524e-05
+   },
+   "long_retrieval_ja_p8192": {
+    "correct": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "correct_count": 4,
+    "gold_nll_mean": 0.0025900419123315466,
+    "answer_nll_mean": 0.0002397555889753057
+   },
+   "long_retrieval_en_p16384": {
+    "correct": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "correct_count": 4,
+    "gold_nll_mean": 3.739478321213974e-05,
+    "answer_nll_mean": 1.24710739788501e-05
+   },
+   "long_retrieval_ja_p16384": {
+    "correct": [
+     true,
+     true,
+     true,
+     true
+    ],
+    "correct_count": 4,
+    "gold_nll_mean": 0.00375868044206991,
+    "answer_nll_mean": 0.00035123318963549
+   }
+  },
+  "gold_forced_kl": {
+   "rows": 123,
+   "kl_mean": 0.0,
+   "kl_p50": 0.0,
+   "kl_p95": 0.0,
+   "kl_p99": 0.0,
+   "kl_max": 0.0,
+   "top1_agreement": 1.0,
+   "top1_matches": 123,
+   "topk_overlap_mean": 1.0,
+   "strict_teacher_nll_mean": 0.0016645866051093867,
+   "candidate_teacher_nll_mean": 0.0016645866051093867,
+   "teacher_nll_delta": 0.0,
+   "teacher_delta_p_mean": 0.0,
+   "strict_margin_min": 3.5070743560791016,
+   "max_abs_logit_delta": 0.0,
+   "flip_eligible_rows": 0,
+   "flip_eligible_share": 0.0,
+   "top1_mismatches_flip_eligible": 0,
+   "top1_mismatches_outside_flip_eligible": 0,
+   "diagnostics": {
+    "gating": false,
+    "rows": 123,
+    "sequence_count": 4,
+    "uncertainty_note": "Wilson intervals assume independent identically distributed rows; token rows can be correlated. Sequence counts are coverage, not independent sample counts. Do not pool deterministic repeats.",
+    "top1_flips": {
+     "rows": 123,
+     "flips": 0,
+     "rate": 0.0,
+     "wilson95_iid_rows": {
+      "low": 1.734723475976807e-18,
+      "high": 0.030285514345309572
+     }
+    },
+    "margin_buckets": [
+     {
+      "lower_inclusive": 0.0,
+      "upper_exclusive": 0.05,
+      "rows": 0,
+      "flips": 0,
+      "rate": null,
+      "wilson95_iid_rows": null
+     },
+     {
+      "lower_inclusive": 0.05,
+      "upper_exclusive": 0.5,
+      "rows": 0,
+      "flips": 0,
+      "rate": null,
+      "wilson95_iid_rows": null
+     },
+     {
+      "lower_inclusive": 0.5,
+      "upper_exclusive": 2.0,
+      "rows": 0,
+      "flips": 0,
+      "rate": null,
+      "wilson95_iid_rows": null
+     },
+     {
+      "lower_inclusive": 2.0,
+      "upper_exclusive": null,
+      "rows": 123,
+      "flips": 0,
+      "rate": 0.0,
+      "wilson95_iid_rows": {
+       "low": 1.734723475976807e-18,
+       "high": 0.030285514345309572
+      }
+     }
+    ],
+    "total_variation": {
+     "mean": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "p05": 0.0,
+     "p50": 0.0,
+     "p95": 0.0,
+     "p99": 0.0
+    },
+    "entropy_delta_nats": {
+     "mean": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "p05": 0.0,
+     "p50": 0.0,
+     "p95": 0.0,
+     "p99": 0.0
+    },
+    "max_probability_delta": {
+     "mean": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "p05": 0.0,
+     "p50": 0.0,
+     "p95": 0.0,
+     "p99": 0.0
+    }
+   }
+  }
+ },
+ "decision": {
+  "floor": {
+   "kl_mean": 0.013082300742940221,
+   "kl_p95": 0.04599675745890223,
+   "kl_max": 0.4516478778112882,
+   "top1_matches": 94
+  },
+  "checks": {
+   "controls_effective": true,
+   "controls_round_off_sized": false,
+   "mean_within_floor": true,
+   "p95_within_floor": true,
+   "max_within_floor": true,
+   "top1_within_floor": true,
+   "retrieval_not_below_strict": true,
+   "candidate_repeats_identical": true
+  },
+  "measurement_valid": false,
+  "status": "invalid"
+ },
+ "limitations": [
+  "The candidate arm is a no-op: qwen4exp_long_context_gate.py binds no routed_f16 owner, so --candidate qwen4_35b_routed_f16 ran strict and reported KL 0.0 over 100 rows.",
+  "The measurement is invalid under the gate's own rule because the median control mean KL (0.01308) exceeds CONTROL_MEAN_KL_CAP (1e-2)."
+ ]
+}

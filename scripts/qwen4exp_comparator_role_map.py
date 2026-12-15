@@ -118,6 +118,7 @@ DENSE_PROJECTION_STEMS: tuple[str, ...] = (
     "gguf_k_pack8_prefill_out",
     "gguf_q8_0_pack8",
     "gguf_q8_0_rowvec8_dual_split_gemv",
+    "pack_q8_wide",  # Include transient weight preparation in projection time.
     "dense_wide_kernel",
     "q8_0_dense_wide_bf16_kernel",
     "q8_0_dense_split64x128_kernel",

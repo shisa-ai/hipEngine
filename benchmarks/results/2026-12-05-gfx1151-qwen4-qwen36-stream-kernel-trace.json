@@ -1,0 +1,3245 @@
+{
+  "schema": 1,
+  "status": "completed",
+  "hardware": "Radeon 8060S (gfx1151) desktop",
+  "reference": "2026-12-05-gfx1151-qwen4-qwen36-public-stream-4k.json",
+  "protocol": "Batch one; identical 4096 input token IDs and 129 greedy output token events (128 inter-token transitions); BF16 KV with prefix cache and speculation off. Each model and trace mode visits each prompt once to warm up, then once to measure, on the same loaded model instance. Separate processes for unprofiled and profiled measurements. Windows are public iterator entry to first event and first to last event, verified against the public wall timers. Match each model and prompt to its own prior token digest and execution path. Qwen4 shard sizes were checked against the original fingerprints; shards were not rehashed.",
+  "commands": {
+    "unprofiled": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; out=/tmp/qwen4-opt/qwen-stream-compare-7f4c80609; hipcc --version > \"$out/compiler.txt\"; export HIPENGINE_COMPILER_VERSION_FILE=\"$out/compiler.txt\"; for model in qwen4 qwen36; do mkdir -p \"$out/$model\"; \"$GPY\" -u /tmp/qwen4-opt/qwen_stream_kernel_trace.py \"$model\" \"$out/$model/unprofiled.json\"; done",
+    "profiled": "source /tmp/gfx1151_env.sh; export PYTHONPATH=.; out=/tmp/qwen4-opt/qwen-stream-compare-7f4c80609; hipcc --version > \"$out/compiler.txt\"; export HIPENGINE_COMPILER_VERSION_FILE=\"$out/compiler.txt\"; for model in qwen4 qwen36; do d=\"$out/$model\"; if [ \"$model\" = qwen36 ]; then d=\"$out/qwen36-retry\"; fi; mkdir -p \"$d\"; HIPENGINE_REQUIRE_CACHED_BUILD=1 rocprofv3 --kernel-trace --memory-copy-trace --output-format csv --output-directory \"$d\" -- \"$GPY\" -u /tmp/qwen4-opt/qwen_stream_kernel_trace.py \"$model\" \"$d/profiled.json\"; done",
+    "analysis": "PYTHONPATH=. python3 /tmp/qwen4-opt/summarize_qwen_stream_kernel_trace.py /tmp/qwen4-opt/qwen-stream-compare-7f4c80609 /tmp/qwen4-opt/qwen-stream-compare-7f4c80609/summary.json"
+  },
+  "harnesses": {
+    "qwen_stream_kernel_trace.py": "2c05628b7ca02760376d5d37cfd52e8bf6ac20502ec51996af3c101931119528",
+    "summarize_qwen_stream_kernel_trace.py": "0d391281d143d481ffa3366171d7a3ec6dd17d83da199308ad857f63da7e3529"
+  },
+  "notes": [
+    "The first Qwen3.6 profile timed out before the first measured request. The profiled rows here are from the successful Qwen3.6-only retry; the finished Qwen4 trace and original unprofiled runs were reused.",
+    "Wall minus the union of traced dispatch/copy intervals is unattributed time, not a direct measurement of CPU latency. Profiler overhead differs between models; only unprofiled rows are used for headline throughput.",
+    "The dispatches, weight quantizations and outputs differ across models. No cross-model quality or operation-level causality is claimed."
+  ],
+  "summary": {
+    "code-p4096": {
+      "qwen4_decode_tok_s": 43.82889287605045,
+      "qwen36_decode_tok_s": 54.92304453967091,
+      "profiled_wall_gap_ms": 689.571038,
+      "profiled_kernel_or_copy_gap_ms": 413.7052370000001,
+      "profiled_unattributed_gap_ms": 275.86580100000003,
+      "profiled_kernel_or_copy_share_of_gap": 0.5999457839759217
+    },
+    "general_en-p4096": {
+      "qwen4_decode_tok_s": 43.8554259192249,
+      "qwen36_decode_tok_s": 54.88943599038447,
+      "profiled_wall_gap_ms": 642.6727449999998,
+      "profiled_kernel_or_copy_gap_ms": 412.0370539999999,
+      "profiled_unattributed_gap_ms": 230.635691,
+      "profiled_kernel_or_copy_share_of_gap": 0.6411304310096424
+    }
+  },
+  "models": {
+    "qwen4": {
+      "model": "qwen4",
+      "model_identity": {
+        "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
+        "shards": [
+          {
+            "bytes": 24719106144,
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+          },
+          {
+            "bytes": 11520258240,
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+            "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+          }
+        ]
+      },
+      "source": {
+        "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+        "head": "7f4c80609add44f04a89e19234fa375d6796a9ca",
+        "tracked_clean": true
+      },
+      "host": {
+        "hostname": "gfx1151",
+        "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+        "kernel": "7.3.1-1-cachyos",
+        "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+        "cpu_governors": {
+          "powersave": 32
+        },
+        "gpu_clock_policies": {
+          "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+        },
+        "rocm_platform": "10.0.0",
+        "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+      },
+      "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+      "profile": "strict",
+      "manifest": "2149f8782b35b92104417b5e37e6952bcd7b2196f562cbc60e28b7b2ca3e6180",
+      "rows": [
+        {
+          "case": "code-p4096",
+          "prompt_tokens": 4096,
+          "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+          "output_tokens": 129,
+          "output_sha256": "fc449cfef411bcfdc5264b6c5df8bd0d383a38c8341be60b8d62f970751681e8",
+          "execution_path": "qwen4exp_full_model_ar_batch",
+          "unprofiled_first_token_ms": 8274.599131,
+          "unprofiled_stream_decode_ms": 2920.447942,
+          "profiled": {
+            "prefill": {
+              "wall_ms": 8249.172309,
+              "kernel_union_ms": 8154.104784,
+              "copy_union_ms": 0.986771,
+              "kernel_or_copy_ms": 8155.091555,
+              "unattributed_ms": 94.080754,
+              "kernel_sum_ms": 8154.104784,
+              "kernel_dispatches": 3705,
+              "copy_ops": 12,
+              "token_counts": null,
+              "kernel_families": [
+                {
+                  "name": "q8_0_prefill_block_stage4_shared_scale_kernel",
+                  "ms": 1697.339012,
+                  "calls": 70
+                },
+                {
+                  "name": "gguf_k_selected_grouped_k512_reuse_kernel",
+                  "ms": 1062.421451,
+                  "calls": 40
+                },
+                {
+                  "name": "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel",
+                  "ms": 1054.845273,
+                  "calls": 260
+                },
+                {
+                  "name": "q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel",
+                  "ms": 885.519048,
+                  "calls": 80
+                },
+                {
+                  "name": "qwen4_exp_gdn_prefill_f32_kernel",
+                  "ms": 658.343996,
+                  "calls": 30
+                },
+                {
+                  "name": "gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel",
+                  "ms": 586.426035,
+                  "calls": 24
+                },
+                {
+                  "name": "gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel",
+                  "ms": 479.470977,
+                  "calls": 16
+                },
+                {
+                  "name": "qsa_sparse_attention_h256_wave_rows_f32_kernel",
+                  "ms": 312.336227,
+                  "calls": 10
+                },
+                {
+                  "name": "qwen35_paged_full_attn_decode_context_tensor_batch_kernel",
+                  "ms": 309.88346,
+                  "calls": 10
+                },
+                {
+                  "name": "dense_gemv_bf16w_k2048_rowtile8_col2_kernel",
+                  "ms": 287.601128,
+                  "calls": 22
+                },
+                {
+                  "name": "qwen35_router_logits_f32_token_tile_dense_exact_kernel",
+                  "ms": 164.583678,
+                  "calls": 40
+                },
+                {
+                  "name": "dense_gemv_out_kernel",
+                  "ms": 125.778094,
+                  "calls": 320
+                },
+                {
+                  "name": "grouped_rmsnorm_bf16_f32_kernel",
+                  "ms": 84.9658,
+                  "calls": 164
+                },
+                {
+                  "name": "gguf_q5_k_sparse_exact_repair_wave32_kernel",
+                  "ms": 70.188829,
+                  "calls": 16
+                },
+                {
+                  "name": "gguf_q4_k_sparse_exact_repair_wave32_kernel",
+                  "ms": 51.315254,
+                  "calls": 24
+                },
+                {
+                  "name": "qwen35_moe_group_scatter_gather_kernel",
+                  "ms": 37.774003,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen4_exp_linear_attn_conv_prefill_exact_kernel",
+                  "ms": 36.282766,
+                  "calls": 30
+                },
+                {
+                  "name": "gr_write_bf16_f32_kernel",
+                  "ms": 34.121072,
+                  "calls": 80
+                },
+                {
+                  "name": "gr_write_bf16_bf16_kernel",
+                  "ms": 32.235734,
+                  "calls": 80
+                },
+                {
+                  "name": "weighted_lanes_sum_out_bf16_vec8_kernel",
+                  "ms": 26.947486,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen35_router_select_cast_bf16_kernel",
+                  "ms": 17.920877,
+                  "calls": 80
+                },
+                {
+                  "name": "silu_mul_dual_out_kernel",
+                  "ms": 17.719047,
+                  "calls": 40
+                },
+                {
+                  "name": "qsa_topk_expand_f32_i64_kernel",
+                  "ms": 17.45371,
+                  "calls": 20
+                },
+                {
+                  "name": "qsa_score_h4_d128_rows_f32_kernel",
+                  "ms": 11.987977,
+                  "calls": 10
+                },
+                {
+                  "name": "qsa_split_norm_rope_rows_f32_kernel",
+                  "ms": 11.854164,
+                  "calls": 20
+                },
+                {
+                  "name": "gguf_k_pack_token_iu8",
+                  "ms": 11.785919,
+                  "calls": 40
+                },
+                {
+                  "name": "qsa_gate_context_strided_f32_kernel",
+                  "ms": 11.320162,
+                  "calls": 10
+                },
+                {
+                  "name": "shared_gate_combine_f32_shared_out_bf16_kernel",
+                  "ms": 10.302135,
+                  "calls": 80
+                },
+                {
+                  "name": "gguf_q8_0_pack8_fixed_dpp_decode_kernel",
+                  "ms": 7.638856,
+                  "calls": 250
+                },
+                {
+                  "name": "ple_dilated_depthwise_conv_f32_kernel",
+                  "ms": 4.351886,
+                  "calls": 1
+                },
+                {
+                  "name": "q6_k_vocab_pack8_k2048_pair_dpp_kernel",
+                  "ms": 3.764785,
+                  "calls": 2
+                },
+                {
+                  "name": "scaled_silu_f32_kernel",
+                  "ms": 2.551587,
+                  "calls": 82
+                },
+                {
+                  "name": "grouped_rmsnorm_f32_kernel",
+                  "ms": 2.532152,
+                  "calls": 4
+                },
+                {
+                  "name": "silu_mul_f32_kernel",
+                  "ms": 2.460857,
+                  "calls": 80
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 2.168234,
+                  "calls": 622
+                },
+                {
+                  "name": "ple_add_delta_bf16_f32_kernel",
+                  "ms": 1.900325,
+                  "calls": 2
+                },
+                {
+                  "name": "qsa_norm_rope_rows_f32_kernel",
+                  "ms": 1.745719,
+                  "calls": 20
+                },
+                {
+                  "name": "__amd_rocclr_fillBufferUnAligned",
+                  "ms": 1.580125,
+                  "calls": 235
+                },
+                {
+                  "name": "qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel",
+                  "ms": 1.491237,
+                  "calls": 20
+                },
+                {
+                  "name": "ple_signed_sqrt_gate_f32_kernel",
+                  "ms": 1.394938,
+                  "calls": 2
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel",
+                  "ms": 1.302322,
+                  "calls": 10
+                },
+                {
+                  "name": "down_k512_block_t32_decode_kernel",
+                  "ms": 1.294706,
+                  "calls": 40
+                },
+                {
+                  "name": "q4_k_selected_dual_silu_logical128_k2048_t32_kernel",
+                  "ms": 1.137453,
+                  "calls": 24
+                },
+                {
+                  "name": "qwen4_exp_gr_down_k256_col2_dpp_decode_kernel",
+                  "ms": 1.1308,
+                  "calls": 82
+                },
+                {
+                  "name": "qwen4_exp_gr_up_mean_k256_dpp_decode_kernel",
+                  "ms": 1.102349,
+                  "calls": 82
+                },
+                {
+                  "name": "q5_gate_k2048_block_t32_decode_kernel",
+                  "ms": 0.892835,
+                  "calls": 32
+                },
+                {
+                  "name": "ple_repeat_gated_value_f32_kernel",
+                  "ms": 0.734698,
+                  "calls": 2
+                },
+                {
+                  "name": "repeat_bf16_branches_kernel",
+                  "ms": 0.674385,
+                  "calls": 2
+                },
+                {
+                  "name": "qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel",
+                  "ms": 0.580289,
+                  "calls": 30
+                },
+                {
+                  "name": "qsa_pool_norm_rope_f32_kernel",
+                  "ms": 0.519455,
+                  "calls": 20
+                },
+                {
+                  "name": "dense_gemv_f32_bf16w_f32_out_kernel",
+                  "ms": 0.497333,
+                  "calls": 22
+                },
+                {
+                  "name": "qwen35_moe_wmma_tile_map_kernel",
+                  "ms": 0.313665,
+                  "calls": 40
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel",
+                  "ms": 0.233477,
+                  "calls": 10
+                },
+                {
+                  "name": "qsa_scatter_index_keys_f32_kernel",
+                  "ms": 0.225021,
+                  "calls": 10
+                },
+                {
+                  "name": "weighted_lanes_inverse_kernel",
+                  "ms": 0.181264,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen35_moe_group_count_kernel",
+                  "ms": 0.166752,
+                  "calls": 40
+                },
+                {
+                  "name": "gguf_iq4_nl_embedding_bf16_out_kernel",
+                  "ms": 0.144231,
+                  "calls": 2
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel",
+                  "ms": 0.142829,
+                  "calls": 10
+                },
+                {
+                  "name": "qwen4_exp_linear_attn_conv_decode_indexed_f32_kernel",
+                  "ms": 0.125315,
+                  "calls": 30
+                },
+                {
+                  "name": "weighted_sum_out_kernel",
+                  "ms": 0.092611,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen35_moe_group_prefix_kernel",
+                  "ms": 0.076264,
+                  "calls": 40
+                },
+                {
+                  "name": "qsa_score_f32_kernel",
+                  "ms": 0.071893,
+                  "calls": 10
+                },
+                {
+                  "name": "qwen35_linear_attn_conv_prefill_state_kernel",
+                  "ms": 0.068726,
+                  "calls": 30
+                },
+                {
+                  "name": "silu_mul_separate_out_kernel",
+                  "ms": 0.02004,
+                  "calls": 16
+                },
+                {
+                  "name": "qsa_scatter_index_key_device_position_f32_kernel",
+                  "ms": 0.018875,
+                  "calls": 10
+                },
+                {
+                  "name": "ple_dilated_depthwise_conv_decode_indexed_f32_kernel",
+                  "ms": 0.015389,
+                  "calls": 1
+                },
+                {
+                  "name": "qsa_gate_context_f32_kernel",
+                  "ms": 0.011824,
+                  "calls": 10
+                },
+                {
+                  "name": "argmax_stage1_kernel",
+                  "ms": 0.011701,
+                  "calls": 1
+                },
+                {
+                  "name": "argmax_rows_stage1_i32_kernel",
+                  "ms": 0.010821,
+                  "calls": 1
+                },
+                {
+                  "name": "argmax_stage2_kernel",
+                  "ms": 0.002004,
+                  "calls": 1
+                },
+                {
+                  "name": "argmax_rows_stage2_i32_kernel",
+                  "ms": 0.001442,
+                  "calls": 1
+                }
+              ],
+              "largest_symbols": [
+                {
+                  "name": "(anonymous namespace)::q8_0_prefill_block_stage4_shared_scale_kernel(float const*, unsigned char const*, float*, int)",
+                  "ms": 1697.339012,
+                  "calls": 70
+                },
+                {
+                  "name": "void (anonymous namespace)::q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<true, true, 4, true, 256, true>(float const*, unsigned char const*, float const*, float*, float*, int, int, int, int)",
+                  "ms": 885.519048,
+                  "calls": 80
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen4_exp_gdn_prefill_f32_kernel<true, true, true, true>(float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, std::conditional<true, int, long>::type, std::conditional<true, int, long>::type, std::conditional<true, int, long>::type, std::conditional<true, int, long>::type, std::conditional<true, int, long>::type)",
+                  "ms": 658.343996,
+                  "calls": 30
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_selected_grouped_k512_reuse_kernel<6, 4, false, 8, true, true, false>(unsigned short const*, long const*, long const*, unsigned char const*, unsigned short*, int, int)",
+                  "ms": 605.539583,
+                  "calls": 24
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, 3, 16, false, true>(unsigned short const*, (anonymous namespace)::KTokenActivation const*, long const*, long const*, long const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int*, int*, std::conditional<false, int, long>::type, float, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type)",
+                  "ms": 586.426035,
+                  "calls": 24
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, true>(unsigned short const*, (anonymous namespace)::KTokenActivation const*, long const*, long const*, long const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int*, int*, long, float, long, long, long, long, long, long, long)",
+                  "ms": 479.470977,
+                  "calls": 16
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, false>(float const*, unsigned char const*, float*, int, int, int)",
+                  "ms": 473.876324,
+                  "calls": 180
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 4096, 2048, 2, false>(float const*, unsigned char const*, float*, int, int, int)",
+                  "ms": 457.583616,
+                  "calls": 40
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true, false, true>(unsigned short const*, long const*, long const*, unsigned char const*, unsigned short*, int, int)",
+                  "ms": 456.881868,
+                  "calls": 16
+                },
+                {
+                  "name": "void (anonymous namespace)::qsa_sparse_attention_h256_wave_rows_f32_kernel<true, 4>(float const*, unsigned short const*, unsigned short const*, long const*, int const*, int const*, float*, long, long, long, long, long, long, float)",
+                  "ms": 312.336227,
+                  "calls": 10
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_paged_full_attn_decode_context_tensor_batch_kernel<true, 2, false, int, 4>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, long, long, long, long, long, long, long, float)",
+                  "ms": 309.88346,
+                  "calls": 10
+                },
+                {
+                  "name": "(anonymous namespace)::dense_gemv_bf16w_k2048_rowtile8_col2_kernel(float const*, unsigned short const*, float*, int, int)",
+                  "ms": 287.601128,
+                  "calls": 22
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_router_logits_f32_token_tile_dense_exact_kernel<4>(float const*, float const*, float*, long, long, long)",
+                  "ms": 164.583678,
+                  "calls": 40
+                },
+                {
+                  "name": "void (anonymous namespace)::dense_gemv_out_kernel<float, float, false>(float const*, float const*, float const*, float*, long, long, long)",
+                  "ms": 125.778094,
+                  "calls": 320
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 512, 2048, 1, false>(float const*, unsigned char const*, float*, int, int, int)",
+                  "ms": 123.385333,
+                  "calls": 40
+                },
+                {
+                  "name": "(anonymous namespace)::grouped_rmsnorm_bf16_f32_kernel(unsigned short const*, float const*, float*, long, long, float)",
+                  "ms": 84.9658,
+                  "calls": 164
+                },
+                {
+                  "name": "(anonymous namespace)::gguf_q5_k_sparse_exact_repair_wave32_kernel(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int const*, int const*, int, int)",
+                  "ms": 70.188829,
+                  "calls": 16
+                },
+                {
+                  "name": "(anonymous namespace)::gguf_q4_k_sparse_exact_repair_wave32_kernel(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int const*, int const*, int, int)",
+                  "ms": 51.315254,
+                  "calls": 24
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_moe_group_scatter_gather_kernel(unsigned short const*, long const*, float const*, long const*, int*, long*, long*, float*, unsigned short*, long, long, long, long)",
+                  "ms": 37.774003,
+                  "calls": 40
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_linear_attn_conv_prefill_exact_kernel(float const*, float const*, float const*, float*, long, long)",
+                  "ms": 36.282766,
+                  "calls": 30
+                },
+                {
+                  "name": "(anonymous namespace)::gr_write_bf16_f32_kernel(unsigned short const*, float const*, float const*, unsigned short*, long, long)",
+                  "ms": 34.121072,
+                  "calls": 80
+                },
+                {
+                  "name": "(anonymous namespace)::gr_write_bf16_bf16_kernel(unsigned short const*, unsigned short const*, float const*, unsigned short*, long, long)",
+                  "ms": 32.235734,
+                  "calls": 80
+                },
+                {
+                  "name": "(anonymous namespace)::weighted_lanes_sum_out_bf16_vec8_kernel(unsigned short const*, float const*, long const*, unsigned short*, long, long, long)",
+                  "ms": 26.947486,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen35_router_select_cast_bf16_kernel(float const*, long*, float*, float const*, unsigned short*, long, long, long, long)",
+                  "ms": 17.920877,
+                  "calls": 80
+                }
+              ],
+              "copies": [
+                {
+                  "name": "MEMORY_COPY_HOST_TO_DEVICE",
+                  "ms": 0.986771,
+                  "calls": 12
+                }
+              ]
+            },
+            "decode": {
+              "wall_ms": 3114.87371,
+              "kernel_union_ms": 2525.408671,
+              "copy_union_ms": 0.0,
+              "kernel_or_copy_ms": 2525.408671,
+              "unattributed_ms": 589.465039,
+              "kernel_sum_ms": 2525.410461,
+              "kernel_dispatches": 150779,
+              "copy_ops": 0,
+              "token_counts": {
+                "dispatches_per_public_transition": [
+                  {
+                    "count": 91,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 1184,
+                    "transitions": 95
+                  },
+                  {
+                    "count": 1194,
+                    "transitions": 32
+                  }
+                ],
+                "dispatches_crossing_intermediate_token_events": 0
+              },
+              "kernel_families": [
+                {
+                  "name": "gguf_q8_0_pack8_fixed_dpp_decode_kernel",
+                  "ms": 953.324374,
+                  "calls": 31750
+                },
+                {
+                  "name": "q6_k_vocab_pack8_k2048_pair_dpp_kernel",
+                  "ms": 233.661464,
+                  "calls": 127
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel",
+                  "ms": 166.157692,
+                  "calls": 1270
+                },
+                {
+                  "name": "down_k512_block_t32_decode_kernel",
+                  "ms": 158.564116,
+                  "calls": 5080
+                },
+                {
+                  "name": "q4_k_selected_dual_silu_logical128_k2048_t32_kernel",
+                  "ms": 145.233133,
+                  "calls": 3048
+                },
+                {
+                  "name": "qwen4_exp_gr_down_k256_col2_dpp_decode_kernel",
+                  "ms": 138.955276,
+                  "calls": 10287
+                },
+                {
+                  "name": "qwen4_exp_gr_up_mean_k256_dpp_decode_kernel",
+                  "ms": 135.487848,
+                  "calls": 10287
+                },
+                {
+                  "name": "q5_gate_k2048_block_t32_decode_kernel",
+                  "ms": 113.353006,
+                  "calls": 4064
+                },
+                {
+                  "name": "dense_gemv_out_kernel",
+                  "ms": 85.564214,
+                  "calls": 17780
+                },
+                {
+                  "name": "qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel",
+                  "ms": 72.85897,
+                  "calls": 3810
+                },
+                {
+                  "name": "grouped_rmsnorm_bf16_f32_kernel",
+                  "ms": 52.325207,
+                  "calls": 10414
+                },
+                {
+                  "name": "dense_gemv_f32_bf16w_f32_out_kernel",
+                  "ms": 44.181479,
+                  "calls": 2794
+                },
+                {
+                  "name": "qsa_topk_expand_f32_i64_kernel",
+                  "ms": 37.909036,
+                  "calls": 1270
+                },
+                {
+                  "name": "qwen35_router_select_cast_bf16_kernel",
+                  "ms": 31.443119,
+                  "calls": 5080
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel",
+                  "ms": 29.746535,
+                  "calls": 1270
+                },
+                {
+                  "name": "gr_write_bf16_f32_kernel",
+                  "ms": 18.548124,
+                  "calls": 5080
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel",
+                  "ms": 17.939277,
+                  "calls": 1270
+                },
+                {
+                  "name": "gr_write_bf16_bf16_kernel",
+                  "ms": 15.180331,
+                  "calls": 5080
+                },
+                {
+                  "name": "qwen4_exp_linear_attn_conv_decode_indexed_f32_kernel",
+                  "ms": 14.773105,
+                  "calls": 3810
+                },
+                {
+                  "name": "qsa_score_f32_kernel",
+                  "ms": 13.272781,
+                  "calls": 1270
+                },
+                {
+                  "name": "weighted_sum_out_kernel",
+                  "ms": 10.767599,
+                  "calls": 5080
+                },
+                {
+                  "name": "shared_gate_combine_f32_shared_out_bf16_kernel",
+                  "ms": 6.83059,
+                  "calls": 5080
+                },
+                {
+                  "name": "silu_mul_f32_kernel",
+                  "ms": 5.548556,
+                  "calls": 5080
+                },
+                {
+                  "name": "qsa_split_norm_rope_rows_f32_kernel",
+                  "ms": 3.544645,
+                  "calls": 1270
+                },
+                {
+                  "name": "qsa_norm_rope_rows_f32_kernel",
+                  "ms": 2.908291,
+                  "calls": 1270
+                },
+                {
+                  "name": "silu_mul_separate_out_kernel",
+                  "ms": 2.450435,
+                  "calls": 2032
+                },
+                {
+                  "name": "qsa_scatter_index_key_device_position_f32_kernel",
+                  "ms": 2.394122,
+                  "calls": 1270
+                },
+                {
+                  "name": "qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel",
+                  "ms": 2.189098,
+                  "calls": 1270
+                },
+                {
+                  "name": "argmax_rows_stage1_i32_kernel",
+                  "ms": 1.528943,
+                  "calls": 127
+                },
+                {
+                  "name": "grouped_rmsnorm_f32_kernel",
+                  "ms": 1.481096,
+                  "calls": 254
+                },
+                {
+                  "name": "qsa_gate_context_f32_kernel",
+                  "ms": 1.463535,
+                  "calls": 1270
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 1.385672,
+                  "calls": 508
+                },
+                {
+                  "name": "qsa_pool_norm_rope_f32_kernel",
+                  "ms": 1.259809,
+                  "calls": 320
+                },
+                {
+                  "name": "ple_dilated_depthwise_conv_decode_indexed_f32_kernel",
+                  "ms": 0.736988,
+                  "calls": 127
+                },
+                {
+                  "name": "__amd_rocclr_fillBufferUnAligned",
+                  "ms": 0.655548,
+                  "calls": 91
+                },
+                {
+                  "name": "ple_signed_sqrt_gate_f32_kernel",
+                  "ms": 0.366242,
+                  "calls": 127
+                },
+                {
+                  "name": "gguf_iq4_nl_embedding_bf16_out_kernel",
+                  "ms": 0.352886,
+                  "calls": 127
+                },
+                {
+                  "name": "ple_repeat_gated_value_f32_kernel",
+                  "ms": 0.341361,
+                  "calls": 127
+                },
+                {
+                  "name": "repeat_bf16_branches_kernel",
+                  "ms": 0.246581,
+                  "calls": 127
+                },
+                {
+                  "name": "argmax_rows_stage2_i32_kernel",
+                  "ms": 0.199372,
+                  "calls": 127
+                },
+                {
+                  "name": "ple_add_delta_bf16_f32_kernel",
+                  "ms": 0.149592,
+                  "calls": 127
+                },
+                {
+                  "name": "scaled_silu_f32_kernel",
+                  "ms": 0.130413,
+                  "calls": 127
+                }
+              ],
+              "largest_symbols": [
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_pack8_fixed_dpp_decode_kernel<2048, 128, true, true>(float const*, unsigned char const*, float*)",
+                  "ms": 609.495043,
+                  "calls": 8890
+                },
+                {
+                  "name": "(anonymous namespace)::q6_k_vocab_pack8_k2048_pair_dpp_kernel(float const*, unsigned char const*, float*)",
+                  "ms": 233.661464,
+                  "calls": 127
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_pack8_fixed_dpp_decode_kernel<4096, 128, false, false>(float const*, unsigned char const*, float*)",
+                  "ms": 220.103837,
+                  "calls": 5080
+                },
+                {
+                  "name": "void (anonymous namespace)::qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel<false>(unsigned short const*, long const*, int const*, float const*, float const*, float*, std::conditional<false, long, int>::type const*, int, int)",
+                  "ms": 166.157692,
+                  "calls": 1270
+                },
+                {
+                  "name": "(anonymous namespace)::q4_k_selected_dual_silu_logical128_k2048_t32_kernel(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*)",
+                  "ms": 145.233133,
+                  "calls": 3048
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_gr_down_k256_col2_dpp_decode_kernel(float const*, unsigned char const*, float const*, float*, float*)",
+                  "ms": 138.955276,
+                  "calls": 10287
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_gr_up_mean_k256_dpp_decode_kernel(float const*, unsigned char const*, float const*, float*)",
+                  "ms": 135.487848,
+                  "calls": 10287
+                },
+                {
+                  "name": "(anonymous namespace)::q5_gate_k2048_block_t32_decode_kernel(unsigned short const*, long const*, unsigned char const*, unsigned short*)",
+                  "ms": 113.353006,
+                  "calls": 4064
+                },
+                {
+                  "name": "void (anonymous namespace)::down_k512_block_t32_decode_kernel<6, 1>(unsigned short const*, long const*, unsigned char const*, unsigned short*)",
+                  "ms": 101.579279,
+                  "calls": 3048
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_pack8_fixed_dpp_decode_kernel<2048, 256, true, true>(float const*, unsigned char const*, float*)",
+                  "ms": 88.586653,
+                  "calls": 12700
+                },
+                {
+                  "name": "void (anonymous namespace)::dense_gemv_out_kernel<float, float, false>(float const*, float const*, float const*, float*, long, long, long)",
+                  "ms": 85.564214,
+                  "calls": 17780
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, long const*, long, long, long, long, long, int, int)",
+                  "ms": 72.85897,
+                  "calls": 3810
+                },
+                {
+                  "name": "void (anonymous namespace)::down_k512_block_t32_decode_kernel<5, 2>(unsigned short const*, long const*, unsigned char const*, unsigned short*)",
+                  "ms": 56.984837,
+                  "calls": 2032
+                },
+                {
+                  "name": "(anonymous namespace)::grouped_rmsnorm_bf16_f32_kernel(unsigned short const*, float const*, float*, long, long, float)",
+                  "ms": 52.325207,
+                  "calls": 10414
+                },
+                {
+                  "name": "(anonymous namespace)::dense_gemv_f32_bf16w_f32_out_kernel(float const*, unsigned short const*, float*, long, long, long)",
+                  "ms": 44.181479,
+                  "calls": 2794
+                },
+                {
+                  "name": "(anonymous namespace)::qsa_topk_expand_f32_i64_kernel(float const*, long const*, long*, int*, long, long, long, long, long, long, long)",
+                  "ms": 37.909036,
+                  "calls": 1270
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_pack8_fixed_dpp_decode_kernel<512, 128, true, false>(float const*, unsigned char const*, float*)",
+                  "ms": 35.138841,
+                  "calls": 5080
+                },
+                {
+                  "name": "qwen35_router_select_cast_bf16_kernel(float const*, long*, float*, float const*, unsigned short*, long, long, long, long)",
+                  "ms": 31.443119,
+                  "calls": 5080
+                },
+                {
+                  "name": "void (anonymous namespace)::qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel<true, false>(float const*, unsigned short const*, long const*, int const*, float*, long, long, long, long, long, long, float, std::conditional<false, long, int>::type const*)",
+                  "ms": 29.746535,
+                  "calls": 1270
+                },
+                {
+                  "name": "(anonymous namespace)::gr_write_bf16_f32_kernel(unsigned short const*, float const*, float const*, unsigned short*, long, long)",
+                  "ms": 18.548124,
+                  "calls": 5080
+                },
+                {
+                  "name": "void (anonymous namespace)::qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel<true, false>(float*, float*, long, std::conditional<false, long, int>::type const*)",
+                  "ms": 17.939277,
+                  "calls": 1270
+                },
+                {
+                  "name": "(anonymous namespace)::gr_write_bf16_bf16_kernel(unsigned short const*, unsigned short const*, float const*, unsigned short*, long, long)",
+                  "ms": 15.180331,
+                  "calls": 5080
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_linear_attn_conv_decode_indexed_f32_kernel(float const*, float*, float const*, float*, long const*, long, long, long, long)",
+                  "ms": 14.773105,
+                  "calls": 3810
+                },
+                {
+                  "name": "(anonymous namespace)::qsa_score_f32_kernel(float const*, float const*, float*, long, long, long)",
+                  "ms": 13.272781,
+                  "calls": 1270
+                }
+              ],
+              "copies": []
+            }
+          }
+        },
+        {
+          "case": "general_en-p4096",
+          "prompt_tokens": 4096,
+          "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+          "output_tokens": 129,
+          "output_sha256": "62a86dd93f62cd2ab60cfb05bf45a7fcbf680a4bf61c42a8d2d4b0bfdd110887",
+          "execution_path": "qwen4exp_full_model_ar_batch",
+          "unprofiled_first_token_ms": 8261.751185,
+          "unprofiled_stream_decode_ms": 2918.681037,
+          "profiled": {
+            "prefill": {
+              "wall_ms": 8219.28377,
+              "kernel_union_ms": 8121.444044,
+              "copy_union_ms": 0.967897,
+              "kernel_or_copy_ms": 8122.411941,
+              "unattributed_ms": 96.871829,
+              "kernel_sum_ms": 8121.446457,
+              "kernel_dispatches": 3705,
+              "copy_ops": 12,
+              "token_counts": null,
+              "kernel_families": [
+                {
+                  "name": "q8_0_prefill_block_stage4_shared_scale_kernel",
+                  "ms": 1690.529929,
+                  "calls": 70
+                },
+                {
+                  "name": "gguf_k_selected_grouped_k512_reuse_kernel",
+                  "ms": 1053.894374,
+                  "calls": 40
+                },
+                {
+                  "name": "gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel",
+                  "ms": 1052.454946,
+                  "calls": 260
+                },
+                {
+                  "name": "q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel",
+                  "ms": 883.199064,
+                  "calls": 80
+                },
+                {
+                  "name": "qwen4_exp_gdn_prefill_f32_kernel",
+                  "ms": 656.280813,
+                  "calls": 30
+                },
+                {
+                  "name": "gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel",
+                  "ms": 581.099568,
+                  "calls": 24
+                },
+                {
+                  "name": "gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel",
+                  "ms": 476.683995,
+                  "calls": 16
+                },
+                {
+                  "name": "qsa_sparse_attention_h256_wave_rows_f32_kernel",
+                  "ms": 311.501021,
+                  "calls": 10
+                },
+                {
+                  "name": "qwen35_paged_full_attn_decode_context_tensor_batch_kernel",
+                  "ms": 309.572238,
+                  "calls": 10
+                },
+                {
+                  "name": "dense_gemv_bf16w_k2048_rowtile8_col2_kernel",
+                  "ms": 289.10399,
+                  "calls": 22
+                },
+                {
+                  "name": "qwen35_router_logits_f32_token_tile_dense_exact_kernel",
+                  "ms": 164.528221,
+                  "calls": 40
+                },
+                {
+                  "name": "dense_gemv_out_kernel",
+                  "ms": 125.448016,
+                  "calls": 320
+                },
+                {
+                  "name": "grouped_rmsnorm_bf16_f32_kernel",
+                  "ms": 85.016577,
+                  "calls": 164
+                },
+                {
+                  "name": "gguf_q5_k_sparse_exact_repair_wave32_kernel",
+                  "ms": 69.044923,
+                  "calls": 16
+                },
+                {
+                  "name": "gguf_q4_k_sparse_exact_repair_wave32_kernel",
+                  "ms": 50.818279,
+                  "calls": 24
+                },
+                {
+                  "name": "qwen35_moe_group_scatter_gather_kernel",
+                  "ms": 37.681995,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen4_exp_linear_attn_conv_prefill_exact_kernel",
+                  "ms": 36.204939,
+                  "calls": 30
+                },
+                {
+                  "name": "gr_write_bf16_f32_kernel",
+                  "ms": 34.083679,
+                  "calls": 80
+                },
+                {
+                  "name": "gr_write_bf16_bf16_kernel",
+                  "ms": 32.230125,
+                  "calls": 80
+                },
+                {
+                  "name": "weighted_lanes_sum_out_bf16_vec8_kernel",
+                  "ms": 26.890666,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen35_router_select_cast_bf16_kernel",
+                  "ms": 17.898984,
+                  "calls": 80
+                },
+                {
+                  "name": "silu_mul_dual_out_kernel",
+                  "ms": 17.694318,
+                  "calls": 40
+                },
+                {
+                  "name": "qsa_topk_expand_f32_i64_kernel",
+                  "ms": 17.411072,
+                  "calls": 20
+                },
+                {
+                  "name": "qsa_score_h4_d128_rows_f32_kernel",
+                  "ms": 11.990182,
+                  "calls": 10
+                },
+                {
+                  "name": "qsa_split_norm_rope_rows_f32_kernel",
+                  "ms": 11.8512,
+                  "calls": 20
+                },
+                {
+                  "name": "gguf_k_pack_token_iu8",
+                  "ms": 11.780028,
+                  "calls": 40
+                },
+                {
+                  "name": "qsa_gate_context_strided_f32_kernel",
+                  "ms": 11.325652,
+                  "calls": 10
+                },
+                {
+                  "name": "shared_gate_combine_f32_shared_out_bf16_kernel",
+                  "ms": 10.291234,
+                  "calls": 80
+                },
+                {
+                  "name": "gguf_q8_0_pack8_fixed_dpp_decode_kernel",
+                  "ms": 7.573974,
+                  "calls": 250
+                },
+                {
+                  "name": "ple_dilated_depthwise_conv_f32_kernel",
+                  "ms": 4.376453,
+                  "calls": 1
+                },
+                {
+                  "name": "q6_k_vocab_pack8_k2048_pair_dpp_kernel",
+                  "ms": 3.709962,
+                  "calls": 2
+                },
+                {
+                  "name": "scaled_silu_f32_kernel",
+                  "ms": 2.540484,
+                  "calls": 82
+                },
+                {
+                  "name": "grouped_rmsnorm_f32_kernel",
+                  "ms": 2.503177,
+                  "calls": 4
+                },
+                {
+                  "name": "silu_mul_f32_kernel",
+                  "ms": 2.448997,
+                  "calls": 80
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 2.154245,
+                  "calls": 622
+                },
+                {
+                  "name": "ple_add_delta_bf16_f32_kernel",
+                  "ms": 1.893433,
+                  "calls": 2
+                },
+                {
+                  "name": "qsa_norm_rope_rows_f32_kernel",
+                  "ms": 1.748039,
+                  "calls": 20
+                },
+                {
+                  "name": "__amd_rocclr_fillBufferUnAligned",
+                  "ms": 1.59302,
+                  "calls": 235
+                },
+                {
+                  "name": "qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel",
+                  "ms": 1.496129,
+                  "calls": 20
+                },
+                {
+                  "name": "ple_signed_sqrt_gate_f32_kernel",
+                  "ms": 1.387965,
+                  "calls": 2
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel",
+                  "ms": 1.306409,
+                  "calls": 10
+                },
+                {
+                  "name": "down_k512_block_t32_decode_kernel",
+                  "ms": 1.248944,
+                  "calls": 40
+                },
+                {
+                  "name": "q4_k_selected_dual_silu_logical128_k2048_t32_kernel",
+                  "ms": 1.141501,
+                  "calls": 24
+                },
+                {
+                  "name": "qwen4_exp_gr_down_k256_col2_dpp_decode_kernel",
+                  "ms": 1.111281,
+                  "calls": 82
+                },
+                {
+                  "name": "qwen4_exp_gr_up_mean_k256_dpp_decode_kernel",
+                  "ms": 1.084839,
+                  "calls": 82
+                },
+                {
+                  "name": "q5_gate_k2048_block_t32_decode_kernel",
+                  "ms": 0.891834,
+                  "calls": 32
+                },
+                {
+                  "name": "ple_repeat_gated_value_f32_kernel",
+                  "ms": 0.71963,
+                  "calls": 2
+                },
+                {
+                  "name": "repeat_bf16_branches_kernel",
+                  "ms": 0.668975,
+                  "calls": 2
+                },
+                {
+                  "name": "qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel",
+                  "ms": 0.577803,
+                  "calls": 30
+                },
+                {
+                  "name": "qsa_pool_norm_rope_f32_kernel",
+                  "ms": 0.504229,
+                  "calls": 20
+                },
+                {
+                  "name": "dense_gemv_f32_bf16w_f32_out_kernel",
+                  "ms": 0.346813,
+                  "calls": 22
+                },
+                {
+                  "name": "qwen35_moe_wmma_tile_map_kernel",
+                  "ms": 0.307292,
+                  "calls": 40
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel",
+                  "ms": 0.236685,
+                  "calls": 10
+                },
+                {
+                  "name": "qsa_scatter_index_keys_f32_kernel",
+                  "ms": 0.226022,
+                  "calls": 10
+                },
+                {
+                  "name": "weighted_lanes_inverse_kernel",
+                  "ms": 0.1825,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen35_moe_group_count_kernel",
+                  "ms": 0.166475,
+                  "calls": 40
+                },
+                {
+                  "name": "gguf_iq4_nl_embedding_bf16_out_kernel",
+                  "ms": 0.142868,
+                  "calls": 2
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel",
+                  "ms": 0.142507,
+                  "calls": 10
+                },
+                {
+                  "name": "qwen4_exp_linear_attn_conv_decode_indexed_f32_kernel",
+                  "ms": 0.118424,
+                  "calls": 30
+                },
+                {
+                  "name": "weighted_sum_out_kernel",
+                  "ms": 0.083759,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen35_moe_group_prefix_kernel",
+                  "ms": 0.077263,
+                  "calls": 40
+                },
+                {
+                  "name": "qsa_score_f32_kernel",
+                  "ms": 0.072696,
+                  "calls": 10
+                },
+                {
+                  "name": "qwen35_linear_attn_conv_prefill_state_kernel",
+                  "ms": 0.067526,
+                  "calls": 30
+                },
+                {
+                  "name": "qsa_scatter_index_key_device_position_f32_kernel",
+                  "ms": 0.019315,
+                  "calls": 10
+                },
+                {
+                  "name": "silu_mul_separate_out_kernel",
+                  "ms": 0.019276,
+                  "calls": 16
+                },
+                {
+                  "name": "argmax_rows_stage1_i32_kernel",
+                  "ms": 0.013105,
+                  "calls": 1
+                },
+                {
+                  "name": "argmax_stage1_kernel",
+                  "ms": 0.012383,
+                  "calls": 1
+                },
+                {
+                  "name": "qsa_gate_context_f32_kernel",
+                  "ms": 0.011101,
+                  "calls": 10
+                },
+                {
+                  "name": "ple_dilated_depthwise_conv_decode_indexed_f32_kernel",
+                  "ms": 0.005811,
+                  "calls": 1
+                },
+                {
+                  "name": "argmax_stage2_kernel",
+                  "ms": 0.001803,
+                  "calls": 1
+                },
+                {
+                  "name": "argmax_rows_stage2_i32_kernel",
+                  "ms": 0.001482,
+                  "calls": 1
+                }
+              ],
+              "largest_symbols": [
+                {
+                  "name": "(anonymous namespace)::q8_0_prefill_block_stage4_shared_scale_kernel(float const*, unsigned char const*, float*, int)",
+                  "ms": 1690.529929,
+                  "calls": 70
+                },
+                {
+                  "name": "void (anonymous namespace)::q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32_kernel<true, true, 4, true, 256, true>(float const*, unsigned char const*, float const*, float*, float*, int, int, int, int)",
+                  "ms": 883.199064,
+                  "calls": 80
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen4_exp_gdn_prefill_f32_kernel<true, true, true, true>(float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, std::conditional<true, int, long>::type, std::conditional<true, int, long>::type, std::conditional<true, int, long>::type, std::conditional<true, int, long>::type, std::conditional<true, int, long>::type)",
+                  "ms": 656.280813,
+                  "calls": 30
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_selected_grouped_k512_reuse_kernel<6, 4, false, 8, true, true, false>(unsigned short const*, long const*, long const*, unsigned char const*, unsigned short*, int, int)",
+                  "ms": 602.78634,
+                  "calls": 24
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q4_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, 3, 16, false, true>(unsigned short const*, (anonymous namespace)::KTokenActivation const*, long const*, long const*, long const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int*, int*, std::conditional<false, int, long>::type, float, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type, std::conditional<false, int, long>::type)",
+                  "ms": 581.099568,
+                  "calls": 24
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q5_k_selected_dual_wmma_iu8_risk_prefill_kernel<unsigned short, true>(unsigned short const*, (anonymous namespace)::KTokenActivation const*, long const*, long const*, long const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int*, int*, long, float, long, long, long, long, long, long, long)",
+                  "ms": 476.683995,
+                  "calls": 16
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 0, 0, 1, false>(float const*, unsigned char const*, float*, int, int, int)",
+                  "ms": 472.392608,
+                  "calls": 180
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 4096, 2048, 2, false>(float const*, unsigned char const*, float*, int, int, int)",
+                  "ms": 457.093265,
+                  "calls": 40
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_selected_grouped_k512_reuse_kernel<5, 8, false, 4, true, false, true>(unsigned short const*, long const*, long const*, unsigned char const*, unsigned short*, int, int)",
+                  "ms": 451.108034,
+                  "calls": 16
+                },
+                {
+                  "name": "void (anonymous namespace)::qsa_sparse_attention_h256_wave_rows_f32_kernel<true, 4>(float const*, unsigned short const*, unsigned short const*, long const*, int const*, int const*, float*, long, long, long, long, long, long, float)",
+                  "ms": 311.501021,
+                  "calls": 10
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_paged_full_attn_decode_context_tensor_batch_kernel<true, 2, false, int, 4>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, long, long, long, long, long, long, long, float)",
+                  "ms": 309.572238,
+                  "calls": 10
+                },
+                {
+                  "name": "(anonymous namespace)::dense_gemv_bf16w_k2048_rowtile8_col2_kernel(float const*, unsigned short const*, float*, int, int)",
+                  "ms": 289.10399,
+                  "calls": 22
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_router_logits_f32_token_tile_dense_exact_kernel<4>(float const*, float const*, float*, long, long, long)",
+                  "ms": 164.528221,
+                  "calls": 40
+                },
+                {
+                  "name": "void (anonymous namespace)::dense_gemv_out_kernel<float, float, false>(float const*, float const*, float const*, float*, long, long, long)",
+                  "ms": 125.448016,
+                  "calls": 320
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_prefill_out_coltile_rowbatch_pipelined_kernel<float, float, 8, 8, 8, true, true, int, true, 512, 2048, 1, false>(float const*, unsigned char const*, float*, int, int, int)",
+                  "ms": 122.969073,
+                  "calls": 40
+                },
+                {
+                  "name": "(anonymous namespace)::grouped_rmsnorm_bf16_f32_kernel(unsigned short const*, float const*, float*, long, long, float)",
+                  "ms": 85.016577,
+                  "calls": 164
+                },
+                {
+                  "name": "(anonymous namespace)::gguf_q5_k_sparse_exact_repair_wave32_kernel(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int const*, int const*, int, int)",
+                  "ms": 69.044923,
+                  "calls": 16
+                },
+                {
+                  "name": "(anonymous namespace)::gguf_q4_k_sparse_exact_repair_wave32_kernel(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, int const*, int const*, int, int)",
+                  "ms": 50.818279,
+                  "calls": 24
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_moe_group_scatter_gather_kernel(unsigned short const*, long const*, float const*, long const*, int*, long*, long*, float*, unsigned short*, long, long, long, long)",
+                  "ms": 37.681995,
+                  "calls": 40
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_linear_attn_conv_prefill_exact_kernel(float const*, float const*, float const*, float*, long, long)",
+                  "ms": 36.204939,
+                  "calls": 30
+                },
+                {
+                  "name": "(anonymous namespace)::gr_write_bf16_f32_kernel(unsigned short const*, float const*, float const*, unsigned short*, long, long)",
+                  "ms": 34.083679,
+                  "calls": 80
+                },
+                {
+                  "name": "(anonymous namespace)::gr_write_bf16_bf16_kernel(unsigned short const*, unsigned short const*, float const*, unsigned short*, long, long)",
+                  "ms": 32.230125,
+                  "calls": 80
+                },
+                {
+                  "name": "(anonymous namespace)::weighted_lanes_sum_out_bf16_vec8_kernel(unsigned short const*, float const*, long const*, unsigned short*, long, long, long)",
+                  "ms": 26.890666,
+                  "calls": 40
+                },
+                {
+                  "name": "qwen35_router_select_cast_bf16_kernel(float const*, long*, float*, float const*, unsigned short*, long, long, long, long)",
+                  "ms": 17.898984,
+                  "calls": 80
+                }
+              ],
+              "copies": [
+                {
+                  "name": "MEMORY_COPY_HOST_TO_DEVICE",
+                  "ms": 0.967897,
+                  "calls": 12
+                }
+              ]
+            },
+            "decode": {
+              "wall_ms": 3068.215615,
+              "kernel_union_ms": 2523.704996,
+              "copy_union_ms": 0.0,
+              "kernel_or_copy_ms": 2523.704996,
+              "unattributed_ms": 544.510619,
+              "kernel_sum_ms": 2523.704998,
+              "kernel_dispatches": 150779,
+              "copy_ops": 0,
+              "token_counts": {
+                "dispatches_per_public_transition": [
+                  {
+                    "count": 28,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 1170,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 1174,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 1182,
+                    "transitions": 2
+                  },
+                  {
+                    "count": 1183,
+                    "transitions": 2
+                  },
+                  {
+                    "count": 1184,
+                    "transitions": 82
+                  },
+                  {
+                    "count": 1185,
+                    "transitions": 2
+                  },
+                  {
+                    "count": 1186,
+                    "transitions": 3
+                  },
+                  {
+                    "count": 1188,
+                    "transitions": 2
+                  },
+                  {
+                    "count": 1194,
+                    "transitions": 29
+                  },
+                  {
+                    "count": 1201,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 1210,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 1248,
+                    "transitions": 1
+                  }
+                ],
+                "dispatches_crossing_intermediate_token_events": 2
+              },
+              "kernel_families": [
+                {
+                  "name": "gguf_q8_0_pack8_fixed_dpp_decode_kernel",
+                  "ms": 954.664511,
+                  "calls": 31750
+                },
+                {
+                  "name": "q6_k_vocab_pack8_k2048_pair_dpp_kernel",
+                  "ms": 231.911475,
+                  "calls": 127
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel",
+                  "ms": 166.396277,
+                  "calls": 1270
+                },
+                {
+                  "name": "down_k512_block_t32_decode_kernel",
+                  "ms": 158.407776,
+                  "calls": 5080
+                },
+                {
+                  "name": "q4_k_selected_dual_silu_logical128_k2048_t32_kernel",
+                  "ms": 144.511176,
+                  "calls": 3048
+                },
+                {
+                  "name": "qwen4_exp_gr_down_k256_col2_dpp_decode_kernel",
+                  "ms": 139.044642,
+                  "calls": 10287
+                },
+                {
+                  "name": "qwen4_exp_gr_up_mean_k256_dpp_decode_kernel",
+                  "ms": 135.339326,
+                  "calls": 10287
+                },
+                {
+                  "name": "q5_gate_k2048_block_t32_decode_kernel",
+                  "ms": 113.155577,
+                  "calls": 4064
+                },
+                {
+                  "name": "dense_gemv_out_kernel",
+                  "ms": 85.53455,
+                  "calls": 17780
+                },
+                {
+                  "name": "qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel",
+                  "ms": 72.700351,
+                  "calls": 3810
+                },
+                {
+                  "name": "grouped_rmsnorm_bf16_f32_kernel",
+                  "ms": 52.381306,
+                  "calls": 10414
+                },
+                {
+                  "name": "dense_gemv_f32_bf16w_f32_out_kernel",
+                  "ms": 43.913575,
+                  "calls": 2794
+                },
+                {
+                  "name": "qsa_topk_expand_f32_i64_kernel",
+                  "ms": 37.47316,
+                  "calls": 1270
+                },
+                {
+                  "name": "qwen35_router_select_cast_bf16_kernel",
+                  "ms": 31.474721,
+                  "calls": 5080
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel",
+                  "ms": 29.812701,
+                  "calls": 1270
+                },
+                {
+                  "name": "gr_write_bf16_f32_kernel",
+                  "ms": 18.573603,
+                  "calls": 5080
+                },
+                {
+                  "name": "qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel",
+                  "ms": 17.955281,
+                  "calls": 1270
+                },
+                {
+                  "name": "gr_write_bf16_bf16_kernel",
+                  "ms": 15.332727,
+                  "calls": 5080
+                },
+                {
+                  "name": "qwen4_exp_linear_attn_conv_decode_indexed_f32_kernel",
+                  "ms": 14.769225,
+                  "calls": 3810
+                },
+                {
+                  "name": "qsa_score_f32_kernel",
+                  "ms": 13.293453,
+                  "calls": 1270
+                },
+                {
+                  "name": "weighted_sum_out_kernel",
+                  "ms": 10.887388,
+                  "calls": 5080
+                },
+                {
+                  "name": "shared_gate_combine_f32_shared_out_bf16_kernel",
+                  "ms": 6.86674,
+                  "calls": 5080
+                },
+                {
+                  "name": "silu_mul_f32_kernel",
+                  "ms": 5.549474,
+                  "calls": 5080
+                },
+                {
+                  "name": "qsa_split_norm_rope_rows_f32_kernel",
+                  "ms": 3.582355,
+                  "calls": 1270
+                },
+                {
+                  "name": "qsa_norm_rope_rows_f32_kernel",
+                  "ms": 2.914798,
+                  "calls": 1270
+                },
+                {
+                  "name": "silu_mul_separate_out_kernel",
+                  "ms": 2.474575,
+                  "calls": 2032
+                },
+                {
+                  "name": "qsa_scatter_index_key_device_position_f32_kernel",
+                  "ms": 2.413633,
+                  "calls": 1270
+                },
+                {
+                  "name": "qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel",
+                  "ms": 2.202296,
+                  "calls": 1270
+                },
+                {
+                  "name": "argmax_rows_stage1_i32_kernel",
+                  "ms": 1.518769,
+                  "calls": 127
+                },
+                {
+                  "name": "qsa_gate_context_f32_kernel",
+                  "ms": 1.481989,
+                  "calls": 1270
+                },
+                {
+                  "name": "grouped_rmsnorm_f32_kernel",
+                  "ms": 1.438772,
+                  "calls": 254
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 1.324471,
+                  "calls": 508
+                },
+                {
+                  "name": "qsa_pool_norm_rope_f32_kernel",
+                  "ms": 1.268816,
+                  "calls": 320
+                },
+                {
+                  "name": "ple_dilated_depthwise_conv_decode_indexed_f32_kernel",
+                  "ms": 0.724604,
+                  "calls": 127
+                },
+                {
+                  "name": "__amd_rocclr_fillBufferUnAligned",
+                  "ms": 0.655709,
+                  "calls": 91
+                },
+                {
+                  "name": "gguf_iq4_nl_embedding_bf16_out_kernel",
+                  "ms": 0.356742,
+                  "calls": 127
+                },
+                {
+                  "name": "ple_signed_sqrt_gate_f32_kernel",
+                  "ms": 0.337114,
+                  "calls": 127
+                },
+                {
+                  "name": "ple_repeat_gated_value_f32_kernel",
+                  "ms": 0.33354,
+                  "calls": 127
+                },
+                {
+                  "name": "repeat_bf16_branches_kernel",
+                  "ms": 0.24987,
+                  "calls": 127
+                },
+                {
+                  "name": "argmax_rows_stage2_i32_kernel",
+                  "ms": 0.200097,
+                  "calls": 127
+                },
+                {
+                  "name": "ple_add_delta_bf16_f32_kernel",
+                  "ms": 0.15172,
+                  "calls": 127
+                },
+                {
+                  "name": "scaled_silu_f32_kernel",
+                  "ms": 0.126113,
+                  "calls": 127
+                }
+              ],
+              "largest_symbols": [
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_pack8_fixed_dpp_decode_kernel<2048, 128, true, true>(float const*, unsigned char const*, float*)",
+                  "ms": 611.4449,
+                  "calls": 8890
+                },
+                {
+                  "name": "(anonymous namespace)::q6_k_vocab_pack8_k2048_pair_dpp_kernel(float const*, unsigned char const*, float*)",
+                  "ms": 231.911475,
+                  "calls": 127
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_pack8_fixed_dpp_decode_kernel<4096, 128, false, false>(float const*, unsigned char const*, float*)",
+                  "ms": 219.576394,
+                  "calls": 5080
+                },
+                {
+                  "name": "void (anonymous namespace)::qsa_sparse_attention_paged_bf16_ordered_c1_values_tile128_f32_kernel<false>(unsigned short const*, long const*, int const*, float const*, float const*, float*, std::conditional<false, long, int>::type const*, int, int)",
+                  "ms": 166.396277,
+                  "calls": 1270
+                },
+                {
+                  "name": "(anonymous namespace)::q4_k_selected_dual_silu_logical128_k2048_t32_kernel(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*)",
+                  "ms": 144.511176,
+                  "calls": 3048
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_gr_down_k256_col2_dpp_decode_kernel(float const*, unsigned char const*, float const*, float*, float*)",
+                  "ms": 139.044642,
+                  "calls": 10287
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_gr_up_mean_k256_dpp_decode_kernel(float const*, unsigned char const*, float const*, float*)",
+                  "ms": 135.339326,
+                  "calls": 10287
+                },
+                {
+                  "name": "(anonymous namespace)::q5_gate_k2048_block_t32_decode_kernel(unsigned short const*, long const*, unsigned char const*, unsigned short*)",
+                  "ms": 113.155577,
+                  "calls": 4064
+                },
+                {
+                  "name": "void (anonymous namespace)::down_k512_block_t32_decode_kernel<6, 1>(unsigned short const*, long const*, unsigned char const*, unsigned short*)",
+                  "ms": 101.675291,
+                  "calls": 3048
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_pack8_fixed_dpp_decode_kernel<2048, 256, true, true>(float const*, unsigned char const*, float*)",
+                  "ms": 88.611725,
+                  "calls": 12700
+                },
+                {
+                  "name": "void (anonymous namespace)::dense_gemv_out_kernel<float, float, false>(float const*, float const*, float const*, float*, long, long, long)",
+                  "ms": 85.53455,
+                  "calls": 17780
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_gdn_decode_rowsplit_indexed_f32_kernel(float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, long const*, long, long, long, long, long, int, int)",
+                  "ms": 72.700351,
+                  "calls": 3810
+                },
+                {
+                  "name": "void (anonymous namespace)::down_k512_block_t32_decode_kernel<5, 2>(unsigned short const*, long const*, unsigned char const*, unsigned short*)",
+                  "ms": 56.732485,
+                  "calls": 2032
+                },
+                {
+                  "name": "(anonymous namespace)::grouped_rmsnorm_bf16_f32_kernel(unsigned short const*, float const*, float*, long, long, float)",
+                  "ms": 52.381306,
+                  "calls": 10414
+                },
+                {
+                  "name": "(anonymous namespace)::dense_gemv_f32_bf16w_f32_out_kernel(float const*, unsigned short const*, float*, long, long, long)",
+                  "ms": 43.913575,
+                  "calls": 2794
+                },
+                {
+                  "name": "(anonymous namespace)::qsa_topk_expand_f32_i64_kernel(float const*, long const*, long*, int*, long, long, long, long, long, long, long)",
+                  "ms": 37.47316,
+                  "calls": 1270
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_pack8_fixed_dpp_decode_kernel<512, 128, true, false>(float const*, unsigned char const*, float*)",
+                  "ms": 35.031492,
+                  "calls": 5080
+                },
+                {
+                  "name": "qwen35_router_select_cast_bf16_kernel(float const*, long*, float*, float const*, unsigned short*, long, long, long, long)",
+                  "ms": 31.474721,
+                  "calls": 5080
+                },
+                {
+                  "name": "void (anonymous namespace)::qsa_sparse_attention_paged_bf16_ordered_scores_v2_f32_kernel<true, false>(float const*, unsigned short const*, long const*, int const*, float*, long, long, long, long, long, long, float, std::conditional<false, long, int>::type const*)",
+                  "ms": 29.812701,
+                  "calls": 1270
+                },
+                {
+                  "name": "(anonymous namespace)::gr_write_bf16_f32_kernel(unsigned short const*, float const*, float const*, unsigned short*, long, long)",
+                  "ms": 18.573603,
+                  "calls": 5080
+                },
+                {
+                  "name": "void (anonymous namespace)::qsa_sparse_attention_paged_bf16_ordered_coefficients_v2_f32_kernel<true, false>(float*, float*, long, std::conditional<false, long, int>::type const*)",
+                  "ms": 17.955281,
+                  "calls": 1270
+                },
+                {
+                  "name": "(anonymous namespace)::gr_write_bf16_bf16_kernel(unsigned short const*, unsigned short const*, float const*, unsigned short*, long, long)",
+                  "ms": 15.332727,
+                  "calls": 5080
+                },
+                {
+                  "name": "(anonymous namespace)::qwen4_exp_linear_attn_conv_decode_indexed_f32_kernel(float const*, float*, float const*, float*, long const*, long, long, long, long)",
+                  "ms": 14.769225,
+                  "calls": 3810
+                },
+                {
+                  "name": "(anonymous namespace)::qsa_score_f32_kernel(float const*, float const*, float*, long, long, long)",
+                  "ms": 13.293453,
+                  "calls": 1270
+                }
+              ],
+              "copies": []
+            }
+          }
+        }
+      ],
+      "raw_files": [
+        {
+          "name": "unprofiled.json",
+          "bytes": 23095,
+          "sha256": "f6522416fc77bd3cf600ae49409c2da67047516a48f4297a8bf5bdb92dab5742"
+        },
+        {
+          "name": "profiled.json",
+          "bytes": 23094,
+          "sha256": "580d04989d50fb7c596ebdd3f01ced2aa7c699e397a93a20a9e432368e0716f3"
+        },
+        {
+          "name": "3834018_kernel_trace.csv",
+          "bytes": 163187441,
+          "sha256": "cf75ceab5d9dfc458857693523195d3cfb00e448382c17aef2a32a4ac25497fa"
+        },
+        {
+          "name": "3834018_memory_copy_trace.csv",
+          "bytes": 166201,
+          "sha256": "53bff3a1199d65716d5e6dcc56b2c1a05dad89eadda331e648530955a2cf1df0"
+        }
+      ]
+    },
+    "qwen36": {
+      "model": "qwen36",
+      "model_identity": {
+        "algorithm": "sha256-sampled-v1",
+        "value": "936659d614707776d8e6ca1fb8595991159e78361bff2e3a3616aa91564c89fb",
+        "size_bytes": 22663387424,
+        "sampled_bytes": 3145728,
+        "sample_offsets": [
+          0,
+          11331169424,
+          22662338848
+        ]
+      },
+      "source": {
+        "path": "/home/lhl/hipEngine-qwen4-35b-a3b",
+        "head": "7f4c80609add44f04a89e19234fa375d6796a9ca",
+        "tracked_clean": true
+      },
+      "host": {
+        "hostname": "gfx1151",
+        "machine_id": "55ea6c509d0b49eea8de7094a1023668",
+        "kernel": "7.3.1-1-cachyos",
+        "tuned_active": "It seems that tuned daemon is not running, preset profile is not activated.\nPreset profile: accelerator-performance",
+        "cpu_governors": {
+          "powersave": 32
+        },
+        "gpu_clock_policies": {
+          "/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"
+        },
+        "rocm_platform": "10.0.0",
+        "hipcc_version": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/envs/therock10-staging-20260828/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin"
+      },
+      "fixture_sha256": "1a92254c794e4659e5376050eea0c01df0c9e611da923bd0cbd044c4452726b8",
+      "profile": "production",
+      "manifest": "aed0d9c5312fb9384884c173794df5ddf508b64485d351749b5488b4eae7aa4b",
+      "rows": [
+        {
+          "case": "code-p4096",
+          "prompt_tokens": 4096,
+          "prompt_sha256": "72a815ea3e4758bfc8f026ca51dec5c64e5aa7f3b7947a0c6cd0dd8f2ad83c75",
+          "output_tokens": 129,
+          "output_sha256": "095497d851120eccf912a61197f20e3c31dd2f9f20fcd24d0b3fd2e351422579",
+          "execution_path": "gguf_packed_ar_server_decode",
+          "unprofiled_first_token_ms": 4478.193383,
+          "unprofiled_stream_decode_ms": 2330.533587,
+          "profiled": {
+            "prefill": {
+              "wall_ms": 4592.543869,
+              "kernel_union_ms": 4417.700115,
+              "copy_union_ms": 0.0,
+              "kernel_or_copy_ms": 4417.700115,
+              "unattributed_ms": 174.843754,
+              "kernel_sum_ms": 4417.700115,
+              "kernel_dispatches": 23064,
+              "copy_ops": 0,
+              "token_counts": null,
+              "kernel_families": [
+                {
+                  "name": "gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_kernel",
+                  "ms": 1283.116275,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel",
+                  "ms": 1017.356462,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_q8_0_t16_prefill_wmma_nwave_kernel",
+                  "ms": 704.56389,
+                  "calls": 2400
+                },
+                {
+                  "name": "qwen35_gdn_prefill_recurrent_decode_order_exact_segments_lds32_direct_nonvolatile_kernel",
+                  "ms": 471.430701,
+                  "calls": 480
+                },
+                {
+                  "name": "gguf_q8_0_t16_prefill_wmma_kernel",
+                  "ms": 328.362304,
+                  "calls": 1600
+                },
+                {
+                  "name": "attn_fwd",
+                  "ms": 181.405603,
+                  "calls": 160
+                },
+                {
+                  "name": "qwen35_router_logits_token_tile_kernel",
+                  "ms": 139.972762,
+                  "calls": 1280
+                },
+                {
+                  "name": "dense_gemv_bf16_f32w_bf16_out_kernel",
+                  "ms": 56.302919,
+                  "calls": 960
+                },
+                {
+                  "name": "qwen35_linear_attn_conv_prefill_tile32x128_kernel",
+                  "ms": 26.078696,
+                  "calls": 480
+                },
+                {
+                  "name": "qwen35_gdn_prefill_rmsnorm_gate_bf16_kernel",
+                  "ms": 23.550932,
+                  "calls": 480
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 22.771991,
+                  "calls": 2067
+                },
+                {
+                  "name": "qwen35_moe_group_scatter_gather_kernel",
+                  "ms": 20.598451,
+                  "calls": 640
+                },
+                {
+                  "name": "weighted_lanes_sum_out_bf16_vec8_kernel",
+                  "ms": 20.122685,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_linear_attn_prefill_prepare_compact_scales_kernel",
+                  "ms": 18.122665,
+                  "calls": 480
+                },
+                {
+                  "name": "bf16_to_f32_kernel",
+                  "ms": 14.633185,
+                  "calls": 640
+                },
+                {
+                  "name": "silu_mul_dual_out_kernel",
+                  "ms": 14.622723,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_add_rmsnorm_bf16_f32_weight_kernel",
+                  "ms": 13.966177,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_copy_paged_kv_bf16_to_head_major_kernel",
+                  "ms": 12.160618,
+                  "calls": 160
+                },
+                {
+                  "name": "gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel",
+                  "ms": 7.544671,
+                  "calls": 160
+                },
+                {
+                  "name": "shared_gate_combine_residual_batch_out_kernel",
+                  "ms": 6.506573,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_rmsnorm_bf16_f32_weight_kernel",
+                  "ms": 6.465847,
+                  "calls": 641
+                },
+                {
+                  "name": "qwen35_router_select_kernel",
+                  "ms": 5.209275,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_split_qgate_bf16_kernel",
+                  "ms": 4.948164,
+                  "calls": 160
+                },
+                {
+                  "name": "qwen35_full_attn_gate_mul_bf16_to_bf16_kernel",
+                  "ms": 3.015419,
+                  "calls": 160
+                },
+                {
+                  "name": "silu_mul_separate_out_kernel",
+                  "ms": 1.90282,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_moe_wmma_tile_map_kernel",
+                  "ms": 1.882731,
+                  "calls": 640
+                },
+                {
+                  "name": "q6_k_t16_gemv_kernel",
+                  "ms": 1.86498,
+                  "calls": 1
+                },
+                {
+                  "name": "f32_to_bf16_kernel",
+                  "ms": 1.858854,
+                  "calls": 160
+                },
+                {
+                  "name": "__amd_rocclr_fillBufferUnAligned",
+                  "ms": 1.596305,
+                  "calls": 1440
+                },
+                {
+                  "name": "qwen35_moe_group_prefix_kernel",
+                  "ms": 1.321602,
+                  "calls": 640
+                },
+                {
+                  "name": "weighted_lanes_inverse_kernel",
+                  "ms": 1.093381,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel",
+                  "ms": 1.029975,
+                  "calls": 160
+                },
+                {
+                  "name": "qwen35_moe_group_count_kernel",
+                  "ms": 0.832733,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_linear_attn_conv_prefill_state_kernel",
+                  "ms": 0.759265,
+                  "calls": 480
+                },
+                {
+                  "name": "gguf_q8_0_embedding_bf16_out_kernel",
+                  "ms": 0.504586,
+                  "calls": 16
+                },
+                {
+                  "name": "prepare_prefill_chunk_metadata_kernel",
+                  "ms": 0.189875,
+                  "calls": 160
+                },
+                {
+                  "name": "set_decode_position_i64_kernel",
+                  "ms": 0.01783,
+                  "calls": 16
+                },
+                {
+                  "name": "argmax_rows_stage1_i32_kernel",
+                  "ms": 0.012182,
+                  "calls": 1
+                },
+                {
+                  "name": "argmax_rows_stage2_i32_kernel",
+                  "ms": 0.002204,
+                  "calls": 1
+                },
+                {
+                  "name": "set_i64_scalar_kernel",
+                  "ms": 0.001804,
+                  "calls": 1
+                }
+              ],
+              "largest_symbols": [
+                {
+                  "name": "void (anonymous namespace)::gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_kernel<unsigned short, false, 2>(unsigned short const*, long const*, long const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, long, long, long, long, long, long)",
+                  "ms": 1283.116275,
+                  "calls": 640
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel<unsigned short, 5, true, 4>(unsigned short const*, long const*, long const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 945.460551,
+                  "calls": 592
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_t16_prefill_wmma_nwave_kernel<32, 4, false>(unsigned short const*, unsigned char const*, unsigned short*, int, int, int, unsigned short const*)",
+                  "ms": 704.56389,
+                  "calls": 2400
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_gdn_prefill_recurrent_decode_order_exact_segments_lds32_direct_nonvolatile_kernel(float const*, float const*, float const*, float const*, float const*, float*, float*, int const*, long const*, long, long, long, long)",
+                  "ms": 471.430701,
+                  "calls": 480
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_t16_prefill_wmma_kernel<unsigned short, unsigned short, 16, 32>(unsigned short const*, unsigned char const*, unsigned short*, int, int, int)",
+                  "ms": 328.362304,
+                  "calls": 1600
+                },
+                {
+                  "name": "attn_fwd",
+                  "ms": 181.405603,
+                  "calls": 160
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_router_logits_token_tile_kernel<unsigned short, float, 4>(unsigned short const*, float const*, float*, long, long, long)",
+                  "ms": 139.972762,
+                  "calls": 1280
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel<unsigned short, 6, false, 4>(unsigned short const*, long const*, long const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 71.895911,
+                  "calls": 48
+                },
+                {
+                  "name": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+                  "ms": 56.302919,
+                  "calls": 960
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_linear_attn_conv_prefill_tile32x128_kernel(float const*, float const*, float const*, float*, long, long)",
+                  "ms": 26.078696,
+                  "calls": 480
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_gdn_prefill_rmsnorm_gate_bf16_kernel(float const*, unsigned short const*, float const*, unsigned short*, float, long, long, long)",
+                  "ms": 23.550932,
+                  "calls": 480
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 22.771991,
+                  "calls": 2067
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_moe_group_scatter_gather_kernel(unsigned short const*, long const*, float const*, long const*, int*, long*, long*, float*, unsigned short*, long, long, long, long)",
+                  "ms": 20.598451,
+                  "calls": 640
+                },
+                {
+                  "name": "(anonymous namespace)::weighted_lanes_sum_out_bf16_vec8_kernel(unsigned short const*, float const*, long const*, unsigned short*, long, long, long)",
+                  "ms": 20.122685,
+                  "calls": 640
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_linear_attn_prefill_prepare_compact_scales_kernel<unsigned short>(float const*, unsigned short const*, unsigned short const*, float const*, float const*, float*, float*, float*, float*, long, long, long, long, long)",
+                  "ms": 18.122665,
+                  "calls": 480
+                },
+                {
+                  "name": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+                  "ms": 14.633185,
+                  "calls": 640
+                },
+                {
+                  "name": "void (anonymous namespace)::silu_mul_dual_out_kernel<unsigned short>(unsigned short const*, unsigned short*, long, long)",
+                  "ms": 14.622723,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_add_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float, long)",
+                  "ms": 13.966177,
+                  "calls": 640
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_copy_paged_kv_bf16_to_head_major_kernel<true>(unsigned short const*, unsigned short const*, unsigned short*, unsigned short*, int const*, void const*, void const*, unsigned char const*, long, long, long, long, long, long, long, long, int, int, int)",
+                  "ms": 12.160618,
+                  "calls": 160
+                },
+                {
+                  "name": "void gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel<false>(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long, long, long, long)",
+                  "ms": 7.544671,
+                  "calls": 160
+                },
+                {
+                  "name": "void (anonymous namespace)::shared_gate_combine_residual_batch_out_kernel<unsigned short>(unsigned short const*, unsigned short const*, float const*, unsigned short const*, unsigned short*, long, long, long)",
+                  "ms": 6.506573,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+                  "ms": 6.465847,
+                  "calls": 641
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_router_select_kernel(float const*, long*, float*, long, long, long)",
+                  "ms": 5.209275,
+                  "calls": 640
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+                  "ms": 4.948164,
+                  "calls": 160
+                }
+              ],
+              "copies": []
+            },
+            "decode": {
+              "wall_ms": 2425.302672,
+              "kernel_union_ms": 2111.703434,
+              "copy_union_ms": 0.0,
+              "kernel_or_copy_ms": 2111.703434,
+              "unattributed_ms": 313.599238,
+              "kernel_sum_ms": 2111.703434,
+              "kernel_dispatches": 80320,
+              "copy_ops": 0,
+              "token_counts": {
+                "dispatches_per_public_transition": [
+                  {
+                    "count": 627,
+                    "transitions": 126
+                  },
+                  {
+                    "count": 629,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 689,
+                    "transitions": 1
+                  }
+                ],
+                "dispatches_crossing_intermediate_token_events": 0
+              },
+              "kernel_families": [
+                {
+                  "name": "q8_0_t16_dual_split_gemv_kernel",
+                  "ms": 603.814373,
+                  "calls": 8960
+                },
+                {
+                  "name": "q8_0_t16_gemv_kernel",
+                  "ms": 297.704929,
+                  "calls": 10240
+                },
+                {
+                  "name": "q4_k_t16_selected_dual_silu_tile8_gemv_kernel",
+                  "ms": 265.353212,
+                  "calls": 5120
+                },
+                {
+                  "name": "q6_k_t16_gemv_kernel",
+                  "ms": 233.951085,
+                  "calls": 128
+                },
+                {
+                  "name": "q5_k_qmicro_t16_selected_gemv_kernel",
+                  "ms": 168.93626,
+                  "calls": 4736
+                },
+                {
+                  "name": "q8_0_t16_triple_split_gemv_kernel",
+                  "ms": 139.092465,
+                  "calls": 1280
+                },
+                {
+                  "name": "qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_kernel",
+                  "ms": 101.577682,
+                  "calls": 1280
+                },
+                {
+                  "name": "qwen35_router_topk_split_shared_coop_out_f32w_kernel",
+                  "ms": 82.7351,
+                  "calls": 5120
+                },
+                {
+                  "name": "qwen35_gdn_recurrent_rmsnorm_gate_lowp_kernel",
+                  "ms": 69.838277,
+                  "calls": 3840
+                },
+                {
+                  "name": "gguf_add_rmsnorm_bf16_f32_weight_kernel",
+                  "ms": 33.74902,
+                  "calls": 5120
+                },
+                {
+                  "name": "gguf_rmsnorm_bf16_f32_weight_kernel",
+                  "ms": 25.133279,
+                  "calls": 5248
+                },
+                {
+                  "name": "dense_gemv_bf16_f32w_bf16_out_kernel",
+                  "ms": 21.984731,
+                  "calls": 7680
+                },
+                {
+                  "name": "qk_t16_selected_direct_gemv_kernel",
+                  "ms": 15.629527,
+                  "calls": 384
+                },
+                {
+                  "name": "weighted_sum_shared_gate_combine_residual_out_kernel",
+                  "ms": 13.201926,
+                  "calls": 5120
+                },
+                {
+                  "name": "qwen35_linear_attn_conv_decode_lowp_kernel",
+                  "ms": 12.694516,
+                  "calls": 3840
+                },
+                {
+                  "name": "qwen35_paged_full_attn_decode_split_k_reduce_gate_kernel",
+                  "ms": 6.475362,
+                  "calls": 1280
+                },
+                {
+                  "name": "silu_mul_dual_out_kernel",
+                  "ms": 6.450026,
+                  "calls": 5120
+                },
+                {
+                  "name": "qwen35_write_paged_kv_mixed_value_position_tensor_kernel",
+                  "ms": 3.612264,
+                  "calls": 1280
+                },
+                {
+                  "name": "gguf_head_rmsnorm_partial_rotary_position_f32_weight_kernel",
+                  "ms": 3.591041,
+                  "calls": 1280
+                },
+                {
+                  "name": "qwen35_split_qgate_bf16_kernel",
+                  "ms": 2.102773,
+                  "calls": 1280
+                },
+                {
+                  "name": "argmax_stage1_kernel",
+                  "ms": 1.451727,
+                  "calls": 128
+                },
+                {
+                  "name": "bf16_to_f32_kernel",
+                  "ms": 1.308857,
+                  "calls": 1280
+                },
+                {
+                  "name": "gguf_q8_0_embedding_bf16_out_kernel",
+                  "ms": 0.365283,
+                  "calls": 128
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 0.305254,
+                  "calls": 129
+                },
+                {
+                  "name": "argmax_stage2_kernel",
+                  "ms": 0.246314,
+                  "calls": 128
+                },
+                {
+                  "name": "__amd_rocclr_fillBufferUnAligned",
+                  "ms": 0.206547,
+                  "calls": 60
+                },
+                {
+                  "name": "advance_decode_position_i64_kernel",
+                  "ms": 0.182347,
+                  "calls": 128
+                },
+                {
+                  "name": "set_decode_position_i64_kernel",
+                  "ms": 0.007534,
+                  "calls": 2
+                },
+                {
+                  "name": "set_i64_scalar_kernel",
+                  "ms": 0.001723,
+                  "calls": 1
+                }
+              ],
+              "largest_symbols": [
+                {
+                  "name": "void (anonymous namespace)::q8_0_t16_dual_split_gemv_kernel<unsigned short, unsigned short, true>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned short*, unsigned short*, long, long, long, long)",
+                  "ms": 603.814373,
+                  "calls": 8960
+                },
+                {
+                  "name": "void (anonymous namespace)::q4_k_t16_selected_dual_silu_tile8_gemv_kernel<unsigned short>(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 265.353212,
+                  "calls": 5120
+                },
+                {
+                  "name": "void (anonymous namespace)::q6_k_t16_gemv_kernel<unsigned short, float>(unsigned short const*, unsigned char const*, float*, long, long, long)",
+                  "ms": 233.951085,
+                  "calls": 128
+                },
+                {
+                  "name": "void (anonymous namespace)::q8_0_t16_gemv_kernel<float, unsigned short>(float const*, unsigned char const*, unsigned short*, long, long, long)",
+                  "ms": 186.580908,
+                  "calls": 3840
+                },
+                {
+                  "name": "void (anonymous namespace)::q5_k_qmicro_t16_selected_gemv_kernel<unsigned short, 8>(unsigned short const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 168.93626,
+                  "calls": 4736
+                },
+                {
+                  "name": "void (anonymous namespace)::q8_0_t16_triple_split_gemv_kernel<unsigned short, unsigned short>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned char const*, unsigned short*, unsigned short*, unsigned short*, long, long, long, long, long)",
+                  "ms": 139.092465,
+                  "calls": 1280
+                },
+                {
+                  "name": "void (anonymous namespace)::q8_0_t16_gemv_kernel<unsigned short, unsigned short>(unsigned short const*, unsigned char const*, unsigned short*, long, long, long)",
+                  "ms": 111.124021,
+                  "calls": 6400
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_kernel<8l, 16l, 2l>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, float*, float*, long, long, float)",
+                  "ms": 101.577682,
+                  "calls": 1280
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_router_topk_split_shared_coop_out_f32w_kernel<unsigned short, true>(unsigned short const*, float const*, float const*, float*, long*, float*, int*, long, long, long)",
+                  "ms": 82.7351,
+                  "calls": 5120
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_gdn_recurrent_rmsnorm_gate_lowp_kernel<unsigned short, false, float>(float const*, unsigned short const*, unsigned short const*, unsigned short const*, float const*, float const*, float const*, float*, float*, unsigned short*, float, long, long, long, long)",
+                  "ms": 69.838277,
+                  "calls": 3840
+                },
+                {
+                  "name": "gguf_add_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float, long)",
+                  "ms": 33.74902,
+                  "calls": 5120
+                },
+                {
+                  "name": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+                  "ms": 25.133279,
+                  "calls": 5248
+                },
+                {
+                  "name": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+                  "ms": 21.984731,
+                  "calls": 7680
+                },
+                {
+                  "name": "void (anonymous namespace)::qk_t16_selected_direct_gemv_kernel<unsigned short, 6, false, false, false>(unsigned short const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 15.629527,
+                  "calls": 384
+                },
+                {
+                  "name": "void (anonymous namespace)::weighted_sum_shared_gate_combine_residual_out_kernel<unsigned short, float>(unsigned short const*, float const*, unsigned short const*, float const*, unsigned short const*, unsigned short*, long, long)",
+                  "ms": 13.201926,
+                  "calls": 5120
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_linear_attn_conv_decode_lowp_kernel<unsigned short>(unsigned short const*, float*, float const*, float*, long, long)",
+                  "ms": 12.694516,
+                  "calls": 3840
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_paged_full_attn_decode_split_k_reduce_gate_kernel<hip_bfloat16>(float const*, float const*, float const*, hip_bfloat16 const*, hip_bfloat16*, long, long, long, long)",
+                  "ms": 6.475362,
+                  "calls": 1280
+                },
+                {
+                  "name": "void (anonymous namespace)::silu_mul_dual_out_kernel<unsigned short>(unsigned short const*, unsigned short*, long, long)",
+                  "ms": 6.450026,
+                  "calls": 5120
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_write_paged_kv_mixed_value_position_tensor_kernel<unsigned short>(float const*, unsigned short const*, unsigned short*, unsigned short*, int const*, long const*, long, long, long, long)",
+                  "ms": 3.612264,
+                  "calls": 1280
+                },
+                {
+                  "name": "gguf_head_rmsnorm_partial_rotary_position_f32_weight_kernel(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long)",
+                  "ms": 3.591041,
+                  "calls": 1280
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+                  "ms": 2.102773,
+                  "calls": 1280
+                },
+                {
+                  "name": "(anonymous namespace)::argmax_stage1_kernel(float const*, float*, long*, long)",
+                  "ms": 1.451727,
+                  "calls": 128
+                },
+                {
+                  "name": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+                  "ms": 1.308857,
+                  "calls": 1280
+                },
+                {
+                  "name": "gguf_q8_0_embedding_bf16_out_kernel(long const*, unsigned char const*, unsigned short*, int, int, int)",
+                  "ms": 0.365283,
+                  "calls": 128
+                }
+              ],
+              "copies": []
+            }
+          }
+        },
+        {
+          "case": "general_en-p4096",
+          "prompt_tokens": 4096,
+          "prompt_sha256": "ef66cd9fc3e5b856c5a519f8a43f022d4747d76c03dc76329b86dab896df9c91",
+          "output_tokens": 129,
+          "output_sha256": "142e9e7fdacb166f18d1844bab0cf1992c8a873635ae17783a75bfaa84a00634",
+          "execution_path": "gguf_packed_ar_server_decode",
+          "unprofiled_first_token_ms": 4390.982184,
+          "unprofiled_stream_decode_ms": 2331.960562,
+          "profiled": {
+            "prefill": {
+              "wall_ms": 4509.235177,
+              "kernel_union_ms": 4327.826374,
+              "copy_union_ms": 0.0,
+              "kernel_or_copy_ms": 4327.826374,
+              "unattributed_ms": 181.408803,
+              "kernel_sum_ms": 4327.826374,
+              "kernel_dispatches": 23064,
+              "copy_ops": 0,
+              "token_counts": null,
+              "kernel_families": [
+                {
+                  "name": "gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_kernel",
+                  "ms": 1242.91147,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel",
+                  "ms": 966.79382,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_q8_0_t16_prefill_wmma_nwave_kernel",
+                  "ms": 705.48194,
+                  "calls": 2400
+                },
+                {
+                  "name": "qwen35_gdn_prefill_recurrent_decode_order_exact_segments_lds32_direct_nonvolatile_kernel",
+                  "ms": 471.728261,
+                  "calls": 480
+                },
+                {
+                  "name": "gguf_q8_0_t16_prefill_wmma_kernel",
+                  "ms": 328.538213,
+                  "calls": 1600
+                },
+                {
+                  "name": "attn_fwd",
+                  "ms": 181.363292,
+                  "calls": 160
+                },
+                {
+                  "name": "qwen35_router_logits_token_tile_kernel",
+                  "ms": 139.946779,
+                  "calls": 1280
+                },
+                {
+                  "name": "dense_gemv_bf16_f32w_bf16_out_kernel",
+                  "ms": 56.318418,
+                  "calls": 960
+                },
+                {
+                  "name": "qwen35_linear_attn_conv_prefill_tile32x128_kernel",
+                  "ms": 26.089828,
+                  "calls": 480
+                },
+                {
+                  "name": "qwen35_gdn_prefill_rmsnorm_gate_bf16_kernel",
+                  "ms": 23.516473,
+                  "calls": 480
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 22.739699,
+                  "calls": 2067
+                },
+                {
+                  "name": "qwen35_moe_group_scatter_gather_kernel",
+                  "ms": 20.592765,
+                  "calls": 640
+                },
+                {
+                  "name": "weighted_lanes_sum_out_bf16_vec8_kernel",
+                  "ms": 19.587113,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_linear_attn_prefill_prepare_compact_scales_kernel",
+                  "ms": 18.142833,
+                  "calls": 480
+                },
+                {
+                  "name": "bf16_to_f32_kernel",
+                  "ms": 14.651172,
+                  "calls": 640
+                },
+                {
+                  "name": "silu_mul_dual_out_kernel",
+                  "ms": 14.623866,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_add_rmsnorm_bf16_f32_weight_kernel",
+                  "ms": 13.972781,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_copy_paged_kv_bf16_to_head_major_kernel",
+                  "ms": 12.19913,
+                  "calls": 160
+                },
+                {
+                  "name": "gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel",
+                  "ms": 7.558786,
+                  "calls": 160
+                },
+                {
+                  "name": "shared_gate_combine_residual_batch_out_kernel",
+                  "ms": 6.50965,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_rmsnorm_bf16_f32_weight_kernel",
+                  "ms": 6.48077,
+                  "calls": 641
+                },
+                {
+                  "name": "qwen35_router_select_kernel",
+                  "ms": 5.209196,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_split_qgate_bf16_kernel",
+                  "ms": 4.947486,
+                  "calls": 160
+                },
+                {
+                  "name": "qwen35_full_attn_gate_mul_bf16_to_bf16_kernel",
+                  "ms": 3.019352,
+                  "calls": 160
+                },
+                {
+                  "name": "silu_mul_separate_out_kernel",
+                  "ms": 1.899656,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_moe_wmma_tile_map_kernel",
+                  "ms": 1.881973,
+                  "calls": 640
+                },
+                {
+                  "name": "f32_to_bf16_kernel",
+                  "ms": 1.85757,
+                  "calls": 160
+                },
+                {
+                  "name": "q6_k_t16_gemv_kernel",
+                  "ms": 1.854841,
+                  "calls": 1
+                },
+                {
+                  "name": "__amd_rocclr_fillBufferUnAligned",
+                  "ms": 1.595978,
+                  "calls": 1440
+                },
+                {
+                  "name": "qwen35_moe_group_prefix_kernel",
+                  "ms": 1.316886,
+                  "calls": 640
+                },
+                {
+                  "name": "weighted_lanes_inverse_kernel",
+                  "ms": 1.093169,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_write_paged_kv_mixed_value_prompt_position_tensor_kernel",
+                  "ms": 1.029415,
+                  "calls": 160
+                },
+                {
+                  "name": "qwen35_moe_group_count_kernel",
+                  "ms": 0.832792,
+                  "calls": 640
+                },
+                {
+                  "name": "qwen35_linear_attn_conv_prefill_state_kernel",
+                  "ms": 0.760539,
+                  "calls": 480
+                },
+                {
+                  "name": "gguf_q8_0_embedding_bf16_out_kernel",
+                  "ms": 0.549872,
+                  "calls": 16
+                },
+                {
+                  "name": "prepare_prefill_chunk_metadata_kernel",
+                  "ms": 0.190193,
+                  "calls": 160
+                },
+                {
+                  "name": "set_decode_position_i64_kernel",
+                  "ms": 0.020319,
+                  "calls": 16
+                },
+                {
+                  "name": "argmax_rows_stage1_i32_kernel",
+                  "ms": 0.012223,
+                  "calls": 1
+                },
+                {
+                  "name": "set_i64_scalar_kernel",
+                  "ms": 0.005851,
+                  "calls": 1
+                },
+                {
+                  "name": "argmax_rows_stage2_i32_kernel",
+                  "ms": 0.002004,
+                  "calls": 1
+                }
+              ],
+              "largest_symbols": [
+                {
+                  "name": "void (anonymous namespace)::gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_kernel<unsigned short, false, 2>(unsigned short const*, long const*, long const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, long, long, long, long, long, long)",
+                  "ms": 1242.91147,
+                  "calls": 640
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel<unsigned short, 5, true, 4>(unsigned short const*, long const*, long const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 896.577381,
+                  "calls": 592
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_t16_prefill_wmma_nwave_kernel<32, 4, false>(unsigned short const*, unsigned char const*, unsigned short*, int, int, int, unsigned short const*)",
+                  "ms": 705.48194,
+                  "calls": 2400
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_gdn_prefill_recurrent_decode_order_exact_segments_lds32_direct_nonvolatile_kernel(float const*, float const*, float const*, float const*, float const*, float*, float*, int const*, long const*, long, long, long, long)",
+                  "ms": 471.728261,
+                  "calls": 480
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_q8_0_t16_prefill_wmma_kernel<unsigned short, unsigned short, 16, 32>(unsigned short const*, unsigned char const*, unsigned short*, int, int, int)",
+                  "ms": 328.538213,
+                  "calls": 1600
+                },
+                {
+                  "name": "attn_fwd",
+                  "ms": 181.363292,
+                  "calls": 160
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_router_logits_token_tile_kernel<unsigned short, float, 4>(unsigned short const*, float const*, float*, long, long, long)",
+                  "ms": 139.946779,
+                  "calls": 1280
+                },
+                {
+                  "name": "void (anonymous namespace)::gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel<unsigned short, 6, false, 4>(unsigned short const*, long const*, long const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 70.216439,
+                  "calls": 48
+                },
+                {
+                  "name": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+                  "ms": 56.318418,
+                  "calls": 960
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_linear_attn_conv_prefill_tile32x128_kernel(float const*, float const*, float const*, float*, long, long)",
+                  "ms": 26.089828,
+                  "calls": 480
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_gdn_prefill_rmsnorm_gate_bf16_kernel(float const*, unsigned short const*, float const*, unsigned short*, float, long, long, long)",
+                  "ms": 23.516473,
+                  "calls": 480
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 22.739699,
+                  "calls": 2067
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_moe_group_scatter_gather_kernel(unsigned short const*, long const*, float const*, long const*, int*, long*, long*, float*, unsigned short*, long, long, long, long)",
+                  "ms": 20.592765,
+                  "calls": 640
+                },
+                {
+                  "name": "(anonymous namespace)::weighted_lanes_sum_out_bf16_vec8_kernel(unsigned short const*, float const*, long const*, unsigned short*, long, long, long)",
+                  "ms": 19.587113,
+                  "calls": 640
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_linear_attn_prefill_prepare_compact_scales_kernel<unsigned short>(float const*, unsigned short const*, unsigned short const*, float const*, float const*, float*, float*, float*, float*, long, long, long, long, long)",
+                  "ms": 18.142833,
+                  "calls": 480
+                },
+                {
+                  "name": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+                  "ms": 14.651172,
+                  "calls": 640
+                },
+                {
+                  "name": "void (anonymous namespace)::silu_mul_dual_out_kernel<unsigned short>(unsigned short const*, unsigned short*, long, long)",
+                  "ms": 14.623866,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_add_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float, long)",
+                  "ms": 13.972781,
+                  "calls": 640
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_copy_paged_kv_bf16_to_head_major_kernel<true>(unsigned short const*, unsigned short const*, unsigned short*, unsigned short*, int const*, void const*, void const*, unsigned char const*, long, long, long, long, long, long, long, long, int, int, int)",
+                  "ms": 12.19913,
+                  "calls": 160
+                },
+                {
+                  "name": "void gguf_head_rmsnorm_partial_rotary_positions_f32_weight_kernel<false>(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long, long, long, long)",
+                  "ms": 7.558786,
+                  "calls": 160
+                },
+                {
+                  "name": "void (anonymous namespace)::shared_gate_combine_residual_batch_out_kernel<unsigned short>(unsigned short const*, unsigned short const*, float const*, unsigned short const*, unsigned short*, long, long, long)",
+                  "ms": 6.50965,
+                  "calls": 640
+                },
+                {
+                  "name": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+                  "ms": 6.48077,
+                  "calls": 641
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_router_select_kernel(float const*, long*, float*, long, long, long)",
+                  "ms": 5.209196,
+                  "calls": 640
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+                  "ms": 4.947486,
+                  "calls": 160
+                }
+              ],
+              "copies": []
+            },
+            "decode": {
+              "wall_ms": 2425.54287,
+              "kernel_union_ms": 2111.667942,
+              "copy_union_ms": 0.0,
+              "kernel_or_copy_ms": 2111.667942,
+              "unattributed_ms": 313.874928,
+              "kernel_sum_ms": 2111.667942,
+              "kernel_dispatches": 80320,
+              "copy_ops": 0,
+              "token_counts": {
+                "dispatches_per_public_transition": [
+                  {
+                    "count": 626,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 627,
+                    "transitions": 124
+                  },
+                  {
+                    "count": 628,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 629,
+                    "transitions": 1
+                  },
+                  {
+                    "count": 689,
+                    "transitions": 1
+                  }
+                ],
+                "dispatches_crossing_intermediate_token_events": 1
+              },
+              "kernel_families": [
+                {
+                  "name": "q8_0_t16_dual_split_gemv_kernel",
+                  "ms": 603.842924,
+                  "calls": 8960
+                },
+                {
+                  "name": "q8_0_t16_gemv_kernel",
+                  "ms": 297.771465,
+                  "calls": 10240
+                },
+                {
+                  "name": "q4_k_t16_selected_dual_silu_tile8_gemv_kernel",
+                  "ms": 265.351028,
+                  "calls": 5120
+                },
+                {
+                  "name": "q6_k_t16_gemv_kernel",
+                  "ms": 233.675654,
+                  "calls": 128
+                },
+                {
+                  "name": "q5_k_qmicro_t16_selected_gemv_kernel",
+                  "ms": 169.09162,
+                  "calls": 4736
+                },
+                {
+                  "name": "q8_0_t16_triple_split_gemv_kernel",
+                  "ms": 139.05492,
+                  "calls": 1280
+                },
+                {
+                  "name": "qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_kernel",
+                  "ms": 101.533797,
+                  "calls": 1280
+                },
+                {
+                  "name": "qwen35_router_topk_split_shared_coop_out_f32w_kernel",
+                  "ms": 82.786423,
+                  "calls": 5120
+                },
+                {
+                  "name": "qwen35_gdn_recurrent_rmsnorm_gate_lowp_kernel",
+                  "ms": 69.784797,
+                  "calls": 3840
+                },
+                {
+                  "name": "gguf_add_rmsnorm_bf16_f32_weight_kernel",
+                  "ms": 33.809113,
+                  "calls": 5120
+                },
+                {
+                  "name": "gguf_rmsnorm_bf16_f32_weight_kernel",
+                  "ms": 25.046629,
+                  "calls": 5248
+                },
+                {
+                  "name": "dense_gemv_bf16_f32w_bf16_out_kernel",
+                  "ms": 21.995111,
+                  "calls": 7680
+                },
+                {
+                  "name": "qk_t16_selected_direct_gemv_kernel",
+                  "ms": 15.641675,
+                  "calls": 384
+                },
+                {
+                  "name": "weighted_sum_shared_gate_combine_residual_out_kernel",
+                  "ms": 13.232372,
+                  "calls": 5120
+                },
+                {
+                  "name": "qwen35_linear_attn_conv_decode_lowp_kernel",
+                  "ms": 12.712349,
+                  "calls": 3840
+                },
+                {
+                  "name": "qwen35_paged_full_attn_decode_split_k_reduce_gate_kernel",
+                  "ms": 6.484121,
+                  "calls": 1280
+                },
+                {
+                  "name": "silu_mul_dual_out_kernel",
+                  "ms": 6.450357,
+                  "calls": 5120
+                },
+                {
+                  "name": "qwen35_write_paged_kv_mixed_value_position_tensor_kernel",
+                  "ms": 3.616425,
+                  "calls": 1280
+                },
+                {
+                  "name": "gguf_head_rmsnorm_partial_rotary_position_f32_weight_kernel",
+                  "ms": 3.5873,
+                  "calls": 1280
+                },
+                {
+                  "name": "qwen35_split_qgate_bf16_kernel",
+                  "ms": 2.109671,
+                  "calls": 1280
+                },
+                {
+                  "name": "argmax_stage1_kernel",
+                  "ms": 1.448283,
+                  "calls": 128
+                },
+                {
+                  "name": "bf16_to_f32_kernel",
+                  "ms": 1.306012,
+                  "calls": 1280
+                },
+                {
+                  "name": "gguf_q8_0_embedding_bf16_out_kernel",
+                  "ms": 0.383885,
+                  "calls": 128
+                },
+                {
+                  "name": "__amd_rocclr_copyBuffer",
+                  "ms": 0.305975,
+                  "calls": 129
+                },
+                {
+                  "name": "argmax_stage2_kernel",
+                  "ms": 0.253469,
+                  "calls": 128
+                },
+                {
+                  "name": "__amd_rocclr_fillBufferUnAligned",
+                  "ms": 0.200579,
+                  "calls": 60
+                },
+                {
+                  "name": "advance_decode_position_i64_kernel",
+                  "ms": 0.182731,
+                  "calls": 128
+                },
+                {
+                  "name": "set_decode_position_i64_kernel",
+                  "ms": 0.007574,
+                  "calls": 2
+                },
+                {
+                  "name": "set_i64_scalar_kernel",
+                  "ms": 0.001683,
+                  "calls": 1
+                }
+              ],
+              "largest_symbols": [
+                {
+                  "name": "void (anonymous namespace)::q8_0_t16_dual_split_gemv_kernel<unsigned short, unsigned short, true>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned short*, unsigned short*, long, long, long, long)",
+                  "ms": 603.842924,
+                  "calls": 8960
+                },
+                {
+                  "name": "void (anonymous namespace)::q4_k_t16_selected_dual_silu_tile8_gemv_kernel<unsigned short>(unsigned short const*, long const*, unsigned char const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 265.351028,
+                  "calls": 5120
+                },
+                {
+                  "name": "void (anonymous namespace)::q6_k_t16_gemv_kernel<unsigned short, float>(unsigned short const*, unsigned char const*, float*, long, long, long)",
+                  "ms": 233.675654,
+                  "calls": 128
+                },
+                {
+                  "name": "void (anonymous namespace)::q8_0_t16_gemv_kernel<float, unsigned short>(float const*, unsigned char const*, unsigned short*, long, long, long)",
+                  "ms": 186.632154,
+                  "calls": 3840
+                },
+                {
+                  "name": "void (anonymous namespace)::q5_k_qmicro_t16_selected_gemv_kernel<unsigned short, 8>(unsigned short const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 169.09162,
+                  "calls": 4736
+                },
+                {
+                  "name": "void (anonymous namespace)::q8_0_t16_triple_split_gemv_kernel<unsigned short, unsigned short>(unsigned short const*, unsigned char const*, unsigned char const*, unsigned char const*, unsigned short*, unsigned short*, unsigned short*, long, long, long, long, long)",
+                  "ms": 139.05492,
+                  "calls": 1280
+                },
+                {
+                  "name": "void (anonymous namespace)::q8_0_t16_gemv_kernel<unsigned short, unsigned short>(unsigned short const*, unsigned char const*, unsigned short*, long, long, long)",
+                  "ms": 111.139311,
+                  "calls": 6400
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_paged_full_attn_decode_split_k_ctx_tensor_gqa_kernel<8l, 16l, 2l>(float const*, unsigned short const*, unsigned short const*, int const*, long const*, float*, float*, float*, long, long, float)",
+                  "ms": 101.533797,
+                  "calls": 1280
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_router_topk_split_shared_coop_out_f32w_kernel<unsigned short, true>(unsigned short const*, float const*, float const*, float*, long*, float*, int*, long, long, long)",
+                  "ms": 82.786423,
+                  "calls": 5120
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_gdn_recurrent_rmsnorm_gate_lowp_kernel<unsigned short, false, float>(float const*, unsigned short const*, unsigned short const*, unsigned short const*, float const*, float const*, float const*, float*, float*, unsigned short*, float, long, long, long, long)",
+                  "ms": 69.784797,
+                  "calls": 3840
+                },
+                {
+                  "name": "gguf_add_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, unsigned short const*, float const*, unsigned short*, unsigned short*, float, long)",
+                  "ms": 33.809113,
+                  "calls": 5120
+                },
+                {
+                  "name": "gguf_rmsnorm_bf16_f32_weight_kernel(unsigned short const*, float const*, unsigned short*, float, long)",
+                  "ms": 25.046629,
+                  "calls": 5248
+                },
+                {
+                  "name": "(anonymous namespace)::dense_gemv_bf16_f32w_bf16_out_kernel(unsigned short const*, float const*, unsigned short*, long, long, long)",
+                  "ms": 21.995111,
+                  "calls": 7680
+                },
+                {
+                  "name": "void (anonymous namespace)::qk_t16_selected_direct_gemv_kernel<unsigned short, 6, false, false, false>(unsigned short const*, long const*, unsigned char const*, unsigned short*, long, long, long, long, long)",
+                  "ms": 15.641675,
+                  "calls": 384
+                },
+                {
+                  "name": "void (anonymous namespace)::weighted_sum_shared_gate_combine_residual_out_kernel<unsigned short, float>(unsigned short const*, float const*, unsigned short const*, float const*, unsigned short const*, unsigned short*, long, long)",
+                  "ms": 13.232372,
+                  "calls": 5120
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_linear_attn_conv_decode_lowp_kernel<unsigned short>(unsigned short const*, float*, float const*, float*, long, long)",
+                  "ms": 12.712349,
+                  "calls": 3840
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_paged_full_attn_decode_split_k_reduce_gate_kernel<hip_bfloat16>(float const*, float const*, float const*, hip_bfloat16 const*, hip_bfloat16*, long, long, long, long)",
+                  "ms": 6.484121,
+                  "calls": 1280
+                },
+                {
+                  "name": "void (anonymous namespace)::silu_mul_dual_out_kernel<unsigned short>(unsigned short const*, unsigned short*, long, long)",
+                  "ms": 6.450357,
+                  "calls": 5120
+                },
+                {
+                  "name": "void (anonymous namespace)::qwen35_write_paged_kv_mixed_value_position_tensor_kernel<unsigned short>(float const*, unsigned short const*, unsigned short*, unsigned short*, int const*, long const*, long, long, long, long)",
+                  "ms": 3.616425,
+                  "calls": 1280
+                },
+                {
+                  "name": "gguf_head_rmsnorm_partial_rotary_position_f32_weight_kernel(float const*, float const*, float const*, float const*, float const*, float const*, long const*, float*, float*, float, long, long, long, long, long)",
+                  "ms": 3.5873,
+                  "calls": 1280
+                },
+                {
+                  "name": "(anonymous namespace)::qwen35_split_qgate_bf16_kernel(unsigned short const*, float*, unsigned short*, long, long, long)",
+                  "ms": 2.109671,
+                  "calls": 1280
+                },
+                {
+                  "name": "(anonymous namespace)::argmax_stage1_kernel(float const*, float*, long*, long)",
+                  "ms": 1.448283,
+                  "calls": 128
+                },
+                {
+                  "name": "(anonymous namespace)::bf16_to_f32_kernel(unsigned short const*, float*, long)",
+                  "ms": 1.306012,
+                  "calls": 1280
+                },
+                {
+                  "name": "gguf_q8_0_embedding_bf16_out_kernel(long const*, unsigned char const*, unsigned short*, int, int, int)",
+                  "ms": 0.383885,
+                  "calls": 128
+                }
+              ],
+              "copies": []
+            }
+          }
+        }
+      ],
+      "raw_files": [
+        {
+          "name": "unprofiled.json",
+          "bytes": 25648,
+          "sha256": "9260d504a53c3bcb85e2be1b4ec184ac91097931a40a98563cbbace223419228"
+        },
+        {
+          "name": "profiled.json",
+          "bytes": 25628,
+          "sha256": "529143652179632798896cf5b77d761dc4d12204d822228069ea13a434197069"
+        },
+        {
+          "name": "3838405_kernel_trace.csv",
+          "bytes": 121024833,
+          "sha256": "45cbbd6d80b0adb0d198d54ebf76caff9a0a7bb9aaceccf6a9b14bda0308f13a"
+        },
+        {
+          "name": "3838405_memory_copy_trace.csv",
+          "bytes": 116260,
+          "sha256": "e2b90208d696412c03531902eb5ad04769fe383c8e7b53441664f3914b7afd53"
+        }
+      ]
+    }
+  }
+}

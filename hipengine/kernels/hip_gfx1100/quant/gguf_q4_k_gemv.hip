@@ -1330,6 +1330,73 @@ __device__ inline float q4_pairrows_reduce(float value) {
   return warp_reduce_sum(value);
 }
 
+template <int Sub>
+__device__ inline float q4_k_gate_decode_weight(const uint8_t* block, float d, float dm, int lane) {
+  const auto* scales = block + 4;
+  const uint8_t packed = block[16 + (Sub / 2) * 32 + lane];
+  const float q = (Sub & 1) ? packed >> 4 : packed & 15;
+  return d * static_cast<float>(gguf_q4_k_scale(scales, Sub)) * q
+      - dm * static_cast<float>(gguf_q4_k_min(scales, Sub));
+}
+
+template <int Sub, int Part>
+__device__ inline void q4_k_gate_decode_accumulate(
+    const uint16_t* x, const uint8_t* a, const uint8_t* b,
+    float da, float dma, float db, float dmb, int lane, float (&aa)[4], float (&bb)[4]) {
+  const float v = bf16_bits_to_float(x[Sub * 32 + lane]);
+  aa[Part] += v * q4_k_gate_decode_weight<Sub>(a, da, dma, lane);
+  bb[Part] += v * q4_k_gate_decode_weight<Sub>(b, db, dmb, lane);
+}
+
+// One physical wave materializes the parent's four logical waves. Each
+// partial consumes the same K positions in order, and lane zero publishes
+// the same serial wave sum, BF16 boundaries and SiLU result.
+__launch_bounds__(32, 4)
+__global__ void q4_k_selected_dual_silu_logical128_k2048_t32_kernel(
+    const uint16_t* __restrict__ x, const int64_t* __restrict__ selected,
+    const uint8_t* __restrict__ a, const uint8_t* __restrict__ b,
+    uint16_t* __restrict__ out) {
+  const int64_t expert = selected[blockIdx.y];
+  if (expert < 0 || expert >= 256) return;
+  const int offset = (static_cast<int>(expert) * 512 + blockIdx.x) * 8 * Q4_K_BLOCK_BYTES;
+  a += offset;
+  b += offset;
+  const int lane = threadIdx.x;
+  float aa[4] = {}, bb[4] = {};
+#pragma unroll 2
+  for (int block = 0; block < 8; ++block) {
+    const uint8_t* wa = a + block * Q4_K_BLOCK_BYTES;
+    const uint8_t* wb = b + block * Q4_K_BLOCK_BYTES;
+    const float da = fp16_bytes_to_float(wa), dma = fp16_bytes_to_float(wa + 2);
+    const float db = fp16_bytes_to_float(wb), dmb = fp16_bytes_to_float(wb + 2);
+    const uint16_t* xb = x + block * QK_K;
+    q4_k_gate_decode_accumulate<0, 0>(xb, wa, wb, da, dma, db, dmb, lane, aa, bb);
+    q4_k_gate_decode_accumulate<1, 1>(xb, wa, wb, da, dma, db, dmb, lane, aa, bb);
+    q4_k_gate_decode_accumulate<2, 2>(xb, wa, wb, da, dma, db, dmb, lane, aa, bb);
+    q4_k_gate_decode_accumulate<3, 3>(xb, wa, wb, da, dma, db, dmb, lane, aa, bb);
+    q4_k_gate_decode_accumulate<4, 0>(xb, wa, wb, da, dma, db, dmb, lane, aa, bb);
+    q4_k_gate_decode_accumulate<5, 1>(xb, wa, wb, da, dma, db, dmb, lane, aa, bb);
+    q4_k_gate_decode_accumulate<6, 2>(xb, wa, wb, da, dma, db, dmb, lane, aa, bb);
+    q4_k_gate_decode_accumulate<7, 3>(xb, wa, wb, da, dma, db, dmb, lane, aa, bb);
+  }
+#pragma unroll
+  for (int part = 0; part < 4; ++part) {
+    aa[part] = q4_pairrows_reduce<true>(aa[part]);
+    bb[part] = q4_pairrows_reduce<true>(bb[part]);
+  }
+  if (lane != 0) return;
+  float total_a = 0.0f, total_b = 0.0f;
+#pragma unroll
+  for (int part = 0; part < 4; ++part) {
+    total_a += aa[part];
+    total_b += bb[part];
+  }
+  const float gate = bf16_bits_to_float(float_to_bf16_bits(total_a));
+  const float up = bf16_bits_to_float(float_to_bf16_bits(total_b));
+  const float sig = 1.0f / (1.0f + expf(-gate));
+  out[blockIdx.y * 512 + blockIdx.x] = float_to_bf16_bits(gate * sig * up);
+}
+
 // PartnerMode: -1 checks at runtime, 0 is a singleton, 1 has a partner.
 // Each accumulator follows the single-route wave-column reduction order.
 template <int PartnerMode, bool AlignedHeader, bool ShiftRows, int FixedBlocks,
@@ -3064,6 +3131,21 @@ extern "C" int hipengine_gguf_q4_k_selected_dual_silu_logical128_t64_gemv_bf16_b
   return launch_gguf_q4_k_selected_dual_silu_logical128_t64<uint16_t>(
       x, selected, qweight_a, qweight_b, out, x_rows, rows, num_experts,
       in_features, out_features, stream);
+}
+
+extern "C" int hipengine_gguf_q4_k_selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out(
+    const uint16_t* x, const int64_t* selected,
+    const uint8_t* qweight_a, const uint8_t* qweight_b, uint16_t* out,
+    int64_t x_rows, int64_t rows, int64_t num_experts,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  if (!x || !selected || !qweight_a || !qweight_b || !out ||
+      x_rows != 1 || rows != 8 || num_experts != 256 ||
+      in_features != 2048 || out_features != 512) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(q4_k_selected_dual_silu_logical128_k2048_t32_kernel,
+      dim3(512, 8), dim3(32), 0, stream, x, selected, qweight_a, qweight_b, out);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_gguf_q4_k_quantize_bf16_q8_1(

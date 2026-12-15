@@ -482,7 +482,6 @@ def _bind(
 @pytest.mark.parametrize("profile_name,expected", [
     (ExecutionProfile.PRODUCTION, True),
     (ExecutionProfile.STRICT, False),
-    (ExecutionProfile.BATCH_INVARIANT, False),
 ])
 def test_the_binder_publishes_the_plan_decision_and_writes_no_switch(
     monkeypatch: pytest.MonkeyPatch, profile_name, expected: bool,
@@ -553,11 +552,12 @@ def test_a_row_on_an_unrelated_layer_cannot_publish_the_sibling() -> None:
 def test_a_production_request_on_a_non_ud_lane_keeps_the_parent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only the UD plan carries the DPP row; every other lane runs strict."""
+    """Only the UD lane carries the DPP row; the Q4_K_M production plan does not."""
 
     generator, profile = _bind(
         monkeypatch, ExecutionProfile.PRODUCTION, quant="gguf_q4_k_m")
-    assert profile.binder.__name__ == "_strict_binder"
+    assert profile.binder.__name__ == "_production_binder"
+    assert not profile.fell_back_to_strict
     assert getattr(generator, FIELD) is False
     assert RETIRED_ENV not in os.environ
 
