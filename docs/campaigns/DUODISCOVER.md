@@ -4,7 +4,7 @@ owns: Single-desktop comparison of standard and fidelity-checked optimization fo
 ---
 # DUODISCOVER: paired optimization searches on gfx1151.local
 
-**Inkling pilot: short decode selected.** Does checking a cheap
+**Inkling Astra pair complete.** [Results and recommendation](../ANALYSIS-DUODISCOVER-RESULTS.md). Does checking a cheap
 benchmark's predictions help a worker deliver a faster correct engine at the
 same elapsed active time? Does that benefit depend on the coding configuration?
 
@@ -149,8 +149,7 @@ portability check. Report ties, missing data and host reversals explicitly.
 
 ## Comparison report
 
-Write `docs/ANALYSIS-DUODISCOVER-RESULTS.md` on `main` after replay. Link it
-here. Include the frozen record, commands, hashes and a row per host, workload and coding configuration
+Extend the [results](../ANALYSIS-DUODISCOVER-RESULTS.md) on `main` after each replay. Include the frozen record, commands, hashes and a row per host, workload and coding configuration
 for base, A and B. Follow [benchmark policy](../BENCHMARK.md) for published results.
 
 Compare time to first confirmed gain, best confirmed time over active time,

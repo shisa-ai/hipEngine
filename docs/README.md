@@ -35,6 +35,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 <!-- BEGIN GENERATED: top -->
 | Document | Status | Owns |
 | --- | --- | --- |
+| [`ANALYSIS-DUODISCOVER-RESULTS.md`](ANALYSIS-DUODISCOVER-RESULTS.md) | current | Inkling 2 Mini Strix Halo paired search results, execution costs and replication recommendation. |
 | [`ANALYSIS-DUODISCOVER.md`](ANALYSIS-DUODISCOVER.md) | current | Research assessment of DuoDiscover for hipEngine, including proxy drift, search costs and limits of the evidence. |
 | [`ANALYSIS-OPTIMIZATION-GAP.md`](ANALYSIS-OPTIMIZATION-GAP.md) | current | Verified analysis of why hipEngine trails llama.cpp and Gufo on Qwen4-35B-A3B gfx1151 prefill, why the agent optimization loop stopped closing the gap, and the recommended technical and process changes. |
 | [`API.md`](API.md) | current | OpenAI-compatible server usage, endpoint support, request/response semantics, and current limitations. |

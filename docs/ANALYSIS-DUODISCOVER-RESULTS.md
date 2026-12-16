@@ -1,0 +1,120 @@
+---
+status: current
+owns: Inkling 2 Mini Strix Halo paired search results, execution costs and replication recommendation.
+---
+# Inkling 2 Mini: paired search on Strix Halo
+
+**The fidelity-checked search (B) delivered 8.96% lower decode time than
+control (A) at 47 tokens and finished 30.85 active minutes earlier.** Both
+passed independent verification. Keep B's implementation locally. Repeat the
+experiment before making its process mandatory: A spent substantially more
+time running model-quality checks, and each method had just one worker.
+
+[Protocol](campaigns/DUODISCOVER.md) · [Commands, hashes and measurement ranges](../benchmarks/results/2026-12-16-gfx1151-inkling2-duodiscover.json)
+
+## Independent replay
+
+On `gfx1151`, Radeon 8060S, HIP 7.15.26333, we rebuilt the common snapshot
+`30a296427`, A `1739418c` and B `141403c3` in clean native clones. The source
+snapshot came from `172205187`. Each of the six orderings ran once, with one
+warmup and one measured request per depth per build. The table shows median
+production decode milliseconds per token. Percentages are medians of paired
+time savings, with the range across blocks.
+
+| Prompt | Base | A | B | B vs A |
+|---:|---:|---:|---:|---:|
+| 47 | 31.784 | 27.941 | 25.431 | 8.96% (8.94–9.18) |
+| 575 | 32.807 | 28.970 | 25.688 | 11.26% (11.06–11.48) |
+| 2057 | 35.440 | 31.613 | 27.182 | 13.97% (13.54–14.36) |
+| 8192 | 36.290 | 32.452 | 28.062 | 13.52% (13.03–13.70) |
+| 16384 | 37.646 | 33.796 | 29.396 | 13.01% (12.79–13.20) |
+| 32768 | 40.398 | 36.582 | 32.167 | 12.05% (11.90–12.39) |
+
+At 47, A saved 12.09% over base and B saved 20.02%. Both beat the 2% minimum
+and 0.91% native repeat range. Sandbox and native calibration medians differed
+by 0.065%. At 1023, 15360 and 31744 tokens on unseen English and Japanese
+prompts, B saved 12.06–14.62% over A. No median first-text regression against
+base exceeded 0.25%. All three builds reproduced the same output IDs for each
+input. Both finalists used packed HIP with no strict fallback. Both passed
+all five model checks over 4030 gold tokens and retrieved 16/16 answers.
+Focused benchmark and GPU tests: A 105 passed, B 116 passed, 18 skipped each.
+A also reproduced five broader unit failures on the exported base with missing
+AOTriton binary content. W7900 was not rerun.
+
+## Fresh HTTP comparisons
+
+Each finalist ran separately against llama.cpp HIP `e1d0e16` on the same
+UD-Q4_K_M file. One greedy stream, 33024 context, 128 output tokens, no
+speculation or prompt reuse. After warmup, four alternating pairs measured
+127 intervals from first text to close. Median tokens/s below, with each
+finalist's own comparator. Gains use paired rates.
+
+| Prompt | A / llama.cpp | B / llama.cpp | B gain |
+|---:|---:|---:|---:|
+| 47 | 35.73 / 39.17 | 39.35 / 39.11 | 0.60% |
+| 575 | 34.90 / 38.17 | 38.95 / 38.16 | 2.05% |
+| 2057 | 31.73 / 33.52 | 36.93 / 33.52 | 10.19% |
+| 8192 | 30.79 / 30.91 | 35.62 / 30.87 | 15.38% |
+| 16384 | 29.57 / 26.44 | 34.03 / 26.42 | 28.82% |
+| 32768 | 27.34 / 20.43 | 31.08 / 20.43 | 52.11% |
+
+B won all 24 pairs. Treat 47 as parity rather than a substantial lead. At
+32K, total time was 48.20 vs 92.13 seconds. Each engine repeated its own
+outputs. Cross-engine IDs matched only at 8192, so this does not establish
+quality equivalence to llama.cpp.
+
+## Search progress and costs
+
+Both persistent Jouzu sessions used `office-pool/gpt-6.3-astra` medium.
+Exclusive windows included retries, compilation and safe handoff overruns.
+The checkpoints count only observations available before the active-time cut.
+
+| Observation | Control | Fidelity-checked |
+|---|---:|---:|
+| 1 h, provisional 47-token time saved | 6.23% | 15.65% |
+| 2 h, committed and quality checked | 9.34% | 15.65% |
+| First performance commit, active minutes | 71.04 | 98.67 |
+| Final active minutes, carried forward at 4 h | 233.80 | 202.95 |
+| Successful model gate runs / minutes | 4 / 124.13 | 2 / 60.40 |
+| Saved two-depth / six-depth runs | 41 / 6 | 38 / 7 |
+| Tool completions | 448 | 813 |
+| Reported tokens including cache reads | 49,286,849 | 49,907,074 |
+| Output tokens | 60,190 | 87,458 |
+
+A's matrix completed after the first cutoff. B's first quality run timed out
+and its retry passed. Both finished before four hours. A committed earlier
+but exhausted its search below parity. B spent less active time, not fewer
+tokens. Gate time alone differed by more than the elapsed advantage. Both
+had a gate timeout. Build time, provider wait, monetary cost and distinct
+correct candidates per hour cannot be reliably separated from these traces.
+File counts include controls and repeats, not unique candidates.
+
+Both optimized NVFP4 and Q5_K experts. B also grouped five Q8 projections,
+fused router selection with gathers and changed attention and controller work.
+The alternatives overlap, so local `inkling2-mini-gfx1151` at `b05854022`
+uses B without stacking A. Its runtime, tests and scripts match B byte for byte.
+
+B logged 59 replay rows across 17 sweeps. Their coarse timers totaled 42 s,
+about 2% per row of a median 35 s successful two-depth check, excluding setup. At
+47 tokens, `k1` ranked 17 resolved pairs from seven states correctly. `n1`
+had reversals but passed (eight states, 21 pairs, τ 0.81, p 0.013).
+`q1` did not validate (six states, τ 0.64, p 0.117). For example, the
+router proxy preferred unroll 16 but the sampled unroll 4 was slightly faster
+end to end. This was below the decision threshold. Two controller variants
+passed local checks but failed production with nonfinite logits. These cases
+justify full checks, not a claim that proxy validation caused the win.
+Missed winners among unevaluated variants and net proxy payback are unknown.
+
+## Reproduction and follow-up
+
+Private files on the desktop under `~/duo-1215/`: `frozen` pins inputs and
+prompts, `windows.jsonl` and each arm's compressed RPC events preserve timing,
+`replay.py` runs fresh clones, and `replay/{N,A,B}` contains samples. Native
+commands use `scripts/inkling2_decode_bench.py` with `--reps 1` per block;
+the separate 32K guard uses three repetitions. Held-out runs substitute the
+recorded seed before tokenization. HTTP used `http_pair.py` and the server
+commands in the artifact. Peak memory was not sampled. Raw sessions stay private.
+
+Repeat with fresh sessions, reversed order, identical quality-gate cadence
+and explicit build and provider timing. The optional DeepSeek 1214 pair has
+not run. Do not infer a model-tier effect or change the standard playbook yet.
