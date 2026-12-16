@@ -4288,6 +4288,105 @@ __global__ void gguf_k_selected_pack8_raw_f32_kernel(
   }
 }
 
+// Selected Q5_K raw F32 projection, sixteen adjacent output columns per block.
+// Same per-thread K order and reduction as the pack8 leaf; halving the block count
+// halves the input-row traffic.
+__launch_bounds__(128, 4)
+__global__ void gguf_k_selected_pack16_raw_q5_k_kernel(
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ qweight,
+    float* __restrict__ out,
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ scales,
+    int rows,
+    int experts,
+    int in_features,
+    int out_features) {
+  const int out_pack = blockIdx.x;
+  const int row = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int out_col = out_pack << 4;
+  if (row >= rows || out_col >= out_features) return;
+  const int expert = ids[row];
+  if (expert < 0 || expert >= experts) {
+    if (tid == 0) {
+      const int64_t out_base = static_cast<int64_t>(row) * out_features + out_col;
+      #pragma unroll
+      for (int c = 0; c < 16; ++c) out[out_base + c] = 0.0f;
+    }
+    return;
+  }
+  const int row_bytes = gguf_k_row_bytes(5, in_features);
+  const int64_t expert_bytes = static_cast<int64_t>(out_features) * row_bytes;
+  const uint8_t* __restrict__ expert_base = qweight + static_cast<int64_t>(expert) * expert_bytes;
+  const float* __restrict__ x_row = x + static_cast<int64_t>(row) * in_features;
+  const uint8_t* __restrict__ first_row = expert_base + static_cast<int64_t>(out_col) * row_bytes;
+  float acc[16] = {};
+  const int blocks_per_row = in_features / QK_K;
+  __shared__ float block_scales[16 * 8];
+  __shared__ float block_mins[16 * 8];
+  for (int block_idx = 0; block_idx < blocks_per_row; ++block_idx) {
+    {
+      const int ch = tid >> 3;
+      const int sb = tid & 7;
+      const uint8_t* __restrict__ block = first_row + static_cast<int64_t>(ch) * row_bytes +
+          static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      const uint8_t* __restrict__ block_meta = block + 4;
+      block_scales[tid] = fp16_bytes_to_float(block) * static_cast<float>(q4_k_scale(block_meta, sb));
+      block_mins[tid] = fp16_bytes_to_float(block + 2) * static_cast<float>(q4_k_min(block_meta, sb));
+    }
+    __syncthreads();
+    const int k_base = block_idx * QK_K;
+    const int64_t block_offset = static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+    const int lane = tid & 31;
+    const int sb0 = tid >> 5;
+    const int sb1 = sb0 + 4;
+    const int qs0_offset = 48 + (sb0 >> 1) * 32 + lane;
+    const int qs1_offset = qs0_offset + 64;
+    const int qh_offset = 16 + lane;
+    const float xv0 = x_row[k_base + tid];
+    const float xv1 = x_row[k_base + tid + 128];
+    const bool high0 = (sb0 & 1) != 0;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      const uint8_t* __restrict__ block = first_row + static_cast<int64_t>(c) * row_bytes + block_offset;
+      const uint8_t qh = block[qh_offset];
+      const uint8_t qs0 = block[qs0_offset];
+      const uint8_t qs1 = block[qs1_offset];
+      const uint8_t ql0 = high0 ? (qs0 >> 4) : (qs0 & 0x0Fu);
+      const uint8_t ql1 = high0 ? (qs1 >> 4) : (qs1 & 0x0Fu);
+      const int q0 = static_cast<int>(ql0 | (((qh >> sb0) & 1u) << 4));
+      const int q1 = static_cast<int>(ql1 | (((qh >> sb1) & 1u) << 4));
+      acc[c] += xv0 * (block_scales[c * 8 + sb0] * static_cast<float>(q0) - block_mins[c * 8 + sb0]);
+      acc[c] += xv1 * (block_scales[c * 8 + sb1] * static_cast<float>(q1) - block_mins[c * 8 + sb1]);
+    }
+    __syncthreads();
+  }
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) acc[c] += __shfl_down(acc[c], offset);
+  }
+  __shared__ float xchg[4 * 16];
+  if ((tid & 31) == 0) {
+    const int sub = tid >> 5;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) xchg[sub * 16 + c] = acc[c];
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const float scale = scales ? scales[row] : 1.0f;
+    const int64_t out_base = static_cast<int64_t>(row) * out_features + out_col;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      float r = 0.0f;
+      #pragma unroll
+      for (int g = 0; g < 4; ++g) r += xchg[g * 16 + c];
+      out[out_base + c] = r * scale;
+    }
+  }
+}
+
 // Head projections visit every head once per token, in token-major order.
 // Reuse the decoded weights for adjacent tokens while retaining the pack8 sum order.
 __launch_bounds__(128, 2)
@@ -5374,6 +5473,15 @@ int launch_gguf_k_selected_pack8_raw_f32(
       in_features <= 0 || out_features <= 0 || (out_features % 8) != 0 || !valid_shape ||
       threads != 128) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if constexpr (qtype == 5) {
+    if ((out_features & 15) == 0) {
+      const dim3 grid(static_cast<unsigned int>(out_features >> 4), static_cast<unsigned int>(rows));
+      gguf_k_selected_pack16_raw_q5_k_kernel<<<grid, dim3(128), 0, stream>>>(
+          x, qweight, out, ids, scales, static_cast<int>(rows), static_cast<int>(experts),
+          static_cast<int>(in_features), static_cast<int>(out_features));
+      return static_cast<int>(hipGetLastError());
+    }
   }
   const dim3 grid(static_cast<unsigned int>(out_features >> 3), static_cast<unsigned int>(rows));
   gguf_k_selected_pack8_raw_f32_kernel<qtype><<<grid, dim3(128), 0, stream>>>(
