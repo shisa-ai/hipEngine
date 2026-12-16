@@ -276,6 +276,75 @@ __global__ void decode_table_scores(
     }
 }
 
+// Three query heads sharing one KV head read each key and lag-table row once. Every head keeps
+// the exact per-head product, reduction tree and score write of decode_table_scores.
+__global__ void decode_table_scores_group3(
+    const float* q, const float* k, const float* rel, const float* gate, float* gain, float* scores,
+    const int32_t* offsets, const int32_t* count, const int32_t* positions, const uint8_t* evicted,
+    const int32_t* row, int nq, int nk, int dim, int extent, int stride, int blocks,
+    const float* table, int rel_width) {
+    const int lane = threadIdx.x % 32;
+    if (blockIdx.y == nk) {
+        const int stride = gridDim.x * blockDim.x;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nq * dim; i += stride) {
+            const float g = gate[i];
+            const float z = expf(-fabsf(g));
+            gain[i] = (g >= 0.0f ? 1.0f : z) / (1.0f + z);
+        }
+        return;
+    }
+    const int kh = blockIdx.y;
+    const int head0 = kh * 3;
+    float query[3][4];
+    float bias[3];
+    #pragma unroll
+    for (int a = 0; a < 3; ++a) {
+        const float* q_head = q + (head0 + a) * dim;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int col = lane + 32 * g;
+            query[a][g] = col < dim ? q_head[col] : 0.0f;
+        }
+        const float* rel_head = rel + (head0 + a) * rel_width;
+        bias[a] = lane < rel_width ? rel_head[lane] : 0.0f;
+    }
+    const int live = *count, position = *row;
+    const int first = blockIdx.x * 4 + threadIdx.x / 32, step = 4 * blocks;
+    for (int i = first; i < live; i += step) {
+        const int lag = position - positions[i];
+        if (evicted[i] || lag < 0) continue;
+        const float* key = k + (size_t(offsets[i]) * nk + kh) * dim;
+        float keyv[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int col = lane + 32 * g;
+            keyv[g] = col < dim ? key[col] : 0.0f;
+        }
+        float table_value = 0.0f;
+        if (lag < extent && lane < rel_width) table_value = table[lag * rel_width + lane];
+        #pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            float part[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int col = lane + 32 * g;
+                part[g] = col < dim ? __fmul_rn(query[a][g], keyv[g]) : 0.0f;
+            }
+            float sum = (part[0] + part[2]) + (part[1] + part[3]);
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down(sum, offset, 32);
+            float shift = 0.0f;
+            if (lag < extent) {
+                float bias_part = lane < rel_width ? __fmul_rn(bias[a], table_value) : 0.0f;
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset /= 2) bias_part += __shfl_down(bias_part, offset, 32);
+                shift = bias_part;
+            }
+            if (!lane) scores[size_t(head0 + a) * stride + i] = sum * rsqrtf(float(dim)) + shift;
+        }
+    }
+}
+
 // Weighted values for one query row in exact slot order: the online-softmax chain is the block
 // kernel's. Each 32-key tile loads its values before the serial chain consumes them, where the
 // block kernel loads one value vector per chain iteration.
@@ -357,9 +426,15 @@ extern "C" int hipengine_inkling2_decode_table_scores(
         dim > 128 || extent <= 0 || stride <= 0 || blocks <= 0 || rel_width <= 0 || rel_width > 32) {
         return hipErrorInvalidValue;
     }
-    hipLaunchKernelGGL(decode_table_scores, dim3(blocks, nq + 1), dim3(128), 0, stream,
-                       q, k, rel, gate, gain, scores, offsets, count, positions, evicted, row, nq, nk, dim,
-                       extent, stride, blocks, table, rel_width);
+    if (nq == 3 * nk) {
+        hipLaunchKernelGGL(decode_table_scores_group3, dim3(blocks, nk + 1), dim3(128), 0, stream,
+                           q, k, rel, gate, gain, scores, offsets, count, positions, evicted, row, nq, nk, dim,
+                           extent, stride, blocks, table, rel_width);
+    } else {
+        hipLaunchKernelGGL(decode_table_scores, dim3(blocks, nq + 1), dim3(128), 0, stream,
+                           q, k, rel, gate, gain, scores, offsets, count, positions, evicted, row, nq, nk, dim,
+                           extent, stride, blocks, table, rel_width);
+    }
     return hipGetLastError();
 }
 
