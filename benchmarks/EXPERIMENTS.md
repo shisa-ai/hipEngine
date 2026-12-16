@@ -12,6 +12,12 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Build signed FP4 values directly as FP32 bits | 47: +10.06% time, 575: +9.37% | pass | rejected (speed) | 7a101698 |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Broadcast packed NVFP4 scales within a wave | 47: +0.86% time, 575: +1.12% | pass | rejected (speed) | 7a101698 |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Construct FP32 NVFP4 scales from exponent and fraction bits | 47: −0.91% time, 575: −1.06% | pass | rejected (speed) | 7a101698 |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Share normalization across paired controller gate outputs | 47: +0.32% time, 575: +0.12% | pass | rejected (speed) | 7a101698 |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Keep residual stack values in registers through softmax | 47: −0.20% time, 575: +0.09% | pass | rejected (speed) | 7a101698 |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Four NVFP4 down-mix outputs per block with quarter grid | 47: −1.02% time, 575: −1.56%, below 2% target | pass | rejected (speed) | 7a101698 |
 | 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | One wave per selected Q5_K output | 47: 28.84 → 27.96 ms/token; 575: 29.84 → 28.95 | pass | kept | [Protocol](../worklog/entries/20261216T021334.789222Z-experiment-inkling-q5-wave-02d7a1.md) |
 | 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Share NVFP4 inputs across paired down-mix columns | 47: −1.16% time, 575: −1.11%, below 2% target | pass | rejected (speed) | e73be4b8 |
 | 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Byte permute for NVFP4 down mix | 47: +0.22% time, 575: −0.24% | pass | rejected (speed) | e73be4b8 |
