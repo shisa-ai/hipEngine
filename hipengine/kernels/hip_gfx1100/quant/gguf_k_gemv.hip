@@ -6105,6 +6105,17 @@ int launch_gguf_k_selected_gemv_out(
   }
   const dim3 block(static_cast<unsigned int>(threads));
   const dim3 grid(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows));
+  // Each routed down row owns its input, just as in the singleton launch.
+  // The one-wave kernel retains the logical 128-thread accumulation order.
+  if constexpr (qtype == 6 && std::is_same_v<scalar_t, uint16_t> &&
+                std::is_same_v<out_t, uint16_t>) {
+    if (x_rows == rows && rows > 8 && rows <= 64 && num_experts == 256 &&
+        in_features == 512 && out_features == 2048 && threads == 128) {
+      down_k512_block_t32_decode_kernel<6, 1><<<grid, 32, 0, stream>>>(
+          x, selected, qweight, out);
+      return static_cast<int>(hipGetLastError());
+    }
+  }
   gguf_k_selected_prefill_out_kernel<scalar_t, out_t, qtype><<<grid, block, 0, stream>>>(
       x,
       selected,
