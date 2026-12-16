@@ -161,6 +161,119 @@ __global__ void lag_partial(const float* q, const KV* k, const KV* v, const floa
     }
 }
 
+// Two KV heads per block: each warp reads the adjacent 512-byte head rows of one slot together,
+// so the pair covers one contiguous 1 KiB span per slot. Each head keeps the grouped kernel's
+// three query heads, eight value waves, and reduction order.
+template<typename KV>
+__global__ __launch_bounds__(512) void lag_partial_pair(
+        const float* q, const KV* k, const KV* v, const float* rel, const float* table,
+        const int* slots, const int* live, const int* pos, const unsigned char* mask,
+        const int* row, float* tmp, int nk, int extent, int splits, int cap, int first = 0) {
+    const int split = first + blockIdx.y;
+    const int pair_base = blockIdx.x * 2;
+    int t = threadIdx.x, lane = t % 16, base = split * 64;
+    const int kh_local = (t >> 4) & 1;
+    const int kh = pair_base + kh_local;
+    const int live_count = *live;
+    const int row_position = *row;
+    __shared__ float score[6][64], weight[6][64], reduce[6][2];
+    __shared__ int offset[2][64];
+    float4 qa[3], qb[3];
+    float r[3];
+#pragma unroll
+    for (int a = 0; a < 3; ++a) {
+        const int h = kh * 3 + a;
+        const float4* query = (const float4*)(q + h * 128);
+        qa[a] = query[lane];
+        qb[a] = query[16 + lane];
+        r[a] = rel[h * 16 + lane];
+    }
+#pragma unroll
+    for (int j = 0; j < 64; j += 16) {
+        int i = j + (t >> 5), slot = base + i;
+        float s[3];
+#pragma unroll
+        for (int a = 0; a < 3; ++a) s[a] = -INFINITY;
+        int off = -1;
+        if (slot < live_count && !mask[slot] && pos[slot] <= row_position && pos[slot] > row_position - cap) {
+            int lag = row_position - pos[slot];
+            off = (slots[slot] * nk + kh) * 128;
+            const KV* key = k + off + 4 * lane;
+            const float4 ka = load_key(key), kb = load_key(key + 64);
+            const float coeff = lag < extent ? table[lag * 16 + lane] : 0.f;
+#pragma unroll
+            for (int a = 0; a < 3; ++a) {
+                float x = dot4(qa[a], ka) + dot4(qb[a], kb);
+                float bias = lag < extent ? r[a] * coeff : 0.f;
+#pragma unroll
+                for (int d = 8; d; d /= 2) {
+                    x += __shfl_down(x, d, 16);
+                    bias += __shfl_down(bias, d, 16);
+                }
+                s[a] = x * rsqrtf(128.f) + bias;
+            }
+        }
+        if (!lane) {
+#pragma unroll
+            for (int a = 0; a < 3; ++a) score[kh_local * 3 + a][i] = s[a];
+            offset[kh_local][i] = off;
+        }
+    }
+    __syncthreads();
+    if (t < 6 * 32) {
+        const int head = t / 32, l = t % 32;
+        float high = fmaxf(score[head][l], score[head][l + 32]);
+#pragma unroll
+        for (int d = 16; d; d /= 2)
+            high = fmaxf(high, __shfl_xor(high, d, 32));
+        float a = offset[0][l] < 0 ? 0 : expf(score[head][l] - high),
+              b = offset[0][l + 32] < 0 ? 0 : expf(score[head][l + 32] - high);
+        weight[head][l] = a;
+        weight[head][l + 32] = b;
+        float sum = a + b;
+#pragma unroll
+        for (int d = 16; d; d /= 2)
+            sum += __shfl_down(sum, d, 32);
+        if (!l) {
+            reduce[head][0] = high;
+            reduce[head][1] = sum;
+        }
+    }
+    __syncthreads();
+    __shared__ float parts[6][8][128];
+    const int wave = t / 32, column = (t % 32) * 4;
+    const int value_head = wave >> 3, wave_in = wave & 7;
+    Pack acc[3] = {};
+#pragma unroll
+    for (int i = wave_in; i < 64; i += 8) {
+        const int off = offset[value_head][i];
+        if (off < 0) continue;
+        const Pack values = load_value(v + off + column);
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                acc[a][c] = fmaf(weight[value_head * 3 + a][i], values[c], acc[a][c]);
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < 3; ++a) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) parts[value_head * 3 + a][wave_in][column + c] = acc[a][c];
+    }
+    __syncthreads();
+    if (t < 128) {
+        const int h_base = pair_base * 3;
+        for (int head = 0; head < 6; ++head) {
+            float* dst = tmp + ((h_base + head) * splits + split) * 130;
+            float total = 0.0f;
+            for (int w = 0; w < 8; ++w) total += parts[head][w][t];
+            dst[t] = total;
+            if (t < 2) dst[128 + t] = reduce[head][t];
+        }
+    }
+}
+
 // Count the zero-valued sink once, including when every key is masked.
 __global__ void lag_merge(const float* tmp, const float* sink, const float* gate, float* out, int splits) {
     int h = blockIdx.x, t = threadIdx.x;
@@ -225,14 +338,25 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
         return hipErrorInvalidValue;
     if (grouped) {
         const int prefix = packed_rows / 64;
-        if (prefix) {
-            lag_partial<true, 3, _Float16, 64><<<dim3(nk, prefix), 256, 0, stream>>>(
-                q, reinterpret_cast<const _Float16*>(k), reinterpret_cast<const _Float16*>(v),
-                r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap);
-            if (auto err = hipGetLastError()) return err;
+        if (!(nk % 2)) {
+            if (prefix) {
+                lag_partial_pair<_Float16><<<dim3(nk / 2, prefix), 512, 0, stream>>>(
+                    q, reinterpret_cast<const _Float16*>(k), reinterpret_cast<const _Float16*>(v),
+                    r, table, slots, live, pos, mask, row, tmp, nk, extent, splits, cap);
+                if (auto err = hipGetLastError()) return err;
+            }
+            lag_partial_pair<float><<<dim3(nk / 2, splits - prefix), 512, 0, stream>>>(
+                q, k, v, r, table, slots, live, pos, mask, row, tmp, nk, extent, splits, cap, prefix);
+        } else {
+            if (prefix) {
+                lag_partial<true, 3, _Float16, 64><<<dim3(nk, prefix), 256, 0, stream>>>(
+                    q, reinterpret_cast<const _Float16*>(k), reinterpret_cast<const _Float16*>(v),
+                    r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap);
+                if (auto err = hipGetLastError()) return err;
+            }
+            lag_partial<true, 3, float, 64><<<dim3(nk, splits - prefix), 256, 0, stream>>>(
+                q, k, v, r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap, prefix);
         }
-        lag_partial<true, 3, float, 64><<<dim3(nk, splits - prefix), 256, 0, stream>>>(
-            q, k, v, r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap, prefix);
     } else if (cap > 1024 && splits <= 65535)
         lag_partial<true><<<dim3(h, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
                                                                row, tmp, h / nk, nk, extent, splits, cap);
