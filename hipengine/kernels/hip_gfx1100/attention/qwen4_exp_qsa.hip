@@ -1366,7 +1366,10 @@ __global__ __launch_bounds__(256) void qsa_score_h4_d128_rows_f32_kernel(
     row_limit = min(blocks, (first_position + query + 1) / ratio);
   }
   const float* q = query_tile + local_query * kQueryWidth;
-  for (int64_t block_base = 0; block_base < tile_limit; block_base += kTile) {
+  // A narrow append has only one query tile. Distribute its independent
+  // key tiles over the GPU; wide prefill still reuses each staged query.
+  for (int64_t block_base = static_cast<int64_t>(blockIdx.y) * kTile;
+       block_base < tile_limit; block_base += static_cast<int64_t>(gridDim.y) * kTile) {
     __syncthreads();
     for (int index = tid; index < kTile * kDim; index += 256) {
       const int64_t block = block_base + index / kDim;
@@ -2762,9 +2765,11 @@ extern "C" int hipengine_qwen4_exp_qsa_score_rows_f32(
       ratio <= 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
+  const uint32_t key_tiles = query_count <= 16
+      ? static_cast<uint32_t>(std::min<int64_t>(1 + (blocks - 1) / 16, 65535)) : 1;
   hipLaunchKernelGGL(
       qsa_score_h4_d128_rows_f32_kernel,
-      dim3(static_cast<uint32_t>((query_count + 15) / 16)), dim3(256), 0, stream,
+      dim3(static_cast<uint32_t>((query_count + 15) / 16), key_tiles), dim3(256), 0, stream,
       static_cast<const float*>(queries), static_cast<const float*>(pooled_keys),
       static_cast<float*>(scores), query_count, blocks, first_position, ratio);
   return static_cast<int>(hipGetLastError());
