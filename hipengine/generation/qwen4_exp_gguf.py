@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 import threading
 import time
@@ -2013,13 +2014,14 @@ def make_qwen4_exp_gguf_generator_gfx1151(
     vision_model_path: str | Path | None = None,
     max_sequence_length: int | None = None,
     resident_capacity: int | None = None,
-    prefill_chunk_size: int = 512,
+    prefill_chunk_size: int | None = 512,
+    backend: str = "hip_gfx1151",
 ) -> Qwen4ExpGGUFTextGenerator:
     return Qwen4ExpGGUFTextGenerator(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
-        backend="hip_gfx1151",
+        backend=backend,
         vision_model_path=vision_model_path,
         max_sequence_length=max_sequence_length,
         resident_capacity=resident_capacity,
@@ -2036,8 +2038,10 @@ def make_qwen4_exp_ud_q4_k_xl_generator_gfx1151(
     max_sequence_length: int | None = None,
     resident_capacity: int | None = None,
     prefill_chunk_size: int | None = None,
+    backend: str = "hip_gfx1151",
 ) -> Qwen4ExpGGUFTextGenerator:
     return make_qwen4_exp_gguf_generator_gfx1151(
+        backend=backend,
         model_path=model_path,weight_index=weight_index,model_plugin=model_plugin,
         vision_model_path=vision_model_path,max_sequence_length=max_sequence_length,
         resident_capacity=resident_capacity,
@@ -2064,6 +2068,10 @@ register_text_generator(
 # Qwen4-35B-A3B's UD-Q4_K_XL is a second storage layout of the same architecture
 # (Q6_K / Q5_K down experts, IQ4_NL embeddings, merged tensors). It constructs
 # through the same generator; its execution-profile plans are registered apart.
+register_text_generator(
+    model="qwen4_exp_gguf", backend="hip_gfx1100", quant=QWEN4_35B_A3B_UD_Q4_K_XL,
+    factory=partial(make_qwen4_exp_ud_q4_k_xl_generator_gfx1151, backend="hip_gfx1100"),
+)
 register_text_generator(
     model="qwen4_exp_gguf",backend="hip_gfx1151",quant=QWEN4_35B_A3B_UD_Q4_K_XL,
     factory=make_qwen4_exp_ud_q4_k_xl_generator_gfx1151,

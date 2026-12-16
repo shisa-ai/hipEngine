@@ -181,6 +181,7 @@ def register_builtin_generators() -> None:
         register_qwen36_gguf_gfx1151_profiles,
     )
     from hipengine.generation.qwen4_exp_profiles import (
+        register_qwen4_exp_gfx1100_profiles,
         register_qwen4_exp_gfx1151_profiles,
     )
 
@@ -191,6 +192,7 @@ def register_builtin_generators() -> None:
     register_qwen36_moe_gguf_gfx1100_profiles()
     register_qwen36_gguf_gfx1151_profiles()
     register_qwen38_gguf_gfx1151_profiles()
+    register_qwen4_exp_gfx1100_profiles()
     register_qwen4_exp_gfx1151_profiles()
 
 

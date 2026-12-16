@@ -1,4 +1,4 @@
-"""Qwen4Exp gfx1151 strict and certified production prefill/decode plans."""
+"""Qwen4Exp gfx11 prefill and decode plans."""
 
 from __future__ import annotations
 
@@ -2297,10 +2297,35 @@ def register_qwen4_exp_gfx1151_profiles(
         for quant in QWEN4_EXP_QUANTS
     }
     strict_plans[QWEN4_35B_A3B_QUANT] = _qwen4_35b_strict_selections()
+    _register_plans(QWEN4_EXP_BACKEND, strict_plans, gdn_prefill_variant)
+    return True
+
+
+def register_qwen4_exp_gfx1100_profiles() -> bool:
+    """Register the 35B geometry on the discrete RDNA3 backend."""
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels()
+    backend = "hip_gfx1100"
+    wanted = {RuntimeProfileKey(QWEN4_EXP_MODEL, backend, QWEN4_35B_A3B_QUANT, profile)
+              for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST)}
+    existing = set(registered_runtime_profile_keys())
+    if wanted <= existing:
+        return False
+    if existing & wanted:
+        raise RuntimeError("Qwen4Exp gfx1100 profile registry is partially populated")
+    _register_plans(backend, {QWEN4_35B_A3B_QUANT: _qwen4_35b_strict_selections()}, None)
+    return True
+
+
+def _register_plans(
+    backend: str, strict_plans: dict[str, tuple[VariantSelection, ...]],
+    gdn_prefill_variant: str | None,
+) -> None:
     for quant, strict_selections in strict_plans.items():
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
-            backend=QWEN4_EXP_BACKEND,
+            backend=backend,
             quant=quant,
             profile=ExecutionProfile.STRICT,
             plan=RuntimeProfilePlan(
@@ -2312,7 +2337,7 @@ def register_qwen4_exp_gfx1151_profiles(
         )
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
-            backend=QWEN4_EXP_BACKEND,
+            backend=backend,
             quant=quant,
             profile=ExecutionProfile.PRODUCTION,
             plan=RuntimeProfilePlan(
@@ -2326,9 +2351,11 @@ def register_qwen4_exp_gfx1151_profiles(
             ),
         )
     for quant in FAST_QUANTS:
+        if quant not in strict_plans:
+            continue
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
-            backend=QWEN4_EXP_BACKEND,
+            backend=backend,
             quant=quant,
             profile=ExecutionProfile.FAST,
             plan=RuntimeProfilePlan(
@@ -2340,7 +2367,6 @@ def register_qwen4_exp_gfx1151_profiles(
                 binder=_production_binder,
             ),
         )
-    return True
 
 
 def qwen4_exp_gfx1151_profiles_registered() -> bool:
@@ -2362,5 +2388,6 @@ __all__ = [
     "QWEN4_35B_A3B_QUANT",
     "UD_LANE_QUANTS",
     "qwen4_exp_gfx1151_profiles_registered",
+    "register_qwen4_exp_gfx1100_profiles",
     "register_qwen4_exp_gfx1151_profiles",
 ]
