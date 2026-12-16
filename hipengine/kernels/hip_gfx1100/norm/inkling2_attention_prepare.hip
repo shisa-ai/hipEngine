@@ -107,16 +107,39 @@ __device__ __forceinline__ float convolve_head(const DecodeKV& kv, bool key, con
             const int ch = head * dim + col;
             float* h = history + ch * kv.taps;
             const float input = x[ch];
-            float carry = input, sum = 0;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                if (i >= kv.taps) break;
-                const float previous = h[i];
-                h[i] = carry;
-                float tap = fixed[ch * kv.taps + i];
-                if (delta) tap += delta[head * kv.taps + i];
-                sum += carry * tap;
-                carry = previous;
+            float sum = 0;
+            if (kv.taps == 4) {
+                const float4 previous = *reinterpret_cast<const float4*>(h);
+                const float4 taps4 = *reinterpret_cast<const float4*>(fixed + ch * 4);
+                float t0 = taps4.x, t1 = taps4.y, t2 = taps4.z, t3 = taps4.w;
+                if (delta) {
+                    const float4 d4 = *reinterpret_cast<const float4*>(delta + head * 4);
+                    t0 += d4.x;
+                    t1 += d4.y;
+                    t2 += d4.z;
+                    t3 += d4.w;
+                }
+                *reinterpret_cast<float4*>(h) = make_float4(input, previous.x, previous.y, previous.z);
+                float carry = input;
+                sum += carry * t0;
+                carry = previous.x;
+                sum += carry * t1;
+                carry = previous.y;
+                sum += carry * t2;
+                carry = previous.z;
+                sum += carry * t3;
+            } else {
+                float carry = input;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    if (i >= kv.taps) break;
+                    const float previous = h[i];
+                    h[i] = carry;
+                    float tap = fixed[ch * kv.taps + i];
+                    if (delta) tap += delta[head * kv.taps + i];
+                    sum += carry * tap;
+                    carry = previous;
+                }
             }
             value = (input + sum) * kv.scale;
         }
