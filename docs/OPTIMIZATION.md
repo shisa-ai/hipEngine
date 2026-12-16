@@ -46,6 +46,12 @@ fusion, MTP), not from polishing a scalar kernel.
 
 ### DUODISCOVER: check the benchmark as well as the code
 
+Fix host, weights, profile, prompts, concurrency, timer boundaries and
+held-out regression limits before editing. Match drafting and report actual
+prompt counts, templates and cached tokens across engines. Use the same input
+IDs to isolate kernels. Keep the evaluator outside candidate edits. For MoE,
+preserve expert counts and routing locality; repeating one token changes both.
+
 1. **Choose the mechanism and replay together.** Name the target workload,
    protected shapes and the traffic, cache state and dispatch costs the replay
    preserves or omits. Time it against a full run. For a single candidate or
