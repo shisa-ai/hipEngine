@@ -216,6 +216,7 @@ def _build_decode_values(target_arch):
 def _flash_library(target_arch):
     path = Path(__file__).with_name('inkling2_flash_decode.hip')
     return build_hip(sources=[path], family='inkling2_flash_decode', profile='decode', target_arch=target_arch,
+                     extra_flags=('-DINKLING_GROUP_SHORT',) if target_arch == 'gfx1151' else (),
                      output_name='inkling2_flash_decode.so')
 
 

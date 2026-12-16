@@ -2011,7 +2011,15 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_checked_full_rows_f32_f32_out,
         gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
+        gguf_q8_0_group5_pack8_f32_f32_out,
     )
+    from hipengine.kernels.hip_gfx1100.moe.inkling2_route_tiles import launch_decode_routes
+    routes = KernelKey(_capability('BACKEND'), 'inkling2_router', 'f32', 'top8_128')
+    if replace or not is_registered(routes):
+        register(routes, launch_decode_routes, replace=replace)
+    group5 = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "group5_pack8_f32_f32_out")
+    if replace or not is_registered(group5):
+        register(group5, gguf_q8_0_group5_pack8_f32_f32_out, replace=replace)
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
         gguf_q4_k_selected_wavecol_aligned_gemv_f32_f32_out,
         gguf_q4_k_selected_wavecol_pairrows_routebranch_f32,

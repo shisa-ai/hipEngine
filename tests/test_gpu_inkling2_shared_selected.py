@@ -146,6 +146,34 @@ def test_shared_gate_up_situ_matches_the_two_kernels(n, width, group, scaled):
         np.testing.assert_allclose(actual, ref, rtol=2e-5, atol=2e-4)
 
 
+def test_gate_codebook():
+    """Isolate each scale and nibble with a one-hot input in either packed position."""
+    arch = _available()
+    rt = get_hip_runtime()
+    width = 256 * 16
+    weights = np.zeros((1, 2 * width, 1, 36), dtype=np.uint8)
+    weights[0, :, 0, 0] = np.tile(np.repeat(np.arange(256), 16), 2)
+    weights[0, :, 0, 4] = np.tile(np.arange(16) * 17, 512)
+    x = np.zeros((2, 64), dtype=np.float32)
+    x[0, 0] = x[1, 8] = 1
+    ids = np.zeros(2, dtype=np.int32)
+    gate, up = np.split(_reference(x, weights, ids, None, 1, 64, 2 * width), 2, axis=-1)
+    expected = split_expert_activation(gate.astype(np.float64), up.astype(np.float64), 7., 9.)
+    actual = np.full((2, width), np.nan, np.float32)
+    with ExitStack() as stack:
+        def put(a):
+            p = rt.malloc(a.nbytes)
+            stack.callback(rt.free, p)
+            rt.memcpy(p, a.ctypes.data, a.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            return p
+
+        y = put(actual)
+        _launch_shared_situ(put(x), put(weights), y, put(ids), 0, 2, 1, 64, width, 7., 9.,
+                            target_arch=arch, routes_per_input=1)
+        rt.memcpy(actual.ctypes.data, y, actual.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-4)
+
+
 def test_replicated_rows_equal_the_source_row():
     from hipengine.core.hip import HipMemcpyKind as Copy
 

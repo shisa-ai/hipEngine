@@ -16,12 +16,32 @@ __device__ __forceinline__ float decode_scale(uint8_t code) {
     return code == 0x7f ? 0.0f : significand * power;
 }
 
+__device__ __forceinline__ float expert_scale(uint8_t code) {
+#if defined(__gfx1151__)
+    // Align the E4M3 fields with binary16, then correct the bias and doubled FP4 table.
+    const uint16_t bits = (code & 127u) << 7;
+    return code == 127 ? 0.0f : static_cast<float>(__builtin_bit_cast(_Float16, bits)) * 128.0f;
+#else
+    return decode_scale(code);
+#endif
+}
+
 template<bool register_fp4 = false>
 __device__ __forceinline__ int decode_fp4(unsigned code) {
     constexpr int magnitude[] = {0, 1, 2, 3, 4, 6, 8, 12};
     // Four-bit magnitudes in ascending code order; no per-lane table load.
     const int value = register_fp4 ? (0xc8643210u >> (4 * (code & 7))) & 15 : magnitude[code & 7];
     return code & 8 ? -value : value;
+}
+
+__device__ __forceinline__ float expert_value(unsigned code) {
+#if defined(__gfx1151__)
+    const unsigned byte = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, code & 7) & 255;
+    const uint16_t bits = (byte << 8) | ((code & 8) << 12);
+    return static_cast<float>(__builtin_bit_cast(_Float16, bits));
+#else
+    return decode_fp4<true>(code);
+#endif
 }
 
 template<bool selected, bool register_fp4 = false>
@@ -135,15 +155,18 @@ __global__ __launch_bounds__(wave * waves_per_block) void gguf_nvfp4_selected_sh
     const int group = lane / 8;
     const int first = group * 16 + lane % 8;
     float gate = 0.0f, up = 0.0f;
+#if defined(__gfx1151__)
+    #pragma unroll 4
+#endif
     for (int b = 0; b < blocks; ++b) {
-        const float gate_scale = decode_scale(gate_row[group]);
-        const float up_scale = decode_scale(up_row[group]);
+        const float gate_scale = expert_scale(gate_row[group]);
+        const float up_scale = expert_scale(up_row[group]);
         const unsigned gate_codes = gate_row[4 + lane], up_codes = up_row[4 + lane];
         const float lo = input[first], hi = input[first + 8];
-        gate = fmaf(gate_scale * decode_fp4<true>(gate_codes & 15), lo, gate);
-        gate = fmaf(gate_scale * decode_fp4<true>(gate_codes >> 4), hi, gate);
-        up = fmaf(up_scale * decode_fp4<true>(up_codes & 15), lo, up);
-        up = fmaf(up_scale * decode_fp4<true>(up_codes >> 4), hi, up);
+        gate = fmaf(gate_scale * expert_value(gate_codes & 15), lo, gate);
+        gate = fmaf(gate_scale * expert_value(gate_codes >> 4), hi, gate);
+        up = fmaf(up_scale * expert_value(up_codes & 15), lo, up);
+        up = fmaf(up_scale * expert_value(up_codes >> 4), hi, up);
         gate_row += bytes_per_block;
         up_row += bytes_per_block;
         input += values_per_block;
@@ -333,12 +356,16 @@ __global__ __launch_bounds__(8 * wave) void gguf_nvfp4_top8_down_mix_kernel(
         const size_t row = static_cast<size_t>(expert) * outputs + blockIdx.x;
         const auto* packed = weights + row * blocks * bytes_per_block;
         const float* input = x + route * inputs + first;
+#if defined(__gfx1151__)
+        #pragma unroll 18
+#else
         #pragma unroll 3
+#endif
         for (int b = 0; b < blocks; ++b) {
-            const float scale = decode_scale(packed[group]);
+            const float scale = expert_scale(packed[group]);
             const unsigned codes = packed[4 + lane];
-            sum = fmaf(scale * decode_fp4<true>(codes & 15), input[0], sum);
-            sum = fmaf(scale * decode_fp4<true>(codes >> 4), input[8], sum);
+            sum = fmaf(scale * expert_value(codes & 15), input[0], sum);
+            sum = fmaf(scale * expert_value(codes >> 4), input[8], sum);
             packed += bytes_per_block;
             input += values_per_block;
         }

@@ -230,7 +230,12 @@ __global__ void decode_table_scores(
     const int lane = threadIdx.x % 32;
     const int head = blockIdx.y;
     if (head == nq) {
+#if defined(__gfx1151__)
+        // Partition gains across the score grid instead of duplicating the entire row.
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nq * dim; i += blockDim.x * blocks) {
+#else
         for (int i = threadIdx.x; i < nq * dim; i += blockDim.x) {
+#endif
             const float g = gate[i];
             const float z = expf(-fabsf(g));
             gain[i] = (g >= 0.0f ? 1.0f : z) / (1.0f + z);

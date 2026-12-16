@@ -100,6 +100,9 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._device_route_interim = None
         self._device_route_out = None
         self._router_bias_cache: dict[int, int] = {}
+        routes = KernelKey(backend, 'inkling2_router', 'f32', 'top8_128')
+        self._decode_routes = (resolve(backend=backend, layer=routes.layer, quant=routes.quant, variant=routes.variant)
+                               if is_registered(routes) else None)
         self._route_scale_cache: dict[str, int] = {}
         self._route_buffer_handles = []
         self._route_state = None
@@ -121,6 +124,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._q8_group = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=grouped.layer,
                                                           quant=grouped.quant, variant=grouped.variant))
                           if self._q8_decode and is_registered(grouped) else None)
+        five = KernelKey(backend, 'linear', 'gguf_q8_0', 'group5_pack8_f32_f32_out')
+        self._five = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=five.layer,
+                                                       quant=five.quant, variant=five.variant))
+                      if self._q8_group and is_registered(five) else None)
         # `wide_dense` names the tile a prompt block's Q8_0 projections take, or None for the exact kernel.
         self.wide_dense = wide_dense
         if wide_dense is not None and wide_dense not in _WIDE_DENSE_MIN_ROWS:
@@ -595,7 +602,13 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                        if packed == Q.Q8_0 and n == plan.hidden and m >= _Q8_DECODE_MIN_OUTPUTS and not m % 8]
         done = set()
         if len(grouped) == 4:
-            self._q8_group(grouped, plan.hidden)
+            narrow = [(src, weight.ptr, dst, m) for src, (weight, (m, n), packed), dst, _ in projections
+                      if packed == Q.Q8_0 and n == plan.hidden and m < _Q8_DECODE_MIN_OUTPUTS and not m % 8]
+            if self._five and len(narrow) == 1:
+                grouped += narrow
+                self._five(grouped, plan.hidden)
+            else:
+                self._q8_group(grouped, plan.hidden)
             done = {dst for _, _, dst, _ in grouped}
         for src, matrix, dst, consume in projections:
             if dst not in done:
@@ -1060,18 +1073,19 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                 raise RuntimeError("Inkling GGUF device projection residency is closed")
             state = self._route_buffers(rows, top_k, experts)
             bias_ptr = self._router_bias_ptr(visit.weight_layer, layer, experts)
-            laguna_sigmoid_correction_topk_f32(
-                int(logits_ptr), int(bias_ptr), state["routing"], state["selection"],
-                state["ids64"], state["norm"], state["scaled"],
-                int(rows), experts, top_k, float(self._weights.mapping.route_scale), stream=capture_stream())
             gate_table = self._bank_scale_device(layer.gate_up)
             down_table = self._bank_scale_device(layer.down)
-            launch_route_ids_i32(state["ids64"], routes, gate_table or None,
-                                 state["gate_scales"] if gate_table else None,
-                                 state["ids32"], stream=capture_stream())
-            launch_route_ids_i32(state["ids64"], routes, down_table or None,
-                                 state["down_scales"] if down_table else None,
-                                 state["ids32"], stream=capture_stream())
+            args = (int(logits_ptr), int(bias_ptr), state['routing'], state['selection'], state['ids64'],
+                    state['norm'], state['scaled'])
+            scale = float(self._weights.mapping.route_scale)
+            if self._decode_routes and (rows, experts, top_k) == (1, 128, 8):
+                self._decode_routes(*args, state['ids32'], gate_table, state['gate_scales'], down_table,
+                                    state['down_scales'], scale)
+            else:
+                laguna_sigmoid_correction_topk_f32(*args, int(rows), experts, top_k, scale, stream=capture_stream())
+                for table, name in ((gate_table, 'gate_scales'), (down_table, 'down_scales')):
+                    launch_route_ids_i32(state['ids64'], routes, table or None, state[name] if table else None,
+                                         state['ids32'], stream=capture_stream())
             return {"ids": state["ids32"], "ids64": state["ids64"], "mix": state["scaled"],
                     "gate_scales": state["gate_scales"] if gate_table else 0,
                     "down_scales": state["down_scales"] if down_table else 0,

@@ -463,6 +463,46 @@ __global__ void gguf_k_prefill_out_kernel(
   const scalar_t* __restrict__ x_row = x + static_cast<int64_t>(row) * in_features;
 
   float acc = 0.0f;
+#if defined(__gfx1151__)
+  if constexpr (selected && (qtype == 5 || qtype == 8)) {
+    if (blockDim.x == 128) {
+      if constexpr (qtype == 5) {
+        // One wave decodes the whole Q5_K block. Keep four independent
+        // partials to reproduce the 128-thread reduction in wave order.
+        if (threadIdx.x >= 32) return;
+        const int lane = threadIdx.x;
+        float partial[4] = {};
+        #pragma unroll 3
+        for (int b = 0; b < in_features / QK_K; ++b) {
+          const auto* block = weight_row + static_cast<int64_t>(b) * Q5_K_BLOCK_BYTES;
+          const float d = fp16_bytes_to_float(block);
+          const float dm = fp16_bytes_to_float(block + 2);
+          #pragma unroll
+          for (int group = 0; group < 8; ++group) {
+            const float w = d * q4_k_scale(block + 4, group) * q5_k_quant(block, group, lane)
+                          - dm * q4_k_min(block + 4, group);
+            partial[group & 3] += scalar_to_float<scalar_t>(x_row[b * QK_K + lane + 32 * group]) * w;
+          }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          for (int shift = 16; shift; shift >>= 1) partial[i] += __shfl_down(partial[i], shift);
+          acc += partial[i];
+        }
+        if (lane == 0) store_output<out_t>(out, output_index, scales ? acc * scales[row] : acc);
+        return;
+      } else {
+        #pragma unroll 4
+        for (int k = threadIdx.x; k < in_features; k += 128) {
+          acc += scalar_to_float<scalar_t>(x_row[k]) * q8_0_weight(weight_row, k);
+        }
+      }
+      const float sum = reduce_block_sum(acc);
+      if (threadIdx.x == 0) store_output<out_t>(out, output_index, scales ? sum * scales[row] : sum);
+      return;
+    }
+  }
+#endif
   for (int k = threadIdx.x; k < in_features; k += blockDim.x) {
     const float xv = scalar_to_float<scalar_t>(x_row[k]);
     float wv;
@@ -1944,7 +1984,7 @@ __global__ void gguf_k_selected_silu_prefill_out_kernel(
   }
 }
 
-template <typename scalar_t, typename out_t, int qtype, bool convolve = false>
+template <typename scalar_t, typename out_t, int qtype, bool convolve = false, bool grouped = false>
 __device__ __forceinline__ void pack8_project(
     const scalar_t* __restrict__ x,
     const uint8_t* __restrict__ qweight,
@@ -1972,7 +2012,20 @@ __device__ __forceinline__ void pack8_project(
 
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
   float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
-  for (int k = tid; k < in_features; k += blockDim.x) {
+  if constexpr (grouped) {
+    #pragma unroll 2
+    for (int k = tid; k < in_features; k += 128) {
+      const float xv = x_row[k];
+      acc0 += xv * q8_0_weight(w0, k);
+      acc1 += xv * q8_0_weight(w1, k);
+      acc2 += xv * q8_0_weight(w2, k);
+      acc3 += xv * q8_0_weight(w3, k);
+      acc4 += xv * q8_0_weight(w4, k);
+      acc5 += xv * q8_0_weight(w5, k);
+      acc6 += xv * q8_0_weight(w6, k);
+      acc7 += xv * q8_0_weight(w7, k);
+    }
+  } else for (int k = tid; k < in_features; k += blockDim.x) {
     const float xv = scalar_to_float<scalar_t>(x_row[k]);
     if constexpr (qtype == 8) {
       acc0 += xv * q8_0_weight(w0, k);
@@ -2074,6 +2127,19 @@ __global__ void gguf_q8_0_group4_pack8_kernel(
     }
   }
   pack8_project<float, float, 8>(a.x, a.w, a.y, 1, width, 8 * a.packs, a.packs, i);
+}
+
+__global__ void gguf_q8_0_group5_pack8_kernel(
+    Pack8Projection a, Pack8Projection b, Pack8Projection c, Pack8Projection d, Pack8Projection e, int width) {
+  int i = blockIdx.x;
+  if (i >= a.packs) { i -= a.packs; a = b;
+    if (i >= a.packs) { i -= a.packs; a = c;
+      if (i >= a.packs) { i -= a.packs; a = d;
+        if (i >= a.packs) { i -= a.packs; a = e; }
+      }
+    }
+  }
+  pack8_project<float, float, 8, false, true>(a.x, a.w, a.y, 1, width, 8 * a.packs, a.packs, i);
 }
 
 // gguf_k_pack8_prefill_out_kernel for ROWS rows at once: one block owns eight
@@ -5713,6 +5779,20 @@ extern "C" int hipengine_gguf_q8_0_pack8_conv_f32_f32_out(
     return hipErrorInvalidValue;
   gguf_q8_0_pack8_conv<<<m / 8, 128, 0, stream>>>(x, w, y, history, taps, n, m, width, scale);
   return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q8_0_group5_pack8_f32_f32_out(
+    const float* x0, const uint8_t* w0, float* y0, int m0,
+    const float* x1, const uint8_t* w1, float* y1, int m1,
+    const float* x2, const uint8_t* w2, float* y2, int m2,
+    const float* x3, const uint8_t* w3, float* y3, int m3,
+    const float* x4, const uint8_t* w4, float* y4, int m4, int width, hipStream_t stream) {
+  const int blocks = m0 / 8 + m1 / 8 + m2 / 8 + m3 / 8 + m4 / 8;
+  gguf_q8_0_group5_pack8_kernel<<<blocks, 128, 0, stream>>>(
+      Pack8Projection{x0, w0, y0, m0 / 8}, Pack8Projection{x1, w1, y1, m1 / 8},
+      Pack8Projection{x2, w2, y2, m2 / 8}, Pack8Projection{x3, w3, y3, m3 / 8},
+      Pack8Projection{x4, w4, y4, m4 / 8}, width);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_gguf_q8_0_group4_pack8_f32_f32_out(

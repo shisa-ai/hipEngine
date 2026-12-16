@@ -134,6 +134,15 @@ template <int R>
 __global__ void small_rows_kernel(const float* x, const float* w, float* y, int k, int m) {
     const int t = threadIdx.x, j = blockIdx.x;
     float a[R] = {};
+#if defined(__gfx1151__)
+    if (R == 1 && k == 9 * 256) {
+        #pragma unroll 9
+        for (int i = 0; i < 9; ++i) {
+            const int col = i * 256 + t;
+            a[0] += x[col] * w[j * k + col];
+        }
+    } else
+#endif
     for (int i = t; i < k; i += 256) {
         float weight = w[j * k + i];
         #pragma unroll

@@ -222,6 +222,11 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
     } else if (cap > 1024 && splits <= 65535)
         lag_partial<true><<<dim3(h, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
                                                                row, tmp, h / nk, nk, extent, splits, cap);
+#ifdef INKLING_GROUP_SHORT
+    else if (h / nk == 3 && uintptr_t(v) % 16 == 0)
+        lag_partial<false, 3><<<dim3(splits, nk), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
+                                                                  row, tmp, 3, nk, extent, splits, cap);
+#endif
     else
         lag_partial<false><<<dim3(splits, h), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
                                                                 row, tmp, h / nk, nk, extent, splits, cap);
