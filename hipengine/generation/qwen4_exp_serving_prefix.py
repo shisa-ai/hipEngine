@@ -18,6 +18,7 @@ import numpy as np
 
 from hipengine.kvcache import resolve_prefix_cache_mode
 from hipengine.runtime.qwen4_exp_prefix_cache import (
+    MIN_BRANCH_SUFFIX_TOKENS,
     MIN_CAPTURE_SPACING_TOKENS,
     MIN_PREFIX_TOKENS,
     PrefixCacheUnsupported,
@@ -130,6 +131,26 @@ class Qwen4ExpServingPrefix:
         row.prefill_tokens_seen = 0
 
     # -- prefill ----------------------------------------------------------
+
+    @staticmethod
+    def _prefix_chunk_length(row, length: int) -> int:
+        """Stop at a known branch point rather than checkpointing past it."""
+        start = row.prefill_tokens_seen
+        for earliest, depth, kind in row.prefix_targets:
+            if kind != "divergence" or not start < depth < start + length:
+                continue
+            # The row-split recurrence cycles through three four-token windows.
+            # Restarting mid-cycle changes FP32 rounding, which can change
+            # expert selection. Preserve the phase relative to this append.
+            cycle = 3 * 4
+            # A narrow suffix switches projection arithmetic and was slower
+            # than a wide tail on short edits. Replay some shared rows instead.
+            limit = min(depth, start + length - MIN_BRANCH_SUFFIX_TOKENS)
+            split = limit - (limit - start) % cycle
+            if (split >= earliest and split > start
+                    and split - row.prefix_last_capture >= MIN_CAPTURE_SPACING_TOKENS):
+                return split - start
+        return length
 
     def _capture_prefix(self, row) -> None:
         """Checkpoint a completed prefill boundary when it is worth keeping."""

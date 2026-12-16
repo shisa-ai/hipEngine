@@ -91,6 +91,37 @@ def test_rowsplit_matches_the_column_warp_owner_to_round_off(v_heads, rows):
     assert np.abs(core - parent).max() <= 1e-5 * max(1.0, np.abs(parent).max())
 
 
+def test_branch_checkpoint_preserves_rowsplit_window_phase():
+    from types import SimpleNamespace
+    from hipengine.generation.qwen4_exp_serving_prefix import Qwen4ExpServingPrefix
+
+    row = SimpleNamespace(prefill_tokens_seen=0, prefix_last_capture=0,
+                          prefix_targets=[(1, 769, 'divergence')])
+    rows, heads, dim = 1295, 32, 128
+    split = Qwen4ExpServingPrefix._prefix_chunk_length(row, rows)
+    assert 0 < split <= 769
+    rng = np.random.default_rng(412)
+    inputs = [rng.normal(0, 0.1, (rows, k)).astype(np.float32)
+              for k in (8192, heads * dim, heads, heads)]
+    weights = [rng.normal(-1, 0.1, heads).astype(np.float32),
+               -np.exp(rng.normal(-0.5, 0.1, heads)).astype(np.float32),
+               rng.normal(1, 0.05, dim).astype(np.float32)]
+    initial = rng.normal(0, 0.01, (heads, dim, dim)).astype(np.float32)
+    library = build_qwen4_exp_gdn_dpp(multi_column=True)
+    runtime = get_hip_runtime()
+
+    def run(begin, end, state):
+        return _run(qwen4_exp_gdn_prefill_rowsplit_f32,
+                    [x[begin:end] for x in inputs] + weights, state,
+                    end - begin, heads, library, runtime)
+
+    full, expected = run(0, rows, initial)
+    _, checkpoint = run(0, split, initial)
+    suffix, final = run(split, rows, checkpoint)
+    np.testing.assert_array_equal(suffix.view('u4'), full[split:].view('u4'))
+    np.testing.assert_array_equal(final.view('u4'), expected.view('u4'))
+
+
 def test_rowsplit_f16_image_is_the_cast_of_its_output():
     from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
 

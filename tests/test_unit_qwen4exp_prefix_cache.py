@@ -254,6 +254,25 @@ def test_lookup_needs_an_unmatched_suffix_and_draft_state_for_mtp() -> None:
     assert again is None and reason == "duplicate" and cache.entries == 1
 
 
+def test_shorter_edit_keeps_wide_tail_and_can_restore_an_earlier_branch():
+    arena = _Arena()
+    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
+    prompt = _tokens(1536, seed=4)
+    runner = _ArenaRunner(arena)
+    chain = PrefixChain()
+    for start, end in ((0, 516), (516, 1020)):
+        _prefill(runner, prompt[start:end])
+        chain, snapshot, _ = cache.capture(prompt[:end], runner, None, chain=chain,
+                                           previous_hidden=None, kind='divergence')
+        assert snapshot is not None
+    for suffix, expected in ((63, 516), (511, 516), (512, 1020), (516, 1020)):
+        lookup = cache.lookup(prompt[:1020 + suffix], need_draft=False)
+        assert lookup.matched_tokens == 1020
+        assert lookup.snapshot.depth == expected
+    cache.release_chain(chain)
+    cache.close()
+
+
 def test_budget_evicts_least_recently_used_and_frees_unshared_rows() -> None:
     arena = _Arena()
     runner = _ArenaRunner(arena)
@@ -337,11 +356,12 @@ class _Tokenizer:
         return ":".join(str(value) for value in ids)
 
 
-def _serving(monkeypatch, *, prefix_cache):
+def _serving(monkeypatch, *, prefix_cache, chunk=64):
     from tests._qwen4_exp_c1_control import select_request_owned_c1
     select_request_owned_c1(monkeypatch)
     arena = _Arena(1 << 24)
     primary = _ArenaRunner(arena)
+    primary.prefill_chunk_size = chunk
     generator = Qwen4ExpGGUFTextGenerator(
         model_path="unused.gguf", weight_index=SimpleNamespace(),
         model_plugin=SimpleNamespace(), tokenizer=_Tokenizer(), runner=primary,
@@ -353,7 +373,7 @@ def _serving(monkeypatch, *, prefix_cache):
     )
     driver = SubmitPollTextGenerator(
         generator,
-        config=EngineLoopConfig(max_active_requests=1, max_prefill_chunk_tokens=64,
+        config=EngineLoopConfig(max_active_requests=1, max_prefill_chunk_tokens=chunk,
                                 prefix_cache=prefix_cache),
     )
     return driver, generator
@@ -392,6 +412,24 @@ def test_resident_runner_reuses_the_previous_turn_and_matches_cold_output(monkey
     assert observability["mode"] == "radix" and observability["snapshot_entries"] >= 2
     off_block = cold[1].telemetry.diagnostics["prefix_cache"]
     assert off_block["hit"] is False and off_block["fallback_reason"] == "cache_off"
+
+
+@pytest.mark.parametrize('shared, reused', [(511, 0), (512, 0), (515, 0), (516, 516), (769, 768)])
+def test_wide_chunk_checkpoints_observed_divergence(monkeypatch, shared, reused):
+    prompts = ['a' * shared + suffix * 512 for suffix in 'bcd']
+    results = {}
+    for mode in ('off', 'radix'):
+        driver, _ = _serving(monkeypatch, prefix_cache=mode, chunk=1536)
+        try:
+            results[mode] = [driver.generate_detailed(GenerationRequest(
+                prompts=(prompt,), max_tokens=4, temperature=0.0, top_p=1.0, ignore_eos=True,
+            ))[0] for prompt in prompts]
+        finally:
+            driver.close()
+    assert [o.generated_token_ids for o in results['radix']] == [
+        o.generated_token_ids for o in results['off']]
+    assert [o.telemetry.diagnostics['prefix_cache']['reused_tokens']
+            for o in results['radix']] == [0, 0, reused]
 
 
 def test_reserve_admission_moves_the_prompt_cursor_past_reused_tokens(monkeypatch) -> None:
@@ -478,6 +516,45 @@ def test_unstarted_request_does_not_fabricate_phase_durations(monkeypatch) -> No
     assert phases["prefill_wall_ms"] is None
     assert phases["decode_wall_ms"] is None
     assert phases["complete"] is False
+
+
+@pytest.mark.parametrize('length, split', [(1027, 1027), (1028, 516), (1080, 564), (1537, 768)])
+def test_branch_split_keeps_a_wide_suffix(length, split):
+    row = SimpleNamespace(prefill_tokens_seen=0, prefix_last_capture=0,
+                          prefix_targets=[(1, 769, 'divergence')])
+    assert Qwen4ExpResidentServingRunner._prefix_chunk_length(row, length) == split
+
+
+def test_suspended_branch_prefill_finishes_shared_rows_before_suffix(monkeypatch):
+    driver, generator = _serving(monkeypatch, prefix_cache="radix", chunk=1024)
+    native = generator._resident_model_runner
+    prompt = tuple([1] * 521 + [2] * 512)
+    request = GenerationRequest(prompts=(prompt,), max_tokens=4, temperature=0.0,
+                                top_p=1.0, ignore_eos=True)
+    native.register_batch((9,), request, prompt_rows=(prompt,))
+    row = native._row(9)
+    row.runner = generator.runner
+    row.prefix_targets = [(1, 521, "divergence")]
+    calls = []
+
+    def resume(tokens, **kwargs):
+        calls.append(tokens)
+        if len(calls) == 1:
+            row.runner._pending_prefill_append = (None, None, tokens)
+            return None
+        row.runner._pending_prefill_append = None
+        return row.runner.prefill_append(tokens, **kwargs)
+
+    monkeypatch.setattr(row.runner, "prefill_append_resumable", resume, raising=False)
+    try:
+        assert not native._prefill_row(row, prompt, resumable=True)
+        assert row.prefill_tokens_seen == 0
+        assert native._prefill_row(row, prompt, resumable=True)
+        assert calls == [prompt[:516], prompt[:516]]
+        assert generator.runner.prefill_calls == [516, 517]
+        assert row.prefill_tokens_seen == len(prompt)
+    finally:
+        driver.close()
 
 
 def test_prefill_clock_includes_resumed_work_draft_catchup_and_batch_import(monkeypatch) -> None:

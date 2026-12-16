@@ -39,6 +39,8 @@ from hipengine.core.memory import DeviceBuffer, free, malloc
 MIN_PREFIX_TOKENS = 256
 # A capture closer than this to the previous one on the same row adds little.
 MIN_CAPTURE_SPACING_TOKENS = 512
+# Short edits can switch a wide prefill to different projection arithmetic.
+MIN_BRANCH_SUFFIX_TOKENS = 512
 # Long prompts also keep evenly spaced checkpoints so an edit deep in the
 # history restores near the edit rather than from the start.
 GRID_MIN_PROMPT_TOKENS = 8192
@@ -350,6 +352,8 @@ class Qwen4ExpPrefixCache:
             matched = max(matched, common)
             if common != depth or depth >= length:
                 continue
+            if snapshot.kind == "divergence" and length - depth < MIN_BRANCH_SUFFIX_TOKENS:
+                continue
             if need_draft and not snapshot.has_draft:
                 saw_depth_only = True
                 continue
@@ -565,6 +569,7 @@ class Qwen4ExpPrefixCache:
 
 
 __all__ = [
+    "MIN_BRANCH_SUFFIX_TOKENS",
     "MIN_CAPTURE_SPACING_TOKENS",
     "MIN_PREFIX_TOKENS",
     "PrefixCacheUnsupported",

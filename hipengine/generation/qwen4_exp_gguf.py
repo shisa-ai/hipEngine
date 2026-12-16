@@ -1426,9 +1426,16 @@ class Qwen4ExpResidentServingRunner(
                 prefill_kwargs["hidden_seed_consumer"] = lambda tokens, buffer: self._consume_mtp_hidden(row, tokens, buffer)
         pending = getattr(row.runner, "_pending_prefill_append", None)
         resume = getattr(row.runner, "prefill_append_resumable", None)
-        rest = ()
+        # A suspended append owns its exact token tuple. Otherwise checkpoint
+        # the shared prefix before consuming the rest of this scheduler slice.
+        # MTP primes the draft over the original chunk's hidden-seed buffer.
+        if pending is not None:
+            pending_tokens = pending[2]
+        elif row.mtp_budget or not row.prefix_targets:
+            pending_tokens = chunk
+        else:
+            pending_tokens = chunk[:self._prefix_chunk_length(row, len(chunk))]
         if callable(resume) and (resumable or pending is not None):
-            pending_tokens = pending[2] if pending is not None else chunk
             if chunk[:len(pending_tokens)] != pending_tokens:
                 raise RuntimeError("Qwen4Exp resumed prefill chunk drift")
             result = resume(pending_tokens, **prefill_kwargs)
@@ -1436,10 +1443,10 @@ class Qwen4ExpResidentServingRunner(
                 result = resume(pending_tokens, **prefill_kwargs)
             if result is None:
                 return False
-            rest = chunk[len(pending_tokens):]
-            chunk = pending_tokens
         else:
-            result = row.runner.prefill_append(chunk, **prefill_kwargs)
+            result = row.runner.prefill_append(pending_tokens, **prefill_kwargs)
+        rest = chunk[len(pending_tokens):]
+        chunk = pending_tokens
         self._check_request_live(row)
         if row.mtp_budget:
             self._prefill_mtp(row, chunk, result)
