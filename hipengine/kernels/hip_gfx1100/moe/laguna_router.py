@@ -156,6 +156,81 @@ def laguna_sigmoid_correction_topk_f32(
         runtime.check(int(err))
 
 
+_ROUTE_SYMBOL = "hipengine_laguna_sigmoid_correction_topk_route_f32"
+_ROUTE_ARGTYPES = (
+    ctypes.c_void_p,  # logits [tokens, experts] f32
+    ctypes.c_void_p,  # correction bias [experts] f32
+    ctypes.c_void_p,  # unbiased sigmoid scores [tokens, experts] f32
+    ctypes.c_void_p,  # corrected selection scores [tokens, experts] f32
+    ctypes.c_void_p,  # selected ids [tokens, top_k] i64
+    ctypes.c_void_p,  # normalized unbiased weights [tokens, top_k] f32
+    ctypes.c_void_p,  # scaled normalized weights [tokens, top_k] f32
+    ctypes.c_void_p,  # gate scale table [experts] f32 or NULL
+    ctypes.c_void_p,  # gate scales [tokens, top_k] f32 or NULL
+    ctypes.c_void_p,  # down scale table [experts] f32 or NULL
+    ctypes.c_void_p,  # down scales [tokens, top_k] f32 or NULL
+    ctypes.c_void_p,  # ids32 [tokens, top_k] i32
+    ctypes.c_int64,
+    ctypes.c_int64,
+    ctypes.c_int64,
+    ctypes.c_float,
+    ctypes.c_int64,
+    ctypes.c_void_p,
+)
+
+
+def laguna_sigmoid_correction_topk_route_f32(
+    logits_ptr: int,
+    correction_bias_ptr: int,
+    routing_scores_ptr: int,
+    selection_scores_ptr: int,
+    selected_ptr: int,
+    routing_ptr: int,
+    scaled_routing_ptr: int,
+    gate_scale_table_ptr: int,
+    gate_scales_ptr: int,
+    down_scale_table_ptr: int,
+    down_scales_ptr: int,
+    ids32_ptr: int,
+    tokens: int,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float,
+    *,
+    threads: int = _THREADS,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Sigmoid correction top-k plus the i32 ids and gate/down scale gathers."""
+    _check_shape(tokens, num_experts, top_k, routed_scaling_factor, threads)
+    library = library or build_laguna_router(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(library, _ROUTE_SYMBOL, _ROUTE_ARGTYPES, ctypes.c_int)
+    err = fn(
+        logits_ptr,
+        correction_bias_ptr,
+        routing_scores_ptr,
+        selection_scores_ptr,
+        selected_ptr,
+        routing_ptr,
+        scaled_routing_ptr,
+        gate_scale_table_ptr,
+        gate_scales_ptr,
+        down_scale_table_ptr,
+        down_scales_ptr,
+        ids32_ptr,
+        tokens,
+        num_experts,
+        top_k,
+        float(routed_scaling_factor),
+        threads,
+        capture_stream() if not stream else stream,
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
 def laguna_sigmoid_correction_topk_compact_wave32_f32(
     logits_ptr: int,
     correction_bias_ptr: int,

@@ -13,7 +13,9 @@ from hipengine.kernels.backends import hip_target_arch_for_backend, load_backend
 from hipengine.kernels.hip_gfx1100.moe.inkling2_route_tiles import (
     build_inkling2_route_tiles, launch_route_ids_i32, launch_route_tiles,
 )
-from hipengine.kernels.hip_gfx1100.moe.laguna_router import laguna_sigmoid_correction_topk_f32
+from hipengine.kernels.hip_gfx1100.moe.laguna_router import (
+    laguna_sigmoid_correction_topk_f32, laguna_sigmoid_correction_topk_route_f32,
+)
 from hipengine.kernels.hip_gfx1100.quant import (  # noqa: F401
     gguf_nvfp4_gemv, gguf_nvfp4_q8_dot, gguf_q8_0_dense_wide, inkling2_experts,
 )
@@ -1073,18 +1075,15 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                 raise RuntimeError("Inkling GGUF device projection residency is closed")
             state = self._route_buffers(rows, top_k, experts)
             bias_ptr = self._router_bias_ptr(visit.weight_layer, layer, experts)
-            laguna_sigmoid_correction_topk_f32(
-                int(logits_ptr), int(bias_ptr), state["routing"], state["selection"],
-                state["ids64"], state["norm"], state["scaled"],
-                int(rows), experts, top_k, float(self._weights.mapping.route_scale), stream=capture_stream())
             gate_table = self._bank_scale_device(layer.gate_up)
             down_table = self._bank_scale_device(layer.down)
-            launch_route_ids_i32(state["ids64"], routes, gate_table or None,
-                                 state["gate_scales"] if gate_table else None,
-                                 state["ids32"], stream=capture_stream())
-            launch_route_ids_i32(state["ids64"], routes, down_table or None,
-                                 state["down_scales"] if down_table else None,
-                                 state["ids32"], stream=capture_stream())
+            laguna_sigmoid_correction_topk_route_f32(
+                int(logits_ptr), int(bias_ptr), state["routing"], state["selection"],
+                state["ids64"], state["norm"], state["scaled"],
+                gate_table, state["gate_scales"] if gate_table else 0,
+                down_table, state["down_scales"] if down_table else 0,
+                state["ids32"], int(rows), experts, top_k,
+                float(self._weights.mapping.route_scale), stream=capture_stream())
             return {"ids": state["ids32"], "ids64": state["ids64"], "mix": state["scaled"],
                     "gate_scales": state["gate_scales"] if gate_table else 0,
                     "down_scales": state["down_scales"] if down_table else 0,
