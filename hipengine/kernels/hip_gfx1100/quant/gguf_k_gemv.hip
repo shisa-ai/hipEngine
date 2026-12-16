@@ -463,6 +463,46 @@ __global__ void gguf_k_prefill_out_kernel(
   const scalar_t* __restrict__ x_row = x + static_cast<int64_t>(row) * in_features;
 
   float acc = 0.0f;
+#if defined(__gfx1151__)
+  if constexpr (selected && (qtype == 5 || qtype == 8)) {
+    if (blockDim.x == 128) {
+      if constexpr (qtype == 5) {
+        // One wave decodes the whole Q5_K block. Keep four independent
+        // partials to reproduce the 128-thread reduction in wave order.
+        if (threadIdx.x >= 32) return;
+        const int lane = threadIdx.x;
+        float partial[4] = {};
+        #pragma unroll 3
+        for (int b = 0; b < in_features / QK_K; ++b) {
+          const auto* block = weight_row + static_cast<int64_t>(b) * Q5_K_BLOCK_BYTES;
+          const float d = fp16_bytes_to_float(block);
+          const float dm = fp16_bytes_to_float(block + 2);
+          #pragma unroll
+          for (int group = 0; group < 8; ++group) {
+            const float w = d * q4_k_scale(block + 4, group) * q5_k_quant(block, group, lane)
+                          - dm * q4_k_min(block + 4, group);
+            partial[group & 3] += scalar_to_float<scalar_t>(x_row[b * QK_K + lane + 32 * group]) * w;
+          }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          for (int shift = 16; shift; shift >>= 1) partial[i] += __shfl_down(partial[i], shift);
+          acc += partial[i];
+        }
+        if (lane == 0) store_output<out_t>(out, output_index, scales ? acc * scales[row] : acc);
+        return;
+      } else {
+        #pragma unroll 4
+        for (int k = threadIdx.x; k < in_features; k += 128) {
+          acc += scalar_to_float<scalar_t>(x_row[k]) * q8_0_weight(weight_row, k);
+        }
+      }
+      const float sum = reduce_block_sum(acc);
+      if (threadIdx.x == 0) store_output<out_t>(out, output_index, scales ? sum * scales[row] : sum);
+      return;
+    }
+  }
+#endif
   for (int k = threadIdx.x; k < in_features; k += blockDim.x) {
     const float xv = scalar_to_float<scalar_t>(x_row[k]);
     float wv;
