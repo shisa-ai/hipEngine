@@ -4210,18 +4210,30 @@ __global__ void gguf_k_selected_pack8_raw_f32_kernel(
       const uint8_t* __restrict__ b5 = weight_rows[5] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
       const uint8_t* __restrict__ b6 = weight_rows[6] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
       const uint8_t* __restrict__ b7 = weight_rows[7] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
-      for (int k = tid; k < QK_K; k += blockDim.x) {
-        const int subblock = k >> 5;
-        const int lane = k & 31;
-        const float xv = x_row[k_base + k];
-        acc0 += xv * (block_scales[0 * 8 + subblock] * static_cast<float>(q5_k_quant(b0, subblock, lane)) - block_mins[0 * 8 + subblock]);
-        acc1 += xv * (block_scales[1 * 8 + subblock] * static_cast<float>(q5_k_quant(b1, subblock, lane)) - block_mins[1 * 8 + subblock]);
-        acc2 += xv * (block_scales[2 * 8 + subblock] * static_cast<float>(q5_k_quant(b2, subblock, lane)) - block_mins[2 * 8 + subblock]);
-        acc3 += xv * (block_scales[3 * 8 + subblock] * static_cast<float>(q5_k_quant(b3, subblock, lane)) - block_mins[3 * 8 + subblock]);
-        acc4 += xv * (block_scales[4 * 8 + subblock] * static_cast<float>(q5_k_quant(b4, subblock, lane)) - block_mins[4 * 8 + subblock]);
-        acc5 += xv * (block_scales[5 * 8 + subblock] * static_cast<float>(q5_k_quant(b5, subblock, lane)) - block_mins[5 * 8 + subblock]);
-        acc6 += xv * (block_scales[6 * 8 + subblock] * static_cast<float>(q5_k_quant(b6, subblock, lane)) - block_mins[6 * 8 + subblock]);
-        acc7 += xv * (block_scales[7 * 8 + subblock] * static_cast<float>(q5_k_quant(b7, subblock, lane)) - block_mins[7 * 8 + subblock]);
+      // Each of the 128 threads covers k=tid and k=tid+128: the same lane byte in qh,
+      // two qs bytes, and the same nibble parity. Load qh once and keep the sum order.
+      const int lane = tid & 31;
+      const int sb0 = tid >> 5;
+      const int sb1 = sb0 + 4;
+      const int qs0_offset = 48 + (sb0 >> 1) * 32 + lane;
+      const int qs1_offset = qs0_offset + 64;
+      const int qh_offset = 16 + lane;
+      const float xv0 = x_row[k_base + tid];
+      const float xv1 = x_row[k_base + tid + 128];
+      const bool high0 = (sb0 & 1) != 0;
+      const uint8_t* __restrict__ blocks[8] = {b0, b1, b2, b3, b4, b5, b6, b7};
+      float* acc[8] = {&acc0, &acc1, &acc2, &acc3, &acc4, &acc5, &acc6, &acc7};
+      #pragma unroll
+      for (int c = 0; c < 8; ++c) {
+        const uint8_t qh = blocks[c][qh_offset];
+        const uint8_t qs0 = blocks[c][qs0_offset];
+        const uint8_t qs1 = blocks[c][qs1_offset];
+        const uint8_t ql0 = high0 ? (qs0 >> 4) : (qs0 & 0x0Fu);
+        const uint8_t ql1 = high0 ? (qs1 >> 4) : (qs1 & 0x0Fu);
+        const int q0 = static_cast<int>(ql0 | (((qh >> sb0) & 1u) << 4));
+        const int q1 = static_cast<int>(ql1 | (((qh >> sb1) & 1u) << 4));
+        *acc[c] += xv0 * (block_scales[c * 8 + sb0] * static_cast<float>(q0) - block_mins[c * 8 + sb0]);
+        *acc[c] += xv1 * (block_scales[c * 8 + sb1] * static_cast<float>(q1) - block_mins[c * 8 + sb1]);
       }
       __syncthreads();
     }
