@@ -15,7 +15,7 @@ from hipengine.execution_profiles import (
 from hipengine.generation.inkling2_gguf_resident import Inkling2ResidentRunner
 from hipengine.generation.inkling2_mini import Inkling2ReferenceGenerator
 from hipengine.generation.registry import DecodeState, GenerationStreamChunk, GenerationTelemetry, register_text_generator
-from hipengine.kernels.backends import hip_target_arch_for_backend
+from hipengine.kernels.backends import backend_package_capability, hip_target_arch_for_backend
 from hipengine.kernels.hip_gfx1100.attention import inkling2_target_attention  # noqa: F401
 from hipengine.kernels.hip_gfx1100.norm import (  # noqa: F401
     inkling2_attention_prepare,
@@ -23,7 +23,10 @@ from hipengine.kernels.hip_gfx1100.norm import (  # noqa: F401
     inkling2_residual,
 )
 from hipengine.kernels.hip_gfx1100.quant import inkling2_short_conv  # noqa: F401
-from hipengine.kernels.hip_gfx1100.quant.gguf_nvfp4_gemv import DOWN_MIX_VARIANT, SHARED_SITU_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import Q5_K_SHARED_SITU_VARIANT, Q8_0_DOWN_MIX_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.gguf_nvfp4_gemv import (
+    DOWN_MIX_FAST_VARIANT, DOWN_MIX_VARIANT, SHARED_SITU_FAST_VARIANT, SHARED_SITU_VARIANT,
+)
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.gguf import GGUFReader
 from hipengine.loading.inkling2_gguf import Inkling2GGUFWeights
@@ -348,6 +351,10 @@ def register_inkling2_gguf_profiles():
          counted_q8_evidence, strict),
         ("moe_linear", "single_token_top8_nvfp4_split_down_n1152_m2304", strict, split_q8, split_q8_evidence,
          DOWN_MIX_VARIANT),
+        ("moe_linear", "single_token_top8_q5_k_shared_gate_n1152_or_2304_m2304",
+         "selected_f32_f32_out", "selected_f32_f32_out", None, Q5_K_SHARED_SITU_VARIANT),
+        ("moe_linear", "single_token_top8_q8_0_split_down_n1152_m2304",
+         "selected_f32_f32_out", "selected_f32_f32_out", None, Q8_0_DOWN_MIX_VARIANT),
         ("moe_linear", "two_to_four_decode_rows_top8_nvfp4_split_down_n1152_m2304", strict, counted_split_q8,
          counted_split_q8_evidence, strict),
         *(("moe_linear", f"resident_block_9_to_191_rows_top8_{bank}", fallback, wmma, schedule_evidence, wmma)
@@ -380,7 +387,8 @@ def register_inkling2_gguf_profiles():
         ('inkling2_target_attention', 'resident_single_token_live_ge_513_d128_rel16_aligned', 'split', 'split',
          None, 'decode_table_flash'),
     )
-    def selection(profile, layer, name, exact, reduced, reduced_evidence, production):
+    def selection(profile, layer, name, exact, reduced, reduced_evidence, production, *,
+                  use_fast=False, use_mixed=False):
         """One scope's selection under a profile; every non-strict one names its strict fallback."""
         # The registry quant of an expert bank follows its scope: NVFP4 unless the scope names the layout.
         registry_quant = "inkling2_mixed"
@@ -392,15 +400,25 @@ def register_inkling2_gguf_profiles():
             return VariantSelection(layer, name, exact, None, None, registry_quant=registry_quant)
         if profile == "fast":
             return VariantSelection(layer, name, reduced, exact, reduced_evidence, registry_quant=registry_quant)
+        if use_fast:
+            if production == SHARED_SITU_VARIANT:
+                production = SHARED_SITU_FAST_VARIANT
+            elif production == DOWN_MIX_VARIANT:
+                production = DOWN_MIX_FAST_VARIANT
+        if not use_mixed:
+            if production in (Q5_K_SHARED_SITU_VARIANT, Q8_0_DOWN_MIX_VARIANT):
+                production = exact
         evidence_artifact = production_evidence if production != exact else None
-        if production == SHARED_SITU_VARIANT:
+        if production in (SHARED_SITU_VARIANT, SHARED_SITU_FAST_VARIANT):
             evidence_artifact = situ_evidence
         elif production == 'decode_table_flash':
             evidence_artifact = 'worklog/entries/20261214T090217.345989Z-lhl-inkling2-mini-16b5da.md'
         elif production == 'decode_table_chunked':
             evidence_artifact = 'worklog/entries/20261213T180535.162942Z-lhl-inkling2-mini-bae260.md'
-        elif production == DOWN_MIX_VARIANT:
+        elif production in (DOWN_MIX_VARIANT, DOWN_MIX_FAST_VARIANT):
             evidence_artifact = "worklog/entries/20261213T133803.598838Z-lhl-inkling2-mini-fc0d3f.md"
+        elif production in (Q5_K_SHARED_SITU_VARIANT, Q8_0_DOWN_MIX_VARIANT):
+            evidence_artifact = mixed_evidence
         elif reduced_evidence in (window_evidence, decode_kv_evidence, post_evidence, schedule_evidence,
                                   prefill_evidence):
             evidence_artifact = reduced_evidence
@@ -408,13 +426,16 @@ def register_inkling2_gguf_profiles():
 
     registered = registered_runtime_profile_keys()
     for backend in ("hip_gfx1100", "hip_gfx1151"):
+        use_fast = bool(backend_package_capability(backend, "GGUF_INKLING2_DECODE_FAST", False))
+        use_mixed = bool(backend_package_capability(backend, "GGUF_INKLING2_MIXED_EXPERT_FUSED", False))
         for profile in ("strict", "fast", *((("production",) if backend in PRODUCTION_BACKENDS else ()))):
             if RuntimeProfileKey(model, backend, quant, profile) in registered:
                 continue
             register_runtime_profile_plan(
                 model=model, backend=backend, quant=quant, profile=profile,
                 plan=RuntimeProfilePlan(
-                    selections=tuple(selection(profile, *row) for row in scopes),
+                    selections=tuple(selection(profile, *row, use_fast=use_fast, use_mixed=use_mixed)
+                                     for row in scopes),
                     kv_policy='auto_fp16_prefix_fp32_tail' if profile == 'production' else 'fp32',
                     graph_policy="resident_single_token_whole_token_graph" if profile == "production" else "eager",
                     factory=partial(Inkling2GGUFGenerator, backend=backend, fast=profile == "fast",

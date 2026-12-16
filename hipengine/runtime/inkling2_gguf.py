@@ -539,6 +539,8 @@ class Inkling2GGUFText(Inkling2TextReference):
         residual_read = projection.residual_kernel("residual_read")
         # One launch for add, the stack row and the read when the backend has it; else the three kernels.
         residual_update = projection.optional_residual_kernel("update")
+        # One launch for the residual update and the following row normalization, when the backend has it.
+        residual_update_norm = projection.optional_residual_kernel("update_norm")
         # One launch for the input norms when the backend has it.
         norm_group = projection.optional_residual_kernel("norm_group")
         blank = np.empty((rows, hidden), np.float32)
@@ -620,9 +622,17 @@ class Inkling2GGUFText(Inkling2TextReference):
                         captured[boundary] = np.empty(hidden if rows == 1 else (rows, hidden), np.float32)
                         projection.download(at('h'), captured[boundary])
                 stack, names = at(working), norm_names(visit)
+                norms = 1 if all(name == names[0] for name in names) else 3
+                fused_input_norm = False
                 if layer:
                     qrows = self._query_rows[(visit.state_slot, "attn")]
-                    if residual_update is not None:
+                    if (residual_update_norm is not None and visit.message_pass is None and rows == 1
+                            and hidden == 2304 and count < 8 and qrows == norms):
+                        residual_update_norm(at("h"), None, None, stack, stack + count * row, qslot(visit, 0),
+                                             at("normalized"), [weight(layer, names[i]) for i in range(norms)],
+                                             rows, count, norms, hidden, eps)
+                        fused_input_norm = True
+                    elif residual_update is not None:
                         residual_update(at("h"), None, None, stack, stack + count * row, qslot(visit, 0),
                                         at("read"), rows, count, qrows, hidden, eps)
                     else:
@@ -662,9 +672,12 @@ class Inkling2GGUFText(Inkling2TextReference):
                                                 names, device=device)
                 else:
                     sources = []
-                    if norm_group is not None:
+                    if fused_input_norm:
+                        sources = ([at("normalized") + (i * row if norms == 3 else 0) for i in range(3)]
+                                   if norm_group is not None
+                                   else [at("normalized") + i * row for i in range(len(inputs))])
+                    elif norm_group is not None:
                         # A local visit normalizes one input for all three projections; a global visit three.
-                        norms = 1 if all(name == names[0] for name in names) else 3
                         norm_group(inputs[:norms], [weight(layer, names[i]) for i in range(norms)],
                                    at("normalized"), rows, hidden, eps, norms)
                         sources = [at("normalized") + (i * row if norms == 3 else 0) for i in range(3)]
@@ -686,24 +699,31 @@ class Inkling2GGUFText(Inkling2TextReference):
                     a, added = at("branch"), None
                 else:
                     a, added = at("h"), at("branch")
-                if residual_update is not None:
-                    residual_update(a, added, at("h") if added else None, stack, stack + count * row,
-                                    qslot(visit, 8), at("read"), rows, count, 1, hidden, eps)
-                else:
-                    if added:
-                        row_add(at("h"), at("branch"), at("h"), rows, hidden)
-                    row_rms(a, stack + count * row, rows, hidden, eps)
-                    residual_read(qslot(visit, 8), stack, at("read"), rows, count + 1, 1, hidden)
-                if visit.message_pass is None:
-                    row_norm_mul(at("read"), weight(layer, "mlp_norm"), at("normalized"), rows, hidden, eps)
+                if (visit.message_pass is None and residual_update_norm is not None and rows == 1
+                        and hidden == 2304 and count < 8):
+                    residual_update_norm(a, added, at("h") if added else None, stack, stack + count * row,
+                                         qslot(visit, 8), at("normalized"), [weight(layer, "mlp_norm")],
+                                         rows, count, 1, hidden, eps)
                     normalized = at("normalized")
                 else:
-                    chain = tuple(tensors[f"layers.{layer}.controllers.mlp.{op}_weight"].name
-                                  for op in ("down", "forget", "gain"))
-                    normalized = projection.blend_controllers_resident(
-                        at("attention"), (chain,), ((tensors[f"layers.{layer}.mlp_norm.weight"].name,
-                                                     w.dense(f"layers.{layer}.mlp_norm.weight")),), eps,
-                        [at("read")], [at("messages") + 3 * row], rows=rows, width=hidden)
+                    if residual_update is not None:
+                        residual_update(a, added, at("h") if added else None, stack, stack + count * row,
+                                        qslot(visit, 8), at("read"), rows, count, 1, hidden, eps)
+                    else:
+                        if added:
+                            row_add(at("h"), at("branch"), at("h"), rows, hidden)
+                        row_rms(a, stack + count * row, rows, hidden, eps)
+                        residual_read(qslot(visit, 8), stack, at("read"), rows, count + 1, 1, hidden)
+                    if visit.message_pass is None:
+                        row_norm_mul(at("read"), weight(layer, "mlp_norm"), at("normalized"), rows, hidden, eps)
+                        normalized = at("normalized")
+                    else:
+                        chain = tuple(tensors[f"layers.{layer}.controllers.mlp.{op}_weight"].name
+                                      for op in ("down", "forget", "gain"))
+                        normalized = projection.blend_controllers_resident(
+                            at("attention"), (chain,), ((tensors[f"layers.{layer}.mlp_norm.weight"].name,
+                                                         w.dense(f"layers.{layer}.mlp_norm.weight")),), eps,
+                            [at("read")], [at("messages") + 3 * row], rows=rows, width=hidden)
                 taps = w.dense(f"layers.{layer}.mlp_sconv.weight")[:, 0, ::-1]
                 # One row: the output convolution takes the step's residual add in its launch and
                 # writes h itself; the input at `ptr` is left as it was.

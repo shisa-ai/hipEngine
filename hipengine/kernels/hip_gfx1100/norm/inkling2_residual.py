@@ -16,10 +16,25 @@ def _library(target_arch):
     return build_hip(sources=[Path(__file__).with_suffix(".hip")], family="inkling2_residual",
                      profile="decode", target_arch=target_arch, output_name="inkling2_residual.so")
 
+@lru_cache(maxsize=2)
+def _library_w2304(target_arch):
+    return build_hip(sources=[Path(__file__).with_name("inkling2_residual_w2304.hip")],
+                     family="inkling2_residual_w2304", profile="decode", target_arch=target_arch,
+                     output_name="inkling2_residual_w2304.so")
+
 
 @lru_cache(maxsize=8)
 def _build(name, target_arch, pointers, ints, floats=0, streams=1):
     fn = getattr(_library(target_arch), "hipengine_inkling2_" + name)
+    fn.argtypes = ([ctypes.c_void_p] * pointers + [ctypes.c_int] * ints + [ctypes.c_float] * floats
+                   + [ctypes.c_void_p] * streams)
+    fn.restype = ctypes.c_int
+    return fn
+
+
+@lru_cache(maxsize=8)
+def _build_w2304(name, target_arch, pointers, ints, floats=0, streams=1):
+    fn = getattr(_library_w2304(target_arch), "hipengine_inkling2_" + name)
     fn.argtypes = ([ctypes.c_void_p] * pointers + [ctypes.c_int] * ints + [ctypes.c_float] * floats
                    + [ctypes.c_void_p] * streams)
     fn.restype = ctypes.c_int
@@ -40,6 +55,10 @@ def launch_row_rms(x, out, rows, width, eps, *, stream=None, target_arch=None):
 
 def launch_row_norm_mul(x, weight, out, rows, width, eps, *, stream=None, target_arch=None):
     """out = x / sqrt(mean(x * x) + eps) * weight per row."""
+    if rows == 1 and width == 2304:
+        _check(_build_w2304("row_norm_mul_w2304", target_arch, 3, 0, 1)(
+            x, weight, out, eps, capture_stream() if stream is None else stream), "normalized row")
+        return
     _check(_build("row_norm_mul", target_arch, 3, 2, 1)(x, weight, out, rows, width, eps,
                                                         capture_stream() if stream is None else stream),
            "normalized row")
@@ -90,6 +109,11 @@ def host_residual_read(query, values, out, rows, blocks, queries, width, **kwarg
 def launch_row_norm_mul_group(sources, weights, out, rows, width, eps, count, *, stream=None, target_arch=None):
     """Normalize one or three input rows with their weights in one launch, as launch_row_norm_mul would."""
     sources, weights = list(sources) + [0] * (3 - len(sources)), list(weights) + [0] * (3 - len(weights))
+    if rows == 1 and width == 2304:
+        _check(_build_w2304("row_norm_mul_group_w2304", target_arch, 7, 2, 1)(
+            *sources, *weights, out, rows, count, eps,
+            capture_stream() if stream is None else stream), "grouped normalized rows")
+        return
     _check(_build("row_norm_mul_group", target_arch, 7, 3, 1)(*sources, *weights, out, rows, width, count, eps,
                                                               capture_stream() if stream is None else stream),
            "grouped normalized rows")
@@ -101,10 +125,31 @@ def launch_residual_update(a, b, h, stack, row_out, query, out, rows, blocks, qu
 
     Same results as launch_row_add, launch_row_rms and launch_residual_read with `blocks + 1` rows.
     """
+    if rows == 1 and width == 2304 and blocks < 8:
+        _check(_build_w2304("residual_update_w2304", target_arch, 7, 3, 1)(
+            a, b, h, stack, row_out, query, out, rows, blocks, queries, eps,
+            capture_stream() if stream is None else stream), "residual update")
+        return
     _check(_build("residual_update", target_arch, 7, 4, 1)(a, b, h, stack, row_out, query, out, rows, blocks,
                                                         queries, width, eps,
                                                         capture_stream() if stream is None else stream),
            "residual update")
+
+
+def launch_residual_update_norm(a, b, h, stack, row_out, query, out, weights, rows, blocks, queries, width, eps, *,
+                                stream=None, target_arch=None):
+    """Fused residual update and per-query row normalization for width 2304.
+
+    Writes `row_out` (the new stack row), `h` when given, and normalized query rows to `out`
+    with layout `(queries, rows, width)`; `weights` supplies one row per query.
+    """
+    weights = [int(w) for w in weights]
+    if not 0 < len(weights) <= 3 or len(weights) < queries:
+        raise ValueError("residual update norm needs one weight row per query, at most three")
+    weights += [0] * (3 - len(weights))
+    _check(_build_w2304("residual_update_norm", target_arch, 10, 4, 1)(
+        a, b, h, stack, row_out, query, out, *weights, rows, blocks, queries, width, eps,
+        capture_stream() if stream is None else stream), "residual update norm")
 
 
 def launch_greedy(raw, scratch, vocab, cap, *, stream=None, target_arch=None):
@@ -127,7 +172,8 @@ for _backend in ("hip_gfx1100", "hip_gfx1151"):
     for _variant, _launch in (("row_rms", launch_row_rms), ("row_norm_mul", launch_row_norm_mul),
                               ("row_add", launch_row_add), ("residual_read", launch_residual_read),
                               ("residual_update", launch_residual_update),
-                              ("row_norm_mul_group", launch_row_norm_mul_group)):
+                              ("row_norm_mul_group", launch_row_norm_mul_group),
+                              ("residual_update_norm", launch_residual_update_norm)):
         register(KernelKey(_backend, "inkling2_residual", "inkling2_mixed", _variant), _launch)
     for _variant, _launch in (("host_row_rms", host_row_rms), ("host_row_norm_mul", host_row_norm_mul),
                               ("host_row_add", host_row_add), ("host_residual_read", host_residual_read)):

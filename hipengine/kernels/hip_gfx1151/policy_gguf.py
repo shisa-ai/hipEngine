@@ -28,6 +28,12 @@ from hipengine.kernels.policy import (
 # ([1024,3584], 64x16) versus the exact tile8x8 leaf at rows=512, within one
 # BF16 ULP. The complete p512 A/B also exercised the attention pack8 shapes.
 # Fail closed beyond that measured row/shape matrix until it is expanded.
+# gfx1151 Inkling GGUF decode variants. The NVFP4 variants are bitwise
+# identical to the shared kernels with four-way unrolling and paired outputs;
+# the mixed Q5_K/Q8_0 variants fuse single-token gate/up SITU and top-eight
+# down mix for the mixed expert banks in the last layers.
+GGUF_INKLING2_DECODE_FAST = True
+GGUF_INKLING2_MIXED_EXPERT_FUSED = True
 GGUF_Q4_PACK8_WMMA_BULK_PREFILL = True
 # Q4T16 gate/up rows33-48: exact 18-prompt gate and +9.2-9.6% complete
 # prefill throughput on the gfx1151 Qwen3.8 Q4_K_M artifact.
@@ -1436,6 +1442,8 @@ GGUF_SHORT_C1_SPLIT_ATTN_POLICIES = {
 
 
 __all__ = [
+    "GGUF_INKLING2_DECODE_FAST",
+    "GGUF_INKLING2_MIXED_EXPERT_FUSED",
     "GGUF_AOTRITON_HEAD_MAJOR_KV",
     "GGUF_AOTRITON_PREFILL",
     "GGUF_C2_PACKED_PREFILL_MAX_ROWS",

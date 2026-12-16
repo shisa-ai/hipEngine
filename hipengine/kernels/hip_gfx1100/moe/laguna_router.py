@@ -15,6 +15,7 @@ _SOURCE = Path(__file__).with_name("laguna_router.hip")
 _OUTPUT_NAME = "laguna_router.so"
 _SYMBOL = "hipengine_laguna_sigmoid_correction_topk_f32"
 _COMPACT_WAVE32_SYMBOL = "hipengine_laguna_sigmoid_correction_topk_compact_wave32_f32"
+_E128_TOP8_ROUTES_SYMBOL = "hipengine_laguna_sigmoid_correction_topk_e128_top8_f32"
 _PERSISTENT_WAVE_TOP10_SYMBOL = (
     "hipengine_laguna_router_topk_bf16_f32w_correction_persistent_wave_top10"
 )
@@ -66,6 +67,22 @@ _ARGTYPES = (
     ctypes.c_int64,
     ctypes.c_float,
     ctypes.c_int64,
+    ctypes.c_void_p,
+)
+_E128_TOP8_ROUTES_ARGTYPES = (
+    ctypes.c_void_p,  # logits [128] f32
+    ctypes.c_void_p,  # correction bias [128] f32
+    ctypes.c_void_p,  # unbiased sigmoid scores [128] f32
+    ctypes.c_void_p,  # corrected selection scores [128] f32
+    ctypes.c_void_p,  # selected ids [8] i64
+    ctypes.c_void_p,  # normalized unbiased weights [8] f32
+    ctypes.c_void_p,  # scaled normalized weights [8] f32
+    ctypes.c_void_p,  # int32 route ids [8] i32
+    ctypes.c_void_p,  # gate scale table [128] f32 or NULL
+    ctypes.c_void_p,  # gathered gate scales [8] f32 or NULL
+    ctypes.c_void_p,  # down scale table [128] f32 or NULL
+    ctypes.c_void_p,  # gathered down scales [8] f32 or NULL
+    ctypes.c_float,
     ctypes.c_void_p,
 )
 
@@ -206,6 +223,55 @@ def laguna_sigmoid_correction_topk_compact_wave32_f32(
         scale,
         int(threads),
         int(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def laguna_sigmoid_correction_topk_e128_top8_f32(
+    logits_ptr: int,
+    correction_bias_ptr: int,
+    routing_scores_ptr: int,
+    selection_scores_ptr: int,
+    selected_ptr: int,
+    routing_ptr: int,
+    scaled_routing_ptr: int,
+    ids32_ptr: int,
+    gate_table_ptr: int,
+    gate_scales_ptr: int,
+    down_table_ptr: int,
+    down_scales_ptr: int,
+    routed_scaling_factor: float,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Single-token 128-expert top-8 router plus int32 route ids and scale gathers in one launch."""
+
+    scale = float(routed_scaling_factor)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError("routed_scaling_factor must be finite and positive")
+    if bool(gate_table_ptr) != bool(gate_scales_ptr) or bool(down_table_ptr) != bool(down_scales_ptr):
+        raise ValueError("each scale table must be paired with its gathered output")
+    library = library or build_laguna_router(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(library, _E128_TOP8_ROUTES_SYMBOL, _E128_TOP8_ROUTES_ARGTYPES, ctypes.c_int)
+    err = fn(
+        logits_ptr,
+        correction_bias_ptr,
+        routing_scores_ptr,
+        selection_scores_ptr,
+        selected_ptr,
+        routing_ptr,
+        scaled_routing_ptr,
+        ids32_ptr,
+        gate_table_ptr,
+        gate_scales_ptr,
+        down_table_ptr,
+        down_scales_ptr,
+        scale,
+        capture_stream() if not stream else stream,
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))

@@ -481,6 +481,84 @@ __global__ void laguna_weighted_sum_rows_bf16_f32w_kernel(
   out[token * features + feature] = laguna_float_to_bf16_bits(acc);
 }
 
+// Single-token, 128-expert top-8 router in one wave32, also writing the int32 route ids and
+// gathering optional per-expert scale tables. The selections and weights match the generic kernel.
+__global__ void laguna_sigmoid_correction_topk_e128_top8_routes_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ correction_bias,
+    float* __restrict__ routing_scores,
+    float* __restrict__ selection_scores,
+    int64_t* __restrict__ selected,
+    float* __restrict__ routing,
+    float* __restrict__ scaled_routing,
+    int32_t* __restrict__ ids32,
+    const float* __restrict__ gate_table,
+    float* __restrict__ gate_scales,
+    const float* __restrict__ down_table,
+    float* __restrict__ down_scales,
+    float routed_scaling_factor) {
+  __shared__ float probs[128];
+  __shared__ float selected_probabilities[8];
+  const int lane = static_cast<int>(threadIdx.x);
+  float p[4], v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int e = lane + 32 * i;
+    p[i] = stable_sigmoid_f32(logits[e]);
+    v[i] = p[i] + correction_bias[e];
+    routing_scores[e] = p[i];
+    selection_scores[e] = v[i];
+    probs[e] = p[i];
+  }
+  __syncwarp();
+#pragma unroll
+  for (int pos = 0; pos < 8; ++pos) {
+    float best_value = v[0];
+    int32_t best_index = lane;
+#pragma unroll
+    for (int i = 1; i < 4; ++i) {
+      const int32_t candidate_index = lane + 32 * i;
+      if (better_route(v[i], candidate_index, best_value, best_index)) {
+        best_value = v[i];
+        best_index = candidate_index;
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float other_value = __shfl_down(best_value, offset);
+      const int32_t other_index = __shfl_down(best_index, offset);
+      if (better_route(other_value, other_index, best_value, best_index)) {
+        best_value = other_value;
+        best_index = other_index;
+      }
+    }
+    const int32_t winner = __shfl(best_index, 0);
+    if (lane == 0) {
+      selected[pos] = static_cast<int64_t>(winner);
+      selected_probabilities[pos] = probs[winner];
+      ids32[pos] = winner;
+      if (gate_table != nullptr) gate_scales[pos] = gate_table[winner];
+      if (down_table != nullptr) down_scales[pos] = down_table[winner];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (lane + 32 * i == winner) v[i] = -FLT_MAX;
+    }
+  }
+  if (lane == 0) {
+    float denominator = 0.0f;
+#pragma unroll
+    for (int pos = 0; pos < 8; ++pos) denominator += selected_probabilities[pos];
+    denominator = fmaxf(denominator, FLT_MIN);
+#pragma unroll
+    for (int pos = 0; pos < 8; ++pos) {
+      const float normalized = selected_probabilities[pos] / denominator;
+      routing[pos] = normalized;
+      scaled_routing[pos] = normalized * routed_scaling_factor;
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int hipengine_laguna_sigmoid_correction_topk_f32(
@@ -517,6 +595,50 @@ extern "C" int hipengine_laguna_sigmoid_correction_topk_f32(
       scaled_routing,
       num_experts,
       top_k,
+      routed_scaling_factor);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_laguna_sigmoid_correction_topk_e128_top8_f32(
+    const float* logits,
+    const float* correction_bias,
+    float* routing_scores,
+    float* selection_scores,
+    int64_t* selected,
+    float* routing,
+    float* scaled_routing,
+    int32_t* ids32,
+    const float* gate_table,
+    float* gate_scales,
+    const float* down_table,
+    float* down_scales,
+    float routed_scaling_factor,
+    hipStream_t stream) {
+  if (logits == nullptr || correction_bias == nullptr || routing_scores == nullptr ||
+      selection_scores == nullptr || selected == nullptr || routing == nullptr ||
+      scaled_routing == nullptr || ids32 == nullptr || routed_scaling_factor <= 0.0f ||
+      (gate_table == nullptr) != (gate_scales == nullptr) ||
+      (down_table == nullptr) != (down_scales == nullptr)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      laguna_sigmoid_correction_topk_e128_top8_routes_kernel,
+      dim3(1),
+      dim3(32),
+      0,
+      stream,
+      logits,
+      correction_bias,
+      routing_scores,
+      selection_scores,
+      selected,
+      routing,
+      scaled_routing,
+      ids32,
+      gate_table,
+      gate_scales,
+      down_table,
+      down_scales,
       routed_scaling_factor);
   return static_cast<int>(hipGetLastError());
 }

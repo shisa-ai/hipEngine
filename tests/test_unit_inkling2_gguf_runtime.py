@@ -194,12 +194,30 @@ def test_inkling_gguf_production_plan_names_the_gated_route_and_keeps_f32_expert
         assert shipped[(experts, scope)]["selected_variant"] == exact[(experts, scope)]["selected_variant"]
         assert "q8_dot" in reduced[(experts, scope)]["selected_variant"]
     down = (experts, 'single_token_top8_nvfp4_split_down_n1152_m2304')
-    assert shipped[down]['selected_variant'] == 'selected_top8_down_mix_f32_f32_out'
+    shared = "single_token_top8_nvfp4_shared_gate_n1152_or_2304_m2304"
+    if backend == "hip_gfx1151":
+        down_variant = 'selected_top8_down_mix_outs2_unroll6_f32_f32_out'
+        shared_variant = "selected_shared_situ_wave2_unroll4_f32_f32_out"
+    else:
+        down_variant = 'selected_top8_down_mix_f32_f32_out'
+        shared_variant = "selected_shared_situ_f32_f32_out"
+    assert shipped[down]['selected_variant'] == down_variant
     assert shipped[down]['strict_fallback_variant'] == exact[down]['selected_variant']
     assert 'q8_dot' in reduced[down]['selected_variant']
-    shared = "single_token_top8_nvfp4_shared_gate_n1152_or_2304_m2304"
-    assert shipped[(experts, shared)]["selected_variant"] == "selected_shared_situ_f32_f32_out"
+    assert shipped[(experts, shared)]["selected_variant"] == shared_variant
     assert shipped[(experts, shared)]["strict_fallback_variant"] == exact[(experts, shared)]["selected_variant"]
+    mixed_gate = (experts, 'single_token_top8_q5_k_shared_gate_n1152_or_2304_m2304')
+    mixed_down = (experts, 'single_token_top8_q8_0_split_down_n1152_m2304')
+    assert exact[mixed_gate]['selected_variant'] == reduced[mixed_gate]['selected_variant'] == 'selected_f32_f32_out'
+    assert exact[mixed_down]['selected_variant'] == reduced[mixed_down]['selected_variant'] == 'selected_f32_f32_out'
+    if backend == 'hip_gfx1151':
+        assert shipped[mixed_gate]['selected_variant'] == 'selected_q5_k_shared_situ_f32_f32_out'
+        assert shipped[mixed_down]['selected_variant'] == 'selected_q8_0_top8_down_mix_f32_f32_out'
+    else:
+        assert shipped[mixed_gate]['selected_variant'] == 'selected_f32_f32_out'
+        assert shipped[mixed_down]['selected_variant'] == 'selected_f32_f32_out'
+    assert shipped[mixed_gate]['strict_fallback_variant'] == exact[mixed_gate]['selected_variant']
+    assert shipped[mixed_down]['strict_fallback_variant'] == exact[mixed_down]['selected_variant']
     window = (experts, 'short_block_top8_nvfp4_shared_gate_n2304_m2304')
     assert shipped[window]['selected_variant'] == 'selected_tile4_shared_input_f32_f32_out'
     assert shipped[window]['strict_fallback_variant'] == exact[window]['selected_variant']

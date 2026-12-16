@@ -11,6 +11,7 @@ from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_back
 from hipengine.kernels.hip_gfx1100.norm.inkling2_residual import (
     launch_residual_read,
     launch_residual_update,
+    launch_residual_update_norm,
     launch_row_add,
     launch_row_norm_mul,
     launch_row_norm_mul_group,
@@ -121,3 +122,61 @@ def test_grouped_input_norms_equal_the_separate_normalizations(count, rows):
     assert np.isfinite(separate).all()
     np.testing.assert_array_equal(grouped.view(np.uint32), separate.view(np.uint32))
     assert not np.array_equal(grouped[0], sources[0][0])
+
+
+@pytest.mark.parametrize("blocks,queries", [(0, 1), (1, 1), (4, 1), (7, 3), (4, 3)])
+@pytest.mark.parametrize("added", [False, True])
+def test_residual_update_norm_equals_update_and_grouped_norm(blocks, queries, added):
+    """The fused residual update and normalization equals update followed by the grouped norm."""
+    arch = _available()
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(401 + blocks * 3 + queries)
+    a = rng.standard_normal(_WIDTH).astype(np.float32)
+    b = rng.standard_normal(_WIDTH).astype(np.float32) if added else None
+    stack = rng.standard_normal((blocks, _WIDTH)).astype(np.float32)
+    query = rng.standard_normal((queries, _WIDTH)).astype(np.float32)
+    weights = rng.uniform(0.5, 1.5, (queries, _WIDTH)).astype(np.float32)
+    stack_bytes = stack.nbytes
+    row_bytes = _WIDTH * 4
+    with ExitStack() as owned:
+        def upload(data, nbytes=None):
+            ptr = runtime.malloc(nbytes or data.nbytes)
+            owned.callback(runtime.free, ptr)
+            if data is not None:
+                runtime.memcpy(ptr, data.ctypes.data, data.nbytes, Copy.HOST_TO_DEVICE)
+            return ptr
+
+        ap, bp = upload(a), (upload(b) if added else 0)
+        sp = upload(stack, row_bytes * (blocks + 1))
+        qp = upload(query)
+        wp = [upload(weights[i]) for i in range(queries)]
+        expected_h, actual_h = upload(None, row_bytes), upload(None, row_bytes)
+        read = upload(None, queries * row_bytes)
+        expected_out = upload(None, queries * row_bytes)
+        actual_out = upload(None, queries * row_bytes)
+        expected_row, actual_row = upload(None, row_bytes), upload(None, row_bytes)
+        for fused in (False, True):
+            runtime.memcpy(sp, stack.ctypes.data, stack_bytes, Copy.HOST_TO_DEVICE)
+            runtime.memset(expected_h if not fused else actual_h, 0xFF, row_bytes)
+            runtime.memset(expected_row if not fused else actual_row, 0xFF, row_bytes)
+            runtime.memset(expected_out if not fused else actual_out, 0xFF, queries * row_bytes)
+            if fused:
+                launch_residual_update_norm(ap, bp, actual_h if added else 0, sp, actual_row, qp, actual_out, wp,
+                                            1, blocks, queries, _WIDTH, _EPS, target_arch=arch)
+            else:
+                launch_residual_update(ap, bp, expected_h if added else 0, sp, expected_row, qp, read,
+                                       1, blocks, queries, _WIDTH, _EPS, target_arch=arch)
+                launch_row_norm_mul_group([read + i * row_bytes for i in range(queries)], wp, expected_out,
+                                          1, _WIDTH, _EPS, queries, target_arch=arch)
+        host = [np.empty(queries * _WIDTH, np.float32), np.empty(queries * _WIDTH, np.float32),
+                np.empty(_WIDTH, np.float32), np.empty(_WIDTH, np.float32),
+                np.empty(_WIDTH, np.float32), np.empty(_WIDTH, np.float32)]
+        for arr, ptr in ((host[0], expected_out), (host[1], actual_out),
+                         (host[2], expected_row), (host[3], actual_row),
+                         (host[4], expected_h), (host[5], actual_h)):
+            runtime.memcpy(arr.ctypes.data, ptr, arr.nbytes, Copy.DEVICE_TO_HOST)
+        assert np.isfinite(host[1]).all()
+        np.testing.assert_array_equal(host[1].view(np.uint32), host[0].view(np.uint32))
+        np.testing.assert_array_equal(host[3].view(np.uint32), host[2].view(np.uint32))
+        if added:
+            np.testing.assert_array_equal(host[5].view(np.uint32), host[4].view(np.uint32))

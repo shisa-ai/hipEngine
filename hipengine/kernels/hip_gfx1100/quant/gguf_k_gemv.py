@@ -59,6 +59,8 @@ _MIXED_ATTENTION_Q5_QG_QUANT = (
 _MIXED_ATTENTION_Q6_QG_Q8_KV_QUANT = (
     "gguf_q6_k+gguf_q8_0+gguf_q8_0+gguf_q6_k"
 )
+Q5_K_SHARED_SITU_VARIANT = "selected_q5_k_shared_situ_f32_f32_out"
+Q8_0_DOWN_MIX_VARIANT = "selected_q8_0_top8_down_mix_f32_f32_out"
 
 
 def plan_gguf_k_gemv_build(
@@ -339,6 +341,67 @@ def gguf_q8_0_group4_pack8_f32_f32_out(projections, width, *, library, runtime, 
     fn = _cached_fn(library, 'hipengine_gguf_q8_0_group4_pack8_f32_f32_out',
                     [_VOID, _VOID, _VOID, ctypes.c_int] * 4 + [ctypes.c_int, _VOID])
     _check_launch(runtime, fn(*(arg for group in projections for arg in group), width, _ambient(stream)))
+
+
+def gguf_q8_0_group5_pack8_f32_f32_out(projections, width, *, library, runtime, stream=0, f32=()):
+    """Five independent single-row Q8_0 projections, plus up to three F32 projections, in one launch.
+
+    F32 outputs use the 256-thread small_rows_kernel reduction order.
+    """
+    if len(projections) != 5 or width <= 0 or width % 32:
+        raise ValueError('group5 requires five Q8_0 projections and block-aligned input')
+    if any(not (x and w and y) or m <= 0 or m % 8 for x, w, y, m in projections):
+        raise ValueError('group5 requires valid pointers and complete output packs')
+    f32 = list(f32)
+    if len(f32) > 3:
+        raise ValueError('group5 accepts at most three F32 projections')
+    if any(not (x and w and y) or m <= 0 for x, w, y, m in f32):
+        raise ValueError('group5 requires valid F32 pointers and outputs')
+    f32 += [(0, 0, 0, 0)] * (3 - len(f32))
+    if any(m for _, _, _, m in f32):
+        fn = _cached_fn(library, 'hipengine_gguf_q8_0_group5_pack8_f32_with_f32',
+                        [_VOID, _VOID, _VOID, ctypes.c_int] * 5 + [ctypes.c_int]
+                        + [_VOID, _VOID, _VOID, ctypes.c_int] * 3 + [_VOID])
+        args = [arg for group in projections for arg in group]
+        _check_launch(runtime, fn(*args, width,
+                                  *(arg for group in f32 for arg in group), _ambient(stream)))
+        return
+    fn = _cached_fn(library, 'hipengine_gguf_q8_0_group5_pack8_f32_f32_out',
+                    [_VOID, _VOID, _VOID, ctypes.c_int] * 5 + [ctypes.c_int, _VOID])
+    _check_launch(runtime, fn(*(arg for group in projections for arg in group), width, _ambient(stream)))
+
+
+def gguf_q5_k_selected_shared_situ_f32_f32_out(
+    x_ptr, qweight_ptr, out_ptr, ids_ptr, scales_ptr, routes, experts, in_features, width,
+    gate_cap, up_cap, *, routes_per_input, stream=0, library=None, runtime=None
+):
+    """Project selected Q5_K gate/up rows and write one activated row per route."""
+    if (not x_ptr or not qweight_ptr or not out_ptr or not ids_ptr or routes <= 0 or routes > 65535
+            or experts <= 0 or in_features <= 0 or in_features % 256 or width <= 0
+            or routes_per_input <= 0 or routes % routes_per_input
+            or not gate_cap > 0.0 or not up_cap > 0.0):
+        raise ValueError("GGUF Q5_K shared-input SITU projection has invalid geometry")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_gguf_q5_k_selected_shared_situ_f32_f32_out",
+                    [_VOID] * 5 + [ctypes.c_int] * 5 + [ctypes.c_float] * 2 + [_VOID])
+    _check_launch(runtime, fn(x_ptr, qweight_ptr, out_ptr, ids_ptr, scales_ptr, routes, experts,
+                              in_features, width, routes_per_input, gate_cap, up_cap, _ambient(stream)))
+
+
+def gguf_q8_0_selected_top8_down_mix_f32_f32_out(
+    x_ptr, qweight_ptr, out_ptr, ids_ptr, scales_ptr, mix_ptr, experts, *,
+    stream=0, library=None, runtime=None
+):
+    """Project eight Q8_0 routes and mix them into one ordered 2304-wide row."""
+    if (not x_ptr or not qweight_ptr or not out_ptr or not ids_ptr or not mix_ptr or experts <= 0):
+        raise ValueError("GGUF Q8_0 top-eight down mix has invalid geometry")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_gguf_q8_0_selected_top8_down_mix_f32_f32_out",
+                    [_VOID] * 6 + [ctypes.c_int, _VOID])
+    _check_launch(runtime, fn(x_ptr, qweight_ptr, out_ptr, ids_ptr, scales_ptr, mix_ptr, experts,
+                              _ambient(stream)))
 
 
 def _make_pack8_wrapper(quant: str, symbol: str):
@@ -1168,6 +1231,12 @@ def register_gguf_k_gemv_kernels(*, replace: bool = True) -> None:
                  _make_selected_tile4_raw_f32(quant), replace=replace)
         register(KernelKey("hip_gfx1100", "moe_linear", quant, "selected_tile4_shared_input_f32_f32_out"),
                  _make_selected_tile4_raw_f32(quant, shared_input=True), replace=replace)
+    register(KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "group5_pack8_f32_f32_out"),
+             gguf_q8_0_group5_pack8_f32_f32_out, replace=replace)
+    register(KernelKey("hip_gfx1151", "moe_linear", "gguf_q5_k", Q5_K_SHARED_SITU_VARIANT),
+             gguf_q5_k_selected_shared_situ_f32_f32_out, replace=replace)
+    register(KernelKey("hip_gfx1151", "moe_linear", "gguf_q8_0", Q8_0_DOWN_MIX_VARIANT),
+             gguf_q8_0_selected_top8_down_mix_f32_f32_out, replace=replace)
     # The grouped row4 GEMV is also reachable through the MoE expert route,
     # which resolves `moe_linear`. A dynamic quant can carry Q5_K experts in
     # one layer while the rest of the model is Q4_K.

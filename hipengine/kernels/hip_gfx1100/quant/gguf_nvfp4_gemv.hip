@@ -356,7 +356,142 @@ __global__ __launch_bounds__(8 * wave) void gguf_nvfp4_top8_down_mix_kernel(
         out[blockIdx.x] = total;
     }
 }
+
+// gfx1151 decode variants: same per-column arithmetic and reduction as the
+// parent kernels, with four-way loop unrolling for memory-level parallelism.
+// The SITU variant uses two waves per block and reads each route's input row
+// once per wave; the down-mix variant pairs two adjacent outputs per wave to
+// share the input loads across both columns.
+__global__ __launch_bounds__(2 * wave) void gguf_nvfp4_selected_shared_situ_wave2_unroll4_f32_kernel(
+        const float* x, const uint8_t* weights, float* out, const int32_t* ids, const float* scales,
+        int routes, int experts, int in_features, int width, int routes_per_input, float gate_cap, float up_cap) {
+    const int route = blockIdx.y;
+    const int wave_id = threadIdx.x / wave;
+    const int lane = threadIdx.x % wave;
+    const int column = blockIdx.x * 2 + wave_id;
+    if (column >= width) return;
+    const int expert = ids[route];
+    const size_t index = static_cast<size_t>(route) * width + column;
+    if (expert < 0 || expert >= experts) {
+        if (lane == 0) out[index] = 0.0f;
+        return;
+    }
+    const int blocks = in_features / values_per_block;
+    const size_t stride = static_cast<size_t>(blocks) * bytes_per_block;
+    const uint8_t* gate_row = weights + (static_cast<size_t>(expert) * 2 * width + column) * stride;
+    const uint8_t* up_row = gate_row + static_cast<size_t>(width) * stride;
+    const float* input = x + static_cast<size_t>(route / routes_per_input) * in_features;
+    const int group = lane / 8;
+    const int first = group * 16 + lane % 8;
+    float gate = 0.0f, up = 0.0f;
+    #pragma unroll 4
+    for (int b = 0; b < blocks; ++b) {
+        const float gate_scale = decode_scale(gate_row[group]);
+        const float up_scale = decode_scale(up_row[group]);
+        const unsigned gate_codes = gate_row[4 + lane], up_codes = up_row[4 + lane];
+        const float lo = input[first], hi = input[first + 8];
+        gate = fmaf(gate_scale * decode_fp4<true>(gate_codes & 15), lo, gate);
+        gate = fmaf(gate_scale * decode_fp4<true>(gate_codes >> 4), hi, gate);
+        up = fmaf(up_scale * decode_fp4<true>(up_codes & 15), lo, up);
+        up = fmaf(up_scale * decode_fp4<true>(up_codes >> 4), hi, up);
+        gate_row += bytes_per_block;
+        up_row += bytes_per_block;
+        input += values_per_block;
+    }
+    for (int shift = wave / 2; shift; shift /= 2) {
+        gate += __shfl_down(gate, shift, wave);
+        up += __shfl_down(up, shift, wave);
+    }
+    if (lane == 0) {
+        const float scale = scales ? scales[route] : 1.0f;
+        gate *= scale;
+        up *= scale;
+        const float e = expf(-fabsf(gate));
+        const float sigmoid = (gate >= 0.0f ? 1.0f : e) / (1.0f + e);
+        out[index] = (gate_cap * tanhf(gate / gate_cap) * sigmoid) * (up_cap * tanhf(up / up_cap));
+    }
+}
+
+__global__ __launch_bounds__(8 * wave, 2) void gguf_nvfp4_top8_down_mix_outs2_unroll6_f32_kernel(
+        const float* x, const uint8_t* weights, float* out, const int32_t* ids,
+        const float* scales, const float* mix, int experts) {
+    constexpr int inputs = 1152, outputs = 2304, blocks = inputs / values_per_block;
+    const int route = threadIdx.x / wave, lane = threadIdx.x % wave;
+    const int group = lane / 8, first = group * 16 + lane % 8;
+    const int col_base = blockIdx.x * 2;
+    const int expert = ids[route];
+    float sum0 = 0.0f, sum1 = 0.0f;
+    if (expert >= 0 && expert < experts) {
+        const size_t row = static_cast<size_t>(expert) * outputs + col_base;
+        const uint8_t* packed0 = weights + row * blocks * bytes_per_block;
+        const uint8_t* packed1 = packed0 + blocks * bytes_per_block;
+        const float* input = x + route * inputs + first;
+        #pragma unroll 6
+        for (int b = 0; b < blocks; ++b) {
+            const float lo = input[0], hi = input[8];
+            const float scale0 = decode_scale(packed0[group]);
+            const float scale1 = decode_scale(packed1[group]);
+            const unsigned codes0 = packed0[4 + lane], codes1 = packed1[4 + lane];
+            sum0 = fmaf(scale0 * decode_fp4<true>(codes0 & 15), lo, sum0);
+            sum0 = fmaf(scale0 * decode_fp4<true>(codes0 >> 4), hi, sum0);
+            sum1 = fmaf(scale1 * decode_fp4<true>(codes1 & 15), lo, sum1);
+            sum1 = fmaf(scale1 * decode_fp4<true>(codes1 >> 4), hi, sum1);
+            packed0 += bytes_per_block;
+            packed1 += bytes_per_block;
+            input += values_per_block;
+        }
+        for (int shift = wave / 2; shift; shift /= 2) {
+            sum0 += __shfl_down(sum0, shift, wave);
+            sum1 += __shfl_down(sum1, shift, wave);
+        }
+        if (scales) {
+            sum0 *= scales[route];
+            sum1 *= scales[route];
+        }
+    }
+    __shared__ float parts0[8], parts1[8];
+    if (lane == 0) {
+        parts0[route] = sum0;
+        parts1[route] = sum1;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        #pragma clang fp contract(off)
+        float total0 = 0.0f, total1 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            total0 += parts0[j] * mix[j];
+            total1 += parts1[j] * mix[j];
+        }
+        out[col_base] = total0;
+        out[col_base + 1] = total1;
+    }
+}
 }  // namespace
+
+extern "C" int hipengine_gguf_nvfp4_selected_shared_situ_wave2_unroll4_f32_f32_out(
+        const float* x, const uint8_t* weights, float* out, const int32_t* ids, const float* scales,
+        int routes, int experts, int in_features, int width, int routes_per_input,
+        float gate_cap, float up_cap, hipStream_t stream) {
+    if (!x || !weights || !out || !ids || routes <= 0 || routes > 65535 || experts <= 0 || in_features <= 0 ||
+        in_features % values_per_block || width <= 0 || routes_per_input <= 0 || routes % routes_per_input ||
+        !(gate_cap > 0.0f) || !(up_cap > 0.0f)) return hipErrorInvalidValue;
+    const size_t blocks = (static_cast<size_t>(width) + 1) / 2;
+    if (blocks > INT32_MAX) return hipErrorInvalidValue;
+    hipLaunchKernelGGL(gguf_nvfp4_selected_shared_situ_wave2_unroll4_f32_kernel, dim3(blocks, routes),
+                       dim3(2 * wave), 0, stream, x, weights, out, ids, scales, routes, experts, in_features,
+                       width, routes_per_input, gate_cap, up_cap);
+    return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_nvfp4_selected_top8_down_mix_outs2_unroll6_f32_f32_out(
+        const float* x, const uint8_t* weights, float* out, const int32_t* ids,
+        const float* scales, const float* mix, int experts, hipStream_t stream) {
+    if (!x || !weights || !out || !ids || !mix || experts <= 0) return hipErrorInvalidValue;
+    hipLaunchKernelGGL(gguf_nvfp4_top8_down_mix_outs2_unroll6_f32_kernel, dim3(1152), dim3(8 * wave), 0, stream,
+                       x, weights, out, ids, scales, mix, experts);
+    return hipGetLastError();
+}
 
 extern "C" int hipengine_gguf_nvfp4_selected_top8_down_mix_f32_f32_out(
         const float* x, const uint8_t* weights, float* out, const int32_t* ids,

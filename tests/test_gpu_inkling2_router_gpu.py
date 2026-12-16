@@ -26,6 +26,7 @@ from hipengine.core.memory import (
 from hipengine.kernels.cpu_reference.inkling2_mini import select_expert_routes
 from hipengine.kernels.hip_gfx1100.moe.laguna_router import (
     build_laguna_router,
+    laguna_sigmoid_correction_topk_e128_top8_f32,
     laguna_sigmoid_correction_topk_f32,
 )
 
@@ -136,3 +137,45 @@ def test_device_selection_zero_bias_matches_none_bias(router_library):
     device_ids, device_mix = _sorted_view(selected, routing)
     np.testing.assert_array_equal(device_ids, host_ids)
     np.testing.assert_allclose(device_mix, host_mix / ROUTE_SCALE, rtol=1e-5, atol=1e-7)
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+def test_specialized_router_matches_generic_bitwise_with_scale_tables(router_library):
+    rng = np.random.default_rng(20261217)
+    for logits in (
+        rng.normal(0.0, 2.0, size=(EXPERTS,)).astype(np.float32),
+        np.full(EXPERTS, 0.25, dtype=np.float32),
+        rng.uniform(-30.0, 30.0, size=(EXPERTS,)).astype(np.float32),
+    ):
+        bias = rng.normal(0.0, 0.5, size=EXPERTS).astype(np.float32)
+        gate_table = rng.uniform(0.05, 1.5, size=EXPERTS).astype(np.float32)
+        down_table = rng.uniform(0.05, 1.5, size=EXPERTS).astype(np.float32)
+        generic_probs, generic_scores, generic_selected, generic_routing, generic_scaled = _run_device(
+            logits[None, :], bias, router_library)
+        arrays = [
+            logits, bias, np.empty_like(logits), np.empty_like(logits),
+            np.full(TOP_K, -1, np.int64), np.zeros(TOP_K, np.float32), np.zeros(TOP_K, np.float32),
+            np.full(TOP_K, -1, np.int32), gate_table, np.zeros(TOP_K, np.float32),
+            down_table, np.zeros(TOP_K, np.float32),
+        ]
+        buffers = [malloc(array.nbytes) for array in arrays]
+        try:
+            for array, buffer in zip(arrays, buffers, strict=True):
+                copy_host_to_device(buffer, host_array_ptr(array), array.nbytes)
+            laguna_sigmoid_correction_topk_e128_top8_f32(
+                *(buffer.ptr for buffer in buffers), ROUTE_SCALE, library=router_library)
+            for array, buffer in zip(arrays[2:], buffers[2:], strict=True):
+                copy_device_to_host(host_array_ptr(array), buffer, array.nbytes)
+        finally:
+            for buffer in reversed(buffers):
+                free(buffer)
+        (probs, scores, selected, routing, scaled, ids32, _gate_table_out, gate_scales,
+         _down_table_out, down_scales) = arrays[2:]
+        np.testing.assert_array_equal(probs.view(np.uint32), generic_probs[0].view(np.uint32))
+        np.testing.assert_array_equal(scores.view(np.uint32), generic_scores[0].view(np.uint32))
+        np.testing.assert_array_equal(selected, generic_selected[0])
+        np.testing.assert_array_equal(ids32, generic_selected[0].astype(np.int32))
+        np.testing.assert_array_equal(routing.view(np.uint32), generic_routing[0].view(np.uint32))
+        np.testing.assert_array_equal(scaled.view(np.uint32), generic_scaled[0].view(np.uint32))
+        np.testing.assert_array_equal(gate_scales, gate_table[selected])
+        np.testing.assert_array_equal(down_scales, down_table[selected])

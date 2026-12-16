@@ -14,6 +14,10 @@ from hipengine.kernels.registry import KernelKey, register
 
 SHARED_SITU_VARIANT = "selected_shared_situ_f32_f32_out"
 DOWN_MIX_VARIANT = "selected_top8_down_mix_f32_f32_out"
+# gfx1151 production decode variants: bitwise-identical to the parent kernels,
+# with loop unrolling and paired outputs for more memory-level parallelism.
+SHARED_SITU_FAST_VARIANT = "selected_shared_situ_wave2_unroll4_f32_f32_out"
+DOWN_MIX_FAST_VARIANT = "selected_top8_down_mix_outs2_unroll6_f32_f32_out"
 
 
 def _ambient(stream):
@@ -98,6 +102,23 @@ def _launch_shared_situ(x, weight, output, ids, scales, routes, experts, in_feat
 
 
 @lru_cache(maxsize=None)
+def _shared_situ_fast(target_arch):
+    fn = _library(target_arch).hipengine_gguf_nvfp4_selected_shared_situ_wave2_unroll4_f32_f32_out
+    fn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_float] * 2 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _launch_shared_situ_fast(x, weight, output, ids, scales, routes, experts, in_features, width, gate_cap, up_cap, *,
+                             target_arch, routes_per_input, stream=0):
+    """Project a selected gate/up bank and write one activated row per route (wave2/unroll4)."""
+    status = _shared_situ_fast(target_arch)(x, weight, output, ids, scales, routes, experts, in_features, width,
+                                            routes_per_input, gate_cap, up_cap, _ambient(stream))
+    if status != HIP_SUCCESS:
+        raise HipError(status, "GGUF NVFP4 wave2 shared-input SITU projection failed")
+
+
+@lru_cache(maxsize=None)
 def _down_mix(target_arch):
     fn = _library(target_arch).hipengine_gguf_nvfp4_selected_top8_down_mix_f32_f32_out
     fn.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int, ctypes.c_void_p]
@@ -110,6 +131,21 @@ def _launch_down_mix(x, weight, output, ids, scales, mix, experts, *, target_arc
     status = _down_mix(target_arch)(x, weight, output, ids, scales, mix, experts, _ambient(stream))
     if status != HIP_SUCCESS:
         raise HipError(status, "GGUF NVFP4 top-eight down projection and mix failed")
+
+
+@lru_cache(maxsize=None)
+def _down_mix_fast(target_arch):
+    fn = _library(target_arch).hipengine_gguf_nvfp4_selected_top8_down_mix_outs2_unroll6_f32_f32_out
+    fn.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int, ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _launch_down_mix_fast(x, weight, output, ids, scales, mix, experts, *, target_arch, stream=0):
+    """Project eight 1152-wide routes and mix them into one 2304-wide row (outs2/unroll6)."""
+    status = _down_mix_fast(target_arch)(x, weight, output, ids, scales, mix, experts, _ambient(stream))
+    if status != HIP_SUCCESS:
+        raise HipError(status, "GGUF NVFP4 outs2 top-eight down projection and mix failed")
 
 
 @lru_cache(maxsize=None)
@@ -153,3 +189,9 @@ for _backend in ("hip_gfx1100", "hip_gfx1151"):
              partial(_launch_tiled, target_arch=_arch))
     register(KernelKey(_backend, "moe_linear", "gguf_nvfp4", "selected_tile4_shared_input_f32_f32_out"),
              partial(_launch_shared_tiled, target_arch=_arch))
+
+_fast_arch = hip_target_arch_for_backend("hip_gfx1151")
+register(KernelKey("hip_gfx1151", "moe_linear", "gguf_nvfp4", SHARED_SITU_FAST_VARIANT),
+         partial(_launch_shared_situ_fast, target_arch=_fast_arch))
+register(KernelKey("hip_gfx1151", "moe_linear", "gguf_nvfp4", DOWN_MIX_FAST_VARIANT),
+         partial(_launch_down_mix_fast, target_arch=_fast_arch))

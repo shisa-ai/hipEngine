@@ -13,13 +13,18 @@ from hipengine.kernels.backends import hip_target_arch_for_backend, load_backend
 from hipengine.kernels.hip_gfx1100.moe.inkling2_route_tiles import (
     build_inkling2_route_tiles, launch_route_ids_i32, launch_route_tiles,
 )
-from hipengine.kernels.hip_gfx1100.moe.laguna_router import laguna_sigmoid_correction_topk_f32
+from hipengine.kernels.hip_gfx1100.moe.laguna_router import (
+    laguna_sigmoid_correction_topk_e128_top8_f32, laguna_sigmoid_correction_topk_f32,
+)
 from hipengine.kernels.hip_gfx1100.quant import (  # noqa: F401
     gguf_nvfp4_gemv, gguf_nvfp4_q8_dot, gguf_q8_0_dense_wide, inkling2_experts,
 )
 from hipengine.kernels.hip_gfx1100.linear.narrow_f32_gemm import NARROW_F32_VARIANT, narrow_f32_gemm  # noqa: F401
 from hipengine.kernels.hip_gfx1100.quant.gguf_nvfp4_selected_wmma import launch_route_schedule
-from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import build_gguf_k_gemv
+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    Q5_K_SHARED_SITU_VARIANT, Q8_0_DOWN_MIX_VARIANT, build_gguf_k_gemv,
+    gguf_q8_0_group5_pack8_f32_f32_out,
+)
 from hipengine.kernels.registry import KernelKey, is_registered, resolve
 from hipengine.loading.inkling2_device_dense import Inkling2DeviceDense
 from hipengine.loading.inkling2_device_experts import build_expert_route_tiles
@@ -121,6 +126,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._q8_group = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=grouped.layer,
                                                           quant=grouped.quant, variant=grouped.variant))
                           if self._q8_decode and is_registered(grouped) else None)
+        group5 = KernelKey(backend, "linear", "gguf_q8_0", "group5_pack8_f32_f32_out")
+        self._q8_group5 = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=group5.layer,
+                                                           quant=group5.quant, variant=group5.variant))
+                           if self._q8_decode and is_registered(group5) else None)
         # `wide_dense` names the tile a prompt block's Q8_0 projections take, or None for the exact kernel.
         self.wide_dense = wide_dense
         if wide_dense is not None and wide_dense not in _WIDE_DENSE_MIN_ROWS:
@@ -164,8 +173,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._down_mix_launches = {}
         down_mix = KernelKey(backend, "moe_linear", "gguf_nvfp4", gguf_nvfp4_gemv.DOWN_MIX_VARIANT)
         if fast_experts and is_registered(down_mix):
-            self._down_mix_launches[Q.NVFP4] = resolve(backend=backend, layer=down_mix.layer,
-                                                       quant=down_mix.quant, variant=down_mix.variant)
+            down_fast = KernelKey(backend, "moe_linear", "gguf_nvfp4", gguf_nvfp4_gemv.DOWN_MIX_FAST_VARIANT)
+            down_key = down_fast if is_registered(down_fast) else down_mix
+            self._down_mix_launches[Q.NVFP4] = resolve(backend=backend, layer=down_key.layer,
+                                                       quant=down_key.quant, variant=down_key.variant)
         self._replicate = None
         shared = KernelKey(backend, "moe_linear", "gguf_nvfp4", "selected_shared_register_fp4_f32_f32_out")
         if is_registered(shared):
@@ -173,8 +184,19 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                                                quant=shared.quant, variant=shared.variant)
         situ = KernelKey(backend, "moe_linear", "gguf_nvfp4", gguf_nvfp4_gemv.SHARED_SITU_VARIANT)
         if fast_experts and is_registered(situ):
-            self._shared_situ_launches[Q.NVFP4] = resolve(backend=situ.backend, layer=situ.layer,
-                                                        quant=situ.quant, variant=situ.variant)
+            situ_fast = KernelKey(backend, "moe_linear", "gguf_nvfp4", gguf_nvfp4_gemv.SHARED_SITU_FAST_VARIANT)
+            situ_key = situ_fast if is_registered(situ_fast) else situ
+            self._shared_situ_launches[Q.NVFP4] = resolve(backend=situ_key.backend, layer=situ_key.layer,
+                                                         quant=situ_key.quant, variant=situ_key.variant)
+        if fast_experts:
+            for quant, variant, launches in (
+                (Q.Q5_K, Q5_K_SHARED_SITU_VARIANT, self._shared_situ_launches),
+                (Q.Q8_0, Q8_0_DOWN_MIX_VARIANT, self._down_mix_launches),
+            ):
+                key = KernelKey(backend, "moe_linear", f"gguf_{quant.name.lower()}", variant)
+                if is_registered(key):
+                    launches[quant] = self._bind_packed(
+                        quant, resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant))
         replicate = KernelKey(backend, "inkling2_expert_pointwise", "inkling2_mixed", "replicate_row")
         if is_registered(replicate):
             self._replicate = partial(resolve(backend=replicate.backend, layer=replicate.layer,
@@ -259,7 +281,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                                        variant=variant), target_arch=self._target_arch)
                               for variant, key in keys.items()}
             for variant, name in (("residual_update", "update"), ("row_norm_mul_group", "norm_group"),
-                                  ("greedy", "greedy")):
+                                  ("residual_update_norm", "update_norm"), ("greedy", "greedy")):
                 fused = KernelKey(backend, "inkling2_residual", "inkling2_mixed", variant)
                 if is_registered(fused):
                     self._residual[name] = partial(resolve(backend=fused.backend, layer=fused.layer,
@@ -590,13 +612,31 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                 cursor += rows * matrix[1][0] * item
         # Outputs are disjoint; the static convolutions consume only their own K or V.
         grouped = []
-        if rows == 1 and self._q8_group is not None:
+        done = set()
+        if rows == 1 and self._q8_group5 is not None:
+            five = [(src, weight.ptr, dst, m) for src, (weight, (m, n), packed), dst, _ in projections
+                    if packed == Q.Q8_0 and n == plan.hidden and not m % 8]
+            if len(five) == 5:
+                # F32 projections that would take small_rows ride the same launch as extra blocks.
+                fused_f32 = []
+                if (self._narrow_f32 is not None and self._small_rows is not None
+                        and plan.hidden % 32 == 0):
+                    for src, (weight, (m, n), packed), dst, _ in projections:
+                        threshold = _NARROW_F32_MIN_ROWS.get(m)
+                        if (packed is False and n == plan.hidden and threshold is not None
+                                and rows < threshold):
+                            fused_f32.append((src, weight.ptr, dst, m))
+                    if len(fused_f32) > 3:
+                        fused_f32 = []
+                self._q8_group5(five, plan.hidden, f32=fused_f32)
+                done = {dst for _, _, dst, _ in five}
+                done.update(dst for _, _, dst, _ in fused_f32)
+        if not done and rows == 1 and self._q8_group is not None:
             grouped = [(src, weight.ptr, dst, m) for src, (weight, (m, n), packed), dst, _ in projections
                        if packed == Q.Q8_0 and n == plan.hidden and m >= _Q8_DECODE_MIN_OUTPUTS and not m % 8]
-        done = set()
-        if len(grouped) == 4:
-            self._q8_group(grouped, plan.hidden)
-            done = {dst for _, _, dst, _ in grouped}
+            if len(grouped) == 4:
+                self._q8_group(grouped, plan.hidden)
+                done = {dst for _, _, dst, _ in grouped}
         for src, matrix, dst, consume in projections:
             if dst not in done:
                 self._launch_projection(src, dst, rows, 2, matrix, None)
@@ -1060,18 +1100,26 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                 raise RuntimeError("Inkling GGUF device projection residency is closed")
             state = self._route_buffers(rows, top_k, experts)
             bias_ptr = self._router_bias_ptr(visit.weight_layer, layer, experts)
-            laguna_sigmoid_correction_topk_f32(
-                int(logits_ptr), int(bias_ptr), state["routing"], state["selection"],
-                state["ids64"], state["norm"], state["scaled"],
-                int(rows), experts, top_k, float(self._weights.mapping.route_scale), stream=capture_stream())
             gate_table = self._bank_scale_device(layer.gate_up)
             down_table = self._bank_scale_device(layer.down)
-            launch_route_ids_i32(state["ids64"], routes, gate_table or None,
-                                 state["gate_scales"] if gate_table else None,
-                                 state["ids32"], stream=capture_stream())
-            launch_route_ids_i32(state["ids64"], routes, down_table or None,
-                                 state["down_scales"] if down_table else None,
-                                 state["ids32"], stream=capture_stream())
+            if rows == 1 and experts == 128 and top_k == 8:
+                laguna_sigmoid_correction_topk_e128_top8_f32(
+                    int(logits_ptr), int(bias_ptr), state["routing"], state["selection"],
+                    state["ids64"], state["norm"], state["scaled"], state["ids32"],
+                    gate_table, state["gate_scales"] if gate_table else 0,
+                    down_table, state["down_scales"] if down_table else 0,
+                    float(self._weights.mapping.route_scale), stream=capture_stream())
+            else:
+                laguna_sigmoid_correction_topk_f32(
+                    int(logits_ptr), int(bias_ptr), state["routing"], state["selection"],
+                    state["ids64"], state["norm"], state["scaled"],
+                    int(rows), experts, top_k, float(self._weights.mapping.route_scale), stream=capture_stream())
+                launch_route_ids_i32(state["ids64"], routes, gate_table or None,
+                                     state["gate_scales"] if gate_table else None,
+                                     state["ids32"], stream=capture_stream())
+                launch_route_ids_i32(state["ids64"], routes, down_table or None,
+                                     state["down_scales"] if down_table else None,
+                                     state["ids32"], stream=capture_stream())
             return {"ids": state["ids32"], "ids64": state["ids64"], "mix": state["scaled"],
                     "gate_scales": state["gate_scales"] if gate_table else 0,
                     "down_scales": state["down_scales"] if down_table else 0,

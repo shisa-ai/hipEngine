@@ -143,6 +143,12 @@ def test_inkling2_gguf_packed_projections_preserve_scale_and_route_order(legacy,
             with Inkling2GGUFDeviceProjections(weights, runtime=get_hip_runtime(), blas=blas, backend=backend,
                                                fast_experts=True) as fast:
                 assert fast.supports_device_activation
+                if backend == 'hip_gfx1151':
+                    assert Q.Q5_K in fast._shared_situ_launches
+                    assert Q.Q8_0 in fast._down_mix_launches
+                else:
+                    assert Q.Q5_K not in fast._shared_situ_launches
+                    assert Q.Q8_0 not in fast._down_mix_launches
                 uploads = fast._transfer.enqueue_upload = Mock(wraps=fast._transfer.enqueue_upload)
                 downloads = fast._transfer.download = Mock(wraps=fast._transfer.download)
                 for visit in (mapping.plan.visits[2], mapping.plan.visits[6]):
