@@ -30,6 +30,8 @@ def register_qwen4_exp_kernels(*, replace: bool = False) -> None:
          gdn.qwen4_exp_gdn_decode_rowsplit_f32),
         ('gdn_recurrence_norm_gate', 'f32_state', 'qwen4exp_sigmoid_prescale_prefill',
          gdn.qwen4_exp_gdn_prescale_prefill_f32),
+        ('qsa_sparse_attention', 'bf16_kv', qsa.QSA_ORDERED_ROWS_VARIANT,
+         qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32),
         ('qsa_sparse_attention', 'bf16_kv', qsa.QSA_ORDERED_C1_VARIANT,
          qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32),
         ('qsa_sparse_attention', 'bf16_kv', qsa.QSA_ORDERED_DENSE_C1_VARIANT,

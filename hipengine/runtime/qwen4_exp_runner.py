@@ -65,6 +65,8 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     qwen4_exp_qsa_sparse_attention_paged_bf16_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_v2_f32,
+    QSA_ORDERED_C1_MAX_STRIDE,
+    QSA_ORDERED_ROWS_VARIANT,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32,
@@ -3196,6 +3198,14 @@ def qsa_flash_prefill_selected(
         weight.spec.slot_path, policy.layers)
 
 
+def _ordered_narrow_qsa_key(backend, rows, stride, block_size, query_heads, kv_heads, head_dim):
+    if not (1 <= rows <= 8 and 1 <= stride <= QSA_ORDERED_C1_MAX_STRIDE
+            and (block_size, query_heads, kv_heads, head_dim) == (256, 16, 2, 256)):
+        return None
+    key = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_ORDERED_ROWS_VARIANT)
+    return key if is_registered(key) else None
+
+
 def run_qwen4_exp_qsa_prefill_token_mixer(
     mixed_ptr: int,
     weights: Qwen4ExpQSAMixerDeviceWeights,
@@ -3694,6 +3704,16 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32
             )
         if not qsa_wmma:
+            ordered_key = _ordered_narrow_qsa_key(
+                backend, sparse_rows, metadata.selection_capacity, attention_state.block_size,
+                query_heads, kv_heads, head_dim)
+            launch_kwargs = {}
+            if ordered_key is not None:
+                sparse_attention_rows = resolve(
+                    backend=ordered_key.backend, layer=ordered_key.layer,
+                    quant=ordered_key.quant, variant=ordered_key.variant)
+                launch_kwargs['workspace'] = scratch.ordered_attention_scratch(
+                    query_heads=query_heads, selected_count=sparse_rows * metadata.selection_capacity)
             sparse_attention_rows(
                 scratch.query.ptr + dense_rows * q_width * DType.FP32.itemsize,
                 attention_state.key_cache.ptr,
@@ -3712,6 +3732,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
                 scale=head_dim ** -0.5,
                 stream=stream,
                 runtime=active_runtime,
+                **launch_kwargs,
             )
     gated_f16 = 0
     # The gated context's F16 image goes to the wide-route workspace and

@@ -101,6 +101,26 @@ def test_ordered_dense_c1_uses_i64_live_count(stride, count):
         f.close()
 
 
+@pytest.mark.skipif(not hip_available(), reason='HIP unavailable')
+@pytest.mark.parametrize('rows,stride', [(2, 33), (3, 2051), (7, 640), (8, 4096), (9, 513), (11, 2)])
+def test_ordered_rows_reuses_scratch_with_distinct_page_tables(rows, stride):
+    from tests.test_gpu_qwen4exp_qsa_h256_wave import Fixture
+
+    f = Fixture(rows, stride, edge=True, page256=True, query_heads=16)
+    try:
+        f.run(False)
+        workspace = tuple(f.upload(np.full((planes, rows, 16, stride), np.nan, np.float32))
+                          for planes in (1, 2))
+        qsa.qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(
+            f.dq.ptr, f.dk.ptr, f.dv.ptr, f.ds.ptr, f.dc.ptr, f.output.ptr, f.spans,
+            rows=rows, selected_stride=stride, block_size=256, query_heads=16,
+            kv_heads=2, head_dim=256, library=f.library, runtime=f.runtime, workspace=workspace)
+        f.runtime.device_synchronize()
+        np.testing.assert_array_equal(f.download(True).view('u4'), f.download(False).view('u4'))
+    finally:
+        f.close()
+
+
 class OrderedV2Fixture:
     """c1 decode fixture for the ordered parent and its v2 rewrite."""
 
