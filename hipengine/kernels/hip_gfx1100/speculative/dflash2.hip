@@ -95,6 +95,72 @@ __device__ inline void dflash2_insert_topk_pair(
   }
 }
 
+// Each lane supplies a descending list. Ties go to the lowest lane, as in
+// the serial thread-order merge. Only the winning lane advances its cursor.
+__device__ inline int top16_winner(float value) {
+  float best = value;
+#pragma unroll
+  for (int bit = 16; bit; bit >>= 1)
+    best = fmaxf(best, __shfl_xor(best, bit, 32));
+  const auto winners = static_cast<uint64_t>(__ballot(value == best));
+  const int offset = warpSize == 64 ? (threadIdx.x & 32) : 0;
+  return __ffs(static_cast<unsigned>(winners >> offset)) - 1;
+}
+
+__global__ __launch_bounds__(256) void dflash2_top16_wave_rows_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ out_ids,
+    float* __restrict__ out_values, int64_t vocab_size) {
+  constexpr float empty = -3.4028234663852886e+38F;
+  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const int64_t row = blockIdx.x;
+  float values[16];
+  int ids[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    values[j] = empty;
+    ids[j] = INT32_MAX;
+  }
+  for (int64_t i = tid; i < vocab_size; i += 256) {
+    const float v = logits[row * vocab_size + i];
+    if (!(v > values[15])) continue;
+#pragma unroll
+    for (int j = 15; j > 0; --j) {
+      if (v > values[j]) {
+        const bool shift = v > values[j - 1];
+        values[j] = shift ? values[j - 1] : v;
+        ids[j] = shift ? ids[j - 1] : static_cast<int>(i);
+      }
+    }
+    if (v > values[0]) {
+      values[0] = v;
+      ids[0] = static_cast<int>(i);
+    }
+  }
+  __shared__ float wave_values[16][8];
+  __shared__ int wave_ids[16][8];
+  for (int rank = 0; rank < 16; ++rank) {
+    if (lane == top16_winner(values[0])) {
+      wave_values[rank][wave] = values[0];
+      wave_ids[rank][wave] = ids[0];
+#pragma unroll
+      for (int j = 0; j < 15; ++j) {
+        values[j] = values[j + 1];
+        ids[j] = ids[j + 1];
+      }
+    }
+  }
+  __syncthreads();
+  if (wave != 0) return;
+  int cursor = 0;
+  for (int rank = 0; rank < 16; ++rank) {
+    const float v = lane < 8 ? wave_values[cursor][lane] : -INFINITY;
+    if (lane == top16_winner(v)) {
+      out_values[row * 16 + rank] = v;
+      out_ids[row * 16 + rank] = wave_ids[cursor++][lane];
+    }
+  }
+}
+
 __global__ void dflash2_top16_rows_kernel(
     const float* __restrict__ logits,
     int32_t* __restrict__ out_ids,
@@ -388,6 +454,11 @@ extern "C" int hipengine_dflash2_top16_rows(
     int64_t threads,
     hipStream_t stream) {
   const int64_t block = (threads > 0) ? threads : 256;
+  if (block == 256 && top_k == 16 && vocab_size >= 4096) {
+    hipLaunchKernelGGL(dflash2_top16_wave_rows_kernel, dim3(rows), dim3(256), 0, stream,
+                       logits, out_ids, out_values, vocab_size);
+    return hipGetLastError();
+  }
   const size_t shared = static_cast<size_t>(block) * static_cast<size_t>(top_k) *
                         (sizeof(float) + sizeof(int32_t));
   hipLaunchKernelGGL(dflash2_top16_rows_kernel,

@@ -233,6 +233,34 @@ def test_dflash2_grouped_conv_prepare_finish_red(
 # Top-16 rows
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize('vocab,top_k', [(4095, 16), (4096, 16), (4097, 16), (248320, 16), (8193, 7)])
+def test_top16_preserves_thread_order_on_ties(_dflash2_lib, _runtime, vocab, top_k):
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_top16_rows
+
+    rng = np.random.default_rng(31)
+    logits = rng.integers(-12, 13, (3, vocab)).astype(np.float32)
+    logits[0] = 0
+    logits[1, ::256] = 50
+    logits[1, -1] = 100
+    logits[2, ::7] = -np.inf
+    # The original merge consumes each thread's sorted list in thread order.
+    ids = np.arange(vocab)
+    expected = np.stack([np.lexsort((ids, ids % 256, -row))[:top_k] for row in logits])
+    bufs = []
+    try:
+        src = _upload(_runtime, bufs, logits)
+        out = _upload(_runtime, bufs, np.zeros(expected.shape, np.int32))
+        values = _upload(_runtime, bufs, np.zeros(expected.shape, np.float32))
+        dflash2_top16_rows(src.ptr, out.ptr, values.ptr, len(logits), vocab, top_k,
+                           library=_dflash2_lib, runtime=_runtime)
+        _runtime.device_synchronize()
+        np.testing.assert_array_equal(_download(_runtime, out, expected.shape, np.int32), expected)
+        np.testing.assert_array_equal(_download(_runtime, values, expected.shape, np.float32),
+                                      np.take_along_axis(logits, expected, axis=1))
+    finally:
+        _free_all(_runtime, bufs)
+
+
 def test_dflash2_top16_rows_red(_dflash2_lib, _runtime):
     from hipengine.kernels.cpu_reference.dflash2 import dflash2_topk
     from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_top16_rows
