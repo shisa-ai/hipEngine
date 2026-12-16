@@ -15,6 +15,7 @@ def _projection(*, requested=True, fast=True):
     # The split activation exists only with the fast expert chain; the selected kernels do not.
     projection._activation = (lambda *args, **kwargs: None) if fast else None
     projection._selected_launches = {"q8_0": object()}
+    projection._selected_pack8_launches = {}
     projection._shared_q8_dot = (lambda *args, **kwargs: None) if fast else None
     return projection
 
@@ -103,6 +104,7 @@ def _routed_projection():
     banks = {id(gate): (SimpleNamespace(ptr=0x1000), None), id(down): (SimpleNamespace(ptr=0x2000), None)}
     projection._bank = lambda bank: banks[id(bank)]
     projection._selected_launches = {Q.NVFP4: lambda *args: calls.append(("selected", *args))}
+    projection._selected_pack8_launches = {}
     projection._shared_selected_launches = {
         Q.NVFP4: lambda *args, **kwargs: calls.append(("shared", *args, kwargs["routes_per_input"]))}
     projection._shared_situ_launches = {}
