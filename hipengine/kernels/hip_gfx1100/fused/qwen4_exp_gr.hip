@@ -479,6 +479,41 @@ __global__ void gated_mean_sigmoid_f32_kernel(
   }
 }
 
+// One group per residual branch. Round before normalization, retaining the
+// same eight inputs per thread and halving tree as grouped_rmsnorm_bf16_f32.
+__global__ void gr_write_norm_decode_kernel(
+    const uint16_t* residual, const float* block, const float* logits,
+    uint16_t* next, const float* weight, float* normalized, float eps) {
+  const int tid = threadIdx.x;
+  const int branch = blockIdx.x;
+  const float scatter = 2.0f / (1.0f + expf(-logits[branch] * 0.25f));
+  float values[8];
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int col = tid + i * 256;
+    const int index = branch * 2048 + col;
+    const uint16_t rounded = float_to_bf16_bits(
+        bf16_bits_to_float(residual[index]) + scatter * block[col]);
+    next[index] = rounded;
+    values[i] = bf16_bits_to_float(rounded);
+    sum += values[i] * values[i];
+  }
+  __shared__ float partial[256];
+  partial[tid] = sum;
+  __syncthreads();
+  for (int stride = 128; stride; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float inv = rsqrtf(partial[0] / 2048.0f + eps);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int index = branch * 2048 + tid + i * 256;
+    normalized[index] = values[i] * inv * weight[index];
+  }
+}
+
 __global__ void gr_write_bf16_f32_kernel(
     const uint16_t* __restrict__ residual,
     const float* __restrict__ block_output,
@@ -798,6 +833,16 @@ extern "C" int NAME( \
 QWEN4_EXP_GATED_MEAN_SIGMOID_ENTRY(hipengine_qwen4_exp_gated_mean_sigmoid_f32, true)
 QWEN4_EXP_GATED_MEAN_SIGMOID_ENTRY(hipengine_qwen4_exp_gated_mean_sigmoid_no_gate_f32, false)
 #undef QWEN4_EXP_GATED_MEAN_SIGMOID_ENTRY
+
+extern "C" int hipengine_qwen4_exp_gr_write_norm_decode(
+    const uint16_t* residual, const float* block, const float* logits,
+    uint16_t* next, const float* weight, float* normalized, float eps, hipStream_t stream) {
+  if (!residual || !block || !logits || !next || !weight || !normalized)
+    return static_cast<int>(hipErrorInvalidValue);
+  gr_write_norm_decode_kernel<<<4, 256, 0, stream>>>(
+      residual, block, logits, next, weight, normalized, eps);
+  return static_cast<int>(hipGetLastError());
+}
 
 extern "C" int hipengine_qwen4_exp_gr_write_bf16_f32(
     const void* residual,

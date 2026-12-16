@@ -150,6 +150,7 @@ from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
     qwen4_exp_gdn_prefill_tiled16_f32,
 )
 from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import (
+    GR_WRITE_NORM_DECODE,
     qwen4_exp_gated_mean_f32,
     qwen4_exp_gated_mean_sigmoid_f32,
     qwen4_exp_gr_inject_bf16_f32,
@@ -3998,18 +3999,26 @@ def run_qwen4_exp_gr_read(
             and "raw" in inject_weight.allocations
         ))
     ):
-        if pending_write is not None:
-            _qwen4_exp_gr_flush_write(
-                pending_write, residual_ptr, rows, branches, hidden,
-                stream=stream, runtime=active_runtime)
-        # Three launches for the whole read, bit-identical to the six-launch
-        # chain: the grouped norm, then the down projection with the scaled
-        # SiLU and the inject logits, then the up projection with the gated
-        # mean. ``scratch.gate`` is not written.
-        qwen4_exp_grouped_rmsnorm_bf16_f32(
-            residual_ptr, norm_weight_ptr, scratch.normalized.ptr, rows, branches,
-            hidden, eps, stream=stream, runtime=active_runtime,
-        )
+        write_norm = None
+        if (pending_write is not None and not pending_write[3]
+                and (rows, branches, hidden) == (1, 4, 2048)):
+            key = KernelKey(str(down_weight.backend), 'gr_write+gr_grouped_rmsnorm',
+                            'bf16_f32', GR_WRITE_NORM_DECODE)
+            if is_registered(key):
+                write_norm = resolve(backend=key.backend, layer=key.layer,
+                                     quant=key.quant, variant=key.variant)
+        if write_norm is not None:
+            write_norm(*pending_write[:3], residual_ptr, norm_weight_ptr, scratch.normalized.ptr,
+                       eps, stream=stream, runtime=active_runtime)
+        else:
+            if pending_write is not None:
+                _qwen4_exp_gr_flush_write(
+                    pending_write, residual_ptr, rows, branches, hidden,
+                    stream=stream, runtime=active_runtime)
+            qwen4_exp_grouped_rmsnorm_bf16_f32(
+                residual_ptr, norm_weight_ptr, scratch.normalized.ptr, rows, branches,
+                hidden, eps, stream=stream, runtime=active_runtime,
+            )
         singleton_k256 = (rows, branches, hidden, low_rank) == (1, 4, 2048, 256)
         down = qwen4_exp_gr_down_pack8_decode
         if singleton_k256:

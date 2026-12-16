@@ -500,6 +500,26 @@ def qwen4_exp_gated_mean_sigmoid_f32(
     )
 
 
+GR_WRITE_NORM_DECODE = 'write_norm_f32_c1_b4_h2048'
+
+
+def qwen4_exp_gr_write_norm_decode(
+    source_ptr: int, block_ptr: int, logits_ptr: int, residual_ptr: int,
+    weight_ptr: int, normalized_ptr: int, eps: float, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Write one four-branch BF16 residual and its FP32 norm, hidden 2048."""
+    library = library or build_qwen4_exp_gr(load=True)
+    fn = signed_kernel_fn(
+        library, 'hipengine_qwen4_exp_gr_write_norm_decode',
+        (ctypes.c_void_p,) * 6 + (ctypes.c_float, ctypes.c_void_p), ctypes.c_int,
+    )
+    _check_launch(runtime or get_hip_runtime(), fn(
+        source_ptr, block_ptr, logits_ptr, residual_ptr, weight_ptr,
+        normalized_ptr, eps, stream,
+    ))
+
+
 def qwen4_exp_gr_write_bf16_f32(
     residual_ptr: int,
     block_output_ptr: int,
@@ -741,6 +761,9 @@ def register_qwen4_exp_gr_kernels(*, replace: bool = True) -> None:
             "strict",
         ): qwen4_exp_gr_write_bf16_f32,
         KernelKey(
+            'hip_gfx1100', 'gr_write+gr_grouped_rmsnorm', 'bf16_f32', GR_WRITE_NORM_DECODE,
+        ): qwen4_exp_gr_write_norm_decode,
+        KernelKey(
             "hip_gfx1100",
             "scaled_silu",
             "f32",
@@ -783,6 +806,8 @@ register_qwen4_exp_gr_kernels()
 
 
 __all__ = [
+    "GR_WRITE_NORM_DECODE",
+    "qwen4_exp_gr_write_norm_decode",
     "qwen4_exp_gr_write_norm_inject",
     "build_qwen4_exp_gr",
     "plan_qwen4_exp_gr_build",

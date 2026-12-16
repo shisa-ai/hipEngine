@@ -517,10 +517,8 @@ def run_qwen4_exp_batch_gdn_layer(
     then the output projection, GR write, FFN read, MoE, and GR write. Both
     segments read only fixed scratch and weight pointers and their launch
     geometry depends only on ``rows``, which is part of ``graph_key``; the
-    stateful mixer core never enters a graph. The explicit residual write below
-    is the same arithmetic as the fused prefill write
-    (``tests/test_gpu_qwen4exp_gr_write_norm.py``), and the batch runner's slot
-    bound is far below the 1024-row threshold that selects it.
+    stateful mixer core never enters a graph. The FFN read can fold the
+    preceding residual write into the singleton grouped normalization.
     """
 
     if scratch.closed:
@@ -777,17 +775,15 @@ def _run_layer_ffn(
     """
 
     attention_inject = scratch.attention_gr.inject_logits
-    qwen4_exp_gr_write_bf16_f32(
-        residual_ptr,
-        mixer_output_ptr,
-        attention_inject.ptr,
-        scratch.after_attention.ptr,
-        rows,
-        branches,
-        hidden,
-        stream=stream,
-        runtime=runtime,
-    )
+    pending_write = None
+    if (rows, branches, hidden) == (1, 4, 2048):
+        pending_write = (residual_ptr, mixer_output_ptr, attention_inject.ptr, False)
+    else:
+        qwen4_exp_gr_write_bf16_f32(
+            residual_ptr, mixer_output_ptr, attention_inject.ptr,
+            scratch.after_attention.ptr, rows, branches, hidden,
+            stream=stream, runtime=runtime,
+        )
     ffn_read = run_qwen4_exp_gr_read(
         scratch.after_attention.ptr,
         weights.ffn_gr.norm_weight_ptr,
@@ -795,6 +791,7 @@ def _run_layer_ffn(
         weights.ffn_gr.up,
         weights.ffn_gr.inject,
         scratch.ffn_gr,
+        pending_write=pending_write,
         gr_wave_scale=gr_wave_scale,
         gr_dpp_reduction=gr_dpp_reduction,
         rows=rows, branches=branches, hidden=hidden, low_rank=low_rank,
