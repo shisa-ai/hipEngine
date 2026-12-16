@@ -230,7 +230,8 @@ __global__ void decode_table_scores(
     const int lane = threadIdx.x % 32;
     const int head = blockIdx.y;
     if (head == nq) {
-        for (int i = threadIdx.x; i < nq * dim; i += blockDim.x) {
+        const int stride = gridDim.x * blockDim.x;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nq * dim; i += stride) {
             const float g = gate[i];
             const float z = expf(-fabsf(g));
             gain[i] = (g >= 0.0f ? 1.0f : z) / (1.0f + z);
