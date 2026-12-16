@@ -32,6 +32,7 @@ __global__ void lag_partial(const float* q, const KV* k, const KV* v, const floa
     const int split = first + (HeadsFirst ? blockIdx.y : blockIdx.x);
     int t = threadIdx.x, lane = t % 16, kh = h / group, base = split * TILE;
     const int live_count = *live;
+    if (base >= live_count) return;
     const int row_position = *row;
     __shared__ float score[HEADS][TILE], weight[HEADS][TILE], reduce[HEADS][2];
     __shared__ int offset[TILE];
@@ -175,6 +176,7 @@ __global__ __launch_bounds__(512) void lag_partial_pair(
     const int kh_local = (t >> 4) & 1;
     const int kh = pair_base + kh_local;
     const int live_count = *live;
+    if (base >= live_count) return;
     const int row_position = *row;
     __shared__ float score[6][64], weight[6][64], reduce[6][2];
     __shared__ int offset[2][64];
@@ -275,12 +277,15 @@ __global__ __launch_bounds__(512) void lag_partial_pair(
 }
 
 // Count the zero-valued sink once, including when every key is masked.
-__global__ void lag_merge(const float* tmp, const float* sink, const float* gate, float* out, int splits) {
+__global__ void lag_merge(const float* tmp, const float* sink, const float* gate, float* out, int splits,
+                          const int* live) {
     int h = blockIdx.x, t = threadIdx.x;
     tmp += h * splits * 130;
+    const int live_count = *live;
+    const int active = live_count <= 0 ? 0 : min(splits, (live_count + 63) / 64);
     float hi = sink[h];
     __shared__ float maxs[4], scales[128];
-    for (int i = t; i < splits; i += 128)
+    for (int i = t; i < active; i += 128)
         hi = fmaxf(hi, tmp[i * 130 + 128]);
     for (int d = 16; d; d /= 2)
         hi = fmaxf(hi, __shfl_xor(hi, d, 32));
@@ -290,8 +295,8 @@ __global__ void lag_merge(const float* tmp, const float* sink, const float* gate
     hi = fmaxf(fmaxf(maxs[0], maxs[1]), fmaxf(maxs[2], maxs[3]));
     float val = 0, sum = expf(sink[h] - hi);
     __shared__ float denom;
-    for (int b = 0; b < splits; b += 128) {
-        int n = min(128, splits - b);
+    for (int b = 0; b < active; b += 128) {
+        int n = min(128, active - b);
         if (t < n)
             scales[t] = expf(tmp[(b + t) * 130 + 128] - hi);
         __syncthreads();
@@ -365,6 +370,6 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
                                                                 row, tmp, h / nk, nk, extent, splits, cap);
     if (auto err = hipGetLastError())
         return err;
-    lag_merge<<<h, 128, 0, stream>>>(tmp, s, g, out, splits);
+    lag_merge<<<h, 128, 0, stream>>>(tmp, s, g, out, splits, live);
     return hipGetLastError();
 }
