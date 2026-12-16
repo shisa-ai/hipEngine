@@ -101,7 +101,13 @@ def test_qwen4_35b_gfx1100_public_registration(profile):
     plan = resolve_runtime_profile(**owner, profile=profile)
     assert plan.source_profile == ExecutionProfile(profile)
     assert plan.manifest['backend'] == owner['backend']
-    assert plan.manifest['selections']
+    bound = SimpleNamespace(runner=SimpleNamespace())
+    plan.binder(bound, plan)
+    assert bound.runner.qsa_wmma_enabled is (profile != 'strict')
+    for key in (('qsa_sparse_attention', 'prefill_h256_page256_sparse_rows_ge16'),
+                ('paged_attn_decode', 'qwen4exp_multirow_dense_qsa')):
+        variant = _selection_map(plan)[key]['selected_variant']
+        assert (variant == 'wmma_f16_masked_prefill_f32') is (profile != 'strict')
     from hipengine.kernels.hip_gfx1100.attention import qwen4_exp_qsa as qsa
     from hipengine.kernels.registry import KernelKey, is_registered
 

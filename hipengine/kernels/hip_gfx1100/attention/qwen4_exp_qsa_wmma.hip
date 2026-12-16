@@ -810,13 +810,26 @@ extern "C" int hipengine_qwen4_exp_qsa_wmma_attention_f32(
     constexpr unsigned qh = decltype(heads)::value;
     if (mask != nullptr) {
       constexpr std::uint32_t kPackedQueries = 4;
-      const dim3 grid((n_tokens + kPackedQueries - 1) / kPackedQueries,
-                      kWmmaKvHeads);
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, qh>), grid,
-          dim3(kThreads), 0, stream, query, nullptr, k, v,
-          static_cast<const std::uint32_t*>(mask),
-          static_cast<std::uint32_t>(mask_words), out, start, n_tokens, 0u);
+      // The union of four masks determines the order of the softmax tiles.
+      // Anchor groups to absolute positions so a checkpoint after the dense
+      // prefix does not change the suffix's floating-point accumulation.
+      const auto sparse = [&](unsigned offset, unsigned count) {
+        const dim3 grid((count + kPackedQueries - 1) / kPackedQueries, kWmmaKvHeads);
+        const size_t elements = size_t(offset) * qh * kWmmaHeadDim;
+        hipLaunchKernelGGL(
+            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, qh>), grid,
+            dim3(kThreads), 0, stream, query + elements, nullptr, k, v,
+            static_cast<const std::uint32_t*>(mask) + offset * mask_words,
+            static_cast<std::uint32_t>(mask_words), out + elements, start + offset, count, 0u);
+      };
+      const unsigned lead = qh == 16 ? (-start) % kPackedQueries : 0;
+      if (lead && lead < n_tokens) {
+        sparse(0, lead);
+        if (hipPeekAtLastError() != hipSuccess) return;
+        sparse(lead, n_tokens - lead);
+      } else {
+        sparse(0, n_tokens);
+      }
     } else {
       const dim3 grid((n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows,
                       qh / kWmmaHeads);

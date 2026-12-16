@@ -2203,6 +2203,7 @@ def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None
 
 def _plan_selections(
     quant: str, *, gdn_prefill_variant: str | None = None, fast: bool = False,
+    wide_qsa: bool = False,
 ) -> tuple[VariantSelection, ...]:
     if quant == QWEN4_35B_A3B_QUANT:
         rows = _qwen4_35b_production_selections(gdn_prefill_variant=gdn_prefill_variant)
@@ -2211,6 +2212,9 @@ def _plan_selections(
                 replace(row, selected_variant="f16_wmma_f32_hidden_f32_out")
                 if row.scope in _BF16_PROJECTION_SCOPES else row for row in rows
             )
+        if wide_qsa:
+            # The 16-head kernel checks the current chunk, not total context.
+            return rows
         # All-length 16-head WMMA failed mixed-language gold NLL. Keep the
         # scalar production route until the wide-chunk policy passes the
         # quality_gate.py and task checks on the production composition.
@@ -2314,13 +2318,14 @@ def register_qwen4_exp_gfx1100_profiles() -> bool:
         return False
     if existing & wanted:
         raise RuntimeError("Qwen4Exp gfx1100 profile registry is partially populated")
-    _register_plans(backend, {QWEN4_35B_A3B_QUANT: _qwen4_35b_strict_selections()}, None)
+    _register_plans(backend, {QWEN4_35B_A3B_QUANT: _qwen4_35b_strict_selections()}, None,
+                    wide_qsa=True)
     return True
 
 
 def _register_plans(
     backend: str, strict_plans: dict[str, tuple[VariantSelection, ...]],
-    gdn_prefill_variant: str | None,
+    gdn_prefill_variant: str | None, *, wide_qsa: bool = False,
 ) -> None:
     for quant, strict_selections in strict_plans.items():
         register_runtime_profile_plan(
@@ -2342,7 +2347,7 @@ def _register_plans(
             profile=ExecutionProfile.PRODUCTION,
             plan=RuntimeProfilePlan(
                 selections=_plan_selections(
-                    quant, gdn_prefill_variant=gdn_prefill_variant,
+                    quant, gdn_prefill_variant=gdn_prefill_variant, wide_qsa=wide_qsa,
                 ),
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",

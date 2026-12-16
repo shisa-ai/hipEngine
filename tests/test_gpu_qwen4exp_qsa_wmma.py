@@ -174,6 +174,25 @@ def _inputs(start, rows, seed, heads):
     return q, k_bits, v_bits
 
 
+@pytest.mark.parametrize('start', [2051, 2052, 2053, 2054])
+def test_sparse_restart_at_aligned_checkpoint_preserves_suffix(start):
+    # Sparse attention can begin mid-group after the dense-equivalent prefix.
+    # Restarting at an absolute multiple of four must not regroup later rows.
+    rows, boundary = 29, 2064
+    q, k, v = _inputs(start, rows, seed=start, heads=16)
+    rng = np.random.default_rng(start)
+    positions = np.stack([
+        (rng.choice(start // RATIO, 125, replace=False)[:, None] * RATIO
+         + np.arange(RATIO)).ravel() for _ in range(rows)
+    ]).astype(np.int64)
+    counts = np.full(rows, positions.shape[1], dtype=np.int32)
+    full, _ = _run(q, k, v, start, rows, selection=(positions, counts))
+    cut = boundary - start
+    suffix, _ = _run(q[cut:], k, v, boundary, rows - cut,
+                     selection=(positions[cut:], counts[cut:]))
+    np.testing.assert_array_equal(suffix.view(np.uint32), full[cut:].view(np.uint32))
+
+
 def _check(actual, reference):
     assert np.isfinite(actual).all()
     error = np.linalg.norm(actual - reference) / np.linalg.norm(reference)
@@ -181,14 +200,17 @@ def _check(actual, reference):
     assert np.abs(actual - reference).max() <= 0.08 * np.abs(reference).max()
 
 
-@pytest.mark.parametrize("start,rows", [(0, 50), (30, 20), (0, 16), (7, 1)])
+@pytest.mark.parametrize("start,rows", [(0, 50), (30, 20), (0, 16), (7, 1), (0, 512)])
 @pytest.mark.parametrize('heads', [16, 24])
 def test_dense_window_matches_reference(start, rows, heads) -> None:
     q, k_bits, v_bits = _inputs(start, rows, seed=start * 31 + rows, heads=heads)
     actual, k16 = _run(q, k_bits, v_bits, start, rows)
     k, v = _from_bf16(k_bits), _from_bf16(v_bits)
-    # The gather is exact: every BF16 value here is representable in F16.
-    assert np.array_equal(k16.astype(np.float32), k)
+    # Larger fixtures include BF16 values between adjacent F16 subnormals.
+    np.testing.assert_array_equal(k16.view(np.uint16), k.astype(np.float16).view(np.uint16))
+    if rows < 512:
+        # All original small fixtures are representable without rounding.
+        assert np.array_equal(k16.astype(np.float32), k)
     context = start + rows
     reference = _reference(
         q, k, v, start, lambda position: np.arange(context) <= position
@@ -196,7 +218,9 @@ def test_dense_window_matches_reference(start, rows, heads) -> None:
     _check(actual, reference)
 
 
-@pytest.mark.parametrize("start,rows,keep", [(100, 37, 0.3), (64, 8, 0.6), (257, 5, 0.1)])
+@pytest.mark.parametrize("start,rows,keep", [
+    (100, 37, 0.3), (64, 8, 0.6), (257, 5, 0.1), (2048, 513, 0.25),
+])
 @pytest.mark.parametrize('heads', [16, 24])
 def test_sparse_window_matches_reference(start, rows, keep, heads) -> None:
     q, k_bits, v_bits = _inputs(start, rows, seed=start + rows, heads=heads)
