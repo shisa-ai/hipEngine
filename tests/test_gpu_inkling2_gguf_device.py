@@ -292,6 +292,15 @@ def test_selected_tiles_match_individual_routes_at_pair_boundary(quant, outputs)
         out = allocate(scores.nbytes)
         one(xp, wp, out, ip, sp, len(ids), 2, x.shape[1], outputs, runtime=runtime, library=library)
         runtime.memcpy(scores.ctypes.data, out, scores.nbytes, Copy.DEVICE_TO_HOST)
+        if q5:
+            from hipengine.quant.gguf import dequantize_gguf_data
+
+            # Sample columns across both experts, including the unpaired tail.
+            cols = [0, outputs // 2, outputs - 1]
+            dense = dequantize_gguf_data(weights[:, cols].reshape(6, -1), Q.Q5_K)
+            dense = dense.astype(np.float64).reshape(2, len(cols), inputs)
+            ref = np.einsum('rci,ri->rc', dense[ids], x) * scales[:, None]
+            assert np.linalg.norm(scores[:, cols] - ref) / np.linalg.norm(ref) < 1e-6
         expected = scores.view(np.uint32).copy()
         tiled(xp, wp, out, tp, sp, len(tiles), len(ids), 2, x.shape[1], outputs, runtime=runtime, library=library)
         runtime.memcpy(scores.ctypes.data, out, scores.nbytes, Copy.DEVICE_TO_HOST)

@@ -463,6 +463,32 @@ __global__ void gguf_k_prefill_out_kernel(
   const scalar_t* __restrict__ x_row = x + static_cast<int64_t>(row) * in_features;
 
   float acc = 0.0f;
+#if defined(__gfx1151__)
+  if constexpr (selected && qtype == 5) {
+    if (blockDim.x == 128) {
+      // Pair groups 128 elements apart so each lane keeps its original dot order.
+      const int group = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+      const int lane = threadIdx.x & 31;
+      #pragma unroll 3
+      for (int b = 0; b < in_features / QK_K; ++b) {
+        const auto* block = weight_row + b * Q5_K_BLOCK_BYTES;
+        const float d = fp16_bytes_to_float(block);
+        const float dm = fp16_bytes_to_float(block + 2);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int g = group + 4 * i;
+          const float scale = d * q4_k_scale(block + 4, g);
+          const float bias = dm * q4_k_min(block + 4, g);
+          const float w = scale * q5_k_quant(block, g, lane) - bias;
+          acc += x_row[b * QK_K + g * 32 + lane] * w;
+        }
+      }
+      const float total = reduce_block_sum(acc);
+      if (threadIdx.x == 0) store_output<out_t>(out, output_index, scales ? total * scales[row] : total);
+      return;
+    }
+  }
+#endif
   for (int k = threadIdx.x; k < in_features; k += blockDim.x) {
     const float xv = scalar_to_float<scalar_t>(x_row[k]);
     float wv;
