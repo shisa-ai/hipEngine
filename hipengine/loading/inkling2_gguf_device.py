@@ -261,6 +261,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                                         variant=variant), target_arch=self._target_arch))
         self._vectors = {}
         self._resident = None
+        self._head_read = None
+        self._head_hidden = None
         self._bank_scales = {}
         self._upload_staging = None
         self._residual = None
@@ -769,6 +771,18 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                 raise ValueError('Inkling greedy head requires an open owner and one hidden row')
             x = np.ascontiguousarray(hidden, dtype=np.float32)
             return self._greedy_head(self._scratch('_input', x.nbytes).ptr, cap, x)
+
+    def greedy_head_from_stack(self, h, stack, blocks, query, norm_weight, width, eps, cap):
+        """Compute the output hidden row from the resident residual stack and run the greedy head."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Inkling GGUF projection residency is closed")
+            read = self._scratch("_head_read", 4 * width).ptr
+            hidden = self._scratch("_head_hidden", 4 * width).ptr
+            self.residual_kernel("row_rms")(h, stack + (blocks - 1) * 4 * width, 1, width, eps)
+            self.residual_kernel("residual_read")(query, stack, read, 1, blocks, 1, width)
+            self.residual_kernel("row_norm_mul")(read, norm_weight, hidden, 1, width, eps)
+            return self._greedy_head(hidden, cap)
 
     def _greedy_head(self, inp, cap, host=None):
         matrix = self._matrix(self._head.name, self._vocab)

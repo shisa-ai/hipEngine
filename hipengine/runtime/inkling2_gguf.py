@@ -457,7 +457,7 @@ class Inkling2GGUFText(Inkling2TextReference):
         state["graph_object"] = graph
         return state["submission"]
 
-    def _replay_graph(self, session, h, state, *, captured=None):
+    def _replay_graph(self, session, h, state, *, captured=None, device_only=False):
         import ctypes as _ctypes
 
         rt = state["runtime"]
@@ -468,6 +468,8 @@ class Inkling2GGUFText(Inkling2TextReference):
         attention = session.attention
         for visit in list(attention.positions):
             attention.positions[visit] = session.position + 1
+        if device_only:
+            return None
 
         def at(name):
             return state["base"] + state["offsets"][name]
@@ -826,11 +828,55 @@ class Inkling2GGUFText(Inkling2TextReference):
         session.position += 1
         return session._output_hidden(rows[0], [block[0] for block in blocks])
 
+    def _output_vectors(self):
+        cached = getattr(self, '_output_vector_cache', None)
+        if cached is None:
+            w = self.weights
+            query = self.projection.resident_vector("attn_res.output_query", w.dense("attn_res.output_query"))
+            norm_name = w.names["norm.weight"].name
+            norm = self.projection.resident_vector(norm_name, w.dense("norm.weight"))
+            cached = self._output_vector_cache = (query, norm)
+        return cached
+
+    def _greedy_step(self, session, token):
+        """Advance one greedy row, keeping the graph's residual stack on the device."""
+        h = session._embed_step(token, None)
+        h = np.ascontiguousarray(h[None, :], dtype=np.float32)
+        attention = getattr(session, 'attention', None)
+        can_record = bool(getattr(attention, 'geometry', None)) and (
+            session.position + 1 <= self.config['log_scaling_n_floor'] or self._uses_decode_kv(session))
+        state = self._graphs.get(id(session))
+        if state is not None:
+            if (can_record and state.get('boundaries', ()) == ()
+                    and state['next_position'] == session.position
+                    and state['scratch_generation'] == self.projection.scratch_generation):
+                self._replay_graph(session, h, state, device_only=True)
+                state['next_position'] += 1
+                session.position += 1
+                query, norm = self._output_vectors()
+                h_ptr = state['base'] + state['offsets']['h']
+                stack = state['base'] + state['offsets']['stack']
+                result = self.projection.greedy_head_from_stack(
+                    h_ptr, stack, state['count'] + 1, query, norm, self.config['hidden_size'],
+                    self.config['rms_norm_eps'], self.config['final_logit_softcapping'])
+                return result if isinstance(result, int) else self.cap_logits(result)
+            self.release_session(session)
+        if can_record and not getattr(self, '_graph_disabled', False):
+            rows, blocks = self._capture_graph(session, h)
+        else:
+            rows, blocks = self._resident_body(session, h, limit=None, recording=None)
+        session.position += 1
+        hidden = session._output_hidden(rows[0], [block[0] for block in blocks])
+        result = self.projection.greedy_head(hidden, self.config['final_logit_softcapping'])
+        return result if isinstance(result, int) else self.cap_logits(result)
+
     def decode_greedy(self, session, token):
         """Advance one committed resident row; return a token or capped host scores."""
         if (not getattr(self, 'resident_decode', False) or not self.resident_block
                 or self.projection.optional_residual_kernel('greedy') is None or session._undo is not None):
             return session.step(token)
+        if getattr(self, 'decode_graph', False):
+            return self._greedy_step(session, token)
         hidden = self._decode_hidden(session, token)
         result = self.projection.greedy_head(hidden, self.config['final_logit_softcapping'])
         return result if isinstance(result, int) else self.cap_logits(result)
