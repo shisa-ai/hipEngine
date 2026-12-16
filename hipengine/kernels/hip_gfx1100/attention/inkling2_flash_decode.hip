@@ -215,35 +215,20 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
         !tmp || width != 16 || h <= 0 || nk <= 0 || h % nk || cap <= 0 || extent <= 0 ||
         (uintptr_t(q) | uintptr_t(k)) % 16 || int64_t(cap) * nk > INT32_MAX / 128)
         return hipErrorInvalidValue;
-    const bool groupable = h / nk == 3 && uintptr_t(v) % 16 == 0;
-    int tile = 64;
-    int splits = 1 + (cap - 1) / 64;
-    bool grouped = groupable && splits <= 65535;
-    if (!packed_rows && groupable) {
-        const int s32 = 1 + (cap - 1) / 32;
-        if (s32 <= 65535) {
-            tile = 32;
-            splits = s32;
-            grouped = true;
-        }
-    }
+    const int splits = 1 + (cap - 1) / 64;
+    const bool grouped = splits <= 65535 && h / nk == 3 && uintptr_t(v) % 16 == 0;
     if (packed_rows && (!grouped || packed_rows < 0 || packed_rows >= cap || packed_rows % 64))
         return hipErrorInvalidValue;
     if (grouped) {
         const int prefix = packed_rows / 64;
-        if (tile == 32) {
-            lag_partial<true, 3, float, 32><<<dim3(nk, splits), 128, 0, stream>>>(
-                q, k, v, r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap);
-        } else {
-            if (prefix) {
-                lag_partial<true, 3, _Float16, 64><<<dim3(nk, prefix), 128, 0, stream>>>(
-                    q, reinterpret_cast<const _Float16*>(k), reinterpret_cast<const _Float16*>(v),
-                    r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap);
-                if (auto err = hipGetLastError()) return err;
-            }
-            lag_partial<true, 3, float, 64><<<dim3(nk, splits - prefix), 128, 0, stream>>>(
-                q, k, v, r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap, prefix);
+        if (prefix) {
+            lag_partial<true, 3, _Float16, 64><<<dim3(nk, prefix), 128, 0, stream>>>(
+                q, reinterpret_cast<const _Float16*>(k), reinterpret_cast<const _Float16*>(v),
+                r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap);
+            if (auto err = hipGetLastError()) return err;
         }
+        lag_partial<true, 3, float, 64><<<dim3(nk, splits - prefix), 128, 0, stream>>>(
+            q, k, v, r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap, prefix);
     } else if (cap > 1024 && splits <= 65535)
         lag_partial<true><<<dim3(h, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
                                                                row, tmp, h / nk, nk, extent, splits, cap);
