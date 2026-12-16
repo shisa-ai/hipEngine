@@ -135,7 +135,7 @@ __global__ __launch_bounds__(wave * waves_per_block) void gguf_nvfp4_selected_sh
     const int group = lane / 8;
     const int first = group * 16 + lane % 8;
     float gate = 0.0f, up = 0.0f;
-    #pragma unroll 3
+    #pragma unroll 4
     for (int b = 0; b < blocks; ++b) {
         const float gate_scale = decode_scale(gate_row[group]);
         const float up_scale = decode_scale(up_row[group]);
