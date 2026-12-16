@@ -2519,25 +2519,23 @@ __global__ void gguf_k_pack8_rows_out_kernel(
       for (int j = 0; j < 8; ++j) acc[r][j] += xv * wv[j];
     }
   }
+  // Keep the pack8 tree, but exchange all rows at one barrier. Each
+  // output has its own thread summing the wave totals in ascending order.
+  h7c_reduce_wave_accumulators_dpp<ROWS, 8>(acc);
+  __shared__ float sums[8][ROWS * 8];
+  if ((tid & 31) == 0) {
 #pragma unroll
-  for (int r = 0; r < ROWS; ++r) {
-    float a0 = acc[r][0], a1 = acc[r][1], a2 = acc[r][2], a3 = acc[r][3];
-    float a4 = acc[r][4], a5 = acc[r][5], a6 = acc[r][6], a7 = acc[r][7];
-    GGUF_K_PACK8_REDUCE(a0, a1, a2, a3, a4, a5, a6, a7,
-                        r0, r1, r2, r3, r4, r5, r6, r7);
-    if (tid == 0) {
-      const int64_t out_base = static_cast<int64_t>(r) * out_features + out_col;
-      store_output<out_t>(out, out_base + 0, r0);
-      store_output<out_t>(out, out_base + 1, r1);
-      store_output<out_t>(out, out_base + 2, r2);
-      store_output<out_t>(out, out_base + 3, r3);
-      store_output<out_t>(out, out_base + 4, r4);
-      store_output<out_t>(out, out_base + 5, r5);
-      store_output<out_t>(out, out_base + 6, r6);
-      store_output<out_t>(out, out_base + 7, r7);
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) sums[tid >> 5][8 * r + j] = acc[r][j];
     }
-    // xchg is rewritten by the next row's reduction.
-    __syncthreads();
+  }
+  __syncthreads();
+  if (tid < ROWS * 8) {
+    float total = 0.0f;
+    for (int w = 0; w < (blockDim.x >> 5); ++w) total += sums[w][tid];
+    const int64_t index = static_cast<int64_t>(tid >> 3) * out_features + out_col + (tid & 7);
+    store_output<out_t>(out, index, total);
   }
 }
 
