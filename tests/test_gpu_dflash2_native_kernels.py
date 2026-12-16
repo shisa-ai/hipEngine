@@ -322,6 +322,34 @@ def _cpu_sliding_attention(q, k, v, qpos, kpos, *, window, is_causal):
     return out
 
 
+@pytest.mark.parametrize('length,causal', [(31, True), (129, False), (520, True), (2056, True)])
+def test_sliding_attention_h128_matches_full_block_tree(_dflash2_lib, _runtime, length, causal):
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_sliding_attention_f32_bf16
+
+    rng = np.random.default_rng(length)
+    b, ql, qh, kvh, hd = 2, 8, 4, 2, 128
+    q = rng.standard_normal((b, ql, qh, hd), dtype=np.float32)
+    k = rng.standard_normal((b, length, kvh, hd), dtype=np.float32)
+    v = _to_bf16_bits(rng.standard_normal(k.shape, dtype=np.float32))
+    kp = np.arange(b * length, dtype=np.int32).reshape(b, length)
+    qp = np.ascontiguousarray(kp[:, -ql:])
+    bufs = []
+    try:
+        inputs = [_upload(_runtime, bufs, x).ptr for x in (q, k, v, qp, kp)]
+        out = _upload(_runtime, bufs, np.zeros(q.shape, np.uint16))
+        results = []
+        for threads in (256, 128):
+            dflash2_sliding_attention_f32_bf16(
+                *inputs, out.ptr, b, ql, length, qh, kvh, hd, threads=threads,
+                sliding_window=min(length - 3, 2048), is_causal=causal,
+                library=_dflash2_lib, runtime=_runtime)
+            _runtime.device_synchronize()
+            results.append(_download(_runtime, out, q.shape, np.uint16))
+        np.testing.assert_array_equal(*results)
+    finally:
+        _free_all(_runtime, bufs)
+
+
 def test_dflash2_sliding_attention_red(_dflash2_lib, _runtime):
     from hipengine.kernels.hip_gfx1100.speculative.dflash2 import (
         dflash2_sliding_attention_f32_bf16,

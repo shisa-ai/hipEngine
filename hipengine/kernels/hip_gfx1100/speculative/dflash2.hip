@@ -324,7 +324,31 @@ __global__ void dflash2_sliding_attention_f32_bf16_kernel(
   const int64_t q_base = ((batch * query_len + q_row) * num_q_heads + q_head) * head_dim;
   const int32_t qpos = query_positions[batch * query_len + q_row];
 
-  for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
+  if (head_dim == 128 && blockDim.x == 128) {
+    // Four independent scores per block, with the same 64,32,...,1 tree
+    // as the shared-memory reduction below. Keep each query in registers.
+    const int lane = threadIdx.x % 32;
+    float q[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) q[i] = query[q_base + lane + 32 * i];
+    for (int64_t row = threadIdx.x / 32; row < kv_len; row += 4) {
+      const int32_t kpos = key_positions[batch * kv_len + row];
+      const int32_t dist = qpos > kpos ? qpos - kpos : kpos - qpos;
+      const bool masked = (sliding_window > 0 && dist >= sliding_window) ||
+                          (is_causal && kpos > qpos);
+      const int64_t base = ((batch * kv_len + row) * num_kv_heads + kv_head) * 128;
+      float p[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) p[i] = __fmul_rn(q[i], key[base + lane + 32 * i]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) asm volatile("" : "+v"(p[i]));
+      float dot = (p[0] + p[2]) + (p[1] + p[3]);
+#pragma unroll
+      for (int step = 16; step; step >>= 1) dot += __shfl_down(dot, step, 32);
+      if (lane == 0) scores[row] = masked ? -3.4028234663852886e+38F : dot * scale;
+    }
+    __syncthreads();
+  } else for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
     float dot = 0.0f;
     const int32_t kpos = key_positions[batch * kv_len + kv_row];
     const int32_t dist = qpos > kpos ? qpos - kpos : kpos - qpos;
@@ -354,22 +378,26 @@ __global__ void dflash2_sliding_attention_f32_bf16_kernel(
     for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
       max_score = fmaxf(max_score, scores[kv_row]);
     }
-    float denom = 0.0f;
-    for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
-      const float prob = expf(scores[kv_row] - max_score);
-      scores[kv_row] = prob;
-      denom += prob;
-    }
-    const float inv_denom = denom > 0.0f ? 1.0f / denom : 0.0f;
-    for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
-      scores[kv_row] *= inv_denom;
-    }
+    partial[0] = max_score;
   }
+  __syncthreads();
+  for (int64_t i = threadIdx.x; i < kv_len; i += blockDim.x)
+    scores[i] = expf(scores[i] - partial[0]);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float denom = 0.0f;
+    for (int64_t i = 0; i < kv_len; ++i) denom += scores[i];
+    partial[0] = denom > 0.0f ? 1.0f / denom : 0.0f;
+  }
+  __syncthreads();
+  for (int64_t i = threadIdx.x; i < kv_len; i += blockDim.x)
+    scores[i] *= partial[0];
   __syncthreads();
 
   const int64_t out_base = ((batch * query_len + q_row) * num_q_heads + q_head) * head_dim;
   for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
     float acc = 0.0f;
+#pragma unroll 16
     for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
       const int64_t v_base = ((batch * kv_len + kv_row) * num_kv_heads + kv_head) * head_dim;
       acc += scores[kv_row] * bf16_bits_to_float(value[v_base + dim]);
