@@ -1136,17 +1136,14 @@ def run_hipengine(args: argparse.Namespace) -> dict[str, Any]:
         os.environ["HIPENGINE_COMPILER_VERSION_FILE"] = str(args.compiler_version_file.resolve())
     if args.require_cached_build:
         os.environ["HIPENGINE_REQUIRE_CACHED_BUILD"] = "1"
-    os.environ.setdefault("HIPENGINE_HIP_ARCH", "gfx1151")
+    from hipengine.kernels.backends import hip_target_arch_for_backend, load_backend_kernel_package
+    os.environ["HIPENGINE_HIP_ARCH"] = hip_target_arch_for_backend(args.backend)
 
     from hipengine.core.memory import memory_stats
     from hipengine.execution_profiles import ExecutionProfile, resolve_runtime_profile
     from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
-    from hipengine.generation.qwen4_exp_profiles import (
-        QWEN4_EXP_BACKEND,
-        QWEN4_EXP_MODEL,
-        register_qwen4_exp_gfx1151_profiles,
-    )
-    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+    from hipengine.generation import register_builtin_generators
+    from hipengine.generation.qwen4_exp_profiles import QWEN4_EXP_MODEL
     from hipengine.loading.gguf import discover_gguf_files, load_gguf_index
     from hipengine.models import resolve_model
 
@@ -1161,14 +1158,14 @@ def run_hipengine(args: argparse.Namespace) -> dict[str, Any]:
     model_root = args.model_root.resolve()
     max_sequence_length = max(int(row["prompt_tokens"]) for row in cases) + transitions + 8
 
-    register_gfx1151_kernels(replace=True)
-    register_qwen4_exp_gfx1151_profiles()
+    load_backend_kernel_package(args.backend)
+    register_builtin_generators()
     index = load_gguf_index(discover_gguf_files(model_root)[0])
     plugin = resolve_model(index.architecture or "")
     quant = plugin.resolve_default_quant(index, model_path=str(model_root))
     resolved = resolve_runtime_profile(
         model=QWEN4_EXP_MODEL,
-        backend=QWEN4_EXP_BACKEND,
+        backend=args.backend,
         quant=quant,
         profile=ExecutionProfile(str(args.execution_profile)),
     )
@@ -1178,7 +1175,7 @@ def run_hipengine(args: argparse.Namespace) -> dict[str, Any]:
             model_path=model_root,
             weight_index=index,
             model_plugin=plugin,
-            backend="hip_gfx1151",
+            backend=args.backend,
             max_sequence_length=max_sequence_length,
             prefill_chunk_size=args.prefill_chunk_size,
         )
@@ -1189,6 +1186,7 @@ def run_hipengine(args: argparse.Namespace) -> dict[str, Any]:
         "kind": "qwen4exp_canonical_ar_engine_run",
         "engine": f"hipengine_{args.execution_profile}",
         "surface": "synchronized_direct_runner",
+        "backend": args.backend,
         "status": "running",
         "host": _host_metadata(),
         "fixture": str(args.fixture.resolve()),
@@ -1560,6 +1558,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     hip_parser = subparsers.add_parser("hipengine", help="Run hipEngine production")
     hip_parser.add_argument("--model-root", type=Path, required=True)
+    hip_parser.add_argument("--backend", choices=("hip_gfx1100", "hip_gfx1151"), default="hip_gfx1151")
     hip_parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
     hip_parser.add_argument("--output", type=Path, required=True)
     hip_parser.add_argument("--prefill-chunk-size", type=int, default=512)
