@@ -134,6 +134,7 @@ template <int R>
 __global__ void small_rows_kernel(const float* x, const float* w, float* y, int k, int m) {
     const int t = threadIdx.x, j = blockIdx.x;
     float a[R] = {};
+    #pragma unroll 4
     for (int i = t; i < k; i += 256) {
         float weight = w[j * k + i];
         #pragma unroll
