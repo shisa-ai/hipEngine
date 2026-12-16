@@ -45,7 +45,7 @@ __global__ void lag_partial(const float* q, const KV* k, const KV* v, const floa
         r[a] = rel[(h + a) * 16 + lane];
     }
 #pragma unroll
-    for (int j = 0; j < TILE; j += 8) {
+    for (int j = 0; j < TILE; j += blockDim.x / 16) {
         int i = j + t / 16, slot = base + i;
         float s[HEADS];
 #pragma unroll
@@ -109,12 +109,13 @@ __global__ void lag_partial(const float* q, const KV* k, const KV* v, const floa
     }
     __syncthreads();
     if constexpr (HEADS == 3) {
-        // Each wave owns 16 keys and four channels per lane.
-        __shared__ float parts[HEADS][4][128];
+        // Each wave owns TILE/waves keys and four channels per lane.
+        __shared__ float parts[HEADS][8][128];
         const int wave = t / 32, column = (t % 32) * 4;
+        const int waves = blockDim.x / 32;
         Pack acc[HEADS] = {};
 #pragma unroll
-        for (int i = wave; i < TILE; i += 4) {
+        for (int i = wave; i < TILE; i += waves) {
             const int off = offset[i];
             if (off < 0) continue;
             const Pack values = load_value(v + off + column);
@@ -131,11 +132,14 @@ __global__ void lag_partial(const float* q, const KV* k, const KV* v, const floa
             for (int c = 0; c < 4; ++c) parts[a][wave][column + c] = acc[a][c];
         }
         __syncthreads();
-#pragma unroll
-        for (int a = 0; a < HEADS; ++a) {
-            float* dst = tmp + ((h + a) * splits + split) * 130;
-            dst[t] = (parts[a][0][t] + parts[a][1][t]) + (parts[a][2][t] + parts[a][3][t]);
-            if (t < 2) dst[128 + t] = reduce[a][t];
+        if (t < 128) {
+            for (int a = 0; a < HEADS; ++a) {
+                float* dst = tmp + ((h + a) * splits + split) * 130;
+                float total = 0.0f;
+                for (int w = 0; w < waves; ++w) total += parts[a][w][t];
+                dst[t] = total;
+                if (t < 2) dst[128 + t] = reduce[a][t];
+            }
         }
         return;
     }
@@ -222,12 +226,12 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
     if (grouped) {
         const int prefix = packed_rows / 64;
         if (prefix) {
-            lag_partial<true, 3, _Float16, 64><<<dim3(nk, prefix), 128, 0, stream>>>(
+            lag_partial<true, 3, _Float16, 64><<<dim3(nk, prefix), 256, 0, stream>>>(
                 q, reinterpret_cast<const _Float16*>(k), reinterpret_cast<const _Float16*>(v),
                 r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap);
             if (auto err = hipGetLastError()) return err;
         }
-        lag_partial<true, 3, float, 64><<<dim3(nk, splits - prefix), 128, 0, stream>>>(
+        lag_partial<true, 3, float, 64><<<dim3(nk, splits - prefix), 256, 0, stream>>>(
             q, k, v, r, table, slots, live, pos, mask, row, tmp, 3, nk, extent, splits, cap, prefix);
     } else if (cap > 1024 && splits <= 65535)
         lag_partial<true><<<dim3(h, splits), 128, 0, stream>>>(q, k, v, r, table, slots, live, pos, mask,
