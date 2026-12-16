@@ -151,6 +151,7 @@ def summarize_rows(rows):
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-root", type=Path, default=DEFAULT_MODEL)
+    parser.add_argument("--backend", choices=("hip_gfx1100", "hip_gfx1151"), default="hip_gfx1151")
     parser.add_argument("--sidecar", type=Path, default=DEFAULT_SIDECAR)
     parser.add_argument("--prompts", type=Path, default=DEFAULT_PROMPTS)
     parser.add_argument("--max-tokens", type=int, default=128)
@@ -187,29 +188,28 @@ def main(argv=None) -> int:
     from hipengine.execution_profiles import ExecutionProfile, resolve_runtime_profile
     from hipengine.generation.qwen4_exp_gguf import Qwen4ExpGGUFTextGenerator
     from hipengine.generation.qwen4_exp_mtp import Qwen4ExpMTPTextProvider
-    from hipengine.generation.qwen4_exp_profiles import (
-        QWEN4_EXP_BACKEND, QWEN4_EXP_MODEL,
-        register_qwen4_exp_gfx1151_profiles,
-    )
+    from hipengine.generation import register_builtin_generators
+    from hipengine.generation.qwen4_exp_profiles import QWEN4_EXP_MODEL
     from hipengine.generation.registry import GenerationRequest
-    from hipengine.kernels.hip_gfx1151 import register_gfx1151_kernels
+    from hipengine.kernels.backends import hip_target_arch_for_backend, load_backend_kernel_package
     from hipengine.loading.gguf import discover_gguf_files, load_gguf_index
     from hipengine.models import resolve_model
     from hipengine.speculative.registry import SpeculativeProviderConfig
 
-    register_gfx1151_kernels(replace=True)
-    register_qwen4_exp_gfx1151_profiles()
+    os.environ["HIPENGINE_HIP_ARCH"] = hip_target_arch_for_backend(args.backend)
+    load_backend_kernel_package(args.backend)
+    register_builtin_generators()
     index = load_gguf_index(discover_gguf_files(args.model_root)[0])
     plugin = resolve_model(index.architecture or "")
     quant = plugin.resolve_default_quant(index, model_path=str(args.model_root))
     profile = resolve_runtime_profile(
-        model=QWEN4_EXP_MODEL, backend=QWEN4_EXP_BACKEND, quant=quant,
+        model=QWEN4_EXP_MODEL, backend=args.backend, quant=quant,
         profile=ExecutionProfile(args.execution_profile))
     command = [sys.executable, str(Path(__file__).resolve()), *(sys.argv[1:] if argv is None else argv)]
     source = source_snapshot()
     host = _host_metadata()
     provenance = collect_artifact_provenance(
-        repo_root=ROOT, configured_backend=QWEN4_EXP_BACKEND, resolved_backend=QWEN4_EXP_BACKEND,
+        repo_root=ROOT, configured_backend=args.backend, resolved_backend=args.backend,
         model_path=args.model_root, quant=quant, kv_dtype="bf16",
         command=command, build_profile=args.execution_profile,
         timing_protocol="whole-request synchronized wall; true AR and MTP in alternating order",
@@ -221,7 +221,7 @@ def main(argv=None) -> int:
     )
     generator = profile.construct_generator(lambda: Qwen4ExpGGUFTextGenerator(
         model_path=args.model_root, weight_index=index,
-        model_plugin=plugin, backend=QWEN4_EXP_BACKEND,
+        model_plugin=plugin, backend=args.backend,
         max_sequence_length=args.max_sequence_length, prefill_chunk_size=args.prefill_chunk_size))
     rows = []
     try:
