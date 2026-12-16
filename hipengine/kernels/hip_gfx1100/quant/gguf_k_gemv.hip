@@ -2076,6 +2076,30 @@ __global__ void gguf_q8_0_group4_pack8_kernel(
   pack8_project<float, float, 8>(a.x, a.w, a.y, 1, width, 8 * a.packs, a.packs, i);
 }
 
+__launch_bounds__(128)
+__global__ void gguf_q8_0_group5_pack8_kernel(
+    Pack8Projection a, Pack8Projection b, Pack8Projection c, Pack8Projection d,
+    Pack8Projection e, int width) {
+  int i = blockIdx.x;
+  if (i >= a.packs) {
+    i -= a.packs;
+    a = b;
+    if (i >= b.packs) {
+      i -= b.packs;
+      a = c;
+      if (i >= c.packs) {
+        i -= c.packs;
+        a = d;
+        if (i >= d.packs) {
+          i -= d.packs;
+          a = e;
+        }
+      }
+    }
+  }
+  pack8_project<float, float, 8>(a.x, a.w, a.y, 1, width, 8 * a.packs, a.packs, i);
+}
+
 // gguf_k_pack8_prefill_out_kernel for ROWS rows at once: one block owns eight
 // output columns, each weight element is dequantized once and applied to every
 // row. Each row keeps pack8's per-thread k order, statement form and reduction
@@ -5860,6 +5884,20 @@ extern "C" int hipengine_gguf_q8_0_pack8_conv_f32_f32_out(
     return hipErrorInvalidValue;
   gguf_q8_0_pack8_conv<<<m / 8, 128, 0, stream>>>(x, w, y, history, taps, n, m, width, scale);
   return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q8_0_group5_pack8_f32_f32_out(
+    const float* x0, const uint8_t* w0, float* y0, int m0,
+    const float* x1, const uint8_t* w1, float* y1, int m1,
+    const float* x2, const uint8_t* w2, float* y2, int m2,
+    const float* x3, const uint8_t* w3, float* y3, int m3,
+    const float* x4, const uint8_t* w4, float* y4, int m4, int width, hipStream_t stream) {
+  const int blocks = m0 / 8 + m1 / 8 + m2 / 8 + m3 / 8 + m4 / 8;
+  gguf_q8_0_group5_pack8_kernel<<<blocks, 128, 0, stream>>>(
+      Pack8Projection{x0, w0, y0, m0 / 8}, Pack8Projection{x1, w1, y1, m1 / 8},
+      Pack8Projection{x2, w2, y2, m2 / 8}, Pack8Projection{x3, w3, y3, m3 / 8},
+      Pack8Projection{x4, w4, y4, m4 / 8}, width);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_gguf_q8_0_group4_pack8_f32_f32_out(

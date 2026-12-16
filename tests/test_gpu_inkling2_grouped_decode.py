@@ -7,7 +7,8 @@ import pytest
 
 
 @pytest.mark.parametrize('width,heads,kv', [(256, 64, 32), (2304, 3072, 1024)])
-def test_grouped_decode_matches_pack8(width, heads, kv):
+@pytest.mark.parametrize('count', [4, 5])
+def test_grouped_decode_matches_pack8(width, heads, kv, count):
     try:
         ctypes.CDLL('libamdhip64.so')
     except OSError:
@@ -20,7 +21,8 @@ def test_grouped_decode_matches_pack8(width, heads, kv):
     backend = resolve_backend('auto', execution_device=True)
     if backend not in ('hip_gfx1100', 'hip_gfx1151'):
         pytest.skip('requires RDNA3')
-    grouped = kernels.gguf_q8_0_group4_pack8_f32_f32_out
+    grouped = (kernels.gguf_q8_0_group5_pack8_f32_f32_out if count == 5
+               else kernels.gguf_q8_0_group4_pack8_f32_f32_out)
     rt = get_hip_runtime()
     lib = kernels.build_gguf_k_gemv(target_arch=hip_target_arch_for_backend(backend))
     rng = np.random.default_rng(718)
@@ -32,7 +34,8 @@ def test_grouped_decode_matches_pack8(width, heads, kv):
             return buf.ptr
 
         args, outputs = [], []
-        for m in (heads, heads, kv, kv):
+        shapes = (heads, heads, kv, kv) if count == 4 else (heads, heads, kv, kv, min(width, 384))
+        for m in shapes:
             x = rng.standard_normal(width, dtype=np.float32)
             w = rng.integers(-128, 128, (m, width // 32, 34), dtype=np.int8)
             w[:, :, :2] = np.array([0.015625], np.float16).view(np.int8)

@@ -287,16 +287,16 @@ def test_production_decode_groups_q8_attention(route_environment):
         if not _shipped(llm):
             pytest.skip("test requires the Inkling production route")
         projection = llm._get_text_generator().model.projection
-        grouped = projection._q8_group
+        grouped = projection._q8_group5
         calls = []
 
         def count(projections, width):
             calls.append(len(projections))
             return grouped(projections, width)
 
-        projection._q8_group = count
+        projection._q8_group5 = count
         assert len(_generate(llm, tokens=8)) == 8
-        assert set(calls) == {4}
+        assert set(calls) == {5}
 
 
 def test_production_down_mix_matches_unfused_decode(route_environment, monkeypatch):

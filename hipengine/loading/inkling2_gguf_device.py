@@ -122,6 +122,10 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         self._q8_group = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=grouped.layer,
                                                           quant=grouped.quant, variant=grouped.variant))
                           if self._q8_decode and is_registered(grouped) else None)
+        grouped5 = KernelKey(backend, "linear", "gguf_q8_0", "group5_pack8_f32_f32_out")
+        self._q8_group5 = (self._bind_packed(Q.Q8_0, resolve(backend=backend, layer=grouped5.layer,
+                                                           quant=grouped5.quant, variant=grouped5.variant))
+                           if self._q8_decode and is_registered(grouped5) else None)
         # `wide_dense` names the tile a prompt block's Q8_0 projections take, or None for the exact kernel.
         self.wide_dense = wide_dense
         if wide_dense is not None and wide_dense not in _WIDE_DENSE_MIN_ROWS:
@@ -598,9 +602,12 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         grouped = []
         if rows == 1 and self._q8_group is not None:
             grouped = [(src, weight.ptr, dst, m) for src, (weight, (m, n), packed), dst, _ in projections
-                       if packed == Q.Q8_0 and n == plan.hidden and m >= _Q8_DECODE_MIN_OUTPUTS and not m % 8]
+                       if packed == Q.Q8_0 and n == plan.hidden and m >= 384 and not m % 8]
         done = set()
-        if len(grouped) == 4:
+        if len(grouped) == 5 and self._q8_group5 is not None:
+            self._q8_group5(grouped, plan.hidden)
+            done = {dst for _, _, dst, _ in grouped}
+        elif len(grouped) == 4:
             self._q8_group(grouped, plan.hidden)
             done = {dst for _, _, dst, _ in grouped}
         for src, matrix, dst, consume in projections:
