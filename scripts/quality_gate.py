@@ -176,7 +176,12 @@ def teacher_force(runner: Any, prompt_ids: Sequence[int], gold_ids: Sequence[int
         raise GateError("empty gold sequence")
     trajectory = Trajectory()
     runner.reset()
-    result = runner.prefill([int(t) for t in prompt_ids])
+    ids = [int(t) for t in prompt_ids]
+    # Request-sized sessions must select the same route as generation. Only
+    # the number of future steps is known to the runner, not the gold tokens.
+    sized_prefill = getattr(runner, 'prefill_for_scoring', None)
+    result = (sized_prefill(ids, steps=len(gold_ids) - 1) if callable(sized_prefill)
+              else runner.prefill(ids))
     trajectory.add(result.logits, gold_ids[0])
     for previous, target in zip(gold_ids[:-1], gold_ids[1:]):
         result = runner.step(int(previous))

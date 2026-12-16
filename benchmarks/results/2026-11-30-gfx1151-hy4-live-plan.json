@@ -1,0 +1,2018 @@
+{
+  "model": "Nace Hy4 Flash Q4_K_M",
+  "host": "zbook",
+  "gpu": "Radeon 8060S (gfx1151)",
+  "backend": "hip_gfx1151",
+  "workload": "Public single-request, 512 input/33 greedy output tokens, context 1024, four pretokenized prompts \u00d7 three repeats, no speculation. Same-shape warm-up. Ratio is the geometric mean of four per-case median throughput ratios. Shard paths and sizes verified, hashes not recomputed.",
+  "compiler": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/lib/python3.13/site-packages/_rocm_sdk_devel/lib/llvm/bin",
+  "platform_profile": "performance",
+  "model_shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "kernel": "7.3.0-5-cachyos",
+  "llama_binary_sha256": "65f20b010e0de07b69fad11e8fa567d57ef4f432118fda2bac282210d432028c",
+  "llama_source_revision": "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+  "prompt_fixture_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+  "base": "1fd23f5feb21b3dae9be9c1d6b8ae209ed1f1bcf",
+  "patch_sha256": "e3d00a380f594f738b39a4170a361cc8d3229271bfe3797c03542b763cb3d010",
+  "protocol": "Join matched public timings, checked GPU plan arrays, observed public transfers, and the full numerical check. Never infer a latency saving from transfer counts.",
+  "public_runs": [
+    {
+      "arm": "control",
+      "command": [
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "hipengine",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--output",
+          "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.1h5fgrmJ/hip.json"
+        ],
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "llama.cpp",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--port",
+          "18784",
+          "--llama-server",
+          "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+          "--llama-source-revision",
+          "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+          "--output",
+          "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.1h5fgrmJ/llama.json"
+        ]
+      ],
+      "directory": "matched.1h5fgrmJ",
+      "geomeans": {
+        "hip_pp": 171.36455204198563,
+        "llama_pp": 244.86544972557684,
+        "hip_decode": 13.620666720856189,
+        "llama_decode": 10.930347110566979
+      },
+      "p512_prefill_ratio_geomean": 0.6998314880030461,
+      "exact_continuations": 12,
+      "route": "Hy4DeviceSession",
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hip_pp": 172.73958153359058,
+          "llama_pp": 245.5298697636679,
+          "hip_decode": 13.672713638573688,
+          "llama_decode": 10.957256768588557,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "general_en_plan-p512": {
+          "hip_pp": 171.71290326862277,
+          "llama_pp": 245.93664153341493,
+          "hip_decode": 13.613754961592765,
+          "llama_decode": 10.919340198868484,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "general_ja_explain-p512": {
+          "hip_pp": 171.52622163290695,
+          "llama_pp": 247.33403379104627,
+          "hip_decode": 13.597308515753168,
+          "llama_decode": 10.853156454016025,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "mixed_ja_en_review-p512": {
+          "hip_pp": 169.49568427268684,
+          "llama_pp": 240.71247130373544,
+          "hip_decode": 13.599027967483304,
+          "llama_decode": 10.99212139698871,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        }
+      }
+    },
+    {
+      "arm": "verify1",
+      "command": [
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "hipengine",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--output",
+          "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.syedQqKD/hip.json"
+        ],
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "llama.cpp",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--port",
+          "18784",
+          "--llama-server",
+          "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+          "--llama-source-revision",
+          "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+          "--output",
+          "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.syedQqKD/llama.json"
+        ]
+      ],
+      "directory": "matched.syedQqKD",
+      "geomeans": {
+        "hip_pp": 171.42868106591797,
+        "llama_pp": 245.45413626664762,
+        "hip_decode": 13.605555042969225,
+        "llama_decode": 10.965865890876099
+      },
+      "p512_prefill_ratio_geomean": 0.6984143093831893,
+      "exact_continuations": 12,
+      "route": "Hy4DeviceSession",
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hip_pp": 172.07960044122163,
+          "llama_pp": 245.43782848881244,
+          "hip_decode": 13.630446169567337,
+          "llama_decode": 11.080071521861674,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "general_en_plan-p512": {
+          "hip_pp": 171.82275679837107,
+          "llama_pp": 246.83049397916793,
+          "hip_decode": 13.564782770487488,
+          "llama_decode": 10.999054425039898,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "general_ja_explain-p512": {
+          "hip_pp": 171.89118535880567,
+          "llama_pp": 248.23183301754878,
+          "hip_decode": 13.620963311976466,
+          "llama_decode": 11.005352728433293,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "mixed_ja_en_review-p512": {
+          "hip_pp": 169.93007806641697,
+          "llama_pp": 241.3701906871649,
+          "hip_decode": 13.60612060536587,
+          "llama_decode": 10.781267951232282,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        }
+      }
+    },
+    {
+      "arm": "verify2",
+      "command": [
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "hipengine",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--output",
+          "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.3lW2tHEj/hip.json"
+        ],
+        [
+          "/home/lhl/hipEngine-main/.venv/bin/python",
+          "scripts/hy4_ar_bench.py",
+          "--engine",
+          "llama.cpp",
+          "--model",
+          "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+          "--context",
+          "1024",
+          "--depths",
+          "512",
+          "--outputs",
+          "33",
+          "--repeats",
+          "3",
+          "--cases",
+          "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+          "--port",
+          "18784",
+          "--llama-server",
+          "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+          "--llama-source-revision",
+          "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+          "--output",
+          "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.3lW2tHEj/llama.json"
+        ]
+      ],
+      "directory": "matched.3lW2tHEj",
+      "geomeans": {
+        "hip_pp": 170.81777674175837,
+        "llama_pp": 245.31238142549356,
+        "hip_decode": 13.590259443626685,
+        "llama_decode": 10.965931704012759
+      },
+      "p512_prefill_ratio_geomean": 0.6963275793465775,
+      "exact_continuations": 12,
+      "route": "Hy4DeviceSession",
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hip_pp": 171.74041427968595,
+          "llama_pp": 246.3806822146351,
+          "hip_decode": 13.60805541611791,
+          "llama_decode": 10.99030929477933,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "general_en_plan-p512": {
+          "hip_pp": 171.66005510257284,
+          "llama_pp": 245.9705507914775,
+          "hip_decode": 13.598990762608986,
+          "llama_decode": 10.831786418835394,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "general_ja_explain-p512": {
+          "hip_pp": 170.96269539878804,
+          "llama_pp": 247.35064272518568,
+          "hip_decode": 13.585045156074166,
+          "llama_decode": 10.961926147448183,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "mixed_ja_en_review-p512": {
+          "hip_pp": 168.92314175644862,
+          "llama_pp": 241.58783605245478,
+          "hip_decode": 13.568978564501755,
+          "llama_decode": 11.081161194881613,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        }
+      }
+    }
+  ],
+  "public_transfer_census": [
+    {
+      "case": "code_merge_intervals-p512",
+      "arm": "cpu",
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "sampler": "greedy_fast",
+      "ids": [
+        8010,
+        1477
+      ],
+      "calls": {
+        "id_readbacks": 41,
+        "id_bytes": 2686976,
+        "plan_uploads": 246,
+        "upload_bytes": 6011880
+      },
+      "layers": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "tiles": [
+        722,
+        690,
+        684,
+        690,
+        686,
+        670,
+        672,
+        680,
+        674,
+        702,
+        710,
+        682,
+        694,
+        694,
+        684,
+        684,
+        716,
+        704,
+        730,
+        748,
+        734,
+        722,
+        726,
+        710,
+        750,
+        748,
+        730,
+        696,
+        736,
+        756,
+        754,
+        744,
+        750,
+        758,
+        738,
+        748,
+        754,
+        758,
+        756,
+        742,
+        744
+      ]
+    },
+    {
+      "case": "code_merge_intervals-p512",
+      "arm": "gpu",
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "sampler": "greedy_fast",
+      "ids": [
+        8010,
+        1477
+      ],
+      "calls": {
+        "count_reads": 41,
+        "count_bytes": 164,
+        "gpu_plans": 41
+      },
+      "layers": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "tiles": [
+        722,
+        690,
+        684,
+        690,
+        686,
+        670,
+        672,
+        680,
+        674,
+        702,
+        710,
+        682,
+        694,
+        694,
+        684,
+        684,
+        716,
+        704,
+        730,
+        748,
+        734,
+        722,
+        726,
+        710,
+        750,
+        748,
+        730,
+        696,
+        736,
+        756,
+        754,
+        744,
+        750,
+        758,
+        738,
+        748,
+        754,
+        758,
+        756,
+        742,
+        744
+      ]
+    },
+    {
+      "case": "general_en_plan-p512",
+      "arm": "cpu",
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "sampler": "greedy_fast",
+      "ids": [
+        13,
+        268
+      ],
+      "calls": {
+        "id_readbacks": 41,
+        "id_bytes": 2686976,
+        "plan_uploads": 246,
+        "upload_bytes": 5969040
+      },
+      "layers": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "tiles": [
+        720,
+        720,
+        690,
+        694,
+        688,
+        664,
+        682,
+        678,
+        674,
+        686,
+        692,
+        676,
+        708,
+        698,
+        684,
+        678,
+        702,
+        710,
+        728,
+        746,
+        706,
+        718,
+        706,
+        702,
+        722,
+        724,
+        724,
+        690,
+        716,
+        714,
+        754,
+        728,
+        752,
+        742,
+        748,
+        764,
+        750,
+        756,
+        764,
+        726,
+        736
+      ]
+    },
+    {
+      "case": "general_en_plan-p512",
+      "arm": "gpu",
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "sampler": "greedy_fast",
+      "ids": [
+        13,
+        268
+      ],
+      "calls": {
+        "count_reads": 41,
+        "count_bytes": 164,
+        "gpu_plans": 41
+      },
+      "layers": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "tiles": [
+        720,
+        720,
+        690,
+        694,
+        688,
+        664,
+        682,
+        678,
+        674,
+        686,
+        692,
+        676,
+        708,
+        698,
+        684,
+        678,
+        702,
+        710,
+        728,
+        746,
+        706,
+        718,
+        706,
+        702,
+        722,
+        724,
+        724,
+        690,
+        716,
+        714,
+        754,
+        728,
+        752,
+        742,
+        748,
+        764,
+        750,
+        756,
+        764,
+        726,
+        736
+      ]
+    },
+    {
+      "case": "general_ja_explain-p512",
+      "arm": "cpu",
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "sampler": "greedy_fast",
+      "ids": [
+        14655,
+        8757
+      ],
+      "calls": {
+        "id_readbacks": 41,
+        "id_bytes": 2686976,
+        "plan_uploads": 246,
+        "upload_bytes": 5920080
+      },
+      "layers": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "tiles": [
+        670,
+        652,
+        648,
+        686,
+        666,
+        676,
+        678,
+        694,
+        690,
+        670,
+        688,
+        686,
+        694,
+        708,
+        716,
+        688,
+        718,
+        700,
+        738,
+        738,
+        702,
+        724,
+        718,
+        718,
+        716,
+        712,
+        714,
+        694,
+        738,
+        704,
+        762,
+        744,
+        740,
+        746,
+        732,
+        758,
+        744,
+        732,
+        726,
+        672,
+        720
+      ]
+    },
+    {
+      "case": "general_ja_explain-p512",
+      "arm": "gpu",
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "sampler": "greedy_fast",
+      "ids": [
+        14655,
+        8757
+      ],
+      "calls": {
+        "count_reads": 41,
+        "count_bytes": 164,
+        "gpu_plans": 41
+      },
+      "layers": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "tiles": [
+        670,
+        652,
+        648,
+        686,
+        666,
+        676,
+        678,
+        694,
+        690,
+        670,
+        688,
+        686,
+        694,
+        708,
+        716,
+        688,
+        718,
+        700,
+        738,
+        738,
+        702,
+        724,
+        718,
+        718,
+        716,
+        712,
+        714,
+        694,
+        738,
+        704,
+        762,
+        744,
+        740,
+        746,
+        732,
+        758,
+        744,
+        732,
+        726,
+        672,
+        720
+      ]
+    },
+    {
+      "case": "mixed_ja_en_review-p512",
+      "arm": "cpu",
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "sampler": "greedy_fast",
+      "ids": [
+        13343,
+        19280
+      ],
+      "calls": {
+        "id_readbacks": 41,
+        "id_bytes": 2686976,
+        "plan_uploads": 246,
+        "upload_bytes": 6137952
+      },
+      "layers": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "tiles": [
+        732,
+        726,
+        710,
+        730,
+        738,
+        708,
+        736,
+        752,
+        720,
+        730,
+        724,
+        732,
+        742,
+        732,
+        744,
+        736,
+        734,
+        720,
+        734,
+        742,
+        746,
+        738,
+        750,
+        704,
+        740,
+        730,
+        732,
+        700,
+        718,
+        724,
+        742,
+        746,
+        730,
+        754,
+        738,
+        736,
+        742,
+        758,
+        766,
+        722,
+        750
+      ]
+    },
+    {
+      "case": "mixed_ja_en_review-p512",
+      "arm": "gpu",
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "sampler": "greedy_fast",
+      "ids": [
+        13343,
+        19280
+      ],
+      "calls": {
+        "count_reads": 41,
+        "count_bytes": 164,
+        "gpu_plans": 41
+      },
+      "layers": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "tiles": [
+        732,
+        726,
+        710,
+        730,
+        738,
+        708,
+        736,
+        752,
+        720,
+        730,
+        724,
+        732,
+        742,
+        732,
+        744,
+        736,
+        734,
+        720,
+        734,
+        742,
+        746,
+        738,
+        750,
+        704,
+        740,
+        730,
+        732,
+        700,
+        718,
+        724,
+        742,
+        746,
+        730,
+        754,
+        738,
+        736,
+        742,
+        758,
+        766,
+        722,
+        750
+      ]
+    }
+  ],
+  "paired_public_diagnostic": {
+    "PC": {
+      "geomeans": {
+        "pp": {
+          "P": 170.4365410773609,
+          "C": 170.91989635587822
+        },
+        "decode": {
+          "P": 13.591247486969053,
+          "C": 13.591817033858169
+        },
+        "wall_s": {
+          "P": 5.358220951242644,
+          "C": 5.347939645861297
+        }
+      },
+      "candidate_prefill_wins": 13,
+      "pairs": 16,
+      "command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/live-plan.TnWCRsyC/model_ab.py",
+        "PC"
+      ]
+    },
+    "CP": {
+      "geomeans": {
+        "pp": {
+          "C": 170.0047018651492,
+          "P": 169.7014006457212
+        },
+        "decode": {
+          "C": 13.56112819852111,
+          "P": 13.569980854184367
+        },
+        "wall_s": {
+          "C": 5.370676830683213,
+          "P": 5.376451569350048
+        }
+      },
+      "candidate_prefill_wins": 9,
+      "pairs": 16,
+      "command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/live-plan.TnWCRsyC/model_ab.py",
+        "CP"
+      ]
+    }
+  },
+  "operator": {
+    "protocol": "Check the even tile count and all six plan arrays against the stable CPU plan. Guard the count and the whole unused suffix. Record host wall time for both planners with IDs initially on the GPU, plans finally on the GPU and the exact count on the CPU. Not public throughput.",
+    "capture_command": [
+      "/home/lhl/hipEngine-main/.venv/bin/python",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/device-plan.D0lLtHDO/capture.py"
+    ],
+    "check_command": [
+      "/home/lhl/hipEngine-main/.venv/bin/python",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/live-plan.TnWCRsyC/check.py"
+    ],
+    "arrays_checked": [
+      "row_route",
+      "row_src",
+      "rowmask",
+      "tile_cnt",
+      "tile_expert",
+      "tile_row0",
+      "tiles"
+    ],
+    "captured_cases": 164,
+    "synthetic_cases": 14,
+    "fixed_tiles": 992,
+    "min_live_tiles": 648,
+    "max_live_tiles": 766,
+    "median_plan_ms": {
+      "code_merge_intervals-p512_1": {
+        "cpu": 0.413269625,
+        "gpu": 0.04567975
+      },
+      "code_merge_intervals-p512_21": {
+        "cpu": 0.43001425,
+        "gpu": 0.0449276875
+      },
+      "code_merge_intervals-p512_41": {
+        "cpu": 0.48702025000000004,
+        "gpu": 0.06296281249999999
+      },
+      "general_en_plan-p512_1": {
+        "cpu": 0.4923315625,
+        "gpu": 0.06410437499999999
+      },
+      "general_en_plan-p512_21": {
+        "cpu": 0.480561875,
+        "gpu": 0.0649440625
+      },
+      "general_en_plan-p512_41": {
+        "cpu": 0.47358187500000004,
+        "gpu": 0.06727412499999999
+      },
+      "general_ja_explain-p512_1": {
+        "cpu": 0.466809125,
+        "gpu": 0.058404937500000004
+      },
+      "general_ja_explain-p512_21": {
+        "cpu": 0.47480225,
+        "gpu": 0.060872062500000004
+      },
+      "general_ja_explain-p512_41": {
+        "cpu": 0.4449936875,
+        "gpu": 0.064371125
+      },
+      "mixed_ja_en_review-p512_1": {
+        "cpu": 0.505235875,
+        "gpu": 0.06377375
+      },
+      "mixed_ja_en_review-p512_21": {
+        "cpu": 0.488779875,
+        "gpu": 0.0623510625
+      },
+      "mixed_ja_en_review-p512_41": {
+        "cpu": 0.42789968749999996,
+        "gpu": 0.0452013125
+      }
+    }
+  },
+  "quality": {
+    "command": [
+      "/home/lhl/hipEngine-main/.venv/bin/python",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/live-plan.TnWCRsyC/validate.py"
+    ],
+    "status": "numeric_pass",
+    "failures": [],
+    "scopes": {
+      "all": {
+        "rows": 1248,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "canonical": {
+        "rows": 640,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "category:code": {
+        "rows": 384,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "canonical:code": {
+        "rows": 256,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:512": {
+        "rows": 1152,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "transition:prefill_last": {
+        "rows": 30,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "transition:decode": {
+        "rows": 1218,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "category:general_en": {
+        "rows": 352,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "canonical:general_en": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "category:general_ja": {
+        "rows": 256,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "canonical:general_ja": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "category:mixed_ja_en": {
+        "rows": 256,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "canonical:mixed_ja_en": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "heldout": {
+        "rows": 512,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "heldout:code": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "heldout:general_en": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "heldout:general_ja": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "heldout:mixed_ja_en": {
+        "rows": 128,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "boundary": {
+        "rows": 96,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "boundary:general_en": {
+        "rows": 96,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:31": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:32": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:33": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:193": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:513": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:527": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:544": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:127": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:128": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:129": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:311": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "length:649": {
+        "rows": 8,
+        "top1": 1.0,
+        "ordinary_kl": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "hair_kl_advisory": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "cases": {
+      "code_merge_intervals-p512": {
+        "digest": "294b9fee4e80628ac7b5c138ad0228568ebd7d9c966f2a4f36e9c0aafe5325d5",
+        "parent_digest": "294b9fee4e80628ac7b5c138ad0228568ebd7d9c966f2a4f36e9c0aafe5325d5",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "code",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "code_topological_sort-p512": {
+        "digest": "af5434208539a331376bab0f63f257b11ff4028900752702b05a9d4d29f8df9b",
+        "parent_digest": "af5434208539a331376bab0f63f257b11ff4028900752702b05a9d4d29f8df9b",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "code",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "code_lru_cache-p512": {
+        "digest": "ca33361faac28191f6a704a03c1f745940acf9111d28f4a21e3f0b3de4c5162e",
+        "parent_digest": "ca33361faac28191f6a704a03c1f745940acf9111d28f4a21e3f0b3de4c5162e",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "code",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "code_markdown_table-p512": {
+        "digest": "80b5f4337c8ca0e9f0fa36f4fc5bdf3d519d43ff7362354ffa35cb29af90f97b",
+        "parent_digest": "80b5f4337c8ca0e9f0fa36f4fc5bdf3d519d43ff7362354ffa35cb29af90f97b",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "code",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p512": {
+        "digest": "562a050c7ab7e2328fcab49b38378da809a453e3052d6f4d0761e86d22dea548",
+        "parent_digest": "562a050c7ab7e2328fcab49b38378da809a453e3052d6f4d0761e86d22dea548",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "general_en",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_explain-p512": {
+        "digest": "975998425483bbd1ece095ae87885ca75c4059899157f9538ea4ab04b968f039",
+        "parent_digest": "975998425483bbd1ece095ae87885ca75c4059899157f9538ea4ab04b968f039",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "general_en",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "general_ja_plan-p512": {
+        "digest": "65e61b880b84825a0587665bf2276eef1cc392c8f1aaff7ef6ce0c220cda37ff",
+        "parent_digest": "65e61b880b84825a0587665bf2276eef1cc392c8f1aaff7ef6ce0c220cda37ff",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "general_ja",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "general_ja_explain-p512": {
+        "digest": "7fcf594302b7eaf89070aba5a28295561e38c793d796617178a9c9dea0345a3a",
+        "parent_digest": "7fcf594302b7eaf89070aba5a28295561e38c793d796617178a9c9dea0345a3a",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "general_ja",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "mixed_ja_en_translate-p512": {
+        "digest": "62bd22b4af734801091d1c0485a5007f1fbb53d1bea5657c684b35ce58249485",
+        "parent_digest": "62bd22b4af734801091d1c0485a5007f1fbb53d1bea5657c684b35ce58249485",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "mixed_ja_en",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "mixed_ja_en_review-p512": {
+        "digest": "40c58421772d579f7fbb8b620262fdd359ec0d1db9631ff90944bf7759fd5fc0",
+        "parent_digest": "40c58421772d579f7fbb8b620262fdd359ec0d1db9631ff90944bf7759fd5fc0",
+        "bit_exact": true,
+        "suite": "canonical",
+        "category": "mixed_ja_en",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "heldout_code_rate_limiter-p512": {
+        "digest": "3e3361016c5e8db2f10e1a42e4e34168da2256878dd15099b110e2b103cdd1a7",
+        "parent_digest": "3e3361016c5e8db2f10e1a42e4e34168da2256878dd15099b110e2b103cdd1a7",
+        "bit_exact": true,
+        "suite": "heldout",
+        "category": "code",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "heldout_code_interval_schedule-p512": {
+        "digest": "8a0c4c9d7686a77309fbf6dd46a765e15cd59e0d6c2b4ed4e71abb39f7fa3bd3",
+        "parent_digest": "8a0c4c9d7686a77309fbf6dd46a765e15cd59e0d6c2b4ed4e71abb39f7fa3bd3",
+        "bit_exact": true,
+        "suite": "heldout",
+        "category": "code",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "heldout_general_en_incident-p512": {
+        "digest": "5cf793123e62ba035f23d8f3ef6b09febb8463beffd757659a6cef6b28185105",
+        "parent_digest": "5cf793123e62ba035f23d8f3ef6b09febb8463beffd757659a6cef6b28185105",
+        "bit_exact": true,
+        "suite": "heldout",
+        "category": "general_en",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "heldout_general_en_quant-p512": {
+        "digest": "ec5bb76f0b1902323f74beb9963d5119a171a7a7c0ba928d13edb8f5c2495394",
+        "parent_digest": "ec5bb76f0b1902323f74beb9963d5119a171a7a7c0ba928d13edb8f5c2495394",
+        "bit_exact": true,
+        "suite": "heldout",
+        "category": "general_en",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "heldout_general_ja_migration-p512": {
+        "digest": "230e206733d2b02354383497939c0470b69d5c6736f6b51579b9c1efd26bfea5",
+        "parent_digest": "230e206733d2b02354383497939c0470b69d5c6736f6b51579b9c1efd26bfea5",
+        "bit_exact": true,
+        "suite": "heldout",
+        "category": "general_ja",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "heldout_general_ja_speculative-p512": {
+        "digest": "9ffd3fc720fa6fd0e244caa90fd2534e18f95be836e99a9caabcc80787bfbb7a",
+        "parent_digest": "9ffd3fc720fa6fd0e244caa90fd2534e18f95be836e99a9caabcc80787bfbb7a",
+        "bit_exact": true,
+        "suite": "heldout",
+        "category": "general_ja",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "heldout_mixed_summary-p512": {
+        "digest": "154d4346e2949b34ba5406d7f3222004b69261805d65ae2f4a5c4f643a722c87",
+        "parent_digest": "154d4346e2949b34ba5406d7f3222004b69261805d65ae2f4a5c4f643a722c87",
+        "bit_exact": true,
+        "suite": "heldout",
+        "category": "mixed_ja_en",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "heldout_mixed_review-p512": {
+        "digest": "7f51eb15ceb502be7e2623c90b21005121d60dd240c96acb8cf77c485bde2863",
+        "parent_digest": "7f51eb15ceb502be7e2623c90b21005121d60dd240c96acb8cf77c485bde2863",
+        "bit_exact": true,
+        "suite": "heldout",
+        "category": "mixed_ja_en",
+        "n": 512,
+        "rows": 64,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p31": {
+        "digest": "e2b990ddf6494ae8481bf0bfbb31f8a93956c39fb6f58b048ad2b5f1c57fbc8a",
+        "parent_digest": "e2b990ddf6494ae8481bf0bfbb31f8a93956c39fb6f58b048ad2b5f1c57fbc8a",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 31,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p32": {
+        "digest": "0f5e7bdc86b7270f7db047fea4a6628fcf9cefa2cb1ef90f69e94810d124cd19",
+        "parent_digest": "0f5e7bdc86b7270f7db047fea4a6628fcf9cefa2cb1ef90f69e94810d124cd19",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 32,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p33": {
+        "digest": "a76818fa323a3b92d9cefb533218ae1cbb7cbcdae184fff0200a6e005e1b50c2",
+        "parent_digest": "a76818fa323a3b92d9cefb533218ae1cbb7cbcdae184fff0200a6e005e1b50c2",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 33,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p193": {
+        "digest": "86728042e87f1b174ef9d529c54e81b7a63cd4de7423fd2c8ab6a0900dd9b20b",
+        "parent_digest": "86728042e87f1b174ef9d529c54e81b7a63cd4de7423fd2c8ab6a0900dd9b20b",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 193,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p513": {
+        "digest": "bdf4cace195003fcf320a8a4a7d334c14923be0d377799e77d69cd23e7494dd7",
+        "parent_digest": "bdf4cace195003fcf320a8a4a7d334c14923be0d377799e77d69cd23e7494dd7",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 513,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p527": {
+        "digest": "8afc5286d1cab4d6cf1d5f2b20a68c5879ab72ff91a6101cf9dcffe74f89c9b7",
+        "parent_digest": "8afc5286d1cab4d6cf1d5f2b20a68c5879ab72ff91a6101cf9dcffe74f89c9b7",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 527,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p544": {
+        "digest": "7965bedfbe97ff21678e7511c98c37d0f6fceea5f96db297513702fe9f95b728",
+        "parent_digest": "7965bedfbe97ff21678e7511c98c37d0f6fceea5f96db297513702fe9f95b728",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 544,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p127": {
+        "digest": "7f606a9bc7b3036d61eb794b823ea09accacea9785fa96903b9d82d47bee6496",
+        "parent_digest": "7f606a9bc7b3036d61eb794b823ea09accacea9785fa96903b9d82d47bee6496",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 127,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p128": {
+        "digest": "543608271ff4d913e962027d58fd9abadf3e9c510eb9bea825e482d16b9a02dc",
+        "parent_digest": "543608271ff4d913e962027d58fd9abadf3e9c510eb9bea825e482d16b9a02dc",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 128,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p129": {
+        "digest": "78ac014ecdeb18274c838929f43b971309d0088ea8c5c88eb1b8a5bf4c97c9d3",
+        "parent_digest": "78ac014ecdeb18274c838929f43b971309d0088ea8c5c88eb1b8a5bf4c97c9d3",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 129,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p311": {
+        "digest": "3a32d1111a0a58f2ca3dd199b7432dbb70ce7929bc21a98511c8c0e42678b413",
+        "parent_digest": "3a32d1111a0a58f2ca3dd199b7432dbb70ce7929bc21a98511c8c0e42678b413",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 311,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      },
+      "general_en_plan-p649": {
+        "digest": "11ffdfd37f985ed6e168d5f38f51e1d57f2a3ccf994475a448c4968397069125",
+        "parent_digest": "11ffdfd37f985ed6e168d5f38f51e1d57f2a3ccf994475a448c4968397069125",
+        "bit_exact": true,
+        "suite": "boundary",
+        "category": "general_en",
+        "n": 649,
+        "rows": 8,
+        "runs": 3,
+        "flips": []
+      }
+    }
+  },
+  "limitations": "Both arms launch the same live tile count. The standalone CPU timing includes blocking uploads; the shipping CPU path uses queued uploads. The instrumented paired request gains did not repeat on the two uninstrumented public runs. Transfer savings do not establish latency savings. No separate completed-answer review.",
+  "raw_sha256": {
+    "benchmarks/results/2026-11-30-gfx1151-hy4-selected-value-gemm.json": "712cf7fbdc15a803fccd2dca24dec3f9eccf9b7d2bc36c1a5b43c353ee3d64c5",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/integrated.patch": "e3d00a380f594f738b39a4170a361cc8d3229271bfe3797c03542b763cb3d010",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/control.log": "d8ab6d4defbc0280376890e9d040e8db1710c169b8872d961d5ff6d00293431d",
+    ".multiloop/hy4-flash/matched.1h5fgrmJ/hip.json": "21c89e9fca01ac7b6db93807b0432cc1bca79d80a63d8ae8669f1e5fae072eef",
+    ".multiloop/hy4-flash/matched.1h5fgrmJ/llama.json": "a36077aeaf81b9586be9c4271f9affa6d4043c990d27b6f28f20cd8d31bcba05",
+    ".multiloop/hy4-flash/matched.1h5fgrmJ/summary.json": "c06a8fc7c59e84c86feb427496c300cacf5350955bc07ff21676a5d415dc8efa",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/verify1.log": "aa2e479b22db47c34922a244a5833c8637418a36e6755740e647bb8e630f6ad7",
+    ".multiloop/hy4-flash/matched.syedQqKD/hip.json": "faef1794017afa76c6631ff7a7a8a91ca3b0e3851382211fbb5c56b8d1c41f2d",
+    ".multiloop/hy4-flash/matched.syedQqKD/llama.json": "f6ef9398404cc3dabdee0e9903516fb0c1465789d05ec0b649f7344b79fa36d8",
+    ".multiloop/hy4-flash/matched.syedQqKD/summary.json": "41618c0512a819c9a4cc88703931d1d2b1993d29f116973ae1cfc642c054210f",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/verify2.log": "7d5ed8a1b75f53291b30848e421aa12049d4b9ea48dfecd86cf52e5bd970d3a9",
+    ".multiloop/hy4-flash/matched.3lW2tHEj/hip.json": "a5135c86630baedc23044a05e865f79d02e348faa1cbaaa078a186addd1c26f1",
+    ".multiloop/hy4-flash/matched.3lW2tHEj/llama.json": "2e2da6541f163a9bceecbdb5b2caa2afef6036341a13f9341892baf20026724b",
+    ".multiloop/hy4-flash/matched.3lW2tHEj/summary.json": "84ba725ef5188313fcde6852476fdb69c4f6688ee76a10ec40072fd777099189",
+    ".multiloop/hy4-flash/device-plan.D0lLtHDO/capture.json": "7e33669e343357d952c82dc311bd68dceb56b2bfa1d0046c5c6ef2a70c01e5dc",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/check.json": "e0c559fa041ca259b5c96957dcc89210b14003a6971e51566858a7e0e4d587d0",
+    "benchmarks/results/2026-11-30-gfx1151-hy4-device-plan-screen.json": "ca7e40a119d699f1034cc6c412e6fb67b63e94f055af112602818e18820b2452",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/check.py": "ff2c2ad9e99cc1d720cc69cba6c77a02ce12d93acd150cb102d18b8de7dd8369",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/live.hip": "7dc72d8d5f7db89776b87c3fde7a9ed90062ca9a1d2f26598502bae55de04723",
+    ".multiloop/hy4-flash/device-plan.D0lLtHDO/routes.npz": "0e63c6a59992e08c12a414d8a53cd7fee5a089c1246088480cdce2fd8f90c72b",
+    ".multiloop/hy4-flash/device-plan.D0lLtHDO/plan.hip": "9cc06f02131df571fce562e9802e2df2befcf944405923f5ca5ad11b872c1bc7",
+    ".multiloop/hy4-flash/device-plan.D0lLtHDO/check.json": "1cc3dd4c2eef5d5acf52287790ef6f7afa2070366cb17b058da3194b0a1dde5b",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/cache/hy4_live_plan_probe-8b426522c2447b97/hy4_live_plan_probe.so": "36b3fbece4e09b860ebef173f151b62073919ca2d4e2088d0aa00415dc0ea6f4",
+    "hipengine/kernels/hip_gfx1151/hy4_expert_plan.hip": "ec6cf1181e6c7597f3931cd723d0bda6a2ad287bec2e07d5a4b7f9a6d26ac505",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/model-PC.json": "7d891a9efff5737b3f0d420c21377e895d0f3b70ac423a7e88bb3ab654c076c7",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/model_ab.py": "66f47e01ab036b2a3fb71bc5aa154d93a870b1bd38184faf620eef9e7aefb337",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/probe.py": "93cb476dd06d72775f517945e27539b1232210d9f39baa558e845ab1f66bc4ab",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/model-CP.json": "efab9d0177ed3eb05ed17513b8f230fab608ff594f0429a8c7e75be469726da6",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/quality.json": "5409c5027484768a31c6e5f2962d71067fa0641d76b4bc0c24f7b3e0262fd020",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/validate.py": "d1c58c94ddc0b4c53ce514911b8210968fb08ab651eb39d9ceddeeb1b93dc48f",
+    ".multiloop/hy4-flash/value-select.s2bXx8ve/quality.json": "e9afbfd191ab8ec9dae145b5f98e37484410e96c232176a8919cc1500a476f01",
+    ".multiloop/hy4-flash/score_quality.py": "8a2f229b081fa928d61ff3ddd65ecdf8c3a6c6d46f8f11ced3d6b4a2bd496aaa",
+    "benchmarks/prompts/mtpbench-code-general-ja.jsonl": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+    "benchmarks/prompts/laguna-target-ar-code-general-ja-heldout.jsonl": "3097ed25c6f4cf3c2986c1da90e61d1600c3b291745224313dba5100fa7a8e76",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/reduce_screen.py": "959345fc2a84e2e0373c0518e336b4e617022b3bdcea685de15f85a7a13c384f",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/green.log": "a8471e223a5326a6bdaafbee023e3661796292b5874418ef335ff87b4f051bc8",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/red.log": "7090bd164dd29360b91d522843964533af053fb83f99eccca9bde7f6cb227d3c",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/guard.log": "32468b512809903c9295d5f82d620eff20eefa601e9385d6e09da00ae2f79e4b",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/candidate-guard.log": "8f1d7d7f200d1458385c350c7d6264958de4fefe87717b7ac80157fee4bbe703",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/check.log": "ae34e64189ca05b14f7aae32e81f51f24ab18fb2b56747773da391cc94179cf8",
+    ".multiloop/hy4-flash/live-plan.TnWCRsyC/quality.log": "6c34bcc67ae94f932e60ab3b0b5f55847ce524fcd6e4cdddee969d85bf984e1a",
+    ".multiloop/hy4-flash/verify.sh": "7239499703c113b75c34bd04ec75020b0e962e3f401846cfb065bbe9221455dc",
+    ".multiloop/hy4-flash/guard.sh": "c20d6d9f32d5d64a9386c4b3ae70c926f028ef796fdd013d0c7da4d4ef7b4106",
+    ".multiloop/hy4-flash/env.sh": "93bdeff7b2269ca2bdc59eb3194a688f6fa5d82e756e6022f1625b592af433f0",
+    ".multiloop/hy4-flash/reduce.py": "00305ce2fd593719e93e96d3f7662c076a404edd5ea0ca181e2f8908766be5bf"
+  }
+}

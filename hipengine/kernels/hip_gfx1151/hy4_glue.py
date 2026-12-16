@@ -85,6 +85,13 @@ def hy4_build_query(nope, q, cos, sin, query, tokens, heads, qk, rope, nope_widt
             (nope, q, cos, sin, query, tokens, heads, qk, rope, nope_width, pos0), runtime)
 
 
+def hy4_decode_query_key(nope, q, kv, cos, sin, query, keys, heads, qk, rope, rank, pos, ring, *,
+                         library=None, runtime=None):
+    """Build one token's queries and write its contiguous [rank, rope] key row."""
+    _launch(_fn(library, 'hipengine_hy4_decode_query_key_f32', (_V,) * 7 + (_I,) * 6),
+            (nope, q, kv, cos, sin, query, keys, heads, qk, rope, rank, pos, ring), runtime)
+
+
 def hy4_write_keys(latent, latent_stride, kr, kr_stride, keys, head_dim, ring_rows, kv_rank, rope, pos0, cos, sin,
                    tokens, *, stream=0, library=None, runtime=None):
     """Store key rows `pos` (or `pos % ring_rows`): latent prefix, rotated `kr` tail."""
@@ -150,6 +157,27 @@ def hy4_indexer_pool(values, gates, slots, pools, ape, norm, cos, sin, tokens, w
                   stream=stream, library=library, runtime=runtime)
     hy4_indexer_slots(values, gates, slots, tokens, width, pool, pos0, stream=stream, library=library,
                       runtime=runtime)
+
+
+def hy4_sparse_history(query, weights, pools, scores, active, pos, count, *, runtime=None):
+    """Select 511 completed four-token groups per row, using 16 heads of width 128.
+
+    Both scratch matrices have stride (pos + count - 1) // 4. The omitted
+    positive normalization of all head weights does not affect ordering.
+    """
+    _launch(_fn(None, 'hipengine_hy4_history', (_V,) * 5 + (_I,) * 2),
+            (query, weights, pools, scores, active, pos, count), runtime)
+
+
+def hy4_sparse_mask(scores, active, pos, count, heads, *, runtime=None):
+    """Exclude unselected and future positions before prefill sink softmax."""
+    _launch(_fn(None, 'hipengine_hy4_mask_history', (_V,) * 2 + (_I,) * 3),
+            (scores, active, pos, count, heads), runtime)
+
+
+def hy4_sparse_gather(keys, active, compact, pos, *, runtime=None):
+    """Gather selected 576-wide keys and the live tail for one decode step."""
+    _launch(_fn(None, 'hipengine_hy4_gather_history', (_V,) * 3 + (_I,)), (keys, active, compact, pos), runtime)
 
 
 def hy4_sink_softmax_rows(scores, sinks, tokens, heads, seq, pos0, window, ring_rows, scale, *, stream=0,

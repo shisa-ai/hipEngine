@@ -6,6 +6,9 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
+from typing import NamedTuple
+
+import numpy as np
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -25,6 +28,55 @@ def _raise_template_error(message):
     raise ValueError(message)
 
 
+class _Prediction(NamedTuple):
+    logits: np.ndarray
+
+
+class Hy4ForcingRunner:
+    """One teacher-forced request, sharing the generator's weights and prefill schedule."""
+
+    def __init__(self, generator):
+        self.generator = generator
+        self._session = None
+
+    def reset(self):
+        with self.generator._lock:
+            session, self._session = self._session, None
+            close = getattr(session, 'close', None)
+            if close is not None:
+                close()
+
+    def prefill(self, ids):
+        return self.prefill_for_scoring(ids, steps=self.generator.max_sequence_length - len(ids))
+
+    def prefill_for_scoring(self, ids, *, steps):
+        g = self.generator
+        with g._lock:
+            self.reset()
+            if not ids or any(not 0 <= token < g.model.config.vocab for token in ids):
+                raise ValueError('Hy4 needs a nonempty prompt with valid token IDs')
+            needed = len(ids) + steps
+            if steps < 0 or needed > g.max_sequence_length:
+                raise ValueError('Hy4 scoring request exceeds context capacity')
+            g.prepare()
+            self._session = g._make_session(needed, len(ids))
+            try:
+                return _Prediction(g._prefill(self._session, ids, check=None))
+            except BaseException:
+                self.reset()
+                raise
+
+    def step(self, token):
+        with self.generator._lock:
+            if self._session is None:
+                raise RuntimeError('Hy4 scoring requires prefill before step')
+            try:
+                return _Prediction(self._session.step(token))
+            except BaseException:
+                self.reset()
+                raise
+
+
 class Hy4GGUFGenerator:
     server_plain_ar_max_active_requests = 1
 
@@ -36,8 +88,12 @@ class Hy4GGUFGenerator:
         self._check_capacity(self.max_sequence_length)
         self.tokenizer = Hy4GGUFTokenizer.from_gguf_info(weight_index)
         self._lock = RLock()
+        self.runner = Hy4ForcingRunner(self)
         self._owner = None
         self._closed = False
+        self._fast_prefill = False
+        self._fast_decode = False
+        self._fast_routes = False
         self._template = None
         if self.tokenizer.chat_template:
             env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
@@ -79,6 +135,34 @@ class Hy4GGUFGenerator:
                     self.engram = owner.enter_context(EngramRowReader(path, tensor, self.model.config.engram))
                     self.weights = Hy4Weights(self.model, self.backend)
                     owner.callback(self.weights.close)
+                    if self._fast_prefill:
+                        from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super
+                        from hipengine.kernels.registry import resolve
+
+                        if self.weights._expert_super is not None:
+                            self.weights._expert_super_library = build_hy4_expert_super(single_part=True)
+                            self.weights._expert_super = resolve(
+                                backend=self.backend, layer='linear', quant='gguf_q4_k', variant='single_part_superblock_f32')
+                            self.weights._expert_gate_up = resolve(
+                                backend=self.backend, layer='moe_gate_up', quant='gguf_q4_k', variant='single_part_swiglu_f32')
+
+                        self.weights._dense_panel_gemm = resolve(
+                            backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_PANEL)
+                        self.weights._dense_panel_planes = 1
+                        if self._fast_routes:
+                            self.weights._decode_q4 = resolve(
+                                backend=self.backend, layer='linear', quant='gguf_q4_k', variant=_ROUTED_DECODE)
+                        if self._fast_decode:
+                            self.weights._decode_panel = resolve(
+                                backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_DECODE_PANEL)
+                        self.weights._head_panel_gemm = resolve(
+                            backend=self.backend, layer='linear', quant='gguf_q8_0', variant=_SINGLE_HEAD)
+                        self.weights._head_panel_planes = 1
+                        self.weights._half_scores = resolve(
+                            backend=self.backend, layer='attention_score', quant='fp32', variant=_HALF_SCORE)
+                        self.weights._pack_values = True
+                        self.weights._value_product = resolve(
+                            backend=self.backend, layer='attention_value', quant='fp32', variant=_HALF_VALUE)
                     self._owner = owner.pop_all()
             self.max_sequence_length = capacity
             return capacity
@@ -86,8 +170,8 @@ class Hy4GGUFGenerator:
     def _make_session(self, needed, prompt_length):
         """The device-resident forward when it covers the request, else the host session.
 
-        The device session keeps every activation on the GPU and covers the dense
-        attention range; requests that reach the sparse indexer use ``Hy4Session``.
+        The device session covers dense attention and supported sparse geometry.
+        Wider index histories use the host session.
         The choice depends only on the request shape and the registered kernels.
         """
         cfg = self.model.config
@@ -118,6 +202,19 @@ class Hy4GGUFGenerator:
         with self._lock:
             return [self._row(request, i) for i in range(len(request.prompts))]
 
+    def _prefill(self, session, ids, *, check):
+        chunk_rows = getattr(self.weights, 'prefill_rows', 1)
+        if chunk_rows == 1:
+            for i, token in enumerate(ids):
+                if check is not None:
+                    check()
+                logits = session.step(token, logits=i == len(ids) - 1)
+        else:
+            for start in range(0, len(ids), chunk_rows):
+                chunk = ids[start:start + chunk_rows]
+                logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
+        return logits
+
     def _row(self, request, row):
         ids = request.prompt_token_ids(row, self.tokenize)
         if not ids or any(not 0 <= t < self.model.config.vocab for t in ids):
@@ -133,18 +230,7 @@ class Hy4GGUFGenerator:
         self.prepare()
         session = self._make_session(needed, len(ids))
         try:
-            chunk_rows = getattr(self.weights, "prefill_rows", 1)
-            if chunk_rows == 1:
-                for i, token in enumerate(ids):
-                    raise_if_generation_deadline_expired(request)
-                    logits = session.step(token, logits=i == len(ids) - 1)
-            else:
-                def check():
-                    raise_if_generation_deadline_expired(request)
-
-                for start in range(0, len(ids), chunk_rows):
-                    chunk = ids[start:start + chunk_rows]
-                    logits = session.prefill_chunk(chunk, logits=start + len(chunk) == len(ids), check=check)
+            logits = self._prefill(session, ids, check=lambda: raise_if_generation_deadline_expired(request))
             state = RowSamplingState(
                 prompt_tokens=ids, seed=row_seed_for_index(request, row), row_index=row,
                 stop_token_sequences=request.stop_token_sequences,
@@ -204,6 +290,7 @@ class Hy4GGUFGenerator:
     def close(self):
         with self._lock:
             self._closed = True
+            self.runner.reset()
             if self._owner is not None:
                 owner, self._owner = self._owner, None
                 owner.close()
@@ -215,3 +302,64 @@ def make_hy4_gfx1151(*, model_path, weight_index, model_plugin, max_sequence_len
 
 
 register_text_generator(model="hy4_gguf", backend="hip_gfx1151", quant="gguf_q4_k_m", factory=make_hy4_gfx1151)
+
+_STRICT_PANEL = 'dense_panel_i8_wmma_prefill_f32_f32'
+_SINGLE_PANEL = 'dense_panel_single_i8_wmma_prefill_f32_f32'
+_STRICT_HEAD = 'head_panel_i8_wmma_prefill_f32_f32'
+_SINGLE_HEAD = 'head_panel_single_i8_wmma_prefill_f32_f32'
+
+
+_HALF_SCORE = 'wmma_score_fp16_acc32'
+_HALF_VALUE = 'wmma_fp16_acc32'
+_DECODE_PANEL = 'dense_panel_dot4_group16_decode_f32'
+_RAW_DECODE = 'pack8_gemv_f32_f32_out'
+_ROUTED_DECODE = 'selected_dot4_decode_f32'
+_RAW_ROUTES = 'selected_wavecol_uniform_fixed_gemv_f32_f32_out'
+
+
+def _bind_fast_prefill(generator, resolution):
+    generator._fast_prefill = True
+    variants = {s['selected_variant'] for s in resolution.manifest['selections']}
+    generator._fast_decode = _DECODE_PANEL in variants
+    generator._fast_routes = _ROUTED_DECODE in variants
+
+
+def register_hy4_profiles():
+    """Production and fast share the matrix attention prefill and decode plan."""
+    from hipengine.execution_profiles import (
+        ExecutionProfile, RuntimeProfileKey, RuntimeProfilePlan, VariantSelection,
+        register_runtime_profile_plan, registered_runtime_profile_keys,
+    )
+
+    identity = dict(model='hy4_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
+    existing = set(registered_runtime_profile_keys())
+    for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST):
+        if RuntimeProfileKey(**identity, profile=profile) in existing:
+            continue
+        fast = profile is not ExecutionProfile.STRICT
+        selection = VariantSelection('linear', 'dense_panel_prefill', _SINGLE_PANEL if fast else _STRICT_PANEL,
+                                     _STRICT_PANEL if fast else None, registry_quant='gguf_q8_0')
+        head = VariantSelection('linear', 'head_panel_prefill', _SINGLE_HEAD if fast else _STRICT_HEAD,
+                                _STRICT_HEAD if fast else None, registry_quant='gguf_q8_0')
+        scores = VariantSelection('attention_score', 'prefill', _HALF_SCORE if fast else 'strided_fp32',
+                                  'strided_fp32' if fast else None, registry_quant='fp32')
+        experts = tuple(
+            VariantSelection(layer, 'expert_prefill', single if fast else strict,
+                             strict if fast else None, registry_quant='gguf_q4_k')
+            for layer, single, strict in (
+                ('linear', 'single_part_superblock_f32', 'grouped_superblock_wmma_prefill_f32_f32'),
+                ('moe_gate_up', 'single_part_swiglu_f32', 'grouped_superblock_swiglu_f32'),
+            )
+        )
+        decode = VariantSelection('linear', 'dense_decode',
+                                  _DECODE_PANEL if fast else _RAW_DECODE,
+                                  _RAW_DECODE if fast else None, registry_quant='gguf_q8_0')
+        routes = VariantSelection('linear', 'expert_decode',
+                                  _ROUTED_DECODE if fast else _RAW_ROUTES,
+                                  _RAW_ROUTES if fast else None, registry_quant='gguf_q4_k')
+        value = VariantSelection('attention_value', 'prefill', _HALF_VALUE if fast else 'full_strided_solution',
+                                 'full_strided_solution' if fast else None, registry_quant='fp32')
+        selections = (selection, head, scores, value, *experts, decode, routes)
+        register_runtime_profile_plan(**identity, profile=profile, plan=RuntimeProfilePlan(
+            selections=selections, kv_policy='latent_fp32', graph_policy='eager',
+            factory=make_hy4_gfx1151, binder=_bind_fast_prefill if fast else None))

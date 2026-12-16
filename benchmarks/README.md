@@ -1,6 +1,6 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-12-05 UTC**
+Last updated: **2026-12-16 UTC**
 
 ## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
 
@@ -41,14 +41,11 @@ Separate warm traces on two of those prompts attributed 403–404 ms of the 599�
 
 ## Hy4 Flash Q4_K_M — ZBook
 
-Single request on Radeon 8060S (`gfx1151`), SSD-backed Engram, FP32 latent KV, no speculation. At 512/32, llama.cpp led prefill **2.03×** and hipEngine led decode **1.23×** (geometric means over four prompts). Same shards and prompt IDs; all 24 greedy continuations matched. Task quality was not measured.
+[Production results through 16K contexts](results/2026-12-16-gfx1151-hy4-long-prefill.json) · [Quality checks](results/2026-12-16-gfx1151-hy4-matrix-prefill-quality.json)
 
-| Engine | Prefill (tok/s) | Decode (tok/s) |
-| --- | ---: | ---: |
-| hipEngine | 120.16–122.58 | 13.64–13.66 |
-| llama.cpp (ROCm) | 243.78–248.51 | 10.99–11.17 |
+Radeon 8060S, FP32 cache, one request at a time. At 8192 input and 129 output tokens, hipEngine led llama.cpp HIP and Vulkan on both prefill and decode. Vulkan narrowly led prefill at 16254 input tokens.
 
-[Staged dense projections: both runs, accuracy and kernel timings](results/2026-11-28-gfx1151-hy4-staged-dense.json) · [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
+[November comparison](results/2026-11-30-gfx1151-hy4-paired-down.json) · [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 

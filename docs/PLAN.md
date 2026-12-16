@@ -1314,13 +1314,18 @@ reduction if the device chain cannot run.
 `hipengine/runtime/hy4_device.py` runs the same layer schedule as the host
 runner with every activation in device memory. `Hy4DeviceSession` takes the
 runner's arguments and contract; the generator selects it when the weight set
-is resident and the request stays inside the dense attention range, and
-selects `Hy4Session` otherwise. A decode step queues the whole forward and
+is resident and the kernels cover the request. With 16 index heads of width
+128, four-token pools, 2,048 selected positions and a 512+64 latent key,
+the device sort covers up to 16,384 positions. Wider histories use
+`Hy4Session`. The device indexer masks unselected groups in prompt scores
+and gathers selected keys plus the current partial group for decode. A decode step queues the whole forward and
 synchronizes once, for the logits. Prompt chunks read the expert route map
 back once per mixture layer to pair routes on the host.
-`hipengine/runtime/hy4_attention.py` owns the attention core: rocBLAS
-strided-batched score and value products around the masked sink softmax for
-multi-token chunks, with leading dimensions that address each head in place.
+`hipengine/runtime/hy4_attention.py` runs the score product, masked sink
+softmax and value product for multi-token chunks. Production and fast use
+FP16 matrix operands and FP32 accumulation. The value kernel reuses the
+session's score scratch. Strict uses FP32 rocBLAS products with strides
+that address each head in place.
 `hipengine/kernels/hip_gfx1151/hy4_glue.{hip,py}` supplies the FP32 ops
 between projections: the hyper-connection gate with its residual add, expert
 routing, Engram and indexer updates, the router GEMV, and single-token

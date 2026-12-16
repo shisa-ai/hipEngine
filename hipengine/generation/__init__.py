@@ -166,6 +166,7 @@ def register_builtin_generators() -> None:
     # a prior LLM lifecycle test cannot make later profile resolution depend on
     # collection order.
     from hipengine.generation.gemma4_profiles import register_gemma4_gguf_profiles
+    from hipengine.generation.hy4_gguf import register_hy4_profiles
     from hipengine.generation.llama_dense_profiles import register_llama_dense_profiles
     from hipengine.generation.qwen35_dense_gfx1100_profiles import (
         register_qwen36_dense_gguf_gfx1100_profiles,
@@ -184,6 +185,7 @@ def register_builtin_generators() -> None:
     )
 
     register_gemma4_gguf_profiles()
+    register_hy4_profiles()
     register_llama_dense_profiles()
     register_qwen36_dense_gguf_gfx1100_profiles()
     register_qwen36_moe_gguf_gfx1100_profiles()

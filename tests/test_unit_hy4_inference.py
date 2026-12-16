@@ -685,6 +685,59 @@ def test_hy4_chunked_prefill_preserves_logits_and_continuation_state(monkeypatch
         interrupted.step(tokens[0])
 
 
+def test_hy4_forcing_uses_request_capacity_and_releases_sessions():
+    from threading import RLock
+    from hipengine.generation.hy4_gguf import Hy4GGUFGenerator, Hy4ForcingRunner
+    from scripts.quality_gate import forcing_runner, teacher_force
+
+    events = []
+    class Session:
+        def prefill_chunk(self, ids, *, logits, check):
+            events.append((tuple(ids), logits))
+            return np.arange(8) if logits else None
+
+        def step(self, token):
+            if token == 6:
+                raise ValueError('bad step')
+            events.append(token)
+            return np.arange(8)
+
+        def close(self):
+            events.append('close')
+
+    g = object.__new__(Hy4GGUFGenerator)
+    g._lock = RLock()
+    g._owner = None
+    g.model = SimpleNamespace(config=SimpleNamespace(vocab=8))
+    g.max_sequence_length = 20480
+    g.prepare = lambda: None
+    g.weights = SimpleNamespace(prefill_rows=2)
+    g._make_session = lambda n, length: events.append((n, length)) or Session()
+    g.runner = Hy4ForcingRunner(g)
+    runner = forcing_runner(g)
+    result = teacher_force(runner, [1, 2, 3], [4, 5, 7])
+    assert result.argmax == [7, 7, 7]
+    assert events == [(5, 3), ((1, 2), False), ((3,), True), 4, 5]
+    runner.reset()
+    runner.reset()
+    assert events.count('close') == 1
+    with pytest.raises(RuntimeError):
+        runner.step(1)
+    with pytest.raises(ValueError, match='bad step'):
+        teacher_force(runner, [2], [6, 1])
+    assert events[-1] == 'close'
+    with pytest.raises(ValueError):
+        teacher_force(runner, [], [4])
+    with pytest.raises(ValueError):
+        teacher_force(runner, [8], [4])
+    g.max_sequence_length = 2
+    with pytest.raises(ValueError):
+        teacher_force(runner, [1, 2], [3, 4])
+    assert runner.prefill([3]).logits.shape == (8,)
+    g.close()
+    assert events.count('close') == 3
+
+
 def test_hy4_generator_keeps_prompt_history_and_stops_without_advancing(monkeypatch):
     from threading import RLock
 

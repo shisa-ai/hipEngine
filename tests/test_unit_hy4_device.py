@@ -11,6 +11,36 @@ from hipengine.generation import hy4_gguf
 from hipengine.generation.registry import GenerationRequest
 
 
+def test_hy4_default_selects_qualified_prefill_and_decode_without_strict_fallback():
+    from hipengine.execution_profiles import ExecutionProfile, resolve_default_execution_profile, resolve_runtime_profile
+    from hipengine.generation import register_builtin_generators
+
+    register_builtin_generators()
+    key = dict(model='hy4_gguf', backend='hip_gfx1151', quant='gguf_q4_k_m')
+    assert resolve_default_execution_profile(**key) is ExecutionProfile.PRODUCTION
+    production = resolve_runtime_profile(**key, profile='production')
+    fast = resolve_runtime_profile(**key, profile='fast')
+    strict = resolve_runtime_profile(**key, profile='strict')
+    assert not production.fell_back_to_strict
+    assert production.binder is fast.binder and production.binder is not None
+    assert production.factory is fast.factory
+    assert not fast.fell_back_to_strict
+    for plan in (production, fast, strict):
+        decode, = [s for s in plan.manifest['selections'] if s['scope'] == 'dense_decode']
+        expected = 'dense_panel_dot4_group16_decode_f32' if plan is not strict else 'pack8_gemv_f32_f32_out'
+        assert decode['selected_variant'] == expected
+        expert, = [s for s in plan.manifest['selections'] if s['scope'] == 'expert_decode']
+        expected = 'selected_dot4_decode_f32' if plan is not strict else 'selected_wavecol_uniform_fixed_gemv_f32_f32_out'
+        assert expert['selected_variant'] == expected
+        value, = [s for s in plan.manifest['selections'] if s['layer'] == 'attention_value']
+        assert value['selected_variant'] == ('full_strided_solution' if plan is strict else 'wmma_fp16_acc32')
+        score, = [s for s in plan.manifest['selections'] if s['layer'] == 'attention_score']
+        assert score['selected_variant'] == ('strided_fp32' if plan is strict else 'wmma_score_fp16_acc32')
+    assert production.manifest['selections'] == fast.manifest['selections']
+    assert production.strict_manifest_sha256 == strict.manifest_sha256
+    assert strict.binder is None and strict.manifest['selections'] != production.manifest['selections']
+
+
 class FakeSession:
     """Records construction and release; yields a fixed token."""
 
@@ -80,7 +110,19 @@ def test_device_session_covers_the_dense_range(monkeypatch):
     assert FakeSession.built[0].steps == 2  # the last sampled token is not evaluated
 
 
-def test_sparse_range_uses_the_host_session(monkeypatch):
+def test_sparse_device_capacity_tracks_supported_geometry():
+    from hipengine.runtime.hy4_device import sparse_limit
+
+    cfg = SimpleNamespace(context=65536, index_top_k=2048, pool=4, index_heads=16, index_key=128,
+                          kv_rank=512, rope=64, indexed=(True, False), sliding=(False, True), window=512)
+    assert sparse_limit(cfg) == 16384
+    cfg.context = 8704
+    assert sparse_limit(cfg) == 8704
+    cfg.pool = 2
+    assert sparse_limit(cfg) == 2048
+
+
+def test_beyond_device_capacity_uses_the_host_session(monkeypatch):
     g = generator(monkeypatch)
     g.generate_detailed(request(tokens=2, max_tokens=3))
     g.generate_detailed(request(tokens=7, max_tokens=2))  # 8 positions: still dense
@@ -102,6 +144,38 @@ def test_plain_weights_use_the_host_session(monkeypatch):
     g.weights = SimpleNamespace(prefill_rows=1)  # the NumPy test double is not a resident weight set
     g.generate_detailed(request())
     assert [type(s).__name__ for s in FakeSession.built] == ['FakeSession']
+
+
+@pytest.mark.parametrize('short_on_memory', [True, False])
+@pytest.mark.parametrize('per_head', [False, True])
+def test_optional_weight_panels_preserve_raw_weights_on_allocation_failure(short_on_memory, per_head):
+    from hipengine.core.hip import HipError
+    from hipengine.runtime.hy4_weights import Hy4Weights, Q
+
+    # Two eligible large matrices require separate owners. If allocation races
+    # the capacity check, the first owner must be freed before raw fallback.
+    shape = (16384, 4096)
+    size = shape[0] * (shape[1] // 32) * 34
+    if per_head:
+        shape = (32, 512, 4096)
+    raw = {f'blk.{i}.attn_k_b.weight': (ptr, shape, Q.Q8_0, size) for i, ptr in enumerate((128, 256))}
+    calls = []
+
+    def malloc(nbytes):
+        calls.append(('malloc', nbytes))
+        if len(calls) == 2:
+            raise HipError(2, 'out of memory')
+        return 4096
+
+    runtime = SimpleNamespace(mem_get_info=lambda: (0 if short_on_memory else 16 << 30, 32 << 30),
+                              malloc=malloc, free=lambda ptr: calls.append(('free', ptr)))
+    dense = {512: 1024} if per_head else {}
+    w = SimpleNamespace(runtime=runtime, _device=raw.copy(), _dense_panels=dense.copy(), _head_panels={},
+                        resident_bytes=2 * size)
+    Hy4Weights._prepare_weight_panels(w, per_head=per_head)
+    assert calls == ([] if short_on_memory else [('malloc', size), ('malloc', size), ('free', 4096)])
+    assert w._dense_panels == dense and not w._head_panels
+    assert w._device == raw and w.resident_bytes == 2 * size
 
 
 def test_session_is_released_when_generation_fails(monkeypatch):

@@ -76,6 +76,57 @@ def _four_token_prefix(llm, prompt):
     return short
 
 
+@pytest.mark.parametrize('profile', ['strict', 'fast', None])
+def test_hy4_forcing_tracks_public_generation(hy4_model, profile, monkeypatch):
+    from contextlib import closing
+    from scripts.quality_gate import teacher_force
+
+    path, _ = hy4_model
+    monkeypatch.delenv('HIPENGINE_EXECUTION_PROFILE', raising=False)
+    with closing(LLM(path, backend='hip_gfx1151', max_sequence_length=20480,
+                     execution_profile=profile, max_active_requests=1)) as llm:
+        llm.prepare()
+        gen = llm._get_text_generator()
+        assert gen.execution_profile == (profile or 'production')
+        assert not gen.execution_profile_fell_back_to_strict
+        if profile is None:
+            assert gen.weights._dense_panel_planes == gen.weights._head_panel_planes == 1
+            from hipengine.kernels.hip_gfx1151.attention.hy4_value import half_values, wmma_scores
+
+            assert gen.weights._half_scores is wmma_scores
+            assert gen.weights._value_product is half_values
+            assert gen.weights._expert_super is not None
+            assert gen.weights._decode_panel is not None
+            assert gen.weights._decode_q4 is not None
+        runner = gen.runner
+        params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True, seed=12345)
+        ids = list(llm.tokenize('Test prefill and decode. ' * 160))
+        assert len(ids) >= 513
+        for length in (31, 33, 513):
+            prompt = ids[:length]
+            text, = llm.generate(prompt, params)
+            out, = llm.generate_detailed(prompt, params)
+            assert out.finish_details.sampler_mode == 'greedy_fast' and out.text == text
+            expected = list(out.generated_token_ids)
+            first = teacher_force(runner, prompt, expected)
+            assert first.finite and first.argmax == expected
+            session = runner._session
+            assert isinstance(session, hy4_gguf.Hy4DeviceSession)
+            assert session.position == session.capacity == length + len(expected) - 1
+            runner.prefill_for_scoring(ids[4:11], steps=1)
+            assert session._closed
+            runner.reset()  # abandon the shorter request before its first decode
+            second = teacher_force(runner, prompt, expected)
+            assert second.row_sha256 == first.row_sha256
+        # A short prompt can reserve the full device sort range for decode.
+        bound = hy4_gguf.sparse_limit(gen.model.config)
+        runner.prefill_for_scoring(ids[:7], steps=bound - 7)
+        assert isinstance(runner._session, hy4_gguf.Hy4DeviceSession)
+        runner.prefill_for_scoring(ids[:7], steps=bound - 6)
+        assert isinstance(runner._session, Hy4Session)
+    assert runner._session is None
+
+
 def test_hy4_device_session_public_route(hy4_model, monkeypatch):
     """The default route keeps activations on the device and still reads Engram row by row."""
     path, offsets = hy4_model
@@ -207,7 +258,42 @@ def test_hy4_host_session_dispatch_contract(hy4_model, monkeypatch):
         llm.close()
 
 
+def test_hy4_device_crosses_sparse_boundary(hy4_model, monkeypatch):
+    from contextlib import closing
+    from hipengine.runtime import hy4_device
+
+    path, _ = hy4_model
+    calls = []
+    history = hy4_device.hy4_sparse_history
+
+    def traced(*args, **kwargs):
+        calls.append(args[-2:])
+        return history(*args, **kwargs)
+
+    monkeypatch.setattr(hy4_device, 'hy4_sparse_history', traced)
+    with closing(LLM(path, backend='hip_gfx1151', max_sequence_length=2304, max_active_requests=1)) as llm:
+        sentence = ('A lantern lit the path from the river to the old stone bridge. '
+                    'The wind carried the sound of water through the pines.\n')
+        ids = llm.tokenize(sentence * 110)[:2061]
+        runner = llm._get_text_generator().runner
+        x = runner.prefill_for_scoring(ids[:2048], steps=3).logits
+        assert not calls and np.isfinite(x).all() and x.argmax() == 269
+        for pos, expected in [(2048, 279), (2049, 1765)]:
+            x = runner.step(ids[pos]).logits
+            assert np.isfinite(x).all() and x.argmax() == expected
+            assert calls.count((pos, 1)) == 12
+        session = runner._session
+        runner.reset()
+        assert session._closed and runner._session is None
+        params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True)
+        text, = llm.generate(ids, params)
+        assert calls.count((2048, 13)) == 12 and calls.count((2061, 1)) == 12
+        assert llm.generate(ids, params) == [text]
+
+
 def test_hy4_nace_crosses_sliding_and_sparse_boundaries(hy4_model, monkeypatch):
+    # Keep exercising the independent host implementation alongside the device route.
+    monkeypatch.setattr(hy4_gguf.Hy4GGUFGenerator, '_make_session', _host_session)
     path, offsets = hy4_model
     # Both width-1 and width-512 llama.cpp agree at these teacher positions.
     checkpoints = {511: 491, 512: 32, 513: 48160, 2047: 269, 2048: 279, 2049: 1765}

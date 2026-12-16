@@ -159,6 +159,26 @@
 
 - **2026-12-04** — First Qwen4-35B-A3B `UD-Q4_K_XL` diagnostic on the Radeon 8060S desktop: at 4K, hipEngine strict measured 78.5 prefill / 16.4 decode tok/s vs. llama.cpp HIP at 1,273.7 / 41.6 on the same weights and prompt IDs. [Both passes and output checks](results/2026-12-04-gfx1151-qwen4-35b-a3b-ar.json).
 
+- **2026-11-30** — Reusing Q4_K weights across adjacent expert down-projection tiles raised ZBook Hy4 p512 prefill from 171.12 to 172.06 and 172.44 tok/s (+0.55% and +0.77%). All 18 complete answers matched the previous build. [Timings and accuracy](results/2026-11-30-gfx1151-hy4-paired-down.json).
+
+- **2026-11-30** — Selecting a faster full FP32 attention value product raised ZBook Hy4 p512 prefill from 161.88 to 170.31 tok/s (+5.21% across both run orders). Both builds decoded at 13.58 tok/s. [Timings, dispatch and accuracy](results/2026-11-30-gfx1151-hy4-selected-value-gemm.json).
+
+- **2026-11-30** — Fusing the routed expert gate and up projections with their activation raised ZBook Hy4 p512 prefill from 158.49 to 161.19 tok/s (+1.71% across four pairs). Decode held at 13.54 tok/s; all 18 complete answers matched the previous build token for token. [Timings, dispatch and accuracy](results/2026-11-30-gfx1151-hy4-fused-expert-gate-up.json).
+
+- **2026-11-30** — Sharing one activation scale across three bytes in the largest attention projections raised ZBook Hy4 p512 prefill from 157.56 to 158.88 tok/s (+0.84% across four pairs). Decode stayed within the parent's measured range. [Public timings and accuracy](results/2026-11-30-gfx1151-hy4-q8-shared-scale.json).
+
+- **2026-11-30** — Splitting long dense Q8 reductions raised ZBook Hy4 p512 prefill from 156.41 to 157.69 tok/s across four pairs (median paired gain 0.81%). Decode held steady and all 18 complete answers matched. [Public timings and accuracy](results/2026-11-30-gfx1151-hy4-dense-q8-slices.json).
+
+- **2026-11-29** — Skipping padded expert rows raised ZBook Hy4 p512 prefill from 151.29 to 157.64 tok/s and from 150.90 to 157.25 tok/s (+4.2% in each run). Decode held steady. [Public timings, trace and accuracy](results/2026-11-29-gfx1151-hy4-short-expert-tiles.json).
+
+- **2026-11-29** — Packing the per-head Q8 weights raised ZBook Hy4 p512 prefill from 149.61 to 149.98 tok/s across four pairs (median paired gain 0.23%). The cache uses 535.5 MiB. Decode held steady, and all 18 completed answers matched token for token. [Matched timings and quality checks](results/2026-11-29-gfx1151-hy4-head-q8-panels.json).
+
+- **2026-11-29** — Caching 5.52 GiB of packed dense Q8 weights raised ZBook Hy4 p512 prefill from 145–146 to 150 tok/s (2.6–3.5% faster by run). Full logits and all 18 completed answers matched the previous build. [Public runs and packing cost](results/2026-11-29-gfx1151-hy4-dense-q8-panels.json).
+
+- **2026-11-29** — Skipping future Hy4 attention scores raised ZBook p512 prefill from 136–139 to 144–147 tok/s. The matched ratio against llama.cpp rose 5.6–6.0%; all 1,248 full-logit rows matched the previous build bit for bit. [Timings and correctness checks](results/2026-11-29-gfx1151-hy4-causal-scores.json).
+
+- **2026-11-29** — Accumulating Hy4 routed Q4_K projections over whole superblocks raised ZBook p512 prefill from 120–123 to 136–139 tok/s. The matched ratio against llama.cpp rose by 12.9–13.0% across two runs, with all 24 continuations matching. [Performance, accuracy and task checks](results/2026-11-29-gfx1151-hy4-expert-superblock.json).
+
 - **2026-11-28** — Staging each wide dense projection's inputs once raised Hy4 prefill from 112–114 to 120–123 tok/s on the ZBook p512 suite. The matched speed ratio rose 7.3%; all 680 teacher-forced rows were bit-identical to the previous build. [Both runs and GPU timings](results/2026-11-28-gfx1151-hy4-staged-dense.json).
 
 - **2026-11-28** — With grouped experts, 512-row Hy4 prefill chunks raised throughput from 105–110 to 112–114 tok/s on the ZBook p512 suite. The speed ratio against llama.cpp rose from 0.437 to 0.460 on both runs; peak GTT use rose by 0.64 GiB. [Timings and accuracy](results/2026-11-28-gfx1151-hy4-chunk512-p512.json).

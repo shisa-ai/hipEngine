@@ -7,7 +7,7 @@ from contextlib import ExitStack
 
 import numpy as np
 
-from hipengine.core.hip import get_hip_runtime
+from hipengine.core.hip import HipError, get_hip_runtime
 from hipengine.core.memory import DeviceMemoryArena
 from hipengine.core.runtime import MemcpyKind
 from hipengine.kernels.backends import hip_target_arch_environment, hip_target_arch_for_backend, load_backend_kernel_package
@@ -206,10 +206,32 @@ class Hy4Weights:
         self._expert_grouped_i8 = (resolve(backend=backend, layer=grouped_key.layer, quant=grouped_key.quant,
                                            variant=grouped_key.variant)
                                    if self._pair_rows is not None and is_registered(grouped_key) else None)
+        super_key = KernelKey(backend, grouped_key.layer, grouped_key.quant, "grouped_superblock_wmma_prefill_f32_f32")
+        self._expert_super = (resolve(backend=backend, layer=super_key.layer, quant=super_key.quant,
+                                      variant=super_key.variant)
+                              if self._expert_grouped_i8 is not None and is_registered(super_key)
+                              and cfg.latent == cfg.expert_ff and cfg.latent % 256 == 0 else None)
+        gate_up_key = KernelKey(backend, 'moe_gate_up', super_key.quant, 'grouped_superblock_swiglu_f32')
+        self._expert_gate_up = (resolve(backend=backend, layer=gate_up_key.layer, quant=gate_up_key.quant,
+                                        variant=gate_up_key.variant)
+                                if self._expert_super is not None and is_registered(gate_up_key) else None)
+        value_key = KernelKey(backend, "attention_value", "fp32", "full_strided_solution")
+        self._value_product = (resolve(backend=backend, layer=value_key.layer, quant=value_key.quant,
+                                       variant=value_key.variant) if is_registered(value_key) else None)
         grouped_q8_key = KernelKey(backend, "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
         self._head_grouped_i8 = (resolve(backend=backend, layer=grouped_q8_key.layer, quant=grouped_q8_key.quant,
                                          variant=grouped_q8_key.variant)
                                  if self._head_fourrows is not None and is_registered(grouped_q8_key) else None)
+        panel_key = KernelKey(backend, grouped_q8_key.layer, grouped_q8_key.quant, 'dense_panel_i8_wmma_prefill_f32_f32')
+        self._dense_panel_gemm = (resolve(backend=backend, layer=panel_key.layer, quant=panel_key.quant,
+                                          variant=panel_key.variant)
+                                  if self._head_grouped_i8 and is_registered(panel_key) else None)
+        self._dense_panels = {}
+        head_panel_key = KernelKey(backend, head_key.layer, head_key.quant, 'head_panel_i8_wmma_prefill_f32_f32')
+        self._head_panel_gemm = (resolve(backend=backend, layer=head_key.layer, quant=head_key.quant,
+                                         variant=head_panel_key.variant)
+                                 if self._head_grouped_i8 and is_registered(head_panel_key) else None)
+        self._head_panels = {}
         self._max_selected = max(max_heads, cfg.top_k) * HY4_PREFILL_ROWS
         selected_bytes = 8 * self._max_selected if self._selected else 0
         if self._pair_rows is not None:
@@ -255,6 +277,10 @@ class Hy4Weights:
                 from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import build_hy4_expert_i8
 
                 self._expert_i8_library = build_hy4_expert_i8()
+            if self._expert_super is not None:
+                from hipengine.kernels.hip_gfx1151.hy4_expert_super import build_hy4_expert_super
+
+                self._expert_super_library = build_hy4_expert_super()
         try:
             with ExitStack() as files:
                 fd_by_path = {}
@@ -303,9 +329,58 @@ class Hy4Weights:
             path, _ = self._embedding
             self._embedding_fd = os.open(path, os.O_RDONLY)
             self._owned.callback(os.close, self._embedding_fd)
+            if self._dense_panel_gemm is not None:
+                self._prepare_weight_panels(per_head=False)
+            if self._head_panel_gemm is not None:
+                self._prepare_weight_panels(per_head=True)
         except BaseException:
             self.close()
             raise
+
+    def _prepare_weight_panels(self, *, per_head):
+        """Create optional prefill copies; raw pointers remain valid for every fallback."""
+        from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import hy4_pack_dense_panel
+
+        refs = []
+        cache = self._head_panels if per_head else self._dense_panels
+        for name, (ptr, shape, qt, size) in self._device.items():
+            if qt != Q.Q8_0 or len(shape) != (3 if per_head else 2):
+                continue
+            n, k = shape[-2:]
+            if n % 16 or k % 64 or k // 32 > 65535:
+                continue
+            if per_head:
+                if not name.endswith(('.attn_k_b.weight', '.attn_v_b.weight')):
+                    continue
+                n *= shape[0]  # Flatten complete panels; each head starts on a panel boundary.
+            elif n < 1024:
+                continue
+            refs.append((ptr, (n, k), size))
+        capacities, placement = _placement([size for _, _, size in refs])
+        # Do not spend the last free bytes on a redundant weight layout. KV,
+        # embeddings and the request arena are allocated after weight preparation.
+        if not refs or self.runtime.mem_get_info()[0] < sum(capacities) + (8 << 30):
+            return
+        with ExitStack() as owners:
+            arenas = []
+            try:
+                for size in capacities:
+                    arena = DeviceMemoryArena.create(size, runtime=self.runtime)
+                    owners.callback(arena.close)
+                    arenas.append(arena)
+            except HipError as exc:
+                if exc.code == 2:  # hipErrorOutOfMemory; no kernels have been launched
+                    return
+                raise
+            panels = {}
+            for (ptr, (n, k), size), owner in zip(refs, placement, strict=True):
+                packed = arenas[owner].allocate(size)
+                hy4_pack_dense_panel(ptr, packed.ptr, n, k, library=self._expert_i8_library, runtime=self.runtime)
+                panels[ptr] = packed.ptr
+            self.runtime.stream_synchronize(0)
+            self._owned.callback(owners.pop_all().close)
+            self.resident_bytes += sum(capacities)
+            cache.update(panels)
 
     def _arena(self, size: int) -> DeviceMemoryArena:
         arena = DeviceMemoryArena.create(size, runtime=self.runtime)
