@@ -620,11 +620,18 @@ class Inkling2GGUFText(Inkling2TextReference):
                         captured[boundary] = np.empty(hidden if rows == 1 else (rows, hidden), np.float32)
                         projection.download(at('h'), captured[boundary])
                 stack, names = at(working), norm_names(visit)
+                fuse_pre = False
                 if layer:
                     qrows = self._query_rows[(visit.state_slot, "attn")]
+                    norms = 1 if all(name == names[0] for name in names) else 3
+                    fuse_pre = (residual_update is not None and visit.message_pass is None and count < 8
+                                and qrows == norms and qrows in (1, 3))
                     if residual_update is not None:
                         residual_update(at("h"), None, None, stack, stack + count * row, qslot(visit, 0),
-                                        at("read"), rows, count, qrows, hidden, eps)
+                                        0 if fuse_pre else at("read"), rows, count, qrows, hidden, eps,
+                                        norm_weights=[weight(layer, names[i]) for i in range(qrows)]
+                                        if fuse_pre else None,
+                                        norm_out=at("normalized") if fuse_pre else 0)
                     else:
                         row_rms(at("h"), stack + count * row, rows, hidden, eps)
                         residual_read(qslot(visit, 0), stack, at("read"), rows, count + 1, qrows, hidden)
@@ -665,14 +672,18 @@ class Inkling2GGUFText(Inkling2TextReference):
                     if norm_group is not None:
                         # A local visit normalizes one input for all three projections; a global visit three.
                         norms = 1 if all(name == names[0] for name in names) else 3
-                        norm_group(inputs[:norms], [weight(layer, names[i]) for i in range(norms)],
-                                   at("normalized"), rows, hidden, eps, norms)
+                        if not fuse_pre:
+                            norm_group(inputs[:norms], [weight(layer, names[i]) for i in range(norms)],
+                                       at("normalized"), rows, hidden, eps, norms)
                         sources = [at("normalized") + (i * row if norms == 3 else 0) for i in range(3)]
                     else:
-                        for i, source in enumerate(inputs):
-                            row_norm_mul(source, weight(layer, names[i]), at("normalized") + i * row, rows,
-                                         hidden, eps)
-                            sources.append(at("normalized") + i * row)
+                        if fuse_pre:
+                            sources = [at("normalized") + i * row for i in range(len(inputs))]
+                        else:
+                            for i, source in enumerate(inputs):
+                                row_norm_mul(source, weight(layer, names[i]), at("normalized") + i * row, rows,
+                                             hidden, eps)
+                                sources.append(at("normalized") + i * row)
                     plan = self._attention_plan(session, visit, (blank,) * len(inputs), None, names,
                                                 sources=sources,
                                                 device=SimpleNamespace(cursor=at("attention"), result=at("branch"),
@@ -686,16 +697,20 @@ class Inkling2GGUFText(Inkling2TextReference):
                     a, added = at("branch"), None
                 else:
                     a, added = at("h"), at("branch")
+                fuse_post = residual_update is not None and visit.message_pass is None and count < 8
                 if residual_update is not None:
                     residual_update(a, added, at("h") if added else None, stack, stack + count * row,
-                                    qslot(visit, 8), at("read"), rows, count, 1, hidden, eps)
+                                    qslot(visit, 8), 0 if fuse_post else at("read"), rows, count, 1, hidden, eps,
+                                    norm_weights=[weight(layer, "mlp_norm")] if fuse_post else None,
+                                    norm_out=at("normalized") if fuse_post else 0)
                 else:
                     if added:
                         row_add(at("h"), at("branch"), at("h"), rows, hidden)
                     row_rms(a, stack + count * row, rows, hidden, eps)
                     residual_read(qslot(visit, 8), stack, at("read"), rows, count + 1, 1, hidden)
                 if visit.message_pass is None:
-                    row_norm_mul(at("read"), weight(layer, "mlp_norm"), at("normalized"), rows, hidden, eps)
+                    if not fuse_post:
+                        row_norm_mul(at("read"), weight(layer, "mlp_norm"), at("normalized"), rows, hidden, eps)
                     normalized = at("normalized")
                 else:
                     chain = tuple(tensors[f"layers.{layer}.controllers.mlp.{op}_weight"].name

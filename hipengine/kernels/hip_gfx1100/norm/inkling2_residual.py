@@ -96,14 +96,17 @@ def launch_row_norm_mul_group(sources, weights, out, rows, width, eps, count, *,
 
 
 def launch_residual_update(a, b, h, stack, row_out, query, out, rows, blocks, queries, width, eps, *,
-                           stream=None, target_arch=None):
+                           stream=None, target_arch=None, norm_weights=None, norm_out=0):
     """h = a + b (when `b` is given), append rms(h) to the stack and read the stack, in one launch.
 
     Same results as launch_row_add, launch_row_rms and launch_residual_read with `blocks + 1` rows.
+    When `norm_out` is given, also apply the row normalization of launch_row_norm_mul_group to each
+    read row with the matching weight in `norm_weights`.
     """
-    _check(_build("residual_update", target_arch, 7, 4, 1)(a, b, h, stack, row_out, query, out, rows, blocks,
-                                                        queries, width, eps,
-                                                        capture_stream() if stream is None else stream),
+    weights = list(norm_weights or []) + [0] * (3 - len(norm_weights or []))
+    _check(_build("residual_update", target_arch, 11, 4, 1)(a, b, h, stack, row_out, query, out, *weights[:3],
+                                                         norm_out, rows, blocks, queries, width, eps,
+                                                         capture_stream() if stream is None else stream),
            "residual update")
 
 
