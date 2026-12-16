@@ -217,6 +217,70 @@ def test_qwen4_exp_resident_admission_rollback_and_cancellation(monkeypatch) -> 
         driver.close()
 
 
+@pytest.mark.parametrize('tail', [1, 8, 15, 16, 63, 256, 511, 512, 805, 4096, 4352])
+def test_wide_tail_preserves_chunk_capacity_and_strict_schedule(tail):
+    from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGGUFResidentModelRunner
+
+    runner = object.__new__(Qwen4ExpGGUFResidentModelRunner)
+    runner.prefill_chunk_size = 4096
+    runner.qsa_wmma_enabled = True
+    runner.position = 0
+    runner.config = SimpleNamespace(attention_head_count=16, attention_kv_head_count=2,
+                                    attention_key_length=256, qsa_compression_ratio=4)
+    limit = Qwen4ExpGGUFResidentModelRunner.prefill_chunk_limit
+    expected = 3584 if 16 <= tail < 512 else 4096
+    assert limit(runner, 4096 + tail, 4096) == expected
+    assert limit(runner, 4096 + tail, 1024) == 1024
+    grid = Qwen4ExpGGUFResidentModelRunner.prefill_chunk_grid
+    final = 7680 if tail == 4352 else expected
+    assert grid(runner, 4096 + tail) == (4096, final)
+    assert grid(runner, 4096) is None
+    runner.config.attention_head_count = 24
+    assert grid(runner, 4096 + tail) is None
+    runner.config.attention_head_count = 16
+    runner.qsa_wmma_enabled = False
+    assert grid(runner, 4096 + tail) is None
+    assert limit(runner, 4096 + tail, 4096) == 4096
+
+
+def test_resident_round_uses_the_staging_runners_prefill_limit():
+    from hipengine.llm import _engine_loop_config_with_generator_defaults
+
+    generator = _generator()
+    generator.runner.prefill_chunk_limit = lambda remaining, cap: 6 if remaining == 10 else cap
+    config = _engine_loop_config_with_generator_defaults(
+        EngineLoopConfig(max_active_requests=1), generator, environ={})
+    driver = SubmitPollTextGenerator(generator, config=config)
+    try:
+        prompt = tuple(range(10))
+        driver.submit_detailed(GenerationRequest(
+            prompts=(prompt,), max_tokens=2, temperature=0.0, top_p=1.0, ignore_eos=True))
+        driver.poll(max_ticks=1)
+        assert generator.runner.prompt_ids == list(prompt[:6])
+        driver.poll(max_ticks=1)
+        assert generator.runner.prompt_ids == list(prompt)
+    finally:
+        driver.close()
+
+
+def test_resumed_short_quantum_does_not_consume_the_start_of_the_wide_tail():
+    generator = _generator()
+    native = generator.create_resident_model_runner(capacity=1)
+    prompt = tuple(range(10))
+    request = GenerationRequest(prompts=(prompt,), max_tokens=2, temperature=0.0,
+                                top_p=1.0, ignore_eos=True)
+    try:
+        native.register_batch((1,), request, prompt_rows=request.prompts)
+        state = SimpleNamespace(request_id=1, remaining_prefill=len(prompt))
+        native.reserve_admission(state)
+        runner = native._row(1).runner
+        runner.prefill_chunk_limit = lambda remaining, cap: 6 if remaining == 10 and cap == 8 else cap
+        runner._pending_prefill_append = (None, None, prompt[:6])
+        assert native.prefill_quantum(state, 8) == 6
+    finally:
+        native.close()
+
+
 def test_native_prefill_executes_each_chunk_without_replaying_the_prompt():
     generator = _generator()
     native = generator.create_resident_model_runner(capacity=1)

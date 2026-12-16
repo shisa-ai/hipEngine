@@ -331,11 +331,16 @@ class Qwen4ExpPrefixCache:
 
     # -- lookup -----------------------------------------------------------
 
-    def lookup(self, prompt_ids: Sequence[int], *, need_draft: bool) -> PrefixLookup:
+    def lookup(
+        self, prompt_ids: Sequence[int], *, need_draft: bool,
+        chunk_grid: tuple[int, int] | None = None,
+    ) -> PrefixLookup:
         """Deepest checkpoint that is a strict prefix of ``prompt_ids``.
 
         ``matched_tokens`` is the longest common prefix with any checkpoint,
         usable or not; a caller can capture there for the next branch.
+        ``chunk_grid`` gives the regular stride and the final split before a
+        wide tail. A deeper prompt end can turn that tail into a scalar append.
         """
 
         self.counters["lookups"] += 1
@@ -344,6 +349,7 @@ class Qwen4ExpPrefixCache:
         best: PrefixSnapshot | None = None
         matched = 0
         saw_depth_only = False
+        boundary_mismatch = False
         for snapshot in self._snapshots:
             depth = snapshot.depth
             span = min(depth, length)
@@ -352,6 +358,11 @@ class Qwen4ExpPrefixCache:
             matched = max(matched, common)
             if common != depth or depth >= length:
                 continue
+            if chunk_grid is not None:
+                stride, final_split = chunk_grid
+                if depth > final_split or (depth != final_split and depth % stride):
+                    boundary_mismatch = True
+                    continue
             if snapshot.kind == "divergence" and length - depth < MIN_BRANCH_SUFFIX_TOKENS:
                 continue
             if need_draft and not snapshot.has_draft:
@@ -361,6 +372,8 @@ class Qwen4ExpPrefixCache:
                 best = snapshot
         if best is None:
             reason = "draft_state_not_cached" if saw_depth_only else "no_cached_prefix"
+            if boundary_mismatch and not saw_depth_only:
+                reason = "prefill_boundary_mismatch"
             return PrefixLookup(None, matched, reason)
         best.last_used = self._tick()
         return PrefixLookup(best, matched, None)

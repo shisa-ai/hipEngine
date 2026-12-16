@@ -72,12 +72,16 @@ class Qwen4ExpServingPrefix:
             return None
         length = len(row.prompt_ids)
         chunk = max(1, int(self.generator.runner.prefill_chunk_size))
+        # Restore on the same boundaries a cold prefill would use. Otherwise
+        # an earlier turn can strand a short suffix on the scalar route.
+        plan_grid = getattr(row.runner, "prefill_chunk_grid", None)
+        grid = plan_grid(length) if callable(plan_grid) else None
         restored = 0
         if length <= MIN_PREFIX_TOKENS:
             row.prefix_reason = "prompt_too_short"
         else:
             started = time.perf_counter()
-            lookup = cache.lookup(row.prompt_ids, need_draft=row.draft is not None)
+            lookup = cache.lookup(row.prompt_ids, need_draft=row.draft is not None, chunk_grid=grid)
             row.prefix_lookup = True
             row.prefix_matched_tokens = int(lookup.matched_tokens)
             snapshot = lookup.snapshot
@@ -111,7 +115,10 @@ class Qwen4ExpServingPrefix:
         targets = [(target, length - 1, "grid") for target in capture_targets(length, chunk)
                    if target > restored + MIN_CAPTURE_SPACING_TOKENS // 2]
         matched = int(getattr(row, "prefix_matched_tokens", 0))
-        if restored + MIN_CAPTURE_SPACING_TOKENS <= matched < length:
+        if grid is not None:
+            if grid[1] > restored:
+                targets.append((grid[1], grid[1], "grid"))
+        elif restored + MIN_CAPTURE_SPACING_TOKENS <= matched < length:
             # A new branch off cached history: checkpoint near the divergence so
             # the next branch from the same point restores there.
             targets.append((max(restored + 1, matched - chunk + 1), matched, "divergence"))

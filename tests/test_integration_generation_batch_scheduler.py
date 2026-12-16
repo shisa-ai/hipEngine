@@ -28175,6 +28175,16 @@ def test_prefill_batch_ready_filter_excludes_only_deferred_rows() -> None:
     assert deferred.remaining_prefill == 4
 
 
+@pytest.mark.parametrize('limit', [0, -1, 5])
+def test_round_robin_prefill_rejects_invalid_quantum_before_advancing(limit) -> None:
+    scheduler = ResidentBatchScheduler(capacity=1, context_bucket_size=4)
+    request_id = scheduler.submit([1, 2, 3, 4, 5], max_new_tokens=1)
+    assert scheduler.admit_pending() == (request_id,)
+    with pytest.raises(ValueError, match='prefill quantum'):
+        scheduler.next_round_robin_prefill_work(chunk_size=4, quantum=lambda req, cap: limit)
+    assert scheduler.active_batch.requests[request_id].remaining_prefill == 5
+
+
 def test_round_robin_prefill_ready_filter_skips_blocked_slots() -> None:
     scheduler = ResidentBatchScheduler(capacity=2, context_bucket_size=4)
     first = scheduler.submit([1, 2, 3, 4], max_new_tokens=1)

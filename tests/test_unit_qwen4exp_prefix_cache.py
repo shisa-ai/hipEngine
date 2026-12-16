@@ -254,6 +254,31 @@ def test_lookup_needs_an_unmatched_suffix_and_draft_state_for_mtp() -> None:
     assert again is None and reason == "duplicate" and cache.entries == 1
 
 
+def test_rebalanced_tail_reuses_the_matching_chunk_boundary_not_a_later_prompt_end():
+    arena = _Arena()
+    cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)
+    prompt = _tokens(1536, seed=4)
+    runner = _ArenaRunner(arena)
+    chain = PrefixChain()
+    try:
+        for start, end in ((0, 512), (512, 1152)):
+            _prefill(runner, prompt[start:end])
+            chain, snapshot, _ = cache.capture(
+                prompt[:end], runner, None, chain=chain, previous_hidden=None,
+                kind="grid" if end == 512 else "prompt_end")
+            assert snapshot is not None
+        # The deeper match leaves only 128 rows and would change arithmetic.
+        result = cache.lookup(prompt[:1280], need_draft=False, chunk_grid=(1024, 512))
+        assert result.matched_tokens == 1152
+        assert result.snapshot.depth == 512
+        # A request without the shifted boundary cannot reuse either checkpoint.
+        result = cache.lookup(prompt, need_draft=False, chunk_grid=(1024, 1024))
+        assert result.snapshot is None and result.reason == "prefill_boundary_mismatch"
+    finally:
+        cache.release_chain(chain)
+        cache.close()
+
+
 def test_shorter_edit_keeps_wide_tail_and_can_restore_an_earlier_branch():
     arena = _Arena()
     cache = Qwen4ExpPrefixCache(arena, limit_bytes=1 << 20)

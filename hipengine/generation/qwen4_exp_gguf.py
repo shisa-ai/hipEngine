@@ -1376,6 +1376,16 @@ class Qwen4ExpResidentServingRunner(
     def rollback_admission(self, request: RequestState) -> None:
         self._release_runner(self._row(request.request_id))
 
+    def prefill_quantum(self, request: RequestState, cap: int) -> int:
+        """Keep a resumed staging chunk intact even when the round budget changes."""
+        row = self._row(request.request_id)
+        limit = getattr(row.runner, "prefill_chunk_limit", None)
+        planned = limit(request.remaining_prefill, cap) if callable(limit) else cap
+        # A wider round can finish the suspended append and use the rest of
+        # its planned slice, but must not cut through an in-flight append.
+        pending = getattr(row.runner, "_pending_prefill_append", None)
+        return planned if pending is None else min(cap, max(planned, len(pending[2])))
+
     def prefill_batch(self, work: WorkItem, *, commit: bool) -> None:
         if not commit:
             raise ValueError("Qwen4Exp native prefill requires commit=True")

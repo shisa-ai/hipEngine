@@ -13049,6 +13049,32 @@ class Qwen4ExpGGUFResidentModelRunner:
             hidden_seeds=np.concatenate(captured, axis=0),
         )
 
+    def prefill_chunk_grid(self, length: int) -> tuple[int, int] | None:
+        """Regular stride and final split for the 16-head wide attention route."""
+        cap = self.prefill_chunk_size
+        if length <= cap or cap < 1024 or cap % 512 or not self.qsa_wmma_enabled:
+            return None
+        cfg = self.config
+        if cfg.attention_head_count != 16 or not qsa_wmma_geometry_supported(
+            query_heads=cfg.attention_head_count, kv_heads=cfg.attention_kv_head_count,
+            head_dim=cfg.attention_key_length, compression_ratio=cfg.qsa_compression_ratio,
+            context_tokens=self.position + length, query_rows=512,
+        ):
+            return None
+        split = (length - 1) // cap * cap
+        # Borrow a full tile, keeping both chunks aligned to the wide route.
+        # Very short tails are faster on the existing decode-shaped kernels.
+        if 16 <= length - split < 512:
+            split -= 512
+        return cap, split
+
+    def prefill_chunk_limit(self, remaining: int, cap: int) -> int:
+        """Never extend the scheduler's budget or split a reduced quantum."""
+        if cap != self.prefill_chunk_size or remaining <= cap:
+            return cap
+        grid = self.prefill_chunk_grid(remaining)
+        return min(cap, grid[1]) if grid is not None else cap
+
     def _prefill_chunked_impl(self, token_ids, **kwargs):
         steps = self._prefill_chunked_steps(token_ids, **kwargs)
         while True:
@@ -13094,7 +13120,12 @@ class Qwen4ExpGGUFResidentModelRunner:
             selected_raw_variant = "coltile8_wave_scale"
         q8_wmma_scope = resolve_q8_wmma_layers(self)
 
-        for start in range(0, len(values), self.prefill_chunk_size):
+        cap = self.prefill_chunk_size
+        start = 0
+        while start < len(values):
+            remaining = len(values) - start
+            size = self.prefill_chunk_limit(remaining, cap) if remaining > cap else remaining
+            stop = start + size
             with (
                 raw_k_prefill_rowbatch_session(selected_raw_rowbatch),
                 raw_k_prefill_variant_session(selected_raw_variant),
@@ -13113,11 +13144,12 @@ class Qwen4ExpGGUFResidentModelRunner:
                         None
                         if rope_values is None
                         else np.ascontiguousarray(
-                            rope_values[:, start : start + self.prefill_chunk_size]
+                            rope_values[:, start:stop]
                         )
                     ),
                 )
-                chunk = values[start : start + self.prefill_chunk_size]
+                chunk = values[start:stop]
+                start = stop
                 if yield_layers:
                     last_residual_ptr, hidden_rows = yield from self._prefill_chunk_steps(
                         chunk, yield_layers=True, **chunk_kwargs,

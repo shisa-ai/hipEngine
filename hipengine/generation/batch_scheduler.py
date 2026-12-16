@@ -1243,8 +1243,9 @@ class ResidentBatchScheduler:
         *,
         chunk_size: int,
         ready: Callable[[int], bool] | None = None,
+        quantum: Callable[[RequestState, int], int] | None = None,
     ) -> WorkItem | None:
-        """Emit one fair prefill quantum using stable physical-slot rotation."""
+        """Emit one fair quantum. The owner may shorten but not extend it."""
 
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
@@ -1258,6 +1259,11 @@ class ResidentBatchScheduler:
                 continue
             if ready is not None and not ready(request.request_id):
                 continue
+            if quantum is not None:
+                limit = quantum(request, chunk_size)
+                if not 0 < limit <= chunk_size:
+                    raise ValueError("prefill quantum must be positive and within the chunk budget")
+                chunk_size = limit
             self._prefill_round_robin_slot = (slot + 1) % self.capacity
             return self._take_prefill_work(
                 request.request_id,
