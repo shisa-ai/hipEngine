@@ -7,8 +7,8 @@ owns: Research assessment of DuoDiscover for hipEngine, including proxy drift, s
 **Test whether a cheap benchmark keeps ranking implementations correctly.**
 Our end-to-end check can reject a misleading kernel win, but it comes too late
 if the benchmark has already steered us away from better implementations.
-The [DUODISCOVER pilot](campaigns/DUODISCOVER.md) compares the two processes
-before we change the [optimization playbook](OPTIMIZATION.md).
+The [paired study](campaigns/DUODISCOVER.md) compares the two processes.
+The [optimization playbook](OPTIMIZATION.md) defines the adopted method.
 
 ## Evidence from the paper
 

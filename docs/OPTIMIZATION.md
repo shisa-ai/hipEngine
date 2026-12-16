@@ -4,10 +4,10 @@ owns: The optimization loop for kernel and performance work: measure, Amdahl-ran
 ---
 # Optimization Loop
 
-Rewritten 2026-12-11 (lead decision). This is the whole playbook for kernel
-and performance work. It replaces the earlier evidence-and-promotion rules,
-which made agents spend most of their turns on gate bookkeeping and sub-1%
-tweaks ([analysis](ANALYSIS-OPTIMIZATION-GAP.md)).
+**DUODISCOVER is the default search method** (lead decision, 2026-12-17).
+One worker tests both the implementation and the cheap benchmark used to rank
+variants. The [paired study](ANALYSIS-DUODISCOVER-RESULTS.md) is background;
+ordinary optimization does not require two workers or a control branch.
 
 **Goal: close the gap to the best engine on the same hardware with
 production-quality output.** Speed comes from algorithmic and matrix-core wins
@@ -27,6 +27,7 @@ fusion, MTP), not from polishing a scalar kernel.
    saved, and that saving as a share of the remaining gap.
 4. **Change one mechanism.** Prefer replacing an algorithm (scalar → WMMA,
    sequential → chunked, many launches → one graph) over tuning one.
+   Use the search procedure below for variants of that mechanism.
 5. **Operator gate.** Check the kernel against the float64 reference within its
    precision class
    ([`EXECUTION-PROFILES.md`](EXECUTION-PROFILES.md) §4.1). Seconds, not hours.
@@ -42,6 +43,33 @@ fusion, MTP), not from polishing a scalar kernel.
 8. **Confirm the user path selects it.** Check the reported variant and
    fallback reason through `LLM.generate()` or `hipengine serve`. A win the
    default path never selects is not a win.
+
+### DUODISCOVER: check the benchmark as well as the code
+
+1. **Choose the mechanism and replay together.** Name the target workload,
+   protected shapes and the traffic, cache state and dispatch costs the replay
+   preserves or omits. Time it against a full run. For a single candidate or
+   when building and checking a replay costs more than it saves, measure
+   directly. Record that choice with the bet.
+2. **Bound the sweep.** Specify legal variants before running them. Apply the
+   operator gate to each before ranking. In local scratch record the snapshot
+   or patch hash, replay version, shape, scores and elapsed time. A sweep is
+   one mechanism, not a reset of the three-flat-iteration rule.
+3. **Check both ends of the ranking.** Run the real workload on promising
+   variants and one randomly sampled correct reject per sweep, if any. Save
+   the seed. Compare the same snapshots, shape and execution profile. Check
+   which implementation actually loaded, especially across worktrees.
+4. **Recheck after each full evaluation.** Use repeated identical runs to
+   estimate noise and the [rank test](ANALYSIS-DUODISCOVER.md#how-to-test-fidelity-without-adding-a-production-gate)
+   on resolved comparisons. Fewer than six resolved states means untested.
+   Do not spend runs just to reach six. If the replay misses a meaningful win
+   or its ranking fails validation, stop pruning with it. Repair and recalibrate
+   it or evaluate directly. Recheck when the workload or mechanism changes.
+5. **Keep only real wins.** A replay score never replaces end-to-end A/B,
+   route confirmation or the production quality gate. Run the full model gate
+   on the exact promotion candidate, not on every variant. Rerun if the
+   implementation changes. Record missed winners and whether setup, sampling
+   and rechecks saved time. Keep raw traces local; use §6 for durable records.
 
 ## 2. Ceiling and pivot
 

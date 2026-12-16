@@ -93,9 +93,11 @@ Each of these names a failure that has happened in this repo.
   bar. Strict-relative KL and top-1 are diagnostics. See
   [`docs/EXECUTION-PROFILES.md`](docs/EXECUTION-PROFILES.md) §4.
 - Kernel work follows the loop in [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md):
-  rank stages by gap, change one mechanism, operator gate, end-to-end A/B,
-  keep or delete. Do not spend iterations on sub-2% tweaks while a stage is
-  more than 20% behind its comparator.
+  use DUODISCOVER by default. Rank stages by gap, change one mechanism,
+  check each variant against the operator reference and test replay rankings
+  against real runs. Keep or delete on end-to-end A/B, never on a proxy.
+  Do not spend iterations on sub-2% tweaks while a stage is more than 20%
+  behind its comparator.
 - **Measured vs inferred.** When you state a number, say what measured it
   (command, host, model). Label projections as projections. That is the whole
   evidence rule for conversation and commit messages; published benchmark rows

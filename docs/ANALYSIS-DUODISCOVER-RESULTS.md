@@ -6,9 +6,9 @@ owns: Inkling 2 Mini Strix Halo paired search results, execution costs and repli
 
 **The fidelity-checked search (B) delivered 8.96% lower decode time than
 control (A) at 47 tokens and finished 30.85 active minutes earlier.** Both
-passed independent verification. Keep B's implementation locally. Repeat the
-experiment before making its process mandatory: A spent substantially more
-time running model-quality checks, and each method had just one worker.
+passed independent verification. Keep B's implementation locally. A spent substantially more time running model-quality checks, and each
+method had just one worker. This comparison cannot isolate the effect of
+checking proxy rankings.
 
 [Protocol](campaigns/DUODISCOVER.md) · [Commands, hashes and measurement ranges](../benchmarks/results/2026-12-16-gfx1151-inkling2-duodiscover.json)
 
@@ -115,6 +115,6 @@ the separate 32K guard uses three repetitions. Held-out runs substitute the
 recorded seed before tokenization. HTTP used `http_pair.py` and the server
 commands in the artifact. Peak memory was not sampled. Raw sessions stay private.
 
-Repeat with fresh sessions, reversed order, identical quality-gate cadence
-and explicit build and provider timing. The optional DeepSeek 1214 pair has
-not run. Do not infer a model-tier effect or change the standard playbook yet.
+The DeepSeek 1214 replication uses fresh sessions, reversed order and provider
+timing. The lead adopted [DUODISCOVER](OPTIMIZATION.md) as the default search
+method on 2026-12-17. That decision does not establish a model-tier effect.

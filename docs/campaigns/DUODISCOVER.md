@@ -16,7 +16,8 @@ at 1, 2 and 4 active hours per arm, then compare the final nominations separatel
 Stop each search at matched parity or documented exhaustion of viable mechanisms.
 Carry a finished result forward at later checkpoints and flag it as finished.
 Do not interpolate future wins into earlier checkpoints. Keep everything local.
-A repeat using office-pool DeepSeek 1214 is optional, not launched.
+The office-pool DeepSeek 1214 replication uses `xhigh`, fresh sessions and
+reversed opening order ABBA. Its frozen control predates adoption.
 
 Use the Inkling implementation at `172205187` rather than the coordinator's
 `main` tree. Create identical history-free private clones without the study
@@ -64,8 +65,8 @@ Its SHA-256 is `67ca44587003761c5413d97c1a7336104bea43949059f04f5eeed674943014b8
 Run four independent searches with Astra, eight total if the second configuration
 is included. Each cell is a separate matched pair. Freeze the procedure before
 scoring either workload. The [research note](../ANALYSIS-DUODISCOVER.md)
-explains the hypothesis. This pilot changes neither production policy nor the
-[standard loop](../OPTIMIZATION.md).
+explains the hypothesis. For replication, use the frozen pre-adoption control,
+not the [current loop](../OPTIMIZATION.md), which now includes DUODISCOVER.
 
 ## Freeze before launch
 
