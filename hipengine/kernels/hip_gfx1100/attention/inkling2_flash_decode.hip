@@ -204,9 +204,9 @@ extern "C" int hipengine_inkling2_flash_decode(const float* q, const float* k, c
         (uintptr_t(q) | uintptr_t(k)) % 16 || int64_t(cap) * nk > INT32_MAX / 128)
         return hipErrorInvalidValue;
     int splits = 1 + (cap - 1) / 64;
-    // Share long-bank loads within a block for 3:1 groups, across blocks otherwise.
-    // Keep the short-window schedule and respect the grid's Y dimension limit.
-    const bool grouped = cap > 1024 && splits <= 65535 && h / nk == 3 && uintptr_t(v) % 16 == 0;
+    // Share key/value loads within a block for 3:1 groups, across blocks otherwise.
+    // Keep the grid's Y dimension limit.
+    const bool grouped = splits <= 65535 && h / nk == 3 && uintptr_t(v) % 16 == 0;
     if (packed_rows && (!grouped || packed_rows < 0 || packed_rows >= cap || packed_rows % 64))
         return hipErrorInvalidValue;
     if (grouped) {
