@@ -12,6 +12,18 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Production decode | Group five Q8 projections, fuse routing and gathers, share short-window K/V, partition gain writes, retain controller inputs, unroll narrow FP32 | Including prior expert changes: 47/575 prompt tokens, 31.793/32.803 → 25.399/25.968 ms per token | pass | kept | [Six-depth checks](../worklog/entries/20261216T043733.936807Z-experiment-inkling2-gfx1151-b21921.md) |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Narrow FP32 | Three-way vs full unroll | 25.473/26.025 vs 25.461/25.969 | pass | rejected (speed) | Unresolved. All pairs below in this series are production ms/token at 47/575. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Q8 output convolution | Two-way unroll | 25.628/26.179 vs 25.507/26.168 | pass | rejected (speed) | Direct comparison. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Grouped Q8 | Wave-uniform scale loads | 25.651/25.920 vs 25.547/26.137 | pass | rejected (speed) | Worse primary, better secondary. Retired replay after permutation test. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | NVFP4 | Decode both nibbles with a single permute | Gate 25.670/26.185, both 25.818/26.384 vs 25.656/26.287 | pass | rejected (speed) | Down only slower in replay. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Attention | Unroll score loop after partitioning gain writes | 25.653/26.230 vs 25.656/26.287 | pass | rejected (speed) | No resolved gain. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Controller | Barrier instead of separate reduction storage | 25.902/26.267 vs 25.811/26.210 | pass | rejected (speed) | Timing unresolved. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Controller | Reuse reduction storage without a barrier, with or without unrolling second projection | Nonfinite logits in both warmups | pass | rejected (quality) | Operator checks missed the failure. Use disjoint storage. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Short flash | Share K/V, serial values | 25.927/26.900 vs four waves 25.919/26.316 | pass | rejected (speed) | Slower at 575. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Router | Unroll rank loop 16 vs 4 | 25.953/26.854 vs 25.916/26.872 | pass | rejected (speed) | Unresolved. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Residual stack | Retain rows and specialize complete tiles | 26.210/27.114 and 26.456/27.216 vs 26.270/27.131 | pass | rejected (speed) | No resolved gain. |
+| 2026-12-16 | Inkling 2 Mini / gfx1151 | Group five Q8 projections | Move relative projection first | 26.212/27.259 vs last 26.270/27.131 | pass | rejected (speed) | No resolved advantage. |
 | 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | NVFP4 field conversion and load overlap, single-wave Q5_K, unrolled selected Q8_0 | 47/575 ms per token 31.796/32.853 → 26.820/27.713, identical IDs through 32K | pass | kept | [Protocol](../worklog/entries/20261216T014212.573367Z-experiment-inkling2-gfx1151-a9ec84.md) |
 | 2026-12-16 | Inkling 2 Mini / gfx1151 | NVFP4 lookup | Gate unroll 6 or 3 | Six-way 32.067/32.812 ms vs 27.245/28.283 before conversion. Three-way replay 8.54 vs four-way 8.38 ms. | pass | rejected (speed) | Production 47/575, 128 outputs, three warmed runs; seed 637 |
 | 2026-12-16 | Inkling 2 Mini / gfx1151 | NVFP4 | Scale conversion alone, gate unroll 3/4/6 | Four-way 27.029/28.104 ms vs 27.245/28.283; three-way 27.223/28.264. Six-way replay 13.53 vs 9.11 ms. | pass | rejected (speed) | Same protocol; seed 636 |

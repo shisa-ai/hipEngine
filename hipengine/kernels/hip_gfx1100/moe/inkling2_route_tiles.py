@@ -83,6 +83,16 @@ def launch_route_tiles(ids_ptr, routes, num_experts, width, scale_table_ptr, gat
         runtime.check(err)
 
 
+def launch_decode_routes(logits, bias, probs, scores, selected, norm, mix, ids, gt, gs, dt, ds, scale, *, stream=None):
+    library = build_inkling2_route_tiles(load=True)
+    args = (ctypes.c_void_p,) * 12 + (ctypes.c_float, ctypes.c_void_p)
+    fn = signed_kernel_fn(library, 'hipengine_inkling2_decode_routes', args, ctypes.c_int)
+    status = fn(logits, bias, probs, scores, selected, norm, mix, ids, gt, gs, dt, ds, scale,
+                capture_stream() if stream is None else stream)
+    if status != HIP_SUCCESS:
+        get_hip_runtime().check(status)
+
+
 def launch_route_ids_i32(ids_ptr, routes, scale_table_ptr, gathered_ptr, ids_out_ptr, *,
                          stream: int | None = None, library=None, runtime: HipRuntime | None = None):
     """Convert device i64 route ids to i32 and gather per-route scales."""

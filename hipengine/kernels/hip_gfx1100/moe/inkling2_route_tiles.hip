@@ -15,6 +15,49 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include <float.h>
+
+// Stable rank: one lane per expert, lower index wins equal corrected scores.
+__global__ void inkling2_decode_routes(const float* logits, const float* bias, float* probs, float* scores,
+    int64_t* selected, float* norm, float* mix, int* ids, const float* gt, float* gs,
+    const float* dt, float* ds, float scale) {
+  __shared__ float values[128], chosen[8];
+  const int i = threadIdx.x;
+  const float x = logits[i];
+  const float z = expf(x >= 0 ? -x : x);
+  const float p = (x >= 0 ? 1.0f : z) / (1.0f + z);
+  const float score = p + bias[i];
+  probs[i] = p;
+  scores[i] = values[i] = score;
+  __syncthreads();
+  int rank = 0;
+  #pragma unroll 4
+  for (int j = 0; j < 128; ++j)
+    rank += values[j] > score || (values[j] == score && j < i);
+  if (rank < 8) {
+    selected[rank] = ids[rank] = i;
+    chosen[rank] = p;
+    if (gt) gs[rank] = gt[i];
+    if (dt) ds[rank] = dt[i];
+  }
+  __syncthreads();
+  if (i < 8) {
+    float sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) sum += chosen[j];
+    const float a = chosen[i] / fmaxf(sum, FLT_MIN);
+    norm[i] = a;
+    mix[i] = a * scale;
+  }
+}
+
+extern "C" int hipengine_inkling2_decode_routes(const float* logits, const float* bias, float* probs,
+    float* scores, int64_t* selected, float* norm, float* mix, int* ids, const float* gt, float* gs,
+    const float* dt, float* ds, float scale, hipStream_t stream) {
+  inkling2_decode_routes<<<1, 128, 0, stream>>>(logits, bias, probs, scores, selected, norm, mix, ids,
+                                              gt, gs, dt, ds, scale);
+  return hipGetLastError();
+}
 
 namespace {
 

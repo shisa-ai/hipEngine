@@ -155,6 +155,32 @@ __global__ void inkling2_controller_gate(const float* x0, const float* x1, const
     const float* m = c == 0 ? m0 : c == 1 ? m1 : m2;
     const float* w = (c == 0 ? d0 : c == 1 ? d1 : d2) + size_t(r) * 2 * width;
     __shared__ float shared[2][kWaves];
+#if defined(__gfx1151__)
+    if (width == 9 * kThreads) {
+        float a[9], b[9], u[9], v[9];
+        float sx = 0, sm = 0;
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            int j = i * kThreads + threadIdx.x;
+            a[i] = x[j]; b[i] = m[j];
+            u[i] = w[j]; v[i] = w[width + j];
+            sx += a[i] * a[i]; sm += b[i] * b[i];
+        }
+        block_sums(sx, sm, shared);
+        // Don't overwrite norms while other waves still consume them.
+        __shared__ float dots[2][kWaves];
+        float rx = sqrtf(sx / width + eps), rm = sqrtf(sm / width + eps);
+        float dx = 0, dm = 0;
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            dx += u[i] * (a[i] / rx);
+            dm += v[i] * (b[i] / rm);
+        }
+        block_sums(dx, dm, dots);
+        if (!threadIdx.x) gate[size_t(c) * rank + r] = dx + dm;
+        return;
+    }
+#endif
     float sum_x = 0.0f, sum_m = 0.0f;
     for (int j = threadIdx.x; j < width; j += blockDim.x) {
         sum_x += x[j] * x[j];
