@@ -271,6 +271,7 @@ __device__ __forceinline__ void residual_update_rows(
     const float* values = stack + size_t(row) * width;
     const size_t stride = size_t(rows) * width;
     float parts[ROWS > 1 ? ROWS - 1 : 1];
+    float old[ROWS > 1 ? ROWS - 1 : 1][kPerThread];
     #pragma unroll
     for (int r = 0; r < ROWS - 1; ++r) parts[r] = 0.0f;
     float last = 0.0f;
@@ -280,7 +281,10 @@ __device__ __forceinline__ void residual_update_rows(
         if (j < width) {
             const float value = q[j];
             #pragma unroll
-            for (int r = 0; r < ROWS - 1; ++r) parts[r] += value * values[size_t(r) * stride + j];
+            for (int r = 0; r < ROWS - 1; ++r) {
+                old[r][m] = values[size_t(r) * stride + j];
+                parts[r] += value * old[r][m];
+            }
             last += value * __fmul_rn(kept[m], inverse);
         }
     }
@@ -333,7 +337,7 @@ __device__ __forceinline__ void residual_update_rows(
             float acc = 0.0f;
             #pragma unroll
             for (int r = 0; r < ROWS - 1; ++r) {
-                acc += __fmul_rn(total[r], values[size_t(r) * stride + j]);
+                acc += __fmul_rn(total[r], old[r][m]);
             }
             acc += __fmul_rn(total[ROWS - 1], __fmul_rn(kept[m], inverse));
             if (target) target[j] = acc;
