@@ -2013,14 +2013,28 @@ __device__ __forceinline__ void pack8_project(
     for (int g = 0; g < 4; ++g) raw += xchg[g * 8 + tid];
     const int ch = out_col + tid;
     float carry = raw, sum = 0;
-    #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-      if (j >= width) break;
-      const size_t k = size_t(ch) * width + j;
-      const float previous = history[k];
-      history[k] = carry;
-      sum += carry * taps[k];
-      carry = previous;
+    if (width == 4) {
+      const size_t k = size_t(ch) * 4;
+      const float h0 = history[k], h1 = history[k + 1], h2 = history[k + 2], h3 = history[k + 3];
+      const float t0 = taps[k], t1 = taps[k + 1], t2 = taps[k + 2], t3 = taps[k + 3];
+      history[k] = raw;
+      history[k + 1] = h0;
+      history[k + 2] = h1;
+      history[k + 3] = h2;
+      sum += raw * t0;
+      sum += h0 * t1;
+      sum += h1 * t2;
+      sum += h2 * t3;
+    } else {
+      #pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        if (j >= width) break;
+        const size_t k = size_t(ch) * width + j;
+        const float previous = history[k];
+        history[k] = carry;
+        sum += carry * taps[k];
+        carry = previous;
+      }
     }
     out[ch] = (raw + sum) * scale;
   } else if (tid == 0) {
