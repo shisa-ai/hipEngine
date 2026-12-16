@@ -135,7 +135,9 @@ class Inkling2DeviceAttention:
 
     def _reserve_value_partials(self):
         if not self.value_partials:
-            cells = max(heads * ((cap + _VALUE_CHUNK - 1) // _VALUE_CHUNK) * (dim + 2)
+            # Flash decode splits non-packed groups into 32-slot tiles; chunked values use 64.
+            chunk = min(_VALUE_CHUNK, 32)
+            cells = max(heads * ((cap + chunk - 1) // chunk) * (dim + 2)
                         for cap, heads, _, dim, _ in self.geometry)
             self.value_partials = self._allocate(4 * cells)
 
