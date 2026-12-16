@@ -31,6 +31,8 @@ __global__ void lag_partial(const float* q, const KV* k, const KV* v, const floa
     const int h = (HeadsFirst ? blockIdx.x : blockIdx.y) * HEADS;
     const int split = first + (HeadsFirst ? blockIdx.y : blockIdx.x);
     int t = threadIdx.x, lane = t % 16, kh = h / group, base = split * TILE;
+    const int live_count = *live;
+    const int row_position = *row;
     __shared__ float score[HEADS][TILE], weight[HEADS][TILE], reduce[HEADS][2];
     __shared__ int offset[TILE];
     float4 qa[HEADS], qb[HEADS];
@@ -50,8 +52,8 @@ __global__ void lag_partial(const float* q, const KV* k, const KV* v, const floa
         for (int a = 0; a < HEADS; ++a) s[a] = -INFINITY;
         int off = -1;
         // Reopening a slot after an evicted write can expose a stale ring generation.
-        if (slot < *live && !mask[slot] && pos[slot] <= *row && pos[slot] > *row - cap) {
-            int lag = *row - pos[slot];
+        if (slot < live_count && !mask[slot] && pos[slot] <= row_position && pos[slot] > row_position - cap) {
+            int lag = row_position - pos[slot];
             off = (slots[slot] * nk + kh) * 128;
             const KV* key = k + off + 4 * lane;
             const float4 ka = load_key(key), kb = load_key(key + 64);
@@ -111,7 +113,7 @@ __global__ void lag_partial(const float* q, const KV* k, const KV* v, const floa
         __shared__ float parts[HEADS][4][128];
         const int wave = t / 32, column = (t % 32) * 4;
         Pack acc[HEADS] = {};
-#pragma unroll 4
+#pragma unroll
         for (int i = wave; i < TILE; i += 4) {
             const int off = offset[i];
             if (off < 0) continue;
