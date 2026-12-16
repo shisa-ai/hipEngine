@@ -7,7 +7,7 @@ library is loaded only when ``get_hip_runtime()`` or ``HipRuntime.load()`` is ca
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from hipengine.core.runtime import MemcpyKind
@@ -103,6 +103,7 @@ class HipRuntime:
     """Loaded HIP runtime library with typed entry points."""
 
     library: ctypes.CDLL
+    _zero_free_devices: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
 
     @classmethod
     def load(cls, path: str = DEFAULT_HIP_LIBRARY) -> "HipRuntime":
@@ -210,11 +211,33 @@ class HipRuntime:
         )
 
     def mem_get_info(self) -> tuple[int, int]:
-        """Return ``(free_bytes, total_bytes)`` from ``hipMemGetInfo``."""
+        """Return the HIP budget, checking local VRAM on a zero-free report."""
 
         free_bytes = ctypes.c_size_t()
         total_bytes = ctypes.c_size_t()
         self.check(self.library.hipMemGetInfo(ctypes.byref(free_bytes), ctypes.byref(total_bytes)))
+        # KFD can report zero even while hipMalloc succeeds on a discrete GPU.
+        # Require the same physical device and capacity: an APU's VRAM aperture
+        # is not its HIP memory budget. After a confirmed zero, HIP can report
+        # only the allocator's cached blocks (2 MiB after a small inference).
+        # Remember the affected device, not the available byte count.
+        if total_bytes.value and (not free_bytes.value or self._zero_free_devices):
+            from hipengine.util.amdgpu_vram import list_amdgpu_cards
+
+            try:
+                pci = self.device_pci_bus_id().lower()
+                if free_bytes.value and pci not in self._zero_free_devices:
+                    return free_bytes.value, total_bytes.value
+                for card in list_amdgpu_cards():
+                    if pci and card.pci_id.lower() == pci and card.vram_total_bytes == total_bytes.value:
+                        used = int(card.vram_used_path.read_text())
+                        if 0 <= used <= total_bytes.value:
+                            if used < total_bytes.value:
+                                self._zero_free_devices.add(pci)
+                            return total_bytes.value - used, total_bytes.value
+                        break
+            except (OSError, RuntimeError, ValueError):
+                pass  # With no independent accounting, preserve the HIP result.
         return int(free_bytes.value), int(total_bytes.value)
 
     def stream_priority_range(self) -> tuple[int, int]:
