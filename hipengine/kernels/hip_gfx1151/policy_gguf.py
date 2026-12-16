@@ -29,6 +29,12 @@ from hipengine.kernels.policy import (
 # BF16 ULP. The complete p512 A/B also exercised the attention pack8 shapes.
 # Fail closed beyond that measured row/shape matrix until it is expanded.
 GGUF_Q4_PACK8_WMMA_BULK_PREFILL = True
+# Reuse decoded weights on short dense chunks without changing FP32 reduction order.
+GGUF_PACK8_EXACT_PREFILL_MIN_ROWS_BY_SHAPE = {
+    (2048, 4096): 128,
+    (4096, 2048): 128,
+    (2048, 8192): 128,
+}
 # Q4T16 gate/up rows33-48: exact 18-prompt gate and +9.2-9.6% complete
 # prefill throughput on the gfx1151 Qwen3.8 Q4_K_M artifact.
 GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS = 48
@@ -1518,6 +1524,7 @@ __all__ = [
     "GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL",
     "GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL_POLICIES",
     "GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL_SHAPES",
+    "GGUF_PACK8_EXACT_PREFILL_MIN_ROWS_BY_SHAPE",
     "GGUF_Q4_PACK8_WMMA_BULK_PREFILL",
     "GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES",
     "GGUF_Q4_T16_DENSE_LOWM_MAX_ROWS",
