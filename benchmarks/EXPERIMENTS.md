@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / W7900 | Decode | Selected Q5_K/Q8_0 expert projections share superblock scales and reductions across eight outputs | 47/575 prompts, 128 outputs, 3 warmed runs: 31.782 → 29.702 and 32.445 → 30.728 ms/token (−6.55%/−5.29%); trace 8 pack8 launches 1.227 ms vs 3.419 ms raw | pass (bitwise selected raw, identical output hashes) | kept | `scripts/inkling2_decode_bench.py` vs `30a296427`, `tests/test_gpu_inkling2_selected_pack8.py` |
 | 2026-12-15 | Inkling 2 Mini UD-Q4_K_M / W7900 | Decode | Pack immutable prompt tiles after prefill, FP32 tail | 32K 43.91 → 46.56 tok/s, 16K 47.80 → 49.19, all 24 pairs matched IDs | pass (float64, quality, retrieval) | kept | [Protocol](../worklog/entries/20261214T215520.077372Z-lhl-inkling2-mini-bc657b.md) |
 | 2026-12-15 | Inkling 2 Mini UD-Q4_K_M / W7900 | Decode | Deferred FP16 including subsequent writes | 32K 43.99 → 47.00 tok/s, 16K 47.98 → 49.46 | pass (rounded operator) | superseded by immutable prefix to preserve FP32 writes | Local `late_pair.py MODEL 32768 16384`, four pairs |
 | 2026-12-15 | Inkling 2 Mini UD-Q4_K_M / W7900 | Decode | Eight-stripe long-bank merge | Merge 0.589 → 0.418 ms, paired +0.54%, standalone 44.261 → 44.245 tok/s at 32K | pass (float64, replay) | rejected (speed) | `e53bd7e82` control, `scripts/inkling2_decode_bench.py`, 128 outputs |

@@ -124,6 +124,24 @@ def _make_selected_raw_f32(quant):
     return launch
 
 
+def _make_selected_pack8_raw_f32(quant):
+    def launch(x, weight, output, ids, scales, rows, experts, in_features, out_features, *,
+               threads=128, stream=0, library=None, runtime=None):
+        _validate(quant, rows, in_features, out_features, threads, require_pack8=True)
+        if threads != 128:
+            raise ValueError("GGUF K selected pack8 raw F32 requires 128 threads")
+        if not ids or not 1 <= rows <= 2**31 - 1 or not 1 <= experts <= 2**31 - 1:
+            raise ValueError("invalid GGUF K selected pack8 route geometry")
+        library = library or build_gguf_k_gemv(load=True)
+        runtime = runtime or get_hip_runtime()
+        symbol = f"hipengine_{quant}_selected_pack8_raw_f32_f32_out"
+        fn = _cached_fn(library, symbol, [_VOID] * 5 + [_I64, ctypes.c_int, _I64, _I64, _I64, _VOID])
+        launch_census.record_launch(quant, symbol, rows, in_features, out_features)
+        _check_launch(runtime, fn(x, weight, output, ids, scales, rows, experts,
+                                  in_features, out_features, threads, _ambient(stream)))
+    return launch
+
+
 def _make_selected_tile4_raw_f32(quant, *, shared_input=False):
     layout = "shared_input_" if shared_input else ""
     symbol = f"hipengine_{quant}_selected_tile4_{layout}raw_f32_f32_out"
@@ -1164,6 +1182,8 @@ def register_gguf_k_gemv_kernels(*, replace: bool = True) -> None:
     for quant in ("gguf_q8_0", "gguf_q5_k"):
         register(KernelKey("hip_gfx1100", "moe_linear", quant, "selected_f32_f32_out"),
                  _make_selected_raw_f32(quant), replace=replace)
+        register(KernelKey("hip_gfx1100", "moe_linear", quant, "selected_pack8_f32_f32_out"),
+                 _make_selected_pack8_raw_f32(quant), replace=replace)
         register(KernelKey("hip_gfx1100", "moe_linear", quant, "selected_tile4_f32_f32_out"),
                  _make_selected_tile4_raw_f32(quant), replace=replace)
         register(KernelKey("hip_gfx1100", "moe_linear", quant, "selected_tile4_shared_input_f32_f32_out"),

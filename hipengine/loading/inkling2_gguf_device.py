@@ -76,6 +76,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                     variant="gemv_f32_f32_out") for q in (Q.NVFP4, Q.Q8_0, Q.Q5_K)}
         self._bound_launches = {}
         self._selected_launches = {}
+        self._selected_pack8_launches = {}
         self._tiled_launches = {}
         self._shared_tiled_launches = {}
         self._q8_dot = (resolve(backend=backend, layer="moe_linear", quant="gguf_nvfp4",
@@ -157,6 +158,11 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             if is_registered(key):
                 launch = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
                 self._selected_launches[quant] = self._bind_packed(quant, launch)
+        for quant in (Q.Q5_K, Q.Q8_0):
+            key = KernelKey(backend, "moe_linear", f"gguf_{quant.name.lower()}", "selected_pack8_f32_f32_out")
+            if is_registered(key):
+                launch = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+                self._selected_pack8_launches[quant] = self._bind_packed(quant, launch)
         # Routes that share one input row read it through the shared-input projection, so a decode
         # row is not copied once per route. Banks without it replicate the row in one launch.
         self._shared_selected_launches = {}
@@ -1077,6 +1083,15 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                     "down_scales": state["down_scales"] if down_table else 0,
                     "top_k": top_k, "experts": experts, "routes": routes}
 
+    def _selected_route_launch(self, quant, out_features, in_features):
+        """Prefer the bit-identical pack8 selected kernel when its shape is admissible."""
+        pack8 = self._selected_pack8_launches.get(quant)
+        if pack8 is not None and out_features % 8 == 0:
+            block = 256 if quant == Q.Q5_K else 32
+            if in_features % block == 0:
+                return pack8
+        return self._selected_launches[quant]
+
     def project_experts_device_routes(self, visit, *, hidden_ptr, route, out_ptr=None,
                                       transform_output=None):
         """Run the selected-expert chain from device-resident route pointers."""
@@ -1139,8 +1154,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                     self.copy_device(dst + i * row_bytes, src, row_bytes)
                             else:
                                 self._replicate(src, dst, gn, k)
-                        self._selected_launches[gate_q](hidden_rep, gate_weight.ptr, interim, ids_ptr, gate_scales,
-                                                       routes, experts, gn, gm)
+                        self._selected_route_launch(gate_q, gm, gn)(
+                            hidden_rep, gate_weight.ptr, interim, ids_ptr, gate_scales, routes, experts, gn, gm)
                     self._activation(interim, active, routes, dn, mapping.gate_cap, mapping.up_cap)
                 down_scales = int(route["down_scales"] or 0)
                 down_mix = (self._down_mix_launches.get(down_q)
@@ -1151,8 +1166,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                     self._tiled_launches[down_q](active, down_weight.ptr, interim, records, down_scales,
                                                  routes, routes, experts, dn, dm)
                 else:
-                    self._selected_launches[down_q](active, down_weight.ptr, interim, ids_ptr, down_scales,
-                                                    routes, experts, dn, dm)
+                    self._selected_route_launch(down_q, dm, dn)(
+                        active, down_weight.ptr, interim, ids_ptr, down_scales, routes, experts, dn, dm)
             else:
                 raise ValueError(f"device route projection does not support {gate_q.name} gate/up and "
                                  f"{down_q.name} down expert banks")

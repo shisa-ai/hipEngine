@@ -4119,6 +4119,125 @@ __global__ void gguf_k_selected_pack8_prefill_out_kernel(
   }
 }
 
+// Selected pack8 F32 projection for raw Q5_K/Q8_0 expert banks. Each block
+// owns eight adjacent output columns for one route and keeps the selected raw
+// kernel's per-thread K order and wave/cross-wave reduction. The Q5_K path
+// hoists each superblock's d/scale and dmin/min products once per eight
+// outputs; both paths are bit-identical to gguf_k_prefill_out_kernel<..., true>.
+template <int qtype>
+__launch_bounds__(128, 4)
+__global__ void gguf_k_selected_pack8_raw_f32_kernel(
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ qweight,
+    float* __restrict__ out,
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ scales,
+    int rows,
+    int experts,
+    int in_features,
+    int out_features) {
+  static_assert(qtype == 5 || qtype == 8, "selected pack8 raw F32 supports Q5_K/Q8_0");
+  const int out_pack = blockIdx.x;
+  const int row = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int out_col = out_pack << 3;
+  if (row >= rows || out_col >= out_features) return;
+  const int expert = ids[row];
+  if (expert < 0 || expert >= experts) {
+    if (tid == 0) {
+      const int64_t out_base = static_cast<int64_t>(row) * out_features + out_col;
+      #pragma unroll
+      for (int c = 0; c < 8; ++c) out[out_base + c] = 0.0f;
+    }
+    return;
+  }
+  const int row_bytes = gguf_k_row_bytes(qtype, in_features);
+  const int64_t expert_bytes = static_cast<int64_t>(out_features) * row_bytes;
+  const uint8_t* __restrict__ expert_base = qweight + static_cast<int64_t>(expert) * expert_bytes;
+  const float* __restrict__ x_row = x + static_cast<int64_t>(row) * in_features;
+  const uint8_t* __restrict__ weight_rows[8];
+  #pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    weight_rows[c] = expert_base + static_cast<int64_t>(out_col + c) * row_bytes;
+  }
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+  if constexpr (qtype == 5) {
+    const int blocks_per_row = in_features / QK_K;
+    __shared__ float block_scales[8 * 8];
+    __shared__ float block_mins[8 * 8];
+    for (int block_idx = 0; block_idx < blocks_per_row; ++block_idx) {
+      if (tid < 64) {
+        const int ch = tid >> 3;
+        const int sb = tid & 7;
+        const uint8_t* __restrict__ block =
+            weight_rows[ch] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+        const uint8_t* __restrict__ block_meta = block + 4;
+        block_scales[tid] = fp16_bytes_to_float(block) * static_cast<float>(q4_k_scale(block_meta, sb));
+        block_mins[tid] = fp16_bytes_to_float(block + 2) * static_cast<float>(q4_k_min(block_meta, sb));
+      }
+      __syncthreads();
+      const int k_base = block_idx * QK_K;
+      const uint8_t* __restrict__ b0 = weight_rows[0] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      const uint8_t* __restrict__ b1 = weight_rows[1] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      const uint8_t* __restrict__ b2 = weight_rows[2] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      const uint8_t* __restrict__ b3 = weight_rows[3] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      const uint8_t* __restrict__ b4 = weight_rows[4] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      const uint8_t* __restrict__ b5 = weight_rows[5] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      const uint8_t* __restrict__ b6 = weight_rows[6] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      const uint8_t* __restrict__ b7 = weight_rows[7] + static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+      for (int k = tid; k < QK_K; k += blockDim.x) {
+        const int subblock = k >> 5;
+        const int lane = k & 31;
+        const float xv = x_row[k_base + k];
+        acc0 += xv * (block_scales[0 * 8 + subblock] * static_cast<float>(q5_k_quant(b0, subblock, lane)) - block_mins[0 * 8 + subblock]);
+        acc1 += xv * (block_scales[1 * 8 + subblock] * static_cast<float>(q5_k_quant(b1, subblock, lane)) - block_mins[1 * 8 + subblock]);
+        acc2 += xv * (block_scales[2 * 8 + subblock] * static_cast<float>(q5_k_quant(b2, subblock, lane)) - block_mins[2 * 8 + subblock]);
+        acc3 += xv * (block_scales[3 * 8 + subblock] * static_cast<float>(q5_k_quant(b3, subblock, lane)) - block_mins[3 * 8 + subblock]);
+        acc4 += xv * (block_scales[4 * 8 + subblock] * static_cast<float>(q5_k_quant(b4, subblock, lane)) - block_mins[4 * 8 + subblock]);
+        acc5 += xv * (block_scales[5 * 8 + subblock] * static_cast<float>(q5_k_quant(b5, subblock, lane)) - block_mins[5 * 8 + subblock]);
+        acc6 += xv * (block_scales[6 * 8 + subblock] * static_cast<float>(q5_k_quant(b6, subblock, lane)) - block_mins[6 * 8 + subblock]);
+        acc7 += xv * (block_scales[7 * 8 + subblock] * static_cast<float>(q5_k_quant(b7, subblock, lane)) - block_mins[7 * 8 + subblock]);
+      }
+      __syncthreads();
+    }
+  } else {
+    const uint8_t* __restrict__ w0 = weight_rows[0];
+    const uint8_t* __restrict__ w1 = weight_rows[1];
+    const uint8_t* __restrict__ w2 = weight_rows[2];
+    const uint8_t* __restrict__ w3 = weight_rows[3];
+    const uint8_t* __restrict__ w4 = weight_rows[4];
+    const uint8_t* __restrict__ w5 = weight_rows[5];
+    const uint8_t* __restrict__ w6 = weight_rows[6];
+    const uint8_t* __restrict__ w7 = weight_rows[7];
+    for (int k = tid; k < in_features; k += blockDim.x) {
+      const float xv = x_row[k];
+      acc0 += xv * q8_0_weight(w0, k);
+      acc1 += xv * q8_0_weight(w1, k);
+      acc2 += xv * q8_0_weight(w2, k);
+      acc3 += xv * q8_0_weight(w3, k);
+      acc4 += xv * q8_0_weight(w4, k);
+      acc5 += xv * q8_0_weight(w5, k);
+      acc6 += xv * q8_0_weight(w6, k);
+      acc7 += xv * q8_0_weight(w7, k);
+    }
+  }
+  GGUF_K_PACK8_REDUCE(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
+                      r0, r1, r2, r3, r4, r5, r6, r7);
+  if (tid == 0) {
+    const float scale = scales ? scales[row] : 1.0f;
+    const int64_t out_base = static_cast<int64_t>(row) * out_features + out_col;
+    out[out_base + 0] = r0 * scale;
+    out[out_base + 1] = r1 * scale;
+    out[out_base + 2] = r2 * scale;
+    out[out_base + 3] = r3 * scale;
+    out[out_base + 4] = r4 * scale;
+    out[out_base + 5] = r5 * scale;
+    out[out_base + 6] = r6 * scale;
+    out[out_base + 7] = r7 * scale;
+  }
+}
+
 // Head projections visit every head once per token, in token-major order.
 // Reuse the decoded weights for adjacent tokens while retaining the pack8 sum order.
 __launch_bounds__(128, 2)
@@ -5185,6 +5304,34 @@ int launch_gguf_k_selected_pack8_gemv_out(
   return static_cast<int>(hipGetLastError());
 }
 
+template <int qtype>
+int launch_gguf_k_selected_pack8_raw_f32(
+    const float* x,
+    const uint8_t* qweight,
+    float* out,
+    const int32_t* ids,
+    const float* scales,
+    int64_t rows,
+    int64_t experts,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  const bool valid_shape = (qtype == 8) ? ((in_features % Q8_0_BLOCK) == 0)
+                                       : ((in_features % QK_K) == 0);
+  if (x == nullptr || qweight == nullptr || out == nullptr || ids == nullptr ||
+      rows <= 0 || rows > INT32_MAX || experts <= 0 || experts > INT32_MAX ||
+      in_features <= 0 || out_features <= 0 || (out_features % 8) != 0 || !valid_shape ||
+      threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 grid(static_cast<unsigned int>(out_features >> 3), static_cast<unsigned int>(rows));
+  gguf_k_selected_pack8_raw_f32_kernel<qtype><<<grid, dim3(128), 0, stream>>>(
+      x, qweight, out, ids, scales, static_cast<int>(rows), static_cast<int>(experts),
+      static_cast<int>(in_features), static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
 template <typename out_t, int qtype>
 int launch_gguf_k_selected_pack8_q8_1_dp4a_gemv_out(
     const gguf_q8_1_block* xq,
@@ -5783,6 +5930,12 @@ extern "C" int hipengine_##NAME##_selected_raw_f32_f32_out( \
     int64_t rows, int experts, int64_t inputs, int64_t outputs, int64_t threads, hipStream_t stream) { \
   return launch_gguf_k_gemv_out<float, float, QTYPE, true>( \
       x, weights, out, rows, inputs, outputs, threads, stream, ids, scales, experts); \
+} \
+extern "C" int hipengine_##NAME##_selected_pack8_raw_f32_f32_out( \
+    const float* x, const uint8_t* weights, float* out, const int32_t* ids, const float* scales, \
+    int64_t rows, int experts, int64_t inputs, int64_t outputs, int64_t threads, hipStream_t stream) { \
+  return launch_gguf_k_selected_pack8_raw_f32<QTYPE>( \
+      x, weights, out, ids, scales, rows, experts, inputs, outputs, threads, stream); \
 } \
 extern "C" int hipengine_##NAME##_selected_tile4_raw_f32_f32_out( \
     const float* x, const uint8_t* weights, float* out, const int32_t* tiles, const float* scales, \
