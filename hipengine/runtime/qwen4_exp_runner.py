@@ -7975,29 +7975,38 @@ def run_qwen4_exp_moe(
             )
         tile_capacity = scratch.group_tile_expert.nbytes // DType.INT64.itemsize
         wmma_total_rows = 0
-        if not exact_grouped_down and not exact_grouped_q4_gate:
+        # Routed F16 builds its own device-counted maps for both projections.
+        # Reading the unused WMMA count here also prevents stream capture.
+        if not routed_f16 and not exact_grouped_down and not exact_grouped_q4_gate:
+            # The exact Q5_K owner skips the map's -1 padding, like Q8 down.
+            static_tiles = _qwen4_exp_q8_static_tile_count(compact, experts) if q5_k_iu8_exact else 0
+            if static_tiles > tile_capacity:
+                raise RuntimeError("Qwen4Exp grouped MoE tile capacity is invalid")
             qwen35_moe_wmma_tile_map(
                 scratch.group_expert_start.ptr,
                 scratch.group_wmma_expert_start.ptr,
                 scratch.group_tile_expert.ptr,
                 scratch.group_wmma_total.ptr,
                 experts,
-                tile_capacity=tile_capacity,
+                tile_capacity=static_tiles or tile_capacity,
                 stream=stream,
                 runtime=active_runtime,
             )
-            wmma_total_host = np.empty(1, dtype=np.int64)
-            if stream:
-                active_runtime.stream_synchronize(stream)
-            copy_device_to_host(
-                host_array_ptr(wmma_total_host),
-                scratch.group_wmma_total,
-                DType.INT64.itemsize,
-                runtime=active_runtime,
-            )
-            wmma_total_rows = int(wmma_total_host[0])
-            if wmma_total_rows <= 0 or wmma_total_rows > tile_capacity * 16:
-                raise RuntimeError("Qwen4Exp grouped MoE tile row count is invalid")
+            if static_tiles:
+                wmma_total_rows = static_tiles * 16
+            else:
+                wmma_total_host = np.empty(1, dtype=np.int64)
+                if stream:
+                    active_runtime.stream_synchronize(stream)
+                copy_device_to_host(
+                    host_array_ptr(wmma_total_host),
+                    scratch.group_wmma_total,
+                    DType.INT64.itemsize,
+                    runtime=active_runtime,
+                )
+                wmma_total_rows = int(wmma_total_host[0])
+                if wmma_total_rows <= 0 or wmma_total_rows > tile_capacity * 16:
+                    raise RuntimeError("Qwen4Exp grouped MoE tile row count is invalid")
         if routed_f16:
             gate_quant = weights["expert_gate"].spec.quant_key
             gate_up_tile_rows = _routed_f16_gate_up_tile_rows(compact, experts)
