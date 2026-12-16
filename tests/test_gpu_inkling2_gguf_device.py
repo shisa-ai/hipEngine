@@ -314,3 +314,51 @@ def test_selected_tiles_match_individual_routes_at_pair_boundary(quant, outputs)
                routes_per_input=2, runtime=runtime, library=library)
         runtime.memcpy(scores.ctypes.data, out, scores.nbytes, Copy.DEVICE_TO_HOST)
         np.testing.assert_array_equal(scores.view(np.uint32), expected)
+
+
+@pytest.mark.parametrize('inputs,threads', [(256, 128), (768, 128), (2304, 128), (512, 64), (1024, 256)])
+def test_selected_q5_raw_routes_against_dense(inputs, threads):
+    from hipengine.core.hip import HipMemcpyKind as Copy
+    from hipengine.kernels.backends import hip_target_arch_for_backend
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import _make_selected_raw_f32, build_gguf_k_gemv
+    from hipengine.quant.gguf import dequantize_gguf_data
+
+    try:
+        ctypes.CDLL('libamdhip64.so')
+    except OSError as exc:
+        pytest.skip(f'HIP unavailable: {exc}')
+    backend = resolve_backend('auto', execution_device=True)
+    if backend not in ('hip_gfx1100', 'hip_gfx1151'):
+        pytest.skip('requires gfx1100 or gfx1151')
+    rt = get_hip_runtime()
+    lib = build_gguf_k_gemv(target_arch=hip_target_arch_for_backend(backend))
+    launch = _make_selected_raw_f32('gguf_q5_k')
+    rng = np.random.default_rng(613)
+    experts, outputs = 3, 37
+    ids = np.array([2, -1, 0, 2, 3, 1, 1], np.int32)
+    x = rng.standard_normal((len(ids), inputs), dtype=np.float32)
+    w = rng.integers(0, 256, (experts, outputs, inputs // 256, 176), dtype=np.uint8)
+    w[..., :4] = np.array([0.002, 0.001], '<f2').view(np.uint8)
+    dense = dequantize_gguf_data(w.reshape(experts, outputs, -1), Q.Q5_K).astype(np.float64)
+    actual = np.full((len(ids), outputs), np.nan, np.float32)
+    with ExitStack() as owned:
+        def upload(a):
+            ptr = rt.malloc(a.nbytes)
+            owned.callback(rt.free, ptr)
+            rt.memcpy(ptr, a.ctypes.data, a.nbytes, Copy.HOST_TO_DEVICE)
+            return ptr
+
+        xp, wp, ip, out = map(upload, (x, w, ids, actual))
+        for scales in (None, rng.uniform(-1, 1, len(ids)).astype(np.float32)):
+            sp = upload(scales) if scales is not None else 0
+            launch(xp, wp, out, ip, sp, len(ids), experts, inputs, outputs, threads=threads, runtime=rt, library=lib)
+            rt.memcpy(actual.ctypes.data, out, actual.nbytes, Copy.DEVICE_TO_HOST)
+            ref = np.zeros(actual.shape, np.float64)
+            for row, expert in enumerate(ids):
+                if 0 <= expert < experts:
+                    ref[row] = dense[expert] @ x[row]
+                else:
+                    np.testing.assert_array_equal(actual[row], 0)
+            if scales is not None:
+                ref *= scales[:, None]
+            assert np.linalg.norm(actual - ref) / np.linalg.norm(ref) < 1e-6

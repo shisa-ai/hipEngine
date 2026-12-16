@@ -466,25 +466,36 @@ __global__ void gguf_k_prefill_out_kernel(
 #if defined(__gfx1151__)
   if constexpr (selected && qtype == 5) {
     if (blockDim.x == 128) {
-      // Pair groups 128 elements apart so each lane keeps its original dot order.
-      const int group = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+      // The portable grid has one block per output. Only its first quarter
+      // is needed here; invalid routes above still zero one column per block.
+      const int64_t col = 4LL * out_col + (threadIdx.x >> 5);
+      if (col >= out_features) return;
       const int lane = threadIdx.x & 31;
-      #pragma unroll 3
+      const auto* packed = qweight + (weight_index - out_col + col) * row_bytes;
+      // Reproduce the four original wave sums in order, without shared memory.
+      float partial[4] = {};
+      #pragma unroll 2
       for (int b = 0; b < in_features / QK_K; ++b) {
-        const auto* block = weight_row + b * Q5_K_BLOCK_BYTES;
+        const auto* block = packed + b * Q5_K_BLOCK_BYTES;
         const float d = fp16_bytes_to_float(block);
         const float dm = fp16_bytes_to_float(block + 2);
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-          const int g = group + 4 * i;
+        for (int g = 0; g < 8; ++g) {
           const float scale = d * q4_k_scale(block + 4, g);
           const float bias = dm * q4_k_min(block + 4, g);
           const float w = scale * q5_k_quant(block, g, lane) - bias;
-          acc += x_row[b * QK_K + g * 32 + lane] * w;
+          partial[g & 3] += x_row[b * QK_K + g * 32 + lane] * w;
         }
       }
-      const float total = reduce_block_sum(acc);
-      if (threadIdx.x == 0) store_output<out_t>(out, output_index, scales ? total * scales[row] : total);
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) partial[i] += __shfl_down(partial[i], offset);
+      }
+      if (lane == 0) {
+        float total = 0;
+        for (float value : partial) total += value;
+        store_output<out_t>(out, output_index - out_col + col, scales ? total * scales[row] : total);
+      }
       return;
     }
   }

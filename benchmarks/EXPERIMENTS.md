@@ -12,6 +12,9 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | One wave per selected Q5_K output | 47: 28.84 → 27.96 ms/token; 575: 29.84 → 28.95 | pass | kept | [Protocol](../worklog/entries/20261216T021334.789222Z-experiment-inkling-q5-wave-02d7a1.md) |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Share NVFP4 inputs across paired down-mix columns | 47: −1.16% time, 575: −1.11%, below 2% target | pass | rejected (speed) | e73be4b8 |
+| 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Byte permute for NVFP4 down mix | 47: +0.22% time, 575: −0.24% | pass | rejected (speed) | e73be4b8 |
 | 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Pair selected Q5_K groups per lane | 47: 29.81 → 28.84 ms/token; 575: 30.81 → 29.84 | pass | kept | [Protocol](../worklog/entries/20261216T002246.060258Z-experiment-inkling-q5-pair-0443b4.md) |
 | 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Decode | Byte permute and unroll NVFP4 gate/up | 47: 31.82 → 29.81 ms/token; 575: 32.82 → 30.81 | pass | kept | [Protocol](../worklog/entries/20261215T233941.532714Z-experiment-inkling-nvfp4-permute-6bd8a1.md) |
 | 2026-12-15 | Inkling 2 Mini UD-Q4_K_M / W7900 | Decode | Pack immutable prompt tiles after prefill, FP32 tail | 32K 43.91 → 46.56 tok/s, 16K 47.80 → 49.19, all 24 pairs matched IDs | pass (float64, quality, retrieval) | kept | [Protocol](../worklog/entries/20261214T215520.077372Z-lhl-inkling2-mini-bc657b.md) |
