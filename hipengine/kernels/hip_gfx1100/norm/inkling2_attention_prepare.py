@@ -87,7 +87,7 @@ def _decode_symbol(target_arch):
     launch = _library(target_arch).hipengine_inkling2_attention_prepare_decode_kv
     p, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     launch.argtypes = ([p] * 3 + [i, f, f, ctypes.c_double, i] + [p] * 4 + [i, f] + [p] * 3
-                       + [f, i, i, i] + [p] * 6 + [i, f] + [p] * 5 + [i, p])
+                       + [f, i, i, i] + [p] * 6 + [i, f] + [p] * 5 + [i] + [p] * 3 + [i, i] + [p])
     launch.restype = ctypes.c_int
     return launch
 
@@ -95,17 +95,23 @@ def _decode_symbol(target_arch):
 def launch_prepare_decode_kv(keys, values, spans, *, query, query_out, query_scale, heads, threshold,
                              alpha, floor, first, key, value, kv_heads, eps, relative, relative_out,
                              relative_scale, relative_threshold, relative_width, dim, logscale, histories,
-                             fixed, deltas, taps, scale, stream=None, target_arch=None):
-    """Prepare one committed row and write K/V through its live span before decode scoring."""
+                             fixed, deltas, taps, scale, sink=None, stream=None, target_arch=None):
+    """Prepare one committed row and write K/V through its live span before decode scoring.
+
+    When the idle key/value head groups exist, `sink` carries (x, weight, out, m, k) for the
+    small_rows sink projection so those blocks compute it alongside the preparation work.
+    """
     from hipengine.kernels.hip_gfx1100.attention.inkling2_target_attention import _span_pointers
 
     kh, vh = histories
     kt, vt = fixed
     kd, vd = deltas
+    sink_x, sink_w, sink_out, sink_m, sink_k = (0, 0, 0, 0, 0) if sink is None else sink
     status = _decode_symbol(target_arch)(
         query, query_out, query_scale, heads, threshold, alpha, floor, first, key, keys, value, values,
         kv_heads, eps, relative, relative_out, relative_scale, relative_threshold, relative_width, dim,
         int(logscale), kh, vh, kt, vt, kd, vd, taps, scale, *_span_pointers(spans), spans.max_live_count,
+        sink_x, sink_w, sink_out, sink_m, sink_k,
         capture_stream() if stream is None else stream)
     if status != HIP_SUCCESS:
         raise HipError(status, 'Inkling 2 decode preparation and KV update failed')

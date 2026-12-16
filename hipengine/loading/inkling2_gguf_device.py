@@ -612,7 +612,22 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
         elif len(grouped) == 4:
             self._q8_group(grouped, plan.hidden)
             done = {dst for _, _, dst, _ in grouped}
+        sink_fusion = None
+        if (plan.decode_inputs is not None and self._prepare_decode_kv is not None and rows == 1
+                and self._small_rows is not None and self._narrow_f32 is not None):
+            sink_src, sink_matrix, sink_dst, sink_consume = projections[prep.sink]
+            sink_weight, (sink_m, sink_n), sink_packed = sink_matrix
+            waves = 4
+            groups = (prep.nh + waves - 1) // waves
+            k_groups = (prep.nkv + waves - 1) // waves
+            if (not sink_packed and sink_consume is None and sink_m in _NARROW_F32_MIN_ROWS
+                    and rows < _NARROW_F32_MIN_ROWS[sink_m] and sink_m == 24
+                    and (groups - k_groups) + (groups - k_groups) == 8):
+                sink_fusion = (sink_src, sink_weight.ptr, sink_dst, sink_m, sink_n)
+        sink_dst = None if sink_fusion is None else sink_fusion[2]
         for src, matrix, dst, consume in projections:
+            if dst == sink_dst:
+                continue
             if dst not in done:
                 self._launch_projection(src, dst, rows, 2, matrix, None)
             if consume is not None and plan.decode_inputs is None:
@@ -634,7 +649,7 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                  value=projected[prep.value], kv_heads=prep.nkv, eps=prep.eps,
                                  relative=projected[prep.relative], relative_out=rel, relative_scale=prep.rel_scale,
                                  relative_threshold=prep.rel_threshold, relative_width=prep.rel_width,
-                                 dim=prep.dim, deltas=deltas, **scaled, **plan.decode_inputs)
+                                 dim=prep.dim, deltas=deltas, sink=sink_fusion, **scaled, **plan.decode_inputs)
         elif self._prepare_group is not None:
             # One launch for the four steps; each part is the separate kernel's arithmetic.
             self._prepare_group(projected[prep.query], query, prep.clip, prep.nh, prep.threshold,
