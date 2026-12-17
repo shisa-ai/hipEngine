@@ -596,6 +596,124 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         generator.close()
 
 
+def test_generator_greedy_uses_device_resident_path(tmp_path: Path, monkeypatch):
+    from hipengine.generation import nemochonk as nemochonk_module
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        request = GenerationRequest(
+            prompts=[(5, 6, 7, 8)],
+            max_tokens=8,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        expected = generator.generate_detailed(request)[0]
+        stop_request = GenerationRequest(
+            prompts=[(5, 6, 7, 8)],
+            max_tokens=8,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+            stop_token_ids=(expected.generated_token_ids[2],),
+        )
+        stop_expected = generator.generate_detailed(stop_request)[0]
+        runner = generator._ensure_runner()
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("greedy AR path should stay on the device")
+
+        monkeypatch.setattr(runner, "forward", forbidden)
+        monkeypatch.setattr(nemochonk_module, "select_token", forbidden)
+        actual = generator.generate_detailed(request)[0]
+        assert actual.generated_token_ids == expected.generated_token_ids
+        assert actual.text == expected.text
+        assert actual.finish_details == expected.finish_details
+        stopped = generator.generate_detailed(stop_request)[0]
+        assert stopped.generated_token_ids == stop_expected.generated_token_ids
+        assert stopped.finish_details == stop_expected.finish_details
+        assert stopped.finish_details.reason == "stop"
+        assert stopped.finish_details.eos_token_id == expected.generated_token_ids[2]
+    finally:
+        generator.close()
+
+
+@pytest.mark.parametrize("rows", [5, 8, 9, 12, 15, 16, 17, 24])
+def test_device_small_row_batches_match_reference(tmp_path: Path, rows: int):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E")
+    try:
+        ref = NemochonkReference(spec, host, capacity=128)
+        tokens = list(range(10, 10 + rows))
+        runner.reset()
+        device_logits = runner.forward(tokens, all_logits=True)
+        reference_logits = ref.forward(tokens)
+        np.testing.assert_allclose(device_logits, reference_logits, atol=2e-5, rtol=2e-5)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_small_row_rowtile_matches_chunked_bitwise():
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.runtime.nemochonk_device import (
+        _gemm_bf16_rowtile4,
+        _gemm_bf16_rowtile_small,
+    )
+
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(7)
+    for in_features, out_features, rows in (
+        (3074, 300, 17),
+        (3072, 768, 8),
+        (768, 3072, 24),
+        (1536, 3072, 9),
+    ):
+        x = rng.standard_normal(rows * in_features).astype(np.float32)
+        w = rng.standard_normal(in_features * out_features).astype(np.float32)
+        xb = (x.view(np.uint32) >> 16).astype(np.uint16)
+        wb = (w.view(np.uint32) >> 16).astype(np.uint16)
+        x_ptr = runtime.malloc(xb.nbytes)
+        w_ptr = runtime.malloc(wb.nbytes)
+        chunked = runtime.malloc(rows * out_features * 2)
+        small = runtime.malloc(rows * out_features * 2)
+        try:
+            runtime.memcpy(x_ptr, xb.ctypes.data, xb.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            runtime.memcpy(w_ptr, wb.ctypes.data, wb.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            _gemm_bf16_rowtile4(
+                runtime, x_ptr, w_ptr, chunked, rows, in_features, out_features
+            )
+            _gemm_bf16_rowtile_small(
+                runtime, x_ptr, w_ptr, small, rows, in_features, out_features
+            )
+            runtime.stream_synchronize(0)
+            a = np.empty(rows * out_features, dtype=np.uint16)
+            b = np.empty_like(a)
+            runtime.memcpy(a.ctypes.data, chunked, a.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            runtime.memcpy(b.ctypes.data, small, b.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            np.testing.assert_array_equal(a, b)
+        finally:
+            for ptr in (x_ptr, w_ptr, chunked, small):
+                runtime.free(ptr)
+
+
 def test_generator_mtp_greedy_uses_device_resident_path(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.generation.registry import GenerationRequest

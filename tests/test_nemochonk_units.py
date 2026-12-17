@@ -524,6 +524,113 @@ def test_reference_fp8_indexer_and_kv_paths(tmp_path: Path):
         np.testing.assert_allclose(mtp_chunks, mtp_full, atol=1e-5)
 
 
+def test_small_row_bf16_dispatch_boundaries(monkeypatch):
+    from hipengine.runtime import nemochonk_device as device_module
+
+    calls: list[tuple[str, int, int, int, int]] = []
+
+    def record(name: str):
+        def wrapper(x, weight, out, rows, in_features, out_features, **kwargs):
+            calls.append((name, x, out, rows, int(weight)))
+            assert in_features == 64 and out_features == 32
+
+        return wrapper
+
+    for name in (
+        "dense_gemv_out_bf16",
+        "dense_gemv_rowtile_out_bf16",
+        "dense_gemv_rowtile4_full_out_bf16",
+        "dense_gemv_rowtile8_out_bf16",
+        "dense_gemv_rowtile16_out_bf16",
+    ):
+        monkeypatch.setattr(device_module, name, record(name))
+
+    def dispatch(rows: int) -> list[tuple[str, int, int, int, int]]:
+        calls.clear()
+        device_module._gemm_bf16_rowtile_small(
+            object(), 1000, 2000, 3000, rows, 64, 32
+        )
+        return list(calls)
+
+    assert dispatch(5) == [("dense_gemv_rowtile8_out_bf16", 1000, 3000, 5, 2000)]
+    assert dispatch(8) == [("dense_gemv_rowtile8_out_bf16", 1000, 3000, 8, 2000)]
+    assert dispatch(9) == [
+        ("dense_gemv_rowtile8_out_bf16", 1000, 3000, 8, 2000),
+        ("dense_gemv_out_bf16", 1000 + 8 * 64 * 2, 3000 + 8 * 32 * 2, 1, 2000),
+    ]
+    assert dispatch(15) == [
+        ("dense_gemv_rowtile8_out_bf16", 1000, 3000, 8, 2000),
+        ("dense_gemv_rowtile8_out_bf16", 1000 + 8 * 64 * 2, 3000 + 8 * 32 * 2, 7, 2000),
+    ]
+    assert dispatch(16) == [("dense_gemv_rowtile16_out_bf16", 1000, 3000, 16, 2000)]
+    assert dispatch(17) == [
+        ("dense_gemv_rowtile16_out_bf16", 1000, 3000, 16, 2000),
+        ("dense_gemv_out_bf16", 1000 + 16 * 64 * 2, 3000 + 16 * 32 * 2, 1, 2000),
+    ]
+    assert dispatch(24) == [
+        ("dense_gemv_rowtile16_out_bf16", 1000, 3000, 16, 2000),
+        ("dense_gemv_rowtile8_out_bf16", 1000 + 16 * 64 * 2, 3000 + 16 * 32 * 2, 8, 2000),
+    ]
+
+    assert device_module._prefill_wmma_uses_m64(64, 4608)
+    assert device_module._prefill_wmma_uses_m64(128, 8191)
+    assert not device_module._prefill_wmma_uses_m64(128, 8192)
+    assert not device_module._prefill_wmma_uses_m64(129, 4608)
+    assert device_module._prefill_wmma_uses_m64(512, 1023)
+    assert not device_module._prefill_wmma_uses_m64(512, 1024)
+    assert not device_module._prefill_wmma_uses_m64(256, 3072)
+
+    assert device_module._prefill_skinny_rows_use_rowtile(64, 132)
+    assert device_module._prefill_skinny_rows_use_rowtile(128, 255)
+    assert not device_module._prefill_skinny_rows_use_rowtile(128, 256)
+    assert not device_module._prefill_skinny_rows_use_rowtile(129, 132)
+
+    assert device_module._small_rows_wmma_uses_m64(17, 3072, 1024)
+    assert device_module._small_rows_wmma_uses_m64(24, 768, 4608)
+    assert not device_module._small_rows_wmma_uses_m64(16, 768, 3072)
+    assert not device_module._small_rows_wmma_uses_m64(20, 3076, 3072)
+    assert not device_module._small_rows_wmma_uses_m64(20, 3072, 1023)
+    assert not device_module._small_rows_wmma_uses_m64(20, 3072, 4612)
+    assert not device_module._small_rows_wmma_uses_m64(20, 4096, 3072)
+
+    from hipengine.generation.nemochonk import _greedy_device_path_allowed
+    from hipengine.generation.registry import GenerationRequest
+
+    greedy = GenerationRequest(
+        prompts=[(1, 2)], max_tokens=2, temperature=0.0, top_p=1.0, ignore_eos=True
+    )
+    assert _greedy_device_path_allowed(greedy)
+    assert _greedy_device_path_allowed(
+        GenerationRequest(
+            prompts=[(1, 2)],
+            max_tokens=2,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+            stop_token_ids=(3,),
+        )
+    )
+    assert not _greedy_device_path_allowed(
+        GenerationRequest(
+            prompts=[(1, 2)],
+            max_tokens=2,
+            temperature=0.5,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+    )
+    assert not _greedy_device_path_allowed(
+        GenerationRequest(
+            prompts=[(1, 2)],
+            max_tokens=2,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+            repetition_penalty=1.1,
+        )
+    )
+
+
 def test_reference_router_bias_variants(tmp_path: Path):
     params = tiny_params(pattern="ME")
     path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)

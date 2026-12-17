@@ -87,6 +87,17 @@ def _mtp_depth_controller(generator: Any, mtp: Any) -> _AdaptiveMTPDepth:
     )
 
 
+def _greedy_device_path_allowed(request: GenerationRequest) -> bool:
+    """Greedy GPU argmax is exact for every blocker except non-greedy ones.
+
+    ``stop_token_ids`` only controls when decoding stops; the next-token
+    selection is still a pure argmax, so the device path handles it.
+    """
+
+    blockers = set(sampler_fast_path_blockers(request))
+    return not (blockers - {"stop_token_ids"})
+
+
 class _RenderedChatPrompt(str):
     """Rendered chat text carrying its authoritative structured token ids."""
 
@@ -704,7 +715,7 @@ class NemochonkGenerator:
         row_index: int,
         prompt_ids: Sequence[int],
     ) -> GenerationOutput:
-        if not sampler_fast_path_blockers(request):
+        if _greedy_device_path_allowed(request):
             return self._generate_row_mtp_gpu(
                 runner, mtp_runner, request, row_index, prompt_ids
             )
@@ -961,6 +972,72 @@ class NemochonkGenerator:
                 )
             return tuple(outputs)
 
+    def _generate_row_greedy_gpu(
+        self,
+        runner: NemochonkDeviceRunner,
+        request: GenerationRequest,
+        row_index: int,
+        prompt_ids: Sequence[int],
+    ) -> GenerationOutput:
+        """Pure greedy AR path keeping logits on device for GPU argmax."""
+
+        started = time.perf_counter()
+        runner.reset()
+        chunk = runner.max_tokens
+        logits_ptr = 0
+        for offset in range(0, len(prompt_ids), chunk):
+            part = prompt_ids[offset : offset + chunk]
+            last = offset + len(part) >= len(prompt_ids)
+            logits_ptr, _ = runner.forward_device(part, compute_logits=last)
+        if logits_ptr == 0:
+            raise RuntimeError("the NemoChonk prompt pass returned no logits")
+        state = RowSamplingState(
+            prompt_tokens=prompt_ids,
+            seed=row_seed_for_index(request, row_index),
+            row_index=row_index,
+        )
+        generated: list[int] = []
+        finish_reason = "length"
+        eos_token_id: int | None = None
+        stop_ids = set(request.stop_token_ids)
+        configured_eos = (
+            self.tokenizer.eos_id
+            if request.eos_token_id is None
+            else int(request.eos_token_id)
+        )
+        token_id = int(runner.argmax_logits(logits_ptr, 1)[0])
+        state.observe(token_id)
+        for step in range(request.max_tokens):
+            raise_if_generation_deadline_expired(request)
+            generated.append(token_id)
+            if token_id in stop_ids:
+                finish_reason = "stop"
+                eos_token_id = token_id
+                break
+            if not request.ignore_eos and token_id == configured_eos:
+                finish_reason = "stop"
+                eos_token_id = token_id
+                break
+            if step + 1 >= request.max_tokens:
+                break
+            logits_ptr, _ = runner.forward_device([token_id], compute_logits=True)
+            token_id = int(runner.argmax_logits(logits_ptr, 1)[0])
+            state.observe(token_id)
+        text = self.tokenizer.decode(generated, skip_special=False)
+        self.last_generation_seconds = time.perf_counter() - started
+        return GenerationOutput(
+            text=text,
+            generated_token_ids=tuple(generated),
+            prompt_tokens=len(prompt_ids),
+            finish_details=FinishDetails(
+                reason=finish_reason,
+                eos_token_id=eos_token_id,
+                length_limit=request.max_tokens if finish_reason == "length" else None,
+                sampler_mode="greedy",
+                phase="decode",
+            ),
+        )
+
     def _generate_row(
         self,
         runner: NemochonkDeviceRunner,
@@ -968,6 +1045,8 @@ class NemochonkGenerator:
         row_index: int,
         prompt_ids: Sequence[int],
     ) -> GenerationOutput:
+        if _greedy_device_path_allowed(request):
+            return self._generate_row_greedy_gpu(runner, request, row_index, prompt_ids)
         started = time.perf_counter()
         row_logits = self._prefill(runner, prompt_ids)
         state = RowSamplingState(

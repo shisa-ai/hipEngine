@@ -27,6 +27,8 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_gemv_bf16_f32_out_rowtile4_full,
     dense_gemv_out_bf16,
     dense_gemv_rowtile4_full_out_bf16,
+    dense_gemv_rowtile8_out_bf16,
+    dense_gemv_rowtile16_out_bf16,
     dense_gemv_rowtile_out_bf16,
     dense_prefill_bf16_wmma_out_bf16,
     dense_prefill_bf16_wmma_out_bf16_m64,
@@ -54,6 +56,129 @@ from hipengine.models.nemochonk import (
 class NemochonkDeviceError(RuntimeError):
     pass
 
+
+def _gemm_bf16_rowtile4(
+    runtime: Any,
+    x: int,
+    weight: int,
+    out: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+) -> None:
+    """Chunked four-row BF16 GEMV preserving single-token reduction order."""
+
+    for offset in range(0, rows, 4):
+        part = min(4, rows - offset)
+        xo = x + offset * in_features * 2
+        oo = out + offset * out_features * 2
+        if part == 1:
+            dense_gemv_out_bf16(
+                xo, weight, oo, 1, in_features, out_features, runtime=runtime
+            )
+        elif part == 4 and in_features % 8 == 0:
+            dense_gemv_rowtile4_full_out_bf16(
+                xo, weight, oo, in_features, out_features, runtime=runtime
+            )
+        else:
+            dense_gemv_rowtile_out_bf16(
+                xo, weight, oo, part, in_features, out_features, runtime=runtime
+            )
+
+
+def _gemm_bf16_rowtile_small(
+    runtime: Any,
+    x: int,
+    weight: int,
+    out: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+) -> None:
+    """2..24 row BF16 GEMV using the widest safe rowtile.
+
+    The 8-row and 16-row kernels keep the per-row k traversal and reduction
+    tree identical to the four-row tile, so short prefill rows stay bitwise
+    compatible with the chunked path while reading weights fewer times.
+    """
+
+    def chunk(offset: int, count: int) -> None:
+        if count <= 4:
+            _gemm_bf16_rowtile4(
+                runtime,
+                x + offset * in_features * 2,
+                weight,
+                out + offset * out_features * 2,
+                count,
+                in_features,
+                out_features,
+            )
+            return
+        if count <= 8:
+            dense_gemv_rowtile8_out_bf16(
+                x + offset * in_features * 2,
+                weight,
+                out + offset * out_features * 2,
+                count,
+                in_features,
+                out_features,
+                runtime=runtime,
+            )
+            return
+        dense_gemv_rowtile16_out_bf16(
+            x + offset * in_features * 2,
+            weight,
+            out + offset * out_features * 2,
+            16,
+            in_features,
+            out_features,
+            runtime=runtime,
+        )
+        if count > 16:
+            chunk(offset + 16, count - 16)
+
+    if rows <= 8:
+        chunk(0, rows)
+        return
+    if rows <= 15:
+        dense_gemv_rowtile8_out_bf16(
+            x,
+            weight,
+            out,
+            8,
+            in_features,
+            out_features,
+            runtime=runtime,
+        )
+        chunk(8, rows - 8)
+        return
+    chunk(0, rows)
+
+
+def _prefill_wmma_uses_m64(rows: int, out_features: int) -> bool:
+    """Select the 64-column WMMA tile when it gives more CU parallelism."""
+
+    if out_features < 1024:
+        return True
+    return rows <= 128 and out_features < 8192
+
+
+def _prefill_skinny_rows_use_rowtile(rows: int, out_features: int) -> bool:
+    """Tiny output widths under-fill the WMMA grid at short prefill rows."""
+
+    return out_features < 256 and rows <= 128
+
+
+def _small_rows_wmma_uses_m64(
+    rows: int, in_features: int, out_features: int
+) -> bool:
+    """17..24 row prefill uses WMMA when its 64-row tile wins on short K."""
+
+    return (
+        rows >= 17
+        and in_features <= 3072
+        and 1024 <= out_features <= 4608
+    )
 
 class DeviceAllocator:
     """Track HIP allocations and release them together."""
@@ -915,22 +1040,9 @@ class NemochonkDeviceRunner:
 
     def _gemm_bf16_rowtile(self, x: int, weight: int, out: int, rows: int,
                            in_features: int, out_features: int) -> None:
-        for offset in range(0, rows, 4):
-            part = min(4, rows - offset)
-            xo = x + offset * in_features * 2
-            oo = out + offset * out_features * 2
-            if part == 1:
-                dense_gemv_out_bf16(
-                    xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
-                )
-            elif part == 4 and in_features % 8 == 0:
-                dense_gemv_rowtile4_full_out_bf16(
-                    xo, weight, oo, in_features, out_features, runtime=self.runtime
-                )
-            else:
-                dense_gemv_rowtile_out_bf16(
-                    xo, weight, oo, part, in_features, out_features, runtime=self.runtime
-                )
+        _gemm_bf16_rowtile4(
+            self.runtime, x, weight, out, rows, in_features, out_features
+        )
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         if rows == 1:
@@ -938,21 +1050,38 @@ class NemochonkDeviceRunner:
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
             )
             return
-        if self._exact_arithmetic or rows <= 24:
-            # Verification batches and short prompts must reproduce the
-            # single-token decode kernels' reduction order so greedy
-            # speculative decoding agrees token-for-token with autoregressive
-            # decoding. The row-tile kernel reads each weight once for four
-            # rows, so this path is also the fastest through 24 rows.
-            self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
+        if self._exact_arithmetic:
+            # Verification batches must reproduce the single-token decode
+            # kernels' reduction order so greedy speculative decoding agrees
+            # token-for-token with autoregressive decoding.
+            if rows <= 24:
+                _gemm_bf16_rowtile_small(
+                    self.runtime, x, weight, out, rows, in_features, out_features
+                )
+            else:
+                self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
             return
-        if in_features % 32 == 0:
-            if out_features >= 256:
-                dense_prefill_bf16_wmma_out_bf16(
+        if rows <= 24:
+            # Short prompts use rowtile unless the 64-row WMMA tile wins on a
+            # short-K geometry; the 8/16-row tiles keep single-token order.
+            if _small_rows_wmma_uses_m64(rows, in_features, out_features):
+                dense_prefill_bf16_wmma_out_bf16_m64(
                     x, weight, out, rows, in_features, out_features, runtime=self.runtime
                 )
             else:
+                _gemm_bf16_rowtile_small(
+                    self.runtime, x, weight, out, rows, in_features, out_features
+                )
+            return
+        if in_features % 32 == 0:
+            if _prefill_skinny_rows_use_rowtile(rows, out_features):
+                self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
+            elif _prefill_wmma_uses_m64(rows, out_features):
                 dense_prefill_bf16_wmma_out_bf16_m64(
+                    x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                )
+            else:
+                dense_prefill_bf16_wmma_out_bf16(
                     x, weight, out, rows, in_features, out_features, runtime=self.runtime
                 )
             return
@@ -2129,22 +2258,9 @@ class NemochonkMTPDeviceRunner:
 
     def _gemm_bf16_rowtile(self, x: int, weight: int, out: int, rows: int,
                            in_features: int, out_features: int) -> None:
-        for offset in range(0, rows, 4):
-            part = min(4, rows - offset)
-            xo = x + offset * in_features * 2
-            oo = out + offset * out_features * 2
-            if part == 1:
-                dense_gemv_out_bf16(
-                    xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
-                )
-            elif part == 4 and in_features % 8 == 0:
-                dense_gemv_rowtile4_full_out_bf16(
-                    xo, weight, oo, in_features, out_features, runtime=self.runtime
-                )
-            else:
-                dense_gemv_rowtile_out_bf16(
-                    xo, weight, oo, part, in_features, out_features, runtime=self.runtime
-                )
+        _gemm_bf16_rowtile4(
+            self.runtime, x, weight, out, rows, in_features, out_features
+        )
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         if rows == 1:
@@ -2153,15 +2269,24 @@ class NemochonkMTPDeviceRunner:
             )
             return
         if rows <= 24:
-            self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
-            return
-        if in_features % 32 == 0:
-            if out_features >= 256:
-                dense_prefill_bf16_wmma_out_bf16(
+            if _small_rows_wmma_uses_m64(rows, in_features, out_features):
+                dense_prefill_bf16_wmma_out_bf16_m64(
                     x, weight, out, rows, in_features, out_features, runtime=self.runtime
                 )
             else:
+                _gemm_bf16_rowtile_small(
+                    self.runtime, x, weight, out, rows, in_features, out_features
+                )
+            return
+        if in_features % 32 == 0:
+            if _prefill_skinny_rows_use_rowtile(rows, out_features):
+                self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
+            elif _prefill_wmma_uses_m64(rows, out_features):
                 dense_prefill_bf16_wmma_out_bf16_m64(
+                    x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                )
+            else:
+                dense_prefill_bf16_wmma_out_bf16(
                     x, weight, out, rows, in_features, out_features, runtime=self.runtime
                 )
             return

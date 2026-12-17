@@ -58,6 +58,8 @@ _SYMBOL_BF16_VIRTUAL256_OUT = "hipengine_dense_gemv_virtual256_out_bf16"
 _SYMBOL_BF16_VIRTUAL256_ROWTILE_OUT = "hipengine_dense_gemv_virtual256_rowtile_out_bf16"
 _SYMBOL_BF16_ROWTILE_OUT = "hipengine_dense_gemv_rowtile_out_bf16"
 _SYMBOL_BF16_ROWTILE4_FULL_OUT = "hipengine_dense_gemv_rowtile4_full_out_bf16"
+_SYMBOL_BF16_ROWTILE8_OUT = "hipengine_dense_gemv_rowtile8_out_bf16"
+_SYMBOL_BF16_ROWTILE16_OUT = "hipengine_dense_gemv_rowtile16_out_bf16"
 _SYMBOL_BF16_F32_OUT_ROWTILE4_FULL = "hipengine_dense_gemv_bf16_f32_out_rowtile4_full"
 _ARGTYPES_DENSE_GEMV_FULL_TILE = (
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -381,6 +383,62 @@ def dense_gemv_rowtile4_full_out_bf16(
         library, _SYMBOL_BF16_ROWTILE4_FULL_OUT, _ARGTYPES_DENSE_GEMV_FULL_TILE, ctypes.c_int
     )
     err = fn(x_ptr, weight_ptr, out_ptr, in_features, out_features, stream)
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_gemv_rowtile8_out_bf16(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Eight-row BF16 GEMV with one aligned weight read for up to 8 rows."""
+
+    if rows < 2 or rows > 8:
+        raise ValueError("rows must be between 2 and 8 for dense BF16 rowtile8")
+    _check_shape(rows, in_features, out_features, threads)
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_BF16_ROWTILE8_OUT, _ARGTYPES_DENSE_GEMV_SINGLE, ctypes.c_int
+    )
+    err = fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_gemv_rowtile16_out_bf16(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Sixteen-row BF16 GEMV with one aligned weight read for up to 16 rows."""
+
+    if rows < 2 or rows > 16:
+        raise ValueError("rows must be between 2 and 16 for dense BF16 rowtile16")
+    _check_shape(rows, in_features, out_features, threads)
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_BF16_ROWTILE16_OUT, _ARGTYPES_DENSE_GEMV_SINGLE, ctypes.c_int
+    )
+    err = fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
 

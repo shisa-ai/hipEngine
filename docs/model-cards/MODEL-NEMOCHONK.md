@@ -63,9 +63,10 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py`: 53 passed (spec, loader, tokenizer, reference,
+  tests/test_gpu_nemochonk.py`: 64 passed (spec, loader, tokenizer, reference,
   MXFP4/E4M3 quantization, FP8 indexer/KV/MTP paths, GDP, sparse indexer,
-  MXFP4 experts, MTP, device argmax/hidden handoff, adaptive depth, exact
+  MXFP4 experts, MTP, device argmax/hidden handoff, adaptive depth, small-row
+  rowtile dispatch and bitwise parity, greedy AR device path, exact
   verification and snapshot restore).
 - Real-checkpoint greedy generation: prompt `"The capital of France is"`,
   24 tokens, `temperature=0.0`, `top_p=1.0`, `ignore_eos=True` produced
@@ -95,7 +96,16 @@ libraries, 2026-12-18) against the pinned snapshot above:
   ids. On 16-token greedy prompts, adaptive depth matched fixed depth 3 when
   acceptance was high (capital 0.761 s against 0.761 s; sky 0.847 s against
   0.847 s) and improved over depth 3 when acceptance was low (code 0.957 s
-  against 1.036 s; story 0.961 s against 1.039 s).
+  against 1.036 s; story 0.961 s against 1.039 s). Greedy AR and MTP now also
+  use device argmax for requests whose only blocker is `stop_token_ids`.
+- Small-row BF16 projections (5-24 rows) use 8/16-row rowtile kernels whose
+  outputs are bitwise equal to the four-row chunks, while 17-24 row short-K
+  shapes and 25+ row prefill select the 64- or 128-column WMMA tile by geometry.
+  Against `60dda91bd` on the same host, real prefill 5/24/64/128 tokens changed
+  from 104.5/316.3/595.1/767.9 ms to 95.9/252.2/570.8/758.8 ms; 512-token
+  prefill was flat (2133.4 to 2137.5 ms). Greedy AR improved from 1.341 s
+  (17.9 tok/s) to 1.322 s (18.2 tok/s), and MTP depth 3 from 0.971 s to
+  0.963 s (24.9 tok/s), with identical token ids.
 - Product path exercised through `hipengine.LLM(snapshot,
   max_sequence_length=4096)`: `LLM.generate(...)` returned the continuation
   above and `LLM.generate(..., SamplingParams(..., speculative_mtp=True))`
@@ -110,8 +120,8 @@ in a persistent process after load, prompt `"The capital of France is"`,
 
 | Path | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
-| Autoregressive (default FP8 path) | 1.340 s | 17.9 tok/s |
-| Speculative MTP (depth 3, default FP8 path) | 0.972 s | 24.7 tok/s |
+| Autoregressive (default FP8 path) | 1.322 s | 18.2 tok/s |
+| Speculative MTP (depth 3, default FP8 path) | 0.963 s | 24.9 tok/s |
 
 BF16 (`HIPENGINE_NEMOCHONK_FP8=off`) measured 1.338 s AR and 1.005 s MTP on the
 same run; the FP8 paths are within 0.3% on decode and 0.7% on 2560-token
@@ -121,9 +131,9 @@ Supporting measurements from the same host:
 
 | Measurement | Result |
 | --- | --- |
-| Single-token decode, sum of GPU kernel event spans | 57.4 ms |
-| Largest decode stages | `gdp_in_proj` 17.2 ms, BF16 LM head 7.4 ms, grouped MXFP4 expert-down 5.1 ms, shared expert down 4.1 ms, shared expert up 3.6 ms, grouped MXFP4 expert-up 3.1 ms, GDP recurrence 2.7 ms |
-| Prompt prefill, 5 / 24 / 64 tokens | 103.7 / 369.8 / 736.2 ms |
+| Single-token decode, sum of GPU kernel event spans | 55.2 ms |
+| Largest decode stages | `gdp_in_proj` 17.5 ms, BF16 LM head 7.5 ms, grouped MXFP4 expert-down 4.1 ms, shared expert down 4.1 ms, shared expert up 3.7 ms, grouped MXFP4 expert-up 2.5 ms, GDP recurrence 2.7 ms |
+| Prompt prefill, 5 / 24 / 64 tokens | 95.9 / 252.2 / 570.8 ms |
 | Four-row exact verification batch (all logits, hidden, GDP snapshots) | 77.5 ms |
 
 A single token reads roughly 9 GB of active weights: BF16 GDP projections

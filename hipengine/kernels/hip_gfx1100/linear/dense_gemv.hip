@@ -425,6 +425,84 @@ __global__ void dense_gemv_rowtile4_full_out_bf16_kernel(
   }
 }
 
+// General BF16 rowtile for 8/16-row tiles: one aligned weight read feeds all
+// rows while keeping each row's k traversal and reduction tree identical to
+// the four-row full tile.
+template <int ROW_TILE, bool FULL = false>
+__global__ void dense_gemv_rowtile_bf16_out_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    uint16_t* __restrict__ out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features) {
+  const int64_t out_col = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int64_t w_base = out_col * in_features;
+  float acc[ROW_TILE];
+#pragma unroll
+  for (int row = 0; row < ROW_TILE; ++row) {
+    acc[row] = 0.0f;
+  }
+
+  const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
+  const int64_t main_end = (in_features / vec_stride) * vec_stride;
+  for (int64_t k_base = static_cast<int64_t>(tid) * 8; k_base < main_end; k_base += vec_stride) {
+    bf16x8_t wv;
+    __builtin_memcpy(&wv, weight + w_base + k_base, sizeof(wv));
+    float w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = bf16_bits_to_float(wv[i]);
+#pragma unroll
+    for (int row = 0; row < ROW_TILE; ++row) {
+      if (FULL || row < rows) {
+        bf16x8_t xv;
+        __builtin_memcpy(&xv, x + static_cast<int64_t>(row) * in_features + k_base, sizeof(xv));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          acc[row] = fmaf(bf16_bits_to_float(xv[i]), w[i], acc[row]);
+        }
+      }
+    }
+  }
+  for (int64_t in_col = main_end + tid; in_col < in_features; in_col += blockDim.x) {
+    const float w = bf16_bits_to_float(weight[w_base + in_col]);
+#pragma unroll
+    for (int row = 0; row < ROW_TILE; ++row) {
+      if (FULL || row < rows) {
+        acc[row] = fmaf(
+            bf16_bits_to_float(x[static_cast<int64_t>(row) * in_features + in_col]),
+            w,
+            acc[row]);
+      }
+    }
+  }
+  __shared__ float sdata[ROW_TILE][256];
+#pragma unroll
+  for (int row = 0; row < ROW_TILE; ++row) {
+    sdata[row][tid] = acc[row];
+  }
+  __syncthreads();
+  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+#pragma unroll
+      for (int row = 0; row < ROW_TILE; ++row) {
+        sdata[row][tid] += sdata[row][tid + s];
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+#pragma unroll
+    for (int row = 0; row < ROW_TILE; ++row) {
+      if (FULL || row < rows) {
+        out[static_cast<int64_t>(row) * out_features + out_col] =
+            float_to_bf16_bits(sdata[row][0]);
+      }
+    }
+  }
+}
+
 template <typename scalar_t, int ROW_TILE>
 __global__ void dense_gemv_rowtile_out_kernel(
     const scalar_t* __restrict__ x,
@@ -2112,6 +2190,91 @@ extern "C" int hipengine_dense_gemv_rowtile_out_bf16(
       out_features);
   return static_cast<int>(hipGetLastError());
 }
+
+extern "C" int hipengine_dense_gemv_rowtile8_out_bf16(
+    const uint16_t* x,
+    const uint16_t* weight,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  if (rows < 2 || rows > 8 || in_features <= 0 || out_features <= 0 || !valid_threads(threads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (rows == 8) {
+    hipLaunchKernelGGL(
+        (dense_gemv_rowtile_bf16_out_kernel<8, true>),
+        dim3(static_cast<unsigned int>(out_features)),
+        dim3(static_cast<unsigned int>(threads)),
+        0,
+        stream,
+        x,
+        weight,
+        out,
+        rows,
+        in_features,
+        out_features);
+    return static_cast<int>(hipGetLastError());
+  }
+  hipLaunchKernelGGL(
+      (dense_gemv_rowtile_bf16_out_kernel<8>),
+      dim3(static_cast<unsigned int>(out_features)),
+      dim3(static_cast<unsigned int>(threads)),
+      0,
+      stream,
+      x,
+      weight,
+      out,
+      rows,
+      in_features,
+      out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dense_gemv_rowtile16_out_bf16(
+    const uint16_t* x,
+    const uint16_t* weight,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  if (rows < 2 || rows > 16 || in_features <= 0 || out_features <= 0 || !valid_threads(threads)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (rows == 16) {
+    hipLaunchKernelGGL(
+        (dense_gemv_rowtile_bf16_out_kernel<16, true>),
+        dim3(static_cast<unsigned int>(out_features)),
+        dim3(static_cast<unsigned int>(threads)),
+        0,
+        stream,
+        x,
+        weight,
+        out,
+        rows,
+        in_features,
+        out_features);
+    return static_cast<int>(hipGetLastError());
+  }
+  hipLaunchKernelGGL(
+      (dense_gemv_rowtile_bf16_out_kernel<16>),
+      dim3(static_cast<unsigned int>(out_features)),
+      dim3(static_cast<unsigned int>(threads)),
+      0,
+      stream,
+      x,
+      weight,
+      out,
+      rows,
+      in_features,
+      out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
 
 extern "C" int hipengine_dense_gemv_f32_bf16w_f32_out(
     const float* x,
