@@ -2209,6 +2209,19 @@ _q8_t16_dual_wmma_prefill_enabled: ContextVar[bool] = ContextVar(
 )
 
 
+_pack8_moe_prefill = ContextVar("pack8_moe_prefill", default=False)
+
+
+@contextlib.contextmanager
+def pack8_moe_prefill_session(enabled: bool) -> Iterator[None]:
+    """Keep production MoE chunk arithmetic local to the owning prefill."""
+    token = _pack8_moe_prefill.set(enabled)
+    try:
+        yield
+    finally:
+        _pack8_moe_prefill.reset(token)
+
+
 _cumulative_prefill_override: ContextVar[tuple[bool | None, ...]] = ContextVar(
     "cumulative_prefill_override", default=(None, None, None, None, None)
 )
@@ -5887,6 +5900,7 @@ def _launch_gguf_linear_impl(
         _q8_dpp_reduction_raw(),
         bool(use_q4_pack8_wmma),
         _q4_pack8_wmma_bulk_raw() != "0",
+        _pack8_moe_prefill.get(),
         registered_variant,
         bool(_native_batch_decode_session_enabled),
         None if mmq_session is None else mmq_session.cache_token,
@@ -6130,12 +6144,15 @@ def _launch_gguf_linear_impl(
                         )
                     )
                     and _cumulative_prefill_enabled(3)
-                    and _backend_prefill_shape_is_qualified(
-                        resolved_backend,
-                        "GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES",
-                        rows=rows,
-                        in_features=in_features,
-                        out_features=out_features,
+                    and (
+                        _backend_prefill_shape_is_qualified(
+                            resolved_backend, "GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES",
+                            rows=rows, in_features=in_features, out_features=out_features,
+                        )
+                        or (_pack8_moe_prefill.get() and _backend_prefill_shape_is_qualified(
+                            resolved_backend, "GGUF_Q4_PACK8_MOE_WMMA_SHAPES",
+                            rows=rows, in_features=in_features, out_features=out_features,
+                        ))
                     )
                 )
             ),
@@ -13890,6 +13907,7 @@ __all__ = [
     "target_verifier_rowtile_session",
     "target_verifier_production_q4_rowtile_session",
     "TARGET_VERIFIER_PRODUCTION_Q4_ROWTILE_ENV",
+    "pack8_moe_prefill_session",
     "q4_pack8_dual_wmma_silu_prefill_session",
     "q4_t16_unequal_pair_prefill_session",
     "f32_ordered_prefill_session",

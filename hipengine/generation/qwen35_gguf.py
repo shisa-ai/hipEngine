@@ -1483,6 +1483,7 @@ class Qwen35GGUFBringupGenerator:
     # package floor, ``False`` forces the exact route, and ``None`` keeps the
     # unbound/direct diagnostic input and packed-decode session resolution.
     target_q8_t16_rowtile_all: bool | None = None
+    use_pack8_moe_prefill: bool = False
     # Profile-owned verifier arithmetic diagnostics. ``None`` keeps the
     # unbound/direct diagnostic environment input for that call.
     target_verify_f32_residual: bool | None = None
@@ -3969,6 +3970,7 @@ class Qwen35GGUFBringupGenerator:
         session.use_prefill_f16_staging = _prefill_f16_staging_for(self)
         session.use_wide_f16_activation = _wide_f16_activation_for(self)
         session.use_q6_integer_mmq = _q6_integer_mmq_for(self)
+        session.use_pack8_moe_prefill = getattr(self, "use_pack8_moe_prefill", False)
         session.use_q6_dp4a_grouped = getattr(self, "use_q6_dp4a_grouped", None)
         prefill_quant = getattr(self, "prefill_quant", None)
         if prefill_quant is not None:

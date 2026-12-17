@@ -212,6 +212,7 @@ def _binder(
         arithmetic=PhysicalTargetArithmeticPlan(True, True, True),
     )
     generator.launch_decision_owner = LaunchDecisionOwner()
+    generator.use_pack8_moe_prefill = resolved.profile is ExecutionProfile.PRODUCTION
     _apply_profile_policy(
         generator, cooperative=cooperative, rowtile_floor=rowtile_floor
     )

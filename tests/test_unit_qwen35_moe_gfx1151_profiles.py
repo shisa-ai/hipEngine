@@ -305,6 +305,7 @@ def test_binder_owns_broad_rowtile_policy_without_rewriting_any_env(
     )
     expected = profile is ExecutionProfile.PRODUCTION
     assert generator.target_q8_t16_rowtile_all is expected
+    assert generator.use_pack8_moe_prefill is expected
     assert os.environ.get(ROWTILE_ALL_ENV) == inherited
     assert os.environ[pair] == "caller-pair"
     assert os.environ[col8] == "caller-column"
