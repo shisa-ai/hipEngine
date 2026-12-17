@@ -154,32 +154,53 @@ __device__ __forceinline__ void mxfp4_warp_dot_two_rows(
   acc0 = 0.0f;
   acc1 = 0.0f;
   const int half_bytes = k >> 1;
-  for (int base = 0; base < k; base += 128) {
-    const int byte_idx = (base >> 1) + (lane << 1);
-    if (byte_idx + 1 < half_bytes) {
-      const int c0 = base + (lane << 2);
-      const uint64_t raw = *reinterpret_cast<const uint64_t*>(x + c0);
-      const float x0 = bf16_to_f32(static_cast<uint16_t>(raw));
-      const float x1 = bf16_to_f32(static_cast<uint16_t>(raw >> 16));
-      const float x2 = bf16_to_f32(static_cast<uint16_t>(raw >> 32));
-      const float x3 = bf16_to_f32(static_cast<uint16_t>(raw >> 48));
-      const uint16_t p0 = *reinterpret_cast<const uint16_t*>(w0 + byte_idx);
+  for (int base = 0; base < k; base += 256) {
+    const int byte_idx = (base >> 1) + (lane << 2);
+    if (byte_idx + 3 < half_bytes) {
+      const int c0 = base + (lane << 3);
+      const uint64_t raw0 = *reinterpret_cast<const uint64_t*>(x + c0);
+      const uint64_t raw1 = *reinterpret_cast<const uint64_t*>(x + c0 + 4);
+      const float x0 = bf16_to_f32(static_cast<uint16_t>(raw0));
+      const float x1 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 16));
+      const float x2 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 32));
+      const float x3 = bf16_to_f32(static_cast<uint16_t>(raw0 >> 48));
+      const float x4 = bf16_to_f32(static_cast<uint16_t>(raw1));
+      const float x5 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 16));
+      const float x6 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 32));
+      const float x7 = bf16_to_f32(static_cast<uint16_t>(raw1 >> 48));
+      const uint32_t p0 = *reinterpret_cast<const uint32_t*>(w0 + byte_idx);
       const float sc0 = e8m0_value(s0[c0 >> 5]);
-      const uint8_t lo0 = static_cast<uint8_t>(p0 & 0xFFu);
-      const uint8_t hi0 = static_cast<uint8_t>(p0 >> 8);
-      acc0 = fmaf(e2m1_value(lo0 & 0x0F) * sc0, x0, acc0);
-      acc0 = fmaf(e2m1_value(lo0 >> 4) * sc0, x1, acc0);
-      acc0 = fmaf(e2m1_value(hi0 & 0x0F) * sc0, x2, acc0);
-      acc0 = fmaf(e2m1_value(hi0 >> 4) * sc0, x3, acc0);
+      const uint8_t b00 = static_cast<uint8_t>(p0 & 0xFFu);
+      const uint8_t b01 = static_cast<uint8_t>((p0 >> 8) & 0xFFu);
+      const uint8_t b02 = static_cast<uint8_t>((p0 >> 16) & 0xFFu);
+      const uint8_t b03 = static_cast<uint8_t>(p0 >> 24);
+      float block0 = 0.0f;
+      block0 = fmaf(e2m1_value(b00 & 0x0F), x0, block0);
+      block0 = fmaf(e2m1_value(b00 >> 4), x1, block0);
+      block0 = fmaf(e2m1_value(b01 & 0x0F), x2, block0);
+      block0 = fmaf(e2m1_value(b01 >> 4), x3, block0);
+      block0 = fmaf(e2m1_value(b02 & 0x0F), x4, block0);
+      block0 = fmaf(e2m1_value(b02 >> 4), x5, block0);
+      block0 = fmaf(e2m1_value(b03 & 0x0F), x6, block0);
+      block0 = fmaf(e2m1_value(b03 >> 4), x7, block0);
+      acc0 = fmaf(sc0, block0, acc0);
       if constexpr (TwoRows) {
-        const uint16_t p1 = *reinterpret_cast<const uint16_t*>(w1 + byte_idx);
+        const uint32_t p1 = *reinterpret_cast<const uint32_t*>(w1 + byte_idx);
         const float sc1 = e8m0_value(s1[c0 >> 5]);
-        const uint8_t lo1 = static_cast<uint8_t>(p1 & 0xFFu);
-        const uint8_t hi1 = static_cast<uint8_t>(p1 >> 8);
-        acc1 = fmaf(e2m1_value(lo1 & 0x0F) * sc1, x0, acc1);
-        acc1 = fmaf(e2m1_value(lo1 >> 4) * sc1, x1, acc1);
-        acc1 = fmaf(e2m1_value(hi1 & 0x0F) * sc1, x2, acc1);
-        acc1 = fmaf(e2m1_value(hi1 >> 4) * sc1, x3, acc1);
+        const uint8_t b10 = static_cast<uint8_t>(p1 & 0xFFu);
+        const uint8_t b11 = static_cast<uint8_t>((p1 >> 8) & 0xFFu);
+        const uint8_t b12 = static_cast<uint8_t>((p1 >> 16) & 0xFFu);
+        const uint8_t b13 = static_cast<uint8_t>(p1 >> 24);
+        float block1 = 0.0f;
+        block1 = fmaf(e2m1_value(b10 & 0x0F), x0, block1);
+        block1 = fmaf(e2m1_value(b10 >> 4), x1, block1);
+        block1 = fmaf(e2m1_value(b11 & 0x0F), x2, block1);
+        block1 = fmaf(e2m1_value(b11 >> 4), x3, block1);
+        block1 = fmaf(e2m1_value(b12 & 0x0F), x4, block1);
+        block1 = fmaf(e2m1_value(b12 >> 4), x5, block1);
+        block1 = fmaf(e2m1_value(b13 & 0x0F), x6, block1);
+        block1 = fmaf(e2m1_value(b13 >> 4), x7, block1);
+        acc1 = fmaf(sc1, block1, acc1);
       }
     }
   }
@@ -925,6 +946,31 @@ __global__ void nemochonk_mxfp4_grouped_relu2_kernel(const uint16_t* x, const ui
   }
 }
 
+__global__ void nemochonk_mxfp4_grouped_accum_1row_kernel(const uint16_t* x, const uint8_t* w,
+                                                          const uint8_t* scale,
+                                                          const int32_t* selected,
+                                                          const float* weights, float* accum,
+                                                          int tokens, int top_k, int k, int n) {
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (row >= n) return;
+  const int slot = blockIdx.y;
+  const int t = blockIdx.z;
+  const int lane = threadIdx.x & 31;
+  const int pair = t * top_k + slot;
+  const int expert = selected[pair];
+  const int64_t base_row = static_cast<int64_t>(expert) * n + row;
+  const uint8_t* wrow = w + base_row * (k / 2);
+  const uint8_t* srow = scale + base_row * (k / 32);
+  float acc0, acc1;
+  mxfp4_warp_dot_two_rows<false>(
+      x + static_cast<int64_t>(pair) * k, wrow, wrow + (k / 2),
+      srow, srow + (k / 32), k, lane, acc0, acc1);
+  const float total0 = warp_sum(acc0);
+  if (lane == 0) {
+    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(total0);
+  }
+}
+
 __global__ void nemochonk_mxfp4_grouped_accum_kernel(const uint16_t* x, const uint8_t* w,
                                                      const uint8_t* scale, const int32_t* selected,
                                                      const float* weights, float* accum, int tokens,
@@ -1299,8 +1345,13 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const 
       weights == nullptr || accum == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_kernel, (n + 7) / 8, top_k, tokens, 128, x, w, scale,
-                 selected, weights, accum, tokens, top_k, k, n);
+  if (tokens == 1) {
+    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_1row_kernel, (n + 3) / 4, top_k, tokens, 128, x, w,
+                   scale, selected, weights, accum, tokens, top_k, k, n);
+  } else {
+    NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_kernel, (n + 7) / 8, top_k, tokens, 128, x, w,
+                   scale, selected, weights, accum, tokens, top_k, k, n);
+  }
 }
 
 extern "C" int hipengine_nemochonk_grouped_reduce_f32_to_bf16(const float* accum, uint16_t* out,
