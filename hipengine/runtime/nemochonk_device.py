@@ -533,6 +533,19 @@ class NemochonkDeviceWeights:
         self.ptrs.clear()
 
 
+def _validate_token_ids(token_ids: Sequence[int], vocab_size: int) -> np.ndarray:
+    """Validate token ids against the model vocabulary before embedding."""
+    ids = np.asarray(token_ids, dtype=np.int64)
+    if ids.size:
+        low = int(ids.min())
+        high = int(ids.max())
+        if low < 0 or high >= vocab_size:
+            raise ValueError(
+                f"token ids must be in [0, {vocab_size}), got range [{low}, {high}]"
+            )
+    return ids.astype(np.int32)
+
+
 class NemochonkDeviceRunner:
     """Single-sequence device runner for the NemoChonk text model."""
 
@@ -1078,7 +1091,7 @@ class NemochonkDeviceRunner:
             raise ValueError(
                 f"save_snapshots supports at most {self.max_snapshot_tokens} tokens"
             )
-        ids = np.asarray(token_ids, dtype=np.int32)
+        ids = _validate_token_ids(token_ids, spec.vocab_size)
         self._ids_host[:tokens] = ids
         self._memcpy_h2d(self.ws["ids"], self._ids_host[:tokens])
         self.glue.embed(
@@ -1931,7 +1944,7 @@ class NemochonkMTPDeviceRunner:
                 f"MTP positions {start_pos}..{start_pos + tokens - 1} exceed context "
                 f"{self.context_length}"
             )
-        ids = np.asarray(token_ids, dtype=np.int32)
+        ids = _validate_token_ids(token_ids, spec.vocab_size)
         self._ids_host[:tokens] = ids
         self._memcpy_h2d(self.ws["ids"], self._ids_host[:tokens])
         hidden_bits = float32_to_bf16_bits(hidden.reshape(-1))

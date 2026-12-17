@@ -335,3 +335,26 @@ def test_device_gdp_snapshot_restore_matches_prefix(tmp_path: Path):
     finally:
         runner.close()
         weights.free()
+
+
+def test_device_runners_reject_out_of_range_token_ids(tmp_path: Path):
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path, "M-M*E", with_mtp=True
+    )
+    try:
+        for bad in (-1, spec.vocab_size, spec.vocab_size + 17):
+            with pytest.raises(ValueError, match="token ids must be in"):
+                runner.forward([1, bad])
+        mtp_runner = NemochonkMTPDeviceRunner(spec, weights, context_length=128)
+        try:
+            hidden = np.zeros((1, spec.hidden_size), dtype=np.float32)
+            for bad in (-1, spec.vocab_size, spec.vocab_size + 17):
+                with pytest.raises(ValueError, match="token ids must be in"):
+                    mtp_runner.forward([bad], hidden)
+        finally:
+            mtp_runner.close()
+    finally:
+        runner.close()
+        weights.free()
