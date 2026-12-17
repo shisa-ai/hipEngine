@@ -14,6 +14,39 @@ class _TargetHarness(SimpleNamespace):
         return getattr(Qwen4ExpGGUFResidentModelRunner, name).__get__(self)
 
 
+@pytest.mark.parametrize('shared', [False, True])
+@pytest.mark.parametrize('count', [2, 3, 8])
+def test_verify_publishes_shared_cursor_once_before_head(shared, count):
+    events = []
+    plane = SimpleNamespace(ptr=1, nbytes=8)
+
+    def chunk(tokens, **kwargs):
+        events.append(('defer', kwargs.get('defer_decode_position', False)))
+        return 4096, None
+
+    def head_weight(name):
+        events.append(('head', name))
+        raise StopIteration
+
+    runner = _TargetHarness(
+        _pending_verify_block=None, state=SimpleNamespace(ple_conv=plane),
+        config=SimpleNamespace(residual_width=8), gdn_bindings={}, position=17,
+        _verify_rows_workspace=lambda n: {'ple_conv': plane}, _state_row_strides=lambda: (1, 1),
+        runtime=SimpleNamespace(memcpy_async=lambda *args: None), _ple_hash_states={},
+        target_verify_output=lambda n: None, _prefill_chunk=chunk,
+        _shared_position_context=plane if shared else None,
+        _shared_position_context_host=np.zeros(4) if shared else None,
+        _prepare_decode_positions=lambda pos: events.append(('publish', pos)),
+        resident=SimpleNamespace(weight=head_weight),
+    )
+    with pytest.raises(StopIteration):
+        runner._verify_state_rows(range(count))
+    expected = [('defer', shared)]
+    if shared:
+        expected.append(('publish', 17 + count - 1))
+    assert events == expected + [('head', 'root.head_hc_norm')]
+
+
 def _target(monkeypatch):
     module = "hipengine.runtime.qwen4_exp_runner"
     runner = _TargetHarness()

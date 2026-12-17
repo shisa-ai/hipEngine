@@ -3228,6 +3228,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
     index_rotary_dim: int,
     rope_positions_ptr: int | None = None,
     cache_only: bool = False,
+    defer_decode_position: bool = False,
     qsa_flash_prefill_policy: QSAFlashPrefillPolicy | None = None,
     qsa_wmma_enabled: bool = False,
     h256_mode: str = "parent",
@@ -3768,7 +3769,8 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
     )
     if gated_f16:
         invalidate_f16_mirror()
-    attention_state.set_position(start + count - 1)
+    if not defer_decode_position:
+        attention_state.set_position(start + count - 1)
     return scratch.output
 
 
@@ -9355,6 +9357,7 @@ def run_qwen4_exp_qsa_prefill_layer(
     top_k: int,
     rope_positions_ptr: int | None = None,
     head_mode: str | None = _QSA_HEAD_PARENT,
+    defer_decode_position: bool = False,
     qsa_flash_prefill_policy: QSAFlashPrefillPolicy | None = None,
     qsa_wmma_enabled: bool = False,
     h256_mode: str = "parent",
@@ -9499,6 +9502,7 @@ def run_qwen4_exp_qsa_prefill_layer(
         index_rotary_dim=index_rotary_dim,
         rope_positions_ptr=rope_positions_ptr,
         head_mode=head_mode,
+        defer_decode_position=defer_decode_position,
         qsa_wmma_enabled=qsa_wmma_enabled,
         qsa_flash_prefill_policy=qsa_flash_prefill_policy,
         h256_mode=h256_mode,
@@ -11886,13 +11890,19 @@ class Qwen4ExpGGUFResidentModelRunner:
         start = int(self.position)
         hash_states = dict(self._ple_hash_states)
         output = self.target_verify_output(count)
+        # Verification uses prefill spans throughout. Publish the scalar
+        # decode cursors together instead of synchronizing after each layer.
+        compact = (self._shared_position_context is not None
+                   and self._shared_position_context_host is not None)
         token = _GDN_STATE_ROWS_CAPTURE.set(MappingProxyType(capture))
         try:
             last_residual_ptr, hidden_rows = self._prefill_chunk(
-                tokens, capture_hidden_seeds=True
+                tokens, capture_hidden_seeds=True, defer_decode_position=compact
             )
         finally:
             _GDN_STATE_ROWS_CAPTURE.reset(token)
+        if compact:
+            self._prepare_decode_positions(start + count - 1)
         self._pending_verify_block = (tokens, start, hash_states, count)
         row_bytes = cfg.residual_width * DType.BF16.itemsize
         head = run_qwen4_exp_gr_read(
@@ -12671,6 +12681,7 @@ class Qwen4ExpGGUFResidentModelRunner:
         embedding_overrides: Mapping[int, np.ndarray] | None = None,
         mrope_positions: np.ndarray | None = None,
         yield_layers: bool = False,
+        defer_decode_position: bool = False,
     ):
         count = len(token_ids)
         invalidate_f16_mirror()
@@ -12969,6 +12980,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     index_rotary_dim=cfg.rope_dimension_count,
                     rope_positions_ptr=rope_positions_ptr,
                     head_mode=self.qsa_prefill_head_mode,
+                    defer_decode_position=defer_decode_position,
                     qsa_wmma_enabled=self.qsa_wmma_enabled,
                     qsa_flash_prefill_policy=self.qsa_flash_prefill_policy,
                     h256_mode=self.qsa_h256_prefill_mode,
