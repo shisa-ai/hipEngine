@@ -84,6 +84,26 @@ def read_config(model_path: str | Path) -> dict[str, Any]:
     path = Path(model_path)
     config_path = path / "config.json" if path.is_dir() else path
     if not config_path.exists():
+        # Mistral's consolidated checkpoints ship ``params.json`` instead of
+        # ``config.json``.  Synthesize the two generic fields the loader reads
+        # (architecture and model type) from the declared pattern.
+        params_path = (path if path.is_dir() else path.parent) / "params.json"
+        if params_path.is_file():
+            with params_path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                raise ValueError(f"config must be a JSON object: {params_path}")
+            if data.get("hybrid_layer_pattern") and data.get("gdp"):
+                data.setdefault(
+                    "architectures",
+                    [
+                        "MistralLarge5ForConditionalGeneration"
+                        if data.get("vision_encoder") is not None
+                        else "MistralLarge5ForCausalLM"
+                    ],
+                )
+                data.setdefault("model_type", "mistral_large5")
+            return data
         raise MissingConfigError(f"config.json not found under {path}")
     with config_path.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -99,8 +119,13 @@ def discover_safetensor_shards(model_path: str | Path) -> tuple[Path, ...]:
     if not path.is_dir():
         raise MissingWeightsError(f"model path is not a directory or safetensors file: {path}")
 
-    index_path = path / "model.safetensors.index.json"
-    if index_path.exists():
+    index_candidates = (
+        path / "model.safetensors.index.json",
+        path / "consolidated.safetensors.index.json",
+    )
+    for index_path in index_candidates:
+        if not index_path.exists():
+            continue
         with index_path.open("r", encoding="utf-8") as handle:
             index = json.load(handle)
         weight_map = index.get("weight_map") if isinstance(index, dict) else None

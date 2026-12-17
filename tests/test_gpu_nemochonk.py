@@ -1,0 +1,275 @@
+"""GPU tests for the NemoChonk device runner against the NumPy reference."""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+def _hip_available() -> bool:
+    try:
+        ctypes.CDLL("libamdhip64.so")
+    except OSError:
+        return False
+    return True
+
+
+pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+
+
+def _build_runner(tmp_path: Path, pattern: str, **params_overrides):
+    from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern=pattern, **params_overrides)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    host = NemochonkHostWeights(spec, index)
+    device_weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    runner = NemochonkDeviceRunner(spec, device_weights, context_length=128)
+    return spec, host, device_weights, runner
+
+
+@pytest.mark.parametrize("pattern", ["M", "M-", "ME", "*", "*E", "M-M*E"])
+def test_device_forward_matches_reference(tmp_path: Path, pattern: str):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(tmp_path, pattern)
+    try:
+        ref = NemochonkReference(spec, host)
+        tokens = [1, 2, 3, 4]
+        runner.reset()
+        device_logits = runner.forward(tokens, all_logits=True)
+        reference_logits = ref.forward(tokens)
+        np.testing.assert_allclose(device_logits, reference_logits, atol=2e-5, rtol=2e-5)
+        runner.reset()
+        a = runner.forward(tokens[:2], all_logits=True)
+        b = runner.forward(tokens[2:], all_logits=True)
+        np.testing.assert_allclose(
+            np.concatenate((a, b), axis=0), reference_logits, atol=2e-5, rtol=2e-5
+        )
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_sparse_indexer_chunked_and_incremental(tmp_path: Path):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", index_topk=8)
+    try:
+        ref = NemochonkReference(spec, host)
+        tokens = list(range(10, 30))
+        runner.reset()
+        device_full = runner.forward(tokens, all_logits=True)
+        reference_full = ref.forward(tokens)
+        np.testing.assert_allclose(device_full, reference_full, atol=3e-5, rtol=3e-5)
+
+        runner.reset()
+        ref.reset()
+        chunks = [runner.forward(tokens[:5], all_logits=True), runner.forward(tokens[5:12], all_logits=True)]
+        ref_chunks = [ref.forward(tokens[:5]), ref.forward(tokens[5:12])]
+        np.testing.assert_allclose(chunks[0], ref_chunks[0], atol=3e-5, rtol=3e-5)
+        np.testing.assert_allclose(chunks[1], ref_chunks[1], atol=3e-5, rtol=3e-5)
+
+        runner.reset()
+        ref.reset()
+        for token in tokens:
+            device_row = runner.forward([token], all_logits=True)
+            reference_row = ref.forward([token])
+            np.testing.assert_allclose(device_row, reference_row, atol=3e-5, rtol=3e-5)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_mxfp4_kernel_matches_decoded_experts(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import (
+        NemochonkHostWeights,
+        bf16_bits_to_float32,
+        float32_to_bf16_bits,
+        load_nemochonk_spec,
+        round_bf16,
+    )
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.quant.mxfp import decode_mxfp4_expert
+    from hipengine.runtime.nemochonk_device import (
+        DeviceAllocator,
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="ME")
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    host = NemochonkHostWeights(spec, index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    runner = NemochonkDeviceRunner(spec, weights, context_length=32)
+    allocator = DeviceAllocator(runner.runtime)
+    try:
+        rng = np.random.default_rng(3)
+        x = round_bf16((rng.standard_normal(spec.expert_latent_dim) * 0.5).astype(np.float32))
+        x_bits = float32_to_bf16_bits(x)
+        x_dev = allocator.alloc(x_bits.nbytes)
+        runner.runtime.memcpy(
+            x_dev, x_bits.ctypes.data, x_bits.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+        )
+        out_dev = allocator.alloc(spec.expert_hidden_dim * 2)
+        runner.glue.mxfp4_gemv(
+            x_dev,
+            weights.ptr("b0.expert_w1"),
+            weights.ptr("b0.expert_w1_scale"),
+            out_dev,
+            spec.expert_latent_dim,
+            spec.expert_hidden_dim,
+        )
+        out_bits = np.zeros(spec.expert_hidden_dim, dtype=np.uint16)
+        runner.runtime.memcpy(
+            out_bits.ctypes.data, out_dev, out_bits.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+        )
+        got = bf16_bits_to_float32(out_bits)
+        bank_weights, bank_scales = host.expert_bank_arrays(0, "w1")
+        expected = round_bf16(
+            x.astype(np.float32) @ decode_mxfp4_expert(bank_weights[0], bank_scales[0]).T
+        )
+        np.testing.assert_allclose(got, expected, atol=1e-6, rtol=1e-6)
+    finally:
+        allocator.free_all()
+        runner.close()
+        weights.free()
+
+
+def test_device_mtp_forward_matches_reference(tmp_path: Path):
+    from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkDeviceWeights,
+        NemochonkMTPDeviceRunner,
+    )
+    from hipengine.runtime.nemochonk_reference import NemochonkReference, round_bf16
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    host = NemochonkHostWeights(spec, index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    mtp_runner = NemochonkMTPDeviceRunner(spec, weights, context_length=128)
+    try:
+        ref = NemochonkReference(spec, host)
+        tokens = list(range(10, 22))
+        rng = np.random.default_rng(1)
+        hidden = round_bf16(
+            rng.standard_normal((len(tokens), spec.hidden_size)).astype(np.float32) * 0.1
+        )
+        mtp_runner.reset()
+        ref.reset()
+        device_logits, device_hidden = mtp_runner.forward(
+            tokens, hidden, all_logits=True, return_hidden=True
+        )
+        reference_logits, reference_hidden = ref.mtp_forward(
+            tokens, hidden, return_hidden=True
+        )
+        np.testing.assert_allclose(device_logits, reference_logits, atol=2e-5, rtol=2e-5)
+        np.testing.assert_allclose(device_hidden, reference_hidden, atol=2e-5, rtol=2e-5)
+
+        mtp_runner.reset()
+        ref.reset()
+        first = mtp_runner.forward(tokens[:5], hidden[:5], all_logits=True)
+        second = mtp_runner.forward(tokens[5:], hidden[5:], all_logits=True)
+        np.testing.assert_allclose(
+            np.concatenate((first, second), axis=0),
+            reference_logits,
+            atol=2e-5,
+            rtol=2e-5,
+        )
+
+        mtp_runner.reset()
+        ref.reset()
+        rows = []
+        for token, row_hidden in zip(tokens, hidden):
+            rows.append(mtp_runner.forward([token], row_hidden[None, :], all_logits=True))
+            np.testing.assert_allclose(
+                rows[-1], ref.mtp_forward([token], row_hidden[None, :]),
+                atol=2e-5, rtol=2e-5,
+            )
+        np.testing.assert_allclose(
+            np.concatenate(rows, axis=0), reference_logits, atol=2e-5, rtol=2e-5
+        )
+    finally:
+        mtp_runner.close()
+        weights.free()
+
+
+def test_generator_mtp_matches_ar(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        assert generator.supports_speculative_mtp
+        for temperature, seed in ((0.0, None), (0.8, 123)):
+            for prompt in ([5], [5, 6, 7, 8], list(range(5, 17))):
+                request = GenerationRequest(
+                    prompts=[tuple(prompt)],
+                    max_tokens=12,
+                    temperature=temperature,
+                    top_p=1.0,
+                    ignore_eos=True,
+                    seed=seed,
+                )
+                ar = generator.generate_detailed(request)[0]
+                mtp = generator.generate_speculative_mtp_detailed(request)[0]
+                assert mtp.generated_token_ids == ar.generated_token_ids
+                assert mtp.text == ar.text
+        # A stop token on the first emitted token exits before MTP prefill.
+        first = generator.generate_detailed(
+            GenerationRequest(
+                prompts=[(5, 6, 7, 8)],
+                max_tokens=1,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+        )[0]
+        stopped = generator.generate_speculative_mtp_detailed(
+            GenerationRequest(
+                prompts=[(5, 6, 7, 8)],
+                max_tokens=1,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+        )[0]
+        assert stopped.generated_token_ids == first.generated_token_ids
+    finally:
+        generator.close()

@@ -1,0 +1,748 @@
+"""Public generation for NemoChonk / Mistral Large 5 checkpoints."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.registry import (
+    FinishDetails,
+    GenerationOutput,
+    GenerationRequest,
+    register_text_generator,
+)
+from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
+from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
+from hipengine.loading.nemochonk import load_nemochonk_spec
+from hipengine.loading.safetensors import WeightIndex
+from hipengine.models.nemochonk import (
+    NEMOCHONK,
+    NEMOCHONK_DEFAULT_QUANT,
+    NemochonkCapabilityMiss,
+    NemochonkSpec,
+)
+from hipengine.runtime.nemochonk_device import (
+    NemochonkDeviceRunner,
+    NemochonkDeviceWeights,
+    NemochonkMTPDeviceRunner,
+)
+from hipengine.tokenization.nemochonk import TekkenTokenizer
+
+_NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
+
+
+def _message_content(message: Mapping[str, Any]) -> str:
+    content = message.get("content", "")
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text", "")) if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    return str(content)
+
+
+def render_nemochonk_chat_prompt(
+    messages: Sequence[Any],
+    tokenizer: TekkenTokenizer,
+    *,
+    tools: Sequence[Any] | None = None,
+    enable_thinking: bool = True,
+    add_generation_prompt: bool = True,
+    reasoning_effort: str | None = None,
+) -> str:
+    """Render a Mistral v15 chat transcript to literal Tekken prompt text."""
+
+    if tools:
+        raise NotImplementedError("NemoChonk server tool-call rendering is not implemented")
+    if reasoning_effort is None:
+        reasoning_effort = "high" if enable_thinking else "low"
+    pieces: list[str] = [tokenizer.special_tokens[tokenizer.bos_id]]
+    settings_emitted = False
+    normalized = [
+        message.model_dump() if hasattr(message, "model_dump") else dict(message)
+        for message in messages
+    ]
+    if not normalized:
+        normalized = [{"role": "user", "content": ""}]
+    for message in normalized:
+        role = str(message.get("role", "user"))
+        content = _message_content(message)
+        if role == "system":
+            pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[SYSTEM_PROMPT]"]])
+            pieces.append(content)
+            pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[/SYSTEM_PROMPT]"]])
+        elif role == "user":
+            if not settings_emitted:
+                settings = {"reasoning_effort": reasoning_effort}
+                pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[MODEL_SETTINGS]"]])
+                pieces.append(json.dumps(settings, ensure_ascii=False, sort_keys=True))
+                pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[/MODEL_SETTINGS]"]])
+                settings_emitted = True
+            pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[INST]"]])
+            pieces.append(content)
+            pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[/INST]"]])
+        elif role == "assistant":
+            pieces.append(content)
+            pieces.append(tokenizer.special_tokens[tokenizer.eos_id])
+        else:
+            raise ValueError(f"unsupported chat role {role!r}")
+    if add_generation_prompt and normalized[-1].get("role") != "user":
+        pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[INST]"]])
+    return "".join(pieces)
+
+
+@dataclass
+class NemochonkGenerator:
+    """NemoChonk text generator on resident BF16 trunk + MXFP4 expert weights."""
+
+    model_path: str | Path
+    weight_index: WeightIndex
+    model_plugin: Any
+    backend: str = "hip_gfx1151"
+    context_length: int | None = None
+    execution_profile: str | None = None
+    spec: NemochonkSpec = field(init=False)
+    tokenizer: TekkenTokenizer = field(init=False)
+    max_prompt_tokens: int = field(init=False)
+    _weights: NemochonkDeviceWeights | None = field(default=None, init=False, repr=False)
+    _runner: NemochonkDeviceRunner | None = field(default=None, init=False, repr=False)
+    _mtp_runner: NemochonkMTPDeviceRunner | None = field(default=None, init=False, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
+    _load_seconds: float | None = field(default=None, init=False, repr=False)
+    last_generation_seconds: float | None = field(default=None, init=False, repr=False)
+
+    supports_speculative_mtp = False
+    supports_stream_many = False
+    supports_resident_session_kv = False
+    supports_stream_logprobs = False
+    server_plain_ar_max_active_requests = 1
+    chat_template_family = "mistral_v15"
+    execution_path = _NEMOCHONK_RESIDENT_PATH
+
+    def __post_init__(self) -> None:
+        self.model_path = Path(self.weight_index.model_path).expanduser().resolve()
+        self.backend = resolve_backend(self.backend)
+        if not self.backend.startswith("hip_"):
+            raise NemochonkCapabilityMiss(
+                f"NemoChonk device runtime requires a HIP backend, got {self.backend!r}"
+            )
+        self.spec = load_nemochonk_spec(self.weight_index)
+        if self.execution_profile not in (None, "strict", "default"):
+            raise ValueError(
+                f"unsupported NemoChonk execution profile {self.execution_profile!r}"
+            )
+        self.context_length = (
+            min(self.spec.max_position_embeddings, 8192)
+            if self.context_length is None
+            else self._validate_context(self.context_length)
+        )
+        self.tokenizer = TekkenTokenizer.from_model_path(self.model_path)
+        self.max_prompt_tokens = self.context_length
+        self.supports_speculative_mtp = self.spec.mtp is not None
+
+    # -- construction ------------------------------------------------------
+    def _validate_context(self, tokens: int) -> int:
+        context = int(tokens)
+        if context <= 0:
+            raise ValueError("context_length must be positive")
+        if context > self.spec.max_position_embeddings:
+            raise ValueError(
+                f"context_length {context} exceeds the checkpoint's "
+                f"{self.spec.max_position_embeddings} positions"
+            )
+        return context
+
+    def declare_max_sequence_length(self, tokens: int) -> None:
+        requested = self._validate_context(tokens)
+        if self._runner is not None:
+            if requested != self.context_length:
+                raise RuntimeError(
+                    "the NemoChonk context cannot change after the resident cache exists"
+                )
+            return
+        self.context_length = requested
+        self.max_prompt_tokens = requested
+
+    def declare_serving_capacity(self, capacity: int | None) -> None:
+        if capacity is not None and int(capacity) > 1:
+            raise NotImplementedError(
+                f"the NemoChonk path serves 1 resident request, not {int(capacity)}; "
+                "batched decode needs paged attention"
+            )
+
+    # -- text --------------------------------------------------------------
+    def tokenize(self, text: str) -> tuple[int, ...]:
+        return self.tokenizer.encode_special(str(text))
+
+    def tokenize_chat(
+        self,
+        user: str,
+        *,
+        system: str | None = None,
+        enable_thinking: bool = True,
+    ) -> tuple[int, ...]:
+        return self.tokenizer.encode_chat(
+            str(user), system=system, enable_thinking=enable_thinking
+        )
+
+    def count_tokens(self, text: str) -> int:
+        return len(self.tokenize(text))
+
+    def decode(self, token_ids: Sequence[int], *, skip_special: bool = False) -> str:
+        return self.tokenizer.decode(token_ids, skip_special=skip_special)
+
+    detokenize = decode
+
+    def render_chat_prompt(
+        self,
+        messages: Sequence[Any],
+        *,
+        tools: Sequence[Any] | None = None,
+        enable_thinking: bool = True,
+        add_generation_prompt: bool = True,
+        reasoning_effort: str | None = None,
+    ) -> str:
+        return render_nemochonk_chat_prompt(
+            messages,
+            self.tokenizer,
+            tools=tools,
+            enable_thinking=enable_thinking,
+            add_generation_prompt=add_generation_prompt,
+            reasoning_effort=reasoning_effort,
+        )
+
+    # -- lifecycle ---------------------------------------------------------
+    def _ensure_runner(self) -> NemochonkDeviceRunner:
+        if self._runner is not None:
+            return self._runner
+        started = time.perf_counter()
+        target_arch = hip_target_arch_for_backend(self.backend)
+        weights = NemochonkDeviceWeights(self.spec, self.weight_index, target_arch=target_arch)
+        try:
+            runner = NemochonkDeviceRunner(
+                self.spec, weights, context_length=self.context_length
+            )
+        except Exception:
+            weights.free()
+            raise
+        self._weights = weights
+        self._runner = runner
+        self._load_seconds = time.perf_counter() - started
+        return runner
+
+    def _ensure_mtp_runner(self) -> NemochonkMTPDeviceRunner:
+        if self.spec.mtp is None:
+            raise NemochonkCapabilityMiss(
+                "checkpoint declares no MTP head; speculative MTP is unavailable"
+            )
+        if self.spec.mtp.n_layers != 1:
+            raise NemochonkCapabilityMiss(
+                f"MTP n_layers={self.spec.mtp.n_layers} is not implemented "
+                "(only a single shared layer)"
+            )
+        if self._mtp_runner is not None:
+            return self._mtp_runner
+        self._ensure_runner()
+        assert self._weights is not None
+        try:
+            mtp_runner = NemochonkMTPDeviceRunner(
+                self.spec, self._weights, context_length=self.context_length
+            )
+        except Exception:
+            raise
+        self._mtp_runner = mtp_runner
+        return mtp_runner
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._mtp_runner is not None:
+                self._mtp_runner.close()
+                self._mtp_runner = None
+            if self._runner is not None:
+                self._runner.close()
+                self._runner = None
+            if self._weights is not None:
+                self._weights.free()
+                self._weights = None
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("NemoChonk generator is closed")
+
+    # -- generation --------------------------------------------------------
+    def generate(self, request: GenerationRequest) -> list[str]:
+        return [output.text for output in self.generate_detailed(request)]
+
+    def generate_detailed(self, request: GenerationRequest) -> tuple[GenerationOutput, ...]:
+        self._validate_request(request)
+        with self._lock:
+            self._require_open()
+            prompt_ids = tuple(
+                self._prompt_ids(request, row_index)
+                for row_index in range(len(request.prompts))
+            )
+            for ids in prompt_ids:
+                self._validate_prompt_length(len(ids), request.max_tokens)
+            runner = self._ensure_runner()
+            outputs: list[GenerationOutput] = []
+            for row_index in range(len(request.prompts)):
+                raise_if_generation_deadline_expired(request)
+                outputs.append(
+                    self._generate_row(runner, request, row_index, prompt_ids[row_index])
+                )
+            return tuple(outputs)
+
+    def _prompt_ids(self, request: GenerationRequest, row_index: int) -> Sequence[int]:
+        prompt_ids = request.prompt_token_ids(row_index, self.tokenize)
+        if not prompt_ids:
+            raise ValueError("the prompt produced no token ids")
+        return prompt_ids
+
+    def _validate_prompt_length(self, prompt_tokens: int, max_tokens: int) -> None:
+        if prompt_tokens > self.max_prompt_tokens:
+            raise ValueError(
+                f"prompt of {prompt_tokens} tokens exceeds the "
+                f"{self.max_prompt_tokens}-token context"
+            )
+        if prompt_tokens + max_tokens > self.context_length:
+            raise ValueError(
+                f"prompt of {prompt_tokens} tokens plus {max_tokens} generated "
+                f"tokens exceeds the {self.context_length}-token context"
+            )
+
+    def _prefill(self, runner: NemochonkDeviceRunner, prompt_ids: Sequence[int]) -> np.ndarray:
+        runner.reset()
+        chunk = runner.max_tokens
+        logits: np.ndarray | None = None
+        for offset in range(0, len(prompt_ids), chunk):
+            part = prompt_ids[offset : offset + chunk]
+            last = offset + len(part) >= len(prompt_ids)
+            result = runner.forward(
+                part,
+                compute_logits=last,
+            )
+            if last:
+                logits = result
+        if logits is None:
+            raise RuntimeError("the NemoChonk prompt pass returned no logits")
+        return np.asarray(logits[0], dtype=np.float32)
+
+    def _prefill_with_hidden(
+        self, runner: NemochonkDeviceRunner, prompt_ids: Sequence[int]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        runner.reset()
+        chunk = runner.max_tokens
+        logits: np.ndarray | None = None
+        hidden_chunks: list[np.ndarray] = []
+        for offset in range(0, len(prompt_ids), chunk):
+            part = prompt_ids[offset : offset + chunk]
+            last = offset + len(part) >= len(prompt_ids)
+            result = runner.forward(
+                part,
+                compute_logits=last,
+                return_hidden=True,
+            )
+            if last:
+                logits, hidden_part = result
+            else:
+                hidden_part = result
+            hidden_chunks.append(np.asarray(hidden_part, dtype=np.float32))
+        if logits is None:
+            raise RuntimeError("the NemoChonk prompt pass returned no logits")
+        hidden = (
+            hidden_chunks[0]
+            if len(hidden_chunks) == 1
+            else np.concatenate(hidden_chunks, axis=0)
+        )
+        return np.asarray(logits[0], dtype=np.float32), hidden
+
+    def _generate_row_mtp(
+        self,
+        runner: NemochonkDeviceRunner,
+        mtp_runner: NemochonkMTPDeviceRunner,
+        request: GenerationRequest,
+        row_index: int,
+        prompt_ids: Sequence[int],
+    ) -> GenerationOutput:
+        spec = self.spec
+        mtp = spec.mtp
+        assert mtp is not None
+        started = time.perf_counter()
+        row_logits, target_hidden = self._prefill_with_hidden(runner, prompt_ids)
+        state = RowSamplingState(
+            prompt_tokens=prompt_ids,
+            seed=row_seed_for_index(request, row_index),
+            row_index=row_index,
+        )
+        generated: list[int] = []
+        finish_reason = "length"
+        eos_token_id: int | None = None
+        stop_ids = set(request.stop_token_ids)
+        configured_eos = (
+            self.tokenizer.eos_id
+            if request.eos_token_id is None
+            else int(request.eos_token_id)
+        )
+        sampler_mode = "greedy"
+
+        def select(logits_row: np.ndarray) -> int:
+            nonlocal sampler_mode
+            selection = select_token(
+                logits_row,
+                request,
+                state,
+                token_text_for_id=self.tokenizer.decode_token,
+            )
+            sampler_mode = (
+                "greedy" if request.temperature <= 0.0 else str(selection.mode.value)
+            )
+            return int(selection.token_id)
+
+        def emit(token_id: int) -> bool:
+            nonlocal finish_reason, eos_token_id
+            generated.append(token_id)
+            if token_id in stop_ids:
+                finish_reason = "stop"
+                eos_token_id = token_id
+                return True
+            if not request.ignore_eos and token_id == configured_eos:
+                finish_reason = "stop"
+                eos_token_id = token_id
+                return True
+            if len(generated) >= request.max_tokens:
+                finish_reason = "length"
+                return True
+            return False
+
+        root_token = select(row_logits)
+        done = emit(root_token)
+        if not done:
+            # MTP prefill pairs token x_{t+1} with target hidden h_t at
+            # position t, predicting x_{t+2}. Its last position pairs root
+            # token x_n with h_{n-1} and predicts x_{n+1}.
+            mtp_tokens = list(prompt_ids[1:]) + [root_token]
+            mtp_hidden = target_hidden
+            mtp_runner.reset()
+            draft_logits = None
+            draft_hidden = None
+            mtp_chunk = mtp_runner.max_tokens
+            for offset in range(0, len(mtp_tokens), mtp_chunk):
+                part_tokens = mtp_tokens[offset : offset + mtp_chunk]
+                part_hidden = mtp_hidden[offset : offset + len(part_tokens)]
+                last = offset + len(part_tokens) >= len(mtp_tokens)
+                result = mtp_runner.forward(
+                    part_tokens,
+                    part_hidden,
+                    start_pos=offset,
+                    compute_logits=last,
+                    return_hidden=last,
+                )
+                if last:
+                    logits_part, hidden_part = result
+                    draft_logits = np.asarray(logits_part[-1], dtype=np.float32)
+                    draft_hidden = np.asarray(hidden_part[-1], dtype=np.float32)
+            if draft_logits is None or draft_hidden is None:
+                raise RuntimeError("MTP prefill returned no draft logits")
+            depth = max(1, int(mtp.depth))
+            while True:
+                raise_if_generation_deadline_expired(request)
+                n = runner.position
+                remaining = request.max_tokens - len(generated)
+                budget = max(1, min(depth, remaining))
+                candidates: list[int] = []
+                cur_logits = draft_logits
+                cur_hidden = draft_hidden
+                cur_pos = mtp_runner.position
+                for j in range(budget):
+                    candidate = int(np.argmax(cur_logits))
+                    candidates.append(candidate)
+                    if j + 1 < budget:
+                        step_logits, step_hidden = mtp_runner.forward(
+                            [candidate],
+                            cur_hidden[None, :],
+                            start_pos=cur_pos,
+                            compute_logits=True,
+                            return_hidden=True,
+                        )
+                        cur_logits = np.asarray(step_logits[-1], dtype=np.float32)
+                        cur_hidden = np.asarray(step_hidden[-1], dtype=np.float32)
+                        cur_pos += 1
+                # Verify root + drafts in one target forward. GDP snapshots
+                # let a rejected suffix roll back without replaying tokens.
+                batch_tokens = [root_token] + candidates
+                batch_rows = len(batch_tokens)
+                batch_logits, batch_hidden = runner.forward(
+                    batch_tokens,
+                    start_pos=n,
+                    update_position=False,
+                    all_logits=True,
+                    return_hidden=True,
+                    save_snapshots=True,
+                )
+                batch_logits = np.asarray(batch_logits, dtype=np.float32)
+                batch_hidden = np.asarray(batch_hidden, dtype=np.float32)
+                accepted_drafts = 0
+                stopped = False
+                correction: int | None = None
+                for j in range(budget):
+                    target_token = select(batch_logits[j])
+                    stopped = emit(target_token)
+                    if target_token == candidates[j]:
+                        accepted_drafts += 1
+                        if stopped:
+                            break
+                        continue
+                    correction = target_token
+                    break
+                if stopped:
+                    break
+                if correction is not None:
+                    # Accepted prefix is root + accepted_drafts drafts.
+                    accepted = 1 + accepted_drafts
+                    runner.restore_gdp_snapshot(accepted)
+                    runner.position = n + accepted
+                    trim_pos = n + accepted - 1
+                    mtp_runner.trim(trim_pos)
+                    step_logits, step_hidden = mtp_runner.forward(
+                        [correction],
+                        batch_hidden[accepted - 1][None, :],
+                        start_pos=trim_pos,
+                        compute_logits=True,
+                        return_hidden=True,
+                    )
+                    draft_logits = np.asarray(step_logits[-1], dtype=np.float32)
+                    draft_hidden = np.asarray(step_hidden[-1], dtype=np.float32)
+                    root_token = correction
+                    continue
+                # All drafts accepted: batch_logits[-1] predicts the bonus.
+                bonus = select(batch_logits[batch_rows - 1])
+                stopped = emit(bonus)
+                if stopped:
+                    break
+                runner.position = n + batch_rows
+                trim_pos = mtp_runner.position
+                mtp_runner.trim(trim_pos)
+                last_draft = candidates[-1]
+                mtp_runner.forward(
+                    [last_draft],
+                    batch_hidden[batch_rows - 2][None, :],
+                    start_pos=trim_pos,
+                    compute_logits=False,
+                    return_hidden=False,
+                )
+                step_logits, step_hidden = mtp_runner.forward(
+                    [bonus],
+                    batch_hidden[batch_rows - 1][None, :],
+                    start_pos=trim_pos + 1,
+                    compute_logits=True,
+                    return_hidden=True,
+                )
+                draft_logits = np.asarray(step_logits[-1], dtype=np.float32)
+                draft_hidden = np.asarray(step_hidden[-1], dtype=np.float32)
+                root_token = bonus
+        text = self.tokenizer.decode(generated, skip_special=False)
+        self.last_generation_seconds = time.perf_counter() - started
+        return GenerationOutput(
+            text=text,
+            generated_token_ids=tuple(generated),
+            prompt_tokens=len(prompt_ids),
+            finish_details=FinishDetails(
+                reason=finish_reason,
+                eos_token_id=eos_token_id,
+                length_limit=request.max_tokens if finish_reason == "length" else None,
+                sampler_mode=sampler_mode,
+                phase="decode",
+            ),
+        )
+
+    def generate_speculative_mtp_detailed(
+        self, request: GenerationRequest
+    ) -> tuple[GenerationOutput, ...]:
+        self._validate_request(request, speculative=True)
+        if self.spec.mtp is None:
+            raise NemochonkCapabilityMiss(
+                "checkpoint declares no MTP head; speculative MTP is unavailable"
+            )
+        with self._lock:
+            self._require_open()
+            prompt_ids = tuple(
+                self._prompt_ids(request, row_index)
+                for row_index in range(len(request.prompts))
+            )
+            for ids in prompt_ids:
+                self._validate_prompt_length(len(ids), request.max_tokens)
+            runner = self._ensure_runner()
+            mtp_runner = self._ensure_mtp_runner()
+            outputs: list[GenerationOutput] = []
+            for row_index in range(len(request.prompts)):
+                raise_if_generation_deadline_expired(request)
+                outputs.append(
+                    self._generate_row_mtp(
+                        runner,
+                        mtp_runner,
+                        request,
+                        row_index,
+                        prompt_ids[row_index],
+                    )
+                )
+            return tuple(outputs)
+
+    def _generate_row(
+        self,
+        runner: NemochonkDeviceRunner,
+        request: GenerationRequest,
+        row_index: int,
+        prompt_ids: Sequence[int],
+    ) -> GenerationOutput:
+        started = time.perf_counter()
+        row_logits = self._prefill(runner, prompt_ids)
+        state = RowSamplingState(
+            prompt_tokens=prompt_ids,
+            seed=row_seed_for_index(request, row_index),
+            row_index=row_index,
+        )
+        generated: list[int] = []
+        finish_reason = "length"
+        eos_token_id: int | None = None
+        stop_ids = set(request.stop_token_ids)
+        configured_eos = (
+            self.tokenizer.eos_id
+            if request.eos_token_id is None
+            else int(request.eos_token_id)
+        )
+        sampler_mode = "greedy"
+        for step in range(request.max_tokens):
+            raise_if_generation_deadline_expired(request)
+            selection = select_token(
+                row_logits,
+                request,
+                state,
+                token_text_for_id=self.tokenizer.decode_token,
+            )
+            sampler_mode = "greedy" if request.temperature <= 0.0 else str(selection.mode.value)
+            token_id = int(selection.token_id)
+            generated.append(token_id)
+            if token_id in stop_ids:
+                finish_reason = "stop"
+                eos_token_id = token_id
+                break
+            if not request.ignore_eos and token_id == configured_eos:
+                finish_reason = "stop"
+                eos_token_id = token_id
+                break
+            if step + 1 >= request.max_tokens:
+                break
+            next_logits = runner.forward([token_id])
+            row_logits = np.asarray(next_logits[0], dtype=np.float32)
+        text = self.tokenizer.decode(generated, skip_special=False)
+        self.last_generation_seconds = time.perf_counter() - started
+        return GenerationOutput(
+            text=text,
+            generated_token_ids=tuple(generated),
+            prompt_tokens=len(prompt_ids),
+            finish_details=FinishDetails(
+                reason=finish_reason,
+                eos_token_id=eos_token_id,
+                length_limit=request.max_tokens if finish_reason == "length" else None,
+                sampler_mode=sampler_mode,
+                phase="decode",
+            ),
+        )
+
+    # -- refusals ----------------------------------------------------------
+    def _validate_request(self, request: GenerationRequest, *, speculative: bool = False) -> None:
+        blockers: list[str] = []
+        if request.grammar is not None:
+            blockers.append("grammar-constrained decoding")
+        if request.tool_call_constraint is not None:
+            blockers.append("tool-call constraints")
+        if request.json_object_close_forcing:
+            blockers.append("json_object close forcing")
+        if request.thinking_hard_token_cap is not None or request.thinking_close_token_ids:
+            blockers.append("thinking budgets")
+        if request.forced_tokens_pending or request.post_thinking_forced_tokens_pending:
+            blockers.append("forced-token queues")
+        if request.stop_token_sequences:
+            blockers.append("multi-token stop sequences")
+        if request.force_sequence_completion_token_sequences:
+            blockers.append("forced sequence completion")
+        if request.logprobs or request.top_logprobs:
+            blockers.append("logprobs")
+        if request.resident_session_key is not None:
+            blockers.append("resident session KV")
+        if (
+            not speculative
+            and (
+                request.speculative_mtp_static_eligibility is not None
+                or request.speculative_mtp_automatic
+            )
+        ):
+            blockers.append("speculative MTP")
+        if request.kv_storage not in {"auto", "bf16"}:
+            blockers.append(f"kv_storage={request.kv_storage!r} (this path stores BF16)")
+        if blockers:
+            raise NotImplementedError(
+                "the NemoChonk path does not implement: " + ", ".join(blockers)
+            )
+
+
+def _make_generator(
+    *,
+    model_path: str | Path,
+    weight_index: WeightIndex,
+    model_plugin: Any,
+    backend: str,
+    max_sequence_length: int | None = None,
+    execution_profile: str | None = None,
+) -> NemochonkGenerator:
+    generator = NemochonkGenerator(
+        model_path=model_path,
+        weight_index=weight_index,
+        model_plugin=model_plugin,
+        backend=backend,
+        execution_profile=execution_profile,
+    )
+    if max_sequence_length is not None:
+        generator.declare_max_sequence_length(int(max_sequence_length))
+    return generator
+
+
+def make_nemochonk_generator_gfx1100(**kwargs: Any) -> NemochonkGenerator:
+    return _make_generator(backend="hip_gfx1100", **kwargs)
+
+
+def make_nemochonk_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
+    return _make_generator(backend="hip_gfx1151", **kwargs)
+
+
+register_text_generator(
+    model=NEMOCHONK.name,
+    backend="hip_gfx1100",
+    quant=NEMOCHONK_DEFAULT_QUANT,
+    factory=make_nemochonk_generator_gfx1100,
+)
+register_text_generator(
+    model=NEMOCHONK.name,
+    backend="hip_gfx1151",
+    quant=NEMOCHONK_DEFAULT_QUANT,
+    factory=make_nemochonk_generator_gfx1151,
+)
+
+__all__ = [
+    "NemochonkGenerator",
+    "make_nemochonk_generator_gfx1100",
+    "make_nemochonk_generator_gfx1151",
+    "render_nemochonk_chat_prompt",
+]

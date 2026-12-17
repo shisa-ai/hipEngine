@@ -37,6 +37,18 @@ from hipengine.models.moonshine import (
     MoonshineModelSpec,
 )
 from hipengine.models.muse_glimmer import MUSE_GLIMMER_GGUF, MuseGlimmerGGUFModel
+from hipengine.models.nemochonk import (
+    NEMOCHONK,
+    NEMOCHONK_ARCHITECTURES,
+    NEMOCHONK_DEFAULT_QUANT,
+    NEMOCHONK_NAME,
+    NemochonkCapabilityMiss,
+    NemochonkModel,
+    NemochonkSpec,
+    map_nemochonk_mtp_weight_name,
+    map_nemochonk_weight_name,
+    parse_nemochonk_spec,
+)
 from hipengine.models.qwen35 import (
     QWEN35_GGUF,
     QWEN35_MOE_GGUF,
@@ -108,6 +120,16 @@ __all__ = [
     "MAPLE_LAYER_PATTERN",
     "MOONSHINE",
     "MUSE_GLIMMER_GGUF",
+    "NEMOCHONK",
+    "NEMOCHONK_ARCHITECTURES",
+    "NEMOCHONK_DEFAULT_QUANT",
+    "NEMOCHONK_NAME",
+    "NemochonkCapabilityMiss",
+    "NemochonkModel",
+    "NemochonkSpec",
+    "map_nemochonk_mtp_weight_name",
+    "map_nemochonk_weight_name",
+    "parse_nemochonk_spec",
     "QWEN35_GGUF",
     "QWEN35_MOE_GGUF",
     "QWEN35_PARO_MOE",

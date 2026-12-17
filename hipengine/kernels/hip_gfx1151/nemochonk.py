@@ -1,0 +1,272 @@
+"""ctypes launchers for the NemoChonk / Mistral Large 5 glue kernels."""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+
+from hipengine.core.build import build_hip
+from hipengine.core.ctypes_cache import signed_kernel_fn
+from hipengine.core.hip import get_hip_runtime
+
+_V = ctypes.c_void_p
+_I = ctypes.c_int
+_I64 = ctypes.c_int64
+_F = ctypes.c_float
+_S = ctypes.c_void_p
+
+_LIBRARIES: dict[str, ctypes.CDLL] = {}
+_FUNCTIONS: dict[tuple[str, str], object] = {}
+
+
+def build_nemochonk_glue(target_arch: str = "gfx1151") -> ctypes.CDLL:
+    library = _LIBRARIES.get(target_arch)
+    if library is None:
+        library = build_hip(
+            sources=[Path(__file__).with_suffix(".hip")],
+            family="nemochonk_glue",
+            target_arch=target_arch,
+            extra_flags=("-ffp-contract=off",),
+        )
+        _LIBRARIES[target_arch] = library
+    return library
+
+
+def _fn(target_arch: str, symbol: str, argtypes, *, library=None, runtime=None):
+    if library is not None:
+        return signed_kernel_fn(library, symbol, (*argtypes, _S), ctypes.c_int)
+    key = (target_arch, symbol)
+    fn = _FUNCTIONS.get(key)
+    if fn is None:
+        fn = _FUNCTIONS[key] = signed_kernel_fn(
+            build_nemochonk_glue(target_arch), symbol, (*argtypes, _S), ctypes.c_int
+        )
+    return fn
+
+
+def _launch(fn, args, runtime):
+    status = fn(*args, 0)
+    if status:
+        if runtime is None:
+            runtime = get_hip_runtime()
+        runtime.check(status)
+
+
+class NemochonkGlue:
+    """Bound launchers for one target architecture and HIP stream."""
+
+    def __init__(self, target_arch: str = "gfx1151", *, stream: int = 0, library=None, runtime=None):
+        self.target_arch = target_arch
+        self.stream = stream
+        self.library = library
+        self.runtime = runtime
+
+    def _call(self, symbol: str, argtypes, args) -> None:
+        fn = _fn(self.target_arch, symbol, argtypes, library=self.library, runtime=self.runtime)
+        status = fn(*args, self.stream)
+        if status:
+            runtime = self.runtime or get_hip_runtime()
+            runtime.check(status)
+
+    def rms_norm(self, x, weight, out, rows, hidden, eps):
+        self._call(
+            "hipengine_nemochonk_rms_norm_bf16",
+            (_V, _V, _V, _I, _I, _F),
+            (x, weight, out, rows, hidden, eps),
+        )
+
+    def group_rms_norm_gated(self, x, gate, weight, out, rows, heads, head_dim, eps):
+        self._call(
+            "hipengine_nemochonk_group_rms_norm_gated_bf16",
+            (_V, _V, _V, _V, _I, _I, _I, _F),
+            (x, gate, weight, out, rows, heads, head_dim, eps),
+        )
+
+    def layer_norm(self, x, weight, bias, out, rows, width, eps):
+        self._call(
+            "hipengine_nemochonk_layer_norm_bf16",
+            (_V, _V, _V, _V, _I, _I, _F),
+            (x, weight, bias, out, rows, width, eps),
+        )
+
+    def wide_read(self, streams, read_logit, norm_weight, out, rows, hidden, stream_count, eps):
+        self._call(
+            "hipengine_nemochonk_wide_read_bf16",
+            (_V, _V, _V, _V, _I, _I, _I, _F),
+            (streams, read_logit, norm_weight, out, rows, hidden, stream_count, eps),
+        )
+
+    def wide_write(self, streams, update, extra_update, write_logit, retention_logit, max_forget, out,
+                   rows, hidden, stream_count, has_extra):
+        self._call(
+            "hipengine_nemochonk_wide_write_bf16",
+            (_V, _V, _V, _V, _V, _F, _V, _I, _I, _I, _I),
+            (streams, update, extra_update, write_logit, retention_logit, max_forget, out,
+             rows, hidden, stream_count, has_extra),
+        )
+
+    def add_bf16(self, a, b, out, count):
+        self._call("hipengine_nemochonk_add_bf16", (_V, _V, _V, _I64), (a, b, out, count))
+
+    def concat_two(self, a, b, out, rows, width):
+        self._call("hipengine_nemochonk_concat_two_bf16", (_V, _V, _V, _I, _I), (a, b, out, rows, width))
+
+    def clamped_relu2(self, x, out, count, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_clamped_relu2_bf16",
+            (_V, _V, _I64, _F),
+            (x, out, count, clamp_scale),
+        )
+
+    def f32_to_bf16(self, x, out, count):
+        self._call("hipengine_nemochonk_f32_to_bf16", (_V, _V, _I64), (x, out, count))
+
+    def weighted_accum(self, x, accum, weight, count):
+        self._call(
+            "hipengine_nemochonk_weighted_accum_f32",
+            (_V, _V, _F, _I64),
+            (x, accum, weight, count),
+        )
+
+    def embed(self, table, ids, out, tokens, hidden):
+        self._call(
+            "hipengine_nemochonk_embed_bf16",
+            (_V, _V, _V, _I, _I),
+            (table, ids, out, tokens, hidden),
+        )
+
+    def repeat_streams(self, embed, streams, tokens, hidden, stream_count):
+        self._call(
+            "hipengine_nemochonk_repeat_streams_bf16",
+            (_V, _V, _I, _I, _I),
+            (embed, streams, tokens, hidden, stream_count),
+        )
+
+    def copy_rows(self, src, src_stride, dst, dst_stride, tokens, width, src_offset=0):
+        self._call(
+            "hipengine_nemochonk_copy_rows_bf16",
+            (_V, _I64, _V, _I64, _I, _I, _I),
+            (src, src_stride, dst, dst_stride, tokens, width, src_offset),
+        )
+
+    def gdp_conv(self, mixed, conv_weight, history, out, tokens, conv_dim, kernel_size,
+                 mixed_stride=None, history_snapshots=0, snapshot_tokens=0):
+        if mixed_stride is None:
+            mixed_stride = conv_dim
+        self._call(
+            "hipengine_nemochonk_gdp_conv_bf16",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _V, _I),
+            (mixed, conv_weight, history, out, tokens, conv_dim, kernel_size, mixed_stride,
+             history_snapshots, snapshot_tokens),
+        )
+
+    def gdp_recurrence(self, convolved, decay_logits, beta_logits, a_log, dt_bias, state, out,
+                       tokens, v_heads, qk_dim, v_dim, householder, decay_stride=None, beta_stride=None,
+                       state_snapshots=0, snapshot_tokens=0):
+        if decay_stride is None:
+            decay_stride = v_heads
+        if beta_stride is None:
+            beta_stride = v_heads * householder
+        self._call(
+            "hipengine_nemochonk_gdp_recurrence_bf16",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _I, _I, _V, _I),
+            (convolved, decay_logits, beta_logits, a_log, dt_bias, state, out,
+             tokens, v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
+             state_snapshots, snapshot_tokens),
+        )
+
+    def mqa_kv_append(self, k, v, k_cache, v_cache, start_pos, tokens, width):
+        self._call(
+            "hipengine_nemochonk_mqa_kv_append_bf16",
+            (_V, _V, _V, _V, _I, _I, _I),
+            (k, v, k_cache, v_cache, start_pos, tokens, width),
+        )
+
+    def indexer_k_append(self, k, cache, start_pos, tokens, width):
+        self._call(
+            "hipengine_nemochonk_indexer_k_append_bf16",
+            (_V, _V, _I, _I, _I),
+            (k, cache, start_pos, tokens, width),
+        )
+
+    def indexer_score(self, q, k_cache, weights, out, tokens, start_pos, n_heads, head_dim, capacity,
+                      weights_scale):
+        self._call(
+            "hipengine_nemochonk_indexer_score_bf16",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _I, _F),
+            (q, k_cache, weights, out, tokens, start_pos, n_heads, head_dim, capacity, weights_scale),
+        )
+
+    def mqa_dense_attention(self, q, k_cache, v_cache, out, tokens, start_pos, num_heads, head_dim, scale):
+        self._call(
+            "hipengine_nemochonk_mqa_dense_attention_bf16",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (q, k_cache, v_cache, out, tokens, start_pos, num_heads, head_dim, scale),
+        )
+
+    def mqa_sparse_attention(self, q, k_cache, v_cache, indices, out, tokens, num_heads, head_dim, topk,
+                             scale):
+        self._call(
+            "hipengine_nemochonk_mqa_sparse_attention_bf16",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (q, k_cache, v_cache, indices, out, tokens, num_heads, head_dim, topk, scale),
+        )
+
+    def mxfp4_gemv(self, x, w, scale, out, k, n):
+        self._call(
+            "hipengine_nemochonk_mxfp4_gemv_bf16",
+            (_V, _V, _V, _V, _I, _I),
+            (x, w, scale, out, k, n),
+        )
+
+    def mxfp4_gemm_relu2_multirow(self, x, w, scale, out, rows, k, n, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_mxfp4_gemm_relu2_multirow",
+            (_V, _V, _V, _V, _I, _I, _I, _F),
+            (x, w, scale, out, rows, k, n, clamp_scale),
+        )
+
+    def mxfp4_gemm_accum_multirow(self, x, w, scale, accum, weights, rows, k, n):
+        self._call(
+            "hipengine_nemochonk_mxfp4_gemm_accum_multirow",
+            (_V, _V, _V, _V, _V, _I, _I, _I),
+            (x, w, scale, accum, weights, rows, k, n),
+        )
+
+    def gather_rows_bf16(self, src, indices, dst, rows, width):
+        self._call(
+            "hipengine_nemochonk_gather_rows_bf16",
+            (_V, _V, _V, _I, _I),
+            (src, indices, dst, rows, width),
+        )
+
+    def pair_reduce_f32_to_bf16(self, pair_accum, slot_pair, out, tokens, top_k, width):
+        self._call(
+            "hipengine_nemochonk_pair_reduce_f32_to_bf16",
+            (_V, _V, _V, _I, _I, _I),
+            (pair_accum, slot_pair, out, tokens, top_k, width),
+        )
+
+    def mxfp4_gemv_relu2(self, x, w, scale, out, k, n, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_mxfp4_gemv_relu2_bf16",
+            (_V, _V, _V, _V, _I, _I, _F),
+            (x, w, scale, out, k, n, clamp_scale),
+        )
+
+    def gemv_bf16_f32_multirow(self, x, weight, out, rows, k, n):
+        self._call(
+            "hipengine_nemochonk_gemv_bf16_f32_multirow",
+            (_V, _V, _V, _I, _I, _I),
+            (x, weight, out, rows, k, n),
+        )
+
+    def mxfp4_gemv_accum(self, x, w, scale, accum, weight, k, n):
+        self._call(
+            "hipengine_nemochonk_mxfp4_gemv_accum_f32",
+            (_V, _V, _V, _V, _F, _I, _I),
+            (x, w, scale, accum, weight, k, n),
+        )
+
+
+__all__ = ["NemochonkGlue", "build_nemochonk_glue"]

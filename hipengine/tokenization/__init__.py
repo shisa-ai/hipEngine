@@ -9,6 +9,7 @@ from hipengine.tokenization.gguf import (
 )
 from hipengine.tokenization.identity import token_ids_sha256
 from hipengine.tokenization.maple import MapleTokenizer
+from hipengine.tokenization.nemochonk import TekkenTokenizer
 
 __all__ = [
     "Gemma4GGUFTokenizer",
@@ -17,5 +18,6 @@ __all__ = [
     "MapleTokenizer",
     "Qwen35GGUFTokenizer",
     "Qwen4ExpGGUFTokenizer",
+    "TekkenTokenizer",
     "token_ids_sha256",
 ]
