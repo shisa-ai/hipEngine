@@ -2239,10 +2239,65 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
     if replace or not is_registered(grouped_key):
         register(grouped_key, hy4_expert_gemm_q4k_i8, replace=replace)
 
+    from hipengine.kernels.hip_gfx1151.hy4_expert_super import hy4_expert_gate_up_super, hy4_expert_gemm_super
+
+    super_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "grouped_superblock_wmma_prefill_f32_f32")
+    if replace or not is_registered(super_key):
+        register(super_key, hy4_expert_gemm_super, replace=replace)
+    gate_up_key = KernelKey(_capability("BACKEND"), "moe_gate_up", "gguf_q4_k", "grouped_superblock_swiglu_f32")
+    if replace or not is_registered(gate_up_key):
+        register(gate_up_key, hy4_expert_gate_up_super, replace=replace)
+    for layer, variant, launcher in (
+        ('linear', 'single_part_superblock_f32', hy4_expert_gemm_super),
+        ('moe_gate_up', 'single_part_swiglu_f32', hy4_expert_gate_up_super),
+    ):
+        key = KernelKey(_capability('BACKEND'), layer, 'gguf_q4_k', variant)
+        if replace or not is_registered(key):
+            register(key, launcher, replace=replace)
+
+    from hipengine.kernels.hip_gfx1151.attention.hy4_value import (
+        full_scores, full_strided_value, half_scores, half_values, wmma_scores,
+    )
+
+    for variant, product in (('strided_fp32', full_scores), ('strided_fp16_acc32', half_scores),
+                             ('wmma_score_fp16_acc32', wmma_scores)):
+        score_key = KernelKey(_capability('BACKEND'), 'attention_score', 'fp32', variant)
+        if replace or not is_registered(score_key):
+            register(score_key, product, replace=replace)
+
+    for variant, product in (('full_strided_solution', full_strided_value), ('wmma_fp16_acc32', half_values)):
+        value_key = KernelKey(_capability('BACKEND'), 'attention_value', 'fp32', variant)
+        if replace or not is_registered(value_key):
+            register(value_key, product, replace=replace)
+
     # Per-head Q8_0 projections on the same tiling (expert = head).
     grouped_q8_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "grouped_i8_wmma_prefill_f32_f32")
     if replace or not is_registered(grouped_q8_key):
         register(grouped_q8_key, hy4_expert_gemm_q8_i8, replace=replace)
+
+    from hipengine.kernels.hip_gfx1151.hy4_expert_i8 import (
+        hy4_decode_panel_q8, hy4_decode_q4, hy4_dense_panel_q8_i8, hy4_dense_panel_q8_single, hy4_head_panel_q8_i8,
+    )
+
+    routed_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "selected_dot4_decode_f32")
+    if replace or not is_registered(routed_key):
+        register(routed_key, hy4_decode_q4, replace=replace)
+    decode_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_dot4_group16_decode_f32")
+    if replace or not is_registered(decode_key):
+        register(decode_key, hy4_decode_panel_q8, replace=replace)
+    single_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_single_i8_wmma_prefill_f32_f32")
+    if replace or not is_registered(single_key):
+        register(single_key, hy4_dense_panel_q8_single, replace=replace)
+
+    panel_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "dense_panel_i8_wmma_prefill_f32_f32")
+    if replace or not is_registered(panel_key):
+        register(panel_key, hy4_dense_panel_q8_i8, replace=replace)
+    head_panel_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "head_panel_i8_wmma_prefill_f32_f32")
+    if replace or not is_registered(head_panel_key):
+        register(head_panel_key, hy4_head_panel_q8_i8, replace=replace)
+    head_single_key = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "head_panel_single_i8_wmma_prefill_f32_f32")
+    if replace or not is_registered(head_single_key):
+        register(head_single_key, hy4_head_panel_q8_i8, replace=replace)
 
     # LDS-staged f32 dense Q8_0 tile. A production-gate candidate, not a default:
     # it is measured 1.23x to 2.22x faster than the exact coltile leaf across all

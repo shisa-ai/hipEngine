@@ -1,0 +1,640 @@
+{
+  "decision": "Reject paired tiles in the fused gate/up operator: all six captured-layer timing comparisons took longer. No product change or candidate model throughput measurement.",
+  "base": "80868d22abbcb12bbad64553de931f22deb3e6dc",
+  "model": "Nace Hy4 Flash Q4_K_M",
+  "gpu": "Radeon 8060S (gfx1151)",
+  "host": "zbook",
+  "platform_profile": "performance",
+  "backend": "hip_gfx1151",
+  "kernel": "7.3.0-5-cachyos",
+  "compiler": "HIP version: 7.15.26333-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/lhl/miniforge3/lib/python3.13/site-packages/_rocm_sdk_devel/lib/llvm/bin",
+  "environment": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "HIPENGINE_HIP_ARCH": "gfx1151"
+  },
+  "model_shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "prompt_fixture_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+  "llama_source_revision": "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+  "llama_binary_sha256": "65f20b010e0de07b69fad11e8fa567d57ef4f432118fda2bac282210d432028c",
+  "public_control": {
+    "workload": "One request, 512 input tokens, 33 greedy outputs, context 1024, four categories with three repetitions each. Geometric mean of per-case medians.",
+    "geomeans_tok_s": {
+      "hip_pp": 172.49994338542223,
+      "llama_pp": 245.51874375839222,
+      "hip_decode": 13.605356837974242,
+      "llama_decode": 11.054332184215967
+    },
+    "summary": {
+      "p512_prefill_ratio_geomean": 0.7025937846732158,
+      "exact_continuations": 12,
+      "route": "Hy4DeviceSession",
+      "cases": {
+        "code_merge_intervals-p512": {
+          "hip_pp": 174.7498254158439,
+          "llama_pp": 245.35396862440288,
+          "hip_decode": 13.692688646112021,
+          "llama_decode": 11.10721587221148,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "general_en_plan-p512": {
+          "hip_pp": 173.2198593713272,
+          "llama_pp": 246.6663904516982,
+          "hip_decode": 13.591033927911933,
+          "llama_decode": 11.211210088967958,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "general_ja_explain-p512": {
+          "hip_pp": 172.0446773142087,
+          "llama_pp": 247.75412338832794,
+          "hip_decode": 13.557049033526852,
+          "llama_decode": 10.895998376496243,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        },
+        "mixed_ja_en_review-p512": {
+          "hip_pp": 170.02005574428125,
+          "llama_pp": 242.33417030128484,
+          "hip_decode": 13.581050087507945,
+          "llama_decode": 11.005386792916795,
+          "equal": 3,
+          "prefill_rows": [
+            512
+          ]
+        }
+      }
+    },
+    "commands": [
+      [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "scripts/hy4_ar_bench.py",
+        "--engine",
+        "hipengine",
+        "--model",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "--context",
+        "1024",
+        "--depths",
+        "512",
+        "--outputs",
+        "33",
+        "--repeats",
+        "3",
+        "--cases",
+        "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+        "--output",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.dpFpBX1F/hip.json"
+      ],
+      [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "scripts/hy4_ar_bench.py",
+        "--engine",
+        "llama.cpp",
+        "--model",
+        "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+        "--context",
+        "1024",
+        "--depths",
+        "512",
+        "--outputs",
+        "33",
+        "--repeats",
+        "3",
+        "--cases",
+        "code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review",
+        "--port",
+        "18784",
+        "--llama-server",
+        "/home/lhl/hipEngine-main/scratch/hy4-references/llama-build/bin/llama-server",
+        "--llama-source-revision",
+        "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+        "--output",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.dpFpBX1F/llama.json"
+      ]
+    ],
+    "raw_directory": "matched.dpFpBX1F"
+  },
+  "operator": {
+    "protocol": "P: committed fused gate/up, C: reuse both weights in adjacent tiles of one expert. Input staging and plan unchanged. Compare every live FP32 result as bytes, leave padding and outer guards untouched, check a dequantized FP64 oracle. Each real-case sample times 12 synchronized-as-a-batch calls after one warmup. Independent PC and CP processes; timing excludes capture and input staging.",
+    "capture": {
+      "status": "complete",
+      "base": "80868d22abbcb12bbad64553de931f22deb3e6dc",
+      "model": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "command": [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/capture.py"
+      ],
+      "case": "code_merge_intervals-p512",
+      "layers": [
+        1,
+        21,
+        41
+      ],
+      "sessions": [
+        "Hy4DeviceSession"
+      ],
+      "outputs": [
+        8010,
+        1477
+      ],
+      "inputs_sha256": {
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/capture.py": "1616ca31e85ae2e74c8418e02395158f216a017d3923cca552ace82ce4d5025e",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/captures.npz": "142166a0d9213de9a0b4a32140503ac9f2cd1ad05918f2267e5903073527c029",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.dpFpBX1F/hip.json": "a339da9993dd5faa942dcfea6c41766f324da6c0ffa5db276b30aac3ef76d129"
+      }
+    },
+    "cases": [
+      {
+        "name": "fixture-1",
+        "real": false,
+        "limit": 0.0,
+        "n": 1,
+        "k": 256,
+        "rows": 32,
+        "tiles": 2,
+        "live": 1,
+        "short_pairs": 0,
+        "long_pairs": 0,
+        "oracle_values": 1,
+        "hashes": {
+          "P": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "C": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+        },
+        "relative_l2": {
+          "P": 0.0,
+          "C": 0.0
+        },
+        "exact": true
+      },
+      {
+        "name": "fixture-8",
+        "real": false,
+        "limit": 0.5,
+        "n": 32,
+        "k": 256,
+        "rows": 32,
+        "tiles": 2,
+        "live": 8,
+        "short_pairs": 0,
+        "long_pairs": 0,
+        "oracle_values": 256,
+        "hashes": {
+          "P": "c865f94cc1fd1f5f375ed8e0aeae571ab715b2c318fc518a147c00a472c00dbb",
+          "C": "c865f94cc1fd1f5f375ed8e0aeae571ab715b2c318fc518a147c00a472c00dbb"
+        },
+        "relative_l2": {
+          "P": 1.0738812085970727e-06,
+          "C": 1.0738812085970727e-06
+        },
+        "exact": true
+      },
+      {
+        "name": "fixture-9",
+        "real": false,
+        "limit": 1.0,
+        "n": 33,
+        "k": 256,
+        "rows": 32,
+        "tiles": 2,
+        "live": 9,
+        "short_pairs": 0,
+        "long_pairs": 0,
+        "oracle_values": 297,
+        "hashes": {
+          "P": "167ef6f23cb4ef483cf969311a2eaf9d7adb987fe0e150ca4351a44dfd42305a",
+          "C": "167ef6f23cb4ef483cf969311a2eaf9d7adb987fe0e150ca4351a44dfd42305a"
+        },
+        "relative_l2": {
+          "P": 8.944458828853376e-07,
+          "C": 8.944458828853376e-07
+        },
+        "exact": true
+      },
+      {
+        "name": "fixture-17",
+        "real": false,
+        "limit": 0.0,
+        "n": 33,
+        "k": 512,
+        "rows": 32,
+        "tiles": 2,
+        "live": 17,
+        "short_pairs": 1,
+        "long_pairs": 0,
+        "oracle_values": 561,
+        "hashes": {
+          "P": "9445504f5440c76a460794c6ec48713daa5c3eac62c00a26318e0d7a42f13a20",
+          "C": "9445504f5440c76a460794c6ec48713daa5c3eac62c00a26318e0d7a42f13a20"
+        },
+        "relative_l2": {
+          "P": 6.103372095195911e-07,
+          "C": 6.103372095195911e-07
+        },
+        "exact": true
+      },
+      {
+        "name": "fixture-24",
+        "real": false,
+        "limit": 1.25,
+        "n": 31,
+        "k": 512,
+        "rows": 32,
+        "tiles": 2,
+        "live": 24,
+        "short_pairs": 1,
+        "long_pairs": 0,
+        "oracle_values": 744,
+        "hashes": {
+          "P": "53e80920a85238767342b58f7a18da1808b39438a1e84cf47f8bd88db431bd44",
+          "C": "53e80920a85238767342b58f7a18da1808b39438a1e84cf47f8bd88db431bd44"
+        },
+        "relative_l2": {
+          "P": 6.259831561948683e-07,
+          "C": 6.259831561948683e-07
+        },
+        "exact": true
+      },
+      {
+        "name": "fixture-25",
+        "real": false,
+        "limit": 0.0,
+        "n": 65,
+        "k": 512,
+        "rows": 32,
+        "tiles": 2,
+        "live": 25,
+        "short_pairs": 0,
+        "long_pairs": 1,
+        "oracle_values": 1625,
+        "hashes": {
+          "P": "c9c976613437c3e1fc9faa28ee3794bd1fa1a193f21096e7150e900c6ae6d14d",
+          "C": "c9c976613437c3e1fc9faa28ee3794bd1fa1a193f21096e7150e900c6ae6d14d"
+        },
+        "relative_l2": {
+          "P": 5.572639976106449e-07,
+          "C": 5.572639976106449e-07
+        },
+        "exact": true
+      },
+      {
+        "name": "fixture-32",
+        "real": false,
+        "limit": 7.0,
+        "n": 39,
+        "k": 768,
+        "rows": 32,
+        "tiles": 2,
+        "live": 32,
+        "short_pairs": 0,
+        "long_pairs": 1,
+        "oracle_values": 1248,
+        "hashes": {
+          "P": "adf4d759154dd88c47783b51dbacf6744c7b7eb90b37d4294d01f0ef981e1ae5",
+          "C": "adf4d759154dd88c47783b51dbacf6744c7b7eb90b37d4294d01f0ef981e1ae5"
+        },
+        "relative_l2": {
+          "P": 6.878749517436415e-07,
+          "C": 6.878749517436415e-07
+        },
+        "exact": true
+      },
+      {
+        "name": "fixture-37",
+        "real": false,
+        "limit": 0.0,
+        "n": 39,
+        "k": 512,
+        "rows": 256,
+        "tiles": 16,
+        "live": 185,
+        "short_pairs": 0,
+        "long_pairs": 3,
+        "oracle_values": 7215,
+        "hashes": {
+          "P": "91dcff0ae35eca94d20cd03df92b00ffdea9ed04fd52d38cd31e90870f6a5329",
+          "C": "91dcff0ae35eca94d20cd03df92b00ffdea9ed04fd52d38cd31e90870f6a5329"
+        },
+        "relative_l2": {
+          "P": 7.056789195624598e-07,
+          "C": 7.056789195624598e-07
+        },
+        "exact": true
+      },
+      {
+        "name": "fixture-53",
+        "real": false,
+        "limit": 7.0,
+        "n": 65,
+        "k": 768,
+        "rows": 192,
+        "tiles": 12,
+        "live": 159,
+        "short_pairs": 0,
+        "long_pairs": 2,
+        "oracle_values": 10335,
+        "hashes": {
+          "P": "68e70549ea117662fba1b234f85903b22819320d3734b32653bd42b992b6291b",
+          "C": "68e70549ea117662fba1b234f85903b22819320d3734b32653bd42b992b6291b"
+        },
+        "relative_l2": {
+          "P": 9.479830397288612e-07,
+          "C": 9.479830397288612e-07
+        },
+        "exact": true
+      },
+      {
+        "name": "blk.1",
+        "real": true,
+        "limit": 10.0,
+        "n": 1536,
+        "k": 1536,
+        "rows": 11552,
+        "tiles": 722,
+        "live": 8192,
+        "short_pairs": 76,
+        "long_pairs": 112,
+        "oracle_values": 4819,
+        "hashes": {
+          "P": "a06cce8226701141be0fbb624a852ae26bbfa3ba06658b47d5f817531581d872",
+          "C": "a06cce8226701141be0fbb624a852ae26bbfa3ba06658b47d5f817531581d872"
+        },
+        "relative_l2": {
+          "P": 1.788810026272518e-07,
+          "C": 1.788810026272518e-07
+        },
+        "exact": true,
+        "visits": {
+          "PC": {
+            "median_ms": {
+              "P": 16.01850616666667,
+              "C": 16.739851833333333
+            },
+            "samples_ms": {
+              "P": [
+                16.9882645,
+                17.009941,
+                16.58298075,
+                15.454031583333334,
+                14.8102,
+                14.792421583333333
+              ],
+              "C": [
+                17.446497416666666,
+                17.358039166666668,
+                16.849455166666665,
+                16.6302485,
+                14.9925125,
+                14.696005083333333
+              ]
+            },
+            "paired_time_change_percent": 4.503201853914018
+          },
+          "CP": {
+            "median_ms": {
+              "C": 15.569828125,
+              "P": 15.518385083333333
+            },
+            "samples_ms": {
+              "C": [
+                15.868169333333332,
+                17.03122,
+                16.994938666666666,
+                15.073556,
+                15.26044625,
+                15.271486916666667
+              ],
+              "P": [
+                17.665921166666667,
+                16.920061666666665,
+                15.626086583333333,
+                15.410683583333334,
+                14.978497916666667,
+                14.78477725
+              ]
+            },
+            "paired_time_change_percent": 0.3314973909360974
+          }
+        }
+      },
+      {
+        "name": "blk.21",
+        "real": true,
+        "limit": 10.0,
+        "n": 1536,
+        "k": 1536,
+        "rows": 11744,
+        "tiles": 734,
+        "live": 8192,
+        "short_pairs": 52,
+        "long_pairs": 137,
+        "oracle_values": 4819,
+        "hashes": {
+          "P": "e2f91c28ddd01bf04858e51d194f0448259a80e8d8a467d44ff7f8ad54523495",
+          "C": "e2f91c28ddd01bf04858e51d194f0448259a80e8d8a467d44ff7f8ad54523495"
+        },
+        "relative_l2": {
+          "P": 1.2792824196552696e-06,
+          "C": 1.2792824196552696e-06
+        },
+        "exact": true,
+        "visits": {
+          "PC": {
+            "median_ms": {
+              "P": 15.773069499999998,
+              "C": 17.142817916666665
+            },
+            "samples_ms": {
+              "P": [
+                16.134857583333332,
+                17.202745583333332,
+                16.83909575,
+                15.411281416666666,
+                14.997109416666667,
+                15.116418
+              ],
+              "C": [
+                17.886988,
+                17.6878665,
+                17.065222916666666,
+                17.220412916666668,
+                15.137306333333333,
+                15.489973166666667
+              ]
+            },
+            "paired_time_change_percent": 8.684095487353737
+          },
+          "CP": {
+            "median_ms": {
+              "C": 15.707801333333332,
+              "P": 15.438122166666666
+            },
+            "samples_ms": {
+              "C": [
+                15.058471,
+                17.401109833333333,
+                17.007492166666665,
+                15.7526295,
+                15.662973166666667,
+                15.59756225
+              ],
+              "P": [
+                17.52349175,
+                17.045596083333333,
+                15.757056166666667,
+                14.982641416666667,
+                14.935004583333333,
+                15.119188166666667
+              ]
+            },
+            "paired_time_change_percent": 1.7468391800198768
+          }
+        }
+      },
+      {
+        "name": "blk.41",
+        "real": true,
+        "limit": 10.0,
+        "n": 1536,
+        "k": 1536,
+        "rows": 11904,
+        "tiles": 744,
+        "live": 8192,
+        "short_pairs": 50,
+        "long_pairs": 133,
+        "oracle_values": 4819,
+        "hashes": {
+          "P": "9866b11c05a63723b80af039aff89ce14687cd6b2719ceea5d5fb8506d229b68",
+          "C": "9866b11c05a63723b80af039aff89ce14687cd6b2719ceea5d5fb8506d229b68"
+        },
+        "relative_l2": {
+          "P": 1.428163807418158e-06,
+          "C": 1.428163807418158e-06
+        },
+        "exact": true,
+        "visits": {
+          "PC": {
+            "median_ms": {
+              "P": 15.844241666666665,
+              "C": 16.564262791666664
+            },
+            "samples_ms": {
+              "P": [
+                16.254756416666666,
+                16.973460916666667,
+                16.435450916666667,
+                15.433726916666666,
+                15.228606583333333,
+                15.28134125
+              ],
+              "C": [
+                17.961301416666668,
+                18.001034166666667,
+                16.924510833333333,
+                15.913629583333334,
+                16.20401475,
+                15.79513
+              ]
+            },
+            "paired_time_change_percent": 4.544371009657033
+          },
+          "CP": {
+            "median_ms": {
+              "C": 16.389253458333336,
+              "P": 15.501983083333334
+            },
+            "samples_ms": {
+              "C": [
+                15.369171666666666,
+                17.528533666666668,
+                17.366596833333332,
+                16.23564225,
+                16.150435916666666,
+                16.542864666666667
+              ],
+              "P": [
+                17.563164416666666,
+                17.265686,
+                15.289034,
+                15.42409875,
+                15.579867416666668,
+                15.28224875
+              ]
+            },
+            "paired_time_change_percent": 5.72359271862406
+          }
+        }
+      }
+    ],
+    "live_values_per_order": 37771018,
+    "oracle_values_per_order": 36739,
+    "slowdown_percent_range": [
+      0.3314973909360974,
+      8.684095487353737
+    ],
+    "commands": [
+      [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/screen.py",
+        "PC"
+      ],
+      [
+        "/home/lhl/hipEngine-main/.venv/bin/python",
+        "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/screen.py",
+        "CP"
+      ]
+    ],
+    "inputs_sha256": {
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/screen.py": "a575c2d495b886bdf727f01b335fe707531ac5fa6168481e09a5d7f2e3c784a9",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/capture.json": "9c46fa0d9f53a4fdf36ca90bbe073808221656c9b17c5702c69858cc199d9580",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/captures.npz": "142166a0d9213de9a0b4a32140503ac9f2cd1ad05918f2267e5903073527c029",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.dpFpBX1F/hip.json": "a339da9993dd5faa942dcfea6c41766f324da6c0ffa5db276b30aac3ef76d129",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/matched.dpFpBX1F/summary.json": "212308646057459a8151bcbf122fcd059d7c33682411f475a30d1a51784ca810",
+      "hipengine/kernels/hip_gfx1151/hy4_expert_super.hip": "a172e6fe71ddaeb72951cccb7ed852d744d214ef7efdcc7348c5a1576bab44a7",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/gate.hip": "701df354886944b272ef5c67091015ab2f0552a044c4338a630bd9e65867d623",
+      "/home/lhl/.cache/hipengine/build/hy4_expert_super-c71040e80aa5d76a/hy4_expert_super.so": "24a3d2dcf334c2f6cf259751fb54e7a0e35adc95cadc5c456d8bc0c61123225b",
+      "/home/lhl/hipEngine-hy4-flash/.multiloop/hy4-flash/gate-pair.AkLak0jM/cache/hy4_gate_pair_probe-d6541281b3fe9ea4/hy4_gate_pair_probe.so": "752a8bd1fd7ccc168763878de195d609016a239a8f35de562c48fb3f2d34cdfa"
+    }
+  },
+  "guard": {
+    "command": "bash .multiloop/hy4-flash/guard.sh",
+    "passed": 104
+  },
+  "raw_sha256": {
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/PC.json": "c6f73f3f2c87fbf8461600478639202cec640cac8d7c7d4ca8f068fb7eef7184",
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/CP.json": "7239c12a4a2627be3818882910067f658b3ed718771d2f83d0d8b9ee5d5110ef",
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/guard.log": "33919a608df3d0348110f74a59003c4e0d395b80c434b638a425876d11b21c00",
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/control.log": "51dbb6ccced30406ebc86ba0d2d3333a12e21f7e906b9be391af36a6f08b8825",
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/screen.py": "a575c2d495b886bdf727f01b335fe707531ac5fa6168481e09a5d7f2e3c784a9",
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/capture.py": "1616ca31e85ae2e74c8418e02395158f216a017d3923cca552ace82ce4d5025e",
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/captures.npz": "142166a0d9213de9a0b4a32140503ac9f2cd1ad05918f2267e5903073527c029",
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/gate.hip": "701df354886944b272ef5c67091015ab2f0552a044c4338a630bd9e65867d623",
+    ".multiloop/hy4-flash/gate-pair.AkLak0jM/capture.json": "9c46fa0d9f53a4fdf36ca90bbe073808221656c9b17c5702c69858cc199d9580",
+    ".multiloop/hy4-flash/matched.dpFpBX1F/hip.json": "a339da9993dd5faa942dcfea6c41766f324da6c0ffa5db276b30aac3ef76d129",
+    ".multiloop/hy4-flash/matched.dpFpBX1F/llama.json": "c0006153e43c5aa912854671f5e72cb39da21e0a2ad7836d93625a99cb46fa18",
+    ".multiloop/hy4-flash/matched.dpFpBX1F/summary.json": "212308646057459a8151bcbf122fcd059d7c33682411f475a30d1a51784ca810"
+  }
+}

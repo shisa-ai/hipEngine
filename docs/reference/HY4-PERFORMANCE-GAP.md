@@ -1,31 +1,27 @@
 ---
 status: current
-owns: Source-pinned Hy4 performance-gap analysis, comparable measurements, profiling limits, and priorities as of 2026-11-25.
+owns: Same-host Hy4 prefill measurements, limits of the kernel comparisons, and priorities for closing the gap to llama.cpp.
 ---
 # Why Hy4 prefill is still behind
 
-**Prioritize wide matrix-core projections, not more host arithmetic removal.**
-On `zbook` (Radeon 8060S, gfx1151), hipEngine's 256-row device route is
-5.65× slower at prefill than the pinned llama.cpp build, but 1.24× faster at
-single-request autoregressive decode. For the measured 512-input/33-output
-requests, llama.cpp finishes 2.81× sooner. GPU projections account for 91.8%
-of hipEngine's traced prefill kernel time; Python gaps cannot explain this gap.
+**On `hy4-flash`, 512-token prefill reached 70.15% and 70.12% of pinned llama.cpp throughput.** In two further paired comparisons on `zbook` (Radeon 8060S, gfx1151), selecting a faster rocBLAS implementation of the full FP32 attention value product raised prefill from 161.88 to 170.31 tok/s. Pinned llama.cpp ran at 242.88 tok/s in the candidate visits, leaving **0.90 s per prompt** to save at those rates. Decode stayed ahead at 13.58 vs 10.86 tok/s.
 
-[Measurements, commands, output IDs, and kernel breakdown](../../benchmarks/results/2026-11-24-gfx1151-hy4-gap-analysis.json).
-Runtime revision: `0274eb7dacf17d6887990231b7a9d54d1c77732f`.
-No runtime changes were made for this analysis.
+| Public p512 comparison on the same Nace Q4_K_M shards | hipEngine prefill | llama.cpp prefill | hipEngine / llama.cpp |
+| --- | ---: | ---: | ---: |
+| [Nov 28: staged dense Q8; baseline used in the external review](../../benchmarks/results/2026-11-28-gfx1151-hy4-staged-dense.json) | 120.16–122.58 tok/s | 243.78–248.51 tok/s | 0.4939, 0.4935 |
+| [Nov 29: routed Q4_K superblocks](../../benchmarks/results/2026-11-29-gfx1151-hy4-expert-superblock.json) | 136.49–138.90 tok/s | 243.66–249.23 tok/s | 0.5583, 0.5588 |
+| [Nov 29: skip future scores; keep the full value product](../../benchmarks/results/2026-11-29-gfx1151-hy4-causal-scores.json) | 144.07–146.85 tok/s | 243.31–248.95 tok/s | 0.5898, 0.5922 |
+| [Nov 29: cache packed dense Q8 weights](../../benchmarks/results/2026-11-29-gfx1151-hy4-dense-q8-panels.json) | 147.28–151.05 tok/s | 241.78–248.30 tok/s | 0.6122, 0.6109 |
+| [Nov 29: also pack per-head key and value weights](../../benchmarks/results/2026-11-29-gfx1151-hy4-head-q8-panels.json) | 148.67–152.28 tok/s | 241.47–247.85 tok/s | 0.6163, 0.6147 |
+| [Nov 29: skip padded expert rows](../../benchmarks/results/2026-11-29-gfx1151-hy4-short-expert-tiles.json) | 156.00–158.99 tok/s | 240.06–247.82 tok/s | 0.6414, 0.6464 |
+| [Nov 30: split long dense Q8 reductions](../../benchmarks/results/2026-11-30-gfx1151-hy4-dense-q8-slices.json) | 156.60–160.38 tok/s | 241.59–246.94 tok/s | 0.6514, 0.6469 |
+| [Nov 30: share activation scales in three attention projection shapes](../../benchmarks/results/2026-11-30-gfx1151-hy4-q8-shared-scale.json) | 157.62–161.85 tok/s | 238.58–245.36 tok/s | 0.6581, 0.6558 |
+| [Nov 30: fuse routed expert gate, up and activation](../../benchmarks/results/2026-11-30-gfx1151-hy4-fused-expert-gate-up.json) | 160.22–163.42 tok/s | 239.37–247.62 tok/s | 0.6649, 0.6656 |
+| [Nov 30: select the full FP32 value product](../../benchmarks/results/2026-11-30-gfx1151-hy4-selected-value-gemm.json) | 169.29–172.49 tok/s | 239.98–247.07 tok/s | 0.7015, 0.7012 |
 
-Since that revision three defaults changed: the dense Q8_0 projections
-(commit `9936c6ec4`) and, on 2026-11-26, the routed experts and the per-head
-projections of prefill chunks of 32 or more rows. Re-measured that day under the
-`performance` platform profile, the same p512 requests prefill at
-105.38-110.10 tok/s against llama.cpp's 243.96-249.87 and finish in 6.99-7.20 s
-against llama.cpp's 4.97-5.07 s; decode is 13.65-13.68 against 10.75-11.06 tok/s
-([experts](../../benchmarks/results/2026-11-26-gfx1151-hy4-grouped-expert-prefill.json),
-[heads](../../benchmarks/results/2026-11-26-gfx1151-hy4-grouped-head-prefill.json),
-[baseline](../../benchmarks/results/2026-11-26-gfx1151-hy4-performance-profile-baseline.json)).
-[Section 8](#8-dense-default-audit-and-prefill-budget-2026-11-25) audits the
-dense default and gives the budget; sections 1-7 describe the earlier revision.
+Each row covers two runs in the `performance` profile: one request at a time, four pretokenized prompts, three repeats, 512 input tokens, 33 greedy outputs and context 1024. Ranges span per-prompt medians; each ratio is a run's geometric mean of paired medians. All 24 continuations matched within each comparison. The artifacts include the commands, comparator identity and numerical checks; matching token IDs alone is not the production accuracy test.
+
+[Section 6](#6-ranked-next-experiments) gives the priorities after the external review. Sections 1, 3 and 4 describe the [November 24 measurement](../../benchmarks/results/2026-11-24-gfx1151-hy4-gap-analysis.json) at `0274eb7da`, **not** the speed or kernel mix of the current branch. [Section 8](#8-dense-default-audit-and-prefill-budget-2026-11-25) records the intervening dense, expert and per-head changes.
 
 ## 1. What the comparison establishes
 
@@ -57,8 +53,7 @@ outputs, concurrency, and speculative decoding require separate measurements.
 
 ## 2. Other engines show the direction, not a controlled ranking
 
-These are publisher-reported results from pinned source snapshots, not runs
-performed here. All describe Strix Halo machines, but not our physical host.
+The table reports upstream results from pinned source snapshots. All three ran on Strix Halo machines, but not our physical host.
 Do not divide their rates by ours and call that a measured engine speedup.
 
 | Source | Published workload and weights | Published prefill / ordinary decode | Interpretation |
@@ -88,10 +83,11 @@ Their implementation evidence is more useful than a raw rate ranking:
   fused expert gate/up/activation, fewer normalization/gating launches, and
   improved grouped weight loads. Its ordinary decode lead does not require
   attributing speculative throughput to autoregressive decoding.
+- [Kapitsa's Hy4 fast profile](https://github.com/nace-ai/kapitsa/blob/4f3ec6b9c05d00535a3a7752436734af8fc322e2/docs/usage.md#L1416) reports about 60% higher prefill throughput with 64-row expert tiles on the M5 Max (4,096 input tokens in 2,048-row chunks). Its [attention implementation](https://github.com/nace-ai/kapitsa/blob/4f3ec6b9c05d00535a3a7752436734af8fc322e2/src/model/hy4_ops.h#L136-L166) can keep latent keys in cache and expand per-head keys and values into temporary storage for prefill. This trades shorter attention dot products for projections and scratch space; it is not evidence that hipEngine needs a permanently expanded cache. The Metal kernels, MLX weight pack and rates do not transfer to gfx1151.
 
 ## 3. Prefill: three projection families dominate
 
-A fresh `rocprofv3` trace covers two 256-row prompt chunks followed by warm
+The November 24 `rocprofv3` trace covers two 256-row prompt chunks followed by warm
 decode steps on the same model. Kernel duration totals 11.871 s inside a
 12.022 s GPU interval. The sum equals the union of kernel intervals: kernels
 in this trace do not overlap. Time outside kernels is 0.151 s, or 1.26%.
@@ -132,7 +128,7 @@ planning is useful as part of a wide expert pipeline, not a sufficient fix alone
 
 ## 4. Decode: optimize projections, then dispatch
 
-The last warm decode step has 1,337 kernel dispatches, 67.344 ms of kernel
+The last warm decode step in the November 24 trace has 1,337 kernel dispatches, 67.344 ms of kernel
 execution, and a 74.866 ms interval from its first kernel to its last.
 
 | Decode family | Kernel time (ms) | Share |
@@ -156,21 +152,14 @@ work can overlap device execution, while synchronization calls include waiting.
 
 ## 5. Context, correctness, and reliability constrain extrapolation
 
-- **Long context selects a different implementation.** The generator uses
-  `Hy4Session` beyond `sparse_limit` (2048 positions on this model), not the
-  device session profiled here. We have not refreshed a same-host long-context
-  performance comparison. Competitors' GPU sparse paths matter independently
-  of their short-context rates.
+- **Long requests select a different implementation.** The [generator](../../hipengine/generation/hy4_gguf.py) requests `len(prompt) + max(0, max_tokens - 1)` positions. With the required kernels present, a request that fits the [dense attention limit](../../hipengine/runtime/hy4_device.py) (2,048 positions for this model) uses `Hy4DeviceSession`; a larger request starts on `Hy4Session`. Even a prompt shorter than 2,048 can cross the limit because of its requested output. The p512 comparison does not establish long-context performance.
 - **Greedy equality is a narrow result.** Earlier 512-token host/device
   diagnostics showed larger logit differences than the shorter parity test,
   despite equal greedy IDs. Reduction order was asserted as the cause without
   localization. Compare teacher-forced logits and intermediate layers before
   assigning a cause. FP16 matrix-core candidates need the applicable production
   numerical and task-quality gates, not merely this prompt's argmax.
-- **The intermittent GPU fault is unresolved.** Prior tests reproduced an
-  abort at the base commit without the device session, establishing that it
-  predates that change. They did not establish singleton KV eviction as its
-  cause. The successful benchmark here does not repair or disprove it.
+- **The upload bug was fixed; the cause of the GPU fault remains open.** Aborts predate the device session. On November 29 a copy-engine page fault surfaced as `HIP error 700`. Delayed-copy tests reproduced early reuse of shared pinned storage. The [session now owns its upload buffer](../../worklog/entries/20261129T114352.118089Z-lhl-hy4-q4-superblock-prefill-e5e433.md) and waits before reuse or release. No failing transfer was identified, and passing reruns are not a reliability soak.
 - **External numerical contracts differ.** Gufo E17 reports logit KL,
   perplexity, and top-token agreement against its references, not universal
   token identity. Its profile is evidence about its implementation, not a
@@ -178,17 +167,45 @@ work can overlap device execution, while synchronization calls include waiting.
 
 ## 6. Ranked next experiments
 
-| Priority | Experiment | Evidence required to make a decision |
-| --- | --- | --- |
-| 1 | Build or port wide routed-expert FP16 matrix-core projections; bucket routes on GPU and handle sparse/tail buckets | Capture actual expert occupancy; compare against CPU/strict reference; teacher-logit and task gates; operator timing followed by public multi-prompt request timing. Operator timing done 2026-11-24 on captured production inputs: the compact WMMA dual kernels beat the pairrows path 1.6x (bf16/fp16) to 2.5x (the int8 arm, a bf16-in, bf16-out kernel with rel L2 2.2e-3) on gate+up; the down projection is unscreened; a device-side gather+cast is the missing piece (host pack is 7-9 ms/pair). See `benchmarks/results/2026-11-24-gfx1151-hy4-expert-wmma-screen.json` |
-| 2 | Add matrix-core dense and grouped-head prefill projections | Cover real dimensions and irregular prompt tails; profile all three dominant projection families together; compare full requests, not just a favorable matrix shape |
-| 3 | Optimize decode dense Q8 and output-head projections, then fuse expert/gate stores | Same-shape A/B, real layer inputs, kernel trace and complete decode timing; preserve declared numerical contract |
-| 4 | Keep sparse attention and index selection device-resident beyond 2048 | Exercise both sides and unrelated context lengths; establish long-context correctness and compare at matched depth |
-| 5 | Evaluate graph capture, fused dispatch, and speculative decoding separately | Measure gaps before/after graphs; evaluate speculation against plain decoding with accepted-token counts and task mix; do not mix it into AR rates |
+The reviewer used the November 28 measurements and ran no GPU benchmarks. The later Q4_K trace still identifies projections and attention as the largest targets. These are **kernel durations**, not public prefill latency:
 
-Localizing the fault and longer-prompt numerical discrepancy can proceed in
-parallel with kernel development. Neither an untested engine port nor a faster
-microbenchmark should be called a delivered end-to-end improvement.
+| Kernels timed per 512-token prefill | hipEngine, [Nov 28 staged trace](../../benchmarks/results/2026-11-28-gfx1151-hy4-staged-dense.json) | hipEngine, [Nov 29 superblock trace](../../benchmarks/results/2026-11-29-gfx1151-hy4-expert-superblock.json) | llama.cpp, [width-512 trace](../../benchmarks/results/2026-11-21-gfx1151-hy4-llama-phase-profile.json) |
+| --- | ---: | ---: | ---: |
+| Grouped quantized projections / llama.cpp `mul_mat_q` | 3,005 ms | 990–995 ms Q4 + 1,326–1,327 ms Q8 | 1,132 ms |
+| Activation preparation for those kernels | 130 ms | 36 ms Q4 + 88 ms Q8 | 97 ms `quantize_mmq_q8_1` |
+| hipEngine FP32 matrix products **including the router** / llama.cpp fused causal attention | 968 ms | 933–935 ms | 308 ms `flash_attn_tile` |
+
+The tables in the artifacts cover different prompts and group operations differently: hipEngine times softmax separately, while the llama.cpp flash tile includes it. The November 28 artifact lists the twelve largest symbols; their sum, 4.33 s, is not a complete kernel total. llama.cpp's 1.93 s is the sum across all its prefill kernels. Subtracting the columns identifies where to look, not exactly how much time an implementation will save.
+
+1. **Localize the next fault without losing the first error.** Keep the upload ownership tests. If a run faults, save the first failing HIP call, preceding copy ranges and stream/session lifetimes, then replay the same input on the unchanged build. Six of the old loop's 25 decisions were recorded as crashes; these are iteration counts, not a request failure rate. Two of the cited runs (12 and 13) failed with an empty tracked diff; iteration 21 had a candidate patch. Don't count a partial run as a throughput result or assume that the last kernel launched caused the fault.
+2. **Keep the causal score change; leave the Q8 scale layout unchanged.** The flattened FP32 causal attention patch cut the 64-head operator from 22.0 to 10.7 ms and reached a public ratio of 0.5347 once versus 0.4937. On 640 p512 teacher-forced rows, ordinary prompts met the KL limits; the independent timing run faulted. The block-major activation scale/sum patch reached 0.5022 once (+1.7%) on the older build. After the upload fix, the [rebased Q8 layout](../../benchmarks/results/2026-11-29-gfx1151-hy4-q8-layout-screen.json) matched all 1,248 full-vocabulary rows and all 18 complete answers. In the [four-pair confirmation](../../benchmarks/results/2026-11-29-gfx1151-hy4-q8-layout-confirmation.json), hipEngine prefill was 0.71% faster candidate-first but 0.33% slower parent-first. The gain did not reproduce in both orders; the patch did not ship. The [score-only result](../../benchmarks/results/2026-11-29-gfx1151-hy4-causal-scores.json) served as the control for the packed-weight comparison: it preserved all 1,248 full-vocabulary logit rows bit for bit and all 18 complete task answers against the superblock build. The older flattened patch also shortens the value reduction, so its original gain is **not** an additional gain against this control. [Run records and patch identities](../../worklog/entries/20261129T124504.800040Z-lhl-hy4-prefill-review-a9d516.md).
+3. **Use causal matrix-core attention to reduce both score and value work.** In [Gufo E7](https://github.com/franzmoca/hy4-gufo-extension/blob/dbd4aad137d0da4af793937f563ef487320f5fea/docs/EXPERIMENTS.md#e7-fused-matrix-core-prefill-attention-2026-11-19), binary16 tiles with FP32 online softmax raised throughput 23% on a 3,712-token prompt. On this host, [FP16 operands for both products](../../benchmarks/results/2026-11-29-gfx1151-hy4-fp16-attention-screen.json) reduced p512 operator time from 7.51 to 4.79 ms for 32 heads and from 15.38 to 9.17 ms for 64 heads, including casts and sink softmax. All 640 teacher-forced top tokens matched, but four ordinary prompts exceeded the production divergence limits. This was a pair of rocBLAS products, not a fused kernel or a public throughput result. [Omitting only the masked terms in the FP32 value product](../../benchmarks/results/2026-11-29-gfx1151-hy4-causal-values-screen.json) reached 62.02% and 61.33% of llama.cpp prefill throughput. All 1,248 teacher-forced top tokens matched the parent, but one of 18 complete task answers introduced an incorrect break-even formula for speculative decoding. The change did not ship. [Selecting a faster full FP32 value product](../../benchmarks/results/2026-11-30-gfx1151-hy4-selected-value-gemm.json) cut the traced time for all 42 value products from 361–372 ms to 149–153 ms without dropping masked terms. Thirteen of 18 complete answers matched exactly; a blind paired review found no loss of a required criterion in the other five. [Selecting faster FP32 **score** products](../../benchmarks/results/2026-11-30-gfx1151-hy4-score-solution-screen.json) also roughly halved their traced time, but introduced a factual error about native INT4 hardware on a held-out quantization question. It did not ship, despite passing the fixed-history numerical checks. The review's 0.15–0.35 s for attention is a hypothesis for this host. A fused kernel **replaces** the causal FP32 work in item 2; the two projected savings cannot be added.
+4. **Reduce work per product in grouped Q8; measure stalls before another tile sweep.** Applying Q4_K scales once per superblock already cut routed projection time from 1.52–1.56 s to 0.99 s. That does not carry over automatically to Q8_0, which has a scale per 32 weights: the [two-component FP16 screen](../../benchmarks/results/2026-11-29-gfx1151-hy4-flash-branch-screen.json) took 30–33% longer on the two widest matrices, preparation included. Gufo E17's single-pass FP16 arithmetic helped routed experts (2.57 → 1.36 s), but its grouped value projection was a tie. Record matrix issue, wait reasons available on gfx1151, clocks and real route occupancy alongside time. Aggregate wave-wait counters exist for the older grouped kernel, not a diagnosis of scale broadcasts or accumulator dependencies. The [short-tile trace](../../benchmarks/results/2026-11-29-gfx1151-hy4-short-expert-tiles.json) counted 9,529 of 29,462 expert tiles with one to eight live rows across all 41 routed layers on one p512 prompt. Skipping their upper eight rows cut expert projection time from 1,006–1,093 ms to 822 ms for the same 123 dispatches. Packed dense Q8 projections alone still took 1,113–1,124 ms. [Replacing them with three FP16 rocBLAS products](../../worklog/entries/20261129T232308.869095Z-lhl-hy4-dense-residual-42b333.md) took 4.47–6.40 times as long on four weight shapes, even with inputs converted before timing. The corrections reduced rounding error but did not recover speed. In an [isolated profile of the packed Q8 kernel](../../worklog/entries/20261129T233707.744306Z-lhl-hy4-packed-q8-profile-91bced.md), the gate and output projections had the same number of weights and matrix operations, but fetched 829 and 1,583 MiB respectively. The counters do not distinguish activation reads from weight reads or attribute stalls to particular instructions. [Splitting the reduction](../../benchmarks/results/2026-11-30-gfx1151-hy4-dense-q8-slices.json) reduced the wide attention output's fetches by 58.8% but increased the gate's. Using slices only on long, narrow-output matrices raised public prefill throughput in both run orders. A paired trace confirmed which projections ran, but did not show a consistent time reduction for those projections alone. Fewer memory reads do not explain the whole result.
+5. **Measure the long-request route separately.** Use requested capacities just below, at and above 2,048, plus an unrelated longer prompt. Record session type, output quality, expert occupancy, peak memory and public prefill rate for each. Port sparse selection and attention to the device before attributing long-context speed to a wider device chunk. On Gufo's 3,712-token case, [512 → 2,048 rows per pass](https://github.com/franzmoca/hy4-gufo-extension/blob/dbd4aad137d0da4af793937f563ef487320f5fea/docs/EXPERIMENTS.md#e8-wider-prefill-passes-snapshots-of-live-ring-rows-2026-11-19) gave 294 → 360 tok/s; [2,048 → 4,096](https://github.com/franzmoca/hy4-gufo-extension/blob/dbd4aad137d0da4af793937f563ef487320f5fea/docs/EXPERIMENTS.md#e37-4096-token-prefill-passes-2026-11-20) gave another 7.4% on a later build. Neither result predicts a p512 gain here.
+
+[Reusing Q8 input preparation](../../benchmarks/results/2026-11-30-gfx1151-hy4-dense-stage-reuse-screen.json) removed 54 launches but did not improve public prefill: 168.18 and 170.39 tok/s versus 170.96 on the unchanged build. Those launches accounted for less than 0.1% of kernel time in both baseline traces. Target the matrix products rather than further reductions in preparation calls. For routed Q4_K down projections, [dropping the low FP16 activation component](../../benchmarks/results/2026-11-30-gfx1151-hy4-expert-down-component-screen.json) saved 20.6–24.5% of isolated kernel time but failed the production divergence limits on nine ordinary prompt histories. [Transposing the weights while retaining both components](../../benchmarks/results/2026-11-30-gfx1151-hy4-expert-down-panel-screen.json) preserved every tested logit and reduced isolated projection time by 13.2–20.6%. In public generation, packed copies for 21 of 41 layers cost 13.29 GiB. Prefill reached 69.42% and 69.83% of llama.cpp against a fresh control of 69.66%. Keep the raw weights: the isolated gain did not translate into a reproducible improvement against llama.cpp.
+
+[Fusing the Q8 gate and up products with their activation](../../benchmarks/results/2026-11-30-gfx1151-hy4-q8-gate-up-screen.json) also left public prefill unimproved. The dense layer took longer in both operator runs. Across all 41 shared experts, pairing the original and fused implementations on the same warmed model gave 171.14 vs 170.74 tok/s in one order and 169.84 vs 169.77 in the other. The fused outputs matched the accepted logits bit for bit; removing the intermediate writes was not enough to justify changing the runtime.
+
+[Building the expert plan on the GPU](../../benchmarks/results/2026-11-30-gfx1151-hy4-device-plan-screen.json) removed 41 route-ID readbacks and 246 plan uploads per prompt (8.21–8.42 MiB), but neither matched run improved prefill: 170.79 and 170.94 tok/s versus 171.27 with CPU planning. The GPU version launched against 992 tiles per layer rather than the 648–766 used on these prompts. The comparison did not isolate padding cost. A [second GPU planner](../../benchmarks/results/2026-11-30-gfx1151-hy4-live-plan.json) launched exactly the same live tiles as the CPU planner and read back only 164 bytes per prompt. All 1,248 tested logit rows matched bit for bit. Prefill reached 171.43 and 170.82 tok/s versus 171.36 for CPU planning. Reducing transfers did not yield a repeatable end-to-end gain; keep the CPU planner.
+
+With that same plan, [sharing raw Q4_K weights across adjacent down-projection tiles](../../benchmarks/results/2026-11-30-gfx1151-hy4-paired-down.json) improved public prefill from 171.12 to 172.06 and 172.44 tok/s. It requires no packed weight copy. Both runs still trailed llama.cpp (244.74 and 244.89 tok/s). All 18 completed answers matched the previous build. [Applying the same weight reuse to the fused gate/up projection](../../benchmarks/results/2026-12-03-gfx1151-hy4-paired-gate-up-screen.json) preserved every tested output but took 0.3–8.7% longer on three captured layers across both timing orders. Keep tile pairing in the down projection only; the gate/up candidate did not advance to public timing.
+
+[Preparing each routed gate/up input once per token](../../benchmarks/results/2026-11-30-gfx1151-hy4-token-stage-screen.json) reduced the staged data from 70–72 MiB to 3.1 MiB per tested layer. Nevertheless, preparation plus projection took 1.9–3.8% longer on all three captured layers in both timing orders. The full-model logits matched bit for bit. Keep the per-route layout; no end-to-end candidate throughput was measured.
+
+[Using two activation planes only in the dense attention gate](../../benchmarks/results/2026-11-30-gfx1151-hy4-attention-gate-planes.json) cut preparation plus projection time by 22.3–30.5% on captured 32- and 64-head inputs. All 1,248 top-token predictions still matched, but six prompt histories exceeded the ordinary divergence limits. The held-out rate-limiter case reached a maximum KL of 0.423 against the 0.05 limit. Keep three planes; matching greedy outputs did not establish equivalent output probabilities. [Expanding the same gate weights to FP32](../../benchmarks/results/2026-11-30-gfx1151-hy4-attention-gate-fp32.json) did not recover speed: the faster of two layouts took 2.40–2.63 times as long as the packed Q8 path on both captured widths, even with expansion and upload excluded.
+
+[Writing queries in head-major order](../../benchmarks/results/2026-11-30-gfx1151-hy4-query-layout.json) preserved every tested FP32 score but did not consistently reduce query construction plus scoring time at 512 tokens for either head count. The shipping query layout stays token-major.
+
+[Projecting keys instead of queries](../../benchmarks/results/2026-11-30-gfx1151-hy4-key-side.json) reduced projection plus scoring time by 27.9–29.8% on two captured layers. It preserved all 1,248 top-token predictions, but three ordinary prompts exceeded the maximum allowed KL divergence of 0.05. The worst reached 0.3123 on the held-out rate-limiter prompt. Keep the query projection; the key-side variant did not advance to end-to-end timing.
+
+[Fusing the attention output gate with preparation for its Q8 projection](../../benchmarks/results/2026-11-30-gfx1151-hy4-gate-stage.json) preserved every packed byte, scale and output on the two captured layers. Preparation plus projection took 0.8–3.6% longer at the tested widths and timing orders. Keep the separate kernels.
+
+[Assigning an output column to each lane](../../benchmarks/results/2026-11-30-gfx1151-hy4-column-lanes.json) reduced gate, preparation and projection time by 2.14–2.58% on the captured 64-head layer. Using it in all 30 such layers changed public prefill by only +0.005% and +0.083% in the two run orders. The candidate won 17 of 32 adjacent request pairs, with every continuation unchanged. Keep the shipping projection; the paired timings do not establish an end-to-end gain.
+
+**Keep the same production accuracy bar.** Top-16-of-512 routing can amplify a small change in the order of sums. The older 64-head-only attention variant reached 0.5302 and 0.5291 and matched all 24 greedy continuations, yet `code_merge_intervals` row 30 kept its top token while the margin fell from 9.72 to 0.063. Ordinary-prompt KL exceeded both the mean and max limits. That prompt is **not** an exception. Check ordinary mean/p95/p99/max KL (0.001/0.005/0.02/0.05), overall and per-category top-1, held-outs, tails, repeatability and task quality under the [production profile](../EXECUTION-PROFILES.md). Only the [documented mixed-language case](../testing/2026-11-26-hy4-hair-trigger-prompts.md) has advisory KL; it still counts toward top-1. Gufo's approximately 0.084 KL against llama.cpp and Kapitsa's 0.203–0.232 across its own arithmetic paths use different references. Neither justifies changing these thresholds.
+
+The review's 165–175 tok/s estimate is a projection, not a measured ceiling. The completion test remains two independent, matched public p512 runs **above 1.00×** pinned llama.cpp, with production accuracy and decode preserved.
 
 ## 7. Corrections to earlier analysis
 
@@ -213,7 +230,7 @@ entries remain historical records.
 - The older approximately 1080 launch count omitted selected projections;
   this trace records 1337 kernel dispatches for the warm decode step.
 
-**Decision:** pursue a matrix-core prefill execution path across experts,
+**November 24 decision:** pursue a matrix-core prefill execution path across experts,
 dense projections, and grouped heads. Treat host cleanup as secondary, and
 keep long-context support, numerical qualification, and fault diagnosis visible
 as separate work—not explanations invented after a timing result.
@@ -279,7 +296,7 @@ about 1-2 TFLOP/s.
 
 | Scenario | Time | tok/s | Against llama.cpp (2.07 s) |
 | --- | ---: | ---: | ---: |
-| Now | 9.39 s | 54.5 | 0.22× |
+| Nov 25 measurement | 9.39 s | 54.5 | 0.22× |
 | Screened int8 expert kernel at its kernel-only rate, no packing cost | 5.94 s | 86 | 0.35× |
 | Experts alone at 7.0 TFLOP/s | 4.34 s | 118 | 0.48× |
 | Every family at 7.0 TFLOP/s | 2.00 s | 256 | 1.03× |
@@ -349,7 +366,4 @@ flips, both on `mixed_ja_en_review`; nine of ten prompts keep the greedy chain
 and meet every limit
 ([evidence](../../benchmarks/results/2026-11-26-gfx1151-hy4-grouped-head-prefill.json)).
 
-A 512-token prefill now takes about 4.7 s. The two grouped families are
-bound by per-block scalar work and load latency rather than the WMMA unit;
-the dense Q8_0 projections (about 1.3 s) and the FP32 rocBLAS attention
-products (about 0.66 s) are the remaining families of section 8.2.
+At that revision, 512-token prefill took about 4.7 s. Scalar work and load latency were suspected limits of the grouped kernels; the [captured-route experiments](../../worklog/entries/20261126T182533.545828Z-lhl-hy4-grouped-kernel-stalls-6f7a9f.md) did not isolate a stall reason. The newer measurements and remaining budget are in [section 6](#6-ranked-next-experiments).

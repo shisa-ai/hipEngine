@@ -62,6 +62,41 @@ def completion_row(response, prompt, outputs):
     return response['tokens'], pp, tg
 
 
+def stream_completion(lines, width):
+    """Use the server's cumulative generation time, not HTTP arrival time."""
+    ids, marks = [], {}
+    for line in lines:
+        if not line.startswith(b'data:'):
+            continue
+        event = json.loads(line[5:])
+        ids.extend(event['tokens'])
+        if event['stop']:
+            return dict(event, tokens=ids), marks
+        if event['tokens_predicted'] != len(ids):
+            raise ValueError('missing streamed token IDs')
+        transitions = len(ids) - 1
+        if transitions > 0 and transitions % width == 0:
+            marks[transitions] = event['timings']['predicted_ms'] / 1000
+    raise ValueError('missing final completion event')
+
+
+def decode_windows(marks, transitions, elapsed, width):
+    """Partition completed transitions, excluding the first output from prefill."""
+    if not width:
+        return []
+    result = []
+    previous = 0.
+    for start in range(0, transitions, width):
+        stop = min(transitions, start + width)
+        end = elapsed if stop == transitions else marks.get(stop)
+        if end is None or not math.isfinite(end) or end <= previous:
+            raise ValueError(f'missing or invalid decode timing at transition {stop}')
+        seconds = end - previous
+        result.append(dict(start=start, transitions=stop - start, seconds=seconds, tok_s=(stop - start) / seconds))
+        previous = end
+    return result
+
+
 def make_cases(tokenizer, fixture, depths, names):
     rows = [json.loads(line) for line in fixture.read_text().splitlines() if line.strip()]
     found = {row['id'] for row in rows}
@@ -107,7 +142,11 @@ def _instrument_session(cls, on_step, on_logits):
 
 @contextmanager
 def native(args):
-    llm = LLM(args.model, backend='hip_gfx1151', max_sequence_length=args.context, max_active_requests=1)
+    profile = getattr(args, 'execution_profile', None)
+    llm = LLM(args.model, backend='hip_gfx1151', max_sequence_length=args.context, max_active_requests=1,
+              **({'execution_profile': profile} if profile else {}))
+    width = getattr(args, 'window', 0)
+    marks = {}
     position = first_decode = None
     digest = None
     sessions = set()
@@ -117,6 +156,8 @@ def native(args):
         sessions.add(type(self).__name__)
         if self.position == position:
             first_decode = time.perf_counter()
+        elif width and self.position > position and (self.position - position) % width == 0:
+            marks[self.position - position] = time.perf_counter() - first_decode
 
     def logits(result):
         if digest is not None:
@@ -135,7 +176,10 @@ def native(args):
         hy4_gguf.Hy4GGUFGenerator._make_session = host_session
     try:
         llm.prepare()
-        weights = llm._get_text_generator().weights
+        generator = llm._get_text_generator()
+        if profile and (generator.execution_profile != profile or generator.execution_profile_fell_back_to_strict):
+            raise RuntimeError(f'Hy4 did not select requested profile {profile}')
+        weights = generator.weights
         grouped = getattr(weights, '_selected', None)
         tiles = getattr(weights, '_dense_tiles', {})
         selected_tiles = getattr(weights, '_selected_tiles', {})
@@ -216,6 +260,7 @@ def native(args):
             position = len(prompt)
             first_decode = None
             sessions.clear()
+            marks.clear()
             # Hashing is for exactness diagnostics only; it is symmetric in A/B.
             digest = hashlib.sha256() if args.engine in AB_ARMS else None
             start = time.perf_counter()
@@ -231,7 +276,10 @@ def native(args):
                 raise RuntimeError('Hy4 generated without an instrumented session')
             return dict(output_ids=list(result.generated_token_ids), prefill_s=first_decode - start,
                         decode_s=end - first_decode, wall_s=end - start, sessions=sorted(sessions),
+                        windows=decode_windows(marks, outputs - 1, end - first_decode, width),
                         logits_sha256=digest.hexdigest() if digest is not None else None,
+                        execution_profile=getattr(generator, 'execution_profile', None),
+                        manifest_sha256=getattr(generator, 'execution_profile_manifest_sha256', None),
                         prefill_rows=weights.prefill_rows,
                         dense_tiles=sorted(name for name, _ in getattr(weights, '_dense_tiles', {}).values()),
                         selected_tiles=sorted(q.name for q in getattr(weights, '_selected_tiles', {})),
@@ -270,14 +318,17 @@ def llama(args, command):
             def call(prompt, outputs, _mode):
                 body = dict(prompt=prompt, n_predict=outputs, temperature=0, top_k=1,
                             seed=12345, ignore_eos=True, cache_prompt=False, return_tokens=True)
+                if args.window:
+                    body.update(stream=True, timings_per_token=True)
                 request = Request(base + '/completion', data=json.dumps(body).encode(),
                                   headers={'Content-Type': 'application/json'})
                 start = time.perf_counter()
-                with urlopen(request, timeout=600) as response:
-                    result = json.load(response)
+                with urlopen(request, timeout=max(600, outputs)) as response:
+                    result, marks = stream_completion(response, args.window) if args.window else (json.load(response), {})
                 wall = time.perf_counter() - start
                 ids, pp, tg = completion_row(result, prompt, outputs)
-                return dict(output_ids=ids, prefill_s=pp, decode_s=tg, wall_s=wall)
+                return dict(output_ids=ids, prefill_s=pp, decode_s=tg, wall_s=wall,
+                            windows=decode_windows(marks, outputs - 1, tg, args.window))
 
             yield call
         finally:
@@ -311,6 +362,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', choices=('hipengine', 'llama.cpp', *AB_ARMS), required=True)
     parser.add_argument('--model', type=Path, required=True, help='first GGUF shard')
+    parser.add_argument('--execution-profile', choices=('strict', 'production', 'fast'))
     parser.add_argument('--llama-server', type=Path)
     parser.add_argument('--llama-source-revision')
     parser.add_argument('--port', type=int, default=18784)
@@ -318,6 +370,7 @@ def main():
     parser.add_argument('--depths', default='512,1024,4096')
     parser.add_argument('--cases', default='', help='comma-separated subset of prompt IDs')
     parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--window', type=int, default=0, help='record groups of N decode transitions (0 disables)')
     parser.add_argument('--outputs', type=int, default=129, help='129 outputs means 128 decode transitions')
     parser.add_argument('--context', type=int, default=4352)
     parser.add_argument('--prompts', type=Path, default=ROOT / 'benchmarks/prompts/mtpbench-code-general-ja.jsonl')
@@ -331,6 +384,10 @@ def main():
     if (args.repeats < 1 or args.outputs < 2 or args.batch < 1 or not depths or min(depths) < 1
             or len(set(depths)) != len(depths) or max(depths) + args.outputs > args.context):
         parser.error('require unique positive depths, positive batch/repeats and context >= depth + outputs >= 3')
+    if args.window < 0:
+        parser.error('--window must be nonnegative')
+    if args.execution_profile and args.engine != 'hipengine':
+        parser.error('--execution-profile requires --engine hipengine')
     compare_arms = args.engine in AB_ARMS
     if compare_arms and args.repeats % 2:
         parser.error('A/B requires even repeats to balance order')

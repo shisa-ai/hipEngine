@@ -1,0 +1,406 @@
+{
+  "status": "diagnostic; no production change",
+  "model": "Nace Hy4 Flash Q4_K_M",
+  "host": "zbook",
+  "gpu": "Radeon 8060S (gfx1151)",
+  "platform_profile": "performance",
+  "revision": "934e356bb608c3063bc88566bc21ca8895d1b84c",
+  "shards": [
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00003.gguf",
+      "size": 45895759424,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00003.gguf",
+      "size": 45424491680,
+      "sha256": null
+    },
+    {
+      "path": "/models/gguf/nace-ai-Hy4-flash-Q4_K_M/Hy4-flash-Q4_K_M-00003-of-00003.gguf",
+      "size": 35904475456,
+      "sha256": null
+    }
+  ],
+  "prompt_fixture_sha256": "fac920be5e691fec2cb70fd8b7eedddab8926b89d6a1627f62ec4f441d86084a",
+  "llama_revision": "b7c3f5da30fe1c44f7d015dc051ef0f373c708ec",
+  "llama_binary_sha256": "65f20b010e0de07b69fad11e8fa567d57ef4f432118fda2bac282210d432028c",
+  "workload": "one request, 4 prompts, 3 repeats, 512 prompt tokens, 33 outputs, context 1024",
+  "commands": {
+    "public": "scripts/hy4_ar_bench.py --engine {hipengine,llama.cpp} --model <first-shard> --context 1024 --depths 512 --outputs 33 --repeats 3 --cases code_merge_intervals,general_en_plan,general_ja_explain,mixed_ja_en_review (llama.cpp additionally: --port 18784 --llama-server <pinned binary> --llama-source-revision b7c3f5da30fe1c44f7d015dc051ef0f373c708ec)",
+    "operator": "source .multiloop/hy4-flash/env.sh; \"$py\" \"$here/screen_split11.py\" <output.json>"
+  },
+  "public_unchanged_control": {
+    "p512_prefill_ratio_geomean": 0.4945699940318787,
+    "exact_continuations": 12,
+    "route": "Hy4DeviceSession",
+    "cases": {
+      "code_merge_intervals-p512": {
+        "hip_pp": 123.29833538135647,
+        "llama_pp": 247.8914700157837,
+        "hip_decode": 13.705613827167765,
+        "llama_decode": 11.009688181547007,
+        "equal": 3,
+        "prefill_rows": [
+          512
+        ]
+      },
+      "general_en_plan-p512": {
+        "hip_pp": 123.06163361982345,
+        "llama_pp": 247.34502650504857,
+        "hip_decode": 13.675157145194397,
+        "llama_decode": 11.028588168392755,
+        "equal": 3,
+        "prefill_rows": [
+          512
+        ]
+      },
+      "general_ja_explain-p512": {
+        "hip_pp": 121.54065715461532,
+        "llama_pp": 247.76059745145324,
+        "hip_decode": 13.633330263039804,
+        "llama_decode": 11.138966262159748,
+        "equal": 3,
+        "prefill_rows": [
+          512
+        ]
+      },
+      "mixed_ja_en_review-p512": {
+        "hip_pp": 120.42390910203399,
+        "llama_pp": 244.34650434168418,
+        "hip_decode": 13.655248155335252,
+        "llama_decode": 10.87749426042217,
+        "equal": 3,
+        "prefill_rows": [
+          512
+        ]
+      }
+    }
+  },
+  "incomplete_control": {
+    "completed_requests": 1,
+    "error": "HipError('HIP error 700: an illegal memory access was encountered')",
+    "included_in_ratio": false
+  },
+  "guard": {
+    "passed": 21,
+    "warnings": 2
+  },
+  "operator_method": "Same fixed seed in independent processes; FP32 activations with ordinary, outlier, varied block scale and zero inputs. Time includes activation staging and GEMM. Four alternating samples per arm per shape; compare sampled output rows and columns against FP64. Not a public route or a model accuracy result. Four synthetic row/column/input-tail geometries also checked.",
+  "operator_screens": [
+    {
+      "tensor": "blk.0.attn_kv_a_mqa.weight",
+      "rows_k_n": [
+        512,
+        3072,
+        576
+      ],
+      "samples_ms": [
+        {
+          "shipping": [
+            0.4462024048672566,
+            0.4512073310810811,
+            0.41908169999999995,
+            0.43014877777777777
+          ],
+          "split11": [
+            0.4551725977272727,
+            0.4401989539473684,
+            0.3729441814814815,
+            0.3798965568181818
+          ]
+        },
+        {
+          "shipping": [
+            0.46920290654205604,
+            0.42849417521367517,
+            0.4244142542372881,
+            0.427818594017094
+          ],
+          "split11": [
+            0.4359874565217391,
+            0.43325385560344826,
+            0.377230727443609,
+            0.3726743722222222
+          ]
+        }
+      ],
+      "elapsed_change_pct": [
+        -6.419306893577903,
+        -5.351804601124854
+      ],
+      "sample_error": {
+        "shipping": {
+          "max_normalized_row": 5.152579315395879e-07,
+          "relative_l2": 1.8495956611930962e-07
+        },
+        "split11": {
+          "max_normalized_row": 5.512613675508217e-07,
+          "relative_l2": 1.8309930683846636e-07
+        }
+      }
+    },
+    {
+      "tensor": "blk.0.attn_q_a.weight",
+      "rows_k_n": [
+        512,
+        3072,
+        1024
+      ],
+      "samples_ms": [
+        {
+          "shipping": [
+            0.6445292371794872,
+            0.6394141234177214,
+            0.6209618734567901,
+            0.6267325468749999
+          ],
+          "split11": [
+            0.6343909873417721,
+            0.604016671686747,
+            0.6553492662337662,
+            0.6397858006329114
+          ]
+        },
+        {
+          "shipping": [
+            0.632644065625,
+            0.6453653397435897,
+            0.6458451826923076,
+            0.6329891708860759
+          ],
+          "split11": [
+            0.626913525,
+            0.6212132561728394,
+            0.631311353125,
+            0.6497329935064935
+          ]
+        }
+      ],
+      "elapsed_change_pct": [
+        0.6342170200633879,
+        -1.5746518150704936
+      ],
+      "sample_error": {
+        "shipping": {
+          "max_normalized_row": 3.7929633812269253e-07,
+          "relative_l2": 1.8855941075832117e-07
+        },
+        "split11": {
+          "max_normalized_row": 4.0648785160893296e-07,
+          "relative_l2": 1.8739478550184937e-07
+        }
+      }
+    },
+    {
+      "tensor": "blk.1.ffn_routed_down.weight",
+      "rows_k_n": [
+        512,
+        3072,
+        1536
+      ],
+      "samples_ms": [
+        {
+          "shipping": [
+            0.945223216981132,
+            0.9487977830188679,
+            0.9472313160377359,
+            0.980909431372549
+          ],
+          "split11": [
+            0.986327068627451,
+            0.9791029086538461,
+            0.9739067403846153,
+            0.9619661201923078
+          ]
+        },
+        {
+          "shipping": [
+            0.9680082259615385,
+            0.9471182547169811,
+            0.9442120094339622,
+            0.9706271201923076
+          ],
+          "split11": [
+            1.0365300357142857,
+            0.9587272452830188,
+            0.970424485576923,
+            0.9831321029411764
+          ]
+        }
+      ],
+      "elapsed_change_pct": [
+        3.005257145589635,
+        2.006661608373994
+      ],
+      "sample_error": {
+        "shipping": {
+          "max_normalized_row": 3.7978294099528897e-07,
+          "relative_l2": 2.0228795491835273e-07
+        },
+        "split11": {
+          "max_normalized_row": 4.0914112214045084e-07,
+          "relative_l2": 2.1676881953481928e-07
+        }
+      }
+    },
+    {
+      "tensor": "blk.2.attn_gate.weight",
+      "rows_k_n": [
+        512,
+        3072,
+        16384
+      ],
+      "samples_ms": [
+        {
+          "shipping": [
+            11.50050345,
+            11.338160599999998,
+            11.33982975,
+            11.3844247
+          ],
+          "split11": [
+            15.798456312499999,
+            15.1498115625,
+            15.059733,
+            15.0067825625
+          ]
+        },
+        {
+          "shipping": [
+            11.249396,
+            11.371077799999998,
+            11.35342325,
+            11.363515099999999
+          ],
+          "split11": [
+            15.75747625,
+            15.0527245625,
+            14.988886874999999,
+            15.0206438125
+          ]
+        }
+      ],
+      "elapsed_change_pct": [
+        32.93965101900185,
+        32.38301707589044
+      ],
+      "sample_error": {
+        "shipping": {
+          "max_normalized_row": 3.963416499822176e-07,
+          "relative_l2": 1.7838848344384992e-07
+        },
+        "split11": {
+          "max_normalized_row": 4.43188225419362e-07,
+          "relative_l2": 1.7752771394827558e-07
+        }
+      }
+    },
+    {
+      "tensor": "blk.2.attn_output.weight",
+      "rows_k_n": [
+        512,
+        16384,
+        3072
+      ],
+      "samples_ms": [
+        {
+          "shipping": [
+            10.963637049999999,
+            12.182378799999999,
+            12.2229788,
+            12.2545559
+          ],
+          "split11": [
+            16.31936575,
+            16.229737375,
+            15.752937375,
+            16.002871437499998
+          ]
+        },
+        {
+          "shipping": [
+            11.010399099999999,
+            12.36488825,
+            12.098642799999999,
+            12.137722
+          ],
+          "split11": [
+            16.2590026875,
+            15.7507474375,
+            15.7942006875,
+            15.659800375
+          ]
+        }
+      ],
+      "elapsed_change_pct": [
+        32.0718562734766,
+        30.155443629070966
+      ],
+      "sample_error": {
+        "shipping": {
+          "max_normalized_row": 7.319590969068769e-07,
+          "relative_l2": 4.043426266787007e-07
+        },
+        "split11": {
+          "max_normalized_row": 9.079555504383858e-07,
+          "relative_l2": 4.1204238274593664e-07
+        }
+      }
+    }
+  ],
+  "tail_checks": [
+    {
+      "rows_k_n": [
+        1,
+        32,
+        7
+      ],
+      "error": {
+        "split11": {
+          "max_normalized_row": 0.0,
+          "relative_l2": 0.0
+        }
+      }
+    },
+    {
+      "rows_k_n": [
+        19,
+        96,
+        47
+      ],
+      "error": {
+        "split11": {
+          "max_normalized_row": 2.464699830074449e-07,
+          "relative_l2": 7.427358081643771e-08
+        }
+      }
+    },
+    {
+      "rows_k_n": [
+        33,
+        352,
+        131
+      ],
+      "error": {
+        "split11": {
+          "max_normalized_row": 3.0901927852533023e-07,
+          "relative_l2": 1.0064676259577845e-07
+        }
+      }
+    },
+    {
+      "rows_k_n": [
+        257,
+        192,
+        63
+      ],
+      "error": {
+        "split11": {
+          "max_normalized_row": 4.7342757838660916e-07,
+          "relative_l2": 9.476914672303145e-08
+        }
+      }
+    }
+  ]
+}
