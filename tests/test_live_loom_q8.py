@@ -2,12 +2,12 @@
 from contextlib import ExitStack
 import os
 from pathlib import Path
-import shutil
 
 import numpy as np
 import pytest
 
 from hipengine.core.hip import get_hip_runtime
+from hipengine.core.loom import find_loom_compiler
 from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.backends import HIP_TARGET_ARCH_BACKEND
 from hipengine.kernels.hip_gfx1100.quant.loom_q8 import LoomQ8, SHAPES, VARIANT
@@ -19,7 +19,7 @@ from hipengine.quant.gguf import dequantize_gguf_data
 
 def test_loom_dense(hip_test_target_arch):
     package = os.getenv('LOOM_QWEN4_PACKAGE')
-    if not package or not shutil.which('loom-compile'):
+    if not package or not find_loom_compiler():
         pytest.skip('requires LOOM_QWEN4_PACKAGE and loom-compile')
     package = Path(package)
     backend = HIP_TARGET_ARCH_BACKEND[hip_test_target_arch]

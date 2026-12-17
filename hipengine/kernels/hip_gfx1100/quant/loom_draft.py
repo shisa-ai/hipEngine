@@ -1,9 +1,8 @@
 """Raw Q8_0 projections for small draft blocks, independent of target layout."""
 import ctypes as ct
 from pathlib import Path
-import shutil
 
-from hipengine.core.loom import LoomKernel, compile_loom
+from hipengine.core.loom import LoomKernel, compile_loom, find_loom_compiler
 from hipengine.kernels import launch_census
 from hipengine.kernels.backends import HIP_TARGET_ARCH_BACKEND, selected_device_arches
 from hipengine.kernels.registry import KernelKey, is_registered, register, resolve
@@ -33,7 +32,7 @@ register(KernelKey('hip_gfx1100', 'linear', 'gguf_q8_0', ROOT), _launch)
 
 
 def prepare(runtime):
-    if not shutil.which('loom-compile'):
+    if not find_loom_compiler():
         return None
     arches = selected_device_arches(current_device=runtime.current_device())
     if len(arches) != 1:

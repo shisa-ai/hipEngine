@@ -132,14 +132,19 @@ The wheel includes the Q8 tile and matrix store from the pinned revision
 above. See [source and notices](../hipengine/kernels/hip_gfx1100/quant/loom_src/NOTICE.txt).
 The runtime never reads kernel source from the checkpoint. Only the live
 tests use `LOOM_QWEN4_PACKAGE` for the GGUF shards under `parameter/` and
-the separate Q6 example. For normal serving, install the compiler as above:
+the separate Q6 example. On x86-64 Linux with glibc 2.39 or later and
+Python 3.12 or later, install the compiler in the serving environment:
 
 ```bash
-export PATH="/tmp/hipengine-loom-tools/bin:$PATH"
+uv sync --extra loom
+. .venv/bin/activate
 hipengine serve --model "$MODEL" --backend hip_gfx1100 --execution-profile production
 ```
 
-Without `loom-compile` on `PATH`, hipEngine runs native HIP. With it, production
+hipEngine searches `PATH`, then the running Python environment's scripts
+directory. This also works when invoking `.venv/bin/hipengine` without
+activation. Python 3.11 users can use the separate compiler environment above.
+Without `loom-compile`, hipEngine runs native HIP. With it, production
 selects `linear/gguf_q8_0/loom_q8_128x256_f32_f32_out` for raw Qwen4
 attention and recurrent projections with 128–2047 rows for (input, output)
 widths (2048, 8192) and (2048, 4096), or 128–1023 rows for (4096, 2048).
@@ -151,7 +156,8 @@ weights and other shapes keep their existing paths. Set
 for the variant under `symbol`. The context-local dispatch recorder in the
 calling thread need not see worker launches. Compiler availability is checked
 when binding the profile. A compile error on an eligible projection fails the
-request. To compare against native HIP, restart without the compiler on `PATH`.
+request. To compare against native HIP, use an environment without the
+compiler and remove any separate compiler installation from `PATH`.
 
 The first eligible call prepares three modules and runner-local scratch.
 Native HIP converts FP32 to BF16. Loom multiplies BF16 activations by signed

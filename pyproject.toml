@@ -36,6 +36,8 @@ dependencies = [
 [project.optional-dependencies]
 # Server dependencies install by default; this extra is intentionally empty.
 server = []
+# The compiler wheel requires Python 3.12+ and manylinux_2_39_x86_64.
+loom = ["hrx-loom==0.3.0; python_version >= '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # Rich terminal UI for `hipengine chat`; without it the chat client runs in plain mode.
 chat = [
   "prompt_toolkit>=3.0",

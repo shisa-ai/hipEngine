@@ -1,11 +1,11 @@
 """Run the same registered cast with native HIP and a custom gfx11 Loom root."""
-import shutil
 from contextlib import ExitStack
 
 import numpy as np
 import pytest
 
 from hipengine.core.hip import get_hip_runtime
+from hipengine.core.loom import find_loom_compiler
 from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.backends import HIP_TARGET_ARCH_BACKEND
 from hipengine.kernels.hip_gfx1100.convert.loom_cast import BF16_TO_F32
@@ -13,7 +13,7 @@ from hipengine.kernels.registry import KernelKey, is_registered, resolve
 
 
 def test_swappable_cast(hip_test_target_arch):
-    if not shutil.which('loom-compile'):
+    if not find_loom_compiler():
         pytest.skip('loom-compile unavailable')
     backend = HIP_TARGET_ARCH_BACKEND[hip_test_target_arch]
     rt = get_hip_runtime()

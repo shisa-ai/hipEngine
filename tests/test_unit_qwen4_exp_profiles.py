@@ -93,10 +93,7 @@ def _isolate(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])
 @pytest.mark.parametrize('compiler', [None, '/tools/loom-compile'])
 def test_qwen4_35b_gfx1100_public_registration(profile, monkeypatch, compiler):
-    import shutil
-    which = shutil.which
-    monkeypatch.setattr(shutil, 'which', lambda tool, *a, **kw:
-                        compiler if tool == 'loom-compile' else which(tool, *a, **kw))
+    monkeypatch.setattr('hipengine.generation.qwen4_exp_profiles.find_loom_compiler', lambda: compiler)
     from hipengine.generation import register_builtin_generators
     from hipengine.generation.registry import resolve_text_generator
 

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sysconfig
 from tempfile import TemporaryDirectory
 from typing import Mapping
 
@@ -19,12 +20,20 @@ from hipengine.core.build import _environment_requires_cached_build, _resolve_ca
 from hipengine.core.hip import HipRuntime, capture_stream, get_hip_runtime
 
 
+def find_loom_compiler(compiler: str | Path = 'loom-compile') -> str | None:
+    """Honor PATH overrides, then check this interpreter's installed tools."""
+    tool = shutil.which(str(compiler))
+    if tool or str(compiler) != 'loom-compile':
+        return tool
+    return shutil.which('loom-compile', path=sysconfig.get_path('scripts'))
+
+
 def compile_loom(
     source: str, *, arch: str, root: str, config: Mapping[str, int] | None = None,
     compiler: str | Path = 'loom-compile', cache_root: str | Path | None = None,
 ) -> Path:
     """Compile one AMDGPU root. Source must include its helper definitions."""
-    tool = shutil.which(str(compiler))
+    tool = find_loom_compiler(compiler)
     if not tool:
         raise FileNotFoundError(f'{compiler} not found; install hrx-loom or supply a compiler path')
     executable = Path(tool).resolve()

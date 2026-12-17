@@ -923,7 +923,7 @@ artifacts or explicitly opt into GPU-gated suites. They are not product knobs.
 
 | Variable | Default | Values / notes |
 | --- | --- | --- |
-| `LOOM_QWEN4_PACKAGE` | unset | Test only. Local trusted Qwen4 Loom package with `program/kernel/` and `parameter/` for `tests/test_live_loom_q6.py` and `tests/test_live_loom_q8.py`. Requires `loom-compile` on `PATH`. |
+| `LOOM_QWEN4_PACKAGE` | unset | Test only. Local trusted Qwen4 Loom package with `program/kernel/` and `parameter/` for `tests/test_live_loom_q6.py`, `tests/test_live_loom_q8.py` and `tests/test_live_loom_experts.py`. Requires `loom-compile` on `PATH` or in the Python environment. |
 | `HIPENGINE_RUN_CUDA_SM120A` | unset | Master opt-in for the CUDA sm120a (B300-class) GPU test suites. Must be `1`, paired with `HIPENGINE_CUDA_ARCH=sm_120a`. |
 | `HIPENGINE_RUN_CUDA_CUTLASS_ATTENTION_GATE` | unset | Additional opt-in for the CUTLASS attention gate test; also requires `HIPENGINE_CUTLASS_DIR` and `libcudart.so.13`. |
 | `HIPENGINE_RUN_CUDA_LT_FIXTURE_GATE` | unset | Opt-in for the LT fixture gate of the CUDA sm120a batch-encoder test. |

@@ -8,6 +8,26 @@ import pytest
 from hipengine.core.loom import LoomKernel, compile_loom
 
 
+def test_compiler_discovery(tmp_path, monkeypatch):
+    import sysconfig
+    from hipengine.core.loom import find_loom_compiler
+
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    monkeypatch.setattr(sysconfig, 'get_path', lambda key: str(scripts))
+    monkeypatch.setenv('PATH', str(tmp_path))
+    assert find_loom_compiler() is None
+    local = scripts / 'loom-compile'
+    local.touch()
+    assert find_loom_compiler() is None
+    local.chmod(0o755)
+    assert find_loom_compiler() == str(local)
+    override = tmp_path / 'loom-compile'
+    override.touch(mode=0o755)
+    assert find_loom_compiler() == str(override)
+    assert find_loom_compiler(tmp_path / 'missing') is None
+
+
 def test_build_key_and_cache_only(tmp_path, monkeypatch):
     compiler = tmp_path / 'loom-compile'
     compiler.write_bytes(b'compiler')

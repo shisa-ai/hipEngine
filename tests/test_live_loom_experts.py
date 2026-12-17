@@ -2,12 +2,12 @@
 from contextlib import ExitStack
 import os
 from pathlib import Path
-import shutil
 
 import numpy as np
 import pytest
 
 from hipengine.core.hip import get_hip_runtime
+from hipengine.core.loom import find_loom_compiler
 from hipengine.core.memory import copy_host_array_to_device, free, host_array_ptr, malloc
 from hipengine.kernels.hip_gfx1100.quant.loom_experts import LoomExperts, TASK_BYTES, VARIANT
 from hipengine.kernels.registry import resolve
@@ -19,7 +19,7 @@ from hipengine.quant.gguf import dequantize_gguf_data
 @pytest.mark.parametrize('layer,rows,g,d', [(0, 128, 4, 5), (16, 513, 4, 6), (24, 4096, 5, 6)])
 def test_loom_experts(hip_test_target_arch, layer, rows, g, d):
     package = os.getenv('LOOM_QWEN4_PACKAGE')
-    if hip_test_target_arch != 'gfx1100' or not package or not shutil.which('loom-compile'):
+    if hip_test_target_arch != 'gfx1100' or not package or not find_loom_compiler():
         pytest.skip('requires gfx1100, LOOM_QWEN4_PACKAGE and loom-compile')
     reader = GGUFReader(next((Path(package) / 'parameter').glob('*UD-Q4_K_XL-00001*.gguf')))
     rt = get_hip_runtime()

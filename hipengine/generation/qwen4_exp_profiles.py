@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-import shutil
 from dataclasses import replace
 from typing import Any
 
+from hipengine.core.loom import find_loom_compiler
 from hipengine.execution_profiles import (
     ExecutionProfile,
     ResolvedRuntimeProfile,
@@ -1642,7 +1642,7 @@ def _bind(
     mtp_eh_prefill: bool = False,
 ) -> None:
     _check_layout_geometry(generator, resolved)
-    generator.loom_q8_enabled = production and shutil.which('loom-compile') is not None
+    generator.loom_q8_enabled = production and find_loom_compiler() is not None
     generator._profile_ignored_overrides = {}
     if getattr(generator, 'runner', None) is not None:
         generator.runner._profile_ignored_overrides = {}
