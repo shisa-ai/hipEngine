@@ -10,7 +10,12 @@ The pinned checkpoint is `mistralai/NemoChonk-Nano-95B-A7B-Preview`
 (snapshot `9cd610c3f4de49ebdaed5ca745acee74757713d6`). hipEngine runs its
 text decoder and checkpoint MTP head from the original safetensors layout:
 BF16 trunk weights plus MXFP4 routed-expert banks, with no GGUF conversion and
-no torch import on the generation path. The checkpoint declares FP8 for its
+no torch import on the generation path. The default generator additionally
+keeps per-output-channel symmetric INT8 copies of the dense BF16 projections
+(target and MTP; embed, LM head and router gate stay BF16) for one-to-four-row
+decode, while prefill above four rows and the direct-generator `strict`
+profile use the BF16 trunk. MTP draft candidates use a W8A16 copy of the LM
+head for fused argmax; target verification keeps the BF16 LM head. The checkpoint declares FP8 for its
 sparse indexer (trunk and MTP) and trunk KV cache; `HIPENGINE_NEMOCHONK_FP8=auto`
 follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
 attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
@@ -48,6 +53,7 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/runtime/nemochonk_device.py` | resident device runner, GDP state/snapshots, sparse MQA/indexer, grouped MoE, dense projections, MTP runner |
 | `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
+| `hipengine/kernels/hip_gfx1100/quant/w8a16_linear.hip` + `.py` | W8A16 dense-trunk lowp GEMV and bitwise-matching four-row row-tile linear |
 | `hipengine/generation/nemochonk.py` | generator, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver |
 
 The device runner keeps all trunk weights, expert banks, KV caches, GDP state
@@ -63,23 +69,36 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py`: 64 passed (spec, loader, tokenizer, reference,
+  tests/test_gpu_nemochonk.py`: 67 passed (spec, loader, tokenizer, reference,
   MXFP4/E4M3 quantization, FP8 indexer/KV/MTP paths, GDP, sparse indexer,
   MXFP4 experts, MTP, device argmax/hidden handoff, adaptive depth, small-row
   rowtile dispatch and bitwise parity, greedy AR device path, exact
-  verification and snapshot restore).
-- Real-checkpoint greedy generation: prompt `"The capital of France is"`,
-  24 tokens, `temperature=0.0`, `top_p=1.0`, `ignore_eos=True` produced
-  `" Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The
-  capital of Spain is Madrid. The"` on both AR and MTP, with identical token
-  ids.
+  verification and snapshot restore, W8 trunk exact verification and
+  default/strict profile selection).
+- W8A16 four-row operator gate (`tests/test_gpu_w8a16_rowtile4.py`): rows
+  1-4 match the one-row lowp kernel bitwise on ragged and aligned shapes and
+  stay within the BF16-operand relative-L2 bound (`<= 8e-3`) against the
+  float64 dequantized reference.
+- W8 trunk model-quality likelihood check against BF16 strict on the pinned
+  snapshot: over the committed 10-item `quality-gate-gold-v1` corpus (3176
+  gold tokens), mean NLL was 0.81718 versus 0.81551, ΔNLL +0.00168 (limit
+  +0.005); category deltas were code -0.00026, general_en +0.00381,
+  general_ja +0.00073, mixed_ja_en +0.00774 (limit +0.02). The four-item
+  long-retrieval suite (91 gold tokens, prompts 6,553-14,150 tokens) scored
+  16/16 correct answers on both arms with ΔNLL -0.00003; combined ΔNLL over
+  3,267 tokens was +0.00163 and top-1 agreement was 98.56% (diagnostic).
+- BF16 strict real-checkpoint greedy generation: prompt `"The capital of
+  France is"`, 24 tokens, `temperature=0.0`, `top_p=1.0`, `ignore_eos=True`
+  produced `" Paris. The capital of Germany is Berlin. The capital of Italy is
+  Rome. The capital of Spain is Madrid. The"` on both AR and MTP, with
+  identical token ids.
 - Real-checkpoint sampled generation (`temperature=0.8`, `top_p=0.95`,
   `seed=123`, 16 tokens) also matched AR and MTP token-for-token.
 - Chat rendering exercised with the real tokenizer:
   `<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]...[/INST]`.
   The model produced a sensible `[THINK]` response to a short arithmetic
   prompt.
-- Real-checkpoint FP8 vs BF16 comparison (pinned snapshot, gfx1151, shared
+- BF16 strict real-checkpoint FP8 vs BF16 comparison (pinned snapshot, gfx1151, shared
   host): 24-token greedy AR and MTP token ids and text were identical. Median
   24-token AR was 1.341 s (FP8) against 1.338 s (BF16), and MTP 1.008 s against
   1.005 s. Teacher-forced mean NLL over three fixed continuations was
@@ -118,14 +137,24 @@ in a persistent process after load, prompt `"The capital of France is"`,
 24 greedy tokens, median of three runs. The host is shared with the loaded
 59.8 GB checkpoint and no other GPU workload.
 
-| Path | Time (24 tokens) | Rate |
+| Path (W8 trunk default, 24 tokens) | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
-| Autoregressive (default FP8 path) | 1.322 s | 18.2 tok/s |
-| Speculative MTP (depth 3, default FP8 path) | 0.963 s | 24.9 tok/s |
+| Autoregressive | 0.941 s | 25.5 tok/s |
+| Speculative MTP (depth 3) | 0.910 s | 26.4 tok/s |
+| Speculative MTP (adaptive depth) | 0.853 s | 28.1 tok/s |
 
-BF16 (`HIPENGINE_NEMOCHONK_FP8=off`) measured 1.338 s AR and 1.005 s MTP on the
-same run; the FP8 paths are within 0.3% on decode and 0.7% on 2560-token
-prefill.
+Before the W8 trunk route, the same host measured 1.321 s AR (18.2 tok/s) and
+0.799 s adaptive MTP (30.1 tok/s) with the draft-only W8 LM head. The W8 trunk
+run produced a different greedy continuation on this prompt
+(` Paris. Paris is a city in the north of France. It is the largest city in
+France and the capital of the` instead of the BF16 ` Paris. The capital of
+Germany is Berlin...`); MTP matched AR token-for-token at every tested depth.
+On four greedy 24-token prompts, W8 trunk AR measured 22.4-25.5 tok/s and
+adaptive MTP 24.9-31.7 tok/s (1.10x-1.35x over AR); the capital prompt's lower
+MTP acceptance on the changed continuation explains its lower absolute MTP
+rate. Model load was 71.6 s versus 57.7 s BF16 strict, of which 9.9 s was
+one-time W8 quantization. FP8 versus BF16 indexer/KV remained within 0.3% on
+decode and 0.7% on 2560-token prefill.
 
 Supporting measurements from the same host:
 
@@ -163,9 +192,9 @@ elementwise/normalization glue.
 - **Context qualification.** The resident context defaults to
   `min(max_position_embeddings, 8192)` and was exercised at 4096 tokens. The
   sparse attention path beyond the dense threshold is covered by tiny GPU
-  fixtures and a real-checkpoint 2560-token prefill plus 8-token greedy AR/MTP
-  run (identical output to BF16); boundary and long-generation qualification
-  remain open.
+  fixtures, a real-checkpoint 2560-token prefill plus 8-token greedy AR/MTP
+  run, and long-retrieval prompts up to 14,150 tokens (explicit 16,384
+  context); boundary and long-generation qualification remain open.
 - **MTP admission.** Explicit requests are admitted by the model capability
   declaration on `gfx1151` (`bf16` KV, FP8 indexer per checkpoint, one row,
   depth ≤3, greedy and sampled modes). Greedy MTP uses the device-resident
@@ -173,9 +202,11 @@ elementwise/normalization glue.
   its sampler. Automatic MTP is off because there are no retained
   serving-evidence rows. MTP is a single-layer sequential drafter; sampled MTP
   has only short real-checkpoint and tiny-fixture coverage.
-- **Quality and comparison gates.** No gold-text NLL, task battery, or
-  same-host llama.cpp/vLLM/Gufo comparison has been recorded yet. The measured
-  numbers above are a bring-up baseline, not a published cross-engine result.
+- **Quality and comparison gates.** Gold-text NLL and long-retrieval checks
+  pass for the W8 trunk route; the broader task battery (code execution,
+  structured output, tool schemas) and same-host llama.cpp/vLLM/Gufo
+  comparison remain open. The measured numbers above are a bring-up baseline,
+  not a published cross-engine result.
 - **HTTP serve qualification.** `LLM.generate()` and the MTP route were
   exercised directly; the OpenAI HTTP server path has not been qualified for
   this model.
@@ -195,5 +226,7 @@ mtp_text = llm.generate(
 )[0]
 ```
 
-Model loading is lazy and takes about 58 s for the 59.8 GB checkpoint on the
-validated host; the first `LLM.generate()` call pays that cost.
+Model loading is lazy and takes about 70 s for the 59.8 GB checkpoint on the
+validated host (about 10 s of that is W8 trunk quantization); the first
+`LLM.generate()` call pays that cost. Direct generator construction with
+`execution_profile="strict"` keeps the BF16 trunk for debugging and bisection.

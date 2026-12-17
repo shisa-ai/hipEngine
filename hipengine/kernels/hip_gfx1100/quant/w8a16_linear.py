@@ -14,6 +14,7 @@ _OUTPUT_NAME = "w8a16_linear.so"
 _SYMBOL_BF16_F32 = "hipengine_w8a16_linear_bf16_f32_out"
 _SYMBOL_BF16_F32_MULTI_ROW = "hipengine_w8a16_linear_bf16_f32_multi_row"
 _SYMBOL_BF16_LOWP = "hipengine_w8a16_linear_bf16_lowp_out"
+_SYMBOL_BF16_ROWTILE4 = "hipengine_w8a16_rowtile4_out_bf16"
 _SYMBOL_FP16_LOWP = "hipengine_w8a16_linear_fp16_lowp_out"
 _SYMBOL_SHARED_GATE_UP_SILU_FP16 = "hipengine_w8a16_shared_gate_up_silu_fp16"
 _SYMBOL_SHARED_GATE_UP_SILU_FP16_TOKEN_TILE2 = "hipengine_w8a16_shared_gate_up_silu_fp16_token_tile2"
@@ -157,6 +158,43 @@ def w8a16_linear_bf16_lowp_out(
         hidden_size,
         out_features,
         threads=threads,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def w8a16_rowtile4_out_bf16(
+    hidden_ptr: int,
+    weight_ptr: int,
+    weight_scale_ptr: int,
+    out_ptr: int,
+    rows: int,
+    hidden_size: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch BF16-input, INT8-weight rowtile4 linear with BF16 output.
+
+    Per-row accumulation and reduction order match ``w8a16_linear_bf16_lowp_out``
+    with 128 threads, so one-row decode and four-row verification agree bitwise.
+    """
+
+    if rows <= 0 or rows > 4:
+        raise ValueError("rows must be between 1 and 4 for W8A16 rowtile4")
+    _launch(
+        _SYMBOL_BF16_ROWTILE4,
+        hidden_ptr,
+        weight_ptr,
+        weight_scale_ptr,
+        out_ptr,
+        rows,
+        hidden_size,
+        out_features,
+        threads=128,
         stream=stream,
         library=library,
         runtime=runtime,

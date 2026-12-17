@@ -341,7 +341,12 @@ class NemochonkGenerator:
             return self._runner
         started = time.perf_counter()
         target_arch = hip_target_arch_for_backend(self.backend)
-        weights = NemochonkDeviceWeights(self.spec, self.weight_index, target_arch=target_arch)
+        weights = NemochonkDeviceWeights(
+            self.spec,
+            self.weight_index,
+            target_arch=target_arch,
+            use_w8_trunk=self.execution_profile != "strict",
+        )
         try:
             runner = NemochonkDeviceRunner(
                 self.spec, weights, context_length=self.context_length
@@ -368,11 +373,14 @@ class NemochonkGenerator:
             return self._mtp_runner
         self._ensure_runner()
         assert self._weights is not None
+        mtp_runner = NemochonkMTPDeviceRunner(
+            self.spec, self._weights, context_length=self.context_length
+        )
         try:
-            mtp_runner = NemochonkMTPDeviceRunner(
-                self.spec, self._weights, context_length=self.context_length
-            )
+            w8_weight, w8_scale = self._weights.ensure_w8_lm_head()
+            mtp_runner.enable_w8_lm_head(w8_weight, w8_scale)
         except Exception:
+            mtp_runner.close()
             raise
         self._mtp_runner = mtp_runner
         return mtp_runner

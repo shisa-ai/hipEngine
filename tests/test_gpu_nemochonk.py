@@ -20,7 +20,9 @@ def _hip_available() -> bool:
 pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 
 
-def _build_runner(tmp_path: Path, pattern: str, **params_overrides):
+def _build_runner(
+    tmp_path: Path, pattern: str, *, use_w8_trunk: bool = False, **params_overrides
+):
     from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
     from hipengine.loading.safetensors import load_weight_index
     from hipengine.runtime.nemochonk_device import (
@@ -34,7 +36,9 @@ def _build_runner(tmp_path: Path, pattern: str, **params_overrides):
     index = load_weight_index(path)
     spec = load_nemochonk_spec(index)
     host = NemochonkHostWeights(spec, index)
-    device_weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    device_weights = NemochonkDeviceWeights(
+        spec, index, target_arch="gfx1151", use_w8_trunk=use_w8_trunk
+    )
     runner = NemochonkDeviceRunner(spec, device_weights, context_length=128)
     return spec, host, device_weights, runner
 
@@ -596,6 +600,44 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         generator.close()
 
 
+def test_generator_w8_trunk_default_and_strict_profile(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    default = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    strict = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+        execution_profile="strict",
+    )
+    try:
+        default_weights = default._ensure_runner().weights
+        assert default_weights.use_w8_trunk
+        assert default_weights._w8_by_bf16_ptr
+        strict_weights = strict._ensure_runner().weights
+        assert not strict_weights.use_w8_trunk
+        assert not strict_weights._w8_by_bf16_ptr
+    finally:
+        default.close()
+        strict.close()
+
+
 def test_generator_greedy_uses_device_resident_path(tmp_path: Path, monkeypatch):
     from hipengine.generation import nemochonk as nemochonk_module
     from hipengine.generation.nemochonk import NemochonkGenerator
@@ -712,6 +754,57 @@ def test_small_row_rowtile_matches_chunked_bitwise():
         finally:
             for ptr in (x_ptr, w_ptr, chunked, small):
                 runtime.free(ptr)
+
+
+def test_device_mtp_w8_draft_head_matches_quantized_reference(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import bf16_bits_to_float32, round_bf16
+    from hipengine.quant.w8a16 import (
+        dequantize_w8a16_per_output,
+        quantize_w8a16_per_output,
+    )
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+
+    spec, host, weights, runner = _build_runner(
+        tmp_path, "*E", with_mtp=True, index_topk=8
+    )
+    mtp_runner = NemochonkMTPDeviceRunner(spec, weights, context_length=128)
+    try:
+        w8_weight, w8_scale = weights.ensure_w8_lm_head(chunk_rows=3)
+        assert weights.ensure_w8_lm_head() == (w8_weight, w8_scale)
+        mtp_runner.enable_w8_lm_head(w8_weight, w8_scale)
+        assert mtp_runner.draft_w8_head == (w8_weight, w8_scale, 256)
+        rng = np.random.default_rng(11)
+        hidden = round_bf16(
+            rng.standard_normal((1, spec.hidden_size)).astype(np.float32) * 0.1
+        )
+        logits_ptr, hidden_ptr = mtp_runner.forward_device(
+            [5],
+            target_hidden=hidden,
+            start_pos=0,
+            compute_logits=True,
+            return_hidden=True,
+        )
+        assert logits_ptr == mtp_runner.ws["argmax_ids"]
+        candidate = mtp_runner.argmax_logits(logits_ptr, 1)[0]
+        hidden_bits = np.empty(spec.hidden_size, dtype=np.uint16)
+        runner.runtime.memcpy(
+            hidden_bits.ctypes.data,
+            hidden_ptr,
+            hidden_bits.nbytes,
+            HipMemcpyKind.DEVICE_TO_HOST,
+        )
+        final_hidden = bf16_bits_to_float32(hidden_bits).reshape(1, -1)
+        quantized = quantize_w8a16_per_output(host["lm_head.weight"])
+        dequantized = dequantize_w8a16_per_output(
+            quantized.qweight, quantized.scales
+        )
+        expected = int(np.argmax(final_hidden @ dequantized.T))
+        assert candidate == expected
+    finally:
+        mtp_runner.close()
+        runner.close()
+        weights.free()
 
 
 def test_generator_mtp_greedy_uses_device_resident_path(tmp_path: Path):
@@ -946,6 +1039,38 @@ def test_generator_mtp_forced_rejections_at_each_slot(tmp_path: Path):
 def test_device_exact_verification_matches_sequential_decode(tmp_path: Path):
     spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", index_topk=8)
     try:
+        prompt = [1, 2, 3]
+        runner.reset()
+        logits = runner.forward(prompt)[0]
+        tokens: list[int] = []
+        expected = []
+        for _ in range(4):
+            token = int(np.argmax(logits))
+            tokens.append(token)
+            logits = runner.forward([token])[0]
+            expected.append(logits)
+        runner.reset()
+        runner.forward(prompt, compute_logits=False)
+        batch = runner.forward(
+            tokens,
+            start_pos=len(prompt),
+            update_position=False,
+            all_logits=True,
+            exact_arithmetic=True,
+        )
+        for row in range(len(tokens)):
+            assert np.array_equal(batch[row], expected[row])
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_w8_trunk_exact_verification_matches_sequential_decode(tmp_path: Path):
+    spec, host, weights, runner = _build_runner(
+        tmp_path, "M-M*E", index_topk=8, use_w8_trunk=True
+    )
+    try:
+        assert weights._w8_by_bf16_ptr
         prompt = [1, 2, 3]
         runner.reset()
         logits = runner.forward(prompt)[0]

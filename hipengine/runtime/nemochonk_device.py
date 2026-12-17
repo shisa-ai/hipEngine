@@ -21,6 +21,14 @@ from typing import Any, Sequence
 import numpy as np
 
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+from hipengine.kernels.hip_gfx1100.linear.lm_head import (
+    lm_head_argmax_stage1_blocks,
+    w8a16_lm_head_argmax_rows_bf16,
+)
+from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
+    w8a16_linear_bf16_lowp_out,
+    w8a16_rowtile4_out_bf16,
+)
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_gemv_bf16_f32_out,
     dense_gemv_bf16_f32_out_rowtile4,
@@ -55,6 +63,41 @@ from hipengine.models.nemochonk import (
 
 class NemochonkDeviceError(RuntimeError):
     pass
+
+
+def _w8_trunk_key(key: str) -> bool:
+    if key in {"embed", "lm_head"}:
+        return False
+    leaf = key.rsplit(".", 1)[-1]
+    if key.startswith("mtp."):
+        return leaf in {
+            "linear",
+            "qkv",
+            "o_proj",
+            "idx_wq_b",
+            "idx_wk_weights",
+            "routed_down",
+            "routed_up",
+            "shared_w1",
+            "shared_w2",
+            "ffn_w1",
+            "ffn_w2",
+        }
+    return leaf in {
+        "gdp_in_proj",
+        "gdp_o_proj",
+        "gdp_decay_beta",
+        "shared_w1",
+        "shared_w2",
+        "ffn_w1",
+        "ffn_w2",
+        "qkv",
+        "attn_o_proj",
+        "idx_wq_b",
+        "idx_wk_weights",
+        "routed_down",
+        "routed_up",
+    }
 
 
 def _memcpy_async_or_sync(
@@ -94,6 +137,41 @@ def _upload_token_ids(
             host_buf.ctypes.data,
             tokens * 4,
             HipMemcpyKind.HOST_TO_DEVICE,
+        )
+
+
+def _gemm_bf16_w8(
+    runtime: Any,
+    x: int,
+    qweight: int,
+    qscale: int,
+    out: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+) -> None:
+    if rows == 1:
+        w8a16_linear_bf16_lowp_out(
+            x,
+            qweight,
+            qscale,
+            out,
+            1,
+            in_features,
+            out_features,
+            threads=128,
+            runtime=runtime,
+        )
+    else:
+        w8a16_rowtile4_out_bf16(
+            x,
+            qweight,
+            qscale,
+            out,
+            rows,
+            in_features,
+            out_features,
+            runtime=runtime,
         )
 
 
@@ -309,6 +387,15 @@ class _ShardReader:
         shard, begin, nbytes = self._locate(info)
         return ctypes.string_at(shard.address + begin, nbytes)
 
+    def read_chunk(self, info: TensorInfo, offset: int, nbytes: int) -> bytes:
+        shard, begin, total = self._locate(info)
+        if offset < 0 or nbytes < 0 or offset + nbytes > total:
+            raise NemochonkDeviceError(
+                f"tensor {info.name!r} chunk [{offset}, {offset + nbytes}) "
+                f"outside {total} bytes"
+            )
+        return ctypes.string_at(shard.address + begin + offset, nbytes)
+
     def close(self) -> None:
         for shard in self._shards.values():
             try:
@@ -334,6 +421,7 @@ class NemochonkDeviceWeights:
         runtime=None,
         allocator: DeviceAllocator | None = None,
         progress: bool = False,
+        use_w8_trunk: bool = False,
     ) -> None:
         self.spec = spec
         self.index = index
@@ -344,6 +432,12 @@ class NemochonkDeviceWeights:
         self.sizes: dict[str, int] = {}
         self.host_f32: dict[str, np.ndarray] = {}
         self._reader = _ShardReader()
+        self._lm_head_info: TensorInfo | None = None
+        self._w8_lm_head: tuple[int, int] | None = None
+        self.use_w8_trunk = bool(use_w8_trunk)
+        self._w8_by_bf16_ptr: dict[int, tuple[int, int]] = {}
+        self.w8_lm_head_seconds = 0.0
+        self.w8_trunk_seconds = 0.0
         self._progress = progress
         self.load_seconds = 0.0
         self._load()
@@ -375,6 +469,7 @@ class NemochonkDeviceWeights:
             if ".mlp.experts." in source.runtime_name:
                 continue
             info[source.runtime_name] = source.info
+        self._lm_head_info = info["lm_head.weight"]
 
         # Small F32 tensors.
         def upload_f32(canonical: str, key: str | None = None) -> None:
@@ -402,13 +497,17 @@ class NemochonkDeviceWeights:
         # Direct BF16 tensors.
         def upload_bf16(canonical: str, key: str | None = None) -> int:
             source = info[canonical]
-            nbytes = int(np.prod(_tensor_shape(source))) * 2
+            shape = _tensor_shape(source)
+            nbytes = int(np.prod(shape)) * 2
             if source.dtype != "BF16":
                 raise NemochonkDeviceError(
                     f"{canonical} expected BF16, checkpoint has {source.dtype}"
                 )
-            ptr = self._alloc(key or canonical, nbytes)
+            name = key or canonical
+            ptr = self._alloc(name, nbytes)
             self._reader.copy_to_device(source, ptr, 0, self.runtime)
+            if len(shape) == 2:
+                self._maybe_quantize_bf16(name, [(source, 0)], shape[1], shape[0])
             return ptr
 
         # Packed BF16 matrices built by copying rows from multiple sources.
@@ -432,6 +531,7 @@ class NemochonkDeviceWeights:
                 self._reader.copy_to_device(
                     source, ptr, row_offset * cols * 2, self.runtime
                 )
+            self._maybe_quantize_bf16(key, sources, cols, rows)
             return ptr
 
         upload_bf16("model.embed_tokens.weight", "embed")
@@ -693,10 +793,115 @@ class NemochonkDeviceWeights:
                     scale_info, scale_ptr, expert * scale_bytes, self.runtime
                 )
 
+    def _maybe_quantize_bf16(
+        self,
+        key: str,
+        sources: Sequence[tuple[TensorInfo, int]],
+        cols: int,
+        rows: int,
+        *,
+        chunk_rows: int = 4096,
+    ) -> None:
+        if not self.use_w8_trunk or not _w8_trunk_key(key):
+            return
+        from hipengine.quant.w8a16 import quantize_w8a16_per_output
+
+        started = time.perf_counter()
+        qweight_ptr = self._alloc(f"{key}.w8", int(rows) * int(cols))
+        scale_ptr = self._alloc(f"{key}.w8_scale", int(rows) * 4)
+        for source, row_offset in sources:
+            shape = _tensor_shape(source)
+            if len(shape) != 2 or shape[1] != cols or source.dtype != "BF16":
+                raise NemochonkDeviceError(
+                    f"W8A16 source {source.name!r} must be BF16 (*, {cols})"
+                )
+            source_rows = shape[0]
+            if row_offset < 0 or row_offset + source_rows > rows:
+                raise NemochonkDeviceError(
+                    f"W8A16 source {source.name!r} rows exceed {rows}"
+                )
+            for start in range(0, source_rows, chunk_rows):
+                count = min(chunk_rows, source_rows - start)
+                raw = self._reader.read_chunk(
+                    source, start * cols * 2, count * cols * 2
+                )
+                bits = np.frombuffer(raw, dtype=np.uint16).reshape(count, cols)
+                packed = quantize_w8a16_per_output(bf16_bits_to_float32(bits))
+                dst_row = row_offset + start
+                self.runtime.memcpy(
+                    qweight_ptr + dst_row * cols,
+                    packed.qweight.ctypes.data,
+                    packed.qweight.nbytes,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                )
+                self.runtime.memcpy(
+                    scale_ptr + dst_row * 4,
+                    packed.scales.ctypes.data,
+                    packed.scales.nbytes,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                )
+        self._w8_by_bf16_ptr[int(self.ptrs[key])] = (qweight_ptr, scale_ptr)
+        self.w8_trunk_seconds += time.perf_counter() - started
+
+    def w8_for(self, weight_ptr: int) -> tuple[int, int] | None:
+        return self._w8_by_bf16_ptr.get(int(weight_ptr))
+
+    def ensure_w8_lm_head(self, *, chunk_rows: int = 4096) -> tuple[int, int]:
+        """Build a resident W8A16 copy of the LM head for MTP draft argmax.
+
+        The target verifier keeps using the BF16 LM head; only draft candidates
+        come from this quantized copy, so target output quality is unchanged.
+        """
+
+        if self._w8_lm_head is not None:
+            return self._w8_lm_head
+        from hipengine.quant.w8a16 import quantize_w8a16_per_output
+
+        spec = self.spec
+        info = self._lm_head_info
+        vocab = int(spec.vocab_size)
+        hidden = int(spec.hidden_size)
+        if info is None or info.dtype != "BF16" or tuple(_tensor_shape(info)) != (vocab, hidden):
+            raise NemochonkDeviceError(
+                "W8A16 draft LM head requires a BF16 lm_head.weight source"
+            )
+        if chunk_rows <= 0:
+            raise ValueError("chunk_rows must be positive")
+        started = time.perf_counter()
+        weight_ptr = self._alloc("lm_head_w8", vocab * hidden)
+        scale_ptr = self._alloc("lm_head_w8_scale", vocab * 4)
+        reader = _ShardReader()
+        try:
+            for start in range(0, vocab, chunk_rows):
+                end = min(vocab, start + chunk_rows)
+                rows = end - start
+                raw = reader.read_chunk(info, start * hidden * 2, rows * hidden * 2)
+                bits = np.frombuffer(raw, dtype=np.uint16).reshape(rows, hidden)
+                packed = quantize_w8a16_per_output(bf16_bits_to_float32(bits))
+                self.runtime.memcpy(
+                    weight_ptr + start * hidden,
+                    packed.qweight.ctypes.data,
+                    packed.qweight.nbytes,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                )
+                self.runtime.memcpy(
+                    scale_ptr + start * 4,
+                    packed.scales.ctypes.data,
+                    packed.scales.nbytes,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                )
+        finally:
+            reader.close()
+        self.w8_lm_head_seconds = time.perf_counter() - started
+        self._w8_lm_head = (weight_ptr, scale_ptr)
+        return self._w8_lm_head
+
     def free(self) -> None:
         self._reader.close()
         self.allocator.free_all()
         self.ptrs.clear()
+        self._w8_by_bf16_ptr.clear()
+        self._w8_lm_head = None
 
 
 def _validate_token_ids(token_ids: Sequence[int], vocab_size: int) -> np.ndarray:
@@ -1087,6 +1292,19 @@ class NemochonkDeviceRunner:
         )
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        w8 = self.weights.w8_for(weight)
+        if w8 is not None and rows <= 4:
+            _gemm_bf16_w8(
+                self.runtime,
+                x,
+                w8[0],
+                w8[1],
+                out,
+                rows,
+                in_features,
+                out_features,
+            )
+            return
         if rows == 1:
             dense_gemv_out_bf16(
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
@@ -2116,6 +2334,7 @@ class NemochonkMTPDeviceRunner:
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
         self.ws: dict[str, int] = {}
+        self.draft_w8_head: tuple[int, int, int] | None = None
         self._allocate_workspace()
         self._allocate_state()
 
@@ -2133,6 +2352,22 @@ class NemochonkMTPDeviceRunner:
         ptr = self.allocator.alloc(max(1, int(count)) * 4)
         self.ws[name] = ptr
         return ptr
+
+    def enable_w8_lm_head(
+        self, weight_ptr: int, scale_ptr: int, *, threads: int = 256
+    ) -> None:
+        """Use the fused W8A16 LM-head argmax for draft candidates only."""
+
+        if threads not in {128, 256, 512}:
+            raise ValueError("W8A16 draft head threads must be 128, 256, or 512")
+        if int(weight_ptr) <= 0 or int(scale_ptr) <= 0:
+            raise ValueError("W8A16 draft head pointers must be non-zero")
+        blocks = lm_head_argmax_stage1_blocks(
+            self.spec.vocab_size, threads=threads
+        )
+        self.ws["draft_block_values"] = self.allocator.alloc(blocks * 4)
+        self.ws["draft_block_indices"] = self.allocator.alloc(blocks * 4)
+        self.draft_w8_head = (int(weight_ptr), int(scale_ptr), int(threads))
 
     def _allocate_workspace(self) -> None:
         spec = self.spec
@@ -2305,6 +2540,19 @@ class NemochonkMTPDeviceRunner:
         )
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
+        w8 = self.weights.w8_for(weight)
+        if w8 is not None and rows <= 4:
+            _gemm_bf16_w8(
+                self.runtime,
+                x,
+                w8[0],
+                w8[1],
+                out,
+                rows,
+                in_features,
+                out_features,
+            )
+            return
         if rows == 1:
             dense_gemv_out_bf16(
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
@@ -2551,6 +2799,16 @@ class NemochonkMTPDeviceRunner:
             raise ValueError("argmax_logits supports at most eight rows")
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
+        if logits_ptr == self.ws["argmax_ids"]:
+            if rows != 1:
+                raise ValueError("W8A16 draft argmax supports one row")
+            self.runtime.memcpy(
+                self._argmax_host.ctypes.data,
+                logits_ptr,
+                rows * 4,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            return [int(self._argmax_host[0])]
         splits = 16 if self.spec.vocab_size >= 4096 else 4
         self.glue.argmax_f32(
             logits_ptr,
@@ -2939,6 +3197,23 @@ class NemochonkMTPDeviceRunner:
         if device_outputs:
             if not compute_logits:
                 return 0, hidden_ptr
+            if self.draft_w8_head is not None:
+                weight_ptr, scale_ptr, threads = self.draft_w8_head
+                w8a16_lm_head_argmax_rows_bf16(
+                    self.ws["final_hidden"] + (tokens - 1) * spec.hidden_size * 2,
+                    weight_ptr,
+                    scale_ptr,
+                    self.ws["draft_block_values"],
+                    self.ws["draft_block_indices"],
+                    self.ws["argmax_ids"],
+                    None,
+                    1,
+                    spec.hidden_size,
+                    spec.vocab_size,
+                    threads=threads,
+                    runtime=self.runtime,
+                )
+                return self.ws["argmax_ids"], hidden_ptr
             lm_head = w.ptr("lm_head")
             self._gemm_f32(
                 self.ws["final_hidden"] + (tokens - 1) * spec.hidden_size * 2,
