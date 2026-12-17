@@ -275,6 +275,95 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         generator.close()
 
 
+def test_generator_mtp_penalties_stops_context_and_stats(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=32,
+    )
+    try:
+        base = GenerationRequest(
+            prompts=[(5, 6, 7, 8)],
+            max_tokens=12,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        ar = generator.generate_detailed(base)[0]
+        mtp = generator.generate_speculative_mtp_detailed(base)[0]
+        assert mtp.generated_token_ids == ar.generated_token_ids
+        stats = generator.last_mtp_stats
+        assert stats is not None
+        assert stats["emitted_tokens"] == 12
+        assert stats["target_forwards"] == stats["iterations"]
+        assert stats["drafts_accepted"] <= stats["drafts_drafted"]
+        assert stats["verification_rows"] >= stats["target_forwards"]
+
+        # Penalized sampled generation must preserve the target sampler.
+        sampled = GenerationRequest(
+            prompts=[(5, 6, 7, 8)],
+            max_tokens=10,
+            temperature=0.8,
+            top_p=0.9,
+            top_k=20,
+            min_p=0.05,
+            repetition_penalty=1.15,
+            presence_penalty=0.2,
+            frequency_penalty=0.1,
+            seed=321,
+            ignore_eos=True,
+        )
+        ar_sampled = generator.generate_detailed(sampled)[0]
+        mtp_sampled = generator.generate_speculative_mtp_detailed(sampled)[0]
+        assert mtp_sampled.generated_token_ids == ar_sampled.generated_token_ids
+        assert mtp_sampled.text == ar_sampled.text
+
+        # Stop tokens and EOS in verification slots must stop identically.
+        stop_token = int(ar.generated_token_ids[1])
+        for stop_kwargs in (
+            {"stop_token_ids": (stop_token,), "ignore_eos": True},
+            {"eos_token_id": stop_token, "ignore_eos": False},
+        ):
+            stopped_request = GenerationRequest(
+                prompts=[(5, 6, 7, 8)],
+                max_tokens=8,
+                temperature=0.0,
+                top_p=1.0,
+                **stop_kwargs,
+            )
+            ar_stopped = generator.generate_detailed(stopped_request)[0]
+            mtp_stopped = generator.generate_speculative_mtp_detailed(stopped_request)[0]
+            assert mtp_stopped.generated_token_ids == ar_stopped.generated_token_ids
+            assert mtp_stopped.finish_details.reason == "stop"
+
+        # Context boundary: prompt plus generation fills the declared context.
+        boundary = GenerationRequest(
+            prompts=[tuple(range(5, 33))],
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        ar_boundary = generator.generate_detailed(boundary)[0]
+        mtp_boundary = generator.generate_speculative_mtp_detailed(boundary)[0]
+        assert mtp_boundary.generated_token_ids == ar_boundary.generated_token_ids
+    finally:
+        generator.close()
+
+
 def test_device_exact_verification_matches_sequential_decode(tmp_path: Path):
     spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", index_topk=8)
     try:
