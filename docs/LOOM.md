@@ -1,0 +1,133 @@
+---
+status: current
+owns: Compiling Loom kernels for HIP, binding them to the kernel registry, and validating mixed HIP and Loom execution on AMD GPUs.
+---
+# Loom kernels in hipEngine
+
+Loom is a kernel implementation option, not a new backend. A compiled AMD GPU
+code object (HSACO) can run on a hipEngine HIP stream alongside native HIP
+kernels. It uses the same GPU buffers and can participate in the same HIP
+graph. It does not require `loom-serve`, a second scheduler or a separate HSA
+queue. Ordinary hipEngine imports and native execution do not require Loom.
+
+The shared example is a BF16-to-FP32 cast. Native HIP remains the default.
+The Loom variant requires a prepared module; it is not an automatic speed
+selection. On `epyc` we compiled the example and the external Qwen4 vocabulary
+kernels for `gfx1100` and `gfx1151` with `hrx-loom==0.3.0`. We executed them on
+the W7900 (`gfx1100`). Cross-compilation is not a Strix Halo runtime test.
+
+## Run the shared example
+
+Use a separate compiler environment so the inference environment is unchanged:
+
+```bash
+uv venv --python 3.12 /tmp/hipengine-loom-tools
+uv pip install --python /tmp/hipengine-loom-tools/bin/python hrx-loom==0.3.0
+export PATH="$PATH:/tmp/hipengine-loom-tools/bin"
+uv run pytest tests/test_unit_loom.py tests/test_gpu_loom_cast.py
+```
+
+The GPU test skips without HIP or `loom-compile`. Check that it ran. It tests
+all BF16 bit patterns and checks that partial workgroups leave the tail alone.
+To inspect the compiled ABI without a GPU, substitute the target you need:
+
+```bash
+loom-compile hipengine/kernels/hip_gfx1100/convert/bf16_to_f32.loom \
+  --root=hipengine_bf16_to_f32 --target=amdgpu:gfx1151 \
+  --format=amdgpu-hsaco --output=/tmp/cast.hsaco
+llvm-readelf --notes /tmp/cast.hsaco
+```
+
+## Swap implementations
+
+After normal backend registration, select the exact key before capture. The
+following function takes existing device pointers and a caller-owned stream.
+For repeated use, move preparation outside the request loop and keep the
+module alive until all dependent graphs have been destroyed.
+
+```python
+from hipengine.kernels.hip_gfx1100.convert.loom_cast import BF16_TO_F32
+from hipengine.kernels.registry import KernelKey, is_registered, resolve
+
+
+def cast_once(backend, runtime, src, dst, count, stream):
+    op = dict(backend=backend, layer="cast_bf16_to_f32", quant="fp32")
+    if not is_registered(KernelKey(**op, variant="loom")):
+        raise LookupError(f"no Loom cast for {backend}")
+    cast = resolve(**op, variant="loom")
+    with BF16_TO_F32.prepare(backend, runtime=runtime) as module:
+        cast(src, dst, count, library=module, runtime=runtime, stream=stream)
+        runtime.stream_synchronize(stream)
+```
+
+For HIP, use `resolve(**op)` and omit `library` or supply the native cast
+library. Do not use a successful fallback lookup as proof that a named
+variant exists. `is_registered` checks an exact key; `resolve` alone can fall
+back to the unnamed implementation. Register callables, not GPU handles or
+shared scratch buffers, in the process-wide registry.
+
+## Add a kernel
+
+1. Write a self-contained source module, or materialize its dependencies
+   before compilation. [The custom cast](../hipengine/kernels/hip_gfx1100/convert/bf16_to_f32.loom)
+   uses a generic gfx11 wave32 target, a bounded tail and no model constants.
+   The compiler must support the requested ISA and the source's target
+   constraints. Do not reuse a `gfx1100` binary on `gfx1151`.
+2. Inspect the actual code object. Match argument order, offsets, sizes,
+   static shared memory and workgroup geometry. The arguments before
+   `launch` describe scheduling; they are not necessarily runtime arguments.
+   For the cast, the count and two addresses start at bytes 0, 8 and 16.
+   HIP does not execute the Loom host scheduling program. The wrapper must
+   calculate the grid and provide any runtime records the kernel consumes.
+3. Declare a `ctypes.Structure` and a [LoomSpec](../hipengine/kernels/loom.py).
+   Map the backend to its target via `HIP_BACKEND_TARGET_ARCH`. Use
+   `compile_loom` directly for generated modules. The Python types check the
+   wrapper contract, not the binary layout. Review the metadata whenever the
+   source, configuration or compiler changes.
+4. Implement a [raw-pointer wrapper](../hipengine/kernels/hip_gfx1100/convert/loom_cast.py)
+   with the same argument and stream semantics as its HIP peer. Register a
+   distinct variant under `(backend, layer, quant, variant)`. The shared
+   gfx11 cast uses the existing gfx1151 alias registration. For different
+   storage layouts or scratch requirements, adapt them explicitly or expose
+   a different contract. Never reinterpret a repacked weight as raw GGUF.
+5. Verify against a float64 reference, including partial tiles and writes
+   outside the active range. Trace the symbol with `rocprofv3 --kernel-trace`.
+   Include input conversions, packing and dispatch in the comparison. Follow
+   [the optimization loop](OPTIMIZATION.md) and [quality gates](EXECUTION-PROFILES.md#4-the-production-quality-gate)
+   before selecting a faster implementation in an execution profile.
+
+### Cache and lifetime
+
+[The builder and launcher](../hipengine/core/loom.py) hash the assembled
+source, target, root, sorted config, compiler driver and adjacent `libloomc.so`
+and `libiree.so`. The wheel ships those libraries beside the driver. A custom
+compiler using libraries elsewhere should use a separate cache root per
+toolchain. Builds publish atomically under `HIPENGINE_BUILD_CACHE_ROOT/loom`.
+`HIPENGINE_REQUIRE_CACHED_BUILD=1` prohibits compilation on a miss. Computing a
+cache key still requires the toolchain. `LoomKernel(path, root, runtime=...)`
+loads a trusted precompiled artifact directly without a compiler.
+
+Prepare on the intended device before capture. Supply an explicit stream or
+use hipEngine's ambient capture stream. Keep every bound allocation and module
+alive through the last replay. Drain outstanding work, destroy graph executables
+and graphs, then close modules and free buffers. A graph retains the captured
+kernel, not a live registry lookup. Recapture when changing variants or use
+separate processes for A/B runs. Never load untrusted model-supplied code.
+
+## W7900 Qwen4 evidence and priorities
+
+The [initial handoff](../worklog/entries/20261217T190557.942891Z-lhl-qwen4-w7900-a826fd.md)
+records the package revision, source dependencies, HIP argument layout and
+isolated `LLM.generate()` comparisons. The external [Qwen4 package](https://huggingface.co/loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom/tree/da3648458a5fd85b7e354a98f38bb69aec30bc90)
+uses raw Q6_K vocabulary weights and a padded BF16 input. Its stock expanded
+output rounds to BF16 before returning FP32. Preserving the FP32 accumulator
+removes this rounding, not the activation conversion. The head ran faster in
+isolation, but replacing only the head did not materially improve generation.
+That is not evidence for making it the default. Check each source file's
+license and notices separately from those of [HRX](https://github.com/ROCm/hrx-system).
+
+The next comparisons are grouped expert execution, dense prefill, wider
+speculative verification and mixed execution schedules. For Ornith, start
+with its raw Q5_K projection rather than assuming the Qwen4 layout applies.
+Measure graph eligibility separately from arithmetic. A graph threshold in
+one model family does not establish the same problem in another.

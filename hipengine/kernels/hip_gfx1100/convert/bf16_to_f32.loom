@@ -1,0 +1,24 @@
+// Exact BF16 expansion. The host rounds up the grid, not the buffer sizes.
+amdgpu.target<gfx11-generic> @wave32 {subgroup_size = 32}
+
+kernel.def target(@wave32) @hipengine_bf16_to_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%count: index, %src: buffer, %dst: buffer) {
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %width = index.constant 256 : index
+  %i = index.madd %group, %width, %lane : index
+  %live = index.cmp ult, %i, %count : index
+  scf.if %live {
+    %zero = index.constant 0 : offset
+    %x = buffer.view %src[%zero] : buffer -> view<[%count]xbf16>
+    %y = buffer.view %dst[%zero] : buffer -> view<[%count]xf32>
+    %idx = index.assume %i [ge(%i, 0), lt(%i, %count)] : index
+    %value = view.load %x[%idx] : view<[%count]xbf16> -> bf16
+    %result = scalar.extf %value : bf16 to f32
+    view.store %result, %y[%idx] : f32, view<[%count]xf32>
+  }
+  kernel.return
+}

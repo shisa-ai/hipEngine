@@ -280,6 +280,9 @@ def bf16_copy_strided_rows(
 
 
 def register_cast_kernels(*, replace: bool = True) -> None:
+    from .loom_cast import loom_bf16_to_f32
+
+    register(KernelKey("hip_gfx1100", "cast_bf16_to_f32", "fp32", "loom"), loom_bf16_to_f32, replace=replace)
     register(KernelKey("hip_gfx1100", "cast_f32_to_bf16", "bf16"), f32_to_bf16, replace=replace)
     register(KernelKey("hip_gfx1100", "cast_bf16_to_f32", "fp32"), bf16_to_f32, replace=replace)
     register(KernelKey("hip_gfx1100", "cast_f32_to_fp16", "fp16"), f32_to_fp16, replace=replace)
