@@ -1,6 +1,6 @@
 ---
 status: current
-owns: Qwen4-35B-A3B model support: the GGUF contract, what runs on gfx1151, comparison with llama.cpp, and the open gaps.
+owns: Qwen4-35B-A3B GGUF files, text generation, MTP and measured coverage on gfx1100 and gfx1151.
 ---
 # Qwen4-35B-A3B on hipEngine
 
@@ -30,6 +30,22 @@ Auto selection resolves this artifact to the plan key
 `token_embd.weight`), not from a tensor-inventory digest. Another Qwen4-35B-A3B
 quantization gets the same plans; the routes' dispatch guards decide which
 tensor types they cover.
+
+## Getting started
+
+Keep the two target shards together. The second holds embeddings, not the
+optional draft head. Let the loader choose the quantization from the model.
+
+```bash
+hipengine serve --model /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --served-model-name qwen4
+```
+
+Start with ordinary generation. For greedy drafting use the compatible Q8
+head and `qwen4_exp_mtp`. The [W7900 comparison](../../worklog/entries/20261217T125006.234054Z-lhl-qwen4-w7900-5fd09d.md)
+found shorter decode times with automatic draft depth, but some outputs
+differed from ordinary generation. On the [8060S workload](../../benchmarks/results/2026-12-12-gfx1151-qwen4-35b-mtp-economics.json)
+the extra draft work cost more time overall than it saved.
 
 ## What was exercised
 
@@ -103,15 +119,11 @@ continuation text is the same in both engines up to the end-of-turn token.
 
 The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3b-ud-q4_k_xl--radeon-8060s-desktop) measures the strict path against llama.cpp HIP on the same shards. The timings are diagnostic; the runs did not establish cross-engine output equivalence. The current same-host engine set (Ciru, Loom, Gufo, Crucible, Halogen, FastAsFuck, libosmos, llama.cpp) and the speed plan are in the [Qwen4 campaign](../campaigns/QWEN4-35B-A3B-CAMPAIGN.md).
 
-## Open gaps
+## Coverage limits
 
-- MTP: the sidecar contract, provider registration, and end-to-end generation
-  are ported (block 40, merged hyper-connection down/inject rows split at 256).
-  The 10-prompt economics measures 0.90x AR overall (code 1.15x, general_ja
-  0.68x) with 53.6% acceptance; the Q8 draft is the cost. MTP stays opt-in; a
-  Q4 sidecar matching the target's expert quant and the model-quality gate are
-  the next steps. Plain decoding is unaffected.
-- Vision: the mmproj was not exercised.
-- The wide projection promotion on `hip_gfx1100` has registry coverage here;
-  the 8060S measurements do not establish W7900 performance.
-- Concurrency: the C2/C4/C8/C16 wave has not been measured.
+- The [current production prefill check](../../worklog/entries/20261217T192415.715028Z-lhl-qwen4-prefill-d72f8d.md)
+  passed on the 8060S. The W7900 runs above used an earlier build; the new
+  wide projections have registry tests there, not a new model-quality run.
+- The vision projector was not exercised for this geometry.
+- The [8060S concurrency test](../../benchmarks/results/2026-12-12-gfx1151-qwen4-35b-concurrency-wave.json)
+  covered two, four and eight requests, not sixteen.

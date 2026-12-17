@@ -6,6 +6,132 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.9.0 - 2026-12-18
+
+### Highlights
+
+- **Five more model families:** Qwen4-35B-A3B, Hy4 Flash, Inkling 2 Mini,
+  Muse Glimmer 30B and dense Llama safetensors.
+- **Image input:** use a matching vision projector with Gemma 4 or Muse Glimmer.
+- **Faster AMD inference:** Qwen4 and Inkling ship optimized defaults for
+  Radeon Pro W7900 and Radeon 8060S. Hy4 keeps its large lookup table on SSD.
+- **More ways to draft tokens:** adaptive Qwen4 multi-token prediction (MTP),
+  Muse Glimmer DFlash, Inkling DSpark and Qwen feature drafters.
+- **More reliable serving:** better streaming tool calls, cancellation,
+  long-context cache handling and diagnostics for concurrent requests.
+- **Upgrade note:** install the wheel for inference. Use a source checkout for
+  research scripts. Some optimized paths produce different greedy text.
+
+### Getting started
+
+```bash
+python -m pip install --upgrade hipengine==0.9.0
+hipengine serve --model /path/to/model.gguf
+```
+
+Keep all shards of a split model together and pass the first one. Start with
+ordinary generation before adding a drafter or a vision file. Check the
+[model table](docs/MODELS.md) for supported formats and hardware, and
+`GET /v1/hipengine/capabilities` for features of the running server.
+
+### New models and image input
+
+| Model | What you can run | What to know |
+| --- | --- | --- |
+| [Qwen4-35B-A3B](docs/model-cards/MODEL-QWEN4-35B-A3B.md) | Text and chat with `UD-Q4_K_XL` on both AMD backends | Keep the second shard for embeddings. The Q8 draft head is optional. |
+| [Hy4 Flash](docs/API.md#hy4-flash-text-inference) | `Q4_K_M` text generation on Radeon 8060S | Engram lookups read the GGUF on demand. Expert weights still need GPU-accessible memory. |
+| [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF text generation and streaming on both AMD backends | The GGUF text path is separate from the original-checkpoint vision implementation. |
+| [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse) | Text, ATEM chat and tool parsing, and image input on Radeon 8060S | A single resident cache reuses the common prefix up to the first image. |
+| [Dense Llama](docs/MODELS.md#dense-llama-checkpoints) | Compatible `LlamaForCausalLM` safetensors on both AMD backends | The loader expands supported FP8 files to BF16 in memory. This is not a general Llama GGUF loader. |
+
+- **Gemma 4** accepts images through Python and the server with a separate
+  `mmproj` file. [Image setup](docs/reference/GEMMA4-VISION.md) covers the
+  W7900 checks. Audio input is not implemented.
+- **Surya OCR 2** now runs its vision encoder and text decoder on W7900 as
+  well as Radeon 8060S. See the [OCR guide](docs/model-cards/MODEL-SURYA.md).
+
+### Faster prompt processing and generation
+
+- **Qwen4** uses wider attention and projection operations for eligible prompt
+  chunks on both GPUs. The general dense projection stays in FP32 because
+  reducing its precision failed a mixed Japanese/English quality check.
+- **Hy4 Flash** uses GPU matrix instructions for prompt attention while keeping
+  the latent cache in FP32. Sparse decode selects keys on the device. The
+  [long-prompt results](benchmarks/results/2026-12-16-gfx1151-hy4-long-prefill.json)
+  include sustained generation through 8,192 output tokens.
+- **Inkling 2 Mini** keeps packed expert weights and routing on the device and
+  replays GPU work across decode steps. The [W7900 comparison](benchmarks/results/2026-12-14-w7900-inkling2-long-decode.json)
+  separates time to first text from generation speed through 32K prompts.
+- **Qwen-family GGUF** reuses Q4 and Q5 weights across more prompt rows and
+  starts replaying single-request decode graphs earlier on Strix Halo.
+  Ornith 1.5 35B-A3B was among the workloads checked.
+- **Muse Glimmer** batches prompt attention and replays decode and verification
+  work on the GPU. Repeated requests can skip a shared prefix.
+
+For recorded rates and their workloads, see [performance highlights](README.md#performance-highlights)
+and the [benchmark report](benchmarks/README.md). These results come from
+existing runs on the named hardware, not a new benchmark of the release tag.
+
+### Speculative decoding
+
+A drafter proposes tokens and the target checks them. The extra work can cost
+more than it saves. Compare with ordinary generation on your own prompts.
+
+- **Qwen4:** the W7900 path adapts draft depth and batches verification.
+  [W7900 results](worklog/entries/20261217T125006.234054Z-lhl-qwen4-w7900-5fd09d.md)
+  and [8060S results](benchmarks/results/2026-12-12-gfx1151-qwen4-35b-mtp-economics.json)
+  differ in both hardware and outcome. Do not assume identical text across
+  the optimized and ordinary paths.
+- **Muse Glimmer:** opt into DFlash with a matching draft GGUF, BF16 cache and
+  one greedy request. Both buffered and streamed replies are supported.
+- **Inkling:** DSpark verifies candidates against the target and restores
+  rejected state. Use non-streaming requests for the GGUF drafter.
+- **Qwen3.5 GGUF:** DSpine and EAGLE-4 use intermediate target activations
+  with compatible `Q4_K_M` models on Radeon 8060S.
+- **ParoQuant:** bounded MTP chains and the shared adapter now cover gfx1151.
+  The runtime honors the checkpoint's special tokens and request stop IDs.
+
+See [MTP serving and separate drafts](docs/MTP-SERVING.md) before choosing
+between `speculative_mtp` and `speculative`. They are not interchangeable.
+
+### Serving, cache management and fixes
+
+- **Tools and reasoning:** streaming and final XML parsing agree on tool-call
+  boundaries. Named tool requests can force a function header without forcing
+  parameter values. Multiple tool results keep separate response blocks.
+  Qwen4 preserves tool and reasoning delimiters during generation.
+- **Cancellation and recovery:** cancellation details survive partial streams.
+  Failed batches release speculative state and can replay unaffected prompts
+  that have not started. A failed native launch stops direct replay.
+- **Long contexts:** Qwen3.5/3.6 MoE GGUF supports explicit INT8 cache storage.
+  Compatible dense INT8 layouts support batched MTP. Compact DMS supports
+  single-request NextN verification with rollback, not packed DMS requests.
+- **Readiness:** `GET /ready` distinguishes requested compact storage from
+  the prepared policy and observed stores. A successful readiness check does
+  not establish that a full-length request fits. See [DMS serving](docs/reference/DMS-SERVING.md).
+- **Correctness:** fixes cover partial-page attention, Gemma sliding-cache
+  checkpoints, short-prompt dispatch, stale Inkling cache entries, sampling
+  ties and reuse of GPU buffers across requests.
+- **Resource lifetime:** release Muse Glimmer weights and graph resources on
+  close, retire scratch buffers with their sessions and protect in-flight
+  transfers from staging-buffer reuse.
+
+### Packaging and validation
+
+- The wheel ships `hipengine` without the repository's research `scripts`
+  package. Run benchmark and developer commands from a checkout. The CLI
+  and Python inference API remain in the wheel.
+- Production arithmetic can change token choices near a tie. The
+  [quality checks](docs/EXECUTION-PROFILES.md) compare reference operations,
+  gold-text likelihood, retrieval and task results. Repeated runs of the same
+  schedule still have to agree. Strict and explicitly exact comparisons keep
+  their identity requirements.
+- The [optimization guide](docs/OPTIMIZATION.md) now asks contributors to
+  check that small benchmarks rank candidates the same way as real requests
+  before relying on them to discard alternatives.
+
+[All changes since v0.8.3](https://github.com/shisa-ai/hipEngine/compare/v0.8.3...v0.9.0)
+
 ## v0.8.3 - 2026-10-23
 
 Patch release fixing GPU resource cleanup and Gemma 4 serving, correcting

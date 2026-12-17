@@ -1,12 +1,13 @@
 ---
 status: current
-owns: Models, quantizations, and backends hipEngine has implemented and measured.
+owns: Model families, formats, hardware coverage, optional sidecars and limits for each public interface.
 ---
 # hipEngine model support
 
-This page lists the model families hipEngine has implemented and measured, and
-what each one was measured on. Per-model guides name the measured performance
-and known limitations.
+Start with a local checkpoint, then choose the feature you need. Text, image
+input, speculative decoding and concurrent serving can have different hardware
+or file requirements even for the same model. The tables distinguish hardware
+runs from registered implementations. A dash means no coverage listed.
 
 **It is a coverage record, not an admission list.** hipEngine loads any model
 its kernels support and runs any feature they can execute. A model, revision,
@@ -16,9 +17,16 @@ with a named capability error if they do not. What absence from this page means
 is that we have not measured it, so we publish no performance or quality
 numbers for it.
 
-CPU model generation is not supported. The CPU backend is used for correctness
-tests. Automatic hardware selection (`backend="auto"`) covers AMD `gfx1100` and
-`gfx1151` only.
+`backend="auto"` detects AMD `gfx1100` (including W7900 and RX 7900 XTX) and
+`gfx1151` (Radeon 8060S). To select one explicitly, use `hip_gfx1100` or
+`hip_gfx1151`. CPU references, including Inkling's original checkpoint, are
+for correctness checks. They are not a general fallback for a missing GPU.
+
+**Choosing files.** Point `LLM` or `hipengine serve --model` at the local GGUF
+or the first shard, keeping sibling shards together. For safetensors, use the
+checkpoint directory with its configuration and tokenizer. The server does
+not download missing files. See [GGUF loading](reference/GGUF.md) and the
+[server API](API.md) for setup.
 
 ## Language models
 
@@ -27,10 +35,15 @@ tests. Automatic hardware selection (`backend="auto"`) covers AMD `gfx1100` and
 | Qwen3.x Dense | 0.8B: GGUF `Q4_K_M`, `Q8_0`, `Q4_1`, `UD-Q4_K_XL`<br>27B (Qwen3.6 / Qwen3.8): GGUF [`Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/65ca473/Qwen3.8-27B-Q4_K_M.gguf); Qwen3.8-27B `Q4_K_S` on `gfx1151` | Yes | Yes | — | [GGUF](reference/GGUF.md) |
 | Qwen3.8 Dense, dynamic GGUF | 27B: `UD-Q4_K_M`, `UD-Q4_K_S` | RX 7900 XTX tested; W7900 refresh pending | Not covered by the integration packet | — | [Dynamic-GGUF integration](campaigns/UD-MAIN-INTEGRATION.md) |
 | Qwen3.x MoE | 35B-A3B: GGUF `Q4_K_M`, `Q4_K_S`, `UD-Q3_K_M`, `UD-Q4_K_M`<br>35B-A3B: [ParoQuant W4](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed) | Yes | Yes | — | [GGUF](reference/GGUF.md) |
-| Qwen3.8 Flash-Next | 125B-A6B + sparse PLE: GGUF `UD-Q4_K_XL`; optional Q8 MTP and BF16 mmproj | — | Yes: text/QSA, opt-in MTP, ≤1K image/video, c2 serving | — | [Campaign](campaigns/QWEN3.8-FLASH-NEXT.md) |
-| Qwen4-35B-A3B | GGUF `UD-Q4_K_XL` | Not exercised | Yes: text and chat, strict arithmetic only; MTP and vision not exercised | — | [Model card](model-cards/MODEL-QWEN4-35B-A3B.md) |
+| Qwen3.8 Flash-Next | 125B-A6B + sparse per-layer embeddings: GGUF `UD-Q4_K_XL`; optional Q8 MTP and BF16 mmproj | — | Text, sparse attention, opt-in MTP, 32K served context, four-request serving; image/video up to 1K | — | [Campaign](campaigns/QWEN3.8-FLASH-NEXT.md) |
+| Qwen4-35B-A3B | Unsloth GGUF `UD-Q4_K_XL`, two shards; optional Q8 MTP head | Text, chat and explicit MTP on W7900 | Text, chat and explicit MTP | — | [Qwen4](model-cards/MODEL-QWEN4-35B-A3B.md) |
+| Hy4 Flash | Nace GGUF `Q4_K_M`, SSD-backed Engram | — | Text, one prompt at a time, FP32 latent cache | — | [Hy4 setup](API.md#hy4-flash-text-inference) |
+| Inkling 2 Mini | GGUF `UD-Q4_K_M` with packed NVFP4 experts | Text on W7900 | Text on Radeon 8060S | — | [Inkling and DSpark](model-cards/MODEL-INKLING2-MINI.md) |
+| Muse Glimmer 30B | KQuant 17GB `Q4_K_M` GGUF; optional vision and DFlash files | — | Text, ATEM chat, image input and opt-in DFlash | — | [Generation and drafting](API.md#muse-glimmer-prefix-reuse) |
+| Dense Llama | `LlamaForCausalLM` safetensors, BF16 resident weights | Registered | Registered | — | [Checkpoint requirements](#dense-llama-checkpoints) |
+| Ornith 1.5 35B-A3B | GGUF `Q4_K_M` | — | Text generation and HTTP serving | — | [GGUF](reference/GGUF.md) |
 | Laguna S 2.1 | [GGUF `Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF); BF16 DFlash drafter is an explicit opt-in | — | Yes | — | [Laguna](campaigns/LAGUNA.md) |
-| Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Yes: text/chat, BF16 KV | Yes: text/chat, BF16 KV | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
+| Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat; vision registered | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
 | Maple-Preview 20B-A1B | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | Yes | Yes | Python API only | [Maple](campaigns/MAPLE.md) |
 
 Dynamic-GGUF coverage is artifact-specific: the integration packet measured
@@ -45,11 +58,34 @@ backends. An independent [survey of Qwen3.8-27B implementations on Strix
 Halo](campaigns/QWEN38-STRIX-HALO-EXTERNAL-SURVEY.md) compares hipEngine against other
 engines on a single [Framework Desktop](https://frame.work/desktop) host.
 
+### Dense Llama checkpoints
+
+The dense decoder expects full attention, rotary embeddings, bias-free
+projections and a gated SiLU feed-forward layer. BF16, F16 and F32 tensors
+load as BF16. For `F8_E4M3` weights the loader reads the paired per-channel
+`weight_scale` and expands the weights once. Budget memory for BF16, not the
+size of the FP8 files. This is a safetensors path, not arbitrary Llama GGUF.
+
+### Optional files and request limits
+
+- **Images:** provide a matching projector with `vision_model` or
+  `--vision-model`. [Gemma 4](reference/GEMMA4-VISION.md) image tests ran on
+  W7900. Flash-Next's short multimedia requests have [separate limits](API.md#qwen4exp-bounded-multimodal-chat).
+  Do not assume the same projector works with Qwen4-35B-A3B.
+- **Drafting:** a model can generate without its optional draft file. See
+  [MTP and draft providers](MTP-SERVING.md) for the distinction between a
+  native multi-token prediction head and a separately selected drafter.
+- **Storage:** Hy4 reads Engram rows from disk as needed. Expert weights still
+  need GPU-accessible memory. Muse Glimmer reuses a single resident prefix;
+  [images stop prefix reuse](API.md#muse-glimmer-prefix-reuse).
+- **Serving:** query `GET /v1/hipengine/capabilities` for the loaded model's
+  tool and sampling features. `GET /ready` is not a full-context test.
+
 ## Speech, music, OCR, retrieval, and forecasting
 
 | Model family | Checkpoint and format | Hardware | Status | Guide |
 | --- | --- | --- | --- | --- |
-| Surya OCR 2 | `datalab-to/surya-ocr-2`, BF16 safetensors loaded into the FP32 runtime; GGUF is a cross-check only | `gfx1151` | Implemented | [Surya](model-cards/MODEL-SURYA.md) |
+| Surya OCR 2 | `datalab-to/surya-ocr-2`, BF16 safetensors loaded into the FP32 runtime; GGUF is a cross-check only | `gfx1100`, `gfx1151` | Page OCR | [Surya](model-cards/MODEL-SURYA.md) |
 | VibeVoice ASR | `microsoft/VibeVoice-ASR-HF`, bf16 safetensors; standalone [Q4_K_M GGUF](https://huggingface.co/shisa-ai/VibeVoice-ASR-Q4_K_M) | `gfx1151` | Native `LLM.transcribe()`; production measurements incomplete | [VibeVoice ASR](model-cards/MODEL-VIBEVOICE-ASR.md) |
 | VibeVoice TTS | `microsoft/VibeVoice-1.5B`, bf16 safetensors | `gfx1151` | Experimental `LLM.synthesize()`; measurements partial | [VibeVoice TTS](model-cards/MODEL-VIBEVOICE-TTS.md) |
 | YuE2 | `m-a-p/YuE2-3B` with the `m-a-p/YuE2-Vae` decoder, BF16 safetensors | `gfx1151`, `gfx1100` | Implemented; `LLM.generate_song()` and `POST /v1/audio/songs`, with torch-free AR, acoustic solver, and VAE decode measured end to end | [YuE2](model-cards/MODEL-YUE2.md) |
@@ -59,8 +95,7 @@ engines on a single [Framework Desktop](https://frame.work/desktop) host.
 
 ## In development
 
-These families do not have a working implementation yet — a capability gap,
-not a policy one.
+These projects do not yet have a public end-to-end interface.
 
 | Model family | Checkpoint | State |
 | --- | --- | --- |
@@ -74,7 +109,9 @@ hipEngine includes [DMS](https://arxiv.org/abs/2506.05345) support and training
 code, with a published [DMS checkpoint for Qwen3.8-27B
 Q4_K_M](https://huggingface.co/shisa-ai/Qwen3.8-27B-Q4_K_M-DMS-W8192).
 The [DMS analysis](reference/DMS-ANALYSIS.md) records the quality bar and the 8K–232K
-evidence ladder. Measured 24 GB capacity is in the root README's [Long context
+tests. Compact DMS admits one request, including compatible transactional
+NextN verification. For INT8 storage and observed compression, see
+[DMS serving](reference/DMS-SERVING.md). Measured 24 GB capacity is in the root README's [Long context
 on a 24 GB GPU](../README.md#long-context-on-a-24-gb-gpu) section.
 
 ## Platform limits

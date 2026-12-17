@@ -4,7 +4,7 @@ owns: OpenAI-compatible server usage, endpoint support, request/response semanti
 ---
 # OpenAI-Compatible Server API
 
-Last updated: 2026-10-21
+Last updated: 2026-12-18
 
 hipEngine ships a thin FastAPI layer that adapts OpenAI-style requests to the
 torch-free `hipengine.LLM.generate()` library API. Server dependencies are
@@ -486,6 +486,18 @@ export HIPENGINE_API_KEY=local-secret
 curl -H 'Authorization: Bearer local-secret' http://127.0.0.1:8000/v1/models
 ```
 
+### Checkpoint-specific options
+
+| Target | What to pass | Request limits |
+| --- | --- | --- |
+| [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) | First of two target shards, optional Q8 MTP head | Use the target's own chat template. The Flash-Next multimedia example below covers a different model. |
+| [Gemma 4 images](reference/GEMMA4-VISION.md) | Matching `mmproj` via `--vision-model` or `vision_model` | Images, not audio. The assistant head is for text. |
+| [Inkling 2 Mini](model-cards/MODEL-INKLING2-MINI.md) | Packed GGUF, optional matching `dspark` draft GGUF | Ordinary text can stream. Use non-streaming requests for DSpark. |
+| Dense Llama | Local directory containing `config.json`, tokenizer and safetensors | [Dense decoder requirements](MODELS.md#dense-llama-checkpoints) apply. |
+
+See [draft providers](MTP-SERVING.md#separate-draft-providers) for the
+model-specific names. Loading a vision projector does not enable drafting.
+
 ### Hy4 Flash text inference
 
 The `hy_v4_flash` GGUF plugin runs text generation on `gfx1151` with the
@@ -507,9 +519,10 @@ finally:
     llm.close()
 ```
 
-This route processes one prompt at a time in chunks of up to 32 tokens, then
-decodes one token at a time. Both phases use FP32 latent KV. Engram offload does
-not offload the expert weights. Greedy output is not necessarily identical to
+This route processes one prompt at a time. Production uses matrix instructions
+for prompt attention, with FP16 inputs and FP32 accumulation. `strict` uses
+FP32 products. Both store the latent cache in FP32. Engram offload does not
+offload the expert weights. Greedy output is not necessarily identical to
 llama.cpp: the two runtimes use different projection arithmetic. The
 implementation does not include speculative drafting, vision, or tool-call serving.
 

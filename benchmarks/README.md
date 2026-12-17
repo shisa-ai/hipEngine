@@ -1,10 +1,10 @@
 # hipEngine Topline Benchmarks
 
-Last updated: **2026-12-16 UTC**
+Last updated: **2026-12-17 UTC**
 
 ## Qwen4-35B-A3B UD-Q4_K_XL — Radeon 8060S desktop
 
-4K/128, single request, BF16 KV, tok/s.
+December 5 comparison, before the [production prefill changes](../docs/model-cards/MODEL-QWEN4-35B-A3B.md#arithmetic). 4K/128, single request, BF16 KV, tok/s.
 
 | Engine | Prefill | Decode |
 | --- | ---: | ---: |
@@ -13,9 +13,9 @@ Last updated: **2026-12-16 UTC**
 
 Ranges are per-prompt medians for four matched prompts. hipEngine decoded 5.54–5.81% faster, with no overlapping measured decode samples. llama.cpp prefilled 2.28–2.34× faster. Both engines reproduced their own greedy outputs, but the outputs differed between engines. [Matched timings](results/2026-12-05-gfx1151-qwen4-peer-4k-4af6c99e1.json) · [Earlier GPU traces](results/2026-12-05-gfx1151-qwen4-peer-4k-post-bf16.json).
 
-Paired 4K/128 results with identical greedy outputs: [fused recurrent projections](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json) raised prefill by 0.54–0.65%; [earlier Q6_K loads](results/2026-12-05-gfx1151-qwen4-q6-actsched.json) cut expert-down GPU time by 0.82%, with prefill throughput effectively unchanged.
+Earlier 4K tests: [recurrent projections](results/2026-12-05-gfx1151-qwen4-gdn-coeff-pair.json) · [Q6_K loads](results/2026-12-05-gfx1151-qwen4-q6-actsched.json).
 
-[48-row Q8 tiles](results/2026-12-05-gfx1151-qwen4-q8-stage6.json) raised median 4K prefill by 0.08–0.35%, with identical greedy outputs. Recent decode gains: [packed uploads](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json) and [parallel Q8 writeback](results/2026-12-05-gfx1151-qwen4-q8-decode-publish.json).
+[Q8 tiles](results/2026-12-05-gfx1151-qwen4-q8-stage6.json) · [Packed uploads](results/2026-12-05-gfx1151-qwen4-packed-decode-upload.json) · [Q8 writeback](results/2026-12-05-gfx1151-qwen4-q8-decode-publish.json).
 
 [Earlier kernel A/B results](HISTORY.md#qwen4-35b-a3b-optimization-history).
 
@@ -62,7 +62,7 @@ One warmup, then four alternating pairs per depth. Median rates cover 127 interv
 
 Radeon 8060S, FP32 cache, one request at a time. At 8192 input and 129 output tokens, hipEngine led llama.cpp HIP and Vulkan on both prefill and decode. Vulkan narrowly led prefill at 16254 input tokens.
 
-[November comparison](results/2026-11-30-gfx1151-hy4-paired-down.json) · [Hy4 optimization history](HISTORY.md#hy4-flash-optimization-history).
+The 8K row below uses the median of three runs after warmup. The first of 129 generated tokens counts toward prefill.
 
 ## Qwen3.8-27B UD-Q4_K_M — Radeon 8060S desktop
 
@@ -705,6 +705,7 @@ context** is a capacity limit, not a full-length prefill.
 | Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **2924.5** | **95.0** | 122.7 |
 | Qwen3.8-27B Dense | GGUF `Q4_K_M` (BF16 KV) | **898.6** | **30.8** | 39.7 |
 | Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **3805.6** | **75.8** | **120.2** |
+| Inkling 2 Mini (8K) | GGUF `UD-Q4_K_M` | — | 50.52 | — |
 | Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
@@ -716,6 +717,7 @@ context** is a capacity limit, not a full-length prefill.
 | Qwen3.8-27B Dense | GGUF `Q4_K_M` | **404.5** | **12.15** | **22.4** |
 | Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1036.2** | **23.7** | **28.9** |
 | Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1865.6** | **43.3** | **69.4** |
+| Hy4 Flash (8K) | GGUF `Q4_K_M` | 233.64 | 15.26 | — |
 | Laguna S 2.1 | GGUF `Q4_K_M` | **654.2** | **23.2** | — |
 | Maple-Preview | 2-bit | **754.5** | **153.2** | — |
 

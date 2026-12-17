@@ -5,12 +5,30 @@ owns: The what-works-where MTP serving policy matrix across models, backends, sa
 
 # MTP serving policy matrix
 
-This page is the current, complete answer to "what MTP works where" — per
-model, backend, sampling mode, concurrency width, and request mode — and the
-per-request force semantics. It reflects the retained declarations and
+This page describes native multi-token prediction (MTP) by model, backend,
+sampling mode and concurrency. Separate draft providers use a different
+request option. It reflects the retained declarations and
 evidence rows in `hipengine/models/*.py` and the resolver in
 `hipengine/speculative/serving.py`; reprofiling updates land here as
 measured (gfx1151 first, gfx1100 separately, with no cross-arch transfer).
+
+## Separate draft providers
+
+Use `speculative_provider` and `draft_model` to configure a separate drafter
+in Python. For a provider supported by the server, the corresponding options
+are `--speculative-provider` and `--draft-model`. Request generic drafting
+with `speculative`, not the native `speculative_mtp` switch. A provider name
+does not make an arbitrary target and draft checkpoint compatible.
+
+| Provider | Target and scope |
+| --- | --- |
+| `dflash` | [Muse Glimmer 30B](API.md#muse-glimmer-prefix-reuse) with BF16 cache and greedy sampling. Streaming is supported. [Laguna](campaigns/LAGUNA.md) uses its own drafter. |
+| `dspark` | [Inkling 2 Mini GGUF](model-cards/MODEL-INKLING2-MINI.md), both AMD backends. Keep verification non-streaming. |
+| `dspine`, `eagle4` | Qwen3.5 `Q4_K_M` GGUF on `hip_gfx1151`, with a compatible feature drafter for greedy generation. |
+| `qwen4_exp_mtp` | [Qwen4-35B-A3B](model-cards/MODEL-QWEN4-35B-A3B.md) with an explicit matching head. Do not infer a speedup from the presence of the head. |
+
+See the [server examples](API.md) for configuration and request bodies. The
+native admission rules below are not a list of generic providers.
 
 ## How a request is admitted
 
