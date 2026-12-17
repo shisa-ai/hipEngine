@@ -171,7 +171,8 @@ __device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
   hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
 
-template<WeightType kType, int BM, int BN, int BK, bool kPair = false>
+template<WeightType kType, int BM, int BN, int BK, bool kPair = false,
+         bool kRoundPair = false>
 __launch_bounds__(256) __global__
     void RoutedF16GEMMKernel(const void* __restrict__ w,
                              const std::uint16_t* __restrict__ x,
@@ -647,6 +648,14 @@ __launch_bounds__(256) __global__
             std::uint16_t values[2];
 #pragma unroll
             for (int v = 0; v < 2; ++v) {
+              if constexpr (kRoundPair) {
+                // Match the verifier's BF16 projection boundary without
+                // materializing both projections in global memory.
+                const float gate = __uint_as_float(unsigned(F32ToBf16(base[idx + v])) << 16);
+                const float up = __uint_as_float(unsigned(F32ToBf16(base[idx + v + 4 * plane])) << 16);
+                values[v] = F32ToBf16(gate * SigmoidF(gate) * up);
+                continue;
+              }
               float product = base[idx + v + 4 * plane] * base[idx + v];
               asm volatile("" : "+v"(product));
               float value = product * SigmoidF(base[idx + v]);
@@ -790,7 +799,7 @@ __global__ void RoutedTileMapKernel(const std::int64_t* __restrict__ bounds,
   }
 }
 
-template<WeightType kType, int BN>
+template<WeightType kType, int BN, bool kRoundPair = false>
 int LaunchPair(const void* gate, const void* up, const std::uint16_t* x,
                const std::int32_t* tiles, const std::int32_t* n_tiles,
                const std::int64_t* bounds, std::uint16_t* out, std::size_t m,
@@ -798,7 +807,7 @@ int LaunchPair(const void* gate, const void* up, const std::uint16_t* x,
                const std::int64_t* row_lanes = nullptr,
                std::int32_t top_k = 1) {
   const dim3 grid(static_cast<unsigned int>((m + 63) / 64), capacity);
-  hipLaunchKernelGGL((RoutedF16GEMMKernel<kType, 128, BN, 2, true>), grid,
+  hipLaunchKernelGGL((RoutedF16GEMMKernel<kType, 128, BN, 2, true, kRoundPair>), grid,
                      dim3(kThreads), 0, stream, gate, x, tiles, n_tiles,
                      bounds, out, m, k, up, row_lanes, top_k);
   return static_cast<int>(hipGetLastError());
@@ -877,6 +886,22 @@ extern "C" int hipengine_qwen4_exp_routed_f16_gate_up_silu_bf16_indexed(
                                              row_lanes, top_k);
   }
   return static_cast<int>(hipErrorInvalidValue);
+}
+
+extern "C" int hipengine_qwen4_exp_q5_k_verify_gate_up(
+    const void* gate, const void* up, std::int64_t ggml_type,
+    const std::uint16_t* x, const std::int32_t* tiles,
+    const std::int32_t* n_tiles, const std::int64_t* bounds,
+    std::uint16_t* out, std::int64_t m, std::int64_t k,
+    std::int64_t tile_rows, std::int64_t capacity,
+    const std::int64_t* row_lanes, std::int64_t top_k, hipStream_t stream) {
+  if (!gate || !up || !x || !tiles || !n_tiles || !bounds || !out || !row_lanes ||
+      m <= 0 || k <= 0 || k % 256 || capacity <= 0 || top_k <= 0 || top_k > 1024 ||
+      tile_rows != 64 || static_cast<WeightType>(ggml_type) != WeightType::kQ5_K) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  return LaunchPair<WeightType::kQ5_K, 64, true>(
+      gate, up, x, tiles, n_tiles, bounds, out, m, k, capacity, stream, row_lanes, top_k);
 }
 
 extern "C" int hipengine_qwen4_exp_routed_f16_gate_up_silu_bf16(

@@ -110,6 +110,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
     qwen4_exp_qsa_wmma_selection_mask,
 )
 from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
+    Q5K_VERIFY_GATE_VARIANT,
     ROUTED_F16_GATE_UP_VARIANT,
     ROUTED_F16_LINEAR_VARIANT,
     qwen4_exp_routed_f16_tile_map,
@@ -3943,6 +3944,7 @@ def _run_qwen4_exp_gr_norm_down(
 
 
 _VERIFY_GR_DECODE_ROWS = contextvars.ContextVar('verify_gr_decode_rows', default=False)
+_VERIFY_Q5K_GATE = contextvars.ContextVar('verify_q5k_gate', default=False)
 
 
 def run_qwen4_exp_gr_read(
@@ -7921,11 +7923,12 @@ def run_qwen4_exp_moe(
         weights["expert_gate"].spec.quant_key,
         weights["expert_up"].spec.quant_key,
     }
-    # The down GEMM reads the grouped SwiGLU rows the paired gate/up writes,
-    # so the two are selected together.
+    # The narrow verifier keeps the selected down projection. It reads
+    # grouped SwiGLU rows through the same sorted expert map as exact Q5_K.
+    verify_gate = routed_f16_enabled and q5_k_iu8_exact and _VERIFY_Q5K_GATE.get()
     down_quant = weights["expert_down"].spec.quant_key
     down_alignment, down_tile_max = _ROUTED_F16_DOWN_LAYOUTS.get(down_quant, (1, 0))
-    routed_f16 = (
+    routed_f16 = verify_gate or (
         routed_f16_enabled
         and len(gate_quants) == 1
         and gate_quants <= _ROUTED_F16_GATE_UP_QUANTS
@@ -8046,7 +8049,7 @@ def run_qwen4_exp_moe(
                     raise RuntimeError("Qwen4Exp grouped MoE tile row count is invalid")
         if routed_f16:
             gate_quant = weights["expert_gate"].spec.quant_key
-            gate_up_tile_rows = _routed_f16_gate_up_tile_rows(compact, experts)
+            gate_up_tile_rows = 64 if verify_gate else _routed_f16_gate_up_tile_rows(compact, experts)
             gate_up_capacity = _routed_f16_tile_map(
                 scratch,
                 compact=compact,
@@ -8059,7 +8062,7 @@ def run_qwen4_exp_moe(
                 backend=backend,
                 layer="moe_linear",
                 quant=gate_quant,
-                variant=ROUTED_F16_GATE_UP_VARIANT,
+                variant=Q5K_VERIFY_GATE_VARIANT if verify_gate else ROUTED_F16_GATE_UP_VARIANT,
             )(
                 scratch.hidden_bf16.ptr,
                 scratch.group_expert_start.ptr,
@@ -8451,7 +8454,7 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
-        if routed_f16:
+        if routed_f16 and not verify_gate:
             down_tile_rows = min(
                 down_tile_max, _routed_f16_down_tile_rows(compact, experts)
             )
@@ -10993,6 +10996,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     q4_pair_prefill: bool = False
     q8_wave_scale_prefill: bool = False
     verify_gr_decode_rows: bool = False
+    verify_q5k_gate: bool = False
     gr_wave_scale: bool = False
     # The GR-up wide tile is the owning runner's plan decision: the F16 route
     # composition publishes it on, and every other plan publishes the fused
@@ -11852,12 +11856,15 @@ class Qwen4ExpGGUFResidentModelRunner:
         with _qwen4_exp_q8_tile_scope(self):
             # Keep the body and deferred head on the same independent-row
             # reduction without changing ordinary short prompt appends.
+            verify_gate = self.verify_q5k_gate and 2 <= len(input_token_ids) <= 4
             token = _VERIFY_GR_DECODE_ROWS.set(self.verify_gr_decode_rows)
+            gate_token = _VERIFY_Q5K_GATE.set(verify_gate)
             try:
                 return self._verify_state_rows(
                     input_token_ids, capture_logits=capture_logits
                 )
             finally:
+                _VERIFY_Q5K_GATE.reset(gate_token)
                 _VERIFY_GR_DECODE_ROWS.reset(token)
 
     def _verify_state_rows(

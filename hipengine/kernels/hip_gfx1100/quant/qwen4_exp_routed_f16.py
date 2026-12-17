@@ -24,6 +24,8 @@ _OUTPUT_NAME = "qwen4_exp_routed_f16.so"
 _SYMBOL_TILE_MAP = "hipengine_qwen4_exp_routed_f16_tile_map"
 _SYMBOL_GATE_UP = "hipengine_qwen4_exp_routed_f16_gate_up_silu_bf16"
 _SYMBOL_GATE_UP_INDEXED = _SYMBOL_GATE_UP + "_indexed"
+_SYMBOL_VERIFY_GATE = "hipengine_qwen4_exp_q5_k_verify_gate_up"
+Q5K_VERIFY_GATE_VARIANT = "selected_routed_f16_bf16_pair_verify_gate_up"
 _SYMBOL_LINEAR = "hipengine_qwen4_exp_routed_f16_linear_bf16"
 
 # GGUF type ids the kernels accept, by registry quant.
@@ -142,7 +144,7 @@ def qwen4_exp_routed_f16_tile_map(
     )
 
 
-def _make_gate_up(quant: str):
+def _make_gate_up(quant: str, symbol: str = _SYMBOL_GATE_UP_INDEXED):
     ggml_type = ROUTED_F16_GGML_TYPES[quant]
 
     def gate_up(
@@ -171,13 +173,15 @@ def _make_gate_up(quant: str):
         ``row_lanes[r] // top_k``; without it ``x`` holds the grouped rows.
         """
 
+        if symbol == _SYMBOL_VERIFY_GATE and (tile_rows != 64 or not row_lanes_ptr):
+            raise ValueError('Q5_K verification requires indexed rows and a 64-row tile')
         if tile_rows not in _GATE_UP_TILE_ROWS:
             raise ValueError(f"routed F16 gate/up tile rows must be in {_GATE_UP_TILE_ROWS}")
         if in_features <= 0 or in_features % 256 or out_features <= 0 or tile_capacity <= 0:
             raise ValueError("routed F16 gate/up needs K % 256 == 0 and positive sizes")
         lib = library or build_qwen4_exp_routed_f16(load=True)
         active = runtime or get_hip_runtime()
-        fn = getattr(lib, _SYMBOL_GATE_UP_INDEXED)
+        fn = getattr(lib, symbol)
         fn.argtypes = (
             [ctypes.c_void_p] * 2 + [ctypes.c_int64] + [ctypes.c_void_p] * 5
             + [ctypes.c_int64] * 4 + [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
@@ -202,10 +206,11 @@ def _make_gate_up(quant: str):
                 ctypes.c_void_p(stream),
             ),
             active,
-            _SYMBOL_GATE_UP_INDEXED,
+            symbol,
         )
 
-    gate_up.__name__ = f"qwen4_exp_{quant}_routed_f16_gate_up_silu_bf16_bf16_out"
+    gate_up.__name__ = (symbol.removeprefix('hipengine_') if symbol == _SYMBOL_VERIFY_GATE
+                        else f"qwen4_exp_{quant}_routed_f16_gate_up_silu_bf16_bf16_out")
     return gate_up
 
 
@@ -276,6 +281,7 @@ def _make_linear(quant: str):
 
 qwen4_exp_q4_k_routed_f16_gate_up_silu_bf16_bf16_out = _make_gate_up("gguf_q4_k")
 qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out = _make_gate_up("gguf_q5_k")
+qwen4_exp_q5_k_verify_gate_up = _make_gate_up("gguf_q5_k", _SYMBOL_VERIFY_GATE)
 qwen4_exp_q5_1_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q5_1")
 qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q8_0")
 qwen4_exp_q4_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q4_k")
@@ -284,6 +290,11 @@ qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q6_k")
 
 
 def register_qwen4_exp_routed_f16_kernels(*, replace: bool = False) -> None:
+    register(
+        KernelKey("hip_gfx1100", "moe_linear", "gguf_q5_k", Q5K_VERIFY_GATE_VARIANT),
+        qwen4_exp_q5_k_verify_gate_up,
+        replace=replace,
+    )
     for quant, fn in (
         ("gguf_q4_k", qwen4_exp_q4_k_routed_f16_gate_up_silu_bf16_bf16_out),
         ("gguf_q5_k", qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out),
@@ -323,6 +334,8 @@ def register_qwen4_exp_routed_f16_kernels(*, replace: bool = False) -> None:
 register_qwen4_exp_routed_f16_kernels()
 
 __all__ = [
+    "Q5K_VERIFY_GATE_VARIANT",
+    "qwen4_exp_q5_k_verify_gate_up",
     "ROUTED_F16_GATE_UP_VARIANT",
     "ROUTED_F16_GGML_TYPES",
     "ROUTED_F16_LINEAR_VARIANT",

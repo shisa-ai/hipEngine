@@ -1103,6 +1103,7 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
     runner.q4_pair_prefill = bool(getattr(generator, "q4_pair_prefill", False))
     runner.q8_wave_scale_prefill = bool(getattr(generator, "q8_wave_scale_prefill", False))
     runner.verify_gr_decode_rows = bool(getattr(generator, "verify_gr_decode_rows", False))
+    runner.verify_q5k_gate = bool(getattr(generator, "verify_q5k_gate", False))
     runner.gr_wave_scale = bool(getattr(generator, "gr_wave_scale", False))
     runner.gr_wide = bool(getattr(generator, "gr_wide", False))
     runner.gr_iu8_policy = getattr(generator, 'gr_iu8_policy', None)
