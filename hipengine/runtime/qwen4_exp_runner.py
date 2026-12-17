@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field, replace
 import contextvars
-from pathlib import Path
 import math
 import os
 import time
@@ -111,7 +110,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
     qwen4_exp_qsa_wmma_selection_mask,
 )
 from hipengine.kernels.hip_gfx1100.quant.loom_q8 import (
-    LoomQ8, SHAPES as LOOM_Q8_SHAPES, VARIANT as LOOM_Q8_VARIANT,
+    LoomQ8, prefer_loom_q8, VARIANT as LOOM_Q8_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     Q5K_VERIFY_GATE_VARIANT,
@@ -292,8 +291,8 @@ _LOOM_Q8 = contextvars.ContextVar('qwen4_loom_q8', default=None)
 
 @contextlib.contextmanager
 def _loom_prefill(owner, rows):
-    package = getattr(owner, 'loom_package', None)
-    token = _LOOM_Q8.set(owner if package and 128 <= rows <= 4096 else None)
+    enabled = getattr(owner, 'loom_q8_enabled', False)
+    token = _LOOM_Q8.set(owner if enabled and 128 <= rows < 2048 else None)
     try:
         yield
     finally:
@@ -302,18 +301,15 @@ def _loom_prefill(owner, rows):
 
 def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
     owner = _LOOM_Q8.get()
-    if (owner is not None and 128 <= rows <= 4096 and (k, n) in LOOM_Q8_SHAPES
+    if (owner is not None and prefer_loom_q8(rows, k, n)
             and activation_dtype == GGUF_ACTIVATION_F32 and output_dtype == GGUF_OUTPUT_F32
             and weight.spec.layout == LAYOUT_RAW_GGUF and weight.spec.source.shape == (n, k)):
         key = KernelKey(weight.backend, 'linear', weight.spec.quant_key, LOOM_Q8_VARIANT)
         if is_registered(key):
             workspace = getattr(owner, '_loom_q8', None)
             if workspace is None:
-                workspace = LoomQ8(Path(owner.loom_package), backend=owner.backend, runtime=owner.runtime)
+                workspace = LoomQ8(backend=owner.backend, runtime=owner.runtime)
                 owner._loom_q8 = workspace
-                owner._loom_q8_package = owner.loom_package
-            elif owner._loom_q8_package != owner.loom_package:
-                raise RuntimeError('restart the runner to change the Loom package')
             if workspace.runtime is not runtime or workspace.backend != weight.backend:
                 raise RuntimeError('Loom prefill workspace runtime or backend mismatch')
             op = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)

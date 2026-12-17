@@ -1,4 +1,4 @@
-"""External Loom matrix tile with native HIP conversions on the same stream."""
+"""Bundled Loom matrix tile with native HIP conversions on the same stream."""
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -37,7 +37,7 @@ def test_loom_dense(hip_test_target_arch):
 
         stream = rt.stream_create()
         stack.callback(rt.stream_destroy, stream)
-        op = LoomQ8(package, backend=backend, runtime=rt)
+        op = LoomQ8(backend=backend, runtime=rt)
         stack.callback(op.close)
         dx, dw, dy = alloc(4096 * 4096 * 4), alloc(2048 * 8192 * 34 // 32), alloc(4097 * 8192 * 4)
         for k, n in SHAPES:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import replace
 from typing import Any
 
@@ -1160,7 +1161,7 @@ def selected_prefill_routes(owner: Any) -> dict[str, Any]:
     return {
         'q8_wmma_layers': resolve_q8_wmma_layers(owner).to_report(),
         'q8_dense_wide_policy': resolve_q8_dense_wide_policy(owner).to_report(),
-        **({'loom_package': owner.loom_package} if getattr(owner, 'loom_package', None) else {}),
+        **({'loom_q8_enabled': True} if getattr(owner, 'loom_q8_enabled', False) else {}),
     }
 
 
@@ -1641,7 +1642,7 @@ def _bind(
     mtp_eh_prefill: bool = False,
 ) -> None:
     _check_layout_geometry(generator, resolved)
-    generator.loom_package = os.getenv('HIPENGINE_QWEN4_LOOM_PACKAGE') if production else None
+    generator.loom_q8_enabled = production and shutil.which('loom-compile') is not None
     generator._profile_ignored_overrides = {}
     if getattr(generator, 'runner', None) is not None:
         generator.runner._profile_ignored_overrides = {}
@@ -2070,7 +2071,7 @@ def _bind(
         runner.q51_register_cache = q51_register_cache
         runner.q51_row_publish = q51_row_publish
         runner.q51_exact_grouped_down = True
-        runner.loom_package = generator.loom_package
+        runner.loom_q8_enabled = generator.loom_q8_enabled
         runner.routed_f16_enabled = generator.routed_f16_enabled
         runner.q51_wmma_down = False
         runner.q51_out8 = True

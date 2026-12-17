@@ -1,4 +1,4 @@
-"""Raw Q8_0 prefill with the external gfx11 Loom matrix tile and HIP casts."""
+"""Raw Q8_0 prefill with the bundled gfx11 Loom matrix tile and HIP casts."""
 from contextlib import ExitStack
 import ctypes as ct
 from pathlib import Path
@@ -15,14 +15,19 @@ SHAPES = ((2048, 8192), (2048, 4096), (4096, 2048))
 _CAPACITY = 4096
 
 
+def prefer_loom_q8(rows: int, k: int, n: int) -> bool:
+    """The native long-K tile wins at 1K; packed HIP wins from 2K."""
+    return (k, n) in SHAPES and 128 <= rows < (1024 if k == 4096 else 2048)
+
+
 class _Args(ct.Structure):
     _fields_ = [(name, ct.c_void_p) for name in ('span', 'x', 'weight', 'output')]
 
 
-def _source(package: Path, k: int, n: int) -> str:
-    directory = package / 'program'
-    store = (directory / 'shared/motif/tensor/matrix_publication.loom').read_text()
-    tile = (directory / 'kernel/q8_matrix_pfmoe.loom').read_text()
+def _source(k: int, n: int) -> str:
+    directory = Path(__file__).with_name('loom_src')
+    store = (directory / 'matrix_publication.loom').read_text()
+    tile = (directory / 'q8_matrix_pfmoe.loom').read_text()
     body = '\n'.join(line for line in tile.splitlines()
                      if not line.startswith('template.decl @tensor.matrix.store_bf16_wave32'))
     return store + '\n' + body + f'''
@@ -45,7 +50,7 @@ kernel.def target(@wave) @hipengine_q8(%groups: index) {{
 class LoomQ8:
     """One owner's staging area. Serialize uses on its prefill stream."""
 
-    def __init__(self, package: Path, *, backend: str, runtime):
+    def __init__(self, *, backend: str, runtime):
         self.runtime = runtime
         self.backend = backend
         self.cast = build_cast(load=True)
@@ -58,7 +63,7 @@ class LoomQ8:
                 return buf
 
             for k, n in SHAPES:
-                path = compile_loom(_source(package, k, n), arch=arch, root='hipengine_q8')
+                path = compile_loom(_source(k, n), arch=arch, root='hipengine_q8')
                 self.kernels[k, n] = stack.enter_context(LoomKernel(path, 'hipengine_q8', runtime=runtime))
             self.x = alloc(_CAPACITY * max(k for k, _ in SHAPES) * 2)
             self.y = alloc(_CAPACITY * max(n for _, n in SHAPES) * 2)

@@ -91,8 +91,12 @@ def _isolate(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])
-def test_qwen4_35b_gfx1100_public_registration(profile, monkeypatch):
-    monkeypatch.setenv('HIPENGINE_QWEN4_LOOM_PACKAGE', 'trusted')
+@pytest.mark.parametrize('compiler', [None, '/tools/loom-compile'])
+def test_qwen4_35b_gfx1100_public_registration(profile, monkeypatch, compiler):
+    import shutil
+    which = shutil.which
+    monkeypatch.setattr(shutil, 'which', lambda tool, *a, **kw:
+                        compiler if tool == 'loom-compile' else which(tool, *a, **kw))
     from hipengine.generation import register_builtin_generators
     from hipengine.generation.registry import resolve_text_generator
 
@@ -104,8 +108,8 @@ def test_qwen4_35b_gfx1100_public_registration(profile, monkeypatch):
     assert plan.manifest['backend'] == owner['backend']
     bound = SimpleNamespace(runner=SimpleNamespace())
     plan.binder(bound, plan)
-    assert bound.runner.loom_package == bound.loom_package == (
-        'trusted' if profile != 'strict' else None)
+    assert bound.runner.loom_q8_enabled == bound.loom_q8_enabled == (
+        bool(compiler) and profile != 'strict')
     assert bound.runner.qsa_wmma_enabled is (profile != 'strict')
     assert bound.runner.verify_gr_decode_rows is (profile == 'production')
     assert bound.mtp_adaptive_depth is (profile == 'production')

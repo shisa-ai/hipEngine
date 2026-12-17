@@ -49,16 +49,6 @@ Validate with
 
 ## Outstanding work
 
-### R0535 — Replace the Qwen4 Loom package path with packaged sources
-
-Owner: `hipengine/generation/qwen4_exp_profiles.py`.
-
-Scope: `HIPENGINE_QWEN4_LOOM_PACKAGE` identifies trusted, separately installed
-source.
-
-Done when: the kernel and notices ship in hipEngine and the
-builder can discover that source without reading a model directory.
-
 ### R0534 — Retire the campaign output comparison switches
 
 Owner: `scripts/qwen4exp_halo_box_campaign_ab.py`.
