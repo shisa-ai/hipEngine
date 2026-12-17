@@ -1630,21 +1630,44 @@ __global__ __launch_bounds__(1024) void qsa_topk_expand_f32_i64_kernel(
       }
     }
     __syncthreads();
-    if (tid == 0) {
-      int higher = 0;
-      int chosen = 0;
-      for (int bin = 255; bin >= 0; --bin) {
-        const int count = histogram[bin];
-        if (rank_in_prefix > higher + count) {
-          higher += count;
-          continue;
-        }
-        chosen = bin;
-        rank_in_prefix -= higher;
-        break;
+    // Scan eight descending bins per lane. The inclusive wave scan locates
+    // the group containing the rank; only that group's local result matters.
+    if (tid < 32) {
+      const int rank = rank_in_prefix;
+      int bins[8];
+      int total = 0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        bins[j] = histogram[255 - lane * 8 - j];
+        total += bins[j];
       }
-      prefix_bits |= static_cast<uint32_t>(chosen) << shift;
-      prefix_mask |= 0xffu << shift;
+      int inclusive = total;
+#pragma unroll
+      for (int distance = 1; distance < 32; distance <<= 1) {
+        const int other = __shfl_up(inclusive, distance, 32);
+        if (lane >= distance) inclusive += other;
+      }
+      int higher = inclusive - total;
+      int chosen = 0;
+      int remaining = rank;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (rank > higher && rank <= higher + bins[j]) {
+          chosen = 255 - lane * 8 - j;
+          remaining = rank - higher;
+        }
+        higher += bins[j];
+      }
+      // If the prefix is too short, retain the rank and choose bin zero.
+      const unsigned mask = __ballot(rank > inclusive - total && rank <= inclusive);
+      const int source = mask ? __ffs(mask) - 1 : 0;
+      chosen = __shfl(chosen, source, 32);
+      remaining = __shfl(remaining, source, 32);
+      if (lane == 0) {
+        prefix_bits |= static_cast<uint32_t>(chosen) << shift;
+        prefix_mask |= 0xffu << shift;
+        rank_in_prefix = remaining;
+      }
     }
     __syncthreads();
   }
