@@ -551,7 +551,7 @@ class NemochonkDeviceRunner:
 
     MAX_PREFILL_TOKENS = 512
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
-    GROUPED_MAX_TOKENS = 8
+    GROUPED_MAX_TOKENS = 64
 
     def __init__(
         self,
@@ -1572,7 +1572,7 @@ class NemochonkMTPDeviceRunner:
 
     MAX_PREFILL_TOKENS = 512
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
-    GROUPED_MAX_TOKENS = 8
+    GROUPED_MAX_TOKENS = 64
 
     def __init__(
         self,

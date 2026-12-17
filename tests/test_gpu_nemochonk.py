@@ -62,6 +62,24 @@ def test_device_forward_matches_reference(tmp_path: Path, pattern: str):
         weights.free()
 
 
+def test_device_grouped_moe_matches_reference_at_64_tokens(tmp_path: Path):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(tmp_path, "ME")
+    try:
+        ref = NemochonkReference(spec, host, capacity=128)
+        tokens = list(range(10, 74))
+        runner.reset()
+        device_logits = runner.forward(tokens, all_logits=True)
+        reference_logits = ref.forward(tokens)
+        np.testing.assert_allclose(
+            device_logits, reference_logits, atol=3e-5, rtol=3e-5
+        )
+    finally:
+        runner.close()
+        weights.free()
+
+
 def test_device_sparse_indexer_chunked_and_incremental(tmp_path: Path):
     from hipengine.runtime.nemochonk_reference import NemochonkReference
 
