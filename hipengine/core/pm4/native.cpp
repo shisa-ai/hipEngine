@@ -75,7 +75,7 @@ constexpr uint16_t kEnableFlatScratch = 1u << 5;
 constexpr uint16_t kEnablePrivateSegmentSize = 1u << 6;
 constexpr uint16_t kEnableWave32 = 1u << 10;
 constexpr uint16_t kSupportedProperties =
-    kEnablePrivateSegmentBuffer | kEnableKernargPtr | kEnableWave32;
+    kEnablePrivateSegmentBuffer | kEnableDispatchPtr | kEnableKernargPtr | kEnableWave32;
 using SteadyClock = std::chrono::steady_clock;
 
 uint64_t elapsed_ns(SteadyClock::time_point start) {
@@ -731,6 +731,7 @@ void set_sh_regs(std::vector<uint32_t>* words, uint32_t first,
 }
 
 struct Dispatch {
+  uintptr_t packet_address = 0;
   KernelInfo kernel;
   void* kernarg = nullptr;
   size_t kernarg_offset = 0;
@@ -771,6 +772,12 @@ void append_dispatch(std::vector<uint32_t>* words, const Dispatch& dispatch,
   std::vector<uint32_t> user_sgprs;
   if ((image.properties & kEnablePrivateSegmentBuffer) != 0)
     user_sgprs.insert(user_sgprs.end(), {0, 0, 0, 0});
+  if ((image.properties & kEnableDispatchPtr) != 0) {
+    if (!dispatch.packet_address || (dispatch.packet_address & 63))
+      throw Error("missing aligned dispatch packet");
+    user_sgprs.push_back(static_cast<uint32_t>(dispatch.packet_address));
+    user_sgprs.push_back(static_cast<uint32_t>(dispatch.packet_address >> 32));
+  }
   if ((image.properties & kEnableKernargPtr) != 0) {
     if (dispatch.kernarg == nullptr) throw Error("kernel requires non-null kernarg");
     const uint64_t address = reinterpret_cast<uintptr_t>(dispatch.kernarg);
@@ -834,6 +841,7 @@ struct Executable {
   std::vector<hsa_kernel_dispatch_packet_t> aql_packets;
   std::vector<uint32_t> pm4_words;
   Allocation kernargs;
+  Allocation packet_images;
   Allocation indirect;
   Allocation timestamps;
   std::array<uint8_t, kPacketBytes> pm4_packet{};
@@ -1554,6 +1562,27 @@ int he_pm4_executable_create_ex(he_pm4_context* context_opaque, const he_pm4_nod
     executable->aql_packet_build_ns = elapsed_ns(aql_packet_build_start);
 
     const auto pm4_encode_start = SteadyClock::now();
+    // Direct dispatch has no queue packet. Retain immutable GPU-visible
+    // copies only for kernels that read their own dispatch geometry.
+    constexpr size_t packet_size = sizeof(hsa_kernel_dispatch_packet_t);
+    static_assert(packet_size == 64);
+    const size_t readers = std::count_if(
+        executable->dispatches.begin(), executable->dispatches.end(),
+        [](const Dispatch& d) { return (d.kernel.properties & kEnableDispatchPtr) != 0; });
+    if (readers) {
+      if (readers > SIZE_MAX / packet_size) throw Error("dispatch packet slab too large");
+      executable->packet_images = allocate(
+          context->pool, context->pool_granule, context->pool_alignment,
+          context->gpu, readers * packet_size, packet_size, HSA_AMD_MEMORY_POOL_STANDARD_FLAG);
+      auto* next = static_cast<uint8_t*>(executable->packet_images.pointer);
+      for (size_t i = 0; i < count; ++i) {
+        auto& dispatch = executable->dispatches[i];
+        if (!(dispatch.kernel.properties & kEnableDispatchPtr)) continue;
+        std::memcpy(next, &executable->aql_packets[i], packet_size);
+        dispatch.packet_address = reinterpret_cast<uintptr_t>(next);
+        next += packet_size;
+      }
+    }
     append_acquire_system(&executable->pm4_words);
     RegisterState register_state;
     RegisterState* state = executable->stateful_registers ? &register_state : nullptr;
@@ -1616,6 +1645,7 @@ int he_pm4_executable_destroy(he_pm4_executable* opaque, char* error, size_t err
     if (context->children == 0) throw Error("PM4 executable/context child ledger underflow");
     executable->indirect.release_checked();
     executable->timestamps.release_checked();
+    executable->packet_images.release_checked();
     executable->kernargs.release_checked();
     for (auto& module : executable->modules) module.release_checked();
     --context->children;

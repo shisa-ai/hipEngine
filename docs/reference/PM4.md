@@ -510,13 +510,16 @@ The initial supported kernel descriptor has:
 - zero private-segment bytes;
 - no dynamic call stack;
 - wave32;
-- only optional private-segment-buffer and required kernarg-segment-pointer
-  implicit user SGPRs;
+- optional private-segment-buffer, optional dispatch pointer (native encoder
+  only), and required kernarg-segment-pointer implicit user SGPRs;
 - at most 16 user-SGPR dwords.
 
 A requested private-segment buffer is initialized conservatively to zero only
-when the descriptor contract and zero-scratch restriction permit it. Every
-other implicit SGPR property rejects instantiation.
+when the descriptor contract and zero-scratch restriction permit it. For each
+kernel that reads its dispatch packet, the native encoder retains a 64-byte
+aligned, GPU-visible copy of that node's AQL packet for the executable's
+lifetime. The dispatch pointer precedes the kernarg pointer in the user
+registers. All other implicit SGPR properties reject instantiation.
 
 ### Register-state elision
 
