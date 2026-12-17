@@ -208,8 +208,9 @@ def test_rowsplit_f16_image_is_the_cast_of_its_output():
     np.testing.assert_array_equal(got, want)
 
 
-@pytest.mark.parametrize("rows", [2, 4, 9])
-def test_rowsplit_state_rows_are_each_prefix_final_state(rows):
+@pytest.mark.parametrize("rows", [2, 3, 4, 9])
+@pytest.mark.parametrize('prefixes_only', [False, True])
+def test_rowsplit_state_rows_are_each_prefix_final_state(rows, prefixes_only):
     """Per-token states equal the final state of the prefix run, bit for bit."""
 
     runtime = get_hip_runtime()
@@ -235,12 +236,14 @@ def test_rowsplit_state_rows_are_each_prefix_final_state(rows):
     out = malloc(rows * v_heads * dim * 4, runtime=runtime)
     rows_buf = malloc(rows * state0.nbytes, runtime=runtime)
     try:
+        runtime.memset(rows_buf.ptr, 0xA5, rows_buf.nbytes)
         for d, a in zip(dev, host):
             copy_host_to_device(d, host_array_ptr(a), runtime=runtime)
         copy_host_to_device(state, host_array_ptr(state0), runtime=runtime)
         qwen4_exp_gdn_prefill_rowsplit_f32(
             *[d.ptr for d in dev], state.ptr, out.ptr, rows, k_heads, v_heads,
-            dim, dim, state_rows_ptr=rows_buf.ptr, library=library, runtime=runtime)
+            dim, dim, state_rows_ptr=rows_buf.ptr, prefixes_only=prefixes_only,
+            library=library, runtime=runtime)
         runtime.device_synchronize()
         core = np.empty((rows, v_heads * dim), np.float32)
         final = np.empty_like(state0)
@@ -253,7 +256,9 @@ def test_rowsplit_state_rows_are_each_prefix_final_state(rows):
             free(buf, runtime=runtime)
     np.testing.assert_array_equal(core.view(np.uint32), plain.view(np.uint32))
     np.testing.assert_array_equal(final.view(np.uint32), plain_state.view(np.uint32))
-    for t in range(rows):
+    if prefixes_only:
+        assert (per_row[-1].view(np.uint8) == 0xA5).all()
+    for t in range(rows - int(prefixes_only)):
         prefix = [a[: t + 1] if a.ndim == 2 and a.shape[0] == rows else a for a in host]
         _, prefix_state = _run(
             qwen4_exp_gdn_prefill_rowsplit_f32, prefix, state0, t + 1, v_heads,

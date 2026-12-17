@@ -696,7 +696,7 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
     int n_tokens,
     int k_heads,
     int v_heads,
-    float* __restrict__ state_rows = nullptr) {
+    float* __restrict__ state_rows, int snapshot_count) {
   constexpr int d = 128;
   constexpr int kKeysPerLane = d / kLanesPerRow;
   constexpr int kVec = kKeysPerLane / 4;  // float4 per lane
@@ -867,7 +867,7 @@ qwen4_exp_gdn_prefill_rowsplit_f32_kernel(
         s[i].z += update * kc[i].z;
         s[i].w += update * kc[i].w;
       }
-      if (state_rows != nullptr) {
+      if (w * kW + tl < snapshot_count) {
         // The state after this token, in the recurrent state's layout, so a
         // speculative verifier can commit any row without a replay.
         float* row_state = state_rows +
@@ -1875,7 +1875,7 @@ static int gdn_prefill_rowsplit_launch(
     int64_t head_v_dim,
     hipStream_t stream,
     void* core_f16,
-    void* state_rows = nullptr) {
+    void* state_rows = nullptr, int64_t snapshot_count = 0) {
   if (!conv || !output_gate || !alpha || !beta_logits || !dt_bias || !a ||
       !norm_weight || !recurrent_state || !core || tokens <= 0 ||
       tokens > INT32_MAX / 64 || num_k_heads <= 0 || num_k_heads > 64 ||
@@ -1908,7 +1908,8 @@ static int gdn_prefill_rowsplit_launch(
       static_cast<float*>(recurrent_state),
       static_cast<float*>(core),
       static_cast<int>(tokens), static_cast<int>(num_k_heads),
-      static_cast<int>(num_v_heads), static_cast<float*>(state_rows));
+      static_cast<int>(num_v_heads), static_cast<float*>(state_rows),
+      static_cast<int>(snapshot_count));
   const int err = static_cast<int>(hipGetLastError());
   if (err != 0) return err;
   return launch_core_norm_gate_waves(
@@ -1974,8 +1975,8 @@ extern "C" int hipengine_qwen4_exp_gdn_restore_row(
 }
 
 // As hipengine_qwen4_exp_gdn_prefill_rowsplit_f32_f16 (``core_f16`` may be
-// null), also writing the state after every token to
-// ``state_rows[tokens][v_heads][128][128]``; the final state still goes to
+// null), also writing the first snapshot_count states to
+// ``state_rows[snapshot_count][v_heads][128][128]``; the final state still goes to
 // ``recurrent_state``. For speculative verification of a few rows.
 extern "C" int hipengine_qwen4_exp_gdn_prefill_rowsplit_state_rows_f32(
     const void* conv, const void* output_gate, const void* alpha,
@@ -1983,14 +1984,15 @@ extern "C" int hipengine_qwen4_exp_gdn_prefill_rowsplit_state_rows_f32(
     const void* norm_weight, void* recurrent_state, void* core,
     void* core_f16, void* state_rows, int64_t tokens, int64_t num_k_heads,
     int64_t num_v_heads, int64_t head_k_dim, int64_t head_v_dim,
-    hipStream_t stream) {
-  if (!state_rows || (core_f16 != nullptr && core_f16 == core)) {
+    int64_t snapshot_count, hipStream_t stream) {
+  if (!state_rows || snapshot_count < 0 || snapshot_count > tokens ||
+      (core_f16 != nullptr && core_f16 == core)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   return gdn_prefill_rowsplit_launch(
       conv, output_gate, alpha, beta_logits, dt_bias, a, norm_weight,
       recurrent_state, core, tokens, num_k_heads, num_v_heads, head_k_dim,
-      head_v_dim, stream, core_f16, state_rows);
+      head_v_dim, stream, core_f16, state_rows, snapshot_count);
 }
 
 // 32-warp/block GDN prefill (PF-5 M6 port, lever 1; halo-box PR11

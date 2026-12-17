@@ -10479,6 +10479,9 @@ def run_qwen4_exp_gdn_token_mixer(
                         raise RuntimeError(
                             "GDN state-row capture needs the row-split recurrence")
                     state_rows_kwargs["state_rows_ptr"] = state_rows_capture[0]
+                    # Full acceptance keeps the live matrix; only partial
+                    # commits read snapshots in commit_target_block_rows.
+                    state_rows_kwargs["prefixes_only"] = True
                     captured.add("recurrence")
                 tile16(
                     scratch.conv.ptr,

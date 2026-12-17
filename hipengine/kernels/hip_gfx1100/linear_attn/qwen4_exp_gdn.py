@@ -685,6 +685,7 @@ def qwen4_exp_gdn_prefill_rowsplit_f32(
     *,
     core_f16_ptr: int = 0,
     state_rows_ptr: int = 0,
+    prefixes_only: bool = False,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
@@ -695,7 +696,8 @@ def qwen4_exp_gdn_prefill_rowsplit_f32(
     the standalone FP32-to-F16 cast would produce from the gated output.
     ``state_rows_ptr`` receives the state after every token
     (``[tokens][num_v_heads][128][128]`` FP32, the recurrent state's layout);
-    the final state still goes to ``recurrent_state_ptr``.
+    ``prefixes_only`` omits the last snapshot. The final state always goes
+    to ``recurrent_state_ptr``.
 
     Same operands and outputs as :func:`qwen4_exp_gdn_prefill_tiled16_f32`.
     The recurrence decays the state first and applies the key and query
@@ -713,9 +715,11 @@ def qwen4_exp_gdn_prefill_rowsplit_f32(
         conv_ptr, output_gate_ptr, alpha_ptr, beta_logits_ptr, dt_bias_ptr,
         a_ptr, norm_weight_ptr, recurrent_state_ptr, core_ptr,
     ]
+    dimensions = [tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim]
     symbol = "hipengine_qwen4_exp_gdn_prefill_rowsplit_f32"
     if state_rows_ptr:
         pointers += [core_f16_ptr or None, state_rows_ptr]
+        dimensions.append(tokens - int(bool(prefixes_only)))
         symbol = "hipengine_qwen4_exp_gdn_prefill_rowsplit_state_rows_f32"
     elif core_f16_ptr:
         pointers.append(core_f16_ptr)
@@ -723,12 +727,11 @@ def qwen4_exp_gdn_prefill_rowsplit_f32(
     fn = signed_kernel_fn(
         library,
         symbol,
-        (ctypes.c_void_p,) * len(pointers) + (ctypes.c_int64,) * 5 + (ctypes.c_void_p,),
+        (ctypes.c_void_p,) * len(pointers) + (ctypes.c_int64,) * len(dimensions)
+        + (ctypes.c_void_p,),
         ctypes.c_int,
     )
-    error = fn(
-        *pointers, tokens, num_k_heads, num_v_heads, head_k_dim, head_v_dim, stream,
-    )
+    error = fn(*pointers, *dimensions, stream)
     if int(error) != HIP_SUCCESS:
         runtime.check(int(error))
 
