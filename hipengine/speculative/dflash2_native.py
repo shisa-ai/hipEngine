@@ -75,9 +75,9 @@ def _dflash2_rope_tables(max_positions: int, rope_theta: float, head_dim: int) -
     return np.cos(emb).astype(np.float32), np.sin(emb).astype(np.float32)
 
 
-def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
-    """Quantize a dense ``[out, in]`` weight to raw GGUF Q8_0, repacked to Q8T16
-    tiles for the row-tiled Q8 WMMA prefill. Per-32-block symmetric int8 with an
+def _quantize_q8_0_raw(arr: np.ndarray) -> np.ndarray:
+    """Quantize a dense ``[out, in]`` weight to raw GGUF Q8_0.
+    Per-32-block symmetric int8 with an
     fp16 scale (amax/127); ~0.6% relative error, acceptable for a drafter whose
     proposals are gated by the exact target verify."""
     w = np.ascontiguousarray(arr, dtype=np.float32)
@@ -93,7 +93,11 @@ def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
     raw = np.empty((out_f, in_f // 32, 34), dtype=np.uint8)
     raw[..., 0:2] = scale.view(np.uint8).reshape(out_f, in_f // 32, 2)
     raw[..., 2:34] = q.view(np.uint8)
-    tiles = repack_gguf_q8_0_tile16(raw.reshape(out_f, in_f // 32 * 34))
+    return raw.reshape(out_f, in_f // 32 * 34)
+
+
+def _quantize_q8_0_tiles(arr: np.ndarray) -> np.ndarray:
+    tiles = repack_gguf_q8_0_tile16(_quantize_q8_0_raw(arr))
     return np.ascontiguousarray(tiles.tiles)
 
 
@@ -164,6 +168,14 @@ class DFlash2NativeDrafter:
             _wdev[name] = b.ptr
             return b
 
+        from hipengine.kernels.hip_gfx1100.quant import loom_draft
+
+        use_q8 = os.environ.get('HIPENGINE_DFLASH2_DRAFTER_Q8', '1') != '0'
+        self._raw_q8: dict[str, int] = {}
+        self._loom_draft = loom_draft.prepare(self.runtime) if use_q8 and 1 <= self.block_size <= 8 else None
+        if self._loom_draft:
+            self._epoch = _upload('__epoch', np.array([self.block_size, 1, self.block_size], np.int32))
+
         # Upload weights as BF16 (store raw device pointers).
         self.wdev: dict[str, int] = {
             name: _upload(name, _to_bf16_bits(arr)).ptr for name, arr in weights.items()
@@ -172,17 +184,18 @@ class DFlash2NativeDrafter:
         # gate/up/down/o; v + conv projections stay BF16 (Q8 is slower at small
         # out_features). Rollback: HIPENGINE_DFLASH2_DRAFTER_Q8=0.
         self._q8_tiles: dict[str, int] = {}
-        if os.environ.get("HIPENGINE_DFLASH2_DRAFTER_Q8", "1") != "0":
+        if use_q8:
             for layer in range(self.num_layers):
                 for suffix in ("mlp.gate_proj.weight", "mlp.up_proj.weight",
                                "mlp.down_proj.weight", "self_attn.o_proj.weight"):
                     name = f"layers.{layer}.{suffix}"
                     if name not in weights:
                         continue
-                    tiles = _quantize_q8_0_tiles(weights[name])
-                    tb = _buf(tiles.nbytes)
-                    self._staged_h2d(tb.ptr, tiles)
-                    self._q8_tiles[name] = tb.ptr
+                    n, k = weights[name].shape
+                    raw = self._loom_draft and loom_draft.supports(self.block_size, k, n)
+                    quantize = _quantize_q8_0_raw if raw else _quantize_q8_0_tiles
+                    storage = self._raw_q8 if raw else self._q8_tiles
+                    storage[name] = _upload(name, quantize(weights[name])).ptr
         # Precomputed rotary tables (position * rotary_dim layout).
         self._rope_max = self.max_context_len + self.block_size + 2
         cos, sin = _dflash2_rope_tables(self._rope_max, self.rope_theta, self.head_dim)
@@ -231,6 +244,9 @@ class DFlash2NativeDrafter:
         self.ctx_len = 0
 
     def close(self) -> None:
+        if getattr(self, '_loom_draft', None):
+            self._loom_draft[1].close()
+            self._loom_draft = None
         for buf in self._bufs:
             free(buf, runtime=self.runtime)
         self._bufs.clear()
@@ -253,12 +269,20 @@ class DFlash2NativeDrafter:
                     in_features: int, out_features: int) -> None:
         """BF16 dense projection, Q8_0-accelerated when ``name`` is quantized.
 
+        Raw Q8 projections use a prepared Loom module and a fixed block epoch.
         Weights quantized to Q8_0 T16 tiles (``self._q8_tiles``) run the row-tiled
         Q8 WMMA prefill, which reuses each weight tile across the block's rows and
         reads ~half the bytes of BF16. Unquantized weights fall back to the BF16
         WMMA dense kernel. The draft only proposes; the exact target verify keeps
         committed IDs == true AR regardless of drafter precision.
         """
+        if name in getattr(self, '_raw_q8', ()):
+            if rows != self.block_size:
+                raise ValueError('raw Q8 draft requires the complete block')
+            op, library = self._loom_draft
+            op(x_ptr, self._raw_q8[name], out_ptr, rows, in_features, out_features,
+               library=library, epoch=self._epoch.ptr)
+            return
         tiles = getattr(self, "_q8_tiles", None)
         if tiles and name in tiles:
             from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (

@@ -109,6 +109,9 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
     qwen4_exp_qsa_wmma_gather_kv_f16,
     qwen4_exp_qsa_wmma_selection_mask,
 )
+from hipengine.kernels.hip_gfx1100.quant.loom_experts import (
+    LoomExperts, TASK_BYTES, VARIANT as LOOM_EXPERT_VARIANT,
+)
 from hipengine.kernels.hip_gfx1100.quant.loom_q8 import (
     LoomQ8, prefer_loom_q8, VARIANT as LOOM_Q8_VARIANT,
 )
@@ -286,21 +289,21 @@ def qwen4_exp_lm_head_variant(
     return None
 
 
-_LOOM_Q8 = contextvars.ContextVar('qwen4_loom_q8', default=None)
+_LOOM_PREFILL = contextvars.ContextVar('qwen4_loom_prefill', default=None)
 
 
 @contextlib.contextmanager
 def _loom_prefill(owner, rows):
     enabled = getattr(owner, 'loom_q8_enabled', False)
-    token = _LOOM_Q8.set(owner if enabled and 128 <= rows < 2048 else None)
+    token = _LOOM_PREFILL.set(owner if enabled and 128 <= rows <= 4096 else None)
     try:
         yield
     finally:
-        _LOOM_Q8.reset(token)
+        _LOOM_PREFILL.reset(token)
 
 
 def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
-    owner = _LOOM_Q8.get()
+    owner = _LOOM_PREFILL.get()
     if (owner is not None and prefer_loom_q8(rows, k, n)
             and activation_dtype == GGUF_ACTIVATION_F32 and output_dtype == GGUF_OUTPUT_F32
             and weight.spec.layout == LAYOUT_RAW_GGUF and weight.spec.source.shape == (n, k)):
@@ -7675,6 +7678,35 @@ def _qwen4_exp_selected_down_decode_variant(
     return _qwen4_exp_selected_gemv_variant(quant)
 
 
+def _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k, stream, runtime):
+    owner = _LOOM_PREFILL.get()
+    if (owner is None or not 128 <= rows <= 4096 or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8)
+            or scratch.group_gate_up.nbytes < TASK_BYTES):
+        return False
+    gate, up, down = (weights[name] for name in ('expert_gate', 'expert_up', 'expert_down'))
+    if (gate.spec.quant_key != up.spec.quant_key or any(
+            w.spec.layout != LAYOUT_RAW_GGUF or w.backend != owner.backend for w in (gate, up, down))):
+        return False
+    key = KernelKey(owner.backend, 'moe_routed', f'{gate.spec.quant_key}+{down.spec.quant_key}',
+                    LOOM_EXPERT_VARIANT)
+    if not is_registered(key):
+        return False
+    if runtime is not owner.runtime:
+        raise RuntimeError('Loom expert runtime mismatch')
+    library = getattr(owner, '_loom_experts', None)
+    if library is None:
+        library = owner._loom_experts = LoomExperts(backend=owner.backend, runtime=runtime)
+    op = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+    # The native grouped gate buffer is idle. Reuse it for the route records.
+    op(scratch.hidden_bf16.ptr, scratch.selected.ptr, scratch.group_gate_up.ptr,
+       gate.allocation('raw').tensor.ptr, up.allocation('raw').tensor.ptr,
+       down.allocation('raw').tensor.ptr, scratch.expert_intermediate.ptr,
+       scratch.expert_down.ptr, rows, library=library, stream=stream)
+    weighted_sum_batch_out_bf16_f32w(scratch.expert_down.ptr, scratch.routing.ptr,
+        scratch.routed.ptr, rows, top_k, hidden, stream=stream, runtime=runtime)
+    return True
+
+
 def run_qwen4_exp_moe(
     mixed_ptr: int,
     weights: Mapping[str, GGUFDeviceWeight],
@@ -8070,6 +8102,9 @@ def run_qwen4_exp_moe(
     )
     verify_combine = _verify_combine_kernel(backend, rows, top_k) if grouped_prefill else None
     verify_map = _verify_map_kernel(backend, experts, rows, compact) if routed_f16 else None
+    loom_routed = (routed_f16 and verify_map is None and verify_combine is None
+                   and _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k,
+                                         stream, active_runtime))
     if verify_map is not None:
         verify_map(
             scratch.selected.ptr, scratch.routing.ptr, scratch.group_expert_start.ptr,
@@ -8077,7 +8112,7 @@ def run_qwen4_exp_moe(
             scratch.group_sorted_weights.ptr, scratch.group_tile_expert.ptr,
             scratch.group_wmma_total.ptr, compact, stream=stream, runtime=active_runtime,
         )
-    elif grouped_prefill:
+    elif grouped_prefill and not loom_routed:
         active_runtime.memset_async(
             scratch.group_counts.ptr, 0, scratch.group_counts.nbytes, stream
         )
@@ -8139,7 +8174,9 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
-    if grouped_prefill:
+    if loom_routed:
+        pass  # The fused owner has already published scratch.routed.
+    elif grouped_prefill:
         tile_capacity = scratch.group_tile_expert.nbytes // DType.INT64.itemsize
         wmma_total_rows = 0
         # Routed F16 builds its own device-counted maps for both projections.
@@ -13548,6 +13585,9 @@ class Qwen4ExpGGUFResidentModelRunner:
         self._verify_rows_buffers = {}
         self._verify_rows_capacity = 0
         self._pending_verify_block = None
+        if getattr(self, '_loom_experts', None) is not None:
+            self._loom_experts.close()
+            self._loom_experts = None
         if getattr(self, '_loom_q8', None) is not None:
             self._loom_q8.close()
             self._loom_q8 = None

@@ -1,0 +1,229 @@
+// hipEngine: linear root only, token count inlined. See NOTICE.txt.
+// Qwen4-35B-A3B DFlash2 1-Stream (M <= 8) Coalesced WMMA Q8_0 Backbone Kernels.
+//
+// Replaces scalar VALU @dflash_linear_q8 and @dflash_swiglu_q8 on 1-stream DFlash2
+// (block_size=8 => M=8 rows, or masked M=7 rows) with zero-LDS, zero-barrier,
+// 100%-coalesced b128 step-4 pipeline(2) v_wmma_f32_16x16x16_bf16 kernels operating
+// directly on standard 34-byte GGML Q8_0 weights (0-ULP exact to BF16 WMMA, 0 spills).
+//
+// - @dflash_linear_q8_wmma_le8: 4 output columns/wave x 2 waves/WG = 8 cols/WG
+//   (supports K multiple of 128 up to 16384, N multiple of 8 up to 262144, M = 1..8).
+// - @dflash_swiglu_q8_wmma_le8: 2 output columns/wave (gate+up fused) x 2 waves/WG = 4 cols/WG
+//   (reads BF16 input ONCE for both gate & up, computes silu(gate)*up in registers; K=2048, N=6144).
+//
+// Adapted from Qwen4 @q4_shared_bf16_g2_le8_2w (pkg/program/kernel/qwen4_shared_bf16_exact.loom;
+// credit qwen-pfshort 8d0e8fa native-BF16 scale-outside WMMA pattern).
+
+func.def public readonly inline @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index) {
+  %origin = index.constant 0 : offset
+  %view = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %word = view.load %view[0] : view<3xi32> -> i32
+  %value = index.cast %word : i32 to index
+  %count = index.assume %value [range(%value, 0, %capacity)] : index
+  func.return %count : index
+}
+
+amdgpu.target<gfx11-generic> @dfl_wmma_w32 {subgroup_size = 32}
+
+func.def inline @dfl_wmma_pick2(%d1: vector<8xf32>, %j: index) -> (f32, f32) {
+  %c1 = index.constant 1 : index %c2 = index.constant 2 : index %c3 = index.constant 3 : index
+  %e0 = vector.extract %d1[0] : vector<8xf32> -> f32 %e1 = vector.extract %d1[1] : vector<8xf32> -> f32
+  %e2 = vector.extract %d1[2] : vector<8xf32> -> f32 %e3 = vector.extract %d1[3] : vector<8xf32> -> f32
+  %e4 = vector.extract %d1[4] : vector<8xf32> -> f32 %e5 = vector.extract %d1[5] : vector<8xf32> -> f32
+  %e6 = vector.extract %d1[6] : vector<8xf32> -> f32 %e7 = vector.extract %d1[7] : vector<8xf32> -> f32
+  %is1 = index.cmp eq, %j, %c1 : index %is3 = index.cmp eq, %j, %c3 : index %ge2 = index.cmp uge, %j, %c2 : index
+  %a01 = scf.select %is1, %e2, %e0 : f32 %a23 = scf.select %is3, %e6, %e4 : f32
+  %b01 = scf.select %is1, %e3, %e1 : f32 %b23 = scf.select %is3, %e7, %e5 : f32
+  %da = scf.select %ge2, %a23, %a01 : f32
+  %db = scf.select %ge2, %b23, %b01 : f32
+  func.return %da, %db : f32, f32
+}
+
+func.def inline @dfl_wmma_tile4_step(%rl: vector<16xbf16>, %rh: vector<16xbf16>, %sc0: f32, %sc1: f32, %sc2: f32, %sc3: f32, %x_lo: vector<16xbf16>, %x_hi: vector<16xbf16>, %j: index, %aa: f32, %ab: f32) -> (f32, f32) {
+  %c16 = index.constant 16 : index
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  %z_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+  %ll = vector.fragment<lhs> %x_lo shape [%c16, %c16] : vector<16xbf16>
+  %lh = vector.fragment<lhs> %x_hi shape [%c16, %c16] : vector<16xbf16>
+  %d0 = vector.mma %ll, %rl, %z_init : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+  %d1 = vector.mma %lh, %rh, %d0     : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+  %da0, %db0 = func.call @dfl_wmma_pick2(%d1, %j) : (vector<8xf32>, index) -> (f32, f32)
+  %w32 = scalar.constant 32 : i32 %x1 = scalar.constant 1 : i32 %x2 = scalar.constant 2 : i32 %x3 = scalar.constant 3 : i32
+  %da1, %_da1 = kernel.subgroup.shuffle<xor> %da0, %x1, %w32 : f32, i32, i32
+  %da2, %_da2 = kernel.subgroup.shuffle<xor> %da0, %x2, %w32 : f32, i32, i32
+  %da3, %_da3 = kernel.subgroup.shuffle<xor> %da0, %x3, %w32 : f32, i32, i32
+  %db1, %_db1 = kernel.subgroup.shuffle<xor> %db0, %x1, %w32 : f32, i32, i32
+  %db2, %_db2 = kernel.subgroup.shuffle<xor> %db0, %x2, %w32 : f32, i32, i32
+  %db3, %_db3 = kernel.subgroup.shuffle<xor> %db0, %x3, %w32 : f32, i32, i32
+  %a0 = scalar.fmaf %da0, %sc0, %aa : f32 %a1 = scalar.fmaf %da1, %sc1, %a0 : f32
+  %a2 = scalar.fmaf %da2, %sc2, %a1 : f32 %a3 = scalar.fmaf %da3, %sc3, %a2 : f32
+  %b0 = scalar.fmaf %db0, %sc0, %ab : f32 %b1 = scalar.fmaf %db1, %sc1, %b0 : f32
+  %b2 = scalar.fmaf %db2, %sc2, %b1 : f32 %b3 = scalar.fmaf %db3, %sc3, %b2 : f32
+  func.return %a3, %b3 : f32, f32
+}
+
+func.def inline @dfl_wmma_store4(%cap: index, %out: index, %end: index, %base: index, %lhalf: index, %col: index, %a0: f32, %b0: f32, %a4: f32, %b4: f32, %out_v: view<[%cap]x[%out]xbf16>) {
+  %c2 = index.constant 2 : index %c4 = index.constant 4 : index %c6 = index.constant 6 : index
+  %r0_r = index.add %base, %lhalf : index
+  %r0_ok = index.cmp ult, %r0_r, %end : index
+  scf.if %r0_ok {
+    %r0 = index.assume %r0_r [ge(%r0_r, 0), lt(%r0_r, %cap)] : index
+    %bf0 = scalar.fptrunc %a0 : f32 to bf16
+    view.store %bf0, %out_v[%r0, %col] : bf16, view<[%cap]x[%out]xbf16>
+  }
+  %r2_r = index.add %r0_r, %c2 : index
+  %r2_ok = index.cmp ult, %r2_r, %end : index
+  scf.if %r2_ok {
+    %r2 = index.assume %r2_r [ge(%r2_r, 0), lt(%r2_r, %cap)] : index
+    %bf2 = scalar.fptrunc %b0 : f32 to bf16
+    view.store %bf2, %out_v[%r2, %col] : bf16, view<[%cap]x[%out]xbf16>
+  }
+  %r4_r = index.add %r0_r, %c4 : index
+  %r4_ok = index.cmp ult, %r4_r, %end : index
+  scf.if %r4_ok {
+    %r4 = index.assume %r4_r [ge(%r4_r, 0), lt(%r4_r, %cap)] : index
+    %bf4 = scalar.fptrunc %a4 : f32 to bf16
+    view.store %bf4, %out_v[%r4, %col] : bf16, view<[%cap]x[%out]xbf16>
+  }
+  %r6_r = index.add %r0_r, %c6 : index
+  %r6_ok = index.cmp ult, %r6_r, %end : index
+  scf.if %r6_ok {
+    %r6 = index.assume %r6_r [ge(%r6_r, 0), lt(%r6_r, %cap)] : index
+    %bf6 = scalar.fptrunc %b4 : f32 to bf16
+    view.store %bf6, %out_v[%r6, %col] : bf16, view<[%cap]x[%out]xbf16>
+  }
+  func.return
+}
+
+// Coalesced WMMA Q8_0 linear projection for M = 1..8 rows (4 cols/wave x 2 waves/WG = 8 cols/WG).
+kernel.def target(@dfl_wmma_w32) @dflash_linear_q8_wmma_le8(%live_rows: index, %output_width: index) {
+  %outputs = index.assume %output_width [range(%output_width, 8, 262144), multiple_of(%output_width, 8)] : index
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c8 = index.constant 8 : index %c64 = index.constant 64 : index
+  %live = index.cmp ugt, %live_rows, %c0 : index
+  %nt = index.div %outputs, %c8 : index
+  %wgs = scf.select %live, %nt, %c0 : index
+  kernel.launch.config workgroups(%wgs, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(%capacity_arg: index, %input_width: index, %output_width: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %capacity = index.assume %capacity_arg [range(%capacity_arg, 1, 32768)] : index
+  %inputs = index.assume %input_width [range(%input_width, 128, 16384), multiple_of(%input_width, 128)] : index
+  %outputs = index.assume %output_width [range(%output_width, 8, 262144), multiple_of(%output_width, 8)] : index
+  %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index %c6 = index.constant 6 : index %c16 = index.constant 16 : index
+  %o0 = index.constant 0 : offset %b2 = index.constant 2 : offset %b18 = index.constant 18 : offset
+  %b32 = index.constant 32 : offset %b34 = index.constant 34 : offset %b64 = index.constant 64 : offset
+  %wg = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %grp = index.madd %wg, %c2, %wave : index
+  %col0 = index.mul %grp, %c4 : index
+  %lc = index.cmp ult, %col0, %outputs : index
+  %lm = index.cmp ugt, %end, %c0 : index
+  %live = scalar.andi %lc, %lm : i1
+  scf.if %live {
+    %in32 = index.cast %inputs : index to i32
+    %sh5 = scalar.constant 5 : i32
+    %nblk32 = scalar.shrui %in32, %sh5 : i32
+    %nblk0 = index.cast %nblk32 : i32 to index
+    %n_blks = index.assume %nblk0 [range(%nblk0, 4, 512), multiple_of(%nblk0, 4)] : index
+    %w_row_b = index.scale %n_blks, %b34 : index, offset -> offset
+    %in_row_b = index.scale %inputs, %b2 : index, offset -> offset
+    %out_v = buffer.view %output[%o0] : buffer -> view<[%capacity]x[%outputs]xbf16>
+    %z_f = scalar.constant 0.0 : f32
+    %l16 = index.rem %lane, %c16 : index
+    %lhalf = index.div %lane, %c16 : index
+    %is_lo = index.cmp eq, %lhalf, %c0 : index
+    %choose_lo = vector.splat %is_lo : vector<16xi1>
+    %slot = index.div %l16, %c4 : index
+    %j = index.rem %l16, %c4 : index
+    %my_col_raw = index.add %col0, %slot : index
+    %col_ok = index.cmp ult, %my_col_raw, %outputs : index
+    %my_col0 = scf.select %col_ok, %my_col_raw, %c0 : index
+    %my_col = index.assume %my_col0 [ge(%my_col0, 0), lt(%my_col0, %outputs)] : index
+    %w_row_o = index.scale %my_col, %w_row_b : index, offset -> offset
+    %q_off = scf.select %is_lo, %b2, %b18 : offset
+    %aj = index.div %l16, %c4 : index
+    %at = index.rem %l16, %c4 : index
+    %t0_ok = index.cmp ult, %at, %end : index
+    %t0_s = scf.select %t0_ok, %at, %c0 : index
+    %t0_b = index.assume %t0_s [ge(%t0_s, 0), lt(%t0_s, %capacity)] : index
+    %x0_o = index.scale %t0_b, %in_row_b : index, offset -> offset
+    %t4_r = index.add %at, %c4 : index
+    %t4_ok = index.cmp ult, %t4_r, %end : index
+    %t4_s = scf.select %t4_ok, %t4_r, %c0 : index
+    %t4_b = index.assume %t4_s [ge(%t4_s, 0), lt(%t4_s, %capacity)] : index
+    %x4_o = index.scale %t4_b, %in_row_b : index, offset -> offset
+    %w32 = scalar.constant 32 : i32 %x1 = scalar.constant 1 : i32 %x2 = scalar.constant 2 : i32
+    %x3 = scalar.constant 3 : i32 %x16 = scalar.constant 16 : i32
+    %is_j0 = index.cmp eq, %j, %c0 : index
+    %a0f, %b0f, %a4f, %b4f = scf.for %bb = [%c0 to %n_blks step %c4](%a0 = %z_f : f32, %b0 = %z_f : f32, %a4 = %z_f : f32, %b4 = %z_f : f32) -> (f32, f32, f32, f32) pipeline(%c2) {
+      %b = index.add %bb, %j : index
+      %bo = index.scale %b, %b34 : index, offset -> offset
+      %po = index.add %w_row_o, %bo : offset
+      %pq = index.add %po, %q_off : offset
+      %sv = buffer.view %weight[%po] : buffer -> view<1xf16>
+      %qv = buffer.view %weight[%pq] : buffer -> view<16xi8>
+      %sh = view.load %sv[%c0] : view<1xf16> -> f16
+      %qi = vector.load %qv[%c0] : view<16xi8> -> vector<16xi8>
+      %ab_i = index.add %bb, %aj : index
+      %ik = index.scale %ab_i, %b64 : index, offset -> offset
+      %i0l = index.add %x0_o, %ik : offset
+      %i0h = index.add %i0l, %b32 : offset
+      %iv0l = buffer.view %input[%i0l] : buffer -> view<16xbf16>
+      %x0l = vector.load %iv0l[%c0] : view<16xbf16> -> vector<16xbf16>
+      %iv0h = buffer.view %input[%i0h] : buffer -> view<16xbf16>
+      %x0h = vector.load %iv0h[%c0] : view<16xbf16> -> vector<16xbf16>
+      %i4l = index.add %x4_o, %ik : offset
+      %i4h = index.add %i4l, %b32 : offset
+      %iv4l = buffer.view %input[%i4l] : buffer -> view<16xbf16>
+      %x4l = vector.load %iv4l[%c0] : view<16xbf16> -> vector<16xbf16>
+      %iv4h = buffer.view %input[%i4h] : buffer -> view<16xbf16>
+      %x4h = vector.load %iv4h[%c0] : view<16xbf16> -> vector<16xbf16>
+      %sc0 = scalar.extf %sh : f16 to f32
+      %sc1, %_s1 = kernel.subgroup.shuffle<xor> %sc0, %x1, %w32 : f32, i32, i32
+      %sc2, %_s2 = kernel.subgroup.shuffle<xor> %sc0, %x2, %w32 : f32, i32, i32
+      %sc3, %_s3 = kernel.subgroup.shuffle<xor> %sc0, %x3, %w32 : f32, i32, i32
+      %qo = vector.sitofp %qi : vector<16xi8> to vector<16xbf16>
+      %qp, %_q = kernel.subgroup.shuffle<xor> %qo, %x16, %w32 : vector<16xbf16>, i32, i32
+      %ql = vector.select %choose_lo, %qo, %qp : vector<16xbf16>
+      %qh = vector.select %choose_lo, %qp, %qo : vector<16xbf16>
+      %rl = vector.fragment<rhs> %ql shape [%c16, %c16] : vector<16xbf16>
+      %rh = vector.fragment<rhs> %qh shape [%c16, %c16] : vector<16xbf16>
+      %na, %nb = func.call @dfl_wmma_tile4_step(%rl, %rh, %sc0, %sc1, %sc2, %sc3, %x0l, %x0h, %j, %a0, %b0) : (vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, vector<16xbf16>, vector<16xbf16>, index, f32, f32) -> (f32, f32)
+      %nc, %nd = func.call @dfl_wmma_tile4_step(%rl, %rh, %sc0, %sc1, %sc2, %sc3, %x4l, %x4h, %j, %a4, %b4) : (vector<16xbf16>, vector<16xbf16>, f32, f32, f32, f32, vector<16xbf16>, vector<16xbf16>, index, f32, f32) -> (f32, f32)
+      scf.yield %na, %nb, %nc, %nd : f32, f32, f32, f32
+    }
+    %w_ok = scalar.andi %is_j0, %col_ok : i1
+    scf.if %w_ok {
+      %r0_ok = index.cmp ult, %lhalf, %end : index
+      scf.if %r0_ok {
+        %r0 = index.assume %lhalf [ge(%lhalf, 0), lt(%lhalf, %capacity)] : index
+        %bf0 = scalar.fptrunc %a0f : f32 to bf16
+        view.store %bf0, %out_v[%r0, %my_col] : bf16, view<[%capacity]x[%outputs]xbf16>
+      }
+      %r2_r = index.add %lhalf, %c2 : index
+      %r2_ok = index.cmp ult, %r2_r, %end : index
+      scf.if %r2_ok {
+        %r2 = index.assume %r2_r [ge(%r2_r, 0), lt(%r2_r, %capacity)] : index
+        %bf2 = scalar.fptrunc %b0f : f32 to bf16
+        view.store %bf2, %out_v[%r2, %my_col] : bf16, view<[%capacity]x[%outputs]xbf16>
+      }
+      %r4_r = index.add %lhalf, %c4 : index
+      %r4_ok = index.cmp ult, %r4_r, %end : index
+      scf.if %r4_ok {
+        %r4 = index.assume %r4_r [ge(%r4_r, 0), lt(%r4_r, %capacity)] : index
+        %bf4 = scalar.fptrunc %a4f : f32 to bf16
+        view.store %bf4, %out_v[%r4, %my_col] : bf16, view<[%capacity]x[%outputs]xbf16>
+      }
+      %r6_r = index.add %lhalf, %c6 : index
+      %r6_ok = index.cmp ult, %r6_r, %end : index
+      scf.if %r6_ok {
+        %r6 = index.assume %r6_r [ge(%r6_r, 0), lt(%r6_r, %capacity)] : index
+        %bf6 = scalar.fptrunc %b4f : f32 to bf16
+        view.store %bf6, %out_v[%r6, %my_col] : bf16, view<[%capacity]x[%outputs]xbf16>
+      }
+    }
+  }
+  kernel.return
+}

@@ -160,15 +160,30 @@ the result to FP32. This changes arithmetic. The live test compares sampled
 columns on every row against float64, checks the full output for nonfinite
 values and replays the mixed graph with a different input.
 
-### Other candidates
+### Routed experts on gfx1100
 
-Qwen4 grouped experts require a different route table. The prototype read
-hipEngine's 64-bit expert IDs, built 128-lane task records and returned to
-HIP for the weighted sum. The Loom gate writes FP16 intermediates, not the
-BF16 buffers expected by native down projections. Treat gate and down as a
-unit. Similarly, DFlash2's small Loom projections read raw Q8_0, not the
-native drafter's tile-16 weights. Changing the drafter must preserve the
-projected context, per-layer KV append positions and target acceptance.
+Production also selects `moe_routed/loom_routed_f16` for eligible Qwen4
+prefill blocks of 128–4096 rows, independently of the dense cutovers. This
+requires raw Q4_K or Q5_K gate/up, raw Q5_K or Q6_K down, hidden width 2048,
+expert width 512 and eight routes among 256 experts. Look for
+`q4_expert_routes` in the launch census. The kernel reads 64-bit expert IDs
+and builds 128-lane records in unused grouped scratch. Gate and down run as
+a unit because the intermediate is FP16, not the BF16 expected by native
+down projections. HIP still computes the weighted sum. The verifier and
+unsupported layouts retain their native routes.
+
+### DFlash2 draft projections on gfx1100
+
+`DFlash2NativeDrafter` uses `dflash_linear_q8_wmma_le8` when the compiler is
+available and Q8 draft weights are enabled. For blocks of up to eight rows,
+compatible projections keep the quantizer's raw 34-byte blocks instead of
+repacking them into tile-16. The input width must be a multiple of 128 up
+to 16384, and the output width a multiple of eight up to 262144. Unsupported
+Q8 projections keep tile-16. Check the launch census for the kernel name.
+This changes proposal computation only. It does not enable a speculative
+server route, change target verification, or replace the vocabulary head.
+
+### Other candidates
 
 For Ornith, start with its raw Q5_K projection rather than assuming the
 Qwen4 layout applies. Measure graph eligibility separately from arithmetic.

@@ -20,9 +20,9 @@ def _tree():
 @pytest.mark.parametrize("routed", [False, True])
 def test_scatter_selection_ignores_retired_environment(monkeypatch, value, routed):
     monkeypatch.setenv(RETIRED, value)
+    guard = ast.parse('grouped_prefill and not loom_routed', mode='eval').body
     grouped = next(node for node in ast.walk(_tree())
-                   if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
-                   and node.test.id == "grouped_prefill"
+                   if isinstance(node, ast.If) and ast.dump(node.test) == ast.dump(guard)
                    and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                            and call.func.id == "qwen35_moe_group_scatter"
                            for statement in node.body for call in ast.walk(statement)))
