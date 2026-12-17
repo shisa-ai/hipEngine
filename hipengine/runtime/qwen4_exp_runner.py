@@ -226,6 +226,7 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
+    GDN_VERIFY_INPUTS_VARIANT,
     GR_DOWN_K256_COL2_DPP_VARIANT,
     GR_UP_K256_DPP_VARIANT,
     GR_UP_K256_PARALLEL_PREFILL_VARIANT,
@@ -299,6 +300,26 @@ def _launch_qwen4_exp_dense_pair(
             launch_gguf_linear(weight, x_ptr, output, rows, in_features, n,
                 activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
                 stream=stream, runtime=runtime)
+
+
+def _gdn_verify_inputs_kernel(weights, rows, hidden, qkv_width, core_width, heads):
+    if not 2 <= rows <= 4 or (hidden, qkv_width, core_width, heads) != (2048, 8192, 4096, 32):
+        return None
+    qkv, gate = weights['attn_qkv'], weights['attn_gate']
+    if qkv.spec.quant_key != gate.spec.quant_key:
+        return None
+    for weight, layout, width in (
+        (qkv, LAYOUT_RAW_GGUF, qkv_width), (gate, LAYOUT_RAW_GGUF, core_width),
+        (weights['ssm_alpha'], LAYOUT_DENSE_F32, heads),
+        (weights['ssm_beta'], LAYOUT_DENSE_F32, heads),
+    ):
+        if (weight.backend != qkv.backend or weight.spec.layout != layout
+                or weight.spec.source.shape != (width, hidden)):
+            return None
+    key = KernelKey(qkv.backend, 'gdn_inputs', qkv.spec.quant_key, GDN_VERIFY_INPUTS_VARIANT)
+    if not is_registered(key):
+        return None
+    return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
 
 
 def try_qwen4_exp_gdn_coeff_pair(
@@ -10295,19 +10316,30 @@ def run_qwen4_exp_gdn_token_mixer(
             "serial fallback cannot publish state rows"
         )
     captured: set[str] = set()
-    _launch_qwen4_exp_dense_pair(
-        weights["attn_qkv"], weights["attn_gate"], mixed_ptr,
-        scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
-        stream=stream, runtime=active_runtime,
-    )
-    if not try_qwen4_exp_gdn_coeff_pair(
-        weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
-        scratch.beta.ptr, rows, hidden, num_v_heads, stream=stream, runtime=active_runtime,
-    ):
-        _launch_qwen4_exp_gdn_coefficients_separately(
-            weights, mixed_ptr, scratch, rows, hidden, num_v_heads,
+    inputs = _gdn_verify_inputs_kernel(
+        weights, rows, hidden, qkv_width, core_width, num_v_heads,
+    ) if state_rows_capture else None
+    if inputs is not None:
+        inputs(
+            mixed_ptr, weights['attn_qkv'].allocation('raw').tensor.ptr,
+            weights['attn_gate'].allocation('raw').tensor.ptr, scratch.qkv.ptr, scratch.gate.ptr,
+            weights['ssm_alpha'].allocation().tensor.ptr, weights['ssm_beta'].allocation().tensor.ptr,
+            scratch.alpha.ptr, scratch.beta.ptr, rows, stream=stream, runtime=active_runtime,
+        )
+    else:
+        _launch_qwen4_exp_dense_pair(
+            weights["attn_qkv"], weights["attn_gate"], mixed_ptr,
+            scratch.qkv.ptr, scratch.gate.ptr, rows, hidden, qkv_width, core_width,
             stream=stream, runtime=active_runtime,
         )
+        if not try_qwen4_exp_gdn_coeff_pair(
+            weights["ssm_alpha"], weights["ssm_beta"], mixed_ptr, scratch.alpha.ptr,
+            scratch.beta.ptr, rows, hidden, num_v_heads, stream=stream, runtime=active_runtime,
+        ):
+            _launch_qwen4_exp_gdn_coefficients_separately(
+                weights, mixed_ptr, scratch, rows, hidden, num_v_heads,
+                stream=stream, runtime=active_runtime,
+            )
     if rows == 1:
         qwen35_linear_attn_conv_decode_f32(
             scratch.qkv.ptr,

@@ -1875,6 +1875,26 @@ def qwen4_exp_gr_down_pack8_decode(
     ))
 
 
+GDN_VERIFY_INPUTS_VARIANT = "gdn_verify_inputs_k2048_qkv8192_gate4096_f32"
+
+
+def qwen4_exp_gdn_verify_inputs(
+    x_ptr: int, qkv_ptr: int, gate_ptr: int, qkv_out: int, gate_out: int,
+    alpha_ptr: int, beta_ptr: int, alpha_out: int, beta_out: int, rows: int,
+    *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Project K=2048 into raw Q8 QKV/gate and two 32-head F32 coefficients."""
+    if not 2 <= rows <= 4:
+        raise ValueError("GDN verifier inputs require 2..4 rows")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_qwen4_exp_gdn_verify_inputs",
+                    [_VOID] * 9 + [_I64, _VOID])
+    _check_launch(runtime, fn(x_ptr, qkv_ptr, gate_ptr, qkv_out, gate_out,
+                              alpha_ptr, beta_ptr, alpha_out, beta_out, rows, stream))
+
+
 SHARED_VERIFY_GATE_VARIANT = "shared_verify_gate_k2048_n512_f32"
 
 

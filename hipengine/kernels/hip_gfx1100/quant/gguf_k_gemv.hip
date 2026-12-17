@@ -2476,17 +2476,10 @@ __global__ void gguf_k_pack8_prefill_out_kernel(
 // tree (and so the row-tile kernel's), so every output is the bits the one-row
 // pack8 GEMV and the row-tile kernel produce. For the 2..8-row verifier.
 template <typename scalar_t, typename out_t, int qtype, int ROWS>
-__launch_bounds__(256, 2)
-__global__ void gguf_k_pack8_rows_out_kernel(
-    const scalar_t* __restrict__ x,
-    const uint8_t* __restrict__ qweight,
-    out_t* __restrict__ out,
-    int in_features,
-    int out_features,
-    int out_packed) {
-  const int out_pack = blockIdx.x;
+__device__ __forceinline__ void gguf_k_pack8_rows_block(
+    const scalar_t* __restrict__ x, const uint8_t* __restrict__ qweight,
+    out_t* __restrict__ out, int in_features, int out_features, int out_pack) {
   const int tid = threadIdx.x;
-  if (out_pack >= out_packed) return;
   const int out_col = out_pack << 3;
   const int row_bytes = gguf_k_row_bytes(qtype, in_features);
   const uint8_t* __restrict__ w[8];
@@ -2537,6 +2530,58 @@ __global__ void gguf_k_pack8_rows_out_kernel(
     const int64_t index = static_cast<int64_t>(tid >> 3) * out_features + out_col + (tid & 7);
     store_output<out_t>(out, index, total);
   }
+}
+
+template <typename scalar_t, typename out_t, int qtype, int ROWS>
+__launch_bounds__(256, 2)
+__global__ void gguf_k_pack8_rows_out_kernel(
+    const scalar_t* x, const uint8_t* qweight, out_t* out,
+    int in_features, int out_features, int out_packed) {
+  if (blockIdx.x < out_packed) {
+    gguf_k_pack8_rows_block<scalar_t, out_t, qtype, ROWS>(
+        x, qweight, out, in_features, out_features, blockIdx.x);
+  }
+}
+
+// QKV and gate use the verifier's pack8 tree. One additional block per
+// coefficient and row reproduces dense_gemv_out_kernel's 256-thread tree.
+constexpr int GDN_QKV_PACKS = 8192 / 8;
+constexpr int GDN_INPUT_PACKS = GDN_QKV_PACKS + 4096 / 8;
+
+template <int ROWS>
+__global__ void q8_gdn_verify_inputs_kernel(
+    const float* x, const uint8_t* qkv, const uint8_t* gate,
+    float* qkv_out, float* gate_out, const float* alpha, const float* beta,
+    float* alpha_out, float* beta_out) {
+  const int block = blockIdx.x;
+  if (block < GDN_INPUT_PACKS) {
+    const bool first = block < GDN_QKV_PACKS;
+    gguf_k_pack8_rows_block<float, float, 8, ROWS>(
+        x, first ? qkv : gate, first ? qkv_out : gate_out, 2048,
+        first ? 8192 : 4096, first ? block : block - GDN_QKV_PACKS);
+    return;
+  }
+  const int id = block - GDN_INPUT_PACKS;
+  const int row = id / 64, col = id % 32, tid = threadIdx.x;
+  const float* weight = (id & 32 ? beta : alpha) + col * 2048;
+  float acc[2] = {};
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int k = tid * 8 + half * 1024 + j;
+      acc[half] = fmaf(x[row * 2048 + k], weight[k], acc[half]);
+    }
+  }
+  __shared__ float partial[128];
+  partial[tid] = acc[0] + acc[1];
+  __syncthreads();
+#pragma unroll
+  for (int stride = 64; stride; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) (id & 32 ? beta_out : alpha_out)[row * 32 + col] = partial[0];
 }
 
 // The narrow shared expert uses the same K traversal and wave sum order as
@@ -7679,6 +7724,25 @@ extern "C" int hipengine_qwen4_exp_gr_down_pack8_decode(
       static_cast<float*>(inject_out), static_cast<int>(width),
       static_cast<int>(low_rank), silu_scale);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_gdn_verify_inputs(
+    const float* x, const uint8_t* qkv, const uint8_t* gate,
+    float* qkv_out, float* gate_out, const float* alpha, const float* beta,
+    float* alpha_out, float* beta_out, int64_t rows, hipStream_t stream) {
+  if (!x || !qkv || !gate || !qkv_out || !gate_out || !alpha || !beta ||
+      !alpha_out || !beta_out) return hipErrorInvalidValue;
+#define GDN_INPUT_CASE(R) \
+  case R: q8_gdn_verify_inputs_kernel<R><<<GDN_INPUT_PACKS + 64 * R, 128, 0, stream>>>( \
+      x, qkv, gate, qkv_out, gate_out, alpha, beta, alpha_out, beta_out); break
+  switch (rows) {
+    GDN_INPUT_CASE(2);
+    GDN_INPUT_CASE(3);
+    GDN_INPUT_CASE(4);
+    default: return hipErrorInvalidValue;
+  }
+#undef GDN_INPUT_CASE
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_qwen4_exp_shared_verify_gate(

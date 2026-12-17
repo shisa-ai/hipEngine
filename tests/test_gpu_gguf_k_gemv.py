@@ -282,6 +282,63 @@ def test_q6_k_vocab_pack8_matches_scalar_f32(in_features, out_features):
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize('rows', [2, 3, 4])
+def test_q8_gdn_verify_inputs_match_chain_and_float64(rows):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_f32
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q8_0_gemv_rowtile_f32_f32_out, qwen4_exp_gdn_verify_inputs,
+    )
+
+    rng = np.random.default_rng(732 + rows)
+    k = 2048
+    x = rng.normal(0, 0.05, (rows, k)).astype(np.float32)
+    widths = (8192, 4096, 32, 32)
+    weights = []
+    for n in widths[:2]:
+        blocks = rng.integers(0, 256, (n, k // 32, 34), dtype=np.uint8)
+        blocks[:, :, :2] = rng.uniform(0.001, 0.03, (n, k // 32, 1)).astype(np.float16).view(np.uint8)
+        weights.append(blocks.reshape(n, -1))
+    weights.extend(rng.normal(size=(n, k)).astype(np.float32) for n in widths[2:])
+    rt = get_hip_runtime()
+    stream = rt.stream_create()
+    buffers = []
+    outputs = [np.empty((2, rows, n), dtype=np.float32) for n in widths]
+    try:
+        for a in (x, *weights):
+            buffers.append(malloc(a.nbytes, runtime=rt))
+            copy_host_array_to_device(buffers[-1], a, runtime=rt)
+        for a in outputs:
+            buffers.append(malloc(a[0].nbytes, runtime=rt))
+        dx, qkv, gate, alpha, beta, *dst = buffers
+        for i, n in enumerate(widths):
+            launch = gguf_q8_0_gemv_rowtile_f32_f32_out if i < 2 else dense_gemv_out_f32
+            launch(dx.ptr, buffers[i + 1].ptr, dst[i].ptr, rows, k, n,
+                   threads=128 if i < 2 else 256, stream=stream, runtime=rt)
+        rt.stream_synchronize(stream)
+        for host, buf in zip(outputs, dst, strict=True):
+            copy_device_to_host(host_array_ptr(host[0]), buf, runtime=rt)
+            rt.memset(buf.ptr, 0, host[0].nbytes)
+        qwen4_exp_gdn_verify_inputs(
+            dx.ptr, qkv.ptr, gate.ptr, dst[0].ptr, dst[1].ptr, alpha.ptr, beta.ptr,
+            dst[2].ptr, dst[3].ptr, rows, stream=stream, runtime=rt)
+        rt.stream_synchronize(stream)
+        for host, buf in zip(outputs, dst, strict=True):
+            copy_device_to_host(host_array_ptr(host[1]), buf, runtime=rt)
+    finally:
+        rt.stream_destroy(stream)
+        for buf in reversed(buffers):
+            free(buf, runtime=rt)
+    for (original, fused), weight in zip(outputs, weights, strict=True):
+        np.testing.assert_array_equal(original.view(np.uint32), fused.view(np.uint32))
+        if weight.dtype == np.uint8:
+            weight = dequantize_gguf_data(weight, GGMLQuantizationType.Q8_0)
+        reference = x.astype(np.float64) @ weight.astype(np.float64).T
+        assert np.linalg.norm(fused - reference) <= 1e-5 * np.linalg.norm(reference)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize('rows', [2, 3, 4])
 def test_q8_shared_verify_gate_matches_chain_and_float64(rows):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
