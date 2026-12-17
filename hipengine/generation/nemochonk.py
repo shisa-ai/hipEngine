@@ -104,6 +104,7 @@ class NemochonkGenerator:
     _closed: bool = field(default=False, init=False, repr=False)
     _load_seconds: float | None = field(default=None, init=False, repr=False)
     last_generation_seconds: float | None = field(default=None, init=False, repr=False)
+    last_mtp_stats: dict[str, Any] | None = field(default=None, init=False, repr=False)
 
     supports_speculative_mtp = False
     supports_stream_many = False
@@ -434,6 +435,19 @@ class NemochonkGenerator:
         mtp = spec.mtp
         assert mtp is not None
         started = time.perf_counter()
+        stats: dict[str, Any] = {
+            "iterations": 0,
+            "drafts_drafted": 0,
+            "drafts_accepted": 0,
+            "corrections": 0,
+            "correction_positions": [],
+            "bonus_tokens": 0,
+            "target_forwards": 0,
+            "verification_rows": 0,
+            "mtp_forwards": 0,
+            "emitted_tokens": 0,
+        }
+        self.last_mtp_stats = None
         row_logits, target_hidden = self._prefill_with_hidden(runner, prompt_ids)
         state = RowSamplingState(
             prompt_tokens=prompt_ids,
@@ -496,6 +510,7 @@ class NemochonkGenerator:
                 part_tokens = mtp_tokens[offset : offset + mtp_chunk]
                 part_hidden = mtp_hidden[offset : offset + len(part_tokens)]
                 last = offset + len(part_tokens) >= len(mtp_tokens)
+                stats["mtp_forwards"] += 1
                 result = mtp_runner.forward(
                     part_tokens,
                     part_hidden,
@@ -518,9 +533,11 @@ class NemochonkGenerator:
             )
             while True:
                 raise_if_generation_deadline_expired(request)
+                stats["iterations"] += 1
                 n = runner.position
                 remaining = request.max_tokens - len(generated)
                 budget = max(1, min(depth, remaining))
+                stats["drafts_drafted"] += budget
                 candidates: list[int] = []
                 cur_logits = draft_logits
                 cur_hidden = draft_hidden
@@ -529,6 +546,7 @@ class NemochonkGenerator:
                     candidate = int(np.argmax(cur_logits))
                     candidates.append(candidate)
                     if j + 1 < budget:
+                        stats["mtp_forwards"] += 1
                         step_logits, step_hidden = mtp_runner.forward(
                             [candidate],
                             cur_hidden[None, :],
@@ -543,6 +561,8 @@ class NemochonkGenerator:
                 # let a rejected suffix roll back without replaying tokens.
                 batch_tokens = [root_token] + candidates
                 batch_rows = len(batch_tokens)
+                stats["target_forwards"] += 1
+                stats["verification_rows"] += batch_rows
                 batch_logits, batch_hidden = runner.forward(
                     batch_tokens,
                     start_pos=n,
@@ -567,15 +587,19 @@ class NemochonkGenerator:
                         continue
                     correction = target_token
                     break
+                stats["drafts_accepted"] += accepted_drafts
                 if stopped:
                     break
                 if correction is not None:
                     # Accepted prefix is root + accepted_drafts drafts.
+                    stats["corrections"] += 1
+                    stats["correction_positions"].append(accepted_drafts)
                     accepted = 1 + accepted_drafts
                     runner.restore_gdp_snapshot(accepted)
                     runner.position = n + accepted
                     trim_pos = n + accepted - 1
                     mtp_runner.trim(trim_pos)
+                    stats["mtp_forwards"] += 1
                     step_logits, step_hidden = mtp_runner.forward(
                         [correction],
                         batch_hidden[accepted - 1][None, :],
@@ -589,6 +613,7 @@ class NemochonkGenerator:
                     continue
                 # All drafts accepted: batch_logits[-1] predicts the bonus.
                 bonus = select(batch_logits[batch_rows - 1])
+                stats["bonus_tokens"] += 1
                 stopped = emit(bonus)
                 if stopped:
                     break
@@ -596,6 +621,7 @@ class NemochonkGenerator:
                 trim_pos = mtp_runner.position
                 mtp_runner.trim(trim_pos)
                 last_draft = candidates[-1]
+                stats["mtp_forwards"] += 1
                 mtp_runner.forward(
                     [last_draft],
                     batch_hidden[batch_rows - 2][None, :],
@@ -603,6 +629,7 @@ class NemochonkGenerator:
                     compute_logits=False,
                     return_hidden=False,
                 )
+                stats["mtp_forwards"] += 1
                 step_logits, step_hidden = mtp_runner.forward(
                     [bonus],
                     batch_hidden[batch_rows - 1][None, :],
@@ -614,6 +641,8 @@ class NemochonkGenerator:
                 draft_hidden = np.asarray(step_hidden[-1], dtype=np.float32)
                 root_token = bonus
         text = self.tokenizer.decode(generated, skip_special=False)
+        stats["emitted_tokens"] = len(generated)
+        self.last_mtp_stats = stats
         self.last_generation_seconds = time.perf_counter() - started
         return GenerationOutput(
             text=text,
