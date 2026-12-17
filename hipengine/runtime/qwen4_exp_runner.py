@@ -9283,6 +9283,7 @@ def run_qwen4_exp_dense_qsa_layer(
     router_producer_variant: str | None = None,
     attention_state: Qwen4ExpDenseAttentionState,
     scratch: Qwen4ExpQSALayerScratch,
+    mixed_tap=None,
     position: int,
     rows: int,
     branches: int,
@@ -9391,6 +9392,8 @@ def run_qwen4_exp_dense_qsa_layer(
         gr_dpp_reduction=gr_dpp_reduction,
         gr_iu8_policy=gr_iu8_policy,
     )
+    if mixed_tap is not None:
+        mixed_tap(attention_read.mixed.ptr, rows, stream)
     mixer = run_qwen4_exp_dense_qsa_token_mixer(
         attention_read.mixed.ptr,
         weights.mixer,
@@ -9513,6 +9516,7 @@ def run_qwen4_exp_qsa_prefill_layer(
     attention_state: Qwen4ExpDenseAttentionState,
     index_state: Qwen4ExpQSAIndexDeviceState,
     scratch: Qwen4ExpQSALayerScratch,
+    mixed_tap=None,
     metadata: Qwen4ExpQSAPrefillMetadata,
     start_position: int,
     rows: int,
@@ -9657,6 +9661,8 @@ def run_qwen4_exp_qsa_prefill_layer(
         runtime=active_runtime,
         pending_write=pending_write,
     )
+    if mixed_tap is not None:
+        mixed_tap(attention_read.mixed.ptr, rows, stream)
     mixer = run_qwen4_exp_qsa_prefill_token_mixer(
         attention_read.mixed.ptr,
         weights.mixer,
@@ -9811,6 +9817,7 @@ def run_qwen4_exp_gdn_layer(
     conv_state_ptr: int,
     recurrent_state_ptr: int,
     scratch: Qwen4ExpGDNLayerScratch,
+    mixed_tap=None,
     rows: int,
     branches: int,
     hidden: int,
@@ -10003,6 +10010,8 @@ def run_qwen4_exp_gdn_layer(
             gr_wide=gr_wide,
             gr_dpp_reduction=gr_dpp_reduction,
         )
+    if mixed_tap is not None:
+        mixed_tap(attention_read.mixed.ptr, rows, stream)
     mixer_output = run_qwen4_exp_gdn_token_mixer(
         attention_read.mixed.ptr,
         weights.mixer.projections,
@@ -11009,6 +11018,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     # The execution-profile binder publishes DP-2's lane decision here, per
     # runner; an unbound runner keeps the parent route. This is the request's
     # own decision, not the effective one: a diagnostic scope may outrank it.
+    mixed_taps = None
     dense_f16_pair_enabled: bool = False
     dense_f16_gemm_variants: tuple[tuple[str, str], ...] = ()
     dense_wide_tail_variant: str | None = None
@@ -12042,7 +12052,10 @@ class Qwen4ExpGGUFResidentModelRunner:
         with _qwen4_exp_q8_tile_scope(self):
             # Keep the body and deferred head on the same independent-row
             # reduction without changing ordinary short prompt appends.
-            verify_gate = self.verify_q5k_gate and 2 <= len(input_token_ids) <= 4
+            # DFlash2's mixed-feature schedule lost two code tasks with the
+            # rounded Q5_K gate. Keep the exact repair path for those rows.
+            verify_gate = (self.verify_q5k_gate and not self.mixed_taps
+                           and 2 <= len(input_token_ids) <= 4)
             token = _VERIFY_GR_DECODE_ROWS.set(self.verify_gr_decode_rows)
             gate_token = _VERIFY_Q5K_GATE.set(verify_gate)
             try:
@@ -12666,6 +12679,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                         + binding.gdn_state_index * gdn_matrix_row_bytes
                     ),
                     scratch=self.gdn_scratch,
+                    mixed_tap=self.mixed_taps and self.mixed_taps.get(layer),
                     moe_decode_warp=self.moe_decode_warp,
                     gdn_decode_rowsplit=self.gdn_decode_rowsplit,
                     routed_f16_enabled=self.routed_f16_enabled,
@@ -12745,6 +12759,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     attention_state=self.attention_states[binding.qsa_state_index],
                     index_state=self.index_states[binding.qsa_state_index],
                     scratch=self.qsa_scratch,
+                    mixed_tap=self.mixed_taps and self.mixed_taps.get(layer),
                     position=self.position,
                     position_prepared=self._batched_position,
                     rows=1, branches=cfg.residual_branch_count, hidden=cfg.hidden_size,
@@ -13086,6 +13101,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                         + binding.gdn_state_index * gdn_matrix_row_bytes
                     ),
                     scratch=self.gdn_prefill_scratch,
+                    mixed_tap=self.mixed_taps and self.mixed_taps.get(layer),
                     moe_decode_warp=self.moe_decode_warp,
                     routed_f16_enabled=self.routed_f16_enabled,
                     gr_wave_scale=self.gr_wave_scale,
@@ -13170,6 +13186,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                     attention_state=self.attention_states[binding.qsa_state_index],
                     index_state=self.index_states[binding.qsa_state_index],
                     scratch=self.qsa_prefill_scratch,
+                    mixed_tap=self.mixed_taps and self.mixed_taps.get(layer),
                     metadata=self.qsa_prefill_metadata,
                     start_position=start,
                     rows=count,

@@ -41,6 +41,11 @@ class Qwen4ExpServingMTP:
         # The draft pool bounds speculative admissions. Mixed rows return their
         # staging runner after import, but retain a draft until retirement.
         while len(self._all_drafts) < getattr(self, "staging_capacity", self.capacity):
+            if callable(getattr(provider, 'new_draft', None)):
+                draft = provider.new_draft()
+                self._all_drafts.append(draft)
+                self._available_drafts.append(draft)
+                continue
             draft = Qwen4ExpGGUFMTPDraftRunner(
                 provider._resident, target_config=self.generator.runner.config,
                 max_sequence_length=self.generator.runner.max_sequence_length,
@@ -117,6 +122,7 @@ class Qwen4ExpServingMTP:
             # speculative row beside it, so this request decodes plainly.
             row.mtp_budget = 0
             return
+        row.requires_mixed_taps = getattr(provider, 'uses_mixed_taps', False)
         row.mtp_budget = min(int(candidate_budget), provider.candidate_budget)
         # Keep the registered ceiling intact for mixed batching and accounting.
         if (row.mtp_budget == 3 and getattr(self.generator, 'mtp_adaptive_depth', False)
@@ -154,7 +160,8 @@ class Qwen4ExpServingMTP:
         depth = row.mtp_next_depth or row.mtp_budget
         return SpeculativeCapability(
             capability_key="qwen4exp:request-owned-mtp:c1",
-            target_key="qwen4_exp_gguf", provider_key="qwen4_exp_mtp",
+            target_key="qwen4_exp_gguf", provider_key=getattr(
+                self.generator._speculative_provider, 'provider_name', 'qwen4_exp_mtp'),
             method_key="verify_chain", policy_fingerprint="qwen4exp:bounded-mtp:v1",
             execution_profile=str(getattr(self.generator, "execution_profile", None) or "unprofiled"),
             kv_backend_key="bf16", attachment=ProviderAttachment.TARGET_ATTACHED,
@@ -208,6 +215,8 @@ class Qwen4ExpServingMTP:
                 raise RuntimeError("Flash-Next scheduler has no free draft owner")
             row.draft = self._available_drafts.pop()
             row.draft.reset()
+            if hasattr(row.draft, 'taps'):
+                row.runner.mixed_taps = row.draft.taps
             begin = getattr(self.generator._speculative_provider, "begin_draft_vocabulary", None)
             if callable(begin):
                 begin(row.draft)
@@ -365,6 +374,8 @@ class Qwen4ExpServingMTP:
             row.mtp_steps.close()
             row.mtp_steps = None
         draft, row.draft = row.draft, None
+        if row.runner is not None and hasattr(draft, 'taps'):
+            row.runner.mixed_taps = None
         if draft is not None and draft not in self._available_drafts:
             self._available_drafts.append(draft)
 

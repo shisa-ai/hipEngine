@@ -1,4 +1,4 @@
-"""Qwen4 raw Q6_K vocabulary projection from an external Loom program.
+"""Qwen4 raw Q6_K vocabulary projection from bundled or external Loom source.
 
 The gfx11 kernel uses a 16-row BF16 activation tile even for one live row.
 Callers must provide that storage; a normal unpadded linear input is unsafe.
@@ -11,7 +11,8 @@ from pathlib import Path
 import re
 
 from hipengine.core.hip import HipRuntime, get_hip_runtime
-from hipengine.core.loom import LoomKernel, compile_loom
+from hipengine.core.loom import LoomKernel, compile_loom, find_loom_compiler
+from hipengine.kernels.registry import KernelKey, register, resolve
 from hipengine.core.memory import copy_host_to_device, free, malloc
 
 
@@ -52,9 +53,10 @@ def _source(package: Path) -> str:
 class LoomQ6Head:
     """Prepared head. Its modules and epoch table must outlive captured graphs."""
 
-    def __init__(self, package: Path, *, arch: str, runtime: HipRuntime | None = None):
+    def __init__(self, package: Path | None = None, *, arch: str, runtime: HipRuntime | None = None):
         rt = runtime or get_hip_runtime()
-        source = _source(package)
+        source = (_source(package) if package is not None else
+                  Path(__file__).with_name('loom_src').joinpath('head_q6_k.loom').read_text())
         with ExitStack() as stack:
             self._kernels = []
             for root, width in (('head_q6_k_m1', 0), ('head_q6_k_wmma_m16', 16)):
@@ -86,3 +88,15 @@ class LoomQ6Head:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+_DRAFT_VARIANT = 'loom_padded_bf16_m16'
+register(KernelKey('hip_gfx1100', 'draft_head', 'gguf_q6_k', _DRAFT_VARIANT), LoomQ6Head)
+
+
+def draft_head_factory(backend, quant, vocab_size):
+    """The linked grid covers exactly this vocabulary, without a column mask."""
+    if vocab_size != 248320 or not find_loom_compiler():
+        return None
+    return resolve(backend=backend, layer='draft_head', quant=quant,
+                   variant=_DRAFT_VARIANT, missing='none')

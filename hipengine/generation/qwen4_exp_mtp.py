@@ -391,13 +391,16 @@ class Qwen4ExpMTPTextProvider:
                 if int(target_runner.position) != int(draft_runner.position):
                     raise RuntimeError("Qwen4Exp target/draft cursors diverged before K0")
                 catchup_started = time.perf_counter()
-                draft_runner.forward(
-                    root_token, root_hidden, capture_logits=False,
-                    capture_hidden_seed=False, capture_token_id=False, run_head=False,
-                )
+                if not getattr(self, 'uses_mixed_taps', False):
+                    draft_runner.forward(
+                        root_token, root_hidden, capture_logits=False,
+                        capture_hidden_seed=False, capture_token_id=False, run_head=False,
+                    )
                 record_phase("draft_k0_catchup", catchup_started)
                 target_started = time.perf_counter()
                 verified = target_runner.step(root_token, capture_hidden_seed=True, **capture_kwargs)
+                if getattr(self, 'uses_mixed_taps', False):
+                    draft_runner.trim(int(target_runner.position))
                 record_phase("target_k0", target_started)
                 if verified.hidden_seed is None:
                     raise RuntimeError("Qwen4Exp target did not expose K0 hidden row")
@@ -488,7 +491,7 @@ class Qwen4ExpMTPTextProvider:
                     ),
                 )
                 target_runner.commit_target_block_rows(acceptance.consumed_rows)
-                if acceptance.consumed_rows == rows.rows:
+                if acceptance.consumed_rows == rows.rows and not getattr(self, 'uses_mixed_taps', False):
                     # Every draft matched and the bonus row was committed: the
                     # draft has consumed root .. c(n-1), so it also takes cn,
                     # with the target's hidden row that produced it.
@@ -590,7 +593,7 @@ class Qwen4ExpMTPTextProvider:
                 draft_runner.draft_vocabulary_diagnostics()
                 if callable(getattr(draft_runner, "draft_vocabulary_diagnostics", None)) else {}
             ),
-            "target_hidden_handoff": "host",
+            "target_hidden_handoff": "device_hc_mixed" if getattr(self, 'uses_mixed_taps', False) else "host",
             "phase_census": {
                 "cycles": len(cycles),
                 "target_verify_rows": phase_calls.get("target_verify", 0),

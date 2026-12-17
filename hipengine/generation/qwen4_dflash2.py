@@ -1,0 +1,172 @@
+"""Qwen4 DFlash2 proposals with target-owned acceptance and request-local taps."""
+from contextlib import ExitStack
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from hipengine.core.hip import HipMemcpyKind
+from hipengine.kernels.backends import hip_target_arch_for_backend
+from hipengine.core.memory import free, malloc
+from hipengine.generation.qwen4_exp_mtp import Qwen4ExpMTPTextProvider
+from hipengine.generation.qwen4_exp_profiles import QWEN4_35B_A3B_QUANT
+from hipengine.kernels.registry import resolve
+from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
+from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
+
+
+class Qwen4DFlash2Draft:
+    """KV is append-only: speculative rows stay in tap scratch until trim."""
+
+    _prefill_workspace = None
+
+    def __init__(self, target, path):
+        from hipengine.speculative.dflash2_native import DFlash2NativeDrafter
+        from hipengine.kernels.hip_gfx1100.quant.loom_q6 import draft_head_factory
+
+        cfg, weights = load_qwen4_dflash2(path, target.config)
+        self.layers = cfg.target_layer_ids
+        self.max_sequence_length = target.max_sequence_length
+        self.capacity = max(8, min(target.prefill_chunk_size, self.max_sequence_length))
+        self.captured = {}
+        self.taps = {layer: partial(self.capture, layer) for layer in self.layers}
+        self.positions = np.arange(self.max_sequence_length + 8, dtype=np.int32)
+        self.tokens = np.full(8, cfg.mask_token_id, dtype=np.int64)
+        rt = self.runtime = target.runtime
+        embedding = target.resident.weight('root.token_embedding')
+        head = target.resident.weight('root.lm_head')
+        self.embedding = embedding.allocation('raw').tensor.ptr
+        self.head = head.allocation('raw').tensor.ptr
+        self.lookup = resolve(backend=target.backend, layer='embedding', quant=embedding.spec.quant_key,
+                              variant='lookup_bf16_out')
+        self.linear = resolve(backend=target.backend, layer='linear', quant=head.spec.quant_key,
+                              variant='rowtile_bf16_f32_out')
+        with ExitStack() as stack:
+            def alloc(size):
+                buf = malloc(size, runtime=rt)
+                stack.callback(free, buf, runtime=rt)
+                return buf
+
+            self.model = stack.enter_context(DFlash2NativeDrafter(
+                cfg, weights, runtime=rt, max_context_len=self.max_sequence_length))
+            self.model._attention_is_causal = cfg.causal
+            self.buffers = {i: alloc(self.capacity * 2048 * 4) for i in self.layers}
+            self.concat = alloc(self.capacity * cfg.target_hidden_concat_size * 2)
+            self.fc = alloc(self.capacity * 2048 * 2)
+            self.ids = alloc(self.tokens.nbytes)
+            self.loom_head = None
+            factory = draft_head_factory(target.backend, head.spec.quant_key, cfg.vocab_size)
+            if factory is not None:
+                self.loom_head = stack.enter_context(factory(
+                    arch=hip_target_arch_for_backend(target.backend), runtime=rt))
+                self.pad = alloc(16 * 2048 * 2)
+                rt.memset(self.pad.ptr, 0, self.pad.nbytes)
+            self.resources = stack.pop_all()
+
+    @property
+    def position(self):
+        return self.model.ctx_len
+
+    def reset(self):
+        self.model.ctx_len = 0
+        self.captured.clear()
+
+    def snapshot(self):
+        return SimpleNamespace(position=self.position)
+
+    def restore(self, snapshot):
+        self.model.ctx_len = snapshot.position
+        self.captured.clear()
+
+    def capture(self, layer, ptr, rows, stream):
+        if not 0 < rows <= self.capacity or layer in self.captured:
+            raise RuntimeError('invalid or repeated DFlash2 mixed capture')
+        self.runtime.memcpy_async(self.buffers[layer].ptr, ptr, rows * 2048 * 4,
+                                  HipMemcpyKind.DEVICE_TO_DEVICE, stream)
+        self.captured[layer] = rows
+
+    def _append(self, rows):
+        from hipengine.kernels.hip_gfx1100.speculative.dspine import dspine_concat_taps
+        from hipengine.kernels.hip_gfx1100.speculative.dflash_drafter import (
+            dflash_dense_bf16_to_bf16_wmma, dflash_rmsnorm_bf16,
+        )
+        m = self.model
+        dst = m.projected_ctx.ptr + self.position * 2048 * 2
+        dspine_concat_taps([self.buffers[i].ptr for i in self.layers], self.concat.ptr,
+                           rows, 2048, runtime=self.runtime)
+        dflash_dense_bf16_to_bf16_wmma(self.concat.ptr, m._w('fc.weight'), self.fc.ptr,
+                                       rows, 2048 * len(self.layers), 2048,
+                                       library=m._lib1, runtime=self.runtime)
+        dflash_rmsnorm_bf16(self.fc.ptr, m._w('hidden_norm.weight'), dst, rows, 2048,
+                             eps=m.eps, library=m._lib1, runtime=self.runtime)
+        m._append_ctx_kv(dst, self.positions[self.position:self.position + rows], rows)
+
+    def trim(self, position):
+        rows = position - self.position
+        counts = {self.captured.get(layer, 0) for layer in self.layers}
+        if len(counts) != 1 or not 0 < rows <= min(counts) or position > self.max_sequence_length:
+            raise RuntimeError('invalid DFlash2 capture for committed prefix')
+        self._append(rows)
+        self.model.ctx_len = position
+        self.captured.clear()
+
+    def prime_prompt_device_chunk(self, tokens, buffer, *, previous_hidden, check_cancelled):
+        check_cancelled()
+        self.trim(self.position + len(tokens))
+        # The MTP adapter expects a non-null seed. This draft uses only mixed taps.
+        return np.empty(0, np.float32)
+
+    def propose_chain(self, *, start_token, target_hidden_seed, draft_n_max, compact_output):
+        m = self.model
+        self.tokens[0] = start_token
+        m._h2d(self.ids, self.tokens)
+        self.lookup(self.ids.ptr, self.embedding, m.block_hidden_a.ptr, 8, 2048, m.vocab_size,
+                    runtime=self.runtime)
+        hidden = m.forward_device(self.positions)
+        if self.loom_head is None:
+            self.linear(hidden, self.head, m.logits.ptr, 7, 2048, m.vocab_size, runtime=self.runtime)
+        else:
+            m._d2d(self.pad.ptr, hidden, 7 * 2048 * 2)
+            self.loom_head.launch(self.pad.ptr, self.head, m.logits.ptr, 7)
+        path, _ = m.select(hidden, None, m.logits.ptr, self.tokens[:1].astype(np.int32))
+        return tuple(SimpleNamespace(token_id=int(token)) for token in path[:draft_n_max])
+
+    def close(self):
+        self.resources.close()
+
+
+class Qwen4DFlash2Provider(Qwen4ExpMTPTextProvider):
+    provider_name = 'qwen4_exp_dflash2'
+    uses_mixed_taps = True
+
+    def __init__(self, *, target_generator, config):
+        if not 1 <= config.candidate_budget <= 4:
+            raise ValueError('DFlash2 candidate budget must be in 1..4')
+        draft = Qwen4DFlash2Draft(target_generator.runner, Path(config.draft_model))
+        super().__init__(target_generator=target_generator, config=config, draft_runner=draft)
+        self._owns_runner = True
+
+    def new_draft(self):
+        return Qwen4DFlash2Draft(self.target_generator.runner, Path(self.config.draft_model))
+
+    def capabilities(self):
+        return dict(super().capabilities(), artifact_fingerprint=None,
+                    max_verifier_rows=self.candidate_budget + 1, transaction_mode='target_state_rows')
+
+    def iter_generate(self, *args, **kwargs):
+        target = kwargs.get('target') or self.target_generator.runner
+        draft = kwargs.get('draft') or self.draft
+        previous = target.mixed_taps
+        target.mixed_taps = draft.taps
+        try:
+            return (yield from super().iter_generate(*args, **kwargs))
+        finally:
+            target.mixed_taps = previous
+
+
+register_speculative_provider(
+    SpeculativeProviderKey(Qwen4DFlash2Provider.provider_name, 'qwen4_exp_gguf',
+                           'hip_gfx1100', QWEN4_35B_A3B_QUANT),
+    Qwen4DFlash2Provider, candidate_budget=3,
+)

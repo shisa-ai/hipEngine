@@ -983,6 +983,7 @@ class _Qwen4ExpServingRow:
     grammar: Any | None = None
     lifetime_request: GenerationRequest | None = None
     mtp_budget: int = 0
+    requires_mixed_taps: bool = False
     mtp_next_depth: int | None = None
     draft: Any | None = None
     mtp_steps: Any | None = None
@@ -1326,6 +1327,7 @@ class Qwen4ExpResidentServingRunner(
                 not row.mtp_budget or (
                     not getattr(row.request, 'speculative_mtp_automatic', False)
                     and getattr(owner.runner, 'supports_mixed_target', False)
+                    and not getattr(row, 'requires_mixed_taps', False)
                     and _shared_mtp_target_enabled()
                 )
             )
@@ -1490,6 +1492,8 @@ class Qwen4ExpResidentServingRunner(
 
     def _return_staging_runner(self, row) -> None:
         runner, row.runner = row.runner, None
+        if getattr(runner, 'mixed_taps', None):
+            runner.mixed_taps = None
         if runner is not None and runner in self._all_runners and runner not in self._available:
             self._available.append(runner)
 
@@ -1534,9 +1538,7 @@ class Qwen4ExpResidentServingRunner(
         if row.mtp_steps is not None:
             row.mtp_steps.close()
             row.mtp_steps = None
-        draft, row.draft = row.draft, None
-        if draft is not None and draft not in self._available_drafts:
-            self._available_drafts.append(draft)
+        self._release_mtp(row)
         step_kwargs = _qwen4_exp_compact_step_kwargs()
         if row.controlled:
             step_kwargs.update(capture_logits=True, token_id_resident=False)

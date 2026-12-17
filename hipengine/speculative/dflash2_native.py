@@ -584,6 +584,10 @@ class DFlash2NativeDrafter:
         draft rows; row zero is the anchor and is not returned.
         """
         self._h2d(self.block_hidden_a, noise_bf16)
+        return self.forward_device(positions, debug_callback=debug_callback)
+
+    def forward_device(self, positions: np.ndarray, *, debug_callback=None) -> int:
+        """Run after the target embedding lookup filled block_hidden_a on device."""
         for layer in range(self.num_layers):
             self._forward_layer(layer, positions, debug_callback=debug_callback)
         norm = self._w("norm.weight")

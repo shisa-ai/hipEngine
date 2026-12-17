@@ -10,6 +10,8 @@ with program/shared/motif/format/ggml/q4_k.loom and the token count helper
 from program/kernel/work.loom inlined; adapted to read 64-bit IDs.
 dflash_linear.loom: linear subset of program/kernel/dflash_wmma_le8.loom
 with the token count helper from program/kernel/work.loom inlined.
+head_q6_k.loom: M1 and M16 subset of program/kernel/head_q6_k.loom with
+work.loom and q8.loom helpers inlined and FP32 logit stores.
 The package README declares MIT. Original attribution retained in the files:
 qwen-pfmoe 821d736, Gufo MIT reference. No separate copyright line was
 provided in the file. Copyright belongs to the respective contributors.

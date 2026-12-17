@@ -1097,6 +1097,8 @@ _GFX1151_ALIAS_EXCLUSIONS = frozenset(
         # The gfx1100 verifier grid is a discrete launch policy. Keep the
         # gfx1151 rowtile owner independent of backend registration order.
         ("linear", "gguf_q6_k", "vocab_verify_pair_dpp_f32_f32_out"),
+        # The padded draft grid belongs to the gfx1100 DFlash2 provider.
+        ("draft_head", "gguf_q6_k", "loom_padded_bf16_m16"),
         # NVFP4 launchers already bind the backend's exact build target.
         ("linear", "gguf_nvfp4", "gemv_f32_f32_out"),
         ("moe_linear", "gguf_nvfp4", "selected_f32_f32_out"),

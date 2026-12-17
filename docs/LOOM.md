@@ -186,8 +186,39 @@ compatible projections keep the quantizer's raw 34-byte blocks instead of
 repacking them into tile-16. The input width must be a multiple of 128 up
 to 16384, and the output width a multiple of eight up to 262144. Unsupported
 Q8 projections keep tile-16. Check the launch census for the kernel name.
-This changes proposal computation only. It does not enable a speculative
-server route, change target verification, or replace the vocabulary head.
+This changes proposal computation only. The target still selects every
+output token, including the replacement for a rejected proposal.
+
+### Serve Qwen4 with DFlash2
+
+Set `MODEL` to the UD-Q4_K_XL target directory and `DRAFT` to the BF16 or
+Q8_0 DFlash2 GGUF file. The sidecar is a separate model, not the NextN MTP
+file. Select it explicitly:
+
+```bash
+hipengine serve --model "$MODEL" --backend hip_gfx1100 --execution-profile production \
+  --max-active-requests 1 --max-context-tokens 4096 --prefix-cache off \
+  --speculative-mtp-serving enabled --speculative-provider qwen4_exp_dflash2 \
+  --draft-model "$DRAFT" --speculative-candidate-budget 3
+```
+
+Send `"speculative_mtp": true` in the request and check
+`hipengine.speculative_mtp.used` in the response. Loading the provider alone
+is not evidence that the request used it. For direct generation, check
+`speculative_provider` and `target_hidden_handoff` in the final diagnostics:
+expect `qwen4_exp_dflash2` and `device_hc_mixed`.
+
+Each draft owns its context and receives the target's mixed features before
+attention at the layers specified by `dflash.target_layers`. Only the
+committed prefix enters the draft KV cache. This requires a request-local
+target runner rather than the shared mixed batch. The draft embeds one
+anchor and seven mask tokens on the GPU. With Loom installed, it pads the
+seven prediction rows to a 16-row input for the bundled Q6_K vocabulary
+kernel. Without the compiler it uses the native HIP projection. Neither
+choice changes the target vocabulary kernel. While mixed taps are active,
+the target verifier uses the exact Q5_K gate/up repair path. The faster
+rounded gate missed the code-task threshold with DFlash2. NextN verification
+keeps its existing policy.
 
 ### Other candidates
 

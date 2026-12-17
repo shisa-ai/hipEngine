@@ -15,7 +15,8 @@ from hipengine.loading.materialize import float_array_to_bf16_bits
 from hipengine.quant.gguf import dequantize_gguf_data
 
 
-def test_loom_q6_head(hip_test_target_arch):
+@pytest.mark.parametrize('bundled', [True, False])
+def test_loom_q6_head(hip_test_target_arch, bundled):
     package = os.environ.get('LOOM_QWEN4_PACKAGE')
     if not package or not find_loom_compiler():
         pytest.skip('requires LOOM_QWEN4_PACKAGE and loom-compile')
@@ -41,7 +42,7 @@ def test_loom_q6_head(hip_test_target_arch):
             copy_host_array_to_device(buf, host, host.nbytes, runtime=rt)
         stream = rt.stream_create()
         stack.callback(rt.stream_destroy, stream)
-        head = stack.enter_context(LoomQ6Head(package, arch=hip_test_target_arch, runtime=rt))
+        head = stack.enter_context(LoomQ6Head(None if bundled else package, arch=hip_test_target_arch, runtime=rt))
         for rows in (1, 2, 3, 4, 7, 15, 16):
             def launch():
                 head.launch(dx.ptr, dw.ptr, dy.ptr, rows, stream=stream)
