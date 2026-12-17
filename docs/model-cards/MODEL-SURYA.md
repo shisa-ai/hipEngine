@@ -1,14 +1,14 @@
 ---
 status: current
-owns: Surya model support: CPU reference and gfx1151 HIP lane, numerical gates, and serving status.
+owns: Surya OCR 2 CPU reference, gfx1100 and gfx1151 generation, numerical checks and serving status.
 ---
 # MODEL-SURYA.md — Surya OCR 2 on hipEngine
 
-Status: **implemented — CPU reference and gfx1151 HIP lane** (2026-09-14). The
-per-model architecture and bring-up plan below is followed by an
-implementation-status section. Torch-free preprocessing, vision tower, text
-decoder, and the public OCR API run end to end; the HIP lane executes the
-vision tower and text decoder on gfx1151.
+The public OCR API runs the vision tower and text decoder on both Radeon
+Pro W7900 (`gfx1100`) and Radeon 8060S (`gfx1151`). Preprocessing does not
+require PyTorch. Both backends use the same GPU generator. See the
+[W7900 validation](../../worklog/entries/20261108T220008.370052Z-lhl-surya-gfx1100-enablement-dea6b5.md)
+for the discrete GPU check. The original results below describe gfx1151.
 
 The [main integration report](SURYA-MAIN-INTEGRATION.md) records the rebase
 decisions and test migration. Benchmark artifacts below retain their original

@@ -2,7 +2,31 @@
 status: current
 owns: GGUF loading, tensor-type coverage, and comparison notes.
 ---
-# GGUF Intake and Native-Quant Plan
+# GGUF model files and native quantization
+
+## Choosing a checkpoint
+
+Start with the [model support table](../MODELS.md#language-models). Pass the
+local file to `hipengine serve --model` or `LLM(model=...)`. Keep numbered
+shards together and select the first shard. A split model needs every target
+shard even when drafting and image input are disabled.
+
+- **Qwen4:** the [second shard](../model-cards/MODEL-QWEN4-35B-A3B.md) holds
+  embeddings. It is not the optional MTP file.
+- **Hy4 Flash:** keep the GGUF on an SSD while the model runs. The
+  [generator](../API.md#hy4-flash-text-inference) reads Engram rows on demand.
+- **Inkling 2 Mini:** the [packed text model](../model-cards/MODEL-INKLING2-MINI.md)
+  uses NVFP4 experts. Its DSpark drafter is separate.
+- **Muse Glimmer and Gemma 4:** pair the target with the appropriate vision
+  projector for images. A projector and a draft model serve different purposes.
+  See [request options](../API.md#checkpoint-specific-options).
+- **Dense Llama:** use the [safetensors loader](../MODELS.md#dense-llama-checkpoints),
+  not a GGUF selected by family name alone.
+
+## Original GGUF intake and native-quant plan
+
+The design notes below describe the early Qwen implementation, not the
+current list of model families.
 
 > Active GGUF prefill performance work is tracked in
 > [`GGUF-PREFILL-OPTIMIZATION.md`](../campaigns/GGUF-PREFILL-OPTIMIZATION.md). In

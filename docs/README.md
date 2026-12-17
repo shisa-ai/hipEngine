@@ -48,7 +48,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | [`KERNELS.md`](KERNELS.md) | current | Kernel source catalog, model/quant and registry mappings, arithmetic variants, and fused fallback map. |
 | [`LESSONS-LEARNED.md`](LESSONS-LEARNED.md) | current | Architecture-independent porting, build, and runtime gotchas, plus historical integration case studies. |
 | [`LOOM.md`](LOOM.md) | current | Compiling Loom kernels for HIP, binding them to the kernel registry, and validating mixed HIP and Loom execution on AMD GPUs. |
-| [`MODELS.md`](MODELS.md) | current | Models, quantizations, and backends hipEngine has implemented and measured. |
+| [`MODELS.md`](MODELS.md) | current | Model families, formats, hardware coverage, optional sidecars and limits for each public interface. |
 | [`MTP-SERVING.md`](MTP-SERVING.md) | current | The what-works-where MTP serving policy matrix across models, backends, sampling modes, concurrency widths, and automatic-versus-explicit admission, plus the per-request force semantics. |
 | [`OPTIMIZATION.md`](OPTIMIZATION.md) | **normative** | The optimization loop for kernel and performance work: measure, Amdahl-rank, change one mechanism, operator gate, end-to-end A/B, keep or delete, log one row. |
 | [`PLAN.md`](PLAN.md) | **normative** | Architecture, plugin boundaries, phase roadmap, LoC budgets, and the invariants that define hipEngine. |
@@ -79,7 +79,7 @@ the [shared consumer map](reference/SHARED-SPECULATIVE-OPTIMIZATION.md#source-ba
 | --- | --- | --- |
 | [`reference/`](reference/) | Current subsystem contracts. Read the one your task touches. | 54 |
 | [`campaigns/`](campaigns/) | History. Read only when working on that campaign; nothing here binds. | 85 |
-| [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 13 |
+| [`model-cards/`](model-cards/) | Per-model support status, quality, and integration notes. | 14 |
 | [`archive/`](archive/) | History: superseded documents and closed proposals. Read only for a specific past decision; nothing here binds. | 26 |
 <!-- END GENERATED: sections -->
 

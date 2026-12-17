@@ -4,9 +4,9 @@ hipEngine is a ROCm-native local inference engine built primarily for AMD
 Radeon GPUs. It pairs a small Python host with custom HIP kernels for torch-free
 model loading, generation, and OpenAI-compatible serving on supported hardware.
 
-**Current release: v0.8.3.** Fixes Gemma 4 serving and GPU resource cleanup,
-corrects Flash-Next Q4 decode selection, and reduces redundant Flash-Next work.
-See the [release notes](CHANGELOG.md#v083---2026-10-23) for scope and limitations.
+**Current release: v0.9.0.** Adds Qwen4, Hy4 Flash, Inkling 2 Mini, Muse Glimmer
+and dense Llama models, plus image input for Gemma 4.
+See the [release notes](CHANGELOG.md#v090---2026-12-18) for scope and limitations.
 
 ## Why use hipEngine?
 
@@ -21,18 +21,21 @@ See the [release notes](CHANGELOG.md#v083---2026-10-23) for scope and limitation
   supports completion, chat, token-level SSE, logprobs, tools, structured-output
   validation, Qwen thinking controls, logprob-biased effort control, and
   request diagnostics. There is also a simple built-in `chat` interface.
-- **Correct output first, then speed.** Some engines trade output accuracy for
-  benchmark numbers. hipEngine does not: every kernel is checked against a CPU
-  reference implementation, and a faster kernel becomes the default only after
-  its output passes those checks.
+- **Correct output first, then speed.** hipEngine checks optimized kernels
+  against reference results and tests model quality when arithmetic changes.
 
 ## Supported models
 
-- **Language models:** Qwen3.5/3.6/3.8 dense and mixture-of-experts models,
-  Qwen3.8 Flash-Next (GGUF `UD-Q4_K_XL`: text/QSA, opt-in MTP, ≤1K image/video,
-  32K served context, c4 serving), [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md),
+- **Language models:** [Qwen4-35B-A3B](docs/model-cards/MODEL-QWEN4-35B-A3B.md),
+  Qwen3.5/3.6/3.8 dense and mixture-of-experts models, Qwen3.8 Flash-Next,
+  [Hy4 Flash](docs/API.md#hy4-flash-text-inference) with SSD-backed lookup,
+  [Inkling 2 Mini](docs/model-cards/MODEL-INKLING2-MINI.md), dense Llama
+  safetensors, [Muse Glimmer 30B](docs/API.md#muse-glimmer-prefix-reuse),
+  [Gemma 4 26B-A4B](docs/model-cards/MODEL-GEMMA4.md),
   [Laguna S 2.1](docs/campaigns/LAGUNA.md), and
   [Maple-Preview](docs/campaigns/MAPLE.md).
+- **Image input:** [Gemma 4](docs/reference/GEMMA4-VISION.md) and Muse Glimmer
+  use separate vision files. Flash-Next also accepts short video inputs.
 - **Document understanding:** [Surya OCR 2](docs/model-cards/MODEL-SURYA.md) for full-page
   OCR and [EVIE 4.5B / 8B](docs/model-cards/MODEL-EVIE.md) for visual document retrieval.
 - **Speech:** [VibeVoice ASR](docs/model-cards/MODEL-VIBEVOICE-ASR.md) for transcription
@@ -61,8 +64,8 @@ The [DMS analysis](docs/reference/DMS-ANALYSIS.md) has the quality results;
 measured capacity is in
 [Long context on a 24 GB GPU](#long-context-on-a-24-gb-gpu) below.
 
-CPU model generation is not supported. The CPU backend is used for correctness
-tests.
+Use a GPU for inference. The CPU reference implementations cover selected
+models for correctness testing.
 
 Choose the [ParoQuant W4 checkpoint](https://huggingface.co/shisa-ai/Qwen3.6-35B-A3B-PARO-packed)
 for the optimized Qwen3.6 35B-A3B path, or [GGUF](docs/reference/GGUF.md) for the
@@ -85,6 +88,7 @@ context** is a capacity limit, not a full-length prefill.
 | Qwen3.6-35B-A3B | GGUF `UD-Q4_K_M` | **2924.5** | **95.0** | 122.7 |
 | Qwen3.8-27B Dense | GGUF `Q4_K_M` (BF16 KV) | **898.6** | **30.8** | 39.7 |
 | Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **3805.6** | **75.8** | **120.2** |
+| Inkling 2 Mini (8K) | GGUF `UD-Q4_K_M` | — | 50.52 | — |
 | Laguna S 2.1 | GGUF `UD-Q2_K_XL` | **440.9** | — | — |
 
 ### Strix Halo / Radeon 8060S — 120 GB (`gfx1151`)
@@ -96,6 +100,7 @@ context** is a capacity limit, not a full-length prefill.
 | Qwen3.8-27B Dense | GGUF `Q4_K_M` | **404.5** | **12.15** | **22.4** |
 | Qwen3.8 Flash-Next | GGUF `UD-Q4_K_XL` | **1036.2** | **23.7** | **28.9** |
 | Gemma 4 26B-A4B | GGUF `UD-Q4_K_XL` | **1865.6** | **43.3** | **69.4** |
+| Hy4 Flash (8K) | GGUF `Q4_K_M` | 233.64 | 15.26 | — |
 | Laguna S 2.1 | GGUF `Q4_K_M` | **654.2** | **23.2** | — |
 | Maple-Preview | 2-bit | **754.5** | **153.2** | — |
 
@@ -166,8 +171,9 @@ recomputed. The 16-snapshot setting uses more memory and is opt-in.
 ## Limits
 
 - hipEngine uses one GPU per process; multi-GPU inference is not implemented.
-- Speculative decoding does not support packed INT8 or compact-DMS KV. See
-  [Server API](docs/API.md) for admission and fallback behavior.
+- Speculative decoding depends on the model and cache format. Compact DMS
+  supports one request at a time. Check [MTP serving](docs/MTP-SERVING.md)
+  before enabling it for a batch.
 - Concurrent long-context requests on a 24 GB card are untested; keep the
   context limit conservative there.
 
@@ -309,7 +315,7 @@ profile, loading fails instead of falling back.
 | --- | --- |
 | [Server API](docs/API.md) | OpenAI-compatible endpoints, clients, authentication, and limits |
 | [Model support](docs/MODELS.md) | Exact model families, formats, checkpoints, and hardware |
-| [GGUF models](docs/reference/GGUF.md) | Supported Qwen formats and model-specific behavior |
+| [GGUF models](docs/reference/GGUF.md) | Model files, quantization and optional sidecars |
 | [Laguna S 2.1](docs/campaigns/LAGUNA.md) | Hardware, memory, context, and serving limits |
 | [Maple-Preview](docs/campaigns/MAPLE.md) | AMD and NVIDIA support, memory use, and current limits |
 | [Environment settings](docs/ENVS.md) | Runtime settings and overrides |

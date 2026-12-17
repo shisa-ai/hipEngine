@@ -1,0 +1,51 @@
+---
+status: current
+owns: Inkling 2 Mini checkpoint selection, packed GGUF text generation, draft verification and measured coverage.
+---
+# Inkling 2 Mini
+
+For text generation on Radeon Pro W7900 or Radeon 8060S, use the mainline
+`UD-Q4_K_M` GGUF. Both backends use the production profile by default. The
+packed generator keeps the experts on the GPU and can stream ordinary tokens.
+It does not accept image input. The original-checkpoint implementation has
+separate CPU reference and vision code; its inputs are not interchangeable
+with the packed GGUF.
+
+## Generate text
+
+```python
+from hipengine import LLM, SamplingParams
+
+llm = LLM(model="/models/inkling2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf")
+try:
+    outputs = llm.generate("Write a short greeting.",
+                           SamplingParams(temperature=0, max_tokens=64))
+    print(outputs[0])
+finally:
+    llm.close()
+```
+
+For serving, pass the same local file to `hipengine serve --model`. Start
+with a short request before increasing the context or the number of clients.
+The [long-context report](../campaigns/INKLING2-LONG-CONTEXT.md) separates
+first-text latency from decode throughput. Its W7900 HTTP comparison used
+one request, no drafting and no prefix reuse. It does not measure batch speed.
+
+## Optional DSpark verification
+
+The GGUF provider is `dspark`. Supply its matching draft GGUF separately
+with `draft_model` and select `speculative_provider="dspark"`. Use a
+non-streaming speculative request. The target verifies candidates serially;
+verified tokens cannot be streamed incrementally. A candidate budget above
+the sidecar's block limit raises an error. Omit the drafter for ordinary
+streaming or to establish an autoregressive baseline.
+
+## Coverage
+
+- [W7900 decode](../../benchmarks/results/2026-12-14-w7900-inkling2-long-decode.json):
+  local and HTTP measurements, commands and output checks.
+- [Radeon 8060S](../../worklog/entries/20261217T033229.529942Z-lhl-inkling2-consolidation-f1a806.md):
+  paired production runs at prompt lengths from 47 through 32,768 tokens,
+  including additional English and Japanese prompts.
+- [W7900 follow-up](../../worklog/entries/20261217T171941.986219Z-lhl-inkling2-mini-d402c1.md):
+  the short request reproduced all 128 token IDs after integration.

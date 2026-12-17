@@ -767,7 +767,7 @@ def test_timesfm_decode_constructor_uploads_owning_named_arrays(monkeypatch):
         head_dim=4,
     )
 
-    decoder = mod.TimesFMGPUDecoder(loaded, rocblas=object(), precision="fp16")
+    decoder = mod.TimesFMGPUDecoder(loaded, rocblas=object(), precision="fp16", backend="hip_gfx1151")
 
     assert len(uploads) == 1 + len(mod._GEMM_WEIGHT_NAMES)
     timescale_buffer, timescale, timescale_nbytes, timescale_runtime = uploads[0]
@@ -812,7 +812,7 @@ def test_timesfm3_decode_constructor_uploads_owning_named_arrays(monkeypatch):
     monkeypatch.setattr(mod, "copy_host_array_to_device", upload, raising=False)
     loaded = _fake_timesfm_loaded(names, head_dim=4)
 
-    decoder = mod.TimesFM3GPUDecoder(loaded, rocblas=object(), precision="fp16")
+    decoder = mod.TimesFM3GPUDecoder(loaded, rocblas=object(), precision="fp16", backend="hip_gfx1151")
 
     assert len(uploads) == 1 + 4
     timescale_buffer, timescale, timescale_nbytes, timescale_runtime = uploads[0]

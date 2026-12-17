@@ -228,15 +228,15 @@ def test_grouped_row4_exact(x_rows, topk, experts, k, n, sorted_rows, threads, q
             got = download(output)
             np.testing.assert_array_equal(got, expected)
         if resident_reuse is not None:
+            sentinel = np.full_like(got, 0x7FC1)
             for _ in range(2):
-                copy_host_to_device(output, host_array_ptr(np.full_like(got, 0x7FC1)), runtime=runtime)
+                copy_host_to_device(output, host_array_ptr(sentinel), runtime=runtime)
                 resident_reuse(
                     dx.ptr, dp.ptr, None if sorted_rows else dm.ptr, dw.ptr, output.ptr,
                     x_rows, rows, experts, k, n, library=library, runtime=runtime,
                 )
                 np.testing.assert_array_equal(download(output), expected)
         if resident_reuse is not None and n % 4 == 0:
-            sentinel = np.full_like(got, 0x7FC1)
             tiles = ("col4", "col4_dpp")
             if quant == "q6_k" and n % 8 == 0:
                 tiles += ("col8_dpp", "col8_dpp_coalesced")

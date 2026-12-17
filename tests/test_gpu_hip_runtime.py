@@ -36,6 +36,8 @@ class FakeHipLibrary:
         self.sets = []
         self.hipMalloc = FakeFunction(self._malloc)
         self.hipFree = FakeFunction(self._free)
+        self.hipHostMalloc = FakeFunction(lambda out, size, flags: self._malloc(out, size))
+        self.hipHostFree = FakeFunction(self._free)
         self.hipHostRegister = FakeFunction(self._host_register)
         self.hipHostUnregister = FakeFunction(self._host_unregister)
         self.hipHostGetDevicePointer = FakeFunction(self._host_get_device_pointer)
@@ -187,6 +189,16 @@ def test_get_runtime_configures_process_environment_before_loading_library(monke
 
     assert get_hip_runtime() is fake_runtime
     assert events == ["configure", "load"]
+
+
+def test_pinned_host_allocation_and_release() -> None:
+    lib = FakeHipLibrary()
+    runtime = HipRuntime(lib)  # type: ignore[arg-type]
+    runtime._configure()
+    ptr = runtime.host_malloc(64)
+    assert ptr == 0x1000
+    runtime.host_free(ptr)
+    assert lib.freed == [ptr]
 
 
 def test_fake_runtime_malloc_free_memcpy_stream_and_graph_helpers() -> None:
