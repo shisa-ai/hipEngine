@@ -5,6 +5,7 @@ from hipengine.models.vibevoice_asr import VIBEVOICE_ASR, VibeVoiceASRModel
 from hipengine.models.vibevoice_tts import VIBEVOICE_TTS, VibeVoiceTTSModel
 from hipengine.models.gemma4 import GEMMA4_GGUF, Gemma4GGUFModel
 from hipengine.models.hy4 import HY4_GGUF, Hy4GGUFModel
+from hipengine.models.inkling2_mini import INKLING2_MINI
 from hipengine.models.kv_capabilities import (
     KVCapabilityDeclaration,
     KVCapabilityEvidence,

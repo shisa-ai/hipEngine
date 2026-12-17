@@ -131,7 +131,20 @@ provider caches, position cursors and sampling state can also participate.
 checkpoint journal ownership. Model adapters supply legal checkpoint/restore
 operations; they must not use dense append truncation for a state that needs a
 real recurrent-state restore. Packed routes can retain their own transaction
-owner instead of acquiring a second undo journal.
+owner instead of acquiring a second undo journal. Inkling uses `provisional_prefix`
+to pass the first rejected position to that owner. Cancellation rejects the
+whole window, even if the verifier already selected a prefix.
+
+For [Inkling GGUF](campaigns/SHARED-EXECUTION-ARCHITECTURE.md), each committed
+session owns its decode graph and history. `decode_rows` replays independent
+sessions in sequence before sharing a supported vocabulary projection. A
+scratch allocation change invalidates graphs that captured the old addresses.
+Explicit DSpark requests use serial target verification. The draft consumes
+borrowed graph features synchronously, stores committed context in per-session
+rings and keeps proposal rows in scratch. The host supplies token embeddings
+and reviews ambiguous vocabulary scores. The experimental packed verifier
+uses the family undo journal; advancing a device cursor alone cannot restore
+convolution history.
 
 ## What is shared, and what is not
 

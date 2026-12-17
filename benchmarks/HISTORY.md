@@ -766,6 +766,23 @@ GDN cluster8 passed the 18-prompt, 4,096-token numerical check, but its override
 sent ragged two-request prefill through the slower exact fallback.
 [Qualification results](results/2026-11-25-gfx1151-qwen38-ud-q3-gdn-qualification.json).
 
+Removing the strict pin on the layer-0 Q3_K projection raised 4,096-token
+prefill from **443.06 to 463.61 input tok/s (+4.64% versus the faster
+control)** and 1,290-token budget-three prefill from **365.60 to 378.90 tok/s
+(+3.64%)**. Whole-request rates rose 3.63% and 2.35%. All 18 outputs at
+4,096 tokens matched; budget-three outputs changed at one near-tie at 1,290
+tokens and three at short length. The route passes the 512-token
+teacher-forced gate (mean KL 1.88e-4, 1169/1170 top-1).
+[Gate and bracket](results/2026-11-25-gfx1151-qwen38-ud-q3-unpin.json).
+
+Running the clustered gated delta-net recurrence on prefill chunks of at
+least 256 tokens raised 4,096-token prefill from **461.93 to 473.77 input
+tok/s (+2.51% versus the faster control)** and 1,290-token budget-three
+prefill from **377.54 to 385.76 tok/s (+2.16%)**. Whole-request rates rose
+1.94% and 1.51%. Short prompts keep the previous route and identical
+output; one 4,096-token output changed at a near tie.
+[Gate and bracket](results/2026-11-28-gfx1151-qwen38-ud-gdn-cluster8.json).
+
 ## Qwen3.8 Q5 verifier tiles — Radeon 8060S
 
 Qwen3.8-27B `UD-Q4_K_M`, physical host **gfx1151 / Radeon 8060S**, production

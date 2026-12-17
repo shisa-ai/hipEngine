@@ -163,6 +163,61 @@ def test_gold_rows_without_gold_text_are_refused(tmp_path) -> None:
         gate.load_gold(path)
 
 
+def test_inkling_gate_uses_public_tokenizer_and_single_user_template():
+    from hipengine.generation.inkling2_gguf import Inkling2GGUFGenerator
+    from scripts.inkling2_gguf_task_check import _PREFIX, _SUFFIX
+
+    generator = Inkling2GGUFGenerator.__new__(Inkling2GGUFGenerator)
+    generator.tokenize = lambda text: tuple(map(ord, text))
+    user = {'role': 'user', 'content': 'hi'}
+    item = gate.GoldItem('test', 'chat', (user,), 'yes')
+    items, spans = gate.encode_items(generator, [item], [])
+    assert items[0]['prompt_ids'] == list(map(ord, _PREFIX + 'hi' + _SUFFIX))
+    assert items[0]['gold_ids'] == list(map(ord, 'yes')) and not spans
+    with pytest.raises(gate.GateError, match='single user'):
+        gate.encode_items(generator, [gate.GoldItem('multi', 'chat', (user, user), 'yes')], [])
+
+
+@pytest.mark.parametrize('count', [1, 3, 4, 5, 7])
+def test_inkling_gate_chunks_prompt_and_closes_each_session(count):
+    from hipengine.generation.inkling2_gguf import Inkling2GGUFGenerator
+
+    calls = []
+
+    class Session:
+        def __init__(self, capacity):
+            calls.append(('open', capacity))
+
+        def prefill_block(self, ids, *, logits):
+            calls.append(('block', list(ids), logits))
+            return _logits_for(ids[-1] + 1) if logits else None
+
+        def step(self, token, *, logits=True):
+            calls.append(('step', token, logits))
+            if token == 15:
+                raise RuntimeError('step failed')
+            return _logits_for(token + 1)
+
+        def close(self):
+            calls.append(('close',))
+
+    generator = Inkling2GGUFGenerator.__new__(Inkling2GGUFGenerator)
+    generator.model = SimpleNamespace(session=Session)
+    generator.prefill_block_width = 3
+    generator.max_sequence_length = count + 3
+    item = dict(id='row', prompt_ids=list(range(count)), gold_ids=[count, 10, 11])
+    result = gate.run_arm(generator, [item], label='test')['row']
+    assert result.argmax == [count, count + 1, 11]
+    assert calls[0] == ('open', count + 2)
+    assert calls[-3:] == [('step', count, True), ('step', 10, True), ('close',)]
+    assert [c[-1] for c in calls[1:-3]] == [False] * ((count - 1) // 3) + [True]
+    with pytest.raises(RuntimeError, match='step failed'):
+        gate.run_arm(generator, [dict(item, gold_ids=[15, 1])], label='test')
+    assert calls[-1] == ('close',)
+    with pytest.raises(gate.GateError, match='context'):
+        gate.run_arm(generator, [dict(item, gold_ids=[1] * 4)], label='test')
+
+
 def test_a_generator_without_a_forcing_runner_is_refused_by_name() -> None:
     with pytest.raises(gate.GateError, match="reset, prefill, step"):
         gate.forcing_runner(SimpleNamespace(runner=None))

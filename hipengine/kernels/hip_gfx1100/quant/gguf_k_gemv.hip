@@ -425,7 +425,7 @@ __global__ void gguf_q8_0_exact_prefill_tiled_out_kernel(
   }
 }
 
-template <typename scalar_t, typename out_t, int qtype>
+template <typename scalar_t, typename out_t, int qtype, bool selected = false>
 __launch_bounds__(256, 2)
 __global__ void gguf_k_prefill_out_kernel(
     const scalar_t* __restrict__ x,
@@ -433,7 +433,10 @@ __global__ void gguf_k_prefill_out_kernel(
     out_t* __restrict__ out,
     int rows,
     int in_features,
-    int out_features) {
+    int out_features,
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ scales,
+    int experts) {
   const int out_col = blockIdx.x;
   const int row = blockIdx.y;
   if (out_col >= out_features || row >= rows) return;
@@ -446,12 +449,60 @@ __global__ void gguf_k_prefill_out_kernel(
   } else {
     row_bytes = (in_features / QK_K) * Q6_K_BLOCK_BYTES;
   }
-  const uint8_t* __restrict__ weight_row =
-      qweight + static_cast<int64_t>(out_col) * row_bytes;
-  const scalar_t* __restrict__ x_row =
-      x + static_cast<int64_t>(row) * in_features;
+  const int64_t output_index = static_cast<int64_t>(row) * out_features + out_col;
+  int64_t weight_index = out_col;
+  if constexpr (selected) {
+    const int expert = ids[row];
+    if (expert < 0 || expert >= experts) {
+      if (threadIdx.x == 0) store_output<out_t>(out, output_index, 0.0f);
+      return;
+    }
+    weight_index += static_cast<int64_t>(expert) * out_features;
+  }
+  const uint8_t* __restrict__ weight_row = qweight + weight_index * row_bytes;
+  const scalar_t* __restrict__ x_row = x + static_cast<int64_t>(row) * in_features;
 
   float acc = 0.0f;
+#if defined(__gfx1151__)
+  if constexpr (selected && (qtype == 5 || qtype == 8)) {
+    if (blockDim.x == 128) {
+      if constexpr (qtype == 5) {
+        // One wave decodes the whole Q5_K block. Keep four independent
+        // partials to reproduce the 128-thread reduction in wave order.
+        if (threadIdx.x >= 32) return;
+        const int lane = threadIdx.x;
+        float partial[4] = {};
+        #pragma unroll 3
+        for (int b = 0; b < in_features / QK_K; ++b) {
+          const auto* block = weight_row + static_cast<int64_t>(b) * Q5_K_BLOCK_BYTES;
+          const float d = fp16_bytes_to_float(block);
+          const float dm = fp16_bytes_to_float(block + 2);
+          #pragma unroll
+          for (int group = 0; group < 8; ++group) {
+            const float w = d * q4_k_scale(block + 4, group) * q5_k_quant(block, group, lane)
+                          - dm * q4_k_min(block + 4, group);
+            partial[group & 3] += scalar_to_float<scalar_t>(x_row[b * QK_K + lane + 32 * group]) * w;
+          }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          for (int shift = 16; shift; shift >>= 1) partial[i] += __shfl_down(partial[i], shift);
+          acc += partial[i];
+        }
+        if (lane == 0) store_output<out_t>(out, output_index, scales ? acc * scales[row] : acc);
+        return;
+      } else {
+        #pragma unroll 4
+        for (int k = threadIdx.x; k < in_features; k += 128) {
+          acc += scalar_to_float<scalar_t>(x_row[k]) * q8_0_weight(weight_row, k);
+        }
+      }
+      const float sum = reduce_block_sum(acc);
+      if (threadIdx.x == 0) store_output<out_t>(out, output_index, scales ? sum * scales[row] : sum);
+      return;
+    }
+  }
+#endif
   for (int k = threadIdx.x; k < in_features; k += blockDim.x) {
     const float xv = scalar_to_float<scalar_t>(x_row[k]);
     float wv;
@@ -466,7 +517,73 @@ __global__ void gguf_k_prefill_out_kernel(
   }
   const float total = reduce_block_sum(acc);
   if (threadIdx.x == 0) {
-    store_output<out_t>(out, static_cast<int64_t>(row) * out_features + out_col, total);
+    if constexpr (selected) {
+      store_output<out_t>(out, output_index, scales ? total * scales[row] : total);
+    } else {
+      store_output<out_t>(out, output_index, total);
+    }
+  }
+}
+
+// Each route shares the decoded weight but keeps the selected parent's K
+// order and the same wave sums, added in ascending wave order.
+template <int qtype, int output_tile = 1, bool shared_input = false>
+__launch_bounds__(128, 2)
+__global__ void gguf_k_selected_tile4_f32_kernel(
+    const float* x, const uint8_t* weights, float* out, const int32_t* tiles,
+    const float* scales, int rows, int experts, int inputs, int outputs, int routes_per_input) {
+  constexpr int tile_width = 4;
+  constexpr int waves = 4;
+  const int out_col = blockIdx.x * output_tile;
+  const int tid = threadIdx.x;
+  const int32_t* tile = tiles + blockIdx.y * (tile_width + 1);
+  const int expert = tile[0], first = tile[1];
+  if (expert < 0 || expert >= experts || first < 0 || first >= rows) return;
+  const int64_t row_bytes = qtype == 8 ? int64_t(inputs / Q8_0_BLOCK) * Q8_0_BLOCK_BYTES
+                                       : int64_t(inputs / QK_K) * Q5_K_BLOCK_BYTES;
+  const uint8_t* w = weights + (int64_t(expert) * outputs + out_col) * row_bytes;
+  const float* xrows[tile_width];
+  int routes[tile_width];
+  float acc[output_tile][tile_width] = {};
+  #pragma unroll
+  for (int r = 0; r < tile_width; ++r) {
+    routes[r] = tile[r + 1];
+    const int row = routes[r] >= 0 && routes[r] < rows ? routes[r] : first;
+    xrows[r] = x + int64_t(shared_input ? row / routes_per_input : row) * inputs;
+  }
+  for (int k = tid; k < inputs; k += blockDim.x) {
+    float wv[output_tile];
+    #pragma unroll
+    for (int c = 0; c < output_tile; ++c) {
+      const uint8_t* wc = w + c * row_bytes;
+      wv[c] = qtype == 8 ? q8_0_weight(wc, k) : q5_k_weight(wc, k);
+    }
+    #pragma unroll
+    for (int r = 0; r < tile_width; ++r) {
+      const float xv = xrows[r][k];
+      #pragma unroll
+      for (int c = 0; c < output_tile; ++c) acc[c][r] += xv * wv[c];
+    }
+  }
+  __shared__ float wave_sums[output_tile][tile_width][waves];
+  #pragma unroll
+  for (int c = 0; c < output_tile; ++c) {
+    #pragma unroll
+    for (int r = 0; r < tile_width; ++r) {
+      for (int offset = 16; offset > 0; offset >>= 1) acc[c][r] += __shfl_down(acc[c][r], offset);
+      if ((tid & 31) == 0) wave_sums[c][r][tid >> 5] = acc[c][r];
+    }
+  }
+  __syncthreads();
+  if (tid < tile_width && routes[tid] >= 0 && routes[tid] < rows) {
+    const int row = routes[tid];
+    #pragma unroll
+    for (int c = 0; c < output_tile; ++c) {
+      float total = 0.0f;
+      #pragma unroll
+      for (int wave = 0; wave < waves; ++wave) total += wave_sums[c][tid][wave];
+      out[int64_t(row) * outputs + out_col + c] = scales ? total * scales[row] : total;
+    }
   }
 }
 
@@ -2394,17 +2511,16 @@ __global__ void gguf_k_selected_silu_prefill_out_kernel(
   }
 }
 
-template <typename scalar_t, typename out_t, int qtype>
-__launch_bounds__(256, 2)
-__global__ void gguf_k_pack8_prefill_out_kernel(
+template <typename scalar_t, typename out_t, int qtype, bool convolve = false, bool grouped = false>
+__device__ __forceinline__ void pack8_project(
     const scalar_t* __restrict__ x,
     const uint8_t* __restrict__ qweight,
     out_t* __restrict__ out,
     int rows,
     int in_features,
     int out_features,
-    int out_packed) {
-  const int out_pack = blockIdx.x;
+    int out_packed, int out_pack, float* history = nullptr, const float* taps = nullptr,
+    int width = 0, float scale = 0) {
   const int row = blockIdx.y;
   const int tid = threadIdx.x;
   if (out_pack >= out_packed || row >= rows) return;
@@ -2423,7 +2539,20 @@ __global__ void gguf_k_pack8_prefill_out_kernel(
 
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
   float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
-  for (int k = tid; k < in_features; k += blockDim.x) {
+  if constexpr (grouped) {
+    #pragma unroll 2
+    for (int k = tid; k < in_features; k += 128) {
+      const float xv = x_row[k];
+      acc0 += xv * q8_0_weight(w0, k);
+      acc1 += xv * q8_0_weight(w1, k);
+      acc2 += xv * q8_0_weight(w2, k);
+      acc3 += xv * q8_0_weight(w3, k);
+      acc4 += xv * q8_0_weight(w4, k);
+      acc5 += xv * q8_0_weight(w5, k);
+      acc6 += xv * q8_0_weight(w6, k);
+      acc7 += xv * q8_0_weight(w7, k);
+    }
+  } else for (int k = tid; k < in_features; k += blockDim.x) {
     const float xv = scalar_to_float<scalar_t>(x_row[k]);
     if constexpr (qtype == 8) {
       acc0 += xv * q8_0_weight(w0, k);
@@ -2457,7 +2586,43 @@ __global__ void gguf_k_pack8_prefill_out_kernel(
 
   GGUF_K_PACK8_REDUCE(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7,
                       r0, r1, r2, r3, r4, r5, r6, r7);
-  if (tid == 0) {
+  if constexpr (convolve) {
+    // One lane per channel sums the four wave partials in the original order.
+    if (tid >= 8) return;
+    float raw = 0;
+    for (int g = 0; g < 4; ++g) raw += xchg[g * 8 + tid];
+    const int ch = out_col + tid;
+#if defined(__gfx1151__)
+    if (width == 4) {
+      // Load all prior samples before shifting history. Keep the tap order.
+      const size_t k = size_t(ch) * 4;
+      const float h0 = history[k], h1 = history[k + 1], h2 = history[k + 2];
+      const float t0 = taps[k], t1 = taps[k + 1], t2 = taps[k + 2], t3 = taps[k + 3];
+      history[k] = raw;
+      history[k + 1] = h0;
+      history[k + 2] = h1;
+      history[k + 3] = h2;
+      float sum = 0;
+      sum += raw * t0;
+      sum += h0 * t1;
+      sum += h1 * t2;
+      sum += h2 * t3;
+      out[ch] = (raw + sum) * scale;
+      return;
+    }
+#endif
+    float carry = raw, sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      if (j >= width) break;
+      const size_t k = size_t(ch) * width + j;
+      const float previous = history[k];
+      history[k] = carry;
+      sum += carry * taps[k];
+      carry = previous;
+    }
+    out[ch] = (raw + sum) * scale;
+  } else if (tid == 0) {
     const int64_t out_base = static_cast<int64_t>(row) * out_features + out_col;
     store_output<out_t>(out, out_base + 0, r0);
     store_output<out_t>(out, out_base + 1, r1);
@@ -2468,6 +2633,59 @@ __global__ void gguf_k_pack8_prefill_out_kernel(
     store_output<out_t>(out, out_base + 6, r6);
     store_output<out_t>(out, out_base + 7, r7);
   }
+}
+
+__global__ __launch_bounds__(128) void gguf_q8_0_pack8_conv(
+    const float* x, const uint8_t* w, float* y, float* history, const float* taps,
+    int n, int m, int width, float scale) {
+  pack8_project<float, float, 8, true>(x, w, y, 1, n, m, m / 8, blockIdx.x, history, taps, width, scale);
+}
+
+template <typename scalar_t, typename out_t, int qtype>
+__launch_bounds__(256, 2)
+__global__ void gguf_k_pack8_prefill_out_kernel(
+    const scalar_t* x, const uint8_t* qweight, out_t* out,
+    int rows, int in_features, int out_features, int out_packed) {
+  pack8_project<scalar_t, out_t, qtype>(x, qweight, out, rows, in_features, out_features, out_packed, blockIdx.x);
+}
+
+struct Pack8Projection {
+  const float* x;
+  const uint8_t* w;
+  float* y;
+  int packs;
+};
+
+__launch_bounds__(128)
+__global__ void gguf_q8_0_group4_pack8_kernel(
+    Pack8Projection a, Pack8Projection b, Pack8Projection c, Pack8Projection d, int width) {
+  int i = blockIdx.x;
+  if (i >= a.packs) {
+    i -= a.packs;
+    a = b;
+    if (i >= b.packs) {
+      i -= b.packs;
+      a = c;
+      if (i >= c.packs) {
+        i -= c.packs;
+        a = d;
+      }
+    }
+  }
+  pack8_project<float, float, 8>(a.x, a.w, a.y, 1, width, 8 * a.packs, a.packs, i);
+}
+
+__global__ void gguf_q8_0_group5_pack8_kernel(
+    Pack8Projection a, Pack8Projection b, Pack8Projection c, Pack8Projection d, Pack8Projection e, int width) {
+  int i = blockIdx.x;
+  if (i >= a.packs) { i -= a.packs; a = b;
+    if (i >= a.packs) { i -= a.packs; a = c;
+      if (i >= a.packs) { i -= a.packs; a = d;
+        if (i >= a.packs) { i -= a.packs; a = e; }
+      }
+    }
+  }
+  pack8_project<float, float, 8, false, true>(a.x, a.w, a.y, 1, width, 8 * a.packs, a.packs, i);
 }
 
 // gguf_k_pack8_prefill_out_kernel for ROWS rows at once: one block owns eight
@@ -5748,7 +5966,7 @@ int launch_gguf_k_selected_pack8_q8_1_dp4a_gemv_out(
 }
 
 
-template <typename scalar_t, typename out_t, int qtype>
+template <typename scalar_t, typename out_t, int qtype, bool selected = false>
 int launch_gguf_k_gemv_out(
     const scalar_t* x,
     const uint8_t* qweight,
@@ -5757,23 +5975,24 @@ int launch_gguf_k_gemv_out(
     int64_t in_features,
     int64_t out_features,
     int64_t threads,
-    hipStream_t stream) {
+    hipStream_t stream, const int32_t* ids = nullptr, const float* scales = nullptr, int experts = 0) {
   const bool valid_shape = (qtype == 8) ? ((in_features % Q8_0_BLOCK) == 0)
                                        : ((in_features % QK_K) == 0);
   if (x == nullptr || qweight == nullptr || out == nullptr || rows <= 0 ||
       in_features <= 0 || out_features <= 0 || !valid_shape ||
+      (selected && (!ids || experts <= 0 || rows > 65535)) ||
       (threads != 64 && threads != 128 && threads != 256)) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   const dim3 block(static_cast<unsigned int>(threads));
   const dim3 grid(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows));
-  gguf_k_prefill_out_kernel<scalar_t, out_t, qtype><<<grid, block, 0, stream>>>(
+  gguf_k_prefill_out_kernel<scalar_t, out_t, qtype, selected><<<grid, block, 0, stream>>>(
       x,
       qweight,
       out,
       static_cast<int>(rows),
       static_cast<int>(in_features),
-      static_cast<int>(out_features));
+      static_cast<int>(out_features), ids, scales, experts);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -6392,6 +6611,41 @@ extern "C" int hipengine_gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out(
   return hipGetLastError();
 }
 
+extern "C" int hipengine_gguf_q8_0_pack8_conv_f32_f32_out(
+    const float* x, const uint8_t* w, float* y, float* history, const float* taps,
+    int n, int m, int width, float scale, hipStream_t stream) {
+  if (!x || !w || !y || !history || !taps || n <= 0 || n % 32 || m <= 0 || m % 8 || width <= 0 || width > 16)
+    return hipErrorInvalidValue;
+  gguf_q8_0_pack8_conv<<<m / 8, 128, 0, stream>>>(x, w, y, history, taps, n, m, width, scale);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q8_0_group5_pack8_f32_f32_out(
+    const float* x0, const uint8_t* w0, float* y0, int m0,
+    const float* x1, const uint8_t* w1, float* y1, int m1,
+    const float* x2, const uint8_t* w2, float* y2, int m2,
+    const float* x3, const uint8_t* w3, float* y3, int m3,
+    const float* x4, const uint8_t* w4, float* y4, int m4, int width, hipStream_t stream) {
+  const int blocks = m0 / 8 + m1 / 8 + m2 / 8 + m3 / 8 + m4 / 8;
+  gguf_q8_0_group5_pack8_kernel<<<blocks, 128, 0, stream>>>(
+      Pack8Projection{x0, w0, y0, m0 / 8}, Pack8Projection{x1, w1, y1, m1 / 8},
+      Pack8Projection{x2, w2, y2, m2 / 8}, Pack8Projection{x3, w3, y3, m3 / 8},
+      Pack8Projection{x4, w4, y4, m4 / 8}, width);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_group4_pack8_f32_f32_out(
+    const float* x0, const uint8_t* w0, float* y0, int m0,
+    const float* x1, const uint8_t* w1, float* y1, int m1,
+    const float* x2, const uint8_t* w2, float* y2, int m2,
+    const float* x3, const uint8_t* w3, float* y3, int m3, int width, hipStream_t stream) {
+  const int blocks = m0 / 8 + m1 / 8 + m2 / 8 + m3 / 8;
+  gguf_q8_0_group4_pack8_kernel<<<blocks, 128, 0, stream>>>(
+      Pack8Projection{x0, w0, y0, m0 / 8}, Pack8Projection{x1, w1, y1, m1 / 8},
+      Pack8Projection{x2, w2, y2, m2 / 8}, Pack8Projection{x3, w3, y3, m3 / 8}, width);
+  return static_cast<int>(hipGetLastError());
+}
+
 extern "C" int hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32(
     const void* x,
     const void* qweight,
@@ -6423,6 +6677,48 @@ extern "C" int hipengine_gguf_q8_0_iu8_wmma_prefill_f32_f32_t(
       static_cast<float*>(out),
       rows, in_features, out_features, stream);
 }
+
+template <int qtype, bool shared_input = false>
+static int launch_selected_tile4(const float* x, const uint8_t* weights, float* out, const int32_t* tiles,
+                                 const float* scales, int tile_count, int rows, int experts, int inputs,
+                                 int outputs, int routes_per_input, hipStream_t stream) {
+  constexpr int block_size = qtype == 8 ? Q8_0_BLOCK : QK_K;
+  if (!x || !weights || !out || !tiles || tile_count <= 0 || tile_count > 65535 || rows <= 0 ||
+      experts <= 0 || inputs <= 0 || inputs % block_size || outputs <= 0 ||
+      routes_per_input <= 0 || rows % routes_per_input) return hipErrorInvalidValue;
+  if (outputs >= 2048 && outputs % 2 == 0) {
+    gguf_k_selected_tile4_f32_kernel<qtype, 2, shared_input><<<dim3(outputs / 2, tile_count), 128, 0, stream>>>(
+        x, weights, out, tiles, scales, rows, experts, inputs, outputs, routes_per_input);
+    return hipGetLastError();
+  }
+  gguf_k_selected_tile4_f32_kernel<qtype, 1, shared_input><<<dim3(outputs, tile_count), 128, 0, stream>>>(
+      x, weights, out, tiles, scales, rows, experts, inputs, outputs, routes_per_input);
+  return hipGetLastError();
+}
+
+#define HIPENGINE_GGUF_K_SELECTED_RAW_F32(NAME, QTYPE) \
+extern "C" int hipengine_##NAME##_selected_raw_f32_f32_out( \
+    const float* x, const uint8_t* weights, float* out, const int32_t* ids, const float* scales, \
+    int64_t rows, int experts, int64_t inputs, int64_t outputs, int64_t threads, hipStream_t stream) { \
+  return launch_gguf_k_gemv_out<float, float, QTYPE, true>( \
+      x, weights, out, rows, inputs, outputs, threads, stream, ids, scales, experts); \
+} \
+extern "C" int hipengine_##NAME##_selected_tile4_raw_f32_f32_out( \
+    const float* x, const uint8_t* weights, float* out, const int32_t* tiles, const float* scales, \
+    int tile_count, int rows, int experts, int inputs, int outputs, hipStream_t stream) { \
+  return launch_selected_tile4<QTYPE>(x, weights, out, tiles, scales, tile_count, rows, experts, inputs, \
+                                       outputs, 1, stream); \
+} \
+extern "C" int hipengine_##NAME##_selected_tile4_shared_input_raw_f32_f32_out( \
+    const float* x, const uint8_t* weights, float* out, const int32_t* tiles, const float* scales, \
+    int tile_count, int rows, int experts, int inputs, int outputs, int routes_per_input, hipStream_t stream) { \
+  return launch_selected_tile4<QTYPE, true>(x, weights, out, tiles, scales, tile_count, rows, experts, inputs, \
+                                             outputs, routes_per_input, stream); \
+}
+
+HIPENGINE_GGUF_K_SELECTED_RAW_F32(gguf_q8_0, 8)
+HIPENGINE_GGUF_K_SELECTED_RAW_F32(gguf_q5_k, 5)
+#undef HIPENGINE_GGUF_K_SELECTED_RAW_F32
 
 #define HIPENGINE_GGUF_K_EXPORTS(NAME, QTYPE) \
 extern "C" int hipengine_##NAME##_gemv_f32_f32_out( \

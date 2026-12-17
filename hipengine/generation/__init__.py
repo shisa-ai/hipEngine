@@ -146,6 +146,9 @@ def register_builtin_generators() -> None:
     if not _BUILTINS_REGISTERED:
         from hipengine.generation import gemma4_gguf as _gemma4_gguf  # noqa: F401
         from hipengine.generation import hy4_gguf as _hy4_gguf  # noqa: F401
+        from hipengine.generation import inkling2_gguf as _inkling2_gguf  # noqa: F401
+        from hipengine.generation import inkling2_mini as _inkling2_mini  # noqa: F401
+        from hipengine.generation import inkling2_mini_gfx1100 as _inkling2_mini_gfx1100  # noqa: F401
         from hipengine.generation import laguna_gguf as _laguna_gguf  # noqa: F401
         from hipengine.generation import llama_dense as _llama_dense  # noqa: F401
         from hipengine.generation import maple as _maple  # noqa: F401
@@ -167,6 +170,8 @@ def register_builtin_generators() -> None:
     # collection order.
     from hipengine.generation.gemma4_profiles import register_gemma4_gguf_profiles
     from hipengine.generation.hy4_gguf import register_hy4_profiles
+    from hipengine.generation.inkling2_gguf import register_inkling2_gguf_profiles
+    from hipengine.generation.inkling2_mini_gfx1100 import register_inkling2_gfx1100_profiles
     from hipengine.generation.llama_dense_profiles import register_llama_dense_profiles
     from hipengine.generation.qwen35_dense_gfx1100_profiles import (
         register_qwen36_dense_gguf_gfx1100_profiles,
@@ -186,6 +191,8 @@ def register_builtin_generators() -> None:
 
     register_gemma4_gguf_profiles()
     register_hy4_profiles()
+    register_inkling2_gfx1100_profiles()
+    register_inkling2_gguf_profiles()
     register_llama_dense_profiles()
     register_qwen36_dense_gguf_gfx1100_profiles()
     register_qwen36_moe_gguf_gfx1100_profiles()

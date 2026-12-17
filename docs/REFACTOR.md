@@ -1785,4 +1785,194 @@ scripts/server_f1_concurrency_bench.py --engine hipengine --model
 strict --hipengine-route-expectation native --hipengine-kv-storage bf16
 --concurrencies 1,4 --live-concurrency 4 --measured-runs 20 --json <out>`.
 
+### R0531 — HIPENGINE_INKLING2_DEVICE_ROUTES opt-in
 
+Owner: `hipengine/loading/inkling2_gguf_device.py`.
+
+Scope: device-side Inkling 2 GGUF route selection (`laguna_sigmoid_correction_topk_f32` plus the
+`inkling2_route_ids_i32` gather in `hipengine/kernels/hip_gfx1100/moe/inkling2_route_tiles.hip`)
+and the `HIPENGINE_INKLING2_DEVICE_ROUTES` environment opt-in. The host top-k path stays the
+default because the device selection changes decode arithmetic: over 240 consecutive expert calls
+on 2026-11-24 the selected experts matched and the mix weights differed by up to 3.8e-06, and a
+128-token greedy chain matched the host-route chain for 67 tokens before diverging. Scalar decode
+speed is unchanged (18.08 vs 18.05 tok/s, W7900, UD-Q4_K_M artifact). Per-layer NVFP4 capability
+gate falls back to the host path automatically.
+
+Measured 2026-11-25 in [paired runs](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-decode-pairs.json)
+(W7900, fast, UD-Q4_K_M, 47 prompt tokens, 128 outputs, five pairs in each order): 19.50 against
+17.80 tok/s for the default path, 1.098 and 1.096 in the two orders, with 48 fewer
+synchronizations per token. The 128 output IDs differ from the default's on that prompt. The
+known-answer check gives the default's IDs on all 12 cases.
+
+Done when: the flag shows a measured decode win on the W7900 (or is wired into the block-resident
+traversal where the logits download is the binding constraint) and is either promoted to default
+with an evidence row, or removed and this entry closed. Validation: fast-profile greedy A/B
+(`LLM(..., execution_profile="fast")`) plus the per-layer device-vs-host route comparison used on
+2026-11-24 (0 selection mismatches, mix delta <= 4e-06 over 240 calls). Do not remove the flag
+while any caller still selects it explicitly.
+
+Clearing command: `HIPENGINE_INKLING2_DEVICE_ROUTES=1 .venv/bin/python
+scripts/inkling2_gguf_task_check.py <model> --backend hip_gfx1100 --reverse` on the W7900 (the 12
+known-answer cases through `LLM.generate_detailed`, `fast` against `strict`), then the
+[Execution Profiles §6](archive/EXECUTION-PROFILES-2026-12.md#6-production-numerical-gate) gate against the strict
+teacher. A pass on both architectures promotes the default to `1` and the flag becomes the
+rollback lever.
+
+Gate 2026-11-25 (W7900, 672 teacher-forced rows): with the Q8-dot expert chain the device-route
+path failed section 2.11 on the code category (median KL 1.36e-3, p90 4.19e-2).
+`project_experts_device_routes` now runs the selected F32 kernels for gate/up and down with the
+per-route scales. The same gate then measures median KL 1.1e-13, p90 1.3e-10, no row over the
+damage line and top-1 of 100%, and passes every other gate. The chain costs 3.5 ms per decode
+step (30.2 against 26.7 ms after 47 prompt tokens). The W7900 row passes; the gfx1151 row has not
+been run. Gate command: `PYTHONPATH=. .venv/bin/python scripts/inkling2_profile_gate.py <model>
+--backend hip_gfx1100 --candidate fast_resident --json <out>.json`. Rows on the W7900 at
+`d79ccd5e6`: [resident decode passed](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-fast-resident.json), [decode graph passed](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-fast-graph.json), [`fast` itself
+failed the code category](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-fast.json), and the [Q8-dot chain's row that was
+rejected](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-fast-resident-q8-dot-rejected.json).
+
+Default 2026-11-26: the `production` plan turns the flag on for `inkling2_gguf` on gfx1100 and
+gfx1151 ([decision](archive/EXECUTION-PROFILES-2026-12.md#216-inkling-2-mini-gguf-production-plan-2026-11-26)). The
+condition above is met: the [Strix Halo row](../benchmarks/results/2026-11-25-strixhalo-inkling2-mini-gguf-profile-gate-wave-attention-fast-resident.json)
+at `832d43611` passes every gate with the device routes on (687 rows, median KL 1.4e-13, p90 4.1e-4,
+top-1 99.71%), as the W7900 rows do. `0` is the rollback lever and stays how the gate measures the
+arm without route flags. Remove the flag together with that arm, which depends on it.
+
+### R0532 — HIPENGINE_INKLING2_RESIDENT_DECODE opt-in
+
+Owner: `hipengine/runtime/inkling2_gguf.py`.
+
+Scope: `_resident_block` in that file (previously uncalled) and the `width == 1` branch that
+`Inkling2TextSession._forward` in `hipengine/runtime/inkling2_mini_reference.py` uses to reach it.
+Since 2026-11-25 committed prompt blocks of more than one row reach the same traversal without
+the flag ([entry](../worklog/entries/20261125T003544.771590Z-lhl-inkling2-mini-23a730.md)); the
+flag covers only the single-token route.
+The branch routes single-token greedy decode through the whole-token device-resident traversal
+(attention controllers, projections, expert FFN, residual updates inside one arena; the host sees
+only the final hidden row and the residual-stack blocks). Opt-in via
+`HIPENGINE_INKLING2_RESIDENT_DECODE=1`; default off. Falls back to the eager path whenever capture,
+undo/staging state, multi-row steps, or a missing device-route/resident capability are in play.
+Non-NVFP4 expert banks (Q4_K/Q8_0/Q5_K) bounce their normalized rows through the host and reuse the
+ordinary routed path; the device-route fast path covers NVFP4 banks.
+
+Measured 2026-11-25 (W7900, UD-Q4_K_M artifact, fast profile, device routes on, 128 outputs,
+three repetitions after one warmup): 36.6 tok/s after 47 prompt tokens against 17.9 for the
+default path; 29.4 against 17.3 after 1,717. Three things held it at 10.3 tok/s on November 24.
+Single-row projections went through rocBLAS GEMM, which answers them with a 64x64-tile Tensile
+kernel at 143 µs against 12 µs for GEMV; one-row blocks now take the GEMV entry. Attention ran
+the block kernel at one row, 919 µs per visit at 1,717 keys; the `decode_table_sigmoid` route
+takes 160 µs and is bit-exact with it. And every request after the first in a process read
+residual queries that the previous request's prompt blocks had overwritten; the known-answer
+check scored 2 of 12. The queries live in the projection's residency; the check scores 9 of 12
+with the default path's IDs, and teacher-forced KL against strict is 1.39e-3 mean against
+1.98e-3 for the default `fast` path over 640 rows. The step is now 27.6 ms of kernels in about
+2,460 launches at 1,717 keys, 33.7 ms of wall under the graph.
+
+Paired rows later on 2026-11-25 with the selected F32 experts, 128 outputs, five pairs in each
+order after 47 prompt tokens and three after the longer prompts
+([47](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-decode-pairs-f32-experts-47.json), [575](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-decode-pairs-f32-experts-575.json), [2,057](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-decode-pairs-f32-experts-2057.json) tokens): 32.38 against 17.83 tok/s after 47 prompt
+tokens (1.818 and 1.814 in the two orders), 29.22 against 17.68 after 575 (1.650 and 1.657) and
+26.52 against 17.24 after 2,057 (1.540 and 1.538), with the default path's 128 output IDs at every
+depth. The [gate row](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-fast-resident.json) passes at `d79ccd5e6`: median KL 1.1e-13 against strict, p90
+1.3e-10, no row over the damage line, 744 calls matching their controls, three bit-stable repeats,
+25 of 25 requests bit-identical in a reversed-order replay. With the block traversal in `fast` the
+[row at `5d2bb6e03`](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-block-prefill-fast-resident.json) judges 744 rows, 72 of them prefill block ends:
+median KL 1.3e-13, p90 1.2e-5, top-1 99.87%. First token on the same tree is 1.23 to 1.28 times
+the [baseline's](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-block-prefill-bench.json).
+On 256-row `fast` blocks the [row at `cbe01e818`](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-256-row-blocks-fast-resident.json) passes on 687 rows,
+15 of them prefill block ends: median KL 1.0e-13, p90 3.5e-12, top-1 100%. The
+[bench](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-256-row-blocks-bench-fast.json) on that tree brings the first token 1.26 times sooner than the 64-row
+row after 575 and 2,057 prompt tokens.
+
+Done when: the step is faster than the default path in paired runs at each of the campaign's 47,
+575 and 2,057 prompt-token cells, with the production numerical gate passed; then the default
+becomes `1` and the flag is the rollback lever. Both conditions hold on the W7900. The default does
+not change yet: the same gate has no gfx1151 row, and a `production` plan has to say what
+two-to-four-row decode runs, where the `fast` generator still selects the Q8-dot chain that failed
+the envelope. If the step cannot beat the default at depth, remove the path, R0533 with it, and close
+this entry. Validation: `tests/test_unit_inkling2_resident_decode.py` and the known-answer check
+below; its twelve sequential requests are the regression guard for request-order state.
+
+Clearing command: `HIPENGINE_INKLING2_DEVICE_ROUTES=1 HIPENGINE_INKLING2_RESIDENT_DECODE=1
+.venv/bin/python scripts/inkling2_decode_bench.py <model> --backend hip_gfx1100 --execution-profile
+fast --prompt-tokens 47 575 2057 --output-tokens 128` against the same command with the variable
+unset, plus `HIPENGINE_INKLING2_DEVICE_ROUTES=1 HIPENGINE_INKLING2_RESIDENT_DECODE=1
+.venv/bin/python scripts/inkling2_gguf_task_check.py <model> --backend hip_gfx1100 --reverse`
+(the 12 known-answer cases through `LLM.generate_detailed`) and the production numerical gate,
+`PYTHONPATH=. .venv/bin/python scripts/inkling2_profile_gate.py <model> --backend hip_gfx1100
+--candidate fast_resident --json <out>.json`.
+Default 2026-11-26: `production` turns the flag on where the plan is registered. Through the
+public route on the W7900 at `cd3b3d69c` ([bench](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-production-default-bench.json), [strict](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-strict-bench.json)) the omitted profile decodes at 37.8, 33.1 and
+29.6 tok/s after 47, 575 and 2,057 prompt tokens, where `strict` gives 14.7, 12.8 and 11.2, and its
+first token comes at 0.201, 1.170 and 4.000 s against 0.798, 9.856 and 37.509 s. The 128 output
+tokens equal strict's after 47 and 575 prompt tokens and differ after 2,057. What two-to-four-row
+decode runs: the lockstep path through the selected F32 tiles, the strict selections; four
+concurrent requests reach 22.1 tok/s in aggregate against 35.1 for one
+([server row](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-serve-production.json)). A graph recorded against a session is
+released when the session closes ([entry](../worklog/entries/20261125T152718.024327Z-lhl-inkling2-mini-3116a0.md)).
+The flag stays as the rollback lever and for the gate's arms.
+
+### R0533 — HIPENGINE_INKLING2_DECODE_GRAPH opt-in
+
+Owner: `hipengine/runtime/inkling2_gguf.py`.
+
+Scope: opt-in whole-token HIP graph capture of the resident decode traversal. `_graph_step`,
+`_capture_graph`, `_record_graph` and `_replay_graph` in `hipengine/runtime/inkling2_gguf.py`,
+the capture-header mode of `step_block_resident` in `hipengine/runtime/inkling2_device_attention.py`,
+and the capture-time upload pinning in `hipengine/loading/inkling2_activation_transfer.py`. The
+first decode
+step in a session runs eager and then records the graph; later steps replay it. A device-side
+tick kernel bumps a counter and rewrites every visit's (live, position) header inside the graph,
+so no per-step host upload remains. Baked position-dependent constants are made safe by retiring
+the graph at the log-scaling floor and by recording each visit with the whole bias extent its lag
+table covers; capture-time uploads are baked in from dedicated pinned buffers; a host download
+inside capture aborts capture and the step runs eager. Decode only, one session at a time, single batch.
+
+Status 2026-11-25 (W7900, UD-Q4_K_M artifact, fast profile, device routes on): replay matches
+resident eager bit for bit. Five fresh 48-token greedy runs each after a different-length warm
+request, at 67 and at 1,717 prompt tokens, gave zero logit difference at every one of 47 steps
+and the same IDs. Recording starts at the first decode step.
+
+Decision from [paired runs](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-decode-pairs.json)
+at 47 prompt tokens and 128 outputs, five pairs in each order, taken before the decode attention
+kernel: the graph decoded at 33.21 tok/s against 17.80 for the default path (1.868 and 1.867),
+one capture of 27.6 ms per request and 126 replays in 127 steps. A `HIP graph` node
+costs 3.2 µs here, so fewer nodes are worth as much as the replay itself. `HIPENGINE_SUBMISSION_TRANSPORT=aql` and `pm4`
+refuse the graph today: it holds about 321 memcpy nodes per step and the in-tree inspector takes
+kernel nodes only; the step then runs resident eager with the same output.
+
+Paired rows later on 2026-11-25 with the selected F32 experts (the three files named in R0532):
+32.78 against 32.38 tok/s for resident eager after 47 prompt tokens (1.839 and 1.837 against the
+default path), 29.36 against 29.22 after 575 (1.659 and 1.665) and 26.66 against 26.52 after 2,057
+(1.545 and 1.545). One capture of 29 to 30 ms per request, 0.992 replays per token and 22 HIP calls
+per token against 1,152 to 1,308 for resident eager. The [gate row](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-fast-graph.json) passes and its 672
+candidate rows equal the resident row's bit for bit across two processes. The [row at
+`5d2bb6e03`](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-block-prefill-fast-graph.json) with the block traversal passes on 744 rows with the
+resident row's numbers. The [row at `cbe01e818`](../benchmarks/results/2026-11-25-w7900-inkling2-mini-gguf-profile-gate-256-row-blocks-fast-graph.json) on 256-row `fast` blocks
+passes with the resident row's bytes. It stays at `0` for the reason `HIPENGINE_INKLING2_RESIDENT_DECODE` does.
+
+Done when: R0532 is done, the Inkling adapter of the production numerical gate admits the path,
+and the step wins at every campaign depth. Then recording becomes unconditional for resident
+decode, the flag is removed, and this entry closes. If R0532's path is removed, remove this with
+it.
+
+Gate 2026-11-25 (W7900): with the selected F32 experts on the device-route path the graph passes
+every gate and is the resident path bit for bit over 672 rows run in separate processes. The
+gfx1151 row has not been run.
+
+Clearing command: `PYTHONPATH=. .venv/bin/python scripts/inkling2_decode_pairs.py run <model>
+--backend hip_gfx1100 --execution-profile fast --quant UD-Q4_K_M --arms default resident graph
+--pairs 5 --reps 3`, `PYTHONPATH=. .venv/bin/python scripts/inkling2_profile_gate.py <model>
+--backend hip_gfx1100 --candidate fast_graph --json <out>.json`, plus
+`HIPENGINE_INKLING2_DEVICE_ROUTES=1 HIPENGINE_INKLING2_RESIDENT_DECODE=1
+HIPENGINE_INKLING2_DECODE_GRAPH=1 .venv/bin/python scripts/inkling2_gguf_task_check.py <model>
+--backend hip_gfx1100 --reverse` on the W7900 (the 12 known-answer cases through
+`LLM.generate_detailed`).
+
+Default 2026-11-26: `production` records for resident decode on gfx1100 and gfx1151; the flag is the
+rollback lever and the gate's arm. The [Strix Halo row](../benchmarks/results/2026-11-25-strixhalo-inkling2-mini-gguf-profile-gate-wave-attention-fast-graph.json)
+at `832d43611` passes every gate and repeats the resident row's numbers, so the graph replays the
+eager visit bit for bit there too. On that host the graph is worth 1.41 to 1.46 times: 21.8 against
+14.9 tok/s after 47 prompt tokens, 18.5 against 13.1 after 575, 17.3 against 11.9 after 2,057
+([bench](../benchmarks/results/2026-11-25-strixhalo-inkling2-mini-gguf-wave-attention-bench-fast-graph.json)). The model still holds one
+recorded graph: a session switch re-records it, and the lockstep path that serves several streams
+at once does not use it. Remove the flag when no profile selects an eager resident decode.

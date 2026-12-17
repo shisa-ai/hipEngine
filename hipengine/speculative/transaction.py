@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Callable, Mapping, Sequence, TypeVar
@@ -20,6 +22,38 @@ from hipengine.speculative.interfaces import AcceptResult
 
 
 _Snapshot = TypeVar("_Snapshot")
+
+
+@contextmanager
+def provisional_prefix(
+    start: int, width: int, finish: Callable[[int], None],
+) -> Iterator[Callable[[int], None]]:
+    """Give a packed verifier a prefix decision, not a second undo journal.
+
+    The owner receives the absolute first rejected position once on exit.
+    No decision or an interrupted verification discards the entire window.
+    """
+    if start < 0 or width < 0:
+        raise ValueError('provisional prefix start and width must be non-negative')
+    retained = 0
+    closed = False
+
+    def keep(count: int) -> None:
+        nonlocal retained
+        if closed:
+            raise RuntimeError('provisional prefix is closed')
+        if type(count) is not int or not 0 <= count <= width:
+            raise ValueError('invalid accepted prefix length')
+        retained = count
+
+    try:
+        yield keep
+    except BaseException:
+        retained = 0
+        raise
+    finally:
+        closed = True
+        finish(start + retained)
 
 
 class SpeculativeStateJournal:

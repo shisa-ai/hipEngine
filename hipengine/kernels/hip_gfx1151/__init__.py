@@ -1094,6 +1094,15 @@ _SOURCE_BACKEND = "hip_gfx1100"
 # independent gfx1151 parity gate; the proposal graph remains unadmitted here.
 _GFX1151_ALIAS_EXCLUSIONS = frozenset(
     {
+        # NVFP4 launchers already bind the backend's exact build target.
+        ("linear", "gguf_nvfp4", "gemv_f32_f32_out"),
+        ("moe_linear", "gguf_nvfp4", "selected_f32_f32_out"),
+        ("moe_linear", "gguf_nvfp4", "selected_register_fp4_f32_f32_out"),
+        ("moe_linear", "gguf_nvfp4", "selected_shared_f32_f32_out"),
+        ("moe_linear", "gguf_nvfp4", "selected_shared_register_fp4_f32_f32_out"),
+        ("moe_linear", "gguf_nvfp4", "selected_shared_situ_f32_f32_out"),
+        ("moe_linear", "gguf_nvfp4", "selected_q8_dot_f32_f32_out"),
+        ("moe_linear", "gguf_nvfp4", "selected_tile4_f32_f32_out"),
         # The dense-H5120 narrow Q4T16 col4 rowtile and the dense-H5120
         # down+residual rowtile were admitted on 2026-09-12: independent gfx1151
         # shape crossovers (rows 2-4, bit-exact) and complete-model gates now
@@ -2062,7 +2071,15 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q8_0_gemv_coltile8_rowbatch8_wave_scale_pipelined_dpp_group4_f32_f32_out,
         gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
         gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out,
+        gguf_q8_0_group5_pack8_f32_f32_out,
     )
+    from hipengine.kernels.hip_gfx1100.moe.inkling2_route_tiles import launch_decode_routes
+    routes = KernelKey(_capability('BACKEND'), 'inkling2_router', 'f32', 'top8_128')
+    if replace or not is_registered(routes):
+        register(routes, launch_decode_routes, replace=replace)
+    group5 = KernelKey(_capability("BACKEND"), "linear", "gguf_q8_0", "group5_pack8_f32_f32_out")
+    if replace or not is_registered(group5):
+        register(group5, gguf_q8_0_group5_pack8_f32_f32_out, replace=replace)
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
         Q4_GATE_DECODE_NATIVE_VARIANT,
         gguf_q4_k_selected_dual_silu_logical128_k2048_t32_gemv_bf16_bf16_out,

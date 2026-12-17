@@ -3,10 +3,40 @@ from types import SimpleNamespace
 
 import pytest
 
-from hipengine.speculative.transaction import SpeculativeStateJournal, SpecCycleTransaction, SpecCycleStage
+from hipengine.speculative.transaction import SpeculativeStateJournal, SpecCycleTransaction, SpecCycleStage, provisional_prefix
 from hipengine.speculative.frontier import SpecTransactionMode
 from hipengine.kvcache import ResourceClaimSet, ClaimLifetime
 from hipengine.generation.qwen35_paro_mtp2 import Qwen35ParoMTP2Adapter, _ParoMTP2RequestState
+
+
+@pytest.mark.parametrize('count', [None, 0, 2, 5])
+def test_prefix_finishes_once_at_the_first_rejected_position(count):
+    events = []
+    with provisional_prefix(17, 5, events.append) as keep:
+        if count is not None:
+            keep(count)
+        assert not events
+    assert events == [17 + (count or 0)]
+    with pytest.raises(RuntimeError, match='closed'):
+        keep(1)
+
+
+@pytest.mark.parametrize('count', [-1, 6, 1.5, True])
+def test_invalid_prefix_discards_the_entire_window(count):
+    events = []
+    with pytest.raises(ValueError, match='prefix'):
+        with provisional_prefix(17, 5, events.append) as keep:
+            keep(count)
+    assert events == [17]
+
+
+def test_cancelled_prefix_discards_a_prior_decision():
+    events = []
+    with pytest.raises(GeneratorExit):
+        with provisional_prefix(17, 5, events.append) as keep:
+            keep(3)
+            raise GeneratorExit
+    assert events == [17]
 
 
 def test_journal_restores_only_completed_captures_in_reverse_order():

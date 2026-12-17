@@ -25,7 +25,16 @@ out of the K loop. Runtime profile selection is owned by the model plan, not
 by registering one of these callable leaves. The ``padded`` measurement
 siblings compute zero-padded row fragments inside the WMMA K loop, but keep
 all load/store bounds and the same valid-row accumulation. Full tiles use the
-original tail-free owner; no runtime selector or profile chooses the siblings.
+tail-free owner except on gfx1100, where the bounded owner measured faster at
+every shape and is always launched; no runtime selector or profile chooses the
+siblings.
+
+The ``dense_wide64x128_residual_f32_f32_out`` variant stages a high and an
+unscaled residual F16 part of every operand. The high-by-high product
+accumulates on its own and the two products with a residual on another, added
+once at the end: against the dequantized reference its error is 7e-6 to 1e-5 of
+the RMS where the single-product tile's is 2.9e-4, at 1.2 to 2.2 times its time.
+Inkling GGUF ``production`` selects it for the Q8_0 projections of prompt blocks.
 """
 
 from __future__ import annotations
@@ -333,6 +342,20 @@ _VARIANTS = {
     "dense_wide64x128_f32_f32_out": "hipengine_gguf_q8_0_dense_wide64x128_f32_f32_out",
     "dense_wide256_f16in_f32_f32_out": (
         "hipengine_gguf_q8_0_dense_wide256_f16in_f32_f32_out"
+    ),
+    "dense_wide64x128_residual_f32_f32_out": (
+        "hipengine_gguf_q8_0_dense_wide64x128_residual_f32_f32_out"
+    ),
+    # The residual form with one of its two residual products: the weight
+    # residual by the activation high. 2.1e-4 of the RMS against 2.9e-4 for the
+    # single product and 7.1e-6 for both, at 0.68 of the three-product time.
+    "dense_wide64x128_residual_w_f32_f32_out": (
+        "hipengine_gguf_q8_0_dense_wide64x128_residual_w_f32_f32_out"
+    ),
+    # The other single-product form: the weight high by the activation
+    # residual. Diagnostic only; no profile selects it.
+    "dense_wide64x128_residual_x_f32_f32_out": (
+        "hipengine_gguf_q8_0_dense_wide64x128_residual_x_f32_f32_out"
     ),
     "dense_wide256_bf16in_f32_f32_out": (
         "hipengine_gguf_q8_0_dense_wide256_bf16in_f32_f32_out"

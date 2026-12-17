@@ -6,9 +6,15 @@ import ctypes
 from pathlib import Path
 
 from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip_build
-from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
+from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime, capture_stream
 from hipengine.kernels import launch_census
 from hipengine.kernels.registry import KernelKey, register
+
+
+def _ambient(stream):
+    """Resolve a launch stream: 0/None means the ambient (capture) stream, else the caller's."""
+    return capture_stream() if not stream else stream
+
 
 _SOURCE = Path(__file__).with_name("gguf_k_gemv.hip")
 
@@ -76,6 +82,7 @@ def build_gguf_k_gemv(
     cache_root: str | Path | None = None,
     compiler_version: str | None = None,
     profile: ProfileName = "decode",
+    target_arch: str | None = None,
     dry_run: bool = False,
     load: bool = True,
     require_cached: bool = False,
@@ -84,6 +91,7 @@ def build_gguf_k_gemv(
         sources=[_SOURCE],
         family="gguf_k_gemv",
         profile=profile,
+        target_arch=target_arch,
         cache_root=cache_root,
         compiler_version=compiler_version,
         output_name=_OUTPUT_NAME,
@@ -98,6 +106,43 @@ def _make_wrapper(quant: str, symbol: str):
         _launch(quant, symbol, *args, **kwargs)
 
     return wrapper
+
+
+def _make_selected_raw_f32(quant):
+    def launch(x, weight, output, ids, scales, rows, experts, in_features, out_features, *,
+               threads=128, stream=0, library=None, runtime=None):
+        _validate(quant, rows, in_features, out_features, threads)
+        if not ids or not 1 <= rows <= 65535 or not 1 <= experts <= 2**31 - 1:
+            raise ValueError("invalid GGUF K selected route geometry")
+        library = library or build_gguf_k_gemv(load=True)
+        runtime = runtime or get_hip_runtime()
+        symbol = f"hipengine_{quant}_selected_raw_f32_f32_out"
+        fn = _cached_fn(library, symbol, [_VOID] * 5 + [_I64, ctypes.c_int, _I64, _I64, _I64, _VOID])
+        launch_census.record_launch(quant, symbol, rows, in_features, out_features)
+        _check_launch(runtime, fn(x, weight, output, ids, scales, rows, experts,
+                                  in_features, out_features, threads, _ambient(stream)))
+    return launch
+
+
+def _make_selected_tile4_raw_f32(quant, *, shared_input=False):
+    layout = "shared_input_" if shared_input else ""
+    symbol = f"hipengine_{quant}_selected_tile4_{layout}raw_f32_f32_out"
+
+    def launch(x, weight, output, records, scales, tiles, rows, experts, in_features, out_features, *,
+               routes_per_input=1, stream=0, library=None, runtime=None):
+        _validate(quant, rows, in_features, out_features, 128)
+        if not records or not 1 <= tiles <= min(rows, 65535) or not 1 <= experts <= 2**31 - 1:
+            raise ValueError("invalid GGUF K tiled route geometry")
+        if routes_per_input <= 0 or rows % routes_per_input or (not shared_input and routes_per_input != 1):
+            raise ValueError("invalid GGUF K routes per input")
+        library = library or build_gguf_k_gemv(load=True)
+        runtime = runtime or get_hip_runtime()
+        fn = _cached_fn(library, symbol, [_VOID] * 5 + [ctypes.c_int] * (6 if shared_input else 5) + [_VOID])
+        extra = (routes_per_input,) if shared_input else ()
+        launch_census.record_launch(quant, symbol, rows, in_features, out_features)
+        _check_launch(runtime, fn(x, weight, output, records, scales, tiles, rows, experts,
+                                  in_features, out_features, *extra, _ambient(stream)))
+    return launch
 
 
 def _validate_h7c_raw_q6_role(
@@ -278,6 +323,34 @@ def _make_unequal_wave32x2_wrapper(
     return wrapper
 
 
+def gguf_q8_0_pack8_conv_f32_f32_out(x, weight, out, history, taps, n, m, width, scale, *, library, runtime, stream=0):
+    """Project a single row and advance its channel-wise convolution history."""
+    fn = _cached_fn(library, 'hipengine_gguf_q8_0_pack8_conv_f32_f32_out',
+                    [_VOID] * 5 + [ctypes.c_int] * 3 + [ctypes.c_float, _VOID])
+    _check_launch(runtime, fn(x, weight, out, history, taps, n, m, width, scale, _ambient(stream)))
+
+
+def gguf_q8_0_group4_pack8_f32_f32_out(projections, width, *, library, runtime, stream=0):
+    """Four independent single-row projections with the same reduction as pack8."""
+    if len(projections) != 4 or width <= 0 or width % 32:
+        raise ValueError('group4 requires four Q8_0 projections and block-aligned input')
+    if any(not (x and w and y) or m <= 0 or m % 8 for x, w, y, m in projections):
+        raise ValueError('group4 requires valid pointers and complete output packs')
+    fn = _cached_fn(library, 'hipengine_gguf_q8_0_group4_pack8_f32_f32_out',
+                    [_VOID, _VOID, _VOID, ctypes.c_int] * 4 + [ctypes.c_int, _VOID])
+    _check_launch(runtime, fn(*(arg for group in projections for arg in group), width, _ambient(stream)))
+
+
+def gguf_q8_0_group5_pack8_f32_f32_out(projections, width, *, library, runtime, stream=0):
+    if len(projections) != 5 or width <= 0 or width % 32:
+        raise ValueError('group5 requires five Q8_0 projections and block-aligned input')
+    if any(not (x and w and y) or m <= 0 or m % 8 for x, w, y, m in projections):
+        raise ValueError('group5 requires valid pointers and complete output packs')
+    fn = _cached_fn(library, 'hipengine_gguf_q8_0_group5_pack8_f32_f32_out',
+                    [_VOID, _VOID, _VOID, ctypes.c_int] * 5 + [ctypes.c_int, _VOID])
+    _check_launch(runtime, fn(*(arg for group in projections for arg in group), width, _ambient(stream)))
+
+
 def _make_pack8_wrapper(quant: str, symbol: str):
     def wrapper(*args, **kwargs) -> None:
         _launch(quant, symbol, *args, require_pack8=True, **kwargs)
@@ -409,7 +482,7 @@ def gguf_q8_0_gr_up_sigmoid_mean_coltile2_branch4_rowbatch4_f32(
         branches,
         hidden,
         threads,
-        stream,
+        _ambient(stream),
     )
     _check_launch(runtime, err)
 
@@ -631,7 +704,7 @@ def _launch_selected_grouped(
         ctypes.c_int64(in_features),
         ctypes.c_int64(out_features),
         ctypes.c_int64(threads),
-        ctypes.c_void_p(stream),
+        ctypes.c_void_p(capture_stream() if not stream else stream),
     )
     _check_launch(runtime, err)
 
@@ -1203,10 +1276,16 @@ def register_gguf_k_gemv_kernels(*, replace: bool = True) -> None:
     for quant in ("gguf_q8_0", "gguf_q5_k", "gguf_q6_k"):
         for variant, fn in _WRAPPERS[quant].items():
             register(KernelKey("hip_gfx1100", "linear", quant, variant), fn, replace=replace)
+    for quant in ("gguf_q8_0", "gguf_q5_k"):
+        register(KernelKey("hip_gfx1100", "moe_linear", quant, "selected_f32_f32_out"),
+                 _make_selected_raw_f32(quant), replace=replace)
+        register(KernelKey("hip_gfx1100", "moe_linear", quant, "selected_tile4_f32_f32_out"),
+                 _make_selected_tile4_raw_f32(quant), replace=replace)
+        register(KernelKey("hip_gfx1100", "moe_linear", quant, "selected_tile4_shared_input_f32_f32_out"),
+                 _make_selected_tile4_raw_f32(quant, shared_input=True), replace=replace)
     # The grouped row4 GEMV is also reachable through the MoE expert route,
-    # which resolves `moe_linear`. It is the only grouped kernel Q5_K has, and
-    # one MoE layer of a dynamic quant can carry Q5_K expert weights while the
-    # rest of the model is Q4_K.
+    # which resolves `moe_linear`. A dynamic quant can carry Q5_K experts in
+    # one layer while the rest of the model is Q4_K.
     register(
         KernelKey(
             "hip_gfx1100",
@@ -1423,7 +1502,8 @@ def _launch(
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, symbol, [_VOID, _VOID, _VOID, _I64, _I64, _I64, _I64, _VOID])
-    err = fn(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features, threads, stream)
+    err = fn(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features, threads,
+              capture_stream() if not stream else stream)
     _check_launch(runtime, err)
 
 
@@ -1459,7 +1539,7 @@ def _launch_dual(
         in_features,
         out_features,
         threads,
-        stream,
+        _ambient(stream),
     )
     _check_launch(runtime, err)
 
@@ -1517,7 +1597,7 @@ def _launch_unequal_dual(
         out_features,
         out_features_b,
         threads,
-        stream,
+        _ambient(stream),
     )
     _check_launch(runtime, err)
 
@@ -1543,7 +1623,8 @@ def _launch_wave32x2(
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, symbol, [_VOID, _VOID, _VOID, _I64, _I64, _I64, _I64, _VOID])
-    err = fn(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features, threads, stream)
+    err = fn(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features, threads,
+              capture_stream() if not stream else stream)
     _check_launch(runtime, err)
 
 
@@ -1589,7 +1670,7 @@ def _launch_unequal_wave32x2(
         out_features,
         out_features_b,
         threads,
-        stream,
+        _ambient(stream),
     )
     _check_launch(runtime, err)
 
@@ -1660,7 +1741,7 @@ def _launch_mixed_attention(
         rows,
         in_features,
         *(features[index] for index in (*primary_roles, *secondary_roles)),
-        stream,
+        _ambient(stream),
     )
     _check_launch(runtime, err)
 
@@ -1722,7 +1803,7 @@ def _launch_selected(
         ctypes.c_int64(in_features),
         ctypes.c_int64(out_features),
         ctypes.c_int64(threads),
-        ctypes.c_void_p(stream),
+        ctypes.c_void_p(capture_stream() if not stream else stream),
     )
     _check_launch(runtime, err)
 
@@ -1775,7 +1856,7 @@ def _launch_selected_silu(
         in_features,
         out_features,
         threads,
-        stream,
+        _ambient(stream),
     )
     _check_launch(runtime, err)
 
@@ -1867,7 +1948,7 @@ def qwen4_exp_gr_down_pack8_decode(
     )
     _check_launch(runtime, fn(
         normalized_ptr, down_q8_ptr, inject_weight_ptr or None, low_rank_ptr,
-        inject_ptr, rows, width, low_rank, float(silu_scale), stream,
+        inject_ptr, rows, width, low_rank, float(silu_scale), _ambient(stream),
     ))
 
 
@@ -1945,7 +2026,7 @@ def qwen4_exp_gr_up_mean_pack8_decode(
     )
     _check_launch(runtime, fn(
         low_rank_ptr, up_q8_ptr, normalized_ptr, mixed_ptr, rows, branches,
-        hidden, low_rank, stream,
+        hidden, low_rank, _ambient(stream),
     ))
 
 
@@ -2227,6 +2308,8 @@ _WRAPPERS = {
         "dual_gemv_f32_f32_out": gguf_q8_0_dual_gemv_f32_f32_out,
         "dual_gemv_bf16_bf16_out": gguf_q8_0_dual_gemv_bf16_bf16_out,
         "pack8_gemv_f32_f32_out": gguf_q8_0_pack8_gemv_f32_f32_out,
+        "group4_pack8_f32_f32_out": gguf_q8_0_group4_pack8_f32_f32_out,
+        "pack8_conv_f32_f32_out": gguf_q8_0_pack8_conv_f32_f32_out,
         "pack8_gemv_bf16_f32_out": gguf_q8_0_pack8_gemv_bf16_f32_out,
         "pack8_gemv_bf16_bf16_out": gguf_q8_0_pack8_gemv_bf16_bf16_out,
         "exact_prefill_tile8x2_bf16_bf16_out": gguf_q8_0_exact_prefill_tile8x2_bf16_bf16_out,
@@ -2531,7 +2614,7 @@ def gguf_q8_0_iu8_wmma_prefill_f32_f32(
     err = fn(
         x_ptr, qweight_ptr, out_ptr,
         rows, in_features, out_features,
-        stream,
+        _ambient(stream),
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))

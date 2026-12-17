@@ -67,6 +67,8 @@ STEM_EXAMPLES = {
     "pack_q8_wide": "pack_q8_wide(unsigned int const*, unsigned int*, int)",
     "dense_wide_kernel": "q8_0_dense_wide_kernel<128, 256, 64, 64>",
     "q8_0_dense_wide_bf16_kernel": "q8_0_dense_wide_bf16_kernel<128, 256, 64, 64>",
+    "q8_0_dense_wide_residual_kernel":
+        "q8_0_dense_wide_residual_kernel<64, 128, 32, 32, true, 3>",
     "q8_0_dense_split64x128_kernel": "q8_0_dense_split64x128_kernel<true>",
     "gguf_q8_0_prefill_wmma": "gguf_q8_0_prefill_wmma_kernel",
     "gguf_q8_0_prefill_dual_wmma": "gguf_q8_0_prefill_dual_wmma_kernel",

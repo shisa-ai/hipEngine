@@ -1,0 +1,532 @@
+{
+  "schema": 2,
+  "status": "diagnostic",
+  "timestamp": "2026-12-04T07:26:28.039155+00:00",
+  "run_tag": "w7900-inkling2-mini-nvfp4-situ",
+  "summary": "Same-host public-library A/B of the Inkling NVFP4 gate/up\u2013SITU fusion",
+  "execution_profile": "production",
+  "execution_profile_schema": 1,
+  "variant_manifest_sha256": "da547cade504b71a7143ca1f1d26f2e2d49bbc45808e505839a296e8ec1135c3",
+  "arithmetic_class": "T0",
+  "generated_id_equality": {
+    "binding": true,
+    "matched_all_arms_and_repeats": true
+  },
+  "provenance": {
+    "kind": "hipengine_artifact_provenance",
+    "schema_version": 3,
+    "collected_at": "2026-12-04T07:15:53.531805+00:00",
+    "host_name": "epyc",
+    "repo_root": "/tmp/inkling-situ-candidate",
+    "hipengine_commit": "008b1e2b9d42497d8a60ec091f5085a11ddbcbc6",
+    "git_branch": null,
+    "staged_dirty": false,
+    "unstaged_dirty": false,
+    "untracked_dirty": false,
+    "untracked_count": 0,
+    "dirty": false,
+    "dirty_paths": [],
+    "dirty_path_count": 0,
+    "untracked_paths": [],
+    "execution_affecting_dirty": false,
+    "execution_affecting_paths": [],
+    "configured_backend": "hip_gfx1100",
+    "resolved_backend": "hip_gfx1100",
+    "target_arch": "gfx1100",
+    "device_name": "AMD Radeon Pro W7900",
+    "model_path": "/home/lhl/.cache/hipengine-inkling-gguf-test/Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
+    "model_revision": null,
+    "model_fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "1e29c800fc4499b7d63ddda2458ccae6890f325b74d8603f2ae9aa2d54b97948",
+      "size_bytes": 16610544608,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8304748016,
+        16609496032
+      ],
+      "exists": true,
+      "path_type": "file"
+    },
+    "quant": null,
+    "kv_dtype": "fp32",
+    "command": [
+      "scripts/inkling2_decode_bench.py",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--prompt-tokens",
+      "47",
+      "575",
+      "2057",
+      "--output-tokens",
+      "128",
+      "--reps",
+      "5",
+      "--warmup",
+      "1",
+      "--label",
+      "fused-1",
+      "--output",
+      "/tmp/inkling-situ-validation.ABSpom/fused-1.json"
+    ],
+    "environment": {
+      "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/inkling-baseline/compiler.txt"
+    },
+    "rocm_version": "HIP version: 7.2.53211-3d9ef42",
+    "hipcc_version": "HIP version: 7.2.53211-3d9ef42\nAMD clang version 22.0.0git (/srcdest/rocm-llvm f58b06dce1f9c15707c5f808fd002e18c2accf7e)\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/lib/llvm/bin\n",
+    "build_profile": null,
+    "timing_protocol": "one greedy stream, prefix cache off, drafting off; first_token_s is request start to the first non-empty text delta; the decode window is that delta to stream close over the decode steps it contains, which is the output tokens minus the leading tokens that decode to no text",
+    "warmups": 1,
+    "repetitions": 5,
+    "profiler": null
+  },
+  "baseline_provenance": {
+    "kind": "hipengine_artifact_provenance",
+    "schema_version": 3,
+    "collected_at": "2026-12-04T07:14:37.694870+00:00",
+    "host_name": "epyc",
+    "repo_root": "/tmp/inkling-situ-parent-5bab25804",
+    "hipengine_commit": "5bab2580495c6a286b3443493e8da897117f9583",
+    "git_branch": null,
+    "staged_dirty": false,
+    "unstaged_dirty": false,
+    "untracked_dirty": false,
+    "untracked_count": 0,
+    "dirty": false,
+    "dirty_paths": [],
+    "dirty_path_count": 0,
+    "untracked_paths": [],
+    "execution_affecting_dirty": false,
+    "execution_affecting_paths": [],
+    "configured_backend": "hip_gfx1100",
+    "resolved_backend": "hip_gfx1100",
+    "target_arch": "gfx1100",
+    "device_name": "AMD Radeon Pro W7900",
+    "model_path": "/home/lhl/.cache/hipengine-inkling-gguf-test/Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
+    "model_revision": null,
+    "model_fingerprint": {
+      "algorithm": "sha256-sampled-v1",
+      "value": "1e29c800fc4499b7d63ddda2458ccae6890f325b74d8603f2ae9aa2d54b97948",
+      "size_bytes": 16610544608,
+      "sampled_bytes": 3145728,
+      "sample_offsets": [
+        0,
+        8304748016,
+        16609496032
+      ],
+      "exists": true,
+      "path_type": "file"
+    },
+    "quant": null,
+    "kv_dtype": "fp32",
+    "command": [
+      "scripts/inkling2_decode_bench.py",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--prompt-tokens",
+      "47",
+      "575",
+      "2057",
+      "--output-tokens",
+      "128",
+      "--reps",
+      "5",
+      "--warmup",
+      "1",
+      "--label",
+      "parent-1",
+      "--output",
+      "/tmp/inkling-situ-validation.ABSpom/parent-1.json"
+    ],
+    "environment": {
+      "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/inkling-baseline/compiler.txt"
+    },
+    "rocm_version": "HIP version: 7.2.53211-3d9ef42",
+    "hipcc_version": "HIP version: 7.2.53211-3d9ef42\nAMD clang version 22.0.0git (/srcdest/rocm-llvm f58b06dce1f9c15707c5f808fd002e18c2accf7e)\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/lib/llvm/bin\n",
+    "build_profile": null,
+    "timing_protocol": "one greedy stream, prefix cache off, drafting off; first_token_s is request start to the first non-empty text delta; the decode window is that delta to stream close over the decode steps it contains, which is the output tokens minus the leading tokens that decode to no text",
+    "warmups": 1,
+    "repetitions": 5,
+    "profiler": null
+  },
+  "hardware": {
+    "host": "epyc",
+    "gpu": "AMD Radeon Pro W7900",
+    "arch": "gfx1100"
+  },
+  "workload": {
+    "model": "Inkling 2 Mini",
+    "quant": "UD-Q4_K_M",
+    "kv_storage": "fp32",
+    "prompt_tokens": [
+      47,
+      575,
+      2057
+    ],
+    "output_tokens": 128,
+    "concurrency": 1,
+    "warmups_per_depth_per_arm": 1,
+    "repeats_per_depth_per_arm": 5,
+    "arm_order": [
+      "parent-1",
+      "fused-1",
+      "fused-2",
+      "parent-2"
+    ],
+    "timing_protocol": "one greedy stream, prefix cache off, drafting off; first_token_s is request start to the first non-empty text delta; the decode window is that delta to stream close over the decode steps it contains, which is the output tokens minus the leading tokens that decode to no text"
+  },
+  "commands": {
+    "benchmark_by_arm": {
+      "parent-1": [
+        ".venv/bin/python",
+        "scripts/inkling2_decode_bench.py",
+        "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--prompt-tokens",
+        "47",
+        "575",
+        "2057",
+        "--output-tokens",
+        "128",
+        "--reps",
+        "5",
+        "--warmup",
+        "1",
+        "--label",
+        "parent-1",
+        "--output",
+        "/tmp/inkling-situ-validation.ABSpom/parent-1.json"
+      ],
+      "fused-1": [
+        ".venv/bin/python",
+        "scripts/inkling2_decode_bench.py",
+        "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--prompt-tokens",
+        "47",
+        "575",
+        "2057",
+        "--output-tokens",
+        "128",
+        "--reps",
+        "5",
+        "--warmup",
+        "1",
+        "--label",
+        "fused-1",
+        "--output",
+        "/tmp/inkling-situ-validation.ABSpom/fused-1.json"
+      ],
+      "fused-2": [
+        ".venv/bin/python",
+        "scripts/inkling2_decode_bench.py",
+        "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--prompt-tokens",
+        "47",
+        "575",
+        "2057",
+        "--output-tokens",
+        "128",
+        "--reps",
+        "5",
+        "--warmup",
+        "1",
+        "--label",
+        "fused-2",
+        "--output",
+        "/tmp/inkling-situ-validation.ABSpom/fused-2.json"
+      ],
+      "parent-2": [
+        ".venv/bin/python",
+        "scripts/inkling2_decode_bench.py",
+        "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--prompt-tokens",
+        "47",
+        "575",
+        "2057",
+        "--output-tokens",
+        "128",
+        "--reps",
+        "5",
+        "--warmup",
+        "1",
+        "--label",
+        "parent-2",
+        "--output",
+        "/tmp/inkling-situ-validation.ABSpom/parent-2.json"
+      ]
+    },
+    "gate": [
+      "/home/lhl/hipEngine/.venv/bin/python",
+      "scripts/inkling2_profile_gate.py",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+      "--backend",
+      "hip_gfx1100",
+      "--candidate",
+      "production",
+      "--json",
+      "/tmp/inkling-situ-validation.ABSpom/gate-retry.json"
+    ],
+    "profile": [
+      "rocprofv3",
+      "--kernel-trace",
+      "--marker-trace",
+      "--output-format",
+      "csv",
+      "--output-directory",
+      "<trace-directory>",
+      "--",
+      ".venv/bin/python",
+      "/tmp/inkling-resident/decode_trace2.py",
+      "/home/lhl/.cache/hipengine-inkling-gguf-test/Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
+      "47",
+      "32"
+    ],
+    "profile_driver_sha256": "b3cab77fcabdc14dabb97c59b37b9ace12f2c19153347d03a85b28bd7547b79a",
+    "profile_environment": {
+      "HIPENGINE_REQUIRE_CACHED_BUILD": "1",
+      "HIPENGINE_COMPILER_VERSION_FILE": "/tmp/inkling-baseline/compiler.txt"
+    }
+  },
+  "correctness": {
+    "passed": true,
+    "oracle": "strict profile and unfused kernel chain",
+    "gate_provenance": {
+      "build_profile": "execution_profile_inkling2_gguf_gate",
+      "collected_at": "2026-12-04T07:26:28.039010+00:00",
+      "command": [
+        "/home/lhl/hipEngine/.venv/bin/python",
+        "scripts/inkling2_profile_gate.py",
+        "/home/lhl/.cache/hipengine-inkling-gguf-test/Inkling-2-Mini-UD-Q4_K_M-mainline.gguf",
+        "--backend",
+        "hip_gfx1100",
+        "--candidate",
+        "production",
+        "--json",
+        "/tmp/inkling-situ-validation.ABSpom/gate-retry.json"
+      ],
+      "configured_backend": "hip_gfx1100",
+      "device_name": "AMD Radeon Pro W7900",
+      "dirty": false,
+      "dirty_path_count": 0,
+      "dirty_paths": [],
+      "environment": {
+        "HIPENGINE_HIP_ARCH": null,
+        "HIPENGINE_INKLING2_DECODE_GRAPH": null,
+        "HIPENGINE_INKLING2_DEVICE_ROUTES": null,
+        "HIPENGINE_INKLING2_RESIDENT_DECODE": null,
+        "HIP_VISIBLE_DEVICES": null,
+        "candidate_route_environment": "{'HIPENGINE_INKLING2_DEVICE_ROUTES': '1', 'HIPENGINE_INKLING2_RESIDENT_DECODE': '1', 'HIPENGINE_INKLING2_DECODE_GRAPH': '1'}",
+        "strict_route_environment": "{'HIPENGINE_INKLING2_DEVICE_ROUTES': '0', 'HIPENGINE_INKLING2_RESIDENT_DECODE': '0', 'HIPENGINE_INKLING2_DECODE_GRAPH': '0'}"
+      },
+      "execution_affecting_dirty": false,
+      "execution_affecting_paths": [],
+      "git_branch": null,
+      "hipcc_version": "HIP version: 7.2.53211-3d9ef42\nAMD clang version 22.0.0git (/srcdest/rocm-llvm f58b06dce1f9c15707c5f808fd002e18c2accf7e)\nTarget: x86_64-pc-linux-gnu\nThread model: posix\nInstalledDir: /opt/rocm/lib/llvm/bin",
+      "hipengine_commit": "008b1e2b9d42497d8a60ec091f5085a11ddbcbc6",
+      "host_name": "epyc",
+      "kind": "hipengine_artifact_provenance",
+      "kv_dtype": "fp32",
+      "model_fingerprint": {
+        "algorithm": "sha256-sampled-v1",
+        "exists": true,
+        "path_type": "file",
+        "sample_offsets": [
+          0,
+          8304748016,
+          16609496032
+        ],
+        "sampled_bytes": 3145728,
+        "size_bytes": 16610544608,
+        "value": "1e29c800fc4499b7d63ddda2458ccae6890f325b74d8603f2ae9aa2d54b97948"
+      },
+      "model_path": "/home/lhl/.cache/hipengine-inkling-gguf-test/Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file",
+      "model_revision": null,
+      "profiler": {
+        "command": null,
+        "enabled": false,
+        "kind": null
+      },
+      "quant": "UD-Q4_K_M",
+      "repetitions": 3,
+      "repo_root": "/tmp/inkling-situ-candidate",
+      "resolved_backend": "hip_gfx1100",
+      "rocm_version": "HIP version: 7.2.53211-3d9ef42",
+      "schema_version": 3,
+      "staged_dirty": false,
+      "target_arch": "gfx1100",
+      "timing_protocol": "none_full_logits_and_state_only_v1",
+      "unstaged_dirty": false,
+      "untracked_count": 0,
+      "untracked_dirty": false,
+      "untracked_paths": [],
+      "warmups": 0
+    },
+    "gates": {
+      "control_semantics": true,
+      "isolation": true,
+      "public_route": true,
+      "quality_section_2_11": true,
+      "repeat_determinism": true,
+      "task_quality": true
+    },
+    "global": {
+      "damage_line_kl": 0.05,
+      "failed": [],
+      "flip_damage_rate": 0.0,
+      "kl_median": 3.61073761107317e-13,
+      "kl_p90": 0.0003170064441752137,
+      "passed": true,
+      "rows": 675,
+      "thresholds": {
+        "flip_damage_rate": 0.03,
+        "kl_median": 0.001,
+        "kl_p90": 0.02,
+        "top1_rate": 0.96
+      },
+      "top1_agreement": 1.0
+    },
+    "long_context": {
+      "damage_line_kl": 0.05,
+      "failed": [],
+      "flip_damage_rate": 0.0,
+      "kl_median": 0.00014931289083043375,
+      "kl_p90": 0.0028518112372364008,
+      "passed": true,
+      "rows": 147,
+      "thresholds": {
+        "flip_damage_rate": 0.08,
+        "kl_median": 0.001,
+        "kl_p90": 0.02,
+        "top1_rate": 0.94
+      },
+      "top1_agreement": 1.0
+    },
+    "envelope": {
+      "kl_mean": 0.00028860429232137775,
+      "kl_p95": 0.0011844658789669864,
+      "kl_p99": 0.0074183413425817,
+      "kl_max": 0.017194589367092082
+    },
+    "isolation_requests": 25,
+    "repeat_mismatches": 0,
+    "task_quality": {
+      "candidate_correct": 9,
+      "cases": 12,
+      "criterion": "no case correct under strict may be wrong under the candidate",
+      "generated_ids_identical_cases": 12,
+      "improved_cases": [],
+      "passed": true,
+      "regressed_cases": [],
+      "strict_correct": 9
+    }
+  },
+  "measurements": [
+    {
+      "prompt_tokens": 47,
+      "decode_tok_s": {
+        "parent": 44.62558723715878,
+        "fused": 46.71592693814959,
+        "change_pct": 4.6841729832750145,
+        "medians_by_run": {
+          "parent-1": 44.741114754980956,
+          "fused-1": 46.46906158737556,
+          "fused-2": 46.96279228892363,
+          "parent-2": 44.51005971933661
+        }
+      },
+      "first_token_s_medians_by_run": {
+        "parent-1": 0.17610184103250504,
+        "fused-1": 0.18030129000544548,
+        "fused-2": 0.17695621866732836,
+        "parent-2": 0.17685957299545407
+      },
+      "output_ids_sha256": "f0aa9dfea4122ea2d60a33f6de8be130124b88483711445457b07f5c82c6b7e5"
+    },
+    {
+      "prompt_tokens": 575,
+      "decode_tok_s": {
+        "parent": 38.243604466609455,
+        "fused": 39.92384719552692,
+        "change_pct": 4.39352606102934,
+        "medians_by_run": {
+          "parent-1": 38.263214914759445,
+          "fused-1": 39.77785754200036,
+          "fused-2": 40.06983684905347,
+          "parent-2": 38.22399401845947
+        }
+      },
+      "first_token_s_medians_by_run": {
+        "parent-1": 0.37598718237131834,
+        "fused-1": 0.37375380797311664,
+        "fused-2": 0.37469877721741796,
+        "parent-2": 0.37580161169171333
+      },
+      "output_ids_sha256": "65c11cc073f94e5458af887f71bb009b00495d744f969f87b69f45c019b68555"
+    },
+    {
+      "prompt_tokens": 2057,
+      "decode_tok_s": {
+        "parent": 33.6123944572785,
+        "fused": 35.01994346420422,
+        "change_pct": 4.187589220145327,
+        "medians_by_run": {
+          "parent-1": 33.643706934018695,
+          "fused-1": 35.00474649481671,
+          "fused-2": 35.035140433591735,
+          "parent-2": 33.58108198053831
+        }
+      },
+      "first_token_s_medians_by_run": {
+        "parent-1": 1.4183580186218023,
+        "fused-1": 1.4209962720051408,
+        "fused-2": 1.4219257938675582,
+        "parent-2": 1.420293611008674
+      },
+      "output_ids_sha256": "e6bb006d0eb37520acf33be14eea646b563a7d73048da6c853276d9152bb3167"
+    }
+  ],
+  "profiler": {
+    "parent": {
+      "steps": 24,
+      "kernel_launches_per_step": 1450.0,
+      "sum_kernel_ms_per_step": 17.126076458333333,
+      "marked_wall_ms_per_step": 24.04244895833333,
+      "kernels": {
+        "gguf_nvfp4_selected_shared_f32_kernel": {
+          "launches_per_step": 44.0,
+          "mean_us_per_launch": 85.83122821969698
+        },
+        "inkling2_split_activation": {
+          "launches_per_step": 48.0,
+          "mean_us_per_launch": 2.1227369791666666
+        }
+      }
+    },
+    "fused": {
+      "steps": 24,
+      "kernel_launches_per_step": 1406.0,
+      "sum_kernel_ms_per_step": 16.17883675,
+      "marked_wall_ms_per_step": 22.967750666666667,
+      "kernels": {
+        "gguf_nvfp4_selected_shared_situ_f32_kernel": {
+          "launches_per_step": 44.0,
+          "mean_us_per_launch": 63.328297348484845
+        },
+        "inkling2_split_activation": {
+          "launches_per_step": 4.0,
+          "mean_us_per_launch": 2.5571354166666667
+        }
+      }
+    }
+  }
+}
