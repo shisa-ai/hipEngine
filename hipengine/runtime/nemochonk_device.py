@@ -14,6 +14,7 @@ import ctypes
 import mmap
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -341,11 +342,54 @@ class _ShardMapping:
     address: int
 
 
+_PREAD_CHUNK_BYTES = 32 * 1024 * 1024
+_PREAD_FN = None
+
+
+def _pread_into(fd: int, dst_ptr: int, nbytes: int, offset: int) -> None:
+    global _PREAD_FN
+    if _PREAD_FN is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.pread
+        fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
+        fn.restype = ctypes.c_ssize_t
+        _PREAD_FN = fn
+    done = 0
+    while done < nbytes:
+        read = int(_PREAD_FN(fd, dst_ptr + done, nbytes - done, offset + done))
+        if read < 0:
+            err = ctypes.get_errno()
+            if err == 4:  # EINTR
+                continue
+            raise NemochonkDeviceError(
+                f"pread({nbytes} bytes at {offset}) failed: {os.strerror(err)}"
+            )
+        if read == 0:
+            raise NemochonkDeviceError(
+                f"pread({nbytes} bytes at {offset}) reached end of shard"
+            )
+        done += read
+
+
 class _ShardReader:
-    """Read tensor payloads straight out of mmap'd safetensors shards."""
+    """Read tensor payloads out of safetensors shards.
+
+    Small and large uploads stream through a reusable pinned staging buffer
+    with ``pread`` plus one H2D copy per chunk.  Copying directly from a
+    file-backed mmap was much slower on the validated host and left the page
+    cache cold for the W8 quantization pass.
+    """
 
     def __init__(self) -> None:
         self._shards: dict[Path, _ShardMapping] = {}
+        self._staging_buffers: list[int] = []
+        self._staging_owners: list[object | None] = []
+        self._staging_pending: list[bool] = []
+        self._staging_slot = 0
+        self._staging_size = 0
+        self._staging_runtime = None
+        self._staging_pinned = False
+        self._staging_async = False
 
     def _shard(self, path: Path) -> _ShardMapping:
         cached = self._shards.get(path)
@@ -373,14 +417,109 @@ class _ShardReader:
             raise NemochonkDeviceError(f"tensor {info.name!r} has negative byte range")
         return shard, begin, end - begin
 
+    def _ensure_staging(self, runtime) -> list[int]:
+        if self._staging_buffers and self._staging_runtime is runtime:
+            return self._staging_buffers
+        self._release_staging()
+        size = _PREAD_CHUNK_BYTES
+        can_async = callable(getattr(runtime, "memcpy_async", None)) and callable(
+            getattr(runtime, "stream_synchronize", None)
+        )
+        slots = 2 if can_async else 1
+        host_malloc = getattr(runtime, "host_malloc", None)
+        buffers: list[int] = []
+        owners: list[object | None] = []
+        pinned = callable(host_malloc)
+        for _ in range(slots):
+            ptr = 0
+            if pinned:
+                try:
+                    ptr = int(host_malloc(size))
+                except Exception:
+                    ptr = 0
+                if not ptr:
+                    pinned = False
+            if ptr:
+                buffers.append(ptr)
+                owners.append(None)
+            else:
+                owner = ctypes.create_string_buffer(size)
+                buffers.append(ctypes.addressof(owner))
+                owners.append(owner)
+        self._staging_buffers = buffers
+        self._staging_owners = owners
+        self._staging_pending = [False] * slots
+        self._staging_slot = 0
+        self._staging_size = size
+        self._staging_runtime = runtime
+        self._staging_pinned = pinned
+        self._staging_async = can_async
+        return buffers
+
+    def _wait_staging(self) -> None:
+        if (
+            self._staging_async
+            and self._staging_runtime is not None
+            and any(self._staging_pending)
+        ):
+            self._staging_runtime.stream_synchronize(0)
+            self._staging_pending = [False] * len(self._staging_pending)
+
+    def _release_staging(self) -> None:
+        try:
+            self._wait_staging()
+        except Exception:
+            pass
+        if self._staging_pinned and self._staging_runtime is not None:
+            for ptr in self._staging_buffers:
+                try:
+                    self._staging_runtime.host_free(ptr)
+                except Exception:
+                    pass
+        self._staging_buffers = []
+        self._staging_owners = []
+        self._staging_pending = []
+        self._staging_slot = 0
+        self._staging_size = 0
+        self._staging_runtime = None
+        self._staging_pinned = False
+        self._staging_async = False
+
     def copy_to_device(self, info: TensorInfo, dst_ptr: int, dst_offset: int, runtime) -> int:
         shard, begin, nbytes = self._locate(info)
-        runtime.memcpy(
-            dst_ptr + int(dst_offset),
-            shard.address + begin,
-            nbytes,
-            HipMemcpyKind.HOST_TO_DEVICE,
-        )
+        if nbytes <= 0:
+            return 0
+        buffers = self._ensure_staging(runtime)
+        chunk_size = self._staging_size
+        done = 0
+        while done < nbytes:
+            count = min(chunk_size, nbytes - done)
+            if self._staging_async:
+                slot = self._staging_slot
+                if self._staging_pending[slot]:
+                    runtime.stream_synchronize(0)
+                    self._staging_pending = [False] * len(self._staging_pending)
+                staging = buffers[slot]
+                _pread_into(shard.fd, staging, count, begin + done)
+                runtime.memcpy_async(
+                    dst_ptr + int(dst_offset) + done,
+                    staging,
+                    count,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                    0,
+                )
+                self._staging_pending[slot] = True
+                self._staging_slot = 1 - slot
+            else:
+                staging = buffers[0]
+                _pread_into(shard.fd, staging, count, begin + done)
+                runtime.memcpy(
+                    dst_ptr + int(dst_offset) + done,
+                    staging,
+                    count,
+                    HipMemcpyKind.HOST_TO_DEVICE,
+                )
+            done += count
         return nbytes
 
     def read_bytes(self, info: TensorInfo) -> bytes:
@@ -397,6 +536,7 @@ class _ShardReader:
         return ctypes.string_at(shard.address + begin + offset, nbytes)
 
     def close(self) -> None:
+        self._release_staging()
         for shard in self._shards.values():
             try:
                 shard.mapping.close()
@@ -438,9 +578,16 @@ class NemochonkDeviceWeights:
         self._w8_by_bf16_ptr: dict[int, tuple[int, int]] = {}
         self.w8_lm_head_seconds = 0.0
         self.w8_trunk_seconds = 0.0
+        self._quant_pool: ThreadPoolExecutor | None = None
+        self._quant_workers = min(16, os.cpu_count() or 1)
         self._progress = progress
         self.load_seconds = 0.0
-        self._load()
+        try:
+            self._load()
+        except Exception:
+            self._shutdown_quant_pool()
+            self._reader.close()
+            raise
 
     def ptr(self, key: str) -> int:
         try:
@@ -749,6 +896,9 @@ class NemochonkDeviceWeights:
     ) -> None:
         spec = self.spec
         count = spec.num_experts
+        layouts: dict[
+            str, tuple[int, int, int, int, int, int, int, dict[int, dict[str, TensorInfo]]]
+        ] = {}
         for projection, rows, cols in (
             ("w1", spec.expert_hidden_dim, spec.expert_latent_dim // 2),
             ("w2", spec.expert_latent_dim, spec.expert_hidden_dim // 2),
@@ -768,7 +918,31 @@ class NemochonkDeviceWeights:
             scale_ptr = self._alloc(
                 f"{key_prefix}.expert_{projection}_scale", count * scale_bytes
             )
-            for expert in range(count):
+            layouts[projection] = (
+                rows,
+                cols,
+                weight_bytes,
+                scale_cols,
+                scale_bytes,
+                weight_ptr,
+                scale_ptr,
+                per_expert,
+            )
+        # The checkpoint stores each expert's w1 weight/scale then w2
+        # weight/scale.  Upload in that file order so the shard reads stay
+        # sequential instead of making a second strided pass over w2.
+        for expert in range(count):
+            for projection in ("w1", "w2"):
+                (
+                    rows,
+                    cols,
+                    weight_bytes,
+                    scale_cols,
+                    scale_bytes,
+                    weight_ptr,
+                    scale_ptr,
+                    per_expert,
+                ) = layouts[projection]
                 parts = per_expert.get(expert)
                 if parts is None or "weight" not in parts or "weight_scale" not in parts:
                     raise NemochonkDeviceError(
@@ -793,6 +967,47 @@ class NemochonkDeviceWeights:
                     scale_info, scale_ptr, expert * scale_bytes, self.runtime
                 )
 
+    def _shutdown_quant_pool(self) -> None:
+        pool = self._quant_pool
+        self._quant_pool = None
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    def _quantize_bf16_rows(
+        self, bits: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        from hipengine.quant.w8a16 import quantize_w8a16_per_output
+
+        count = int(bits.shape[0])
+        parts = min(self._quant_workers, max(1, count // 64)) if count >= 128 else 1
+        if parts <= 1:
+            packed = quantize_w8a16_per_output(bf16_bits_to_float32(bits))
+            return packed.qweight, packed.scales
+        if self._quant_pool is None:
+            self._quant_pool = ThreadPoolExecutor(
+                max_workers=self._quant_workers,
+                thread_name_prefix="nemochonk-w8",
+            )
+        bounds = np.linspace(0, count, parts + 1, dtype=np.int64)
+
+        def quantize_slice(bounds_pair: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+            begin, end = bounds_pair
+            packed = quantize_w8a16_per_output(
+                bf16_bits_to_float32(bits[begin:end])
+            )
+            return packed.qweight, packed.scales
+
+        results = list(
+            self._quant_pool.map(
+                quantize_slice,
+                zip(bounds[:-1].tolist(), bounds[1:].tolist()),
+            )
+        )
+        return (
+            np.concatenate([result[0] for result in results], axis=0),
+            np.concatenate([result[1] for result in results], axis=0),
+        )
+
     def _maybe_quantize_bf16(
         self,
         key: str,
@@ -804,8 +1019,6 @@ class NemochonkDeviceWeights:
     ) -> None:
         if not self.use_w8_trunk or not _w8_trunk_key(key):
             return
-        from hipengine.quant.w8a16 import quantize_w8a16_per_output
-
         started = time.perf_counter()
         qweight_ptr = self._alloc(f"{key}.w8", int(rows) * int(cols))
         scale_ptr = self._alloc(f"{key}.w8_scale", int(rows) * 4)
@@ -826,18 +1039,18 @@ class NemochonkDeviceWeights:
                     source, start * cols * 2, count * cols * 2
                 )
                 bits = np.frombuffer(raw, dtype=np.uint16).reshape(count, cols)
-                packed = quantize_w8a16_per_output(bf16_bits_to_float32(bits))
+                qweight, scales = self._quantize_bf16_rows(bits)
                 dst_row = row_offset + start
                 self.runtime.memcpy(
                     qweight_ptr + dst_row * cols,
-                    packed.qweight.ctypes.data,
-                    packed.qweight.nbytes,
+                    qweight.ctypes.data,
+                    qweight.nbytes,
                     HipMemcpyKind.HOST_TO_DEVICE,
                 )
                 self.runtime.memcpy(
                     scale_ptr + dst_row * 4,
-                    packed.scales.ctypes.data,
-                    packed.scales.nbytes,
+                    scales.ctypes.data,
+                    scales.nbytes,
                     HipMemcpyKind.HOST_TO_DEVICE,
                 )
         self._w8_by_bf16_ptr[int(self.ptrs[key])] = (qweight_ptr, scale_ptr)
@@ -897,6 +1110,7 @@ class NemochonkDeviceWeights:
         return self._w8_lm_head
 
     def free(self) -> None:
+        self._shutdown_quant_pool()
         self._reader.close()
         self.allocator.free_all()
         self.ptrs.clear()

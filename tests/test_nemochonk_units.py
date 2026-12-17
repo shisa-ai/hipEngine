@@ -631,6 +631,27 @@ def test_small_row_bf16_dispatch_boundaries(monkeypatch):
     )
 
 
+def test_w8_parallel_quantization_matches_serial():
+    from hipengine.loading.nemochonk import bf16_bits_to_float32
+    from hipengine.quant.w8a16 import quantize_w8a16_per_output
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceWeights
+
+    rng = np.random.default_rng(23)
+    bits = (rng.standard_normal((512, 64)).astype(np.float32).view(np.uint32) >> 16).astype(
+        np.uint16
+    )
+    serial = quantize_w8a16_per_output(bf16_bits_to_float32(bits))
+    weights = NemochonkDeviceWeights.__new__(NemochonkDeviceWeights)
+    weights._quant_workers = 4
+    weights._quant_pool = None
+    try:
+        qweight, scales = weights._quantize_bf16_rows(bits)
+    finally:
+        weights._shutdown_quant_pool()
+    np.testing.assert_array_equal(qweight, serial.qweight)
+    np.testing.assert_array_equal(scales, serial.scales)
+
+
 def test_reference_router_bias_variants(tmp_path: Path):
     params = tiny_params(pattern="ME")
     path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)

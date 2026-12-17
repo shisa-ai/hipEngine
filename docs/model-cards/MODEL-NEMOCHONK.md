@@ -50,7 +50,7 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/loading/nemochonk.py` | safetensors source planning, BF16 trunk upload, MXFP4 expert-bank packing, MTP tensor planning |
 | `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
-| `hipengine/runtime/nemochonk_device.py` | resident device runner, GDP state/snapshots, sparse MQA/indexer, grouped MoE, dense projections, MTP runner |
+| `hipengine/runtime/nemochonk_device.py` | resident device runner, GDP state/snapshots, sparse MQA/indexer, grouped MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
 | `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
 | `hipengine/kernels/hip_gfx1100/quant/w8a16_linear.hip` + `.py` | W8A16 dense-trunk lowp GEMV and bitwise-matching four-row row-tile linear |
@@ -69,7 +69,7 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py`: 67 passed (spec, loader, tokenizer, reference,
+  tests/test_gpu_nemochonk.py`: 68 passed (spec, loader, tokenizer, reference,
   MXFP4/E4M3 quantization, FP8 indexer/KV/MTP paths, GDP, sparse indexer,
   MXFP4 experts, MTP, device argmax/hidden handoff, adaptive depth, small-row
   rowtile dispatch and bitwise parity, greedy AR device path, exact
@@ -79,6 +79,11 @@ libraries, 2026-12-18) against the pinned snapshot above:
   1-4 match the one-row lowp kernel bitwise on ragged and aligned shapes and
   stay within the BF16-operand relative-L2 bound (`<= 8e-3`) against the
   float64 dequantized reference.
+- Load path (`gfx1151`, pinned host): weights load dropped from 65.9 s to
+  35.2 s with page cache dropped (cold) and from 35.2 s to 7.8 s warm, using a
+  double-buffered pinned staging reader with `pread`/async H2D, file-order
+  expert upload, and 16-thread W8 quantization (2.7 s). Full `LLM` load warm
+  measured 10.3 s including runner construction.
 - W8 trunk model-quality likelihood check against BF16 strict on the pinned
   snapshot: over the committed 10-item `quality-gate-gold-v1` corpus (3176
   gold tokens), mean NLL was 0.81718 versus 0.81551, ΔNLL +0.00168 (limit
@@ -152,9 +157,10 @@ Germany is Berlin...`); MTP matched AR token-for-token at every tested depth.
 On four greedy 24-token prompts, W8 trunk AR measured 22.4-25.5 tok/s and
 adaptive MTP 24.9-31.7 tok/s (1.10x-1.35x over AR); the capital prompt's lower
 MTP acceptance on the changed continuation explains its lower absolute MTP
-rate. Model load was 71.6 s versus 57.7 s BF16 strict, of which 9.9 s was
-one-time W8 quantization. FP8 versus BF16 indexer/KV remained within 0.3% on
-decode and 0.7% on 2560-token prefill.
+rate. With the staged loader, W8 model weights load in 35.2 s cold and 7.8 s
+warm (2.7 s quantization), versus 65.9 s cold and 35.2 s warm before the load
+changes. FP8 versus BF16 indexer/KV remained within 0.3% on decode and 0.7% on
+2560-token prefill.
 
 Supporting measurements from the same host:
 
@@ -226,7 +232,8 @@ mtp_text = llm.generate(
 )[0]
 ```
 
-Model loading is lazy and takes about 70 s for the 59.8 GB checkpoint on the
-validated host (about 10 s of that is W8 trunk quantization); the first
-`LLM.generate()` call pays that cost. Direct generator construction with
-`execution_profile="strict"` keeps the BF16 trunk for debugging and bisection.
+Model loading is lazy and takes about 35 s cold or 8-10 s warm for the 59.8 GB
+checkpoint on the validated host (about 2.7 s of the warm load is W8 trunk
+quantization); the first `LLM.generate()` call pays that cost. Direct
+generator construction with `execution_profile="strict"` keeps the BF16 trunk
+for debugging and bisection.
