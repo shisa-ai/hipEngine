@@ -1654,7 +1654,26 @@ def test_fast_is_opt_in_and_registered_only_for_the_ud_lane_quants() -> None:
         _resolve(ExecutionProfile.FAST, quant="gguf_q4_k_m")
 
 
-def test_qwen4_35b_wmma_attention_is_fast_only():
+@pytest.mark.parametrize('backend', ['hip_gfx1151', 'hip_gfx1100'])
+def test_qwen4_35b_default_inherits_fast_routes(backend):
+    from hipengine.execution_profiles import resolve_default_execution_profile
+    from hipengine.generation import register_builtin_generators
+
+    register_builtin_generators()
+    owner = dict(model=QWEN4_EXP_MODEL, backend=backend, quant=QWEN4_35B_A3B_QUANT)
+    default = resolve_default_execution_profile(**owner)
+    assert default is ExecutionProfile.PRODUCTION
+    production = _selection_map(resolve_runtime_profile(**owner, profile=default))
+    fast = _selection_map(resolve_runtime_profile(**owner, profile=ExecutionProfile.FAST))
+    if backend == 'hip_gfx1100':
+        # The discrete production verifier has its own Q5_K gate (tested above).
+        key = ('moe_linear', 'verify_rows_2_4_q5k_gate_up')
+        production.pop(key)
+        fast.pop(key)
+    assert production == fast
+
+
+def test_qwen4_35b_wmma_attention_is_enabled_outside_strict():
     from hipengine.generation.qwen4_exp_gguf import _inherit_lane_decisions
 
     register_gfx1151_kernels(replace=True)
@@ -1663,7 +1682,7 @@ def test_qwen4_35b_wmma_attention_is_fast_only():
         plan = _resolve(profile, quant=QWEN4_35B_A3B_QUANT)
         owner = SimpleNamespace(runner=SimpleNamespace())
         plan.binder(owner, plan)
-        expected = profile is ExecutionProfile.FAST
+        expected = profile is not ExecutionProfile.STRICT
         for runner in (owner.runner, _inherit_lane_decisions(owner, SimpleNamespace())):
             assert runner.qsa_wmma_enabled is expected
         for key in (("qsa_sparse_attention", "prefill_h256_page256_sparse_rows_ge16"),
@@ -1672,7 +1691,7 @@ def test_qwen4_35b_wmma_attention_is_fast_only():
             assert (variant == "wmma_f16_masked_prefill_f32") is expected
 
 
-def test_bf16_wmma_is_scoped_to_fast_ple_and_indexer_shapes():
+def test_bf16_wmma_is_scoped_to_wide_ple_and_indexer_shapes():
     from hipengine.runtime import gguf_linear as gl
 
     register_gfx1151_kernels(replace=True)
@@ -1691,7 +1710,7 @@ def test_bf16_wmma_is_scoped_to_fast_ple_and_indexer_shapes():
                     expected = 'f32_hidden_f32_out'
                     if 512 <= rows <= 4096:
                         expected = 'k2048_rowtile8_col2_f32_hidden_f32_out'
-                        if profile is ExecutionProfile.FAST:
+                        if profile is not ExecutionProfile.STRICT:
                             expected = 'f16_wmma_f32_hidden_f32_out'
                     assert chosen.key.variant == expected
 
