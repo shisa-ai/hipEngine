@@ -38,6 +38,10 @@ GGUF_PACK8_EXACT_PREFILL_MIN_ROWS_BY_SHAPE = {
 # Q4T16 gate/up rows33-48: exact 18-prompt gate and +9.2-9.6% complete
 # prefill throughput on the gfx1151 Qwen3.8 Q4_K_M artifact.
 GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS = 48
+# Production MoE: dense gate, state output and query on full prefill chunks.
+GGUF_Q4_PACK8_MOE_WMMA_SHAPES = frozenset({
+    (256, 2048, 4096), (256, 4096, 2048), (256, 2048, 8192),
+})
 GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES = frozenset(
     {
         (512, 1_024, 512),
@@ -1533,6 +1537,7 @@ __all__ = [
     "GGUF_PACK8_EXACT_PREFILL_MIN_ROWS_BY_SHAPE",
     "GGUF_Q4_PACK8_WMMA_BULK_PREFILL",
     "GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES",
+    "GGUF_Q4_PACK8_MOE_WMMA_SHAPES",
     "GGUF_Q4_T16_DENSE_LOWM_MAX_ROWS",
     "GGUF_Q4_T16_DENSE_LOWM_SHAPES",
     "GGUF_Q4_T16_DENSE_LOWVGPR128_MAX_ROWS",

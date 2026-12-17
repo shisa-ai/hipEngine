@@ -1955,6 +1955,14 @@ def test_gfx1151_pack8_exact_chunk_reuse(monkeypatch, rows, k, n) -> None:
                     variant="pack8_exact_prefill_tile8x8_bf16_bf16_out")
     assert len(calls) == 1
     assert (calls[0] is exact) == (rows >= 128 and k != 1024)
+    wmma = resolve(backend="hip_gfx1151", layer="linear", quant="gguf_q4_k",
+                   variant="pack8_wmma_prefill_bf16_bf16_out")
+    for enabled in (True, False):
+        with gguf_linear_module.pack8_moe_prefill_session(enabled):
+            launch_gguf_linear(weight, 100, 200, rows, k, n, backend="hip_gfx1151",
+                               runtime="stub", use_wmma_prefill=True, use_gemv_decode=False)
+        expected = wmma if enabled and rows == 256 and k != 1024 else calls[0]
+        assert calls[-1] is expected
 
 
 def test_gfx1151_q4_pack8_bulk_prefill_keeps_exact_outside_qualified_shapes(

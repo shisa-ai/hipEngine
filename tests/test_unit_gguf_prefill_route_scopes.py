@@ -12,6 +12,7 @@ from hipengine.runtime import gguf_linear as linear
 def test_common_prefill_scopes_enter_in_order_and_unwind(monkeypatch, fail_at):
     session = object.__new__(runner.Qwen35GGUFResidentSession)
     session.runner = object()
+    session.use_pack8_moe_prefill = True
     from hipengine.runtime.gguf_launch_policy import LaunchDecisionOwner, own_launch_decision
     from dataclasses import dataclass
     @dataclass(frozen=True)
@@ -56,6 +57,7 @@ def test_common_prefill_scopes_enter_in_order_and_unwind(monkeypatch, fail_at):
             assert own_launch_decision(decision) is decision
             assert own_launch_decision(Decision()) is decision
             assert linear._bulk_prefill_ffn_enabled.get() is True
+            assert linear._pack8_moe_prefill.get() is True
             assert entered == ["q4", "f16", "wide", "q6", "iq"]
             events.append(("body", "body"))
             if fail_at == "body":
@@ -66,6 +68,7 @@ def test_common_prefill_scopes_enter_in_order_and_unwind(monkeypatch, fail_at):
     else:
         with pytest.raises(RuntimeError, match="injected"):
             execute()
+    assert linear._pack8_moe_prefill.get() is False
     peer = Decision()
     assert own_launch_decision(peer) is peer
     assert linear._bulk_prefill_ffn_enabled.get() is False

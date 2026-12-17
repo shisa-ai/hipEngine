@@ -84,6 +84,7 @@ jobs:
         run: |
           # v0.9.0 predates explicit backend selection in two fake-memory
           # fixtures. Supply only their registry key on this CPU-only runner.
+          pytest_args=()
           if [ "$RELEASE_TAG" = v0.9.0 ]; then
             cat > "$RUNNER_TEMP/timesfm_fixture.py" <<'PY'
           import pytest
@@ -97,9 +98,10 @@ jobs:
                   request.getfixturevalue('monkeypatch').setenv('HIPENGINE_BACKEND', 'hip_gfx1151')
           PY
             export PYTHONPATH="$RUNNER_TEMP${PYTHONPATH:+:$PYTHONPATH}"
-            export PYTEST_PLUGINS=timesfm_fixture
+            # Child pytest processes use their own import paths.
+            pytest_args=(-p timesfm_fixture)
           fi
-          uv run --no-sync pytest --suite all -q
+          uv run --no-sync pytest "${pytest_args[@]}" --suite all -q
           git diff --exit-code HEAD -- hipengine pyproject.toml tests
 
       - name: Remove stale build artifacts

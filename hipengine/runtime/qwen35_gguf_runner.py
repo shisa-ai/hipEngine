@@ -486,6 +486,7 @@ from hipengine.runtime.gguf_linear import (
     launch_gguf_linear_triple,
     native_batch_decode_session,
     prefill_f16_staging_session,
+    pack8_moe_prefill_session,
     q4_pack8_dual_wmma_silu_prefill_session,
     q4_t16_unequal_pair_prefill_session,
     q5_raw_mmq_target_session,
@@ -13308,6 +13309,7 @@ class Qwen35GGUFResidentSession:
     use_prefill_f16_staging: bool = False
     use_wide_f16_activation: bool = False
     use_q6_integer_mmq: bool = False
+    use_pack8_moe_prefill: bool = False
     use_q6_dp4a_grouped: bool | None = None
     prefill_chunk_size: int = 0
     prefill_config: PrefillConfig | None = None
@@ -18996,6 +18998,7 @@ class Qwen35GGUFResidentSession:
             q4_t16_unequal_pair_prefill_session(
                 _gguf_q4_t16_unequal_pair_prefill_applies(self.runner)
             ),
+            pack8_moe_prefill_session(self.use_pack8_moe_prefill and not multiple_sequences),
             self._prefill_f16_staging_context(multiple_sequences=multiple_sequences),
             self._wide_f16_activation_context(),
             self._q6_integer_mmq_context(),
