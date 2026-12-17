@@ -199,6 +199,61 @@ def test_reference_matches_incremental_and_sparse_selection(tmp_path: Path):
     assert hidden.shape == (2, spec.hidden_size)
 
 
+def test_generator_mtp_serving_plan_capability(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.models.nemochonk import NEMOCHONK
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=load_weight_index(path),
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        decision = generator.resolve_speculative_mtp_serving_plan(
+            realized_group_rows=1,
+            sampling_mode="greedy_fast",
+            request_mode="explicit",
+        )
+        assert decision.admitted
+        assert decision.selected_candidate_count == 3
+        assert not decision.automatic_eligible
+        sampled = generator.resolve_speculative_mtp_serving_plan(
+            realized_group_rows=1,
+            sampling_mode="sampled",
+            request_mode="explicit",
+        )
+        assert sampled.admitted
+        group = generator.resolve_speculative_mtp_serving_plan(
+            realized_group_rows=2,
+            sampling_mode="greedy_fast",
+            request_mode="explicit",
+        )
+        assert not group.admitted
+        assert group.reason == "nemochonk_mtp_group_above_one_row"
+        depth = generator.resolve_speculative_mtp_serving_plan(
+            realized_group_rows=1,
+            sampling_mode="greedy_fast",
+            candidate_budget=4,
+            request_mode="explicit",
+        )
+        assert not depth.admitted
+        assert depth.reason == "mtp_candidate_depth_unsupported"
+        generator.backend = "hip_gfx1100"
+        other_backend = generator.resolve_speculative_mtp_serving_plan(
+            realized_group_rows=1,
+            sampling_mode="greedy_fast",
+            request_mode="explicit",
+        )
+        assert not other_backend.admitted
+        assert other_backend.reason == "mtp_backend_unsupported"
+    finally:
+        generator.close()
+
+
 def test_reference_router_bias_variants(tmp_path: Path):
     params = tiny_params(pattern="ME")
     path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)

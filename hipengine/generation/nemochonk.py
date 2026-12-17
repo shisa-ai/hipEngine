@@ -124,6 +124,7 @@ class NemochonkGenerator:
     supports_stream_many = False
     supports_resident_session_kv = False
     supports_stream_logprobs = False
+    resident_capacity = 1
     server_plain_ar_max_active_requests = 1
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
@@ -218,6 +219,68 @@ class NemochonkGenerator:
             enable_thinking=enable_thinking,
             add_generation_prompt=add_generation_prompt,
             reasoning_effort=reasoning_effort,
+        )
+
+    def speculative_candidate_budget_default(self) -> int:
+        """Default candidate depth for the checkpoint's sequential MTP head."""
+
+        if self.spec.mtp is None:
+            return 1
+        return max(1, int(self.spec.mtp.depth))
+
+    def resolve_speculative_mtp_serving_plan(
+        self,
+        *,
+        realized_group_rows: int,
+        sampling_mode: str,
+        resident_capacity: int | None = None,
+        candidate_budget: int | None = None,
+        kv_storage: str = "auto",
+        memory_fit: bool = True,
+        request_mode: str = "automatic",
+    ):
+        """Resolve the model-plugin MTP capability declaration for this cell."""
+
+        from hipengine.speculative.serving import (
+            SpeculativeMTPServingKey,
+            resolve_speculative_mtp_serving_plan,
+        )
+
+        requested_kv = str(kv_storage or "auto")
+        effective_kv = "bf16" if requested_kv == "auto" else requested_kv
+        key = SpeculativeMTPServingKey(
+            artifact_sha256=None,
+            artifact_size_bytes=None,
+            content_verified=False,
+            backend=str(self.backend),
+            target_arch=str(hip_target_arch_for_backend(self.backend)),
+            weight_quant=str(
+                getattr(self.model_plugin, "default_quant", NEMOCHONK_DEFAULT_QUANT)
+                or NEMOCHONK_DEFAULT_QUANT
+            ),
+            kv_storage=effective_kv,
+            kv_layout="uniform",
+            realized_group_rows=int(realized_group_rows),
+            resident_capacity=int(
+                resident_capacity
+                if resident_capacity is not None
+                else getattr(self, "resident_capacity", 1)
+            ),
+            candidate_budget=int(
+                candidate_budget
+                if candidate_budget is not None
+                else self.speculative_candidate_budget_default()
+            ),
+            sampling_mode=str(sampling_mode),
+            memory_fit=bool(memory_fit),
+        )
+        resolver = getattr(
+            self.model_plugin, "resolve_speculative_mtp_serving_plan", None
+        )
+        if callable(resolver):
+            return resolver(key=key, request_mode=str(request_mode))
+        return resolve_speculative_mtp_serving_plan(
+            (), key=key, request_mode=str(request_mode)
         )
 
     # -- lifecycle ---------------------------------------------------------
@@ -455,7 +518,13 @@ class NemochonkGenerator:
                     draft_hidden = np.asarray(hidden_part[-1], dtype=np.float32)
             if draft_logits is None or draft_hidden is None:
                 raise RuntimeError("MTP prefill returned no draft logits")
-            depth = max(1, int(mtp.depth))
+            depth = max(
+                1,
+                min(
+                    int(mtp.depth),
+                    int(getattr(self, "speculative_candidate_budget", mtp.depth)),
+                ),
+            )
             while True:
                 raise_if_generation_deadline_expired(request)
                 n = runner.position

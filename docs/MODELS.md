@@ -45,6 +45,7 @@ not download missing files. See [GGUF loading](reference/GGUF.md) and the
 | Laguna S 2.1 | [GGUF `Q4_K_M`](https://huggingface.co/poolside/Laguna-S-2.1-GGUF); BF16 DFlash drafter is an explicit opt-in | — | Yes | — | [Laguna](campaigns/LAGUNA.md) |
 | Gemma 4 | 26B-A4B: GGUF `UD-Q4_K_XL` | Text/chat and images | Text/chat; vision registered | — | [Gemma 4](model-cards/MODEL-GEMMA4.md) |
 | Maple-Preview 20B-A1B | [2-bit MLX](https://huggingface.co/deepgrove/maple-preview-2bit-mlx) | Yes | Yes | Python API only | [Maple](campaigns/MAPLE.md) |
+| Mistral Large 5 / NemoChonk | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), BF16 trunk + MXFP4 expert banks | — | Yes: text/chat, AR and explicit MTP | — | [Model card](model-cards/MODEL-NEMOCHONK.md) |
 
 Dynamic-GGUF coverage is artifact-specific: the integration packet measured
 single-request execution on the RX 7900 XTX and records known

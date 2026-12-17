@@ -140,6 +140,18 @@ Gemma 4 serves through the whole-request assistant-head provider
 (`gemma4_mtp.py`), not the staged adapter seam; both blocking and streaming
 routes reach the provider and refuse by name when unconfigured.
 
+### NemoChonk / Mistral Large 5 (model-owned sequential drafter)
+
+| Backend | KV | Width/depth | Sampling | Automatic today | Explicit today |
+| --- | --- | --- | --- | --- | --- |
+| gfx1151 | bf16 | C1, K≤3 (checkpoint depth 3) | greedy_fast, processed_argmax, sampled | no (no retained evidence rows) | yes through the model capability declaration and model-owned `generate_speculative_mtp_detailed` / `SamplingParams(speculative_mtp=True)` route; gfx1100 refused by name (`mtp_backend_unsupported`) |
+
+The single-layer MTP head lives in the checkpoint and runs through
+`NemochonkGenerator`, not the shared staged adapter. Short real-checkpoint
+runs matched AR and MTP token-for-token for greedy 24-token and sampled
+16-token requests; group width above one row and depth above three are refused
+by name. See [the model card](model-cards/MODEL-NEMOCHONK.md).
+
 ### Compact DMS
 
 Speculative serving is refused by name with its clearing setting

@@ -13,6 +13,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from hipengine.models.registry import register_model
+from hipengine.speculative.serving import (
+    SpeculativeMTPServingDecision,
+    SpeculativeMTPServingImplementation,
+    SpeculativeMTPServingKey,
+    resolve_speculative_mtp_serving_plan,
+    unsupported_contract,
+)
 
 NEMOCHONK_NAME = "nemochonk"
 NEMOCHONK_ARCHITECTURES = (
@@ -574,6 +581,54 @@ class NemochonkModel:
     mtp_supported: bool = True
     mtp_scope: str = "single-layer sequential MTP drafter"
     generation_surfaces: tuple[str, ...] = ("text",)
+    # One resident row, BF16 KV, and the checkpoint's depth-3 sequential
+    # drafter. No retained evidence rows exist yet, so explicit requests admit
+    # on this capability declaration and automatic serving stays off.
+    speculative_mtp_serving_implementations: tuple[
+        SpeculativeMTPServingImplementation, ...
+    ] = (
+        SpeculativeMTPServingImplementation(
+            name="nemochonk_mtp_bf16_c1_chain",
+            kv_storage="bf16",
+            backends=(("hip_gfx1151", "gfx1151"),),
+            max_candidate_count=3,
+            max_group_rows=1,
+            group_rejection_reason="nemochonk_mtp_group_above_one_row",
+            sampling_modes=("greedy_fast", "processed_argmax", "sampled"),
+            automatic_eligible=False,
+        ),
+    )
+
+    def resolve_speculative_mtp_serving_plan(
+        self,
+        *,
+        key: SpeculativeMTPServingKey,
+        request_mode: str = "automatic",
+    ) -> SpeculativeMTPServingDecision:
+        """Resolve the NemoChonk MTP capability declaration before mutation."""
+
+        candidates = [
+            implementation
+            for implementation in self.speculative_mtp_serving_implementations
+            if implementation.kv_storage == key.kv_storage
+        ]
+        compatible = [
+            implementation
+            for implementation in candidates
+            if (key.backend, key.target_arch) in implementation.backends
+        ]
+        for implementation in compatible:
+            if key.sampling_mode in implementation.sampling_modes:
+                return implementation.resolve(key, request_mode=request_mode)
+        if candidates:
+            return (compatible or candidates)[0].resolve(
+                key, request_mode=request_mode
+            )
+        return unsupported_contract(
+            resolve_speculative_mtp_serving_plan(
+                (), key=key, request_mode=request_mode
+            )
+        )
 
     def layer_sequence(self) -> tuple[str, ...]:
         return (
