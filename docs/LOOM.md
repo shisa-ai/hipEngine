@@ -126,8 +126,50 @@ isolation, but replacing only the head did not materially improve generation.
 That is not evidence for making it the default. Check each source file's
 license and notices separately from those of [HRX](https://github.com/ROCm/hrx-system).
 
-The next comparisons are grouped expert execution, dense prefill, wider
-speculative verification and mixed execution schedules. For Ornith, start
-with its raw Q5_K projection rather than assuming the Qwen4 layout applies.
-Measure graph eligibility separately from arithmetic. A graph threshold in
-one model family does not establish the same problem in another.
+### Qwen4 dense prefill
+
+Use the pinned package above as a **trusted source directory**, separate from
+the GGUF model path. The runtime reads `program/kernel/q8_matrix_pfmoe.loom`
+and `program/shared/motif/tensor/matrix_publication.loom`. The live tests also
+need the GGUF shards under `parameter/` and the Q6 source dependencies.
+
+```bash
+export LOOM_QWEN4_PACKAGE=/path/to/trusted/package
+uv run pytest -s tests/test_live_loom_q6.py tests/test_live_loom_q8.py
+export HIPENGINE_QWEN4_LOOM_PACKAGE="$LOOM_QWEN4_PACKAGE"
+hipengine serve --model "$MODEL" --backend hip_gfx1100 --execution-profile production
+```
+
+Without the source path, hipEngine runs native HIP. With it, production
+selects `linear/gguf_q8_0/loom_q8_128x256_f32_f32_out` for raw Qwen4
+attention and recurrent projections with 128–4096 rows and (input, output)
+widths (2048, 8192), (2048, 4096) or (4096, 2048). Strict, decode, repacked
+weights and other shapes keep their existing paths. Set
+`HIPENGINE_KERNEL_CENSUS=1` before startup and inspect
+`hipengine.kernels.launch_census.snapshot()['rows']` after `LLM.generate()`
+for the variant under `symbol`. The context-local dispatch recorder in the
+calling thread need not see worker launches. Restart the runner to change
+source packages. Missing files or a
+compiler error on an eligible projection fail the request.
+
+The first eligible call prepares three modules and runner-local scratch.
+Native HIP converts FP32 to BF16. Loom multiplies BF16 activations by signed
+codes, applies block scales in FP32 and rounds the result to BF16. HIP expands
+the result to FP32. This changes arithmetic. The live test compares sampled
+columns on every row against float64, checks the full output for nonfinite
+values and replays the mixed graph with a different input.
+
+### Other candidates
+
+Qwen4 grouped experts require a different route table. The prototype read
+hipEngine's 64-bit expert IDs, built 128-lane task records and returned to
+HIP for the weighted sum. The Loom gate writes FP16 intermediates, not the
+BF16 buffers expected by native down projections. Treat gate and down as a
+unit. Similarly, DFlash2's small Loom projections read raw Q8_0, not the
+native drafter's tile-16 weights. Changing the drafter must preserve the
+projected context, per-layer KV append positions and target acceptance.
+
+For Ornith, start with its raw Q5_K projection rather than assuming the
+Qwen4 layout applies. Measure graph eligibility separately from arithmetic.
+A graph threshold in one model family does not establish the same problem in
+another.

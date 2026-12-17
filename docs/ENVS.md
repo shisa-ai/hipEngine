@@ -777,6 +777,7 @@ use.
 | `HIPENGINE_QWEN4_EXP_GR_WRITE_NORM` | retired; ignored | Residual writes defer into the next norm for chunks of at least 1,024 rows. Short chunks and incompatible consumers keep separate writes. |
 | `HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE` | retired; ignored | Profiles publish `Q8DenseWidePolicy` on generators/runners without process writes; unbound callers keep the exact parent. `resolve_q8_dense_wide_policy(owner)` reports selection and `q8_dense_wide_policy(owner, policy)` binds a restoring diagnostic override. Dense-route, layer-gate, last-row, halo-box, layer-2, sweep and candidate-AR diagnostics use owner controls. Profile-gap accepts `--q8-dense-wide on\|off` and `--q8-dense-wide-layers`; omitted axes preserve the bound value. |
 | `HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE_LAYERS` | retired; ignored | Explicit `Q8DenseWidePolicy.layers` owns the layer scope: `None` means all layers and `{0}` selects layer zero. Layer-2 candidates declare `q8_dense_wide_layers`; shared binders and prefill-restore A/B preserve enablement when changing only scope. Candidate AR keeps legacy `--override` spelling with explicit owner binding; profile-gap rejects it in favor of dedicated options. |
+| `HIPENGINE_QWEN4_LOOM_PACKAGE` | unset | Trusted local [Loom program directory](LOOM.md) for Qwen4 raw Q8_0 prefill. Requires `loom-compile` on `PATH`. Without the external source, use native HIP. Strict ignores it. |
 | `HIPENGINE_QWEN4_EXP_Q8_DENSE_WIDE_SHORT_ROWS` | profile-selected | Admits rows 9-256 to the dense-wide owner under the short-prompt gate. |
 | `HIPENGINE_QWEN4_EXP_Q8_DENSE_SPLIT_LAYERS` | profile-selected | Comma-separated layers on the split-operand dense WMMA route. |
 | `HIPENGINE_QWEN4_EXP_Q8_DOWN_VARIANT` | retired | No longer read. The execution profile publishes `q8_down_variant` on its generator and runners: UD production uses the guarded blockscale fallback; other plans and unbound calls use the unguarded WMMA parent. Diagnostic arms bind `q8_down_variant(owner, variant)`. The separate `Q8_0_SELECTED_WMMA_DOWN` gate, guarded risk-buffer ABI and strict fallback chain are unchanged. |
@@ -922,7 +923,7 @@ artifacts or explicitly opt into GPU-gated suites. They are not product knobs.
 
 | Variable | Default | Values / notes |
 | --- | --- | --- |
-| `LOOM_QWEN4_PACKAGE` | unset | Test only. Local trusted Qwen4 Loom package with `program/kernel/` and `parameter/` for `tests/test_live_loom_q6.py`. Requires `loom-compile` on `PATH`. |
+| `LOOM_QWEN4_PACKAGE` | unset | Test only. Local trusted Qwen4 Loom package with `program/kernel/` and `parameter/` for `tests/test_live_loom_q6.py` and `tests/test_live_loom_q8.py`. Requires `loom-compile` on `PATH`. |
 | `HIPENGINE_RUN_CUDA_SM120A` | unset | Master opt-in for the CUDA sm120a (B300-class) GPU test suites. Must be `1`, paired with `HIPENGINE_CUDA_ARCH=sm_120a`. |
 | `HIPENGINE_RUN_CUDA_CUTLASS_ATTENTION_GATE` | unset | Additional opt-in for the CUTLASS attention gate test; also requires `HIPENGINE_CUTLASS_DIR` and `libcudart.so.13`. |
 | `HIPENGINE_RUN_CUDA_LT_FIXTURE_GATE` | unset | Opt-in for the LT fixture gate of the CUDA sm120a batch-encoder test. |

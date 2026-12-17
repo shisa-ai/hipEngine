@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field, replace
 import contextvars
+from pathlib import Path
 import math
 import os
 import time
@@ -109,6 +110,9 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
     qwen4_exp_qsa_wmma_gather_kv_f16,
     qwen4_exp_qsa_wmma_selection_mask,
 )
+from hipengine.kernels.hip_gfx1100.quant.loom_q8 import (
+    LoomQ8, SHAPES as LOOM_Q8_SHAPES, VARIANT as LOOM_Q8_VARIANT,
+)
 from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     Q5K_VERIFY_GATE_VARIANT,
     VERIFY_MAP_VARIANT,
@@ -202,6 +206,7 @@ from hipengine.runtime.gguf_linear import (
     wmma_prefill_weight_filter_session,
     wmma_prefill_session,
     GGUF_OUTPUT_F32,
+    _record_gguf_linear_dispatch,
     launch_gguf_linear,
     launch_gguf_linear_decode_rows,
     q8_mmq_lane_session,
@@ -282,6 +287,46 @@ def qwen4_exp_lm_head_variant(
     return None
 
 
+_LOOM_Q8 = contextvars.ContextVar('qwen4_loom_q8', default=None)
+
+
+@contextlib.contextmanager
+def _loom_prefill(owner, rows):
+    package = getattr(owner, 'loom_package', None)
+    token = _LOOM_Q8.set(owner if package and 128 <= rows <= 4096 else None)
+    try:
+        yield
+    finally:
+        _LOOM_Q8.reset(token)
+
+
+def _prefill_projection(weight, x, y, rows, k, n, *, activation_dtype, output_dtype, stream, runtime):
+    owner = _LOOM_Q8.get()
+    if (owner is not None and 128 <= rows <= 4096 and (k, n) in LOOM_Q8_SHAPES
+            and activation_dtype == GGUF_ACTIVATION_F32 and output_dtype == GGUF_OUTPUT_F32
+            and weight.spec.layout == LAYOUT_RAW_GGUF and weight.spec.source.shape == (n, k)):
+        key = KernelKey(weight.backend, 'linear', weight.spec.quant_key, LOOM_Q8_VARIANT)
+        if is_registered(key):
+            workspace = getattr(owner, '_loom_q8', None)
+            if workspace is None:
+                workspace = LoomQ8(Path(owner.loom_package), backend=owner.backend, runtime=owner.runtime)
+                owner._loom_q8 = workspace
+                owner._loom_q8_package = owner.loom_package
+            elif owner._loom_q8_package != owner.loom_package:
+                raise RuntimeError('restart the runner to change the Loom package')
+            if workspace.runtime is not runtime or workspace.backend != weight.backend:
+                raise RuntimeError('Loom prefill workspace runtime or backend mismatch')
+            op = resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+            op(x, weight.allocation('raw').tensor.ptr, y, rows, k, n,
+               stream=stream, runtime=runtime, library=workspace)
+            _record_gguf_linear_dispatch(backend=key.backend, layer=key.layer, quant=key.quant,
+                variant=key.variant, abi='raw', rows=rows, in_features=k, out_features=n,
+                activation_dtype=activation_dtype, output_dtype=output_dtype)
+            return
+    launch_gguf_linear(weight, x, y, rows, k, n, activation_dtype=activation_dtype,
+                       output_dtype=output_dtype, stream=stream, runtime=runtime)
+
+
 def _launch_qwen4_exp_dense_pair(
     weight_a, weight_b, x_ptr, out_a_ptr, out_b_ptr, rows, in_features,
     out_features_a, out_features_b, *, stream=0, runtime=None,
@@ -297,7 +342,7 @@ def _launch_qwen4_exp_dense_pair(
     with scope:
         for weight, output, n in ((weight_a, out_a_ptr, out_features_a),
                                   (weight_b, out_b_ptr, out_features_b)):
-            launch_gguf_linear(weight, x_ptr, output, rows, in_features, n,
+            _prefill_projection(weight, x_ptr, output, rows, in_features, n,
                 activation_dtype=GGUF_ACTIVATION_F32, output_dtype=GGUF_OUTPUT_F32,
                 stream=stream, runtime=runtime)
 
@@ -3330,7 +3375,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
     ):
         if cache_only and slot in {"attn_q", "index_q"}:
             continue
-        project = launch_gguf_linear_decode_rows if cache_only else launch_gguf_linear
+        project = launch_gguf_linear_decode_rows if cache_only else _prefill_projection
         project(
             weights.projections[slot],
             mixed_ptr,
@@ -3783,7 +3828,7 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
     )
     if gated_f16:
         declare_f16_mirror(scratch.gated.ptr, count * q_width, gated_f16)
-    launch_gguf_linear(
+    _prefill_projection(
         weights.projections["attn_output"],
         scratch.gated.ptr,
         scratch.output.ptr,
@@ -10595,7 +10640,7 @@ def run_qwen4_exp_gdn_token_mixer(
         raise RuntimeError(
             "GDN state-row capture requested but this chunk ran "
             f"{sorted(captured) or 'no capturing owner'}")
-    launch_gguf_linear(
+    _prefill_projection(
         weights["ssm_out"],
         scratch.core.ptr,
         scratch.output.ptr,
@@ -13297,6 +13342,7 @@ class Qwen4ExpGGUFResidentModelRunner:
                 _q4k_rowtile_owner_context(self),
                 self._q8_mmq_prefill_context(),
                 self._wide_f16_activation_context(),
+                _loom_prefill(self, size),
                 _qwen4_exp_q8_tile_scope(self),
             ):
                 chunk_kwargs = dict(
@@ -13506,6 +13552,9 @@ class Qwen4ExpGGUFResidentModelRunner:
         self._verify_rows_buffers = {}
         self._verify_rows_capacity = 0
         self._pending_verify_block = None
+        if getattr(self, '_loom_q8', None) is not None:
+            self._loom_q8.close()
+            self._loom_q8 = None
         if self._q8_mmq_weight_sidecars is not None:
             self._q8_mmq_weight_sidecars.close()
             self._q8_mmq_weight_sidecars = None
