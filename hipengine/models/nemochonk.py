@@ -8,6 +8,7 @@ with their block's mixer sublayer index.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -78,6 +79,9 @@ class NemochonkMTPConfig:
     dsa_norm_eps: float
     dsa_fp8_indexer: bool
     dsa_fp8_kv_cache: bool
+    dsa_q_amax_floor: float
+    dsa_k_amax_floor: float
+    dsa_fp8_kv_cache_scale_floor: float
 
 
 @dataclass(frozen=True)
@@ -123,6 +127,9 @@ class NemochonkSpec:
     indexer_norm_eps: float
     dsa_fp8_indexer: bool
     dsa_fp8_kv_cache: bool
+    dsa_fp8_indexer_q_amax_floor: float
+    dsa_fp8_indexer_k_amax_floor: float
+    dsa_fp8_kv_cache_scale_floor: float
     # activation
     activation_clamp_scale: float
     # MTP
@@ -245,6 +252,15 @@ def _optional_float(value: Any, name: str) -> float | None:
     if value is None:
         return None
     return float(value)
+
+
+def _nonnegative_floor(value: Any, name: str, *, default: float = 0.0) -> float:
+    floor = float(default if value is None else value)
+    if not math.isfinite(floor) or floor < 0.0:
+        raise NemochonkCapabilityMiss(
+            f"{name} must be a finite non-negative number, got {value!r}"
+        )
+    return floor
 
 
 def _parse_sharing(dsa: Mapping[str, Any], pattern: str, blocks: Sequence[NemochonkBlockSpec]) -> list[NemochonkBlockSpec]:
@@ -390,6 +406,20 @@ def parse_nemochonk_spec(config: Mapping[str, Any]) -> NemochonkSpec:
             dsa_norm_eps=float(mtp_dsa.get("norm_eps", dsa.get("norm_eps", 1e-6))),
             dsa_fp8_indexer=bool(mtp_dsa.get("fp8_indexer", True)),
             dsa_fp8_kv_cache=bool(mtp_dsa.get("fp8_kv_cache", False)),
+            dsa_q_amax_floor=_nonnegative_floor(
+                mtp_dsa.get("fp8_indexer_q_amax_floor"),
+                "mtp.dsa.fp8_indexer_q_amax_floor",
+                default=1e-10,
+            ),
+            dsa_k_amax_floor=_nonnegative_floor(
+                mtp_dsa.get("fp8_indexer_k_amax_floor"),
+                "mtp.dsa.fp8_indexer_k_amax_floor",
+                default=1e-10,
+            ),
+            dsa_fp8_kv_cache_scale_floor=_nonnegative_floor(
+                mtp_dsa.get("fp8_kv_cache_scale_floor"),
+                "mtp.dsa.fp8_kv_cache_scale_floor",
+            ),
         )
         if mtp.norm_strategy not in ("megatron", "eagle"):
             raise NemochonkCapabilityMiss(f"unsupported MTP norm_strategy {mtp.norm_strategy!r}")
@@ -441,6 +471,20 @@ def parse_nemochonk_spec(config: Mapping[str, Any]) -> NemochonkSpec:
         indexer_norm_eps=float(dsa.get("norm_eps", 1e-6)),
         dsa_fp8_indexer=bool(dsa.get("fp8_indexer", True)),
         dsa_fp8_kv_cache=bool(dsa.get("fp8_kv_cache", False)),
+        dsa_fp8_indexer_q_amax_floor=_nonnegative_floor(
+            dsa.get("fp8_indexer_q_amax_floor"),
+            "dsa.fp8_indexer_q_amax_floor",
+            default=1e-10,
+        ),
+        dsa_fp8_indexer_k_amax_floor=_nonnegative_floor(
+            dsa.get("fp8_indexer_k_amax_floor"),
+            "dsa.fp8_indexer_k_amax_floor",
+            default=1e-10,
+        ),
+        dsa_fp8_kv_cache_scale_floor=_nonnegative_floor(
+            dsa.get("fp8_kv_cache_scale_floor"),
+            "dsa.fp8_kv_cache_scale_floor",
+        ),
         activation_clamp_scale=float(config.get("squared_relu_tanh_clamp_scale", 16.0)),
         mtp=mtp,
         vision_declared=vision,

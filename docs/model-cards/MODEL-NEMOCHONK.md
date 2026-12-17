@@ -10,8 +10,12 @@ The pinned checkpoint is `mistralai/NemoChonk-Nano-95B-A7B-Preview`
 (snapshot `9cd610c3f4de49ebdaed5ca745acee74757713d6`). hipEngine runs its
 text decoder and checkpoint MTP head from the original safetensors layout:
 BF16 trunk weights plus MXFP4 routed-expert banks, with no GGUF conversion and
-no torch import on the generation path. The vision tower declared by the
-checkpoint is not implemented.
+no torch import on the generation path. The checkpoint declares FP8 for its
+sparse indexer (trunk and MTP) and trunk KV cache; `HIPENGINE_NEMOCHONK_FP8=auto`
+follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
+attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
+`indexer`, `kv`, or `both` force individual paths. The vision tower declared by
+the checkpoint is not implemented.
 
 ## Geometry and model contract
 
@@ -42,7 +46,7 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
 | `hipengine/runtime/nemochonk_device.py` | resident device runner, GDP state/snapshots, sparse MQA/indexer, grouped MoE, dense projections, MTP runner |
-| `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, sparse MQA/indexer, MXFP4 grouped experts, router top-k |
+| `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
 | `hipengine/generation/nemochonk.py` | generator, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver |
 
@@ -58,11 +62,10 @@ for rollback.
 Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
-- `pytest tests/test_nemochonk_units.py`: 9 passed (spec, loader, tokenizer,
-  reference, MXFP4 decoder, MTP serving-plan capability).
-- `pytest tests/test_gpu_nemochonk.py`: 12 passed (tiny checkpoints covering
-  GDP, sparse indexer, MXFP4 experts, MTP, exact verification and snapshot
-  restore).
+- `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
+  tests/test_gpu_nemochonk.py`: 50 passed (spec, loader, tokenizer, reference,
+  MXFP4/E4M3 quantization, FP8 indexer/KV/MTP paths, GDP, sparse indexer,
+  MXFP4 experts, MTP, exact verification and snapshot restore).
 - Real-checkpoint greedy generation: prompt `"The capital of France is"`,
   24 tokens, `temperature=0.0`, `top_p=1.0`, `ignore_eos=True` produced
   `" Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The
@@ -74,6 +77,15 @@ libraries, 2026-12-18) against the pinned snapshot above:
   `<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]...[/INST]`.
   The model produced a sensible `[THINK]` response to a short arithmetic
   prompt.
+- Real-checkpoint FP8 vs BF16 comparison (pinned snapshot, gfx1151, shared
+  host): 24-token greedy AR and MTP token ids and text were identical. Median
+  24-token AR was 1.341 s (FP8) against 1.338 s (BF16), and MTP 1.008 s against
+  1.005 s. Teacher-forced mean NLL over three fixed continuations was
+  0.4758/0.4909 (capital), 0.5812/0.5862 (code), and 1.2038/1.1975 (long) for
+  FP8/BF16; top-1 agreed on every scored logit row. At 2560-token context,
+  prefill was 10.97 s against 10.92 s, 8-token AR 11.38 s against 11.35 s, and
+  MTP 11.46 s against 11.42 s, with identical generated ids and MTP acceptance
+  stats. FP8 halves trunk KV cache bytes.
 - Product path exercised through `hipengine.LLM(snapshot,
   max_sequence_length=4096)`: `LLM.generate(...)` returned the continuation
   above and `LLM.generate(..., SamplingParams(..., speculative_mtp=True))`
@@ -88,8 +100,12 @@ in a persistent process after load, prompt `"The capital of France is"`,
 
 | Path | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
-| Autoregressive | 1.390 s | 17.3 tok/s |
-| Speculative MTP (depth 3) | 1.048 s | 22.9 tok/s |
+| Autoregressive (default FP8 path) | 1.341 s | 17.9 tok/s |
+| Speculative MTP (depth 3, default FP8 path) | 1.008 s | 23.8 tok/s |
+
+BF16 (`HIPENGINE_NEMOCHONK_FP8=off`) measured 1.338 s AR and 1.005 s MTP on the
+same run; the FP8 paths are within 0.3% on decode and 0.7% on 2560-token
+prefill.
 
 Supporting measurements from the same host:
 
@@ -121,10 +137,12 @@ elementwise/normalization glue.
 - **Context qualification.** The resident context defaults to
   `min(max_position_embeddings, 8192)` and was exercised at 4096 tokens. The
   sparse attention path beyond the dense threshold is covered by tiny GPU
-  fixtures, not by a real-checkpoint long-context quality or speed run.
+  fixtures and a real-checkpoint 2560-token prefill plus 8-token greedy AR/MTP
+  run (identical output to BF16); boundary and long-generation qualification
+  remain open.
 - **MTP admission.** Explicit requests are admitted by the model capability
-  declaration on `gfx1151` (`bf16` KV, one row, depth ≤3, greedy and sampled
-  modes). Automatic MTP is off because there are no retained serving-evidence
+  declaration on `gfx1151` (`bf16` KV, FP8 indexer per checkpoint, one row,
+  depth ≤3, greedy and sampled modes). Automatic MTP is off because there are no retained serving-evidence
   rows. MTP is a single-layer sequential drafter; sampled MTP has only short
   real-checkpoint and tiny-fixture coverage.
 - **Quality and comparison gates.** No gold-text NLL, task battery, or

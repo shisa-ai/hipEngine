@@ -2,8 +2,9 @@
 
 The reference mirrors the BF16 activation boundaries of the runtime while
 accumulating projections in FP32.  It is the oracle for the tiny synthetic
-checkpoint tests; it does not simulate FP8 activation quantization or MXFP8
-trunk quantization (the loader keeps the BF16 trunk weights).
+checkpoint tests; it also simulates the checkpoint FP8 indexer and FP8 KV
+cache contracts.  MXFP8 trunk weight quantization is not simulated (the
+loader keeps the BF16 trunk weights).
 """
 
 from __future__ import annotations
@@ -15,6 +16,11 @@ import numpy as np
 
 from hipengine.loading.nemochonk import NemochonkHostWeights, round_bf16
 from hipengine.models.nemochonk import NemochonkSpec
+from hipengine.quant.mxfp import (
+    E4M3_VALUES,
+    quantize_e4m3_dequant_blocks,
+    quantize_e4m3_rows,
+)
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -117,12 +123,60 @@ class NemochonkReference:
         weights: NemochonkHostWeights,
         *,
         capacity: int = 4096,
+        fp8_indexer: bool | None = None,
+        fp8_kv_cache: bool | None = None,
+        mtp_fp8_indexer: bool | None = None,
+        mtp_fp8_kv_cache: bool | None = None,
     ) -> None:
         self.spec = spec
         self.weights = weights
         self.capacity = int(capacity)
+        self.fp8_indexer = (
+            spec.dsa_fp8_indexer if fp8_indexer is None else bool(fp8_indexer)
+        )
+        self.fp8_kv_cache = (
+            spec.dsa_fp8_kv_cache if fp8_kv_cache is None else bool(fp8_kv_cache)
+        )
+        if spec.mtp is not None:
+            self.mtp_fp8_indexer = (
+                spec.mtp.dsa_fp8_indexer
+                if mtp_fp8_indexer is None
+                else bool(mtp_fp8_indexer)
+            )
+            self.mtp_fp8_kv_cache = (
+                spec.mtp.dsa_fp8_kv_cache
+                if mtp_fp8_kv_cache is None
+                else bool(mtp_fp8_kv_cache)
+            )
+        else:
+            self.mtp_fp8_indexer = bool(mtp_fp8_indexer)
+            self.mtp_fp8_kv_cache = bool(mtp_fp8_kv_cache)
         self._expert_cache: dict[tuple[int, str, int], np.ndarray] = {}
         self.state = NemochonkReferenceState(capacity=self.capacity)
+
+    @staticmethod
+    def _quantize_indexer_q(
+        values: np.ndarray, amax_floor: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        codes, scales = quantize_e4m3_rows(values, amax_floor=amax_floor)
+        return E4M3_VALUES[codes].astype(np.float32), scales
+
+    @staticmethod
+    def _quantize_indexer_k(
+        values: np.ndarray, amax_floor: float
+    ) -> np.ndarray:
+        codes, scales = quantize_e4m3_rows(values, amax_floor=amax_floor)
+        return (E4M3_VALUES[codes].astype(np.float32) * scales[..., None]).astype(
+            np.float32
+        )
+
+    @staticmethod
+    def _quantize_kv(values: np.ndarray, amax_floor: float) -> np.ndarray:
+        width = int(values.shape[-1])
+        block_size = min(128, width) if width > 0 else 1
+        return quantize_e4m3_dequant_blocks(
+            values, block_size, amax_floor=amax_floor
+        )
 
     # -- state -------------------------------------------------------------
     def reset(self, *, capacity: int | None = None) -> None:
@@ -271,6 +325,20 @@ class NemochonkReference:
         weights_scale = np.float32(
             (spec.index_head_dim ** -0.5) * (spec.index_n_heads ** -0.5)
         )
+        if self.fp8_indexer:
+            q_values, q_scales = self._quantize_indexer_q(
+                q.astype(np.float32), spec.dsa_fp8_indexer_q_amax_floor
+            )
+            weights_scaled = (
+                weights.astype(np.float32) * q_scales * weights_scale
+            )
+            k_values = self._quantize_indexer_k(
+                k.astype(np.float32), spec.dsa_fp8_indexer_k_amax_floor
+            )
+        else:
+            q_values = q.astype(np.float32)
+            weights_scaled = weights.astype(np.float32) * weights_scale
+            k_values = k.astype(np.float32)
         required = int(np.max(positions)) + 1
         cache = self.state.indexer_k.get(block)
         if cache is None or cache.shape[0] < required:
@@ -282,7 +350,7 @@ class NemochonkReference:
                 new_cache[: cache.shape[0]] = cache
             cache = new_cache
         for t in range(normed.shape[0]):
-            cache[positions[t]] = k[t]
+            cache[positions[t]] = k_values[t]
         self.state.indexer_k[block] = cache
 
         results: list[np.ndarray] = []
@@ -290,11 +358,9 @@ class NemochonkReference:
             end = int(positions[t]) + 1
             keys = cache[:end].astype(np.float32)
             # dots: [heads, end]
-            dots = np.einsum("hd,sd->hs", q[t].astype(np.float32), keys)
+            dots = np.einsum("hd,sd->hs", q_values[t], keys)
             dots = np.maximum(dots, 0.0)
-            score = np.sum(
-                dots * (weights[t].astype(np.float32) * weights_scale)[:, None], axis=0
-            )
+            score = np.sum(dots * weights_scaled[t][:, None], axis=0)
             results.append(score)
         return results
 
@@ -313,6 +379,9 @@ class NemochonkReference:
         )
         k = _linear(normed, w[f"{prefix}.wk.weight"]).reshape(tokens, spec.kv_width)
         v = _linear(normed, w[f"{prefix}.wv.weight"]).reshape(tokens, spec.kv_width)
+        if self.fp8_kv_cache:
+            k = self._quantize_kv(k, spec.dsa_fp8_kv_cache_scale_floor)
+            v = self._quantize_kv(v, spec.dsa_fp8_kv_cache_scale_floor)
         cache_len = max(self.capacity, int(positions.max()) + 1)
         k_cache = self.state.mqa_k.get(block)
         if k_cache is None or k_cache.shape[0] < cache_len:
@@ -570,6 +639,20 @@ class NemochonkReference:
         weights_scale = np.float32(
             (mtp.dsa_head_dim ** -0.5) * (mtp.dsa_n_heads ** -0.5)
         )
+        if self.mtp_fp8_indexer:
+            q_values, q_scales = self._quantize_indexer_q(
+                q.astype(np.float32), mtp.dsa_q_amax_floor
+            )
+            weights_scaled = (
+                weights.astype(np.float32) * q_scales * weights_scale
+            )
+            k_values = self._quantize_indexer_k(
+                k.astype(np.float32), mtp.dsa_k_amax_floor
+            )
+        else:
+            q_values = q.astype(np.float32)
+            weights_scaled = weights.astype(np.float32) * weights_scale
+            k_values = k.astype(np.float32)
         required = int(np.max(positions)) + 1
         cache = self.state.mtp_indexer_k
         if cache is None or cache.shape[0] < required:
@@ -580,17 +663,15 @@ class NemochonkReference:
                 new_cache[: cache.shape[0]] = cache
             cache = new_cache
         for t in range(normed.shape[0]):
-            cache[positions[t]] = k[t]
+            cache[positions[t]] = k_values[t]
         self.state.mtp_indexer_k = cache
         results: list[np.ndarray] = []
         for t in range(normed.shape[0]):
             end = int(positions[t]) + 1
             keys = cache[:end].astype(np.float32)
-            dots = np.einsum("hd,sd->hs", q[t].astype(np.float32), keys)
+            dots = np.einsum("hd,sd->hs", q_values[t], keys)
             dots = np.maximum(dots, 0.0)
-            score = np.sum(
-                dots * (weights[t].astype(np.float32) * weights_scale)[:, None], axis=0
-            )
+            score = np.sum(dots * weights_scaled[t][:, None], axis=0)
             results.append(score)
         return results
 
@@ -660,6 +741,9 @@ class NemochonkReference:
         )
         k = _linear(normed, w[f"{attn_prefix}.wk.weight"]).reshape(tokens, spec.kv_width)
         v = _linear(normed, w[f"{attn_prefix}.wv.weight"]).reshape(tokens, spec.kv_width)
+        if self.mtp_fp8_kv_cache:
+            k = self._quantize_kv(k, mtp.dsa_fp8_kv_cache_scale_floor)
+            v = self._quantize_kv(v, mtp.dsa_fp8_kv_cache_scale_floor)
         cache_len = max(self.capacity, int(pos.max()) + 1)
         k_cache = self.state.mtp_k
         if k_cache is None or k_cache.shape[0] < cache_len:

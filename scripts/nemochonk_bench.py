@@ -362,6 +362,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "route": {
             "execution_path": getattr(generator, "execution_path", None),
             "supports_speculative_mtp": bool(generator.supports_speculative_mtp),
+            "fp8_indexer": bool(getattr(runner, "fp8_indexer", False)),
+            "fp8_kv_cache": bool(getattr(runner, "fp8_kv_cache", False)),
+            "mtp_fp8_indexer": bool(getattr(mtp_runner, "fp8_indexer", False))
+            if mtp_runner is not None
+            else None,
+            "mtp_fp8_kv_cache": bool(getattr(mtp_runner, "fp8_kv_cache", False))
+            if mtp_runner is not None
+            else None,
         },
     }
     return result

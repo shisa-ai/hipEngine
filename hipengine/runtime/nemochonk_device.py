@@ -4,7 +4,8 @@ All trunk weights and routed-expert MXFP4 banks stay on the device. Activations
 are BF16 at the same boundaries as the NumPy reference. Projections use dense
 BF16 GEMV/WMMA kernels; exact verification batches use the row-tile GEMV
 reduction order so speculative decoding matches single-token decode bitwise.
-Routed experts run through the MXFP4 GEMV/multirow glue kernels.
+Routed experts run through the MXFP4 GEMV/multirow glue kernels. The sparse
+indexer and KV caches follow the checkpoint FP8 flags unless overridden.
 """
 
 from __future__ import annotations
@@ -546,6 +547,41 @@ def _validate_token_ids(token_ids: Sequence[int], vocab_size: int) -> np.ndarray
     return ids.astype(np.int32)
 
 
+def _fp8_kv_block_count(width: int) -> int:
+    return max(1, (int(width) + 127) // 128)
+
+
+def _resolve_fp8_flags(
+    spec_indexer: bool,
+    spec_kv_cache: bool,
+    fp8_indexer: bool | None,
+    fp8_kv_cache: bool | None,
+) -> tuple[bool, bool]:
+    """Resolve checkpoint FP8 flags with an explicit or env override."""
+
+    raw = os.environ.get("HIPENGINE_NEMOCHONK_FP8", "auto").strip().lower()
+    if raw in ("", "auto", "checkpoint"):
+        indexer, kv_cache = bool(spec_indexer), bool(spec_kv_cache)
+    elif raw in ("0", "off", "bf16", "false", "no"):
+        indexer, kv_cache = False, False
+    elif raw in ("1", "on", "both", "fp8", "true", "yes"):
+        indexer, kv_cache = True, True
+    elif raw in ("indexer", "idx"):
+        indexer, kv_cache = True, False
+    elif raw == "kv":
+        indexer, kv_cache = False, True
+    else:
+        raise ValueError(
+            "HIPENGINE_NEMOCHONK_FP8 must be auto, off, indexer, kv, or both; "
+            f"got {raw!r}"
+        )
+    if fp8_indexer is not None:
+        indexer = bool(fp8_indexer)
+    if fp8_kv_cache is not None:
+        kv_cache = bool(fp8_kv_cache)
+    return indexer, kv_cache
+
+
 class NemochonkDeviceRunner:
     """Single-sequence device runner for the NemoChonk text model."""
 
@@ -563,10 +599,15 @@ class NemochonkDeviceRunner:
         *,
         context_length: int | None = None,
         glue: NemochonkGlue | None = None,
+        fp8_indexer: bool | None = None,
+        fp8_kv_cache: bool | None = None,
     ) -> None:
         self.spec = spec
         self.weights = weights
         self.runtime = weights.runtime
+        self.fp8_indexer, self.fp8_kv_cache = _resolve_fp8_flags(
+            spec.dsa_fp8_indexer, spec.dsa_fp8_kv_cache, fp8_indexer, fp8_kv_cache
+        )
         if spec.index_topk > 2048:
             raise NemochonkCapabilityMiss(
                 f"index_topk={spec.index_topk} exceeds the 2048-key attention tile"
@@ -730,20 +771,53 @@ class NemochonkDeviceRunner:
                     state_snap,
                 )
             else:
-                k_cache = self.allocator.alloc(
-                    self.context_length * spec.kv_width * 2, zero=True
-                )
-                v_cache = self.allocator.alloc(
-                    self.context_length * spec.kv_width * 2, zero=True
-                )
-                idx_cache = (
-                    self.allocator.alloc(
-                        self.context_length * spec.index_head_dim * 2, zero=True
+                kv_blocks = _fp8_kv_block_count(spec.kv_width)
+                if self.fp8_kv_cache:
+                    k_cache = self.allocator.alloc(
+                        self.context_length * spec.kv_width, zero=True
                     )
-                    if block.has_indexer
-                    else 0
+                    v_cache = self.allocator.alloc(
+                        self.context_length * spec.kv_width, zero=True
+                    )
+                    k_scales = self.allocator.alloc(
+                        self.context_length * kv_blocks * 4, zero=True
+                    )
+                    v_scales = self.allocator.alloc(
+                        self.context_length * kv_blocks * 4, zero=True
+                    )
+                else:
+                    k_cache = self.allocator.alloc(
+                        self.context_length * spec.kv_width * 2, zero=True
+                    )
+                    v_cache = self.allocator.alloc(
+                        self.context_length * spec.kv_width * 2, zero=True
+                    )
+                    k_scales = 0
+                    v_scales = 0
+                if block.has_indexer:
+                    if self.fp8_indexer:
+                        idx_cache = self.allocator.alloc(
+                            self.context_length * spec.index_head_dim, zero=True
+                        )
+                        idx_scales = self.allocator.alloc(
+                            self.context_length * 4, zero=True
+                        )
+                    else:
+                        idx_cache = self.allocator.alloc(
+                            self.context_length * spec.index_head_dim * 2, zero=True
+                        )
+                        idx_scales = 0
+                else:
+                    idx_cache = 0
+                    idx_scales = 0
+                self.state["mqa"][block.index] = (
+                    k_cache,
+                    v_cache,
+                    idx_cache,
+                    k_scales,
+                    v_scales,
+                    idx_scales,
                 )
-                self.state["mqa"][block.index] = (k_cache, v_cache, idx_cache)
 
     # -- lifecycle ---------------------------------------------------------
     def reset(self) -> None:
@@ -760,13 +834,32 @@ class NemochonkDeviceRunner:
                 * self.spec.gdp_qk_head_dim
                 * 4,
             )
-        for k_cache, v_cache, idx_cache in self.state["mqa"].values():
-            self.runtime.memset(k_cache, 0, self.context_length * self.spec.kv_width * 2)
-            self.runtime.memset(v_cache, 0, self.context_length * self.spec.kv_width * 2)
+        kv_blocks = _fp8_kv_block_count(self.spec.kv_width)
+        kv_bytes = self.context_length * self.spec.kv_width * (
+            1 if self.fp8_kv_cache else 2
+        )
+        scale_bytes = self.context_length * kv_blocks * 4
+        idx_bytes = self.context_length * self.spec.index_head_dim * (
+            1 if self.fp8_indexer else 2
+        )
+        for (
+            k_cache,
+            v_cache,
+            idx_cache,
+            k_scales,
+            v_scales,
+            idx_scales,
+        ) in self.state["mqa"].values():
+            self.runtime.memset(k_cache, 0, kv_bytes)
+            self.runtime.memset(v_cache, 0, kv_bytes)
+            if k_scales:
+                self.runtime.memset(k_scales, 0, scale_bytes)
+            if v_scales:
+                self.runtime.memset(v_scales, 0, scale_bytes)
             if idx_cache:
-                self.runtime.memset(
-                    idx_cache, 0, self.context_length * self.spec.index_head_dim * 2
-                )
+                self.runtime.memset(idx_cache, 0, idx_bytes)
+            if idx_scales:
+                self.runtime.memset(idx_scales, 0, self.context_length * 4)
 
     def restore_gdp_snapshot(self, accepted_tokens: int) -> None:
         """Restore GDP conv/recurrence state to after ``accepted_tokens`` rows."""
@@ -930,19 +1023,54 @@ class NemochonkDeviceRunner:
             spec.index_head_dim,
             0,
         )
-        self.glue.layer_norm(
-            self.ws["idx_k_raw"],
-            w.ptr(f"b{b}.idx_k_norm_w"),
-            w.ptr(f"b{b}.idx_k_norm_b"),
-            self.ws["idx_k"],
-            tokens,
-            spec.index_head_dim,
-            spec.indexer_norm_eps,
-        )
         idx_k_cache = self.state["mqa"][b][2]
-        self.glue.indexer_k_append(
-            self.ws["idx_k"], idx_k_cache, start_pos, tokens, spec.index_head_dim
-        )
+        idx_k_scales = self.state["mqa"][b][5]
+        if self.fp8_indexer:
+            if spec.index_head_dim <= 256:
+                self.glue.indexer_k_norm_append_fp8(
+                    self.ws["idx_k_raw"],
+                    w.ptr(f"b{b}.idx_k_norm_w"),
+                    w.ptr(f"b{b}.idx_k_norm_b"),
+                    idx_k_cache,
+                    idx_k_scales,
+                    start_pos,
+                    tokens,
+                    spec.index_head_dim,
+                    spec.indexer_norm_eps,
+                    spec.dsa_fp8_indexer_k_amax_floor,
+                )
+            else:
+                self.glue.layer_norm(
+                    self.ws["idx_k_raw"],
+                    w.ptr(f"b{b}.idx_k_norm_w"),
+                    w.ptr(f"b{b}.idx_k_norm_b"),
+                    self.ws["idx_k"],
+                    tokens,
+                    spec.index_head_dim,
+                    spec.indexer_norm_eps,
+                )
+                self.glue.indexer_k_append_fp8(
+                    self.ws["idx_k"],
+                    idx_k_cache,
+                    idx_k_scales,
+                    start_pos,
+                    tokens,
+                    spec.index_head_dim,
+                    spec.dsa_fp8_indexer_k_amax_floor,
+                )
+        else:
+            self.glue.layer_norm(
+                self.ws["idx_k_raw"],
+                w.ptr(f"b{b}.idx_k_norm_w"),
+                w.ptr(f"b{b}.idx_k_norm_b"),
+                self.ws["idx_k"],
+                tokens,
+                spec.index_head_dim,
+                spec.indexer_norm_eps,
+            )
+            self.glue.indexer_k_append(
+                self.ws["idx_k"], idx_k_cache, start_pos, tokens, spec.index_head_dim
+            )
 
     def _select_indices(
         self,
@@ -965,6 +1093,7 @@ class NemochonkDeviceRunner:
         b = block_spec.index
         idx_wq_b = w.ptr(f"b{b}.idx_wq_b")
         idx_k_cache = self.state["mqa"][b][2]
+        idx_k_scales = self.state["mqa"][b][5]
         idx_width = spec.index_n_heads * spec.index_head_dim
         idx_wk_width = spec.index_head_dim + spec.index_n_heads
         weights_scale = float(
@@ -992,18 +1121,34 @@ class NemochonkDeviceRunner:
                 self.ws["idx_q_input"], idx_wq_b, self.ws["idx_q"], rows,
                 spec.hidden_size, idx_width,
             )
-            self.glue.indexer_score(
-                self.ws["idx_q"],
-                idx_k_cache,
-                self.ws["idx_weights"] + offset * spec.index_n_heads * 2,
-                self.ws["scores"],
-                rows,
-                row_start,
-                spec.index_n_heads,
-                spec.index_head_dim,
-                self.context_length,
-                weights_scale,
-            )
+            if self.fp8_indexer:
+                self.glue.indexer_score_fp8(
+                    self.ws["idx_q"],
+                    idx_k_cache,
+                    idx_k_scales,
+                    self.ws["idx_weights"] + offset * spec.index_n_heads * 2,
+                    self.ws["scores"],
+                    rows,
+                    row_start,
+                    spec.index_n_heads,
+                    spec.index_head_dim,
+                    self.context_length,
+                    weights_scale,
+                    spec.dsa_fp8_indexer_q_amax_floor,
+                )
+            else:
+                self.glue.indexer_score(
+                    self.ws["idx_q"],
+                    idx_k_cache,
+                    self.ws["idx_weights"] + offset * spec.index_n_heads * 2,
+                    self.ws["scores"],
+                    rows,
+                    row_start,
+                    spec.index_n_heads,
+                    spec.index_head_dim,
+                    self.context_length,
+                    weights_scale,
+                )
             self.glue.indexer_topk(
                 self.ws["scores"],
                 indices_ptr + offset * spec.index_topk * 4,
@@ -1314,11 +1459,33 @@ class NemochonkDeviceRunner:
                     self.ws["qkv"], qkv_rows, self.ws["v"], kv_width,
                     tokens, kv_width, q_width + kv_width,
                 )
-                k_cache, v_cache, _ = self.state["mqa"][b]
-                self.glue.mqa_kv_append(
-                    self.ws["k"], self.ws["v"], k_cache, v_cache,
-                    start_pos, tokens, kv_width,
-                )
+                (
+                    k_cache,
+                    v_cache,
+                    _idx_cache,
+                    k_scales,
+                    v_scales,
+                    _idx_scales,
+                ) = self.state["mqa"][b]
+                if self.fp8_kv_cache:
+                    self.glue.mqa_kv_append_fp8(
+                        self.ws["k"],
+                        self.ws["v"],
+                        k_cache,
+                        v_cache,
+                        k_scales,
+                        v_scales,
+                        start_pos,
+                        tokens,
+                        kv_width,
+                        _fp8_kv_block_count(kv_width),
+                        spec.dsa_fp8_kv_cache_scale_floor,
+                    )
+                else:
+                    self.glue.mqa_kv_append(
+                        self.ws["k"], self.ws["v"], k_cache, v_cache,
+                        start_pos, tokens, kv_width,
+                    )
                 if block.has_indexer:
                     self._prepare_indexer_k(b, self.ws["normed"], start_pos, tokens)
                 scale = float(spec.head_dim ** -0.5)
@@ -1328,31 +1495,61 @@ class NemochonkDeviceRunner:
                 )
                 if start_pos + tokens <= min(spec.index_topk, 2048):
                     if use_flash:
-                        self.glue.mqa_flash_attention(
-                            self.ws["q"], k_cache, v_cache, 0, self.ws["attn_out"],
-                            tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                            0, scale, 0,
-                        )
+                        if self.fp8_kv_cache:
+                            self.glue.mqa_flash_attention_fp8(
+                                self.ws["q"], k_cache, v_cache, k_scales, v_scales,
+                                0, self.ws["attn_out"], tokens, start_pos,
+                                spec.num_attention_heads, spec.head_dim, 0, scale, 0,
+                            )
+                        else:
+                            self.glue.mqa_flash_attention(
+                                self.ws["q"], k_cache, v_cache, 0, self.ws["attn_out"],
+                                tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                                0, scale, 0,
+                            )
                     else:
-                        self.glue.mqa_dense_attention(
-                            self.ws["q"], k_cache, v_cache, self.ws["attn_out"],
-                            tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                            scale,
-                        )
+                        if self.fp8_kv_cache:
+                            self.glue.mqa_dense_attention_fp8(
+                                self.ws["q"], k_cache, v_cache, k_scales, v_scales,
+                                self.ws["attn_out"], tokens, start_pos,
+                                spec.num_attention_heads, spec.head_dim, scale,
+                            )
+                        else:
+                            self.glue.mqa_dense_attention(
+                                self.ws["q"], k_cache, v_cache, self.ws["attn_out"],
+                                tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                                scale,
+                            )
                 else:
                     indices = self._select_indices(b, self.ws["normed"], start_pos, tokens)
                     if use_flash:
-                        self.glue.mqa_flash_attention(
-                            self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
-                            tokens, 0, spec.num_attention_heads, spec.head_dim,
-                            spec.index_topk, scale, 1,
-                        )
+                        if self.fp8_kv_cache:
+                            self.glue.mqa_flash_attention_fp8(
+                                self.ws["q"], k_cache, v_cache, k_scales, v_scales,
+                                indices, self.ws["attn_out"], tokens, 0,
+                                spec.num_attention_heads, spec.head_dim,
+                                spec.index_topk, scale, 1,
+                            )
+                        else:
+                            self.glue.mqa_flash_attention(
+                                self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
+                                tokens, 0, spec.num_attention_heads, spec.head_dim,
+                                spec.index_topk, scale, 1,
+                            )
                     else:
-                        self.glue.mqa_sparse_attention(
-                            self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
-                            tokens, spec.num_attention_heads, spec.head_dim,
-                            spec.index_topk, scale,
-                        )
+                        if self.fp8_kv_cache:
+                            self.glue.mqa_sparse_attention_fp8(
+                                self.ws["q"], k_cache, v_cache, k_scales, v_scales,
+                                indices, self.ws["attn_out"], tokens,
+                                spec.num_attention_heads, spec.head_dim,
+                                spec.index_topk, scale,
+                            )
+                        else:
+                            self.glue.mqa_sparse_attention(
+                                self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
+                                tokens, spec.num_attention_heads, spec.head_dim,
+                                spec.index_topk, scale,
+                            )
                 self._gemm_bf16(
                     self.ws["attn_out"], w.ptr(f"b{b}.attn_o_proj"),
                     self.ws["update"], tokens, q_width, hidden,
@@ -1611,6 +1808,8 @@ class NemochonkMTPDeviceRunner:
         *,
         context_length: int | None = None,
         glue: NemochonkGlue | None = None,
+        fp8_indexer: bool | None = None,
+        fp8_kv_cache: bool | None = None,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -1623,6 +1822,12 @@ class NemochonkMTPDeviceRunner:
             )
         if spec.mtp.dsa_topk > 2048:
             raise NemochonkCapabilityMiss("MTP index_topk exceeds the 2048-key tile")
+        self.fp8_indexer, self.fp8_kv_cache = _resolve_fp8_flags(
+            spec.mtp.dsa_fp8_indexer,
+            spec.mtp.dsa_fp8_kv_cache,
+            fp8_indexer,
+            fp8_kv_cache,
+        )
         self.context_length = int(
             context_length
             if context_length is not None
@@ -1735,29 +1940,67 @@ class NemochonkMTPDeviceRunner:
         spec = self.spec
         mtp = spec.mtp
         assert mtp is not None
-        self.k_cache = self.allocator.alloc(
-            self.context_length * spec.kv_width * 2, zero=True
-        )
-        self.v_cache = self.allocator.alloc(
-            self.context_length * spec.kv_width * 2, zero=True
-        )
-        self.idx_k_cache = self.allocator.alloc(
-            self.context_length * mtp.dsa_head_dim * 2, zero=True
-        )
+        kv_blocks = _fp8_kv_block_count(spec.kv_width)
+        if self.fp8_kv_cache:
+            self.k_cache = self.allocator.alloc(
+                self.context_length * spec.kv_width, zero=True
+            )
+            self.v_cache = self.allocator.alloc(
+                self.context_length * spec.kv_width, zero=True
+            )
+            self.k_scales = self.allocator.alloc(
+                self.context_length * kv_blocks * 4, zero=True
+            )
+            self.v_scales = self.allocator.alloc(
+                self.context_length * kv_blocks * 4, zero=True
+            )
+        else:
+            self.k_cache = self.allocator.alloc(
+                self.context_length * spec.kv_width * 2, zero=True
+            )
+            self.v_cache = self.allocator.alloc(
+                self.context_length * spec.kv_width * 2, zero=True
+            )
+            self.k_scales = 0
+            self.v_scales = 0
+        if self.fp8_indexer:
+            self.idx_k_cache = self.allocator.alloc(
+                self.context_length * mtp.dsa_head_dim, zero=True
+            )
+            self.idx_k_scales = self.allocator.alloc(
+                self.context_length * 4, zero=True
+            )
+        else:
+            self.idx_k_cache = self.allocator.alloc(
+                self.context_length * mtp.dsa_head_dim * 2, zero=True
+            )
+            self.idx_k_scales = 0
 
     def reset(self) -> None:
         self.position = 0
-        self.runtime.memset(
-            self.k_cache, 0, self.context_length * self.spec.kv_width * 2
+        spec = self.spec
+        mtp = spec.mtp
+        assert mtp is not None
+        kv_bytes = self.context_length * spec.kv_width * (
+            1 if self.fp8_kv_cache else 2
         )
-        self.runtime.memset(
-            self.v_cache, 0, self.context_length * self.spec.kv_width * 2
-        )
+        self.runtime.memset(self.k_cache, 0, kv_bytes)
+        self.runtime.memset(self.v_cache, 0, kv_bytes)
+        if self.fp8_kv_cache:
+            scale_bytes = (
+                self.context_length * _fp8_kv_block_count(spec.kv_width) * 4
+            )
+            self.runtime.memset(self.k_scales, 0, scale_bytes)
+            self.runtime.memset(self.v_scales, 0, scale_bytes)
         self.runtime.memset(
             self.idx_k_cache,
             0,
-            self.context_length * self.spec.mtp.dsa_head_dim * 2,
+            self.context_length
+            * mtp.dsa_head_dim
+            * (1 if self.fp8_indexer else 2),
         )
+        if self.fp8_indexer:
+            self.runtime.memset(self.idx_k_scales, 0, self.context_length * 4)
 
     def trim(self, position: int) -> None:
         self.position = max(0, min(int(position), self.context_length))
@@ -1857,18 +2100,52 @@ class NemochonkMTPDeviceRunner:
             mtp.dsa_head_dim,
             0,
         )
-        self.glue.layer_norm(
-            self.ws["idx_k_raw"],
-            w.ptr("mtp.idx_k_norm_w"),
-            w.ptr("mtp.idx_k_norm_b"),
-            self.ws["idx_k"],
-            tokens,
-            mtp.dsa_head_dim,
-            mtp.dsa_norm_eps,
-        )
-        self.glue.indexer_k_append(
-            self.ws["idx_k"], self.idx_k_cache, start_pos, tokens, mtp.dsa_head_dim
-        )
+        if self.fp8_indexer:
+            if mtp.dsa_head_dim <= 256:
+                self.glue.indexer_k_norm_append_fp8(
+                    self.ws["idx_k_raw"],
+                    w.ptr("mtp.idx_k_norm_w"),
+                    w.ptr("mtp.idx_k_norm_b"),
+                    self.idx_k_cache,
+                    self.idx_k_scales,
+                    start_pos,
+                    tokens,
+                    mtp.dsa_head_dim,
+                    mtp.dsa_norm_eps,
+                    mtp.dsa_k_amax_floor,
+                )
+            else:
+                self.glue.layer_norm(
+                    self.ws["idx_k_raw"],
+                    w.ptr("mtp.idx_k_norm_w"),
+                    w.ptr("mtp.idx_k_norm_b"),
+                    self.ws["idx_k"],
+                    tokens,
+                    mtp.dsa_head_dim,
+                    mtp.dsa_norm_eps,
+                )
+                self.glue.indexer_k_append_fp8(
+                    self.ws["idx_k"],
+                    self.idx_k_cache,
+                    self.idx_k_scales,
+                    start_pos,
+                    tokens,
+                    mtp.dsa_head_dim,
+                    mtp.dsa_k_amax_floor,
+                )
+        else:
+            self.glue.layer_norm(
+                self.ws["idx_k_raw"],
+                w.ptr("mtp.idx_k_norm_w"),
+                w.ptr("mtp.idx_k_norm_b"),
+                self.ws["idx_k"],
+                tokens,
+                mtp.dsa_head_dim,
+                mtp.dsa_norm_eps,
+            )
+            self.glue.indexer_k_append(
+                self.ws["idx_k"], self.idx_k_cache, start_pos, tokens, mtp.dsa_head_dim
+            )
 
     def _select_indices(self, normed_ptr: int, start_pos: int, tokens: int) -> int:
         spec = self.spec
@@ -1903,18 +2180,34 @@ class NemochonkMTPDeviceRunner:
                 self.ws["idx_q_input"], w.ptr("mtp.idx_wq_b"), self.ws["idx_q"], rows,
                 spec.hidden_size, idx_width,
             )
-            self.glue.indexer_score(
-                self.ws["idx_q"],
-                self.idx_k_cache,
-                self.ws["idx_weights"] + offset * mtp.dsa_n_heads * 2,
-                self.ws["scores"],
-                rows,
-                row_start,
-                mtp.dsa_n_heads,
-                mtp.dsa_head_dim,
-                self.context_length,
-                weights_scale,
-            )
+            if self.fp8_indexer:
+                self.glue.indexer_score_fp8(
+                    self.ws["idx_q"],
+                    self.idx_k_cache,
+                    self.idx_k_scales,
+                    self.ws["idx_weights"] + offset * mtp.dsa_n_heads * 2,
+                    self.ws["scores"],
+                    rows,
+                    row_start,
+                    mtp.dsa_n_heads,
+                    mtp.dsa_head_dim,
+                    self.context_length,
+                    weights_scale,
+                    mtp.dsa_q_amax_floor,
+                )
+            else:
+                self.glue.indexer_score(
+                    self.ws["idx_q"],
+                    self.idx_k_cache,
+                    self.ws["idx_weights"] + offset * mtp.dsa_n_heads * 2,
+                    self.ws["scores"],
+                    rows,
+                    row_start,
+                    mtp.dsa_n_heads,
+                    mtp.dsa_head_dim,
+                    self.context_length,
+                    weights_scale,
+                )
             self.glue.indexer_topk(
                 self.ws["scores"],
                 indices_ptr + offset * mtp.dsa_topk * 4,
@@ -2013,39 +2306,86 @@ class NemochonkMTPDeviceRunner:
             self.ws["qkv"], qkv_rows, self.ws["v"], kv_width, tokens, kv_width,
             q_width + kv_width,
         )
-        self.glue.mqa_kv_append(
-            self.ws["k"], self.ws["v"], self.k_cache, self.v_cache,
-            start_pos, tokens, kv_width,
-        )
+        if self.fp8_kv_cache:
+            self.glue.mqa_kv_append_fp8(
+                self.ws["k"],
+                self.ws["v"],
+                self.k_cache,
+                self.v_cache,
+                self.k_scales,
+                self.v_scales,
+                start_pos,
+                tokens,
+                kv_width,
+                _fp8_kv_block_count(kv_width),
+                mtp.dsa_fp8_kv_cache_scale_floor,
+            )
+        else:
+            self.glue.mqa_kv_append(
+                self.ws["k"], self.ws["v"], self.k_cache, self.v_cache,
+                start_pos, tokens, kv_width,
+            )
         self._prepare_indexer_k(self.ws["normed"], start_pos, tokens)
         scale = float(spec.head_dim ** -0.5)
         use_flash = tokens >= self.MQA_FLASH_MIN_TOKENS and spec.head_dim % 8 == 0
         if start_pos + tokens <= min(mtp.dsa_topk, 2048):
             if use_flash:
-                self.glue.mqa_flash_attention(
-                    self.ws["q"], self.k_cache, self.v_cache, 0, self.ws["attn_out"],
-                    tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                    0, scale, 0,
-                )
+                if self.fp8_kv_cache:
+                    self.glue.mqa_flash_attention_fp8(
+                        self.ws["q"], self.k_cache, self.v_cache,
+                        self.k_scales, self.v_scales, 0, self.ws["attn_out"],
+                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                        0, scale, 0,
+                    )
+                else:
+                    self.glue.mqa_flash_attention(
+                        self.ws["q"], self.k_cache, self.v_cache, 0, self.ws["attn_out"],
+                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                        0, scale, 0,
+                    )
             else:
-                self.glue.mqa_dense_attention(
-                    self.ws["q"], self.k_cache, self.v_cache, self.ws["attn_out"],
-                    tokens, start_pos, spec.num_attention_heads, spec.head_dim, scale,
-                )
+                if self.fp8_kv_cache:
+                    self.glue.mqa_dense_attention_fp8(
+                        self.ws["q"], self.k_cache, self.v_cache,
+                        self.k_scales, self.v_scales, self.ws["attn_out"],
+                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                        scale,
+                    )
+                else:
+                    self.glue.mqa_dense_attention(
+                        self.ws["q"], self.k_cache, self.v_cache, self.ws["attn_out"],
+                        tokens, start_pos, spec.num_attention_heads, spec.head_dim, scale,
+                    )
         else:
             indices = self._select_indices(self.ws["normed"], start_pos, tokens)
             if use_flash:
-                self.glue.mqa_flash_attention(
-                    self.ws["q"], self.k_cache, self.v_cache, indices,
-                    self.ws["attn_out"], tokens, 0, spec.num_attention_heads,
-                    spec.head_dim, mtp.dsa_topk, scale, 1,
-                )
+                if self.fp8_kv_cache:
+                    self.glue.mqa_flash_attention_fp8(
+                        self.ws["q"], self.k_cache, self.v_cache,
+                        self.k_scales, self.v_scales, indices, self.ws["attn_out"],
+                        tokens, 0, spec.num_attention_heads, spec.head_dim,
+                        mtp.dsa_topk, scale, 1,
+                    )
+                else:
+                    self.glue.mqa_flash_attention(
+                        self.ws["q"], self.k_cache, self.v_cache, indices,
+                        self.ws["attn_out"], tokens, 0, spec.num_attention_heads,
+                        spec.head_dim, mtp.dsa_topk, scale, 1,
+                    )
             else:
-                self.glue.mqa_sparse_attention(
-                    self.ws["q"], self.k_cache, self.v_cache, indices,
-                    self.ws["attn_out"], tokens, spec.num_attention_heads,
-                    spec.head_dim, mtp.dsa_topk, scale,
-                )
+                if self.fp8_kv_cache:
+                    self.glue.mqa_sparse_attention_fp8(
+                        self.ws["q"], self.k_cache, self.v_cache,
+                        self.k_scales, self.v_scales, indices,
+                        self.ws["attn_out"], tokens, spec.num_attention_heads,
+                        spec.head_dim, mtp.dsa_topk, scale,
+                    )
+                else:
+                    self.glue.mqa_sparse_attention(
+                        self.ws["q"], self.k_cache, self.v_cache, indices,
+                        self.ws["attn_out"], tokens, spec.num_attention_heads,
+                        spec.head_dim, mtp.dsa_topk, scale,
+                    )
         self._gemm_bf16(
             self.ws["attn_out"], w.ptr("mtp.o_proj"), self.ws["attn_update"], tokens,
             q_width, spec.hidden_size,

@@ -42,7 +42,15 @@ def tiny_params(
     index_head_dim: int = 8,
     max_position_embeddings: int = 1024,
     with_mtp: bool = False,
+    fp8_indexer: bool = False,
+    fp8_kv_cache: bool = False,
+    mtp_fp8_indexer: bool | None = None,
+    mtp_fp8_kv_cache: bool | None = None,
 ) -> dict[str, Any]:
+    if mtp_fp8_indexer is None:
+        mtp_fp8_indexer = fp8_indexer
+    if mtp_fp8_kv_cache is None:
+        mtp_fp8_kv_cache = fp8_kv_cache
     blocks, _ = parse_hybrid_layer_pattern(pattern)
     sharing = []
     for ch in pattern:
@@ -85,8 +93,8 @@ def tiny_params(
             "ssmax_scaling": False,
             "norm_eps": 1e-6,
             "sharing": ",".join(sharing),
-            "fp8_indexer": False,
-            "fp8_kv_cache": False,
+            "fp8_indexer": fp8_indexer,
+            "fp8_kv_cache": fp8_kv_cache,
         },
         "yarn": None,
         "kv_sharing": None,
@@ -131,8 +139,8 @@ def tiny_params(
                     "ssmax_scaling": False,
                     "norm_eps": 1e-6,
                     "sharing": None,
-                    "fp8_indexer": False,
-                    "fp8_kv_cache": False,
+                    "fp8_indexer": mtp_fp8_indexer,
+                    "fp8_kv_cache": mtp_fp8_kv_cache,
                 },
             }
             if with_mtp

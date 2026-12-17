@@ -22,7 +22,13 @@ from hipengine.models.nemochonk import (
     parse_hybrid_layer_pattern,
     parse_nemochonk_spec,
 )
-from hipengine.quant.mxfp import decode_mxfp4_expert, decode_mxfp8_expert
+from hipengine.quant.mxfp import (
+    decode_mxfp4_expert,
+    decode_mxfp8_expert,
+    float32_to_e4m3_codes,
+    quantize_e4m3_dequant_blocks,
+    ue8m0_scale_from_amax,
+)
 from hipengine.runtime.nemochonk_reference import NemochonkReference
 from hipengine.tokenization.nemochonk import TekkenTokenizer
 from tests._nemochonk_tiny import (
@@ -341,6 +347,159 @@ def test_generator_mtp_serving_plan_capability(tmp_path: Path):
         assert other_backend.reason == "mtp_backend_unsupported"
     finally:
         generator.close()
+
+
+def test_e4m3_quantization_helpers():
+    values = np.array(
+        [
+            0.0,
+            1.0,
+            -1.0,
+            448.0,
+            500.0,
+            -500.0,
+            2.0**-9,
+            0.015625,
+            2.0**-10,
+            1.5 * 2.0**-9,
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_array_equal(
+        float32_to_e4m3_codes(values),
+        np.array(
+            [0x00, 0x38, 0xB8, 0x7E, 0x7E, 0xFE, 0x01, 0x08, 0x00, 0x02],
+            dtype=np.uint8,
+        ),
+    )
+    np.testing.assert_array_equal(
+        ue8m0_scale_from_amax(np.array([0.0, 448.0, 449.0, 1.0], dtype=np.float32)),
+        np.array([0.0, 1.0, 2.0, 2.0**-8], dtype=np.float32),
+    )
+    rng = np.random.default_rng(11)
+    values = rng.standard_normal((4, 256)).astype(np.float32) * 3.0
+    dequant = quantize_e4m3_dequant_blocks(values, 128)
+    assert dequant.shape == values.shape
+    assert np.isfinite(dequant).all()
+    block_amax = np.abs(values.reshape(4, 2, 128)).max(axis=-1)
+    block_scales = ue8m0_scale_from_amax(block_amax)
+    assert np.isfinite(block_scales).all()
+    # Re-shape the per-block amax to match the 128-wide blocks.
+    block_ref = np.repeat(block_amax, 128, axis=1)
+    relative = np.abs(dequant - values) / np.maximum(block_ref, 1e-6)
+    assert relative.max() < 0.07
+
+
+def test_spec_parses_fp8_flags_and_floors():
+    defaults = parse_nemochonk_spec(
+        tiny_params(pattern="M-M*E", with_mtp=True, fp8_indexer=True, fp8_kv_cache=True)
+    )
+    assert defaults.dsa_fp8_indexer_q_amax_floor == pytest.approx(1e-10)
+    assert defaults.dsa_fp8_indexer_k_amax_floor == pytest.approx(1e-10)
+    assert defaults.dsa_fp8_kv_cache_scale_floor == 0.0
+    assert defaults.mtp is not None
+    assert defaults.mtp.dsa_q_amax_floor == pytest.approx(1e-10)
+    assert defaults.mtp.dsa_k_amax_floor == pytest.approx(1e-10)
+    assert defaults.mtp.dsa_fp8_kv_cache_scale_floor == 0.0
+    params = tiny_params(
+        pattern="M-M*E",
+        with_mtp=True,
+        fp8_indexer=True,
+        fp8_kv_cache=True,
+        mtp_fp8_indexer=True,
+        mtp_fp8_kv_cache=False,
+    )
+    params["dsa"].update(
+        fp8_indexer_q_amax_floor=1e-6,
+        fp8_indexer_k_amax_floor=2e-6,
+        fp8_kv_cache_scale_floor=3e-6,
+    )
+    params["mtp"]["dsa"].update(
+        fp8_indexer_q_amax_floor=4e-6,
+        fp8_indexer_k_amax_floor=5e-6,
+        fp8_kv_cache_scale_floor=6e-6,
+    )
+    spec = parse_nemochonk_spec(params)
+    assert spec.dsa_fp8_indexer and spec.dsa_fp8_kv_cache
+    assert spec.dsa_fp8_indexer_q_amax_floor == 1e-6
+    assert spec.dsa_fp8_indexer_k_amax_floor == 2e-6
+    assert spec.dsa_fp8_kv_cache_scale_floor == 3e-6
+    assert spec.mtp is not None
+    assert spec.mtp.dsa_fp8_indexer and not spec.mtp.dsa_fp8_kv_cache
+    assert spec.mtp.dsa_q_amax_floor == 4e-6
+    assert spec.mtp.dsa_k_amax_floor == 5e-6
+    assert spec.mtp.dsa_fp8_kv_cache_scale_floor == 6e-6
+    params["dsa"]["fp8_indexer_q_amax_floor"] = -1.0
+    with pytest.raises(NemochonkCapabilityMiss):
+        parse_nemochonk_spec(params)
+
+
+def test_reference_fp8_indexer_and_kv_paths(tmp_path: Path):
+    params = tiny_params(
+        pattern="M-M*E",
+        with_mtp=True,
+        index_topk=8,
+        fp8_indexer=True,
+        fp8_kv_cache=True,
+        mtp_fp8_indexer=True,
+        mtp_fp8_kv_cache=False,
+    )
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    host = NemochonkHostWeights(spec, index)
+    tokens = list(range(10, 26))
+    bf16 = NemochonkReference(
+        spec,
+        host,
+        capacity=64,
+        fp8_indexer=False,
+        fp8_kv_cache=False,
+        mtp_fp8_indexer=False,
+        mtp_fp8_kv_cache=False,
+    )
+    bf16_logits = bf16.forward(tokens)
+    rng = np.random.default_rng(5)
+    hidden = np.round(
+        rng.standard_normal((len(tokens), spec.hidden_size)).astype(np.float32) * 0.1,
+        3,
+    ).astype(np.float32)
+    bf16_hidden = bf16.mtp_forward(tokens, hidden)
+    for fp8_indexer, fp8_kv_cache in ((True, False), (False, True), (True, True)):
+        ref = NemochonkReference(
+            spec,
+            host,
+            capacity=64,
+            fp8_indexer=fp8_indexer,
+            fp8_kv_cache=fp8_kv_cache,
+            mtp_fp8_indexer=fp8_indexer,
+            mtp_fp8_kv_cache=fp8_kv_cache,
+        )
+        full = ref.forward(tokens)
+        assert np.isfinite(full).all()
+        if fp8_indexer and fp8_kv_cache:
+            assert not np.array_equal(full, bf16_logits)
+            assert np.max(np.abs(full - bf16_logits)) < 1.0
+        ref.reset()
+        chunks = np.concatenate(
+            (ref.forward(tokens[:7]), ref.forward(tokens[7:12]), ref.forward(tokens[12:]))
+        )
+        np.testing.assert_allclose(chunks, full, atol=1e-5)
+        mtp_full = ref.mtp_forward(tokens, hidden)
+        assert np.isfinite(mtp_full).all()
+        if fp8_indexer and fp8_kv_cache:
+            assert not np.array_equal(mtp_full, bf16_hidden)
+        ref.reset()
+        mtp_chunks = np.concatenate(
+            (
+                ref.mtp_forward(tokens[:7], hidden[:7]),
+                ref.mtp_forward(tokens[7:12], hidden[7:12]),
+                ref.mtp_forward(tokens[12:], hidden[12:]),
+            )
+        )
+        np.testing.assert_allclose(mtp_chunks, mtp_full, atol=1e-5)
 
 
 def test_reference_router_bias_variants(tmp_path: Path):

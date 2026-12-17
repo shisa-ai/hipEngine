@@ -203,11 +203,36 @@ class NemochonkGlue:
             (k, v, k_cache, v_cache, start_pos, tokens, width),
         )
 
+    def mqa_kv_append_fp8(self, k, v, k_cache, v_cache, k_scales, v_scales,
+                          start_pos, tokens, width, blocks, scale_floor):
+        self._call(
+            "hipengine_nemochonk_mqa_kv_append_fp8",
+            (_V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (k, v, k_cache, v_cache, k_scales, v_scales, start_pos, tokens,
+             width, blocks, scale_floor),
+        )
+
     def indexer_k_append(self, k, cache, start_pos, tokens, width):
         self._call(
             "hipengine_nemochonk_indexer_k_append_bf16",
             (_V, _V, _I, _I, _I),
             (k, cache, start_pos, tokens, width),
+        )
+
+    def indexer_k_append_fp8(self, k, cache, scales, start_pos, tokens, width, amax_floor):
+        self._call(
+            "hipengine_nemochonk_indexer_k_append_fp8",
+            (_V, _V, _V, _I, _I, _I, _F),
+            (k, cache, scales, start_pos, tokens, width, amax_floor),
+        )
+
+    def indexer_k_norm_append_fp8(self, raw, norm_weight, norm_bias, cache, scales,
+                                  start_pos, tokens, width, eps, amax_floor):
+        self._call(
+            "hipengine_nemochonk_indexer_k_norm_append_fp8",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _F, _F),
+            (raw, norm_weight, norm_bias, cache, scales, start_pos, tokens,
+             width, eps, amax_floor),
         )
 
     def indexer_score(self, q, k_cache, weights, out, tokens, start_pos, n_heads, head_dim, capacity,
@@ -216,6 +241,15 @@ class NemochonkGlue:
             "hipengine_nemochonk_indexer_score_bf16",
             (_V, _V, _V, _V, _I, _I, _I, _I, _I, _F),
             (q, k_cache, weights, out, tokens, start_pos, n_heads, head_dim, capacity, weights_scale),
+        )
+
+    def indexer_score_fp8(self, q, k_cache, k_scales, weights, out, tokens, start_pos,
+                          n_heads, head_dim, capacity, weights_scale, amax_floor):
+        self._call(
+            "hipengine_nemochonk_indexer_score_fp8",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _F),
+            (q, k_cache, k_scales, weights, out, tokens, start_pos, n_heads,
+             head_dim, capacity, weights_scale, amax_floor),
         )
 
     def indexer_topk(self, scores, indices, rows, start_pos, capacity, topk):
@@ -241,11 +275,30 @@ class NemochonkGlue:
              topk, scale, sparse),
         )
 
+    def mqa_flash_attention_fp8(self, q, k_cache, v_cache, k_scales, v_scales,
+                                indices, out, tokens, start_pos, num_heads,
+                                head_dim, topk, scale, sparse):
+        self._call(
+            "hipengine_nemochonk_mqa_flash_attention_fp8",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _I),
+            (q, k_cache, v_cache, k_scales, v_scales, indices, out, tokens,
+             start_pos, num_heads, head_dim, topk, scale, sparse),
+        )
+
     def mqa_dense_attention(self, q, k_cache, v_cache, out, tokens, start_pos, num_heads, head_dim, scale):
         self._call(
             "hipengine_nemochonk_mqa_dense_attention_bf16",
             (_V, _V, _V, _V, _I, _I, _I, _I, _F),
             (q, k_cache, v_cache, out, tokens, start_pos, num_heads, head_dim, scale),
+        )
+
+    def mqa_dense_attention_fp8(self, q, k_cache, v_cache, k_scales, v_scales,
+                                out, tokens, start_pos, num_heads, head_dim, scale):
+        self._call(
+            "hipengine_nemochonk_mqa_dense_attention_fp8",
+            (_V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (q, k_cache, v_cache, k_scales, v_scales, out, tokens, start_pos,
+             num_heads, head_dim, scale),
         )
 
     def mqa_sparse_attention(self, q, k_cache, v_cache, indices, out, tokens, num_heads, head_dim, topk,
@@ -254,6 +307,15 @@ class NemochonkGlue:
             "hipengine_nemochonk_mqa_sparse_attention_bf16",
             (_V, _V, _V, _V, _V, _I, _I, _I, _I, _F),
             (q, k_cache, v_cache, indices, out, tokens, num_heads, head_dim, topk, scale),
+        )
+
+    def mqa_sparse_attention_fp8(self, q, k_cache, v_cache, k_scales, v_scales,
+                                 indices, out, tokens, num_heads, head_dim, topk, scale):
+        self._call(
+            "hipengine_nemochonk_mqa_sparse_attention_fp8",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (q, k_cache, v_cache, k_scales, v_scales, indices, out, tokens,
+             num_heads, head_dim, topk, scale),
         )
 
     def router_topk(self, logits, bias, ids, weights, tokens, n_experts, top_k, scoring,

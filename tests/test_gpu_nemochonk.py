@@ -834,6 +834,439 @@ def test_device_gdp_snapshot_restore_matches_prefix(tmp_path: Path):
         weights.free()
 
 
+def test_device_fp8_kernels_match_python_quantization(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import (
+        NemochonkHostWeights,
+        bf16_bits_to_float32,
+        float32_to_bf16_bits,
+        load_nemochonk_spec,
+        round_bf16,
+    )
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.quant.mxfp import (
+        E4M3_VALUES,
+        quantize_e4m3_blocks,
+        quantize_e4m3_rows,
+    )
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="*")
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    runner = NemochonkDeviceRunner(spec, weights, context_length=32)
+    allocator = runner.allocator
+    runtime = runner.runtime
+
+    def upload(array: np.ndarray) -> int:
+        array = np.ascontiguousarray(array)
+        ptr = allocator.alloc(array.nbytes)
+        runtime.memcpy(
+            ptr, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+        )
+        return ptr
+
+    def download(ptr: int, shape: tuple[int, ...], dtype) -> np.ndarray:
+        array = np.zeros(shape, dtype=dtype)
+        runtime.memcpy(
+            array.ctypes.data, ptr, array.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+        )
+        return array
+
+    try:
+        rng = np.random.default_rng(21)
+        special = np.zeros(16, dtype=np.float32)
+        special[:5] = [448.0, 2.0**-10, 1.5 * 2.0**-9, 1.0, -1.0]
+        special[5:] = (rng.standard_normal(11) * 0.5).astype(np.float32)
+        k_values = np.stack(
+            [
+                round_bf16(special),
+                np.zeros(16, dtype=np.float32),
+                round_bf16((rng.standard_normal(16) * 0.1).astype(np.float32)),
+                round_bf16((rng.standard_normal(16) * 100.0).astype(np.float32)),
+            ]
+        )
+        v_values = round_bf16(
+            (rng.standard_normal((4, 16)) * 2.0).astype(np.float32)
+        )
+        k_bits = float32_to_bf16_bits(k_values)
+        v_bits = float32_to_bf16_bits(v_values)
+        k_dev = upload(k_bits)
+        v_dev = upload(v_bits)
+        k_cache = allocator.alloc(8 * 16, zero=True)
+        v_cache = allocator.alloc(8 * 16, zero=True)
+        k_scales = allocator.alloc(8 * 4, zero=True)
+        v_scales = allocator.alloc(8 * 4, zero=True)
+        runner.glue.mqa_kv_append_fp8(
+            k_dev, v_dev, k_cache, v_cache, k_scales, v_scales, 1, 4, 16, 1, 0.0
+        )
+        runtime.stream_synchronize(0)
+        got_k = download(k_cache, (8, 16), np.uint8)[1:5]
+        got_v = download(v_cache, (8, 16), np.uint8)[1:5]
+        got_ks = download(k_scales, (8,), np.float32)[1:5]
+        got_vs = download(v_scales, (8,), np.float32)[1:5]
+        exp_k, exp_ks = quantize_e4m3_blocks(k_values, 16)
+        exp_v, exp_vs = quantize_e4m3_blocks(v_values, 16)
+        np.testing.assert_array_equal(got_k, exp_k)
+        np.testing.assert_array_equal(got_v, exp_v)
+        np.testing.assert_array_equal(got_ks, exp_ks[:, 0])
+        np.testing.assert_array_equal(got_vs, exp_vs[:, 0])
+        # Explicitly check the tie-to-even and saturation values in row 0.
+        np.testing.assert_array_equal(
+            got_k[0, :5], np.array([0x7E, 0x00, 0x02, 0x38, 0xB8], dtype=np.uint8)
+        )
+
+        # Two 128-wide blocks in one 256-wide row.
+        wide = round_bf16((rng.standard_normal((2, 256)) * 3.0).astype(np.float32))
+        wide_bits = float32_to_bf16_bits(wide)
+        wide_dev = upload(wide_bits)
+        wide_cache = allocator.alloc(2 * 256, zero=True)
+        wide_scales = allocator.alloc(2 * 2 * 4, zero=True)
+        runner.glue.mqa_kv_append_fp8(
+            wide_dev, wide_dev, wide_cache, wide_cache,
+            wide_scales, wide_scales, 0, 2, 256, 2, 0.0,
+        )
+        runtime.stream_synchronize(0)
+        got_wide = download(wide_cache, (2, 256), np.uint8)
+        got_wide_s = download(wide_scales, (2, 2), np.float32)
+        exp_wide, exp_wide_s = quantize_e4m3_blocks(wide, 128)
+        np.testing.assert_array_equal(got_wide, exp_wide)
+        np.testing.assert_array_equal(got_wide_s, exp_wide_s)
+
+        # Fused LayerNorm + E4M3 indexer K cache write.
+        idx_width = spec.index_head_dim
+        raw = round_bf16(
+            (rng.standard_normal((3, idx_width)) * 0.5).astype(np.float32)
+        )
+        norm_w = rng.standard_normal(idx_width).astype(np.float32)
+        norm_b = rng.standard_normal(idx_width).astype(np.float32)
+        raw_dev = upload(float32_to_bf16_bits(raw))
+        norm_w_dev = upload(norm_w)
+        norm_b_dev = upload(norm_b)
+        idx_cache = allocator.alloc(8 * idx_width, zero=True)
+        idx_scales = allocator.alloc(8 * 4, zero=True)
+        runner.glue.indexer_k_norm_append_fp8(
+            raw_dev, norm_w_dev, norm_b_dev, idx_cache, idx_scales,
+            2, 3, idx_width, 1e-6, 0.0,
+        )
+        runtime.stream_synchronize(0)
+        got_idx = download(idx_cache, (8, idx_width), np.uint8)[2:5]
+        got_idx_s = download(idx_scales, (8,), np.float32)[2:5]
+        mean = raw.mean(axis=-1, keepdims=True)
+        var = np.mean((raw - mean) ** 2, axis=-1, keepdims=True)
+        normed = round_bf16((raw - mean) / np.sqrt(var + 1e-6) * norm_w + norm_b)
+        exp_idx, exp_idx_s = quantize_e4m3_rows(normed)
+        np.testing.assert_array_equal(got_idx, exp_idx)
+        np.testing.assert_array_equal(got_idx_s, exp_idx_s)
+
+        # FP8 indexer scoring with folded query scales and per-row key scales.
+        tokens, n_heads, capacity = 2, spec.index_n_heads, 16
+        start_pos = 1
+        q = round_bf16(
+            (rng.standard_normal((tokens, n_heads, idx_width)) * 0.4).astype(
+                np.float32
+            )
+        )
+        k_rows = round_bf16(
+            (rng.standard_normal((4, idx_width)) * 0.7).astype(np.float32)
+        )
+        weight_rows = round_bf16(
+            (rng.standard_normal((tokens, n_heads)) * 0.3).astype(np.float32)
+        )
+        q_dev = upload(float32_to_bf16_bits(q.reshape(tokens, n_heads * idx_width)))
+        w_dev = upload(float32_to_bf16_bits(weight_rows))
+        k_codes, k_scales_arr = quantize_e4m3_rows(k_rows)
+        k_cache_pad = np.zeros((capacity, idx_width), dtype=np.uint8)
+        k_cache_pad[:4] = k_codes
+        k_scales_pad = np.zeros((capacity,), dtype=np.float32)
+        k_scales_pad[:4] = k_scales_arr
+        k_cache_dev = upload(k_cache_pad)
+        k_scales_dev = upload(k_scales_pad)
+        scores_dev = allocator.alloc(tokens * capacity * 4, zero=True)
+        weights_scale = float((idx_width ** -0.5) * (n_heads ** -0.5))
+        runner.glue.indexer_score_fp8(
+            q_dev, k_cache_dev, k_scales_dev, w_dev, scores_dev,
+            tokens, start_pos, n_heads, idx_width, capacity, weights_scale, 0.0,
+        )
+        runtime.stream_synchronize(0)
+        got_scores = download(scores_dev, (tokens, capacity), np.float32)
+        q_codes, q_scales = quantize_e4m3_rows(
+            q.reshape(tokens * n_heads, idx_width)
+        )
+        q_vals = E4M3_VALUES[q_codes].reshape(tokens, n_heads, idx_width).astype(
+            np.float32
+        )
+        q_scales = q_scales.reshape(tokens, n_heads)
+        k_vals = (E4M3_VALUES[k_codes].astype(np.float32) * k_scales_arr[:, None])
+        weights_eff = (
+            bf16_bits_to_float32(float32_to_bf16_bits(weight_rows)).astype(np.float32)
+            * q_scales
+            * weights_scale
+        )
+        expected = np.zeros((tokens, capacity), dtype=np.float32)
+        for t in range(tokens):
+            p = start_pos + t
+            dots = np.einsum("hd,sd->hs", q_vals[t], k_vals[: p + 1])
+            dots = np.maximum(dots, 0.0)
+            expected[t, : p + 1] = np.sum(
+                dots * weights_eff[t][:, None], axis=0
+            )
+        np.testing.assert_allclose(
+            got_scores[:, : start_pos + tokens],
+            expected[:, : start_pos + tokens],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+    finally:
+        runner.close()
+        weights.free()
+
+
+@pytest.mark.parametrize(
+    ("fp8_indexer", "fp8_kv_cache"),
+    [(True, False), (False, True), (True, True)],
+)
+def test_device_fp8_forward_matches_reference(
+    tmp_path: Path, fp8_indexer: bool, fp8_kv_cache: bool
+):
+    from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(
+        pattern="M-M*E",
+        index_topk=8,
+        fp8_indexer=fp8_indexer,
+        fp8_kv_cache=fp8_kv_cache,
+    )
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    host = NemochonkHostWeights(spec, index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    runner = NemochonkDeviceRunner(spec, weights, context_length=128)
+    ref = NemochonkReference(
+        spec,
+        host,
+        capacity=128,
+        fp8_indexer=fp8_indexer,
+        fp8_kv_cache=fp8_kv_cache,
+    )
+    try:
+        tokens = list(range(10, 30))
+        runner.reset()
+        ref.reset()
+        np.testing.assert_allclose(
+            runner.forward(tokens, all_logits=True),
+            ref.forward(tokens),
+            atol=2e-4,
+            rtol=2e-4,
+        )
+        runner.reset()
+        ref.reset()
+        chunks = np.concatenate(
+            (
+                runner.forward(tokens[:7], all_logits=True),
+                runner.forward(tokens[7:], all_logits=True),
+            )
+        )
+        reference_chunks = np.concatenate(
+            (ref.forward(tokens[:7]), ref.forward(tokens[7:]))
+        )
+        np.testing.assert_allclose(chunks, reference_chunks, atol=2e-4, rtol=2e-4)
+        runner.reset()
+        ref.reset()
+        for token in tokens[:6]:
+            np.testing.assert_allclose(
+                runner.forward([token], all_logits=True),
+                ref.forward([token]),
+                atol=2e-4,
+                rtol=2e-4,
+            )
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_fp8_dense_and_sparse_nonflash_paths(tmp_path: Path):
+    from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    for topk, chunks in (
+        (128, [[10, 11, 12]]),
+        (128, [list(range(10, 30))]),
+        (8, [[10, 11, 12], [13, 14, 15, 16, 17]]),
+        (4, [[10, 11, 12], [13, 14, 15, 16, 17]]),
+    ):
+        params = tiny_params(
+            pattern="*",
+            index_topk=topk,
+            fp8_indexer=True,
+            fp8_kv_cache=True,
+        )
+        subdir = tmp_path / f"model-{topk}-{len(chunks)}-{len(chunks[0])}"
+        path, _params, _weights = write_tiny_nemochonk_checkpoint(
+            subdir, params=params
+        )
+        index = load_weight_index(path)
+        spec = load_nemochonk_spec(index)
+        host = NemochonkHostWeights(spec, index)
+        weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+        runner = NemochonkDeviceRunner(spec, weights, context_length=128)
+        ref = NemochonkReference(spec, host, capacity=128)
+        try:
+            runner.reset()
+            ref.reset()
+            for chunk in chunks:
+                np.testing.assert_allclose(
+                    runner.forward(chunk, all_logits=True),
+                    ref.forward(chunk),
+                    atol=2e-4,
+                    rtol=2e-4,
+                )
+        finally:
+            runner.close()
+            weights.free()
+
+
+def test_device_mtp_fp8_matches_reference(tmp_path: Path):
+    from hipengine.loading.nemochonk import (
+        NemochonkHostWeights,
+        load_nemochonk_spec,
+        round_bf16,
+    )
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkDeviceWeights,
+        NemochonkMTPDeviceRunner,
+    )
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    for fp8_indexer, fp8_kv_cache in ((True, False), (False, True), (True, True)):
+        params = tiny_params(
+            pattern="M-M*E",
+            with_mtp=True,
+            index_topk=8,
+            fp8_indexer=True,
+            fp8_kv_cache=True,
+            mtp_fp8_indexer=fp8_indexer,
+            mtp_fp8_kv_cache=fp8_kv_cache,
+        )
+        path, _params, _weights = write_tiny_nemochonk_checkpoint(
+            tmp_path / f"model-{int(fp8_indexer)}-{int(fp8_kv_cache)}",
+            params=params,
+        )
+        index = load_weight_index(path)
+        spec = load_nemochonk_spec(index)
+        host = NemochonkHostWeights(spec, index)
+        weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+        mtp_runner = NemochonkMTPDeviceRunner(spec, weights, context_length=128)
+        ref = NemochonkReference(spec, host, capacity=128)
+        try:
+            tokens = list(range(10, 30))
+            rng = np.random.default_rng(7)
+            hidden = round_bf16(
+                (rng.standard_normal((len(tokens), spec.hidden_size)) * 0.1).astype(
+                    np.float32
+                )
+            )
+            mtp_runner.reset()
+            ref.reset()
+            np.testing.assert_allclose(
+                mtp_runner.forward(tokens, hidden, all_logits=True),
+                ref.mtp_forward(tokens, hidden),
+                atol=2e-4,
+                rtol=2e-4,
+            )
+            mtp_runner.reset()
+            ref.reset()
+            chunks = np.concatenate(
+                (
+                    mtp_runner.forward(tokens[:7], hidden[:7], all_logits=True),
+                    mtp_runner.forward(tokens[7:], hidden[7:], all_logits=True),
+                )
+            )
+            reference_chunks = np.concatenate(
+                (ref.mtp_forward(tokens[:7], hidden[:7]), ref.mtp_forward(tokens[7:], hidden[7:]))
+            )
+            np.testing.assert_allclose(
+                chunks, reference_chunks, atol=2e-4, rtol=2e-4
+            )
+        finally:
+            mtp_runner.close()
+            weights.free()
+
+
+def test_device_fp8_env_override(tmp_path: Path, monkeypatch):
+    from hipengine.loading.nemochonk import load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="*", fp8_indexer=True, fp8_kv_cache=True)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    try:
+        monkeypatch.delenv("HIPENGINE_NEMOCHONK_FP8", raising=False)
+        runner = NemochonkDeviceRunner(spec, weights, context_length=32)
+        try:
+            assert runner.fp8_indexer and runner.fp8_kv_cache
+        finally:
+            runner.close()
+        monkeypatch.setenv("HIPENGINE_NEMOCHONK_FP8", "off")
+        runner = NemochonkDeviceRunner(spec, weights, context_length=32)
+        try:
+            assert not runner.fp8_indexer and not runner.fp8_kv_cache
+        finally:
+            runner.close()
+        monkeypatch.setenv("HIPENGINE_NEMOCHONK_FP8", "indexer")
+        runner = NemochonkDeviceRunner(spec, weights, context_length=32)
+        try:
+            assert runner.fp8_indexer and not runner.fp8_kv_cache
+        finally:
+            runner.close()
+        monkeypatch.setenv("HIPENGINE_NEMOCHONK_FP8", "kv")
+        runner = NemochonkDeviceRunner(spec, weights, context_length=32)
+        try:
+            assert not runner.fp8_indexer and runner.fp8_kv_cache
+        finally:
+            runner.close()
+        monkeypatch.setenv("HIPENGINE_NEMOCHONK_FP8", "invalid")
+        with pytest.raises(ValueError, match="HIPENGINE_NEMOCHONK_FP8"):
+            NemochonkDeviceRunner(spec, weights, context_length=32)
+    finally:
+        weights.free()
+
+
 def test_device_runners_reject_out_of_range_token_ids(tmp_path: Path):
     from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
 
