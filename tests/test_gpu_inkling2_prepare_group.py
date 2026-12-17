@@ -95,7 +95,7 @@ def test_decode_kv_uses_mapped_slot_and_advances_histories(dynamic, taps, masked
     arch = _available()
     rt = get_hip_runtime()
     rng = np.random.default_rng(432)
-    nq, nk, dim, rel = 6, 2, 67, 11
+    nq, nk, dim, rel = (24, 8, 128, 11) if position == 16003 else (6, 2, 67, 11)
     scale = 1 / np.sqrt((2 if dynamic else 1) * taps + 1)
     with ExitStack() as owned:
         def upload(data):
@@ -125,13 +125,26 @@ def test_decode_kv_uses_mapped_slot_and_advances_histories(dynamic, taps, masked
         bank = np.full((3, nk, dim), -77, np.float32)
         keys, values = upload(bank), upload(bank)
         qo, ro = upload(np.zeros_like(q)), upload(np.zeros_like(r))
+        sink = None
+        if nq == 24:
+            from hipengine.kernels.hip_gfx1100.linear.narrow_f32_gemm import small_rows
+            x = rng.standard_normal(2304, dtype=np.float32)
+            w = rng.standard_normal((24, 2304), dtype=np.float32)
+            empty = np.full(24, np.nan, np.float32)
+            xp, wp, out, ref = map(upload, (x, w, empty, empty))
+            assert small_rows(xp, wp, ref, 1, 2304, 24)
+            sink = (xp, wp, out, 24, 2304)
         launch_prepare_decode_kv(keys, values, spans, query=upload(q), query_out=qo, query_scale=0,
                                  heads=nq, threshold=2., alpha=0.1, floor=8., first=8, key=upload(k),
                                  value=upload(v), kv_heads=nk, eps=1e-6, relative=upload(r), relative_out=ro,
                                  relative_scale=0, relative_threshold=1., relative_width=rel, dim=dim,
                                  logscale=dynamic, histories=hp, fixed=tuple(map(upload, fixed)),
                                  deltas=tuple(map(upload, delta)) if dynamic else (0, 0), taps=taps,
-                                 scale=scale, target_arch=arch)
+                                 scale=scale, target_arch=arch, sink=sink)
+        if sink is not None:
+            actual_sink = read(out, empty)
+            np.testing.assert_array_equal(actual_sink.view('u4'), read(ref, empty).view('u4'))
+            np.testing.assert_allclose(actual_sink, w.astype(float) @ x, atol=1e-4, rtol=1e-5)
         # The recorded first stays at 8. A replay must use the live, zero-based header instead.
         factor = 1 + 0.1 * np.log(max(1, (position + 1) / 8)) if dynamic else 1.
         np.testing.assert_allclose(read(qo, q), _clip(q.astype(float), 2.) * factor, atol=2e-6)

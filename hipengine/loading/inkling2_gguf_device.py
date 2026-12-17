@@ -247,9 +247,11 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
                                                        quant=project.quant, variant=project.variant),
                                                target_arch=self._target_arch)
         self._prepare_clip = self._prepare_rms = self._prepare_group = self._prepare_decode_kv = None
+        self._prepare_sink = None
         if fast_controllers:
             for variant, name in (("clip", "_prepare_clip"), ("rms", "_prepare_rms"),
-                                  ("group", "_prepare_group"), ('decode_kv', '_prepare_decode_kv')):
+                                  ("group", "_prepare_group"), ('decode_kv', '_prepare_decode_kv'),
+                                  ('decode_kv_sink', '_prepare_sink')):
                 key = KernelKey(backend, "inkling2_attention_prepare", "inkling2_mixed", variant)
                 if is_registered(key):
                     setattr(self, name, partial(resolve(backend=backend, layer=key.layer, quant=key.quant,
@@ -611,6 +613,15 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             else:
                 self._q8_group(grouped, plan.hidden)
             done = {dst for _, _, dst, _ in grouped}
+        prepare = self._prepare_decode_kv
+        sink_args = {}
+        if (plan.decode_inputs is not None and rows == 1 and self._prepare_sink is not None
+                and self._small_rows is not None and self._narrow_f32 is not None and (prep.nh, prep.nkv) == (24, 8)):
+            src, (weight, shape, packed), dst, consume = projections[prep.sink]
+            if not packed and consume is None and shape == (24, 2304):
+                prepare = self._prepare_sink
+                sink_args['sink'] = (src, weight.ptr, dst, *shape)
+                done.add(dst)
         for src, matrix, dst, consume in projections:
             if dst not in done:
                 self._launch_projection(src, dst, rows, 2, matrix, None)
@@ -627,13 +638,13 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             # Delay preparation until attention has selected the current replay header and live spans.
             deltas = ((projected[prep.key + 1], projected[prep.value + 1]) if plan.convolve is not None
                       else (None, None))
-            prepare_kv = partial(self._prepare_decode_kv, query=projected[prep.query], query_out=query,
+            prepare_kv = partial(prepare, query=projected[prep.query], query_out=query,
                                  query_scale=prep.clip, heads=prep.nh, threshold=prep.threshold, alpha=alpha,
                                  floor=floor, logscale=prep.logscale is not None, key=projected[prep.key],
                                  value=projected[prep.value], kv_heads=prep.nkv, eps=prep.eps,
                                  relative=projected[prep.relative], relative_out=rel, relative_scale=prep.rel_scale,
                                  relative_threshold=prep.rel_threshold, relative_width=prep.rel_width,
-                                 dim=prep.dim, deltas=deltas, **scaled, **plan.decode_inputs)
+                                 dim=prep.dim, deltas=deltas, **scaled, **sink_args, **plan.decode_inputs)
         elif self._prepare_group is not None:
             # One launch for the four steps; each part is the separate kernel's arithmetic.
             self._prepare_group(projected[prep.query], query, prep.clip, prep.nh, prep.threshold,
