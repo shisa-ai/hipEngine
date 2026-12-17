@@ -14,7 +14,10 @@ The shared example is a BF16-to-FP32 cast. Native HIP remains the default.
 The Loom variant requires a prepared module; it is not an automatic speed
 selection. On `epyc` we compiled the example and the external Qwen4 vocabulary
 kernels for `gfx1100` and `gfx1151` with `hrx-loom==0.3.0`. We executed them on
-the W7900 (`gfx1100`). Cross-compilation is not a Strix Halo runtime test.
+the W7900 (`gfx1100`). On Strix Halo (`gfx1151`), we ran the cast and
+[Ornith’s Q5_K projection](../worklog/entries/20261217T213333.402974Z-lhl-halo-loom-q5-ff7758.md)
+through the shared HIP module loader. The projection replayed in a graph
+between two native casts. This tests interoperability, not model quality.
 
 ## Run the shared example
 
