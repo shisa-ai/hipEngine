@@ -3940,6 +3940,9 @@ def _run_qwen4_exp_gr_norm_down(
     return False
 
 
+_VERIFY_GR_DECODE_ROWS = contextvars.ContextVar('verify_gr_decode_rows', default=False)
+
+
 def run_qwen4_exp_gr_read(
     residual_ptr: int,
     norm_weight_ptr: int,
@@ -3977,6 +3980,7 @@ def run_qwen4_exp_gr_read(
     competing with them. An unbound caller keeps the fused exact parent.
     """
 
+    decode_rows = decode_rows or _VERIFY_GR_DECODE_ROWS.get()
     if scratch.closed:
         raise RuntimeError("Qwen4Exp GR scratch is closed")
     if rows <= 0 or branches <= 0 or hidden <= 0 or low_rank <= 0:
@@ -10983,6 +10987,7 @@ class Qwen4ExpGGUFResidentModelRunner:
     q4_bundle_prefill: bool = False
     q4_pair_prefill: bool = False
     q8_wave_scale_prefill: bool = False
+    verify_gr_decode_rows: bool = False
     gr_wave_scale: bool = False
     # The GR-up wide tile is the owning runner's plan decision: the F16 route
     # composition publishes it on, and every other plan publishes the fused
@@ -11840,9 +11845,15 @@ class Qwen4ExpGGUFResidentModelRunner:
         # and in the deferred head read, so it owns the plan's Q8_0 tile pair
         # for the whole entry rather than for the prefill chunk alone.
         with _qwen4_exp_q8_tile_scope(self):
-            return self._verify_state_rows(
-                input_token_ids, capture_logits=capture_logits
-            )
+            # Keep the body and deferred head on the same independent-row
+            # reduction without changing ordinary short prompt appends.
+            token = _VERIFY_GR_DECODE_ROWS.set(self.verify_gr_decode_rows)
+            try:
+                return self._verify_state_rows(
+                    input_token_ids, capture_logits=capture_logits
+                )
+            finally:
+                _VERIFY_GR_DECODE_ROWS.reset(token)
 
     def _verify_state_rows(
         self,

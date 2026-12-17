@@ -737,17 +737,22 @@ def make_qwen4_exp_mtp_provider(
 
 
 def register_qwen4_exp_mtp_providers(*, replace: bool = True) -> None:
-    for quant in ("gguf_q4_k_m", "gguf_ud_q4_k_xl", QWEN4_35B_A3B_QUANT):
+    for backend, quant, budget in (
+        ("hip_gfx1151", "gguf_q4_k_m", _DEFAULT_CANDIDATE_BUDGET),
+        ("hip_gfx1151", "gguf_ud_q4_k_xl", _DEFAULT_CANDIDATE_BUDGET),
+        ("hip_gfx1151", QWEN4_35B_A3B_QUANT, _DEFAULT_CANDIDATE_BUDGET),
+        ("hip_gfx1100", QWEN4_35B_A3B_QUANT, 2),
+    ):
         register_speculative_provider(
             SpeculativeProviderKey(
                 provider=_PROVIDER,
                 target_model="qwen4_exp_gguf",
-                backend="hip_gfx1151",
+                backend=backend,
                 quant=quant,
             ),
             make_qwen4_exp_mtp_provider,
             replace=replace,
-            candidate_budget=_DEFAULT_CANDIDATE_BUDGET,
+            candidate_budget=budget,
         )
 
 

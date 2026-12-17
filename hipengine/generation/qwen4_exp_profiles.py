@@ -1634,6 +1634,7 @@ def _bind(
     resolved: ResolvedRuntimeProfile,
     *,
     production: bool,
+    verify_gr_decode_rows: bool = False,
 ) -> None:
     _check_layout_geometry(generator, resolved)
     generator._profile_ignored_overrides = {}
@@ -2009,6 +2010,7 @@ def _bind(
         row["scope"] == _Q8_RAW_PREFILL_SCOPE and row["selected_variant"] == _Q8_WAVE_SCALE
         for row in resolved.manifest["selections"]
     )
+    generator.verify_gr_decode_rows = verify_gr_decode_rows
     generator.gr_wave_scale = production
     # The compact F16 Q4_K dual gate/up tile pair: every plan publishes 16/16,
     # which is what the retired process keys were pinned to. ``None`` on either
@@ -2070,6 +2072,7 @@ def _bind(
         runner.expert_grid_policy = generator.expert_grid_policy
         runner.q8_dpp_reduction_enabled = generator.q8_dpp_reduction_enabled
         runner.q8_wave_scale_prefill = generator.q8_wave_scale_prefill
+        runner.verify_gr_decode_rows = verify_gr_decode_rows
         runner.gr_wave_scale = production
         runner.q4_tile_m = 16
         runner.q4_tile_n = 16
@@ -2201,6 +2204,10 @@ def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None
     _bind(generator, resolved, production=True)
 
 
+def _discrete_production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
+    _bind(generator, resolved, production=True, verify_gr_decode_rows=True)
+
+
 def _plan_selections(
     quant: str, *, gdn_prefill_variant: str | None = None, fast: bool = False,
     wide_qsa: bool = False,
@@ -2319,13 +2326,14 @@ def register_qwen4_exp_gfx1100_profiles() -> bool:
     if existing & wanted:
         raise RuntimeError("Qwen4Exp gfx1100 profile registry is partially populated")
     _register_plans(backend, {QWEN4_35B_A3B_QUANT: _qwen4_35b_strict_selections()}, None,
-                    wide_qsa=True)
+                    wide_qsa=True, production_binder=_discrete_production_binder)
     return True
 
 
 def _register_plans(
     backend: str, strict_plans: dict[str, tuple[VariantSelection, ...]],
     gdn_prefill_variant: str | None, *, wide_qsa: bool = False,
+    production_binder=_production_binder,
 ) -> None:
     for quant, strict_selections in strict_plans.items():
         register_runtime_profile_plan(
@@ -2351,7 +2359,7 @@ def _register_plans(
                 ),
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",
-                binder=_production_binder,
+                binder=production_binder,
                 qualification_failure=_WITHHELD_PRODUCTION.get(quant),
             ),
         )

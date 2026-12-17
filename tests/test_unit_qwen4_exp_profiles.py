@@ -104,6 +104,7 @@ def test_qwen4_35b_gfx1100_public_registration(profile):
     bound = SimpleNamespace(runner=SimpleNamespace())
     plan.binder(bound, plan)
     assert bound.runner.qsa_wmma_enabled is (profile != 'strict')
+    assert bound.runner.verify_gr_decode_rows is (profile == 'production')
     for key in (('qsa_sparse_attention', 'prefill_h256_page256_sparse_rows_ge16'),
                 ('paged_attn_decode', 'qwen4exp_multirow_dense_qsa')):
         variant = _selection_map(plan)[key]['selected_variant']

@@ -162,6 +162,26 @@ def test_builtin_provider_declarations_resolve_by_axes(
     )
 
 
+def test_qwen4_discrete_mtp_is_explicit_and_bounded():
+    from hipengine.models.qwen4_exp import QWEN4_EXP_GGUF, QWEN4_35B_A3B_UD_Q4_K_XL
+    from hipengine.speculative.serving import SpeculativeMTPServingKey
+
+    quant = QWEN4_35B_A3B_UD_Q4_K_XL
+    assert resolve_speculative_provider_candidate_budget(
+        'qwen4_exp_mtp', target_model='qwen4_exp_gguf', backend='hip_gfx1100', quant=quant,
+    ) == 2
+    for depth in (1, 2, 4, 5):
+        key = SpeculativeMTPServingKey(
+            artifact_sha256=None, artifact_size_bytes=None, content_verified=False,
+            backend='hip_gfx1100', target_arch='gfx1100', weight_quant=quant,
+            kv_storage='bf16', kv_layout='uniform', realized_group_rows=1,
+            resident_capacity=1, candidate_budget=depth, sampling_mode='greedy_fast', memory_fit=True,
+        )
+        plan = QWEN4_EXP_GGUF.resolve_speculative_mtp_serving_plan(key=key, request_mode='explicit')
+        assert plan.admitted is (depth <= 4)
+        assert not plan.automatic_eligible
+
+
 def test_speculative_provider_config_requires_explicit_drafter_and_budget() -> None:
     config = SpeculativeProviderConfig(
         provider="dflash",

@@ -72,6 +72,18 @@ class Qwen4ExpGGUFModel:
             sampling_modes=("greedy_fast", "processed_argmax"),
             automatic_eligible=True,
         ),
+        # Draft prefill on the discrete GPU still outweighs the decode
+        # saving for short completions after a long prompt.
+        SpeculativeMTPServingImplementation(
+            name="gguf_qwen4exp_mtp_bf16_c1_discrete",
+            kv_storage="bf16",
+            backends=(("hip_gfx1100", "gfx1100"),),
+            max_candidate_count=4,
+            max_group_rows=1,
+            group_rejection_reason="qwen4exp_mtp_group_above_one_row",
+            sampling_modes=("greedy_fast", "processed_argmax", "sampled"),
+            automatic_eligible=False,
+        ),
         SpeculativeMTPServingImplementation(
             name="gguf_qwen4exp_mtp_bf16_c1_sampled_chain",
             kv_storage="bf16",
@@ -191,11 +203,12 @@ class Qwen4ExpGGUFModel:
             for implementation in self.speculative_mtp_serving_implementations
             if implementation.kv_storage == key.kv_storage
         ]
-        for implementation in candidates:
+        compatible = [impl for impl in candidates if (key.backend, key.target_arch) in impl.backends]
+        for implementation in compatible:
             if key.sampling_mode in implementation.sampling_modes:
                 return implementation.resolve(key, request_mode=request_mode)
         if candidates:
-            return candidates[0].resolve(key, request_mode=request_mode)
+            return (compatible or candidates)[0].resolve(key, request_mode=request_mode)
         return unsupported_contract(
             resolve_speculative_mtp_serving_plan((), key=key, request_mode=request_mode)
         )
