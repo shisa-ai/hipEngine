@@ -16,6 +16,13 @@ fusion, MTP), not from polishing a scalar kernel.
 
 ## 1. The loop
 
+For every arithmetic-changing experiment, including replay screens and
+held-out comparisons, report cross-arm output differences without rejecting
+on them. Use the [production quality gate](EXECUTION-PROFILES.md#4-the-production-quality-gate)
+for promotion. Require cross-arm identity only for strict or explicitly exact
+comparisons. Keep same-schedule repeatability, ownership and accounting checks
+in every mode. A timing pass is not a quality certificate.
+
 1. **Measure the whole workload.** Run the real path (`LLM.generate()` or
    `hipengine serve`) at the target shape, then take a kernel trace (§4).
    Bucket GPU time by stage: projections, experts, attention, recurrence,

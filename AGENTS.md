@@ -90,7 +90,9 @@ Each of these names a failure that has happened in this repo.
 - Production quality is judged by the operator gate (kernel vs float64
   reference, within its precision class) and the model-quality gate (gold-text
   NLL and task battery). `strict` is a debugging and bisection oracle, not the
-  bar. Strict-relative KL and top-1 are diagnostics. See
+  bar. Across arithmetic variants, output identity, strict-relative KL and
+  top-1 are diagnostics. Require output identity only for strict or explicitly
+  exact comparisons. Keep same-schedule determinism and ownership checks. See
   [`docs/EXECUTION-PROFILES.md`](docs/EXECUTION-PROFILES.md) §4.
 - Kernel work follows the loop in [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md):
   use DUODISCOVER by default. Rank stages by gap, change one mechanism,

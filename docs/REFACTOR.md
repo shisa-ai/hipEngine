@@ -49,6 +49,15 @@ Validate with
 
 ## Outstanding work
 
+### R0534 — Retire the campaign output comparison switches
+
+Owner: `scripts/qwen4exp_halo_box_campaign_ab.py`.
+
+Scope: `--allow-cross-mode-drift` and `--require-exact-output`.
+
+Done when: every route package declares its arithmetic or exact contract and
+callers use it directly. Remove both switches and retain the exact packet test.
+
 ### R0529 — Stage Hy4 prefill expert routes on the device
 
 Owner: `hipengine/runtime/hy4_device.py`.

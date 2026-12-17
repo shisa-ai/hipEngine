@@ -56,7 +56,7 @@ def test_arm_sequence_is_balanced_and_reversed_by_case() -> None:
     assert second.count("before") == second.count("after") == 3
 
 
-def test_summarize_campaign_ab_uses_complete_walls_and_requires_exact_outputs() -> None:
+def test_summarize_campaign_ab_uses_complete_walls_and_requires_stable_repeats() -> None:
     module = _load_script()
     samples: list[dict[str, object]] = []
     for case_index, (case_id, category, prompt_tokens) in enumerate(
@@ -92,8 +92,22 @@ def test_summarize_campaign_ab_uses_complete_walls_and_requires_exact_outputs() 
     for row in samples:
         if row["mode"] == "after":
             row["output_token_ids_sha256"] = "different"
+    diagnostic = module.summarize_campaign_ab(samples, repetitions_per_mode=3)
+    assert diagnostic["correctness"]["within_mode_deterministic"]
+    assert not diagnostic["correctness"]["cross_mode_output_exact"]
     with pytest.raises(ValueError, match="cross-mode output mismatch"):
+        module.summarize_campaign_ab(samples, repetitions_per_mode=3, allow_cross_mode_drift=False)
+    samples[0]["output_token_ids_sha256"] = "unstable"
+    with pytest.raises(ValueError, match="within-mode output mismatch"):
         module.summarize_campaign_ab(samples, repetitions_per_mode=3)
+
+
+def test_campaign_identity_is_opt_in_for_exact_comparisons() -> None:
+    parser = _load_script().build_parser()
+    args = ["--model-root", "model", "--output", "result.json"]
+    assert parser.parse_args(args).allow_cross_mode_drift
+    assert parser.parse_args(args + ["--allow-cross-mode-drift"]).allow_cross_mode_drift
+    assert not parser.parse_args(args + ["--require-exact-output"]).allow_cross_mode_drift
 
 
 def test_summarize_campaign_ab_rejects_incomplete_arm_counts() -> None:
