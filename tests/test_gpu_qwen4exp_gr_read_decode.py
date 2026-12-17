@@ -142,9 +142,10 @@ def test_verifier_dpp_rows_match_the_chain(rows, inject):
         assert np.isfinite(out[name + '_c'].view(np.float32)).all()
 
 
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 13])
 @pytest.mark.parametrize("inject", [True, False])
-def test_singleton_dpp_up_is_bit_identical_to_the_chain(inject):
-    out, _ = run_read(1, 2048, 256, inject=inject, dpp_up=True)
+def test_dpp_up_alone_is_bit_identical_to_the_chain(rows, inject):
+    out, _ = run_read(rows, 2048, 256, inject=inject, dpp_up=True)
     for name in ("low", "inject", "mixed"):
         np.testing.assert_array_equal(out[name + "_c"], out[name + "_p"])
     assert np.isfinite(out["mixed_c"].view(np.float32)).all()

@@ -2840,6 +2840,51 @@ __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_up_mean_k256_dpp_decode_k
   }
 }
 
+// Narrow verifier: dequantize each weight once for the whole block of rows.
+// Each (row, column) has its own final writer, preserving both the ordered
+// four-wave sum and the branch order of the one-row kernel above.
+template <int ROWS>
+__global__ __launch_bounds__(128, 2) void gr_up_mean_k256_shared_rows_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    const float* __restrict__ normalized, float* __restrict__ output) {
+  constexpr int K = 256, N = 2048;
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x, col = blockIdx.x * 2;
+  float acc[ROWS][8] = {};
+#pragma unroll
+  for (int k = tid; k < K; k += 128) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float w = q8_0_weight(weight + (j / 2 * N + col + j % 2) * row_bytes, k);
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) acc[r][j] += x[r * K + k] * w;
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<ROWS, 8>(acc);
+  __shared__ float wave[4][ROWS][8];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) wave[tid / 32][r][j] = acc[r][j];
+    }
+  }
+  __syncthreads();
+  if (tid < ROWS * 2) {
+    const int r = tid / 2, c = tid % 2;
+    float sum = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      float total = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) total += wave[i][r][2 * b + c];
+      const float gate = 1.0f / (1.0f + expf(-total));
+      sum += normalized[(r * 4 + b) * N + col + c] * gate;
+    }
+    output[r * N + col + c] = sum / 4.0f;
+  }
+}
+
 // Decode-only raw-Q6 projection pair. One flattened output-pack range covers
 // equal-width K/V and Laguna layer-47's unequal query/gate without idle blocks;
 // every workgroup preserves the established pack8 singleton's K traversal,
@@ -7612,8 +7657,19 @@ extern "C" int hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode(
     int64_t low_rank, hipStream_t stream) {
   if (!low_rank_in || !weight || !normalized || !mixed || rows <= 0 || rows > 65535 ||
       branches != 4 || hidden != 2048 || low_rank != 256) return hipErrorInvalidValue;
-  qwen4_exp_gr_up_mean_k256_dpp_decode_kernel<<<dim3(1024, rows), 128, 0, stream>>>(
-      low_rank_in, weight, normalized, mixed);
+  if (rows == 2) {
+    gr_up_mean_k256_shared_rows_kernel<2><<<1024, 128, 0, stream>>>(
+        low_rank_in, weight, normalized, mixed);
+  } else if (rows == 3) {
+    gr_up_mean_k256_shared_rows_kernel<3><<<1024, 128, 0, stream>>>(
+        low_rank_in, weight, normalized, mixed);
+  } else if (rows == 4) {
+    gr_up_mean_k256_shared_rows_kernel<4><<<1024, 128, 0, stream>>>(
+        low_rank_in, weight, normalized, mixed);
+  } else {
+    qwen4_exp_gr_up_mean_k256_dpp_decode_kernel<<<dim3(1024, rows), 128, 0, stream>>>(
+        low_rank_in, weight, normalized, mixed);
+  }
   return hipGetLastError();
 }
 
