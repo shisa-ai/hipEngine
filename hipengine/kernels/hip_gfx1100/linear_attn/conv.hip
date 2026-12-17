@@ -461,6 +461,35 @@ __global__ void qwen35_linear_attn_conv_prefill_state_kernel(
   }
 }
 
+// One thread owns a channel for the entire verification block. Its four
+// taps are also the exact history to commit if this prefix is accepted.
+template <int Rows>
+__global__ void qwen4_exp_conv_verify_kernel(
+    const float* __restrict__ hidden_states,
+    float4* __restrict__ state,
+    const float4* __restrict__ weights,
+    float* __restrict__ out,
+    float4* __restrict__ state_rows,
+    int channels) {
+  const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+  if (channel >= channels) return;
+  const float4 w = weights[channel];
+  float4 history = state[channel];
+#pragma unroll
+  for (int row = 0; row < Rows; ++row) {
+    const int index = row * channels + channel;
+    history = make_float4(history.y, history.z, history.w, hidden_states[index]);
+    float acc = 0.0f;
+    acc += history.x * w.x;
+    acc += history.y * w.y;
+    acc += history.z * w.z;
+    acc += history.w * w.w;
+    out[index] = silu_f32(acc);
+    state_rows[index] = history;
+  }
+  state[channel] = history;
+}
+
 // The conv state after each of the first rows of a prefill chunk
 // (state_rows[t] = the state qwen35_linear_attn_conv_prefill_state_kernel
 // leaves after a chunk of t + 1 tokens), read from the state before the chunk.
@@ -1556,6 +1585,30 @@ extern "C" int hipengine_qwen4_exp_linear_attn_conv_prefill_exact_state_rows_f32
     int64_t kernel_size,
     hipStream_t stream) {
   if (state_rows == nullptr) return static_cast<int>(hipErrorInvalidValue);
+  const uintptr_t vectors = reinterpret_cast<uintptr_t>(conv_state) |
+      reinterpret_cast<uintptr_t>(conv_weight) | reinterpret_cast<uintptr_t>(state_rows);
+  if (kernel_size == 4 && channels > 0 && channels <= INT32_MAX / 8 &&
+      (vectors % alignof(float4)) == 0) {
+    constexpr int threads = 64;
+    const int blocks = static_cast<int>((channels + threads - 1) / threads);
+#define QWEN4_VERIFY_CONV_CASE(N)                                            \
+    case N:                                                                  \
+      qwen4_exp_conv_verify_kernel<N><<<blocks, threads, 0, stream>>>(       \
+          hidden_states, reinterpret_cast<float4*>(conv_state),              \
+          reinterpret_cast<const float4*>(conv_weight), out,                 \
+          reinterpret_cast<float4*>(state_rows), static_cast<int>(channels)); \
+      return static_cast<int>(hipGetLastError())
+    switch (tokens) {
+      QWEN4_VERIFY_CONV_CASE(2);
+      QWEN4_VERIFY_CONV_CASE(3);
+      QWEN4_VERIFY_CONV_CASE(4);
+      QWEN4_VERIFY_CONV_CASE(5);
+      QWEN4_VERIFY_CONV_CASE(6);
+      QWEN4_VERIFY_CONV_CASE(7);
+      QWEN4_VERIFY_CONV_CASE(8);
+    }
+#undef QWEN4_VERIFY_CONV_CASE
+  }
   return qwen4_exp_conv_prefill_exact_launch(
       hidden_states, conv_state, conv_weight, out, tokens, channels,
       kernel_size, stream, state_rows);
