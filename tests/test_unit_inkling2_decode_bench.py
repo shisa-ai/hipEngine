@@ -170,10 +170,12 @@ def test_summarize_averages_hip_calls_over_the_counted_repetitions():
         "stream_synchronize": {"calls": 4, "seconds": pytest.approx(0.04), "bytes": pytest.approx(0.8)}}
 
 
-def test_provenance_records_repo_model_and_protocol():
+def test_provenance_records_repo_model_and_protocol(monkeypatch):
+    monkeypatch.setattr("hipengine.benchmark.provenance.detect_device_name", lambda: "AMD Radeon PRO W7900")
     args = SimpleNamespace(backend="hip_gfx1100", quant="UD-Q4_K_M", warmup=1, reps=5)
     block = bench.provenance("model.gguf", args)
     assert block["kind"] == "hipengine_artifact_provenance"
+    assert block["device_name"] == "AMD Radeon PRO W7900"
     assert block["configured_backend"] == "hip_gfx1100" and block["resolved_backend"] != "auto"
     assert block["kv_dtype"] == "fp32" and block["quant"] == "UD-Q4_K_M"
     assert block["warmups"] == 1 and block["repetitions"] == 5
