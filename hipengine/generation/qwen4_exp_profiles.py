@@ -17,7 +17,9 @@ from hipengine.execution_profiles import (
     registered_runtime_profile_keys,
     resolve_runtime_profile,
 )
-from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import QSA_HEAD_QUAD_SINGLE_EXP_VARIANT
+from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
+    QSA_HEAD_QUAD_SINGLE_EXP_VARIANT, QSA_ORDERED_ROWS_VARIANT, QSA_SPLIT_VARIANT,
+)
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
     DENSE_BF16_K2048_ROWTILE8_VARIANT,
@@ -1524,13 +1526,14 @@ def _publish_selected_q8_down(generator: Any, *, production: bool, quant: str | 
         runner.q8_selected_down_enabled = enabled
 
 
-def _publish_flash_prefill(generator: Any, *, production: bool, quant: str | None) -> None:
+def _publish_flash_prefill(generator: Any, *, production: bool, quant: str | None,
+                           split_sparse: bool = False) -> None:
     """Publish the effective pair after the UD arithmetic-recovery decision."""
     from hipengine.runtime.qwen4_exp_runner import QSAFlashPrefillPolicy
     enabled = production and not (
         quant in UD_LANE_QUANTS and 'QSA_FLASH_PREFILL' in PRODUCTION_ARITHMETIC_RECOVERY_FLAGS)
     layers = ','.join(map(str, PRODUCTION_QSA_FLASH_PREFILL_LAYERS)) if production else ''
-    policy = QSAFlashPrefillPolicy(enabled, layers)
+    policy = QSAFlashPrefillPolicy(enabled, layers, split_sparse=split_sparse)
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_QSA_FLASH_PREFILL', '1' if enabled else '0')
     _record_owner_transport(generator, 'HIPENGINE_QWEN4_EXP_QSA_FLASH_LAYERS', layers)
     generator.qsa_flash_prefill_policy = policy
@@ -2118,7 +2121,11 @@ def _bind(
     ))
     _publish_gr_iu8(generator, production=production, quant=resolved.manifest.get('quant'))
     _publish_selected_q8_down(generator, production=production, quant=resolved.manifest.get('quant'))
-    _publish_flash_prefill(generator, production=production, quant=resolved.manifest.get('quant'))
+    _publish_flash_prefill(
+        generator, production=production, quant=resolved.manifest.get('quant'),
+        split_sparse=any(row['selected_variant'] == QSA_SPLIT_VARIANT
+                         for row in resolved.manifest['selections']),
+    )
     # The GDN columnwarp enablement gate is the plan's decision, published on
     # the owning generator/runner instead of the retired
     # ``HIPENGINE_QWEN4_EXP_GDN_COLWARPS_PREFILL`` key. Production opens it; the
@@ -2232,7 +2239,8 @@ def _plan_selections(
             rows += (_selection(
                 'moe_linear', 'verify_rows_2_4_q5k_gate_up',
                 _Q5K_IU8 if fast else Q5K_VERIFY_GATE_VARIANT, _Q5K_IU8, 'gguf_q5_k',
-            ),)
+            ), _selection('qsa_sparse_attention', 'sparse_h256_page256_rows_1_8',
+                          QSA_SPLIT_VARIANT, QSA_ORDERED_ROWS_VARIANT, 'bf16_kv'))
         # Both profiles use wide attention and the shape-guarded PLE and
         # indexer projections. Keep the generic dense projection unchanged.
         return tuple(
@@ -2337,7 +2345,8 @@ def register_qwen4_exp_gfx1100_profiles() -> bool:
         raise RuntimeError("Qwen4Exp gfx1100 profile registry is partially populated")
     strict = _qwen4_35b_strict_selections() + (_selection(
         'moe_linear', 'verify_rows_2_4_q5k_gate_up', _Q5K_IU8, _Q5K_IU8, 'gguf_q5_k',
-    ),)
+    ), _selection('qsa_sparse_attention', 'sparse_h256_page256_rows_1_8',
+                  QSA_ORDERED_ROWS_VARIANT, QSA_ORDERED_ROWS_VARIANT, 'bf16_kv'))
     _register_plans(backend, {QWEN4_35B_A3B_QUANT: strict}, None,
                     discrete=True, production_binder=_discrete_production_binder)
     return True

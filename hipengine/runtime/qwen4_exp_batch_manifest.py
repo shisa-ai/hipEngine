@@ -48,6 +48,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_ORDERED_C1_VARIANT,
+    QSA_SPLIT_VARIANT,
     QSA_ORDERED_DENSE_C1_VARIANT,
     qwen4_exp_qsa_scatter_index_keys_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_f32,
@@ -578,6 +579,9 @@ def build_qwen4_exp_batch_variant_manifest(
     selection = getattr(runner, "selection", None)
     if getattr(selection, "ordered_c1_workspace", None) is not None:
         config["qsa_ordered_c1_available"] = True
+        if (getattr(selection, 'split_sparse', False) and 128 <= selection.stride <= 4096
+                and is_registered(KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT))):
+            config['qsa_split_sparse'] = True
         if is_registered(KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_DENSE_C1_VARIANT)):
             config["qsa_ordered_dense_c1_available"] = True
     config["qsa_geometry"] = {
@@ -659,6 +663,13 @@ def build_qwen4_exp_batch_variant_manifest(
             KernelKey(backend, "qsa_sparse_attention", "bf16_kv", QSA_ORDERED_C1_VARIANT),
             scope="batch_decode_width_one_dense_or_device_selection",
             fallback_key=KernelKey(backend, "qsa_sparse_attention", "bf16_kv", attention_variant),
+        ))
+    if config.get('qsa_split_sparse'):
+        entries.append(_registry_entry(
+            'qsa_rows_attention_split_sparse',
+            KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT),
+            scope='batch_decode_width_one_dense_or_device_selection',
+            fallback_key=KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_ORDERED_C1_VARIANT),
         ))
     if config.get("qsa_ordered_dense_c1_available"):
         entries.append(_registry_entry(
@@ -1053,7 +1064,7 @@ def normalize_batch_variant_manifest(payload: Mapping[str, Any]) -> dict[str, An
         if not isinstance(geometry, Mapping) or set(geometry) != fields:
             raise ValueError("batch manifest qsa_geometry must name all four shape fields")
         config_result["qsa_geometry"] = {key: int(geometry[key]) for key in sorted(fields)}
-    for capability in ("qsa_ordered_c1_available", "qsa_ordered_dense_c1_available"):
+    for capability in ("qsa_ordered_c1_available", "qsa_ordered_dense_c1_available", "qsa_split_sparse"):
         if capability in raw_config:
             if raw_config[capability] is not True:
                 raise ValueError(f"batch manifest {capability} must be true when present")
@@ -1428,6 +1439,18 @@ def validate_batch_variant_manifest(
                 or ordered_c1["scope"] != "batch_decode_width_one_dense_or_device_selection"
                 or (ordered_c1["strict_fallback"] or {}).get("registry_key") != _key_payload(fallback_key)):
             reasons.append("qsa_ordered_c1_capability_contract_mismatch")
+
+    split_entries = entries_by_role.get('qsa_rows_attention_split_sparse', [])
+    if len(split_entries) != int(normalized['runtime_config'].get('qsa_split_sparse', False)):
+        reasons.append('qsa_split_sparse_role_mismatch')
+    if split_entries:
+        split = split_entries[0]
+        key = KernelKey(normalized['backend'], 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT)
+        if (ordered_c1 is None or split['binding'] != 'registry'
+                or split['registry_key'] != _key_payload(key)
+                or split['scope'] != 'batch_decode_width_one_dense_or_device_selection'
+                or (split['strict_fallback'] or {}).get('registry_key') != ordered_c1['registry_key']):
+            reasons.append('qsa_split_sparse_contract_mismatch')
 
     dense_c1_entries = entries_by_role.get("qsa_rows_attention_ordered_dense_c1", [])
     dense_c1 = dense_c1_entries[0] if dense_c1_entries else None

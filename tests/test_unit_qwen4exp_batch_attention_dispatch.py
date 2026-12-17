@@ -16,6 +16,17 @@ def test_ordered_narrow_prefill_key(monkeypatch, rows, stride, heads, registered
     assert (key is not None) is expected
 
 
+@pytest.mark.parametrize('stride,split', [(127, False), (128, True), (2051, True), (4096, True)])
+def test_split_narrow_key_requires_enablement_and_registration(monkeypatch, stride, split):
+    for available in (False, True):
+        monkeypatch.setattr(runner, 'is_registered', lambda key: available or
+                            key.variant == runner.QSA_ORDERED_ROWS_VARIANT)
+        for enabled in (False, True):
+            key = runner._ordered_narrow_qsa_key('hip_gfx1100', 4, stride, 256, 16, 2, 256,
+                                                 split_sparse=enabled)
+            assert (key.variant == runner.QSA_SPLIT_VARIANT) is (split and available and enabled)
+
+
 @pytest.mark.parametrize("query_heads,kv_heads", [(24, 2), (8, 2), (2, 1)])
 def test_compatible_geometry_selects_registered_head_pair(query_heads, kv_heads):
     fn, variant = qsa.batch_qsa_attention_implementation(

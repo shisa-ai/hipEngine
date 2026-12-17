@@ -123,7 +123,11 @@ def test_qwen4_35b_gfx1100_public_registration(profile, monkeypatch, compiler):
     from hipengine.kernels.hip_gfx1100.attention import qwen4_exp_qsa as qsa
     from hipengine.kernels.registry import KernelKey, is_registered
 
-    for variant in (qsa.QSA_ORDERED_C1_VARIANT, qsa.QSA_ORDERED_DENSE_C1_VARIANT):
+    split = _selection_map(plan)[('qsa_sparse_attention', 'sparse_h256_page256_rows_1_8')]
+    assert (split['selected_variant'] == qsa.QSA_SPLIT_VARIANT) is (profile != 'strict')
+    assert bound.runner.qsa_flash_prefill_policy.split_sparse is (profile != 'strict')
+    for variant in (qsa.QSA_ORDERED_C1_VARIANT, qsa.QSA_ORDERED_DENSE_C1_VARIANT,
+                    qsa.QSA_SPLIT_VARIANT):
         assert is_registered(KernelKey(owner['backend'], 'qsa_sparse_attention', 'bf16_kv', variant))
 
 

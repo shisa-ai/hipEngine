@@ -75,6 +75,7 @@ from hipengine.kernels.hip_gfx1100.attention.paged_kv_write import (
 )
 from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     QSA_ORDERED_C1_MAX_STRIDE,
+    QSA_SPLIT_VARIANT,
     QSA_ORDERED_C1_VARIANT,
     QSA_ORDERED_DENSE_C1_VARIANT,
     qwen4_exp_qsa_gate_context_f32,
@@ -151,6 +152,7 @@ class Qwen4ExpBatchQsaSelectionScratch:
     device_counts: np.ndarray | None = None
     ordered_c1_workspace: DeviceBuffer | None = None
     ordered_c1_backend: str | None = None
+    split_sparse: bool = False
 
     @classmethod
     def allocate(
@@ -835,7 +837,13 @@ def run_qwen4_exp_batch_qsa_attention(
                               QSA_ORDERED_DENSE_C1_VARIANT)
         if is_registered(dense_key):
             ordered_key = dense_key
-    if ordered_key is not None and ordered_key.variant == QSA_ORDERED_DENSE_C1_VARIANT:
+    contiguous = ordered_key is not None and ordered_key.variant == QSA_ORDERED_DENSE_C1_VARIANT
+    if (ordered_key is not None and (sparse_rows or contiguous)
+            and selection.split_sparse and selected_stride >= 128):
+        split = KernelKey(ordered_key.backend, ordered_key.layer, ordered_key.quant, QSA_SPLIT_VARIANT)
+        if is_registered(split):
+            ordered_key = split
+    if contiguous:
         selected_positions_ptr = selected_counts_ptr = 0
     elif device_selection is None:
         _stage_selection(

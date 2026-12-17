@@ -14,6 +14,8 @@ from hipengine.kernels.registry import KernelKey, register
 from hipengine.kvcache import KVLiveSpans
 
 _SOURCE = Path(__file__).with_name("qwen4_exp_qsa.hip")
+_SPLIT_SOURCE = _SOURCE.with_name('qwen4_exp_qsa_split.hip')
+QSA_SPLIT_VARIANT = 'split_sparse_h256_fp32_rows'
 _OUTPUT_NAME = "qwen4_exp_qsa.so"
 QSA_HEAD_QUAD_SINGLE_EXP_VARIANT = "strict_h256_head_quad_single_exp_rows_spans"
 QSA_ORDERED_C1_VARIANT = "strict_h256_ordered_c1_device_count_spans"
@@ -923,6 +925,46 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(
 def qwen4_exp_qsa_attention_paged_bf16_ordered_dense_c1_f32(*args, **kwargs) -> None:
     """Attend contiguous positions using the live count already in the KV span."""
     qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_c1_f32(*args, **kwargs, _dense=True)
+
+
+def qwen4_exp_qsa_split_sparse_f32(
+    query_ptr, key_cache_ptr, value_cache_ptr, positions_ptr, counts_ptr, output_ptr,
+    spans: KVLiveSpans, *, rows, selected_stride, block_size, query_heads, kv_heads,
+    head_dim, workspace=None, workspace_ptr=0, workspace_bytes=0, scale=None,
+    stream=0, library=None, runtime=None,
+) -> None:
+    """Split AR (contiguous scratch) or verifier (paired scratch) attention."""
+    if (spans.spans_mode != 'uniform' or spans.storage_dtype != DType.BF16
+            or not 1 <= rows <= 8 or spans.live_counts.numel != rows
+            or spans.base_offsets.numel % rows or spans.base_offsets.dtype != DType.INT32
+            or (block_size, query_heads, kv_heads, head_dim) != (256, 16, 2, 256)
+            or not 128 <= selected_stride <= QSA_ORDERED_C1_MAX_STRIDE):
+        raise ValueError('split sparse QSA requires uniform H256/page256 BF16 spans')
+    plane = rows * query_heads * selected_stride * DType.FP32.itemsize
+    if not positions_ptr:
+        if (counts_ptr or rows != 1 or workspace is not None or spans.live_counts.dtype != DType.INT64
+                or spans.token_positions is not None or spans.evict_mask is not None):
+            raise ValueError('split dense QSA requires one contiguous int64 live count')
+        counts_ptr = spans.live_counts.ptr
+    if workspace is None:
+        if not workspace_ptr or workspace_bytes < 3 * plane:
+            raise ValueError('split sparse QSA needs three scratch planes')
+        stats, partials = workspace_ptr, workspace_ptr + plane
+    else:
+        if workspace[0].nbytes < plane or workspace[1].nbytes < 2 * plane:
+            raise ValueError('split sparse QSA scratch buffers are undersized')
+        stats, partials = workspace[0].ptr, workspace[1].ptr
+    # Native graph inspection resolves one code object per shared library.
+    library = library or build_hip(sources=[_SPLIT_SOURCE], family='qwen4_exp_qsa_split',
+                                   profile='decode', load=True)
+    fn = signed_kernel_fn(library, 'hipengine_qwen4_exp_qsa_split_sparse_f32',
+                          _ARGS_SPARSE_ATTN_ORDERED_ROWS + (ctypes.c_int,), ctypes.c_int)
+    _check_launch(runtime or get_hip_runtime(), fn(
+        query_ptr, key_cache_ptr, value_cache_ptr, positions_ptr, counts_ptr,
+        spans.base_offsets.ptr, stats, partials, output_ptr, rows, selected_stride,
+        block_size, spans.base_offsets.numel // rows, query_heads, kv_heads, head_dim,
+        head_dim ** -0.5 if scale is None else float(scale), stream, int(workspace is None),
+    ))
 
 
 def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(

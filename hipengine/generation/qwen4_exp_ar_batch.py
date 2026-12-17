@@ -654,6 +654,9 @@ def make_qwen4_exp_ar_batch_runner(
         runtime=getattr(runner, "runtime", None),
         pool_blocks="auto",
     )
+    policy = getattr(generator, 'qsa_flash_prefill_policy', None)
+    if getattr(policy, 'split_sparse', False):
+        batch.selection.split_sparse = True
     # The expert-down rungs are request-local on the owning runner, so a batch
     # owner that never receives them would keep the parents on a rows>=64 pass.
     # The batch row cap is 64, so fold128 is reachable at exactly its own

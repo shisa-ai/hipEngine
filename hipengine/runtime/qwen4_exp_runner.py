@@ -67,6 +67,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import (
     qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_v2_f32,
     QSA_ORDERED_C1_MAX_STRIDE,
     QSA_ORDERED_ROWS_VARIANT,
+    QSA_SPLIT_VARIANT,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_wave32_f32,
     qwen4_exp_qsa_sparse_attention_paged_bf16_rows_wave32_f32,
@@ -3232,10 +3233,11 @@ def qwen4_exp_qsa_h256_wave_prefill_selected(
 
 @dataclass(frozen=True)
 class QSAFlashPrefillPolicy:
-    """Paired flash-prefill enablement and global layer scope."""
+    """Owner-local bulk flash policy and narrow sparse attention schedule."""
 
     enabled: bool
     layers: str = "all"
+    split_sparse: bool = False
 
 
 @contextlib.contextmanager
@@ -3271,10 +3273,15 @@ def qsa_flash_prefill_selected(
         weight.spec.slot_path, policy.layers)
 
 
-def _ordered_narrow_qsa_key(backend, rows, stride, block_size, query_heads, kv_heads, head_dim):
+def _ordered_narrow_qsa_key(backend, rows, stride, block_size, query_heads, kv_heads, head_dim,
+                            *, split_sparse=False):
     if not (1 <= rows <= 8 and 1 <= stride <= QSA_ORDERED_C1_MAX_STRIDE
             and (block_size, query_heads, kv_heads, head_dim) == (256, 16, 2, 256)):
         return None
+    if split_sparse and stride >= 128:
+        split = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_SPLIT_VARIANT)
+        if is_registered(split):
+            return split
     key = KernelKey(backend, 'qsa_sparse_attention', 'bf16_kv', QSA_ORDERED_ROWS_VARIANT)
     return key if is_registered(key) else None
 
@@ -3780,7 +3787,8 @@ def run_qwen4_exp_qsa_prefill_token_mixer(
         if not qsa_wmma:
             ordered_key = _ordered_narrow_qsa_key(
                 backend, sparse_rows, metadata.selection_capacity, attention_state.block_size,
-                query_heads, kv_heads, head_dim)
+                query_heads, kv_heads, head_dim,
+                split_sparse=getattr(qsa_flash_prefill_policy, 'split_sparse', False))
             launch_kwargs = {}
             if ordered_key is not None:
                 sparse_attention_rows = resolve(
