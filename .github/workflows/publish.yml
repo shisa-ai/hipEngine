@@ -79,7 +79,28 @@ jobs:
         run: uv pip install -e '.[dev,surya]' build twine
 
       - name: Run release validation
-        run: uv run --no-sync pytest --suite all -q
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          # v0.9.0 predates explicit backend selection in two fake-memory
+          # fixtures. Supply only their registry key on this CPU-only runner.
+          if [ "$RELEASE_TAG" = v0.9.0 ]; then
+            cat > "$RUNNER_TEMP/timesfm_fixture.py" <<'PY'
+          import pytest
+
+          @pytest.fixture(autouse=True)
+          def timesfm_fixture_backend(request):
+              if request.node.nodeid in {
+                  'tests/test_unit_host_array_upload.py::test_timesfm_decode_constructor_uploads_owning_named_arrays',
+                  'tests/test_unit_host_array_upload.py::test_timesfm3_decode_constructor_uploads_owning_named_arrays',
+              }:
+                  request.getfixturevalue('monkeypatch').setenv('HIPENGINE_BACKEND', 'hip_gfx1151')
+          PY
+            export PYTHONPATH="$RUNNER_TEMP${PYTHONPATH:+:$PYTHONPATH}"
+            export PYTEST_PLUGINS=timesfm_fixture
+          fi
+          uv run --no-sync pytest --suite all -q
+          git diff --exit-code HEAD -- hipengine pyproject.toml tests
 
       - name: Remove stale build artifacts
         run: rm -rf dist/
