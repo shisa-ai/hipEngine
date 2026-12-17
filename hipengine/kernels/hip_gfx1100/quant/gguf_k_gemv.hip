@@ -2705,13 +2705,16 @@ __global__ void qwen4_exp_gr_up_mean_pack8_decode_kernel(
   }
 }
 
-// Singleton rank-256 GR down and inject in one launch. Each physical lane
+// Rank-256 GR down and inject in one launch per row grid. Each physical lane
 // owns two logical lanes so both outputs keep the pack8 parent's FMA order.
 __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode_kernel(
     const float* __restrict__ x, const uint8_t* __restrict__ weight,
     const float* __restrict__ inject_weight, float* __restrict__ low_rank_out,
     float* __restrict__ inject_out) {
   constexpr int K = 8192;
+  x += blockIdx.y * K;
+  low_rank_out += blockIdx.y * 256;
+  inject_out += blockIdx.y * 4;
   constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
   const int tid = threadIdx.x;
   if (blockIdx.x == 128) {
@@ -2783,7 +2786,7 @@ __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode
   }
 }
 
-// One singleton workgroup produces two hidden columns across four branches.
+// One workgroup produces two hidden columns across four branches of one row.
 // Keep the parent's logical waves and their serial publication order; DPP
 // uses the same in-wave 16, 8, 4, 2, 1 addition tree.
 __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_up_mean_k256_dpp_decode_kernel(
@@ -2791,6 +2794,9 @@ __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_up_mean_k256_dpp_decode_k
     const float* __restrict__ normalized, float* __restrict__ output) {
   constexpr int K = 256;
   constexpr int N = 2048;
+  x += blockIdx.y * K;
+  normalized += blockIdx.y * 4 * N;
+  output += blockIdx.y * N;
   constexpr int row_bytes = K / 32 * 34;
   const int col = blockIdx.x * 2;
   float acc[1][8] = {};
@@ -7560,9 +7566,9 @@ extern "C" int hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode(
     const float* normalized, const uint8_t* weight, const float* inject_weight,
     float* low_rank_out, float* inject_out, int64_t rows, int64_t width,
     int64_t low_rank, float scale, hipStream_t stream) {
-  if (!normalized || !weight || !low_rank_out || !inject_out || rows != 1 ||
+  if (!normalized || !weight || !low_rank_out || !inject_out || rows <= 0 || rows > 65535 ||
       width != 8192 || low_rank != 256 || scale != 0.25f) return hipErrorInvalidValue;
-  qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<129, 128, 0, stream>>>(
+  qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<dim3(129, rows), 128, 0, stream>>>(
       normalized, weight, inject_weight, low_rank_out, inject_out);
   return hipGetLastError();
 }
@@ -7571,9 +7577,9 @@ extern "C" int hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode(
     const float* low_rank_in, const uint8_t* weight, const float* normalized,
     float* mixed, int64_t rows, int64_t branches, int64_t hidden,
     int64_t low_rank, hipStream_t stream) {
-  if (!low_rank_in || !weight || !normalized || !mixed || rows != 1 ||
+  if (!low_rank_in || !weight || !normalized || !mixed || rows <= 0 || rows > 65535 ||
       branches != 4 || hidden != 2048 || low_rank != 256) return hipErrorInvalidValue;
-  qwen4_exp_gr_up_mean_k256_dpp_decode_kernel<<<1024, 128, 0, stream>>>(
+  qwen4_exp_gr_up_mean_k256_dpp_decode_kernel<<<dim3(1024, rows), 128, 0, stream>>>(
       low_rank_in, weight, normalized, mixed);
   return hipGetLastError();
 }

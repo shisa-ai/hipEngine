@@ -4028,9 +4028,11 @@ def run_qwen4_exp_gr_read(
                 residual_ptr, norm_weight_ptr, scratch.normalized.ptr, rows, branches,
                 hidden, eps, stream=stream, runtime=active_runtime,
             )
-        singleton_k256 = (rows, branches, hidden, low_rank) == (1, 4, 2048, 256)
+        grid_k256 = (branches, hidden, low_rank) == (4, 2048, 256) and (
+            rows == 1 or _VERIFY_GR_DECODE_ROWS.get()
+        )
         down = qwen4_exp_gr_down_pack8_decode
-        if singleton_k256:
+        if grid_k256:
             key = KernelKey(str(down_weight.backend), "gr_decode", down_weight.spec.quant_key,
                             GR_DOWN_K256_COL2_DPP_VARIANT)
             if is_registered(key):
@@ -4049,7 +4051,7 @@ def run_qwen4_exp_gr_read(
             runtime=active_runtime,
         )
         up = qwen4_exp_gr_up_mean_pack8_decode
-        if singleton_k256:
+        if grid_k256:
             key = KernelKey(str(up_weight.backend), "gr_decode", up_weight.spec.quant_key,
                             GR_UP_K256_DPP_VARIANT)
             if is_registered(key):

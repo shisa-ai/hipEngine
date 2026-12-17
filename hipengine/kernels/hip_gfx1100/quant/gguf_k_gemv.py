@@ -1881,9 +1881,9 @@ def qwen4_exp_gr_down_k256_col2_dpp_decode(
     silu_scale: float, *, stream: int = 0, library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Exact singleton rank-256 GR down and inject, with two output columns per block."""
-    if (rows, width, low_rank, silu_scale) != (1, 8192, 256, 0.25):
-        raise ValueError("tiled GR down requires one row, width 8192, rank 256 and scale 0.25")
+    """Exact rank-256 GR down and inject, with two output columns per block."""
+    if not 1 <= rows <= 65535 or (width, low_rank, silu_scale) != (8192, 256, 0.25):
+        raise ValueError("tiled GR down requires 1..65535 rows, width 8192, rank 256 and scale 0.25")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, "hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode",
@@ -1899,9 +1899,9 @@ def qwen4_exp_gr_up_mean_k256_dpp_decode(
     rows: int, branches: int, hidden: int, low_rank: int, *, stream: int = 0,
     library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
-    """Exact rank-256 singleton GR up with an ordered wave reduction."""
-    if (rows, branches, hidden, low_rank) != (1, 4, 2048, 256):
-        raise ValueError("tiled GR up requires one row, four branches, hidden 2048 and rank 256")
+    """Exact rank-256 GR up with an ordered wave reduction."""
+    if not 1 <= rows <= 65535 or (branches, hidden, low_rank) != (4, 2048, 256):
+        raise ValueError("tiled GR up requires 1..65535 rows, four branches, hidden 2048 and rank 256")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, "hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode",
