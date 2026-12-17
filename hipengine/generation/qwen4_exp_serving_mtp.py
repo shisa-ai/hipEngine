@@ -49,6 +49,7 @@ class Qwen4ExpServingMTP:
             # Mirror the target runner's plan-published ordered decode
             # prerequisite and ordered-v2 decision; the draft is a c1 H256
             # decode consumer of the same plan.
+            draft.mtp_eh_prefill = bool(getattr(self.generator, 'mtp_eh_prefill', False))
             draft.qsa_ordered_decode = bool(
                 getattr(self.generator.runner, "qsa_ordered_decode", False)
             )

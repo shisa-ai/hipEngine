@@ -138,6 +138,7 @@ class Qwen4ExpMTPTextProvider:
                 # the target's plan-published ordered decode prerequisite and
                 # its ordered-v2 decision rather than a process-wide switch of
                 # its own.
+                draft_runner.mtp_eh_prefill = bool(getattr(target_generator, 'mtp_eh_prefill', False))
                 draft_runner.qsa_ordered_decode = bool(
                     getattr(target_generator.runner, "qsa_ordered_decode", False)
                 )

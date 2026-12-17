@@ -106,6 +106,7 @@ def test_qwen4_35b_gfx1100_public_registration(profile):
     assert bound.runner.qsa_wmma_enabled is (profile != 'strict')
     assert bound.runner.verify_gr_decode_rows is (profile == 'production')
     assert bound.mtp_adaptive_depth is (profile == 'production')
+    assert bound.mtp_eh_prefill is (profile == 'production')
     from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import Q5K_VERIFY_GATE_VARIANT
     selection = _selection_map(plan).get(('moe_linear', 'verify_rows_2_4_q5k_gate_up'))
     assert (selection['selected_variant'] == Q5K_VERIFY_GATE_VARIANT) is (profile == 'production')

@@ -117,7 +117,8 @@ def test_bulk_linear_preserves_parent_policy_and_trace(monkeypatch, abi, variant
     assert all(record["key"] == key for record in records)
 
 
-def test_cache_tile_reads_mixed_rows_without_residual_injection(monkeypatch):
+@pytest.mark.parametrize('matrix', [False, True])
+def test_cache_tile_reads_mixed_rows_without_residual_injection(monkeypatch, matrix):
     from types import SimpleNamespace as NS
     from hipengine.runtime import qwen4_exp_mtp_prefill as module
 
@@ -128,15 +129,19 @@ def test_cache_tile_reads_mixed_rows_without_residual_injection(monkeypatch):
     workspace.gr = object()
     weight = NS(spec=NS(quant_key='test'), allocation=lambda _: NS(tensor=NS(ptr=1)))
     gr = NS(norm_weight_ptr=1, down=weight, up=weight, inject=weight)
-    workspace.owner = NS(config=NS(hidden_size=4, residual_width=16, residual_branch_count=4,
+    workspace.owner = NS(mtp_eh_prefill=matrix,
+                         config=NS(hidden_size=4, residual_width=16, residual_branch_count=4,
                                    residual_low_rank=2, vocab_size=10, attention_rms_epsilon=1e-6),
                          position=0, index=NS(count=0), max_sequence_length=64, backend='test',
                          resident=NS(weight=lambda _: weight), binding=NS(attention_gr=gr))
     noop = lambda *args, **kwargs: None
     monkeypatch.setattr(module, 'resolve', lambda **kwargs: noop)
     for name in ('copy_host_array_to_device', 'gguf_rmsnorm_bf16_f32_weight',
-                 'qwen4_exp_gather_bf16_lanes', 'launch_gguf_linear_decode_rows'):
+                 'qwen4_exp_gather_bf16_lanes'):
         monkeypatch.setattr(module, name, noop)
+    calls = []
+    monkeypatch.setattr(module, 'launch_gguf_linear_decode_rows', lambda *a, **kw: calls.append((False, a, kw)))
+    monkeypatch.setattr(module, 'launch_gguf_linear', lambda *a, **kw: calls.append((True, a, kw)))
 
     def read(residual, norm, down, up, inject, scratch, **kwargs):
         assert inject is None and kwargs['decode_rows'] and kwargs['rows'] == 3
@@ -145,6 +150,13 @@ def test_cache_tile_reads_mixed_rows_without_residual_injection(monkeypatch):
     monkeypatch.setattr(module, 'run_qwen4_exp_gr_read', read)
     with pytest.raises(StopIteration):
         workspace.append([1, 2, 3], np.zeros((3, 16)))
+    [(batched, args, kwargs)] = calls
+    assert batched is matrix and args[3:] == (12, 8, 4)
+    if matrix:
+        assert kwargs['use_wmma_prefill'] and not kwargs['use_gemv_decode']
+        assert 'reference_rows' not in kwargs
+    else:
+        assert kwargs['reference_rows'] == 4
 
 
 def test_workspace_allocation_failure_releases_owned_buffers(monkeypatch):
