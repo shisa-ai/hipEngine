@@ -52,10 +52,17 @@ _SYMBOL_BF16_OUT = "hipengine_dense_gemv_out_bf16"
 _SYMBOL_BF16_OUT_ROWTILE2 = "hipengine_dense_gemv_out_bf16_rowtile2"
 _SYMBOL_BF16_F32_OUT = "hipengine_dense_gemv_bf16_f32_out"
 _SYMBOL_BF16_F32_OUT_ROWTILE2 = "hipengine_dense_gemv_bf16_f32_out_rowtile2"
+_SYMBOL_BF16_F32_OUT_ROWTILE4 = "hipengine_dense_gemv_bf16_f32_out_rowtile4"
 _SYMBOL_BF16_RESIDUAL_OUT = "hipengine_dense_gemv_out_bf16_residual_bf16_out"
 _SYMBOL_BF16_VIRTUAL256_OUT = "hipengine_dense_gemv_virtual256_out_bf16"
 _SYMBOL_BF16_VIRTUAL256_ROWTILE_OUT = "hipengine_dense_gemv_virtual256_rowtile_out_bf16"
 _SYMBOL_BF16_ROWTILE_OUT = "hipengine_dense_gemv_rowtile_out_bf16"
+_SYMBOL_BF16_ROWTILE4_FULL_OUT = "hipengine_dense_gemv_rowtile4_full_out_bf16"
+_SYMBOL_BF16_F32_OUT_ROWTILE4_FULL = "hipengine_dense_gemv_bf16_f32_out_rowtile4_full"
+_ARGTYPES_DENSE_GEMV_FULL_TILE = (
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+)
 _SYMBOL_BF16_F32W_BF16_OUT = "hipengine_dense_gemv_bf16_f32w_bf16_out"
 _SYMBOL_F32_BF16W_F32_OUT = "hipengine_dense_gemv_f32_bf16w_f32_out"
 DENSE_BF16_K2048_ROWTILE8_VARIANT = "k2048_rowtile8_f32_hidden_f32_out"
@@ -72,6 +79,8 @@ QWEN4_GDN_COEFF_PAIR_VARIANT = "gdn_coeff_pair_k2048_n32_f32_out"
 _SYMBOL_DENSE_PREFILL_BF16_OUT = "hipengine_dense_prefill_gemm_out_bf16"
 _SYMBOL_DENSE_PREFILL_WMMA_OUT_BF16 = "hipengine_dense_prefill_wmma_out_bf16"
 _SYMBOL_DENSE_PREFILL_WMMA_OUT_BF16_M64 = "hipengine_dense_prefill_wmma_out_bf16_m64"
+_SYMBOL_DENSE_PREFILL_BF16_WMMA_OUT_BF16 = "hipengine_dense_prefill_bf16_wmma_out_bf16"
+_SYMBOL_DENSE_PREFILL_BF16_WMMA_OUT_BF16_M64 = "hipengine_dense_prefill_bf16_wmma_out_bf16_m64"
 _SYMBOL_DENSE_PREFILL_WMMA_RESIDUAL_OUT_BF16 = (
     "hipengine_dense_prefill_wmma_out_bf16_residual_bf16_out"
 )
@@ -351,6 +360,31 @@ def dense_gemv_rowtile_out_bf16(
         runtime.check(int(err))
 
 
+def dense_gemv_rowtile4_full_out_bf16(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Four-row BF16 GEMV without per-row guards or scalar loads."""
+
+    if in_features <= 0 or out_features <= 0 or in_features % 8:
+        raise ValueError("dense BF16 rowtile4 requires in_features % 8 == 0")
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_BF16_ROWTILE4_FULL_OUT, _ARGTYPES_DENSE_GEMV_FULL_TILE, ctypes.c_int
+    )
+    err = fn(x_ptr, weight_ptr, out_ptr, in_features, out_features, stream)
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
 def dense_gemv_f32_bf16w_f32_out(
     x_ptr: int,
     weight_ptr: int,
@@ -601,6 +635,62 @@ def dense_gemv_bf16_f32_out_rowtile2(
         ctypes.c_int,
     )
     err = fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_gemv_bf16_f32_out_rowtile4(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    threads: int = 256,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Unrounded FP32 GEMV, four rows per block, bit-identical per row to single-row."""
+
+    if rows < 1 or rows > 4:
+        raise ValueError("rows must be between 1 and 4 for dense BF16 F32 rowtile4")
+    _check_shape(rows, in_features, out_features, threads)
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library,
+        _SYMBOL_BF16_F32_OUT_ROWTILE4,
+        _ARGTYPES_DENSE_GEMV_SINGLE,
+        ctypes.c_int,
+    )
+    err = fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, threads, stream)
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_gemv_bf16_f32_out_rowtile4_full(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Four-row unrounded FP32 GEMV without per-row guards or scalar loads."""
+
+    if in_features <= 0 or out_features <= 0 or in_features % 8:
+        raise ValueError("dense BF16 F32 rowtile4 requires in_features % 8 == 0")
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_BF16_F32_OUT_ROWTILE4_FULL, _ARGTYPES_DENSE_GEMV_FULL_TILE, ctypes.c_int
+    )
+    err = fn(x_ptr, weight_ptr, out_ptr, in_features, out_features, stream)
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
 
@@ -992,6 +1082,73 @@ def dense_prefill_wmma_out_bf16_m64(
     )
     if int(err) != HIP_SUCCESS:
         runtime.check(int(err))
+
+
+def _dense_prefill_bf16_wmma(
+    symbol: str,
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    if rows <= 0 or in_features <= 0 or out_features <= 0:
+        raise ValueError("shape must be positive")
+    if in_features % 32:
+        raise ValueError("dense BF16 WMMA prefill requires in_features % 32 == 0")
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(library, symbol, _ARGTYPES_DENSE_GEMV_SINGLE_WMMA, ctypes.c_int)
+    err = fn(x_ptr, weight_ptr, out_ptr, rows, in_features, out_features, stream)
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_prefill_bf16_wmma_out_bf16(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Native BF16 LDS-staged 128x64 WMMA prefill GEMM (no FP16 conversion)."""
+
+    _dense_prefill_bf16_wmma(
+        _SYMBOL_DENSE_PREFILL_BF16_WMMA_OUT_BF16,
+        x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
+def dense_prefill_bf16_wmma_out_bf16_m64(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """BM=64 twin of :func:`dense_prefill_bf16_wmma_out_bf16`."""
+
+    _dense_prefill_bf16_wmma(
+        _SYMBOL_DENSE_PREFILL_BF16_WMMA_OUT_BF16_M64,
+        x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
 
 
 def dense_prefill_wmma_out_bf16_residual_bf16_out(

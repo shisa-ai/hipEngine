@@ -212,6 +212,36 @@ class NemochonkGlue:
             (q, k_cache, v_cache, indices, out, tokens, num_heads, head_dim, topk, scale),
         )
 
+    def router_topk(self, logits, bias, ids, weights, tokens, n_experts, top_k, scoring,
+                    use_bias, bias_space, routed_scale):
+        self._call(
+            "hipengine_nemochonk_router_topk",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _I, _I, _F),
+            (logits, bias, ids, weights, tokens, n_experts, top_k, scoring, use_bias,
+             bias_space, routed_scale),
+        )
+
+    def mxfp4_grouped_relu2(self, x, w, scale, selected, out, tokens, top_k, k, n, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_mxfp4_grouped_relu2",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _F),
+            (x, w, scale, selected, out, tokens, top_k, k, n, clamp_scale),
+        )
+
+    def mxfp4_grouped_accum(self, x, w, scale, selected, weights, accum, tokens, top_k, k, n):
+        self._call(
+            "hipengine_nemochonk_mxfp4_grouped_accum",
+            (_V, _V, _V, _V, _V, _V, _I, _I, _I, _I),
+            (x, w, scale, selected, weights, accum, tokens, top_k, k, n),
+        )
+
+    def grouped_reduce(self, accum, out, tokens, top_k, width):
+        self._call(
+            "hipengine_nemochonk_grouped_reduce_f32_to_bf16",
+            (_V, _V, _I, _I, _I),
+            (accum, out, tokens, top_k, width),
+        )
+
     def mxfp4_gemv(self, x, w, scale, out, k, n):
         self._call(
             "hipengine_nemochonk_mxfp4_gemv_bf16",

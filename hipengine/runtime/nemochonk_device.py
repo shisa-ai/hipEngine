@@ -22,11 +22,13 @@ import numpy as np
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_gemv_bf16_f32_out,
-    dense_gemv_bf16_f32_out_rowtile2,
+    dense_gemv_bf16_f32_out_rowtile4,
+    dense_gemv_bf16_f32_out_rowtile4_full,
     dense_gemv_out_bf16,
+    dense_gemv_rowtile4_full_out_bf16,
     dense_gemv_rowtile_out_bf16,
-    dense_prefill_wmma_out_bf16,
-    dense_prefill_wmma_out_bf16_m64,
+    dense_prefill_bf16_wmma_out_bf16,
+    dense_prefill_bf16_wmma_out_bf16_m64,
 )
 from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue, build_nemochonk_glue
 from hipengine.loading.nemochonk import (
@@ -536,6 +538,7 @@ class NemochonkDeviceRunner:
 
     MAX_PREFILL_TOKENS = 512
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
+    GROUPED_MAX_TOKENS = 8
 
     def __init__(
         self,
@@ -652,6 +655,16 @@ class NemochonkDeviceRunner:
         self._alloc_i32("pair_tokens", max_pairs)
         self._alloc_i32("slot_pair", max_pairs)
         self._alloc_f32("router_logits", t * spec.num_experts)
+        grouped_t = self.GROUPED_MAX_TOKENS
+        self._alloc_i32("router_ids", grouped_t * spec.num_experts_per_tok)
+        self._alloc_f32("router_weights", grouped_t * spec.num_experts_per_tok)
+        self._alloc_bf16(
+            "grouped_hidden",
+            grouped_t * spec.num_experts_per_tok * expert_hidden,
+        )
+        self._alloc_f32(
+            "grouped_accum", grouped_t * spec.num_experts_per_tok * latent
+        )
         self._alloc_bf16("idx_q_input", t * hidden)
         self._alloc_bf16("idx_q", t * idx_width)
         self._alloc_bf16("idx_wk_weights", t * idx_wk)
@@ -793,51 +806,50 @@ class NemochonkDeviceRunner:
         array = np.ascontiguousarray(array)
         self.runtime.memcpy(array.ctypes.data, src, array.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
 
+    def _gemm_bf16_rowtile(self, x: int, weight: int, out: int, rows: int,
+                           in_features: int, out_features: int) -> None:
+        for offset in range(0, rows, 4):
+            part = min(4, rows - offset)
+            xo = x + offset * in_features * 2
+            oo = out + offset * out_features * 2
+            if part == 1:
+                dense_gemv_out_bf16(
+                    xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
+                )
+            elif part == 4 and in_features % 8 == 0:
+                dense_gemv_rowtile4_full_out_bf16(
+                    xo, weight, oo, in_features, out_features, runtime=self.runtime
+                )
+            else:
+                dense_gemv_rowtile_out_bf16(
+                    xo, weight, oo, part, in_features, out_features, runtime=self.runtime
+                )
+
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         if rows == 1:
             dense_gemv_out_bf16(
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
             )
             return
-        if self._exact_arithmetic:
-            # Verification batches must reproduce the single-token decode
-            # kernels' reduction order so greedy speculative decoding agrees
-            # token-for-token with autoregressive decoding.
-            for offset in range(0, rows, 4):
-                part = min(4, rows - offset)
-                if part == 1:
-                    dense_gemv_out_bf16(
-                        x + offset * in_features * 2,
-                        weight,
-                        out + offset * out_features * 2,
-                        1,
-                        in_features,
-                        out_features,
-                        runtime=self.runtime,
-                    )
-                else:
-                    dense_gemv_rowtile_out_bf16(
-                        x + offset * in_features * 2,
-                        weight,
-                        out + offset * out_features * 2,
-                        part,
-                        in_features,
-                        out_features,
-                        runtime=self.runtime,
-                    )
+        if self._exact_arithmetic or rows <= 24:
+            # Verification batches and short prompts must reproduce the
+            # single-token decode kernels' reduction order so greedy
+            # speculative decoding agrees token-for-token with autoregressive
+            # decoding. The row-tile kernel reads each weight once for four
+            # rows, so this path is also the fastest through 24 rows.
+            self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
             return
-        if in_features % 32 == 0 and out_features % 128 == 0:
-            dense_prefill_wmma_out_bf16(
-                x, weight, out, rows, in_features, out_features, runtime=self.runtime
-            )
-        elif in_features % 32 == 0 and out_features % 64 == 0:
-            dense_prefill_wmma_out_bf16_m64(
-                x, weight, out, rows, in_features, out_features, runtime=self.runtime
-            )
-        else:
-            dense_gemv_out_bf16(
-                x, weight, out, rows, in_features, out_features, runtime=self.runtime
-            )
+        if in_features % 32 == 0:
+            if out_features >= 256:
+                dense_prefill_bf16_wmma_out_bf16(
+                    x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                )
+            else:
+                dense_prefill_bf16_wmma_out_bf16_m64(
+                    x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                )
+            return
+        self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
 
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         if rows == 1:
@@ -846,27 +858,21 @@ class NemochonkDeviceRunner:
             )
             return
         if self._exact_arithmetic:
-            for offset in range(0, rows, 2):
-                part = min(2, rows - offset)
+            for offset in range(0, rows, 4):
+                part = min(4, rows - offset)
+                xo = x + offset * in_features * 2
+                oo = out + offset * out_features * 4
                 if part == 1:
                     dense_gemv_bf16_f32_out(
-                        x + offset * in_features * 2,
-                        weight,
-                        out + offset * out_features * 4,
-                        1,
-                        in_features,
-                        out_features,
-                        runtime=self.runtime,
+                        xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
+                    )
+                elif part == 4 and in_features % 8 == 0:
+                    dense_gemv_bf16_f32_out_rowtile4_full(
+                        xo, weight, oo, in_features, out_features, runtime=self.runtime
                     )
                 else:
-                    dense_gemv_bf16_f32_out_rowtile2(
-                        x + offset * in_features * 2,
-                        weight,
-                        out + offset * out_features * 4,
-                        part,
-                        in_features,
-                        out_features,
-                        runtime=self.runtime,
+                    dense_gemv_bf16_f32_out_rowtile4(
+                        xo, weight, oo, part, in_features, out_features, runtime=self.runtime
                     )
             return
         chunk = 8
@@ -1306,30 +1312,7 @@ class NemochonkDeviceRunner:
                     self.ws["shortcut_normed"], w.ptr(f"b{b}.gate_w"),
                     self.ws["router_logits"], tokens, hidden, spec.num_experts,
                 )
-                router_logits = self._router_host[:tokens]
-                self._memcpy_d2h(router_logits, self.ws["router_logits"])
-                bias = w.host_f32[f"b{b}.router_bias"]
-                if spec.scoring_func == "softmax":
-                    shifted = router_logits - np.max(router_logits, axis=-1, keepdims=True)
-                    exp = np.exp(shifted)
-                    scores = exp / np.sum(exp, axis=-1, keepdims=True)
-                else:
-                    scores = 1.0 / (1.0 + np.exp(-router_logits))
-                if spec.use_load_balancing_bias:
-                    keys = (
-                        router_logits + bias[None, :]
-                        if spec.router_bias_space == "logit"
-                        else scores + bias[None, :]
-                    )
-                else:
-                    keys = scores
                 top_k = spec.num_experts_per_tok
-                order = np.argsort(-keys, axis=-1, kind="stable")[:, :top_k]
-                selected_scores = np.take_along_axis(scores, order, axis=-1)
-                selected_scores = selected_scores / np.sum(
-                    selected_scores, axis=-1, keepdims=True
-                )
-                selected_scores = selected_scores * np.float32(spec.routed_scale)
                 expert_hidden = spec.expert_hidden_dim
                 w1_bytes = expert_hidden * (latent // 2)
                 w1_scale_bytes = expert_hidden * (latent // 32)
@@ -1339,37 +1322,80 @@ class NemochonkDeviceRunner:
                 bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
                 bank_w2 = w.ptr(f"b{b}.expert_w2")
                 bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
-                if tokens == 1:
-                    accum_ptr = self.ws["expert_accum"]
-                    self.runtime.memset(accum_ptr, 0, latent * 4)
-                    x_ptr = self.ws["routed_in"]
-                    for slot in range(top_k):
-                        expert = int(order[0, slot])
-                        weight = float(selected_scores[0, slot])
-                        self.glue.mxfp4_gemv_relu2(
-                            x_ptr,
-                            bank_w1 + expert * w1_bytes,
-                            bank_s1 + expert * w1_scale_bytes,
-                            self.ws["expert_hidden"],
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                        self.glue.mxfp4_gemv_accum(
-                            self.ws["expert_hidden"],
-                            bank_w2 + expert * w2_bytes,
-                            bank_s2 + expert * w2_scale_bytes,
-                            accum_ptr,
-                            weight,
-                            expert_hidden,
-                            latent,
-                        )
-                    self.glue.f32_to_bf16(
-                        accum_ptr,
+                if tokens <= self.GROUPED_MAX_TOKENS:
+                    bias_ptr = (
+                        w.ptr(f"b{b}.router_bias")
+                        if spec.use_load_balancing_bias
+                        else 0
+                    )
+                    self.glue.router_topk(
+                        self.ws["router_logits"],
+                        bias_ptr,
+                        self.ws["router_ids"],
+                        self.ws["router_weights"],
+                        tokens,
+                        spec.num_experts,
+                        top_k,
+                        1 if spec.scoring_func == "softmax" else 0,
+                        1 if spec.use_load_balancing_bias else 0,
+                        1 if spec.router_bias_space == "logit" else 0,
+                        spec.routed_scale,
+                    )
+                    self.glue.mxfp4_grouped_relu2(
+                        self.ws["routed_in"],
+                        bank_w1,
+                        bank_s1,
+                        self.ws["router_ids"],
+                        self.ws["grouped_hidden"],
+                        tokens,
+                        top_k,
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                    self.glue.mxfp4_grouped_accum(
+                        self.ws["grouped_hidden"],
+                        bank_w2,
+                        bank_s2,
+                        self.ws["router_ids"],
+                        self.ws["router_weights"],
+                        self.ws["grouped_accum"],
+                        tokens,
+                        top_k,
+                        expert_hidden,
+                        latent,
+                    )
+                    self.glue.grouped_reduce(
+                        self.ws["grouped_accum"],
                         self.ws["routed_latent"],
+                        tokens,
+                        top_k,
                         latent,
                     )
                 else:
+                    router_logits = self._router_host[:tokens]
+                    self._memcpy_d2h(router_logits, self.ws["router_logits"])
+                    bias = w.host_f32[f"b{b}.router_bias"]
+                    if spec.scoring_func == "softmax":
+                        shifted = router_logits - np.max(router_logits, axis=-1, keepdims=True)
+                        exp = np.exp(shifted)
+                        scores = exp / np.sum(exp, axis=-1, keepdims=True)
+                    else:
+                        scores = 1.0 / (1.0 + np.exp(-router_logits))
+                    if spec.use_load_balancing_bias:
+                        keys = (
+                            router_logits + bias[None, :]
+                            if spec.router_bias_space == "logit"
+                            else scores + bias[None, :]
+                        )
+                    else:
+                        keys = scores
+                    order = np.argsort(-keys, axis=-1, kind="stable")[:, :top_k]
+                    selected_scores = np.take_along_axis(scores, order, axis=-1)
+                    selected_scores = selected_scores / np.sum(
+                        selected_scores, axis=-1, keepdims=True
+                    )
+                    selected_scores = selected_scores * np.float32(spec.routed_scale)
                     pairs = tokens * top_k
                     flat_experts = order.reshape(-1)
                     flat_scores = selected_scores.reshape(-1)
@@ -1533,6 +1559,7 @@ class NemochonkMTPDeviceRunner:
 
     MAX_PREFILL_TOKENS = 512
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
+    GROUPED_MAX_TOKENS = 8
 
     def __init__(
         self,
@@ -1615,6 +1642,16 @@ class NemochonkMTPDeviceRunner:
         self._alloc_bf16("shortcut_normed", t * hidden)
         self._alloc_bf16("routed_in", t * latent)
         self._alloc_f32("router_logits", t * spec.num_experts)
+        grouped_t = self.GROUPED_MAX_TOKENS
+        self._alloc_i32("router_ids", grouped_t * spec.num_experts_per_tok)
+        self._alloc_f32("router_weights", grouped_t * spec.num_experts_per_tok)
+        self._alloc_bf16(
+            "grouped_hidden",
+            grouped_t * spec.num_experts_per_tok * expert_hidden,
+        )
+        self._alloc_f32(
+            "grouped_accum", grouped_t * spec.num_experts_per_tok * latent
+        )
         self._alloc_bf16("ffn_hidden", t * max_ffn)
         self._alloc_bf16("routed_latent", t * latent)
         self._alloc_bf16("routed_latent_norm", t * latent)
@@ -1699,24 +1736,45 @@ class NemochonkMTPDeviceRunner:
         array = np.ascontiguousarray(array)
         self.runtime.memcpy(array.ctypes.data, src, array.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
 
+    def _gemm_bf16_rowtile(self, x: int, weight: int, out: int, rows: int,
+                           in_features: int, out_features: int) -> None:
+        for offset in range(0, rows, 4):
+            part = min(4, rows - offset)
+            xo = x + offset * in_features * 2
+            oo = out + offset * out_features * 2
+            if part == 1:
+                dense_gemv_out_bf16(
+                    xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
+                )
+            elif part == 4 and in_features % 8 == 0:
+                dense_gemv_rowtile4_full_out_bf16(
+                    xo, weight, oo, in_features, out_features, runtime=self.runtime
+                )
+            else:
+                dense_gemv_rowtile_out_bf16(
+                    xo, weight, oo, part, in_features, out_features, runtime=self.runtime
+                )
+
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         if rows == 1:
             dense_gemv_out_bf16(
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
             )
             return
-        if in_features % 32 == 0 and out_features % 128 == 0:
-            dense_prefill_wmma_out_bf16(
-                x, weight, out, rows, in_features, out_features, runtime=self.runtime
-            )
-        elif in_features % 32 == 0 and out_features % 64 == 0:
-            dense_prefill_wmma_out_bf16_m64(
-                x, weight, out, rows, in_features, out_features, runtime=self.runtime
-            )
-        else:
-            dense_gemv_out_bf16(
-                x, weight, out, rows, in_features, out_features, runtime=self.runtime
-            )
+        if rows <= 24:
+            self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
+            return
+        if in_features % 32 == 0:
+            if out_features >= 256:
+                dense_prefill_bf16_wmma_out_bf16(
+                    x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                )
+            else:
+                dense_prefill_bf16_wmma_out_bf16_m64(
+                    x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                )
+            return
+        self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
 
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         if rows == 1:
@@ -1977,30 +2035,7 @@ class NemochonkMTPDeviceRunner:
                 self.ws["shortcut_normed"], w.ptr("mtp.gate_w"),
                 self.ws["router_logits"], tokens, spec.hidden_size, spec.num_experts,
             )
-            router_logits = self._router_host[:tokens]
-            self._memcpy_d2h(router_logits, self.ws["router_logits"])
-            bias = w.host_f32["mtp.router_bias"]
-            if spec.scoring_func == "softmax":
-                shifted = router_logits - np.max(router_logits, axis=-1, keepdims=True)
-                exp = np.exp(shifted)
-                scores = exp / np.sum(exp, axis=-1, keepdims=True)
-            else:
-                scores = 1.0 / (1.0 + np.exp(-router_logits))
-            if spec.use_load_balancing_bias:
-                keys = (
-                    router_logits + bias[None, :]
-                    if spec.router_bias_space == "logit"
-                    else scores + bias[None, :]
-                )
-            else:
-                keys = scores
             top_k = spec.num_experts_per_tok
-            order = np.argsort(-keys, axis=-1, kind="stable")[:, :top_k]
-            selected_scores = np.take_along_axis(scores, order, axis=-1)
-            selected_scores = selected_scores / np.sum(
-                selected_scores, axis=-1, keepdims=True
-            )
-            selected_scores = selected_scores * np.float32(spec.routed_scale)
             expert_hidden = spec.expert_hidden_dim
             w1_bytes = expert_hidden * (latent // 2)
             w1_scale_bytes = expert_hidden * (latent // 32)
@@ -2010,37 +2045,80 @@ class NemochonkMTPDeviceRunner:
             bank_s1 = w.ptr("mtp.expert_w1_scale")
             bank_w2 = w.ptr("mtp.expert_w2")
             bank_s2 = w.ptr("mtp.expert_w2_scale")
-            if tokens == 1:
-                accum_ptr = self.ws["expert_accum"]
-                self.runtime.memset(accum_ptr, 0, latent * 4)
-                x_ptr = self.ws["routed_in"]
-                for slot in range(top_k):
-                    expert = int(order[0, slot])
-                    weight = float(selected_scores[0, slot])
-                    self.glue.mxfp4_gemv_relu2(
-                        x_ptr,
-                        bank_w1 + expert * w1_bytes,
-                        bank_s1 + expert * w1_scale_bytes,
-                        self.ws["expert_hidden"],
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
-                    )
-                    self.glue.mxfp4_gemv_accum(
-                        self.ws["expert_hidden"],
-                        bank_w2 + expert * w2_bytes,
-                        bank_s2 + expert * w2_scale_bytes,
-                        accum_ptr,
-                        weight,
-                        expert_hidden,
-                        latent,
-                    )
-                self.glue.f32_to_bf16(
-                    accum_ptr,
+            if tokens <= self.GROUPED_MAX_TOKENS:
+                bias_ptr = (
+                    w.ptr("mtp.router_bias")
+                    if spec.use_load_balancing_bias
+                    else 0
+                )
+                self.glue.router_topk(
+                    self.ws["router_logits"],
+                    bias_ptr,
+                    self.ws["router_ids"],
+                    self.ws["router_weights"],
+                    tokens,
+                    spec.num_experts,
+                    top_k,
+                    1 if spec.scoring_func == "softmax" else 0,
+                    1 if spec.use_load_balancing_bias else 0,
+                    1 if spec.router_bias_space == "logit" else 0,
+                    spec.routed_scale,
+                )
+                self.glue.mxfp4_grouped_relu2(
+                    self.ws["routed_in"],
+                    bank_w1,
+                    bank_s1,
+                    self.ws["router_ids"],
+                    self.ws["grouped_hidden"],
+                    tokens,
+                    top_k,
+                    latent,
+                    expert_hidden,
+                    spec.activation_clamp_scale,
+                )
+                self.glue.mxfp4_grouped_accum(
+                    self.ws["grouped_hidden"],
+                    bank_w2,
+                    bank_s2,
+                    self.ws["router_ids"],
+                    self.ws["router_weights"],
+                    self.ws["grouped_accum"],
+                    tokens,
+                    top_k,
+                    expert_hidden,
+                    latent,
+                )
+                self.glue.grouped_reduce(
+                    self.ws["grouped_accum"],
                     self.ws["routed_latent"],
+                    tokens,
+                    top_k,
                     latent,
                 )
             else:
+                router_logits = self._router_host[:tokens]
+                self._memcpy_d2h(router_logits, self.ws["router_logits"])
+                bias = w.host_f32["mtp.router_bias"]
+                if spec.scoring_func == "softmax":
+                    shifted = router_logits - np.max(router_logits, axis=-1, keepdims=True)
+                    exp = np.exp(shifted)
+                    scores = exp / np.sum(exp, axis=-1, keepdims=True)
+                else:
+                    scores = 1.0 / (1.0 + np.exp(-router_logits))
+                if spec.use_load_balancing_bias:
+                    keys = (
+                        router_logits + bias[None, :]
+                        if spec.router_bias_space == "logit"
+                        else scores + bias[None, :]
+                    )
+                else:
+                    keys = scores
+                order = np.argsort(-keys, axis=-1, kind="stable")[:, :top_k]
+                selected_scores = np.take_along_axis(scores, order, axis=-1)
+                selected_scores = selected_scores / np.sum(
+                    selected_scores, axis=-1, keepdims=True
+                )
+                selected_scores = selected_scores * np.float32(spec.routed_scale)
                 pairs = tokens * top_k
                 flat_experts = order.reshape(-1)
                 flat_scores = selected_scores.reshape(-1)
