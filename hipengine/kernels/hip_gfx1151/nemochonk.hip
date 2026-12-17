@@ -13,6 +13,8 @@
 #define NEMO_GDP_MAX_V 64
 #define NEMO_HEAD_MAX 256
 #define NEMO_ROUTER_MAX_EXPERTS 1024
+#define NEMO_SORT_MAX_EXPERTS 1024
+#define NEMO_SORT_CHUNK_ROWS 16
 
 namespace {
 
@@ -684,36 +686,6 @@ __global__ void nemochonk_mxfp4_gemv_bf16_kernel(const uint16_t* x, const uint8_
   if (lane == 0) out[row] = f32_to_bf16(total);
 }
 
-__global__ void nemochonk_mxfp4_gemv_relu2_bf16_kernel(const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-                                                       uint16_t* out, int k, int n, float clamp_scale) {
-  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (row >= n) return;
-  const int lane = threadIdx.x & 31;
-  float acc[1];
-  mxfp4_warp_dot_rows(x, w + static_cast<int64_t>(row) * (k / 2),
-                      scale + static_cast<int64_t>(row) * (k / 32), k, 1, lane, acc);
-  const float total = warp_sum(acc[0]);
-  if (lane == 0) {
-    const float rounded = bf16_round(total);
-    const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
-    const float relu = clamped > 0.f ? clamped : 0.f;
-    out[row] = f32_to_bf16(relu * relu);
-  }
-}
-
-__global__ void nemochonk_mxfp4_gemv_accum_f32_kernel(const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-                                                      float* accum, float weight, int k, int n) {
-  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (row >= n) return;
-  const int lane = threadIdx.x & 31;
-  float acc[1];
-  mxfp4_warp_dot_rows(x, w + static_cast<int64_t>(row) * (k / 2),
-                      scale + static_cast<int64_t>(row) * (k / 32), k, 1, lane, acc);
-  const float total = warp_sum(acc[0]);
-  if (lane == 0) accum[row] += weight * bf16_round(total);
-}
-
-
 __global__ void nemochonk_gemv_bf16_f32_multirow_kernel(const uint16_t* x, const uint16_t* weight, float* out,
                                                         int rows, int k, int n) {
   const int col = blockIdx.x;
@@ -753,43 +725,6 @@ __global__ void nemochonk_concat_two_bf16_kernel(const uint16_t* a, const uint16
   }
 }
 
-
-__global__ void nemochonk_mxfp4_gemm_relu2_multirow_kernel(const uint16_t* x, const uint8_t* w,
-                                                           const uint8_t* scale, uint16_t* out, int rows,
-                                                           int k, int n, float clamp_scale) {
-  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (row >= n) return;
-  const int lane = threadIdx.x & 31;
-  float acc[8];
-  mxfp4_warp_dot_rows(x, w + static_cast<int64_t>(row) * (k / 2),
-                      scale + static_cast<int64_t>(row) * (k / 32), k, rows, lane, acc);
-  for (int r = 0; r < rows; ++r) {
-    const float total = warp_sum(acc[r]);
-    if (lane == 0) {
-      const float rounded = bf16_round(total);
-      const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
-      const float relu = clamped > 0.f ? clamped : 0.f;
-      out[static_cast<int64_t>(r) * n + row] = f32_to_bf16(relu * relu);
-    }
-  }
-}
-
-__global__ void nemochonk_mxfp4_gemm_accum_multirow_kernel(const uint16_t* x, const uint8_t* w,
-                                                           const uint8_t* scale, float* accum,
-                                                           const float* weights, int rows, int k, int n) {
-  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-  if (row >= n) return;
-  const int lane = threadIdx.x & 31;
-  float acc[8];
-  mxfp4_warp_dot_rows(x, w + static_cast<int64_t>(row) * (k / 2),
-                      scale + static_cast<int64_t>(row) * (k / 32), k, rows, lane, acc);
-  for (int r = 0; r < rows; ++r) {
-    const float total = warp_sum(acc[r]);
-    if (lane == 0) {
-      accum[static_cast<int64_t>(r) * n + row] = weights[r] * bf16_round(total);
-    }
-  }
-}
 
 // ---------------------------------------------------------------------------
 // GPU router top-k and grouped expert projections for small token batches
@@ -1008,6 +943,242 @@ __global__ void nemochonk_mxfp4_grouped_accum_kernel(const uint16_t* x, const ui
   }
 }
 
+// Sort routed (token, expert, weight) pairs by expert on device and build
+// fixed-size expert chunks for the persistent prefill kernels.
+__global__ void nemochonk_sort_pairs_by_expert_kernel(
+    const int32_t* selected, const float* weights, int pairs, int n_experts, int top_k,
+    int32_t* expert_offsets, int32_t* sorted_tokens, float* sorted_weights,
+    int32_t* sorted_orig, int32_t* chunk_expert, int32_t* chunk_start,
+    int32_t* chunk_rows, int32_t* chunk_count) {
+  __shared__ int32_t counts[NEMO_SORT_MAX_EXPERTS];
+  __shared__ int32_t cursor[NEMO_SORT_MAX_EXPERTS];
+  const int tid = threadIdx.x;
+  for (int e = tid; e < n_experts; e += blockDim.x) counts[e] = 0;
+  __syncthreads();
+  for (int i = tid; i < pairs; i += blockDim.x) {
+    const int e = selected[i];
+    atomicAdd(&counts[e], 1);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int offset = 0;
+    int chunk_count_value = 0;
+    for (int e = 0; e < n_experts; ++e) {
+      expert_offsets[e] = offset;
+      cursor[e] = offset;
+      const int count = counts[e];
+      for (int start = 0; start < count; start += NEMO_SORT_CHUNK_ROWS) {
+        chunk_expert[chunk_count_value] = e;
+        chunk_start[chunk_count_value] = offset + start;
+        const int remaining = count - start;
+        chunk_rows[chunk_count_value] =
+            remaining < NEMO_SORT_CHUNK_ROWS ? remaining : NEMO_SORT_CHUNK_ROWS;
+        ++chunk_count_value;
+      }
+      offset += count;
+    }
+    expert_offsets[n_experts] = offset;
+    chunk_count[0] = chunk_count_value;
+  }
+  __syncthreads();
+  for (int i = tid; i < pairs; i += blockDim.x) {
+    const int e = selected[i];
+    const int pos = atomicAdd(&cursor[e], 1);
+    sorted_tokens[pos] = i / top_k;
+    sorted_weights[pos] = weights[i];
+    sorted_orig[pos] = i;
+  }
+}
+
+// Persistent sorted-pair expert-up kernel. Each block owns 8 output rows
+// (one warp per row). The routed input tile for the active expert chunk is
+// staged once in shared memory and reused by all 8 warps, cutting input
+// traffic by 8x relative to per-warp loads. Weights are decoded once per
+// output row per chunk and reused across up to NEMO_SORT_CHUNK_ROWS tokens.
+__global__ void nemochonk_sorted_mxfp4_relu2_kernel(
+    const uint16_t* routed_in, const uint8_t* w, const uint8_t* scale,
+    const int32_t* sorted_tokens, const int32_t* chunk_expert,
+    const int32_t* chunk_start, const int32_t* chunk_rows,
+    const int32_t* chunk_count, uint16_t* pair_hidden, int k, int n,
+    float clamp_scale) {
+  __shared__ uint4 x_tile[NEMO_SORT_CHUNK_ROWS][32];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = blockIdx.x * 16 + warp;
+  const bool active = row < n;
+  const int worker = blockIdx.y;
+  const int workers = gridDim.y;
+  const int half_bytes = k >> 1;
+  const int scale_row = k >> 5;
+  const int num_chunks = chunk_count[0];
+  for (int c = worker; c < num_chunks; c += workers) {
+    const int expert = chunk_expert[c];
+    const int start = chunk_start[c];
+    const int rows = chunk_rows[c];
+    int tokens_local[NEMO_SORT_CHUNK_ROWS];
+    for (int r = 0; r < rows; ++r) tokens_local[r] = sorted_tokens[start + r];
+    const int64_t base_row = static_cast<int64_t>(expert) * n + row;
+    const uint8_t* wrow = active ? w + base_row * half_bytes : nullptr;
+    const uint8_t* srow = active ? scale + base_row * scale_row : nullptr;
+    float acc[NEMO_SORT_CHUNK_ROWS];
+    for (int r = 0; r < rows; ++r) acc[r] = 0.0f;
+    for (int base = 0; base < k; base += 256) {
+      for (int idx = tid; idx < rows * 32; idx += blockDim.x) {
+        const int r = idx >> 5;
+        const int lane_col = idx & 31;
+        const int col = base + (lane_col << 3);
+        if (col + 8 <= k) {
+          const uint16_t* src =
+              routed_in + static_cast<int64_t>(tokens_local[r]) * k + col;
+          x_tile[r][lane_col] = *reinterpret_cast<const uint4*>(src);
+        } else {
+          x_tile[r][lane_col] = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      __syncthreads();
+      const int col = base + (lane << 3);
+      if (active && col + 8 <= k) {
+        const int byte_idx = (base >> 1) + (lane << 2);
+        const uint32_t p = *reinterpret_cast<const uint32_t*>(wrow + byte_idx);
+        const float sc = e8m0_value(srow[col >> 5]);
+        const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
+        const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+        const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+        const uint8_t b3 = static_cast<uint8_t>(p >> 24);
+        const float w0 = e2m1_value(b0 & 0x0F);
+        const float w1 = e2m1_value(b0 >> 4);
+        const float w2 = e2m1_value(b1 & 0x0F);
+        const float w3 = e2m1_value(b1 >> 4);
+        const float w4 = e2m1_value(b2 & 0x0F);
+        const float w5 = e2m1_value(b2 >> 4);
+        const float w6 = e2m1_value(b3 & 0x0F);
+        const float w7 = e2m1_value(b3 >> 4);
+        for (int r = 0; r < rows; ++r) {
+          const uint4 raw = x_tile[r][lane];
+          float block = 0.0f;
+          block = fmaf(w0, bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
+          block = fmaf(w1, bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
+          block = fmaf(w2, bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
+          block = fmaf(w3, bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
+          block = fmaf(w4, bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
+          block = fmaf(w5, bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
+          block = fmaf(w6, bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
+          block = fmaf(w7, bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
+          acc[r] = fmaf(sc, block, acc[r]);
+        }
+      }
+      __syncthreads();
+    }
+    if (active) {
+      for (int r = 0; r < rows; ++r) {
+        const float total = warp_sum(acc[r]);
+        if (lane == 0) {
+          const float rounded = bf16_round(total);
+          const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
+          const float relu = clamped > 0.f ? clamped : 0.f;
+          pair_hidden[static_cast<int64_t>(start + r) * n + row] =
+              f32_to_bf16(relu * relu);
+        }
+      }
+    }
+  }
+}
+
+// Persistent sorted-pair expert-down kernel. Each block owns 8 latent output
+// rows and stages the active chunk's hidden tile in shared memory once per
+// 256-column K block, reused across all 8 warps.
+__global__ void nemochonk_sorted_mxfp4_accum_kernel(
+    const uint16_t* pair_hidden, const uint8_t* w, const uint8_t* scale,
+    const int32_t* sorted_orig, const float* sorted_weights,
+    const int32_t* chunk_expert, const int32_t* chunk_start,
+    const int32_t* chunk_rows, const int32_t* chunk_count,
+    float* pair_accum, int k, int n) {
+  __shared__ uint4 x_tile[NEMO_SORT_CHUNK_ROWS][32];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = blockIdx.x * 16 + warp;
+  const bool active = row < n;
+  const int worker = blockIdx.y;
+  const int workers = gridDim.y;
+  const int half_bytes = k >> 1;
+  const int scale_row = k >> 5;
+  const int num_chunks = chunk_count[0];
+  for (int c = worker; c < num_chunks; c += workers) {
+    const int expert = chunk_expert[c];
+    const int start = chunk_start[c];
+    const int rows = chunk_rows[c];
+    int orig_local[NEMO_SORT_CHUNK_ROWS];
+    float weight_local[NEMO_SORT_CHUNK_ROWS];
+    for (int r = 0; r < rows; ++r) {
+      orig_local[r] = sorted_orig[start + r];
+      weight_local[r] = sorted_weights[start + r];
+    }
+    const int64_t base_row = static_cast<int64_t>(expert) * n + row;
+    const uint8_t* wrow = active ? w + base_row * half_bytes : nullptr;
+    const uint8_t* srow = active ? scale + base_row * scale_row : nullptr;
+    float acc[NEMO_SORT_CHUNK_ROWS];
+    for (int r = 0; r < rows; ++r) acc[r] = 0.0f;
+    for (int base = 0; base < k; base += 256) {
+      for (int idx = tid; idx < rows * 32; idx += blockDim.x) {
+        const int r = idx >> 5;
+        const int lane_col = idx & 31;
+        const int col = base + (lane_col << 3);
+        if (col + 8 <= k) {
+          const uint16_t* src =
+              pair_hidden + static_cast<int64_t>(start + r) * k + col;
+          x_tile[r][lane_col] = *reinterpret_cast<const uint4*>(src);
+        } else {
+          x_tile[r][lane_col] = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      __syncthreads();
+      const int col = base + (lane << 3);
+      if (active && col + 8 <= k) {
+        const int byte_idx = (base >> 1) + (lane << 2);
+        const uint32_t p = *reinterpret_cast<const uint32_t*>(wrow + byte_idx);
+        const float sc = e8m0_value(srow[col >> 5]);
+        const uint8_t b0 = static_cast<uint8_t>(p & 0xFFu);
+        const uint8_t b1 = static_cast<uint8_t>((p >> 8) & 0xFFu);
+        const uint8_t b2 = static_cast<uint8_t>((p >> 16) & 0xFFu);
+        const uint8_t b3 = static_cast<uint8_t>(p >> 24);
+        const float w0 = e2m1_value(b0 & 0x0F);
+        const float w1 = e2m1_value(b0 >> 4);
+        const float w2 = e2m1_value(b1 & 0x0F);
+        const float w3 = e2m1_value(b1 >> 4);
+        const float w4 = e2m1_value(b2 & 0x0F);
+        const float w5 = e2m1_value(b2 >> 4);
+        const float w6 = e2m1_value(b3 & 0x0F);
+        const float w7 = e2m1_value(b3 >> 4);
+        for (int r = 0; r < rows; ++r) {
+          const uint4 raw = x_tile[r][lane];
+          float block = 0.0f;
+          block = fmaf(w0, bf16_to_f32(static_cast<uint16_t>(raw.x)), block);
+          block = fmaf(w1, bf16_to_f32(static_cast<uint16_t>(raw.x >> 16)), block);
+          block = fmaf(w2, bf16_to_f32(static_cast<uint16_t>(raw.y)), block);
+          block = fmaf(w3, bf16_to_f32(static_cast<uint16_t>(raw.y >> 16)), block);
+          block = fmaf(w4, bf16_to_f32(static_cast<uint16_t>(raw.z)), block);
+          block = fmaf(w5, bf16_to_f32(static_cast<uint16_t>(raw.z >> 16)), block);
+          block = fmaf(w6, bf16_to_f32(static_cast<uint16_t>(raw.w)), block);
+          block = fmaf(w7, bf16_to_f32(static_cast<uint16_t>(raw.w >> 16)), block);
+          acc[r] = fmaf(sc, block, acc[r]);
+        }
+      }
+      __syncthreads();
+    }
+    if (active) {
+      for (int r = 0; r < rows; ++r) {
+        const float total = warp_sum(acc[r]);
+        if (lane == 0) {
+          pair_accum[static_cast<int64_t>(orig_local[r]) * n + row] =
+              weight_local[r] * bf16_round(total);
+        }
+      }
+    }
+  }
+}
+
 __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, uint16_t* out,
                                                             int tokens, int top_k, int width) {
   const int t = blockIdx.x;
@@ -1017,31 +1188,6 @@ __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, 
     float sum = 0.0f;
     for (int s = 0; s < top_k; ++s) {
       sum += accum[(static_cast<int64_t>(t) * top_k + s) * width + d];
-    }
-    orow[d] = f32_to_bf16(sum);
-  }
-}
-
-__global__ void nemochonk_gather_rows_bf16_kernel(const uint16_t* src, const int32_t* indices, uint16_t* dst,
-                                                  int rows, int width) {
-  const int r = blockIdx.x;
-  const int src_row = indices[r];
-  const uint16_t* srow = src + static_cast<int64_t>(src_row) * width;
-  uint16_t* drow = dst + static_cast<int64_t>(r) * width;
-  for (int d = threadIdx.x; d < width; d += blockDim.x) drow[d] = srow[d];
-}
-
-__global__ void nemochonk_pair_reduce_f32_to_bf16_kernel(const float* pair_accum, const int32_t* slot_pair,
-                                                         uint16_t* out, int tokens, int top_k, int width) {
-  const int t = blockIdx.x;
-  const int tid = threadIdx.x;
-  const int32_t* slots = slot_pair + static_cast<int64_t>(t) * top_k;
-  uint16_t* orow = out + static_cast<int64_t>(t) * width;
-  for (int d = tid; d < width; d += blockDim.x) {
-    float sum = 0.0f;
-    for (int s = 0; s < top_k; ++s) {
-      const int32_t pair = slots[s];
-      if (pair >= 0) sum += pair_accum[static_cast<int64_t>(pair) * width + d];
     }
     orow[d] = f32_to_bf16(sum);
   }
@@ -1251,22 +1397,6 @@ extern "C" int hipengine_nemochonk_mxfp4_gemv_bf16(const uint16_t* x, const uint
   NEMO_LAUNCH_1D(nemochonk_mxfp4_gemv_bf16_kernel, (n + 3) / 4, 128, x, w, scale, out, k, n);
 }
 
-extern "C" int hipengine_nemochonk_mxfp4_gemv_relu2_bf16(const uint16_t* x, const uint8_t* w,
-                                                         const uint8_t* scale, uint16_t* out, int k, int n,
-                                                         float clamp_scale, hipStream_t stream) {
-  if (k <= 0 || n <= 0 || (k % 32) != 0) return static_cast<int>(hipErrorInvalidValue);
-  NEMO_LAUNCH_1D(nemochonk_mxfp4_gemv_relu2_bf16_kernel, (n + 3) / 4, 128, x, w, scale, out, k, n,
-                 clamp_scale);
-}
-
-extern "C" int hipengine_nemochonk_mxfp4_gemv_accum_f32(const uint16_t* x, const uint8_t* w, const uint8_t* scale,
-                                                        float* accum, float weight, int k, int n,
-                                                        hipStream_t stream) {
-  if (k <= 0 || n <= 0 || (k % 32) != 0) return static_cast<int>(hipErrorInvalidValue);
-  NEMO_LAUNCH_1D(nemochonk_mxfp4_gemv_accum_f32_kernel, (n + 3) / 4, 128, x, w, scale, accum, weight, k,
-                 n);
-}
-
 extern "C" int hipengine_nemochonk_gemv_bf16_f32_multirow(const uint16_t* x, const uint16_t* weight, float* out,
                                                          int rows, int k, int n, hipStream_t stream) {
   if (rows <= 0 || rows > 8 || k <= 0 || n <= 0) return static_cast<int>(hipErrorInvalidValue);
@@ -1285,28 +1415,6 @@ extern "C" int hipengine_nemochonk_concat_two_bf16(const uint16_t* a, const uint
                                                    int rows, int width, hipStream_t stream) {
   if (rows <= 0 || width <= 0) return static_cast<int>(hipErrorInvalidValue);
   NEMO_LAUNCH_1D(nemochonk_concat_two_bf16_kernel, rows, NEMO_BLOCK, a, b, out, rows, width);
-}
-
-extern "C" int hipengine_nemochonk_mxfp4_gemm_relu2_multirow(const uint16_t* x, const uint8_t* w,
-                                                             const uint8_t* scale, uint16_t* out, int rows,
-                                                             int k, int n, float clamp_scale,
-                                                             hipStream_t stream) {
-  if (rows <= 0 || rows > 8 || k <= 0 || n <= 0 || (k % 32) != 0) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
-  NEMO_LAUNCH_1D(nemochonk_mxfp4_gemm_relu2_multirow_kernel, (n + 3) / 4, 128, x, w, scale, out, rows, k,
-                 n, clamp_scale);
-}
-
-extern "C" int hipengine_nemochonk_mxfp4_gemm_accum_multirow(const uint16_t* x, const uint8_t* w,
-                                                             const uint8_t* scale, float* accum,
-                                                             const float* weights, int rows, int k, int n,
-                                                             hipStream_t stream) {
-  if (rows <= 0 || rows > 8 || k <= 0 || n <= 0 || (k % 32) != 0) {
-    return static_cast<int>(hipErrorInvalidValue);
-  }
-  NEMO_LAUNCH_1D(nemochonk_mxfp4_gemm_accum_multirow_kernel, (n + 3) / 4, 128, x, w, scale, accum, weights,
-                 rows, k, n);
 }
 
 extern "C" int hipengine_nemochonk_router_topk(const float* logits, const float* bias, int32_t* ids,
@@ -1354,6 +1462,63 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const 
   }
 }
 
+extern "C" int hipengine_nemochonk_sort_pairs_by_expert(
+    const int32_t* selected, const float* weights, int pairs, int n_experts, int top_k,
+    int32_t* expert_offsets, int32_t* sorted_tokens, float* sorted_weights,
+    int32_t* sorted_orig, int32_t* chunk_expert, int32_t* chunk_start,
+    int32_t* chunk_rows, int32_t* chunk_count, hipStream_t stream) {
+  if (pairs <= 0 || n_experts <= 0 || n_experts > NEMO_SORT_MAX_EXPERTS || top_k <= 0 ||
+      selected == nullptr || weights == nullptr || expert_offsets == nullptr ||
+      sorted_tokens == nullptr || sorted_weights == nullptr || sorted_orig == nullptr ||
+      chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
+      chunk_count == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  NEMO_LAUNCH_1D(nemochonk_sort_pairs_by_expert_kernel, 1, NEMO_BLOCK, selected, weights, pairs,
+                 n_experts, top_k, expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
+                 chunk_expert, chunk_start, chunk_rows, chunk_count);
+}
+
+extern "C" int hipengine_nemochonk_sorted_mxfp4_relu2(
+    const uint16_t* routed_in, const uint8_t* w, const uint8_t* scale,
+    const int32_t* sorted_tokens, const int32_t* chunk_expert,
+    const int32_t* chunk_start, const int32_t* chunk_rows,
+    const int32_t* chunk_count, uint16_t* pair_hidden, int k, int n,
+    float clamp_scale, hipStream_t stream) {
+  if (k <= 0 || n <= 0 || (k % 32) != 0 || routed_in == nullptr || w == nullptr ||
+      scale == nullptr || sorted_tokens == nullptr || chunk_expert == nullptr ||
+      chunk_start == nullptr || chunk_rows == nullptr || chunk_count == nullptr ||
+      pair_hidden == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  dim3 grid((n + 15) / 16, 4, 1);
+  dim3 block(512, 1, 1);
+  nemochonk_sorted_mxfp4_relu2_kernel<<<grid, block, 0, stream>>>(
+      routed_in, w, scale, sorted_tokens, chunk_expert, chunk_start, chunk_rows,
+      chunk_count, pair_hidden, k, n, clamp_scale);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_sorted_mxfp4_accum(
+    const uint16_t* pair_hidden, const uint8_t* w, const uint8_t* scale,
+    const int32_t* sorted_orig, const float* sorted_weights,
+    const int32_t* chunk_expert, const int32_t* chunk_start,
+    const int32_t* chunk_rows, const int32_t* chunk_count,
+    float* pair_accum, int k, int n, hipStream_t stream) {
+  if (k <= 0 || n <= 0 || (k % 32) != 0 || pair_hidden == nullptr || w == nullptr ||
+      scale == nullptr || sorted_orig == nullptr || sorted_weights == nullptr ||
+      chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
+      chunk_count == nullptr || pair_accum == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  dim3 grid((n + 15) / 16, 32, 1);
+  dim3 block(512, 1, 1);
+  nemochonk_sorted_mxfp4_accum_kernel<<<grid, block, 0, stream>>>(
+      pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert, chunk_start,
+      chunk_rows, chunk_count, pair_accum, k, n);
+  return static_cast<int>(hipGetLastError());
+}
+
 extern "C" int hipengine_nemochonk_grouped_reduce_f32_to_bf16(const float* accum, uint16_t* out,
                                                                int tokens, int top_k, int width,
                                                                hipStream_t stream) {
@@ -1362,18 +1527,4 @@ extern "C" int hipengine_nemochonk_grouped_reduce_f32_to_bf16(const float* accum
   }
   NEMO_LAUNCH_1D(nemochonk_grouped_reduce_f32_to_bf16_kernel, tokens, NEMO_BLOCK, accum, out, tokens,
                  top_k, width);
-}
-
-extern "C" int hipengine_nemochonk_gather_rows_bf16(const uint16_t* src, const int32_t* indices, uint16_t* dst,
-                                                    int rows, int width, hipStream_t stream) {
-  if (rows <= 0 || width <= 0) return static_cast<int>(hipErrorInvalidValue);
-  NEMO_LAUNCH_1D(nemochonk_gather_rows_bf16_kernel, rows, NEMO_BLOCK, src, indices, dst, rows, width);
-}
-
-extern "C" int hipengine_nemochonk_pair_reduce_f32_to_bf16(const float* pair_accum, const int32_t* slot_pair,
-                                                           uint16_t* out, int tokens, int top_k, int width,
-                                                           hipStream_t stream) {
-  if (tokens <= 0 || top_k <= 0 || width <= 0) return static_cast<int>(hipErrorInvalidValue);
-  NEMO_LAUNCH_1D(nemochonk_pair_reduce_f32_to_bf16_kernel, tokens, NEMO_BLOCK, pair_accum, slot_pair, out,
-                 tokens, top_k, width);
 }

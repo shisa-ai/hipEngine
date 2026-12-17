@@ -658,19 +658,21 @@ class NemochonkDeviceRunner:
         self._alloc_bf16("routed_in", t * latent)
         self._alloc_bf16("routed_latent", t * latent)
         self._alloc_bf16("routed_latent_norm", t * latent)
-        self._alloc_bf16("expert_hidden", expert_hidden)
-        self._alloc_f32("expert_accum", latent)
         max_pairs = t * spec.num_experts_per_tok
-        self._alloc_bf16("pair_inputs", max_pairs * latent)
         self._alloc_f32("pair_accum", max_pairs * latent)
-        self._alloc_bf16("pair_hidden", 8 * expert_hidden)
-        self._alloc_f32("pair_weights", max_pairs)
-        self._alloc_i32("pair_tokens", max_pairs)
-        self._alloc_i32("slot_pair", max_pairs)
+        self._alloc_bf16("pair_hidden", max_pairs * expert_hidden)
         self._alloc_f32("router_logits", t * spec.num_experts)
+        self._alloc_i32("router_ids", max_pairs)
+        self._alloc_f32("router_weights", max_pairs)
+        self._alloc_i32("sorted_tokens", max_pairs)
+        self._alloc_f32("sorted_weights", max_pairs)
+        self._alloc_i32("sorted_orig", max_pairs)
+        self._alloc_i32("expert_offsets", spec.num_experts + 1)
+        self._alloc_i32("chunk_expert", max_pairs)
+        self._alloc_i32("chunk_start", max_pairs)
+        self._alloc_i32("chunk_rows", max_pairs)
+        self._alloc_i32("chunk_count", 1)
         grouped_t = self.GROUPED_MAX_TOKENS
-        self._alloc_i32("router_ids", grouped_t * spec.num_experts_per_tok)
-        self._alloc_f32("router_weights", grouped_t * spec.num_experts_per_tok)
         self._alloc_bf16(
             "grouped_hidden",
             grouped_t * spec.num_experts_per_tok * expert_hidden,
@@ -697,10 +699,6 @@ class NemochonkDeviceRunner:
         self._indices_host = np.zeros((t, spec.index_topk), dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
-        self._router_host = np.zeros((t, spec.num_experts), dtype=np.float32)
-        self._pair_tokens_host = np.zeros((max_pairs,), dtype=np.int32)
-        self._slot_pair_host = np.zeros((max_pairs,), dtype=np.int32)
-        self._pair_weights_host = np.zeros((max_pairs,), dtype=np.float32)
         self._scores_host = np.zeros(
             (max_score_rows, self.context_length), dtype=np.float32
         )
@@ -1327,33 +1325,29 @@ class NemochonkDeviceRunner:
                 )
                 top_k = spec.num_experts_per_tok
                 expert_hidden = spec.expert_hidden_dim
-                w1_bytes = expert_hidden * (latent // 2)
-                w1_scale_bytes = expert_hidden * (latent // 32)
-                w2_bytes = latent * (expert_hidden // 2)
-                w2_scale_bytes = latent * (expert_hidden // 32)
                 bank_w1 = w.ptr(f"b{b}.expert_w1")
                 bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
                 bank_w2 = w.ptr(f"b{b}.expert_w2")
                 bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
+                bias_ptr = (
+                    w.ptr(f"b{b}.router_bias")
+                    if spec.use_load_balancing_bias
+                    else 0
+                )
+                self.glue.router_topk(
+                    self.ws["router_logits"],
+                    bias_ptr,
+                    self.ws["router_ids"],
+                    self.ws["router_weights"],
+                    tokens,
+                    spec.num_experts,
+                    top_k,
+                    1 if spec.scoring_func == "softmax" else 0,
+                    1 if spec.use_load_balancing_bias else 0,
+                    1 if spec.router_bias_space == "logit" else 0,
+                    spec.routed_scale,
+                )
                 if tokens <= self.GROUPED_MAX_TOKENS:
-                    bias_ptr = (
-                        w.ptr(f"b{b}.router_bias")
-                        if spec.use_load_balancing_bias
-                        else 0
-                    )
-                    self.glue.router_topk(
-                        self.ws["router_logits"],
-                        bias_ptr,
-                        self.ws["router_ids"],
-                        self.ws["router_weights"],
-                        tokens,
-                        spec.num_experts,
-                        top_k,
-                        1 if spec.scoring_func == "softmax" else 0,
-                        1 if spec.use_load_balancing_bias else 0,
-                        1 if spec.router_bias_space == "logit" else 0,
-                        spec.routed_scale,
-                    )
                     self.glue.mxfp4_grouped_relu2(
                         self.ws["routed_in"],
                         bank_w1,
@@ -1386,85 +1380,52 @@ class NemochonkDeviceRunner:
                         latent,
                     )
                 else:
-                    router_logits = self._router_host[:tokens]
-                    self._memcpy_d2h(router_logits, self.ws["router_logits"])
-                    bias = w.host_f32[f"b{b}.router_bias"]
-                    if spec.scoring_func == "softmax":
-                        shifted = router_logits - np.max(router_logits, axis=-1, keepdims=True)
-                        exp = np.exp(shifted)
-                        scores = exp / np.sum(exp, axis=-1, keepdims=True)
-                    else:
-                        scores = 1.0 / (1.0 + np.exp(-router_logits))
-                    if spec.use_load_balancing_bias:
-                        keys = (
-                            router_logits + bias[None, :]
-                            if spec.router_bias_space == "logit"
-                            else scores + bias[None, :]
-                        )
-                    else:
-                        keys = scores
-                    order = np.argsort(-keys, axis=-1, kind="stable")[:, :top_k]
-                    selected_scores = np.take_along_axis(scores, order, axis=-1)
-                    selected_scores = selected_scores / np.sum(
-                        selected_scores, axis=-1, keepdims=True
-                    )
-                    selected_scores = selected_scores * np.float32(spec.routed_scale)
                     pairs = tokens * top_k
-                    flat_experts = order.reshape(-1)
-                    flat_scores = selected_scores.reshape(-1)
-                    pair_order = np.argsort(flat_experts, kind="stable")
-                    sorted_experts = flat_experts[pair_order]
-                    pair_tokens = (pair_order // top_k).astype(np.int32)
-                    pair_weights = flat_scores[pair_order].astype(np.float32)
-                    slot_pair = np.empty((pairs,), dtype=np.int32)
-                    slot_pair[pair_order] = np.arange(pairs, dtype=np.int32)
-                    self._pair_tokens_host[:pairs] = pair_tokens
-                    self._slot_pair_host[:pairs] = slot_pair
-                    self._pair_weights_host[:pairs] = pair_weights
-                    self._memcpy_h2d(self.ws["pair_tokens"], self._pair_tokens_host[:pairs])
-                    self._memcpy_h2d(self.ws["slot_pair"], self._slot_pair_host[:pairs])
-                    self._memcpy_h2d(self.ws["pair_weights"], self._pair_weights_host[:pairs])
-                    self.glue.gather_rows_bf16(
-                        self.ws["routed_in"],
-                        self.ws["pair_tokens"],
-                        self.ws["pair_inputs"],
+                    self.glue.sort_pairs_by_expert(
+                        self.ws["router_ids"],
+                        self.ws["router_weights"],
                         pairs,
+                        spec.num_experts,
+                        top_k,
+                        self.ws["expert_offsets"],
+                        self.ws["sorted_tokens"],
+                        self.ws["sorted_weights"],
+                        self.ws["sorted_orig"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                    )
+                    self.glue.sorted_mxfp4_relu2(
+                        self.ws["routed_in"],
+                        bank_w1,
+                        bank_s1,
+                        self.ws["sorted_tokens"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                        self.ws["pair_hidden"],
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                    self.glue.sorted_mxfp4_accum(
+                        self.ws["pair_hidden"],
+                        bank_w2,
+                        bank_s2,
+                        self.ws["sorted_orig"],
+                        self.ws["sorted_weights"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                        self.ws["pair_accum"],
+                        expert_hidden,
                         latent,
                     )
-                    start = 0
-                    while start < pairs:
-                        expert = int(sorted_experts[start])
-                        end = start + 1
-                        while end < pairs and int(sorted_experts[end]) == expert:
-                            end += 1
-                        chunk_start = start
-                        while chunk_start < end:
-                            rows = min(8, end - chunk_start)
-                            self.glue.mxfp4_gemm_relu2_multirow(
-                                self.ws["pair_inputs"] + chunk_start * latent * 2,
-                                bank_w1 + expert * w1_bytes,
-                                bank_s1 + expert * w1_scale_bytes,
-                                self.ws["pair_hidden"],
-                                rows,
-                                latent,
-                                expert_hidden,
-                                spec.activation_clamp_scale,
-                            )
-                            self.glue.mxfp4_gemm_accum_multirow(
-                                self.ws["pair_hidden"],
-                                bank_w2 + expert * w2_bytes,
-                                bank_s2 + expert * w2_scale_bytes,
-                                self.ws["pair_accum"] + chunk_start * latent * 4,
-                                self.ws["pair_weights"] + chunk_start * 4,
-                                rows,
-                                expert_hidden,
-                                latent,
-                            )
-                            chunk_start += rows
-                        start = end
-                    self.glue.pair_reduce_f32_to_bf16(
+                    self.glue.grouped_reduce(
                         self.ws["pair_accum"],
-                        self.ws["slot_pair"],
                         self.ws["routed_latent"],
                         tokens,
                         top_k,
@@ -1655,9 +1616,18 @@ class NemochonkMTPDeviceRunner:
         self._alloc_bf16("shortcut_normed", t * hidden)
         self._alloc_bf16("routed_in", t * latent)
         self._alloc_f32("router_logits", t * spec.num_experts)
+        max_pairs = t * spec.num_experts_per_tok
+        self._alloc_i32("router_ids", max_pairs)
+        self._alloc_f32("router_weights", max_pairs)
+        self._alloc_i32("sorted_tokens", max_pairs)
+        self._alloc_f32("sorted_weights", max_pairs)
+        self._alloc_i32("sorted_orig", max_pairs)
+        self._alloc_i32("expert_offsets", spec.num_experts + 1)
+        self._alloc_i32("chunk_expert", max_pairs)
+        self._alloc_i32("chunk_start", max_pairs)
+        self._alloc_i32("chunk_rows", max_pairs)
+        self._alloc_i32("chunk_count", 1)
         grouped_t = self.GROUPED_MAX_TOKENS
-        self._alloc_i32("router_ids", grouped_t * spec.num_experts_per_tok)
-        self._alloc_f32("router_weights", grouped_t * spec.num_experts_per_tok)
         self._alloc_bf16(
             "grouped_hidden",
             grouped_t * spec.num_experts_per_tok * expert_hidden,
@@ -1672,15 +1642,8 @@ class NemochonkMTPDeviceRunner:
         self._alloc_bf16("shared_update", t * hidden)
         self._alloc_bf16("ffn_out", t * hidden)
         self._alloc_bf16("final_hidden", t * hidden)
-        self._alloc_bf16("expert_hidden", expert_hidden)
-        self._alloc_f32("expert_accum", latent)
-        max_pairs = t * spec.num_experts_per_tok
-        self._alloc_bf16("pair_inputs", max_pairs * latent)
         self._alloc_f32("pair_accum", max_pairs * latent)
-        self._alloc_bf16("pair_hidden", 8 * expert_hidden)
-        self._alloc_f32("pair_weights", max_pairs)
-        self._alloc_i32("pair_tokens", max_pairs)
-        self._alloc_i32("slot_pair", max_pairs)
+        self._alloc_bf16("pair_hidden", max_pairs * expert_hidden)
         self._alloc_bf16("idx_q_input", t * hidden)
         self._alloc_bf16("idx_q", t * idx_width)
         self._alloc_bf16("idx_wk_weights", t * idx_wk)
@@ -1699,10 +1662,6 @@ class NemochonkMTPDeviceRunner:
         self._indices_host = np.zeros((t, mtp.dsa_topk), dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
-        self._router_host = np.zeros((t, spec.num_experts), dtype=np.float32)
-        self._pair_tokens_host = np.zeros((max_pairs,), dtype=np.int32)
-        self._slot_pair_host = np.zeros((max_pairs,), dtype=np.int32)
-        self._pair_weights_host = np.zeros((max_pairs,), dtype=np.float32)
         self._scores_host = np.zeros(
             (max_score_rows, self.context_length), dtype=np.float32
         )
@@ -2050,33 +2009,29 @@ class NemochonkMTPDeviceRunner:
             )
             top_k = spec.num_experts_per_tok
             expert_hidden = spec.expert_hidden_dim
-            w1_bytes = expert_hidden * (latent // 2)
-            w1_scale_bytes = expert_hidden * (latent // 32)
-            w2_bytes = latent * (expert_hidden // 2)
-            w2_scale_bytes = latent * (expert_hidden // 32)
             bank_w1 = w.ptr("mtp.expert_w1")
             bank_s1 = w.ptr("mtp.expert_w1_scale")
             bank_w2 = w.ptr("mtp.expert_w2")
             bank_s2 = w.ptr("mtp.expert_w2_scale")
+            bias_ptr = (
+                w.ptr("mtp.router_bias")
+                if spec.use_load_balancing_bias
+                else 0
+            )
+            self.glue.router_topk(
+                self.ws["router_logits"],
+                bias_ptr,
+                self.ws["router_ids"],
+                self.ws["router_weights"],
+                tokens,
+                spec.num_experts,
+                top_k,
+                1 if spec.scoring_func == "softmax" else 0,
+                1 if spec.use_load_balancing_bias else 0,
+                1 if spec.router_bias_space == "logit" else 0,
+                spec.routed_scale,
+            )
             if tokens <= self.GROUPED_MAX_TOKENS:
-                bias_ptr = (
-                    w.ptr("mtp.router_bias")
-                    if spec.use_load_balancing_bias
-                    else 0
-                )
-                self.glue.router_topk(
-                    self.ws["router_logits"],
-                    bias_ptr,
-                    self.ws["router_ids"],
-                    self.ws["router_weights"],
-                    tokens,
-                    spec.num_experts,
-                    top_k,
-                    1 if spec.scoring_func == "softmax" else 0,
-                    1 if spec.use_load_balancing_bias else 0,
-                    1 if spec.router_bias_space == "logit" else 0,
-                    spec.routed_scale,
-                )
                 self.glue.mxfp4_grouped_relu2(
                     self.ws["routed_in"],
                     bank_w1,
@@ -2109,85 +2064,52 @@ class NemochonkMTPDeviceRunner:
                     latent,
                 )
             else:
-                router_logits = self._router_host[:tokens]
-                self._memcpy_d2h(router_logits, self.ws["router_logits"])
-                bias = w.host_f32["mtp.router_bias"]
-                if spec.scoring_func == "softmax":
-                    shifted = router_logits - np.max(router_logits, axis=-1, keepdims=True)
-                    exp = np.exp(shifted)
-                    scores = exp / np.sum(exp, axis=-1, keepdims=True)
-                else:
-                    scores = 1.0 / (1.0 + np.exp(-router_logits))
-                if spec.use_load_balancing_bias:
-                    keys = (
-                        router_logits + bias[None, :]
-                        if spec.router_bias_space == "logit"
-                        else scores + bias[None, :]
-                    )
-                else:
-                    keys = scores
-                order = np.argsort(-keys, axis=-1, kind="stable")[:, :top_k]
-                selected_scores = np.take_along_axis(scores, order, axis=-1)
-                selected_scores = selected_scores / np.sum(
-                    selected_scores, axis=-1, keepdims=True
-                )
-                selected_scores = selected_scores * np.float32(spec.routed_scale)
                 pairs = tokens * top_k
-                flat_experts = order.reshape(-1)
-                flat_scores = selected_scores.reshape(-1)
-                pair_order = np.argsort(flat_experts, kind="stable")
-                sorted_experts = flat_experts[pair_order]
-                pair_tokens = (pair_order // top_k).astype(np.int32)
-                pair_weights = flat_scores[pair_order].astype(np.float32)
-                slot_pair = np.empty((pairs,), dtype=np.int32)
-                slot_pair[pair_order] = np.arange(pairs, dtype=np.int32)
-                self._pair_tokens_host[:pairs] = pair_tokens
-                self._slot_pair_host[:pairs] = slot_pair
-                self._pair_weights_host[:pairs] = pair_weights
-                self._memcpy_h2d(self.ws["pair_tokens"], self._pair_tokens_host[:pairs])
-                self._memcpy_h2d(self.ws["slot_pair"], self._slot_pair_host[:pairs])
-                self._memcpy_h2d(self.ws["pair_weights"], self._pair_weights_host[:pairs])
-                self.glue.gather_rows_bf16(
-                    self.ws["routed_in"],
-                    self.ws["pair_tokens"],
-                    self.ws["pair_inputs"],
+                self.glue.sort_pairs_by_expert(
+                    self.ws["router_ids"],
+                    self.ws["router_weights"],
                     pairs,
+                    spec.num_experts,
+                    top_k,
+                    self.ws["expert_offsets"],
+                    self.ws["sorted_tokens"],
+                    self.ws["sorted_weights"],
+                    self.ws["sorted_orig"],
+                    self.ws["chunk_expert"],
+                    self.ws["chunk_start"],
+                    self.ws["chunk_rows"],
+                    self.ws["chunk_count"],
+                )
+                self.glue.sorted_mxfp4_relu2(
+                    self.ws["routed_in"],
+                    bank_w1,
+                    bank_s1,
+                    self.ws["sorted_tokens"],
+                    self.ws["chunk_expert"],
+                    self.ws["chunk_start"],
+                    self.ws["chunk_rows"],
+                    self.ws["chunk_count"],
+                    self.ws["pair_hidden"],
+                    latent,
+                    expert_hidden,
+                    spec.activation_clamp_scale,
+                )
+                self.glue.sorted_mxfp4_accum(
+                    self.ws["pair_hidden"],
+                    bank_w2,
+                    bank_s2,
+                    self.ws["sorted_orig"],
+                    self.ws["sorted_weights"],
+                    self.ws["chunk_expert"],
+                    self.ws["chunk_start"],
+                    self.ws["chunk_rows"],
+                    self.ws["chunk_count"],
+                    self.ws["pair_accum"],
+                    expert_hidden,
                     latent,
                 )
-                start = 0
-                while start < pairs:
-                    expert = int(sorted_experts[start])
-                    end = start + 1
-                    while end < pairs and int(sorted_experts[end]) == expert:
-                        end += 1
-                    chunk_start = start
-                    while chunk_start < end:
-                        rows = min(8, end - chunk_start)
-                        self.glue.mxfp4_gemm_relu2_multirow(
-                            self.ws["pair_inputs"] + chunk_start * latent * 2,
-                            bank_w1 + expert * w1_bytes,
-                            bank_s1 + expert * w1_scale_bytes,
-                            self.ws["pair_hidden"],
-                            rows,
-                            latent,
-                            expert_hidden,
-                            spec.activation_clamp_scale,
-                        )
-                        self.glue.mxfp4_gemm_accum_multirow(
-                            self.ws["pair_hidden"],
-                            bank_w2 + expert * w2_bytes,
-                            bank_s2 + expert * w2_scale_bytes,
-                            self.ws["pair_accum"] + chunk_start * latent * 4,
-                            self.ws["pair_weights"] + chunk_start * 4,
-                            rows,
-                            expert_hidden,
-                            latent,
-                        )
-                        chunk_start += rows
-                    start = end
-                self.glue.pair_reduce_f32_to_bf16(
+                self.glue.grouped_reduce(
                     self.ws["pair_accum"],
-                    self.ws["slot_pair"],
                     self.ws["routed_latent"],
                     tokens,
                     top_k,

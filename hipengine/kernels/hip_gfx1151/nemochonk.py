@@ -235,6 +235,37 @@ class NemochonkGlue:
             (x, w, scale, selected, weights, accum, tokens, top_k, k, n),
         )
 
+    def sort_pairs_by_expert(self, selected, weights, pairs, n_experts, top_k,
+                             expert_offsets, sorted_tokens, sorted_weights, sorted_orig,
+                             chunk_expert, chunk_start, chunk_rows, chunk_count):
+        self._call(
+            "hipengine_nemochonk_sort_pairs_by_expert",
+            (_V, _V, _I, _I, _I, _V, _V, _V, _V, _V, _V, _V, _V),
+            (selected, weights, pairs, n_experts, top_k, expert_offsets,
+             sorted_tokens, sorted_weights, sorted_orig, chunk_expert,
+             chunk_start, chunk_rows, chunk_count),
+        )
+
+    def sorted_mxfp4_relu2(self, routed_in, w, scale, sorted_tokens,
+                           chunk_expert, chunk_start, chunk_rows, chunk_count,
+                           pair_hidden, k, n, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_relu2",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _F),
+            (routed_in, w, scale, sorted_tokens, chunk_expert, chunk_start,
+             chunk_rows, chunk_count, pair_hidden, k, n, clamp_scale),
+        )
+
+    def sorted_mxfp4_accum(self, pair_hidden, w, scale, sorted_orig, sorted_weights,
+                           chunk_expert, chunk_start, chunk_rows, chunk_count,
+                           pair_accum, k, n):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_accum",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I),
+            (pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+             chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
+        )
+
     def grouped_reduce(self, accum, out, tokens, top_k, width):
         self._call(
             "hipengine_nemochonk_grouped_reduce_f32_to_bf16",
@@ -247,41 +278,6 @@ class NemochonkGlue:
             "hipengine_nemochonk_mxfp4_gemv_bf16",
             (_V, _V, _V, _V, _I, _I),
             (x, w, scale, out, k, n),
-        )
-
-    def mxfp4_gemm_relu2_multirow(self, x, w, scale, out, rows, k, n, clamp_scale):
-        self._call(
-            "hipengine_nemochonk_mxfp4_gemm_relu2_multirow",
-            (_V, _V, _V, _V, _I, _I, _I, _F),
-            (x, w, scale, out, rows, k, n, clamp_scale),
-        )
-
-    def mxfp4_gemm_accum_multirow(self, x, w, scale, accum, weights, rows, k, n):
-        self._call(
-            "hipengine_nemochonk_mxfp4_gemm_accum_multirow",
-            (_V, _V, _V, _V, _V, _I, _I, _I),
-            (x, w, scale, accum, weights, rows, k, n),
-        )
-
-    def gather_rows_bf16(self, src, indices, dst, rows, width):
-        self._call(
-            "hipengine_nemochonk_gather_rows_bf16",
-            (_V, _V, _V, _I, _I),
-            (src, indices, dst, rows, width),
-        )
-
-    def pair_reduce_f32_to_bf16(self, pair_accum, slot_pair, out, tokens, top_k, width):
-        self._call(
-            "hipengine_nemochonk_pair_reduce_f32_to_bf16",
-            (_V, _V, _V, _I, _I, _I),
-            (pair_accum, slot_pair, out, tokens, top_k, width),
-        )
-
-    def mxfp4_gemv_relu2(self, x, w, scale, out, k, n, clamp_scale):
-        self._call(
-            "hipengine_nemochonk_mxfp4_gemv_relu2_bf16",
-            (_V, _V, _V, _V, _I, _I, _F),
-            (x, w, scale, out, k, n, clamp_scale),
         )
 
     def gemv_bf16_f32_multirow(self, x, weight, out, rows, k, n):

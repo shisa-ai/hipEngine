@@ -80,6 +80,27 @@ def test_device_grouped_moe_matches_reference_at_64_tokens(tmp_path: Path):
         weights.free()
 
 
+@pytest.mark.parametrize("length", [65, 127])
+def test_device_sorted_moe_matches_reference_above_64_tokens(
+    tmp_path: Path, length: int
+):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(tmp_path, "ME")
+    try:
+        ref = NemochonkReference(spec, host, capacity=128)
+        tokens = list(range(10, 10 + length))
+        runner.reset()
+        device_logits = runner.forward(tokens, all_logits=True)
+        reference_logits = ref.forward(tokens)
+        np.testing.assert_allclose(
+            device_logits, reference_logits, atol=3e-5, rtol=3e-5
+        )
+    finally:
+        runner.close()
+        weights.free()
+
+
 def test_device_sparse_indexer_chunked_and_incremental(tmp_path: Path):
     from hipengine.runtime.nemochonk_reference import NemochonkReference
 
@@ -229,6 +250,47 @@ def test_device_mtp_forward_matches_reference(tmp_path: Path):
         np.testing.assert_allclose(
             np.concatenate(rows, axis=0), reference_logits, atol=2e-5, rtol=2e-5
         )
+    finally:
+        mtp_runner.close()
+        weights.free()
+
+
+def test_device_mtp_sorted_moe_matches_reference_above_64_tokens(tmp_path: Path):
+    from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkDeviceWeights,
+        NemochonkMTPDeviceRunner,
+    )
+    from hipengine.runtime.nemochonk_reference import NemochonkReference, round_bf16
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    host = NemochonkHostWeights(spec, index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    mtp_runner = NemochonkMTPDeviceRunner(spec, weights, context_length=128)
+    try:
+        ref = NemochonkReference(spec, host, capacity=128)
+        tokens = list(range(10, 75))
+        rng = np.random.default_rng(2)
+        hidden = round_bf16(
+            rng.standard_normal((len(tokens), spec.hidden_size)).astype(np.float32) * 0.1
+        )
+        mtp_runner.reset()
+        ref.reset()
+        device_logits, device_hidden = mtp_runner.forward(
+            tokens, hidden, all_logits=True, return_hidden=True
+        )
+        reference_logits, reference_hidden = ref.mtp_forward(
+            tokens, hidden, return_hidden=True
+        )
+        np.testing.assert_allclose(device_logits, reference_logits, atol=3e-5, rtol=3e-5)
+        np.testing.assert_allclose(device_hidden, reference_hidden, atol=3e-5, rtol=3e-5)
     finally:
         mtp_runner.close()
         weights.free()
