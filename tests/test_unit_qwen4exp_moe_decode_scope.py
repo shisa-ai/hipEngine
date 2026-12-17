@@ -62,7 +62,7 @@ def test_scope_restores_after_failure_and_preserves_peer():
     runtime.Qwen4ExpGGUFResidentModelRunner.step,
     runtime.Qwen4ExpGGUFResidentModelRunner._prefill_chunk_steps,
     batch.run_qwen4_exp_batch_gdn_layer, batch.run_qwen4_exp_batch_qsa_layer,
-    batch._run_layer_ffn, batch.Qwen4ExpGGUFBatchRunner._execute_step,
+    batch._run_layer_ffn, batch.Qwen4ExpGGUFBatchRunner._execute_layers,
 ])
 def test_forwarded_with_existing_expert_policy(function):
     calls = [n for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function))))

@@ -527,6 +527,8 @@ def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
     execute_source = inspect.getsource(
         batch_module.Qwen4ExpGGUFBatchRunner._execute_step)
     assert "self._q8_tile_policy()" in execute_source
+    assert inspect.getsource(batch_module.Qwen4ExpGGUFBatchRunner._execute_layers).count(
+        'self._q8_tile_policy()') == 2
 
 
 def test_the_mixed_target_pass_binds_the_batch_pair() -> None:

@@ -268,6 +268,31 @@ def rig():
             free(allocation, runtime=runtime)
 
 
+def test_replay_pool_reads_current_device_position(rig):
+    h = rig.harness
+    keys = _key_stream(42, 10)
+    h.push(0, keys)
+    index = h.index
+    from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa import qwen4_exp_qsa_pool_norm_rope_f32
+
+    position = _upload(np.array([5], np.int64), rig.runtime, rig.allocations)
+    expected, _ = rig.oracle(keys, _queries(33, 1)[0])
+    for pos in (5, 6, 7, 9):
+        host = np.array([pos], np.int64)
+        copy_host_to_device(position, host.ctypes.data, runtime=rig.runtime)
+        before = h.pooled_slab().copy()
+        qwen4_exp_qsa_pool_norm_rope_f32(
+            index.raw_keys.ptr, index.member_indices.ptr, index.block_starts.ptr, rig.norm_ptr,
+            index.pooled_keys.ptr, COMPLETE_BLOCKS, RATIO, INDEX_DIM, INDEX_DIM, THETA,
+            position_ptr=position.ptr, runtime=rig.runtime)
+        after = h.pooled_slab()
+        if (pos + 1) % RATIO == 0:
+            block = (pos + 1) // RATIO - 1
+            np.testing.assert_allclose(after[block], expected[block], atol=1e-5)
+            before[block] = after[block]
+        np.testing.assert_array_equal(after, before)
+
+
 class SimpleRig:
     def __init__(self, runtime, harness, reference, norm, norm_ptr, allocations):
         self.runtime = runtime

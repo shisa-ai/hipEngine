@@ -279,7 +279,7 @@ when an adapter/parser calls `add_engine_loop_config_args(...)`.
 | `HIPENGINE_ROUND_PREFILL_TOKEN_BUDGET` | `1024` | `--round-prefill-token-budget` | Token-budget prefill work per engine-loop round; must be positive. |
 | `HIPENGINE_DECODE_PREFILL_TOKEN_BUDGET` | model-selected (`1024` for Flash-Next, capped by its chunk size); otherwise unset | `--decode-prefill-token-budget` | Optional bound on the whole prefill share of a token-budget round while decode is due. Idle rounds keep the ordinary prefill budget. Flash-Next can suspend that work at completed-layer boundaries; a layer is indivisible, so this does not guarantee inter-token latency. An explicit `HIPENGINE_ROUND_PREFILL_TOKEN_BUDGET` suppresses the model-selected active bound unless this variable is also set; must be positive. |
 | `HIPENGINE_ROUND_DECODE_ROW_BUDGET` | `32` | `--round-decode-row-budget` | Token-budget due decode rows per engine-loop round; must be positive. |
-| `HIPENGINE_SUBMISSION_TRANSPORT` | `hipgraph` | none | Kernel-submission transport for graph replay: `hipgraph` (default), `aql`, or `pm4`. |
+| `HIPENGINE_SUBMISSION_TRANSPORT` | `hipgraph` unless the backend selects `pm4` | none | Graph replay transport: `hipgraph`, `aql`, or `pm4`. Eligible gfx1100 Qwen4 single-slot AR uses retained `pm4`; `hipgraph` restores segmented replay. |
 | `HIPENGINE_SESSION_MIN_TOKENS` | `4096` | none | PARO resident-session context floor when the caller does not require more. |
 | `HIPENGINE_SESSION_BUCKET_TOKENS` | `1024` | none | PARO resident-session context rounding bucket; capacity rounds up to a multiple of this. |
 | `HIPENGINE_KV_CAPACITY_RESERVE_MIB` | `512` | none | Safety reserve subtracted from free HIP memory when the PARO runner estimates KV capacity. |

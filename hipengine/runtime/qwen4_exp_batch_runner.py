@@ -1283,6 +1283,7 @@ class Qwen4ExpGGUFBatchRunner:
         # keyed by ``(layer, rows)`` and the output head by
         # ``("head", rows, residual_ptr)``. The cache validates every capture
         # bit-exact against an eager run and keeps a rejected key eager.
+        self._step_replay = None
         self._graphs: MoeGraphCache | None = None
         try:
             load_backend_kernel_package(self.backend)
@@ -1598,7 +1599,11 @@ class Qwen4ExpGGUFBatchRunner:
     def graph_stats(self) -> dict[str, int]:
         """Capture/replay/eager/reject counts of the stateless graph segments."""
 
-        return {} if self._graphs is None else self._graphs.stats
+        stats = {} if self._graphs is None else self._graphs.stats
+        owner = getattr(self, '_step_replay', None)
+        if owner is not None:
+            stats.update(step_capture=owner.captures, step_replay=owner.replays)
+        return stats
 
     # -- slot ownership ---------------------------------------------------
 
@@ -2375,11 +2380,6 @@ class Qwen4ExpGGUFBatchRunner:
         cfg = self.config
         attention_states = self._require_attention_states()
         step_metadata = self._require_step_metadata()
-        selection = self.selection
-        gdn_scratch = self.gdn_scratch
-        qsa_scratch = self.qsa_scratch
-        ple_scratch = self.ple_scratch
-        head_scratch = self.head_scratch
         rows = plan.rows
         position_host = np.ascontiguousarray(plan.positions)
         ple_upload = None
@@ -2445,6 +2445,30 @@ class Qwen4ExpGGUFBatchRunner:
                 gdn_state.prepare(plan.slots)
             if self.ple_state is not None:
                 self.ple_state.prepare(plan.slots)
+        replay = getattr(self, '_step_replay', None)
+        mode = None
+        if (replay is not None and owner_plans.reuse_single and self.state_slots == 1
+                and self._graphs is not None and self._graphs.enabled):
+            from hipengine.runtime.qwen4_exp_step_replay import capture_mode
+            mode = capture_mode(self.index_states, int(position_host[0]))
+        if mode is None:
+            self._execute_layers(rows, 0, self._graphs)
+        else:
+            policy = (self._expert_down_policy(), self._q4_tile_policy(), self._q8_tile_policy(),
+                      self._q4_dp4a_policy(rows), self._production_moe_policy(rows),
+                      self.router_producer_variant, self.selection.split_sparse)
+            replay.run(self.index_states, int(position_host[0]), mode, policy,
+                       lambda stream: self._execute_layers(rows, stream, None))
+        return self._finish_step(plan, position_host, capture_logits)
+
+    def _execute_layers(self, rows: int, stream: int, segments: MoeGraphCache | None) -> None:
+        cfg = self.config
+        attention_states = self._require_attention_states()
+        selection = self.selection
+        gdn_scratch = self.gdn_scratch
+        qsa_scratch = self.qsa_scratch
+        ple_scratch = self.ple_scratch
+        head_scratch = self.head_scratch
         residual_ptr = self.residual.ptr
         for layer, kind in enumerate(cfg.layer_types):
             if layer in self._ple_layers:
@@ -2475,6 +2499,7 @@ class Qwen4ExpGGUFBatchRunner:
                     hidden=cfg.hidden_size,
                     conv_kernel=cfg.ple_conv_kernel,
                     dilation=cfg.ple_ngram_size,
+                    stream=stream,
                     runtime=self.runtime,
                 ).ptr
             if kind == "gdn":
@@ -2507,8 +2532,9 @@ class Qwen4ExpGGUFBatchRunner:
                     ffn=cfg.expert_feed_forward_length,
                     experts=cfg.expert_count,
                     top_k=cfg.expert_used_count,
+                    stream=stream,
                     runtime=self.runtime,
-                    graph_cache=self._graphs,
+                    graph_cache=segments,
                     graph_key=(layer, rows) + self._expert_down_policy()
                     + self._q4_tile_policy() + self._q8_tile_policy()
                     + (self._q4_dp4a_policy(rows),)
@@ -2576,8 +2602,9 @@ class Qwen4ExpGGUFBatchRunner:
                     ffn=cfg.expert_feed_forward_length,
                     experts=cfg.expert_count,
                     top_k=cfg.expert_used_count,
+                    stream=stream,
                     runtime=self.runtime,
-                    graph_cache=self._graphs,
+                    graph_cache=segments,
                     graph_key=(layer, rows) + self._expert_down_policy()
                     + self._q4_tile_policy() + self._q8_tile_policy()
                     + (self._q4_dp4a_policy(rows),)
@@ -2661,16 +2688,19 @@ class Qwen4ExpGGUFBatchRunner:
         # (``memset_async``), so the capture records that fill instead of
         # leaving it on the null stream.
         _run_segment(
-            self._graphs,
+            segments,
             None,
             "head",
             head_unit,
             outputs=(
                 (self.logits.ptr, rows * cfg.vocab_size * DType.FP32.itemsize),
             ),
-            stream=0,
+            stream=stream,
             key=("head", rows, residual_ptr),
         )
+
+    def _finish_step(self, plan, position_host, capture_logits) -> Qwen4ExpBatchDecodeResult:
+        cfg, rows = self.config, plan.rows
         if capture_logits:
             self.runtime.device_synchronize()
             logits = np.empty((rows, cfg.vocab_size), dtype=np.float32)
@@ -2923,6 +2953,9 @@ class Qwen4ExpGGUFBatchRunner:
             return
         self.closing = True
         # Graphs reference the scratch below, so destroy them first.
+        if getattr(self, '_step_replay', None) is not None:
+            self._step_replay.close()
+            self._step_replay = None
         if self._graphs is not None:
             self._graphs.close()
             self._graphs = None

@@ -1141,11 +1141,12 @@ def qwen4_exp_qsa_pool_norm_rope_f32(
     theta: float,
     eps: float = 1e-6,
     *,
+    position_ptr: int = 0,
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Pool complete raw index keys, normalize, and partial-RoPE at block starts."""
+    """Pool complete blocks, or only the newly completed block at a device position."""
 
     if blocks <= 0 or ratio <= 0 or index_dim <= 0:
         raise ValueError("blocks, ratio, and index_dim must be positive")
@@ -1156,7 +1157,7 @@ def qwen4_exp_qsa_pool_norm_rope_f32(
     fn = signed_kernel_fn(
         library,
         "hipengine_qwen4_exp_qsa_pool_norm_rope_f32",
-        _ARGS_POOL,
+        _ARGS_POOL + (ctypes.c_void_p,),
         ctypes.c_int,
     )
     _check_launch(
@@ -1174,6 +1175,7 @@ def qwen4_exp_qsa_pool_norm_rope_f32(
             float(theta),
             float(eps),
             stream,
+            position_ptr,
         ),
     )
 

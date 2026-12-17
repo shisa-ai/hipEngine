@@ -69,8 +69,11 @@ batch has its own decode attention path.
 
 Production uses routed F16 experts, the F16 router, wide Q8 projections and
 row-split recurrence. The 16-head dense and sparse attention kernels use WMMA
-when the current chunk has at least 512 rows and the mask fits. Short chunks
-keep the reference path. The BF16 per-layer embedding and indexer projections
+when the current chunk has at least 512 rows and the mask fits. On gfx1100,
+single-slot AR and narrow sparse verification (1–8 rows) use partitioned FP32
+softmax with 256-token pages and selection strides of 128–4,096. Sparse AR
+keeps the ordered score reduction. Other short chunks retain the reference path.
+The BF16 per-layer embedding and indexer projections
 use F16 WMMA for 512–4,096 rows at input width 2,048 and output widths 128,
 512, 2,048 or 8,192. The general dense projection stays F32: changing it to
 F16 missed the mixed Japanese/English quality limit.

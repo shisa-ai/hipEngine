@@ -262,6 +262,7 @@ class Qwen4ExpBatchQsaIndexState:
     runtime: HipRuntime
     identity: int
     active: Qwen4ExpBatchQsaIndexActiveRows | None = None
+    capture_step: bool = False
     pending_rollback: Qwen4ExpBatchQsaIndexRollback | None = None
     #: Non-owning device view the published query positions are read from when
     #: the batch runner supplies a packed step-metadata slice. ``positions``
@@ -834,6 +835,17 @@ class Qwen4ExpBatchQsaIndexState:
         for slot in slots.tolist():
             wanted = int(self.cursor_host[slot]) // self.compression_ratio
             first = int(self.pooled_count_host[slot])
+            if self.capture_step:
+                # Replay crosses compression boundaries. Neither the destination
+                # offset nor the decision to pool may be baked into the graph.
+                qwen4_exp_qsa_pool_norm_rope_f32(
+                    self.raw_keys.ptr, self.member_indices.ptr, self.block_starts.ptr,
+                    norm, self.pooled_keys.ptr, self.complete_blocks, self.compression_ratio,
+                    self.index_dim, rotate, theta_value, eps_value,
+                    position_ptr=self.attention.active.position.ptr, stream=stream, runtime=self.runtime,
+                )
+                self.pooled_count_host[slot] = wanted
+                continue
             if wanted <= first:
                 continue
             qwen4_exp_qsa_pool_norm_rope_f32(
@@ -870,7 +882,7 @@ class Qwen4ExpBatchQsaIndexState:
                 self.pooled_keys.ptr + slot * pooled_stride,
                 self.scores.ptr + row * score_stride,
                 1,
-                int(blocks[row]),
+                self.complete_blocks if self.capture_step else int(blocks[row]),
                 self.index_heads,
                 self.index_dim,
                 stream=stream,

@@ -1218,11 +1218,19 @@ __global__ void qsa_pool_norm_rope_f32_kernel(
     int64_t index_dim,
     int64_t rotary_dim,
     float theta,
-    float eps) {
+    float eps,
+    const int64_t* position,
+    int64_t blocks) {
   extern __shared__ float shared[];
   float* pooled = shared;
   float* partial = shared + index_dim;
-  const int64_t block = blockIdx.x;
+  int64_t block = blockIdx.x;
+  if (position) {
+    const int64_t cursor = *position + 1;
+    if (cursor <= 0 || cursor % ratio) return;
+    block = cursor / ratio - 1;
+    if (block >= blocks) return;
+  }
   for (int64_t dimension = threadIdx.x; dimension < index_dim; dimension += blockDim.x) {
     float value = 0.0f;
     for (int64_t member = 0; member < ratio; ++member) {
@@ -2585,7 +2593,8 @@ extern "C" int hipengine_qwen4_exp_qsa_pool_norm_rope_f32(
     int64_t rotary_dim,
     float theta,
     float eps,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const int64_t* position) {
   if (!raw_keys || !member_indices || !block_starts || !weight || !output ||
       blocks <= 0 || ratio <= 0 || index_dim <= 0 || rotary_dim <= 0 ||
       rotary_dim > index_dim || (rotary_dim & 1) || theta <= 0.0f) {
@@ -2595,10 +2604,10 @@ extern "C" int hipengine_qwen4_exp_qsa_pool_norm_rope_f32(
   const size_t shared = static_cast<size_t>(index_dim + threads) * sizeof(float);
   hipLaunchKernelGGL(
       qsa_pool_norm_rope_f32_kernel,
-      dim3(static_cast<uint32_t>(blocks)), dim3(threads), shared, stream,
+      dim3(position ? 1u : static_cast<uint32_t>(blocks)), dim3(threads), shared, stream,
       static_cast<const float*>(raw_keys), static_cast<const int32_t*>(member_indices),
       static_cast<const int64_t*>(block_starts), static_cast<const float*>(weight),
-      static_cast<float*>(output), ratio, index_dim, rotary_dim, theta, eps);
+      static_cast<float*>(output), ratio, index_dim, rotary_dim, theta, eps, position, blocks);
   return static_cast<int>(hipGetLastError());
 }
 

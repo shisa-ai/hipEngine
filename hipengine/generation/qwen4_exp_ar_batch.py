@@ -657,6 +657,12 @@ def make_qwen4_exp_ar_batch_runner(
     policy = getattr(generator, 'qsa_flash_prefill_policy', None)
     if getattr(policy, 'split_sparse', False):
         batch.selection.split_sparse = True
+        from hipengine.runtime.qwen4_exp_step_replay import create_step_replay
+        try:
+            batch._step_replay = create_step_replay(batch)
+        except BaseException:
+            batch.close()
+            raise
     # The expert-down rungs are request-local on the owning runner, so a batch
     # owner that never receives them would keep the parents on a rows>=64 pass.
     # The batch row cap is 64, so fold128 is reachable at exactly its own
