@@ -33,6 +33,42 @@ def _hip_available():
 pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime unavailable")
 
 
+@pytest.mark.parametrize('layers,rows,matrix,conv', [
+    (1, 2, 16, 16), (3, 4, 4080, 32), (5, 8, 4096, 4112),
+    (30, 3, 32 * 128 * 128 * 4, 8192 * 4 * 4),
+])
+def test_restore_verified_row_preserves_all_state_bits(layers, rows, matrix, conv):
+    from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
+        qwen4_exp_gdn_restore_row,
+    )
+
+    rt = get_hip_runtime()
+    rng = np.random.default_rng(317)
+    source = [rng.integers(256, size=(layers, rows, n), dtype=np.uint8)
+              for n in (matrix, conv)]
+    dest = [np.empty((layers, n), np.uint8) for n in (matrix, conv)]
+    buffers = []
+    stream = rt.stream_create()
+    try:
+        for host in (*dest, *source):
+            buffers.append(malloc(host.nbytes, runtime=rt))
+        for buf, host in zip(buffers[2:], source, strict=True):
+            copy_host_to_device(buf, host_array_ptr(host), runtime=rt)
+        for row in range(rows):
+            qwen4_exp_gdn_restore_row(
+                *(b.ptr for b in buffers), matrix, conv, rows, row, layers,
+                runtime=rt, stream=stream,
+            )
+            rt.stream_synchronize(stream)
+            for buf, got, expected in zip(buffers[:2], dest, source, strict=True):
+                copy_device_to_host(host_array_ptr(got), buf, runtime=rt)
+                np.testing.assert_array_equal(got, expected[:, row])
+    finally:
+        rt.stream_destroy(stream)
+        for buf in buffers:
+            free(buf, runtime=rt)
+
+
 def _run(function, host, state0, rows, v_heads, library, runtime):
     k_heads, dim = 16, 128
     dev = [malloc(a.nbytes, runtime=runtime) for a in host]

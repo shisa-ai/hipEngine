@@ -1014,7 +1014,34 @@ def qwen4_exp_gdn_prescale_prefill_f32(*args, **kwargs):
     )
 
 
+def qwen4_exp_gdn_restore_row(
+    matrix_ptr: int, conv_ptr: int, matrix_rows_ptr: int, conv_rows_ptr: int,
+    matrix_bytes: int, conv_bytes: int, rows: int, row: int, layers: int,
+    *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Restore one verified matrix and convolution snapshot per layer."""
+    pointers = (matrix_ptr, conv_ptr, matrix_rows_ptr, conv_rows_ptr)
+    if not 0 <= row < rows or not 1 <= layers <= 65535:
+        raise ValueError('invalid verified state row or layer count')
+    if any(n <= 0 or n % 16 for n in (*pointers, matrix_bytes, conv_bytes)):
+        raise ValueError('state buffers and layer strides must be 16-byte aligned')
+    library = library or build_qwen4_exp_gdn_dpp(multi_column=True)
+    fn = signed_kernel_fn(
+        library, 'hipengine_qwen4_exp_gdn_restore_row',
+        (ctypes.c_void_p,) * 4 + (ctypes.c_int64,) * 5 + (ctypes.c_void_p,),
+        ctypes.c_int,
+    )
+    error = fn(*pointers, matrix_bytes, conv_bytes, rows, row, layers, stream)
+    if int(error) != HIP_SUCCESS:
+        (runtime or get_hip_runtime()).check(int(error))
+
+
 def register_qwen4_exp_gdn_kernels(*, replace: bool = True) -> None:
+    register(
+        KernelKey('hip_gfx1100', 'gdn_state_layout', 'f32_state', 'restore_row'),
+        qwen4_exp_gdn_restore_row, replace=replace,
+    )
     registrations = {
         "qwen4exp_sigmoid_strict": qwen4_exp_gdn_decode_f32,
         "qwen4exp_sigmoid_strict_prefill": qwen4_exp_gdn_prefill_f32,
@@ -1067,6 +1094,7 @@ register_qwen4_exp_gdn_kernels()
 
 
 __all__ = [
+    "qwen4_exp_gdn_restore_row",
     "qwen4_exp_gdn_prefill_columnwarps_f32",
     "qwen4_exp_gdn_prefill_tiled16_f32",
     "qwen4_exp_gdn_prefill_w32_f32",

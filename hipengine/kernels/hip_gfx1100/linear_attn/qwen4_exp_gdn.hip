@@ -1945,6 +1945,34 @@ extern "C" int hipengine_qwen4_exp_gdn_prefill_rowsplit_f32_f16(
 }
 
 
+// Snapshots are [layer, verified row, vector]; live state omits the row axis.
+__global__ void qwen4_exp_gdn_restore_row_kernel(
+    uint4* matrix, uint4* conv, const uint4* matrix_rows, const uint4* conv_rows,
+    int64_t m, int64_t c, int64_t rows, int64_t row) {
+  const int64_t layer = blockIdx.y;
+  const int64_t source = layer * rows + row;
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < m) {
+    matrix[layer * m + i] = matrix_rows[source * m + i];
+  } else if (i < m + c) {
+    conv[layer * c + (i - m)] = conv_rows[source * c + (i - m)];
+  }
+}
+
+extern "C" int hipengine_qwen4_exp_gdn_restore_row(
+    uint4* matrix, uint4* conv, const uint4* matrix_rows, const uint4* conv_rows,
+    int64_t matrix_bytes, int64_t conv_bytes, int64_t rows, int64_t row,
+    int64_t layers, hipStream_t stream) {
+  if (!matrix || !conv || !matrix_rows || !conv_rows || row < 0 || row >= rows ||
+      layers < 1 || layers > 65535 || matrix_bytes <= 0 || conv_bytes <= 0 ||
+      matrix_bytes % 16 || conv_bytes % 16) return hipErrorInvalidValue;
+  const int64_t m = matrix_bytes / 16, c = conv_bytes / 16;
+  const dim3 grid((m + c + 255) / 256, layers);
+  qwen4_exp_gdn_restore_row_kernel<<<grid, 256, 0, stream>>>(
+      matrix, conv, matrix_rows, conv_rows, m, c, rows, row);
+  return hipGetLastError();
+}
+
 // As hipengine_qwen4_exp_gdn_prefill_rowsplit_f32_f16 (``core_f16`` may be
 // null), also writing the state after every token to
 // ``state_rows[tokens][v_heads][128][128]``; the final state still goes to

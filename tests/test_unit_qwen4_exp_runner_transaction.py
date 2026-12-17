@@ -367,6 +367,16 @@ def test_qwen4_exp_adopt_prefix_cursor_refuses_a_closed_runner(uploads) -> None:
     assert runner.position == 7
 
 
+@pytest.mark.parametrize('layers,matrix,conv,fast', [
+    (0, 16, 16, False), (1, 16, 16, True), (30, 2048, 128, True),
+    (2, 12, 32, False), (3, 32, 20, False),
+])
+def test_restore_row_requires_vector_aligned_states(layers, matrix, conv, fast):
+    select = runner_module._verify_restore_kernel
+    assert callable(select('hip_gfx1100', layers, matrix, conv)) is fast
+    assert select('unregistered_backend', layers, matrix, conv) is None
+
+
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("consumed", [1, 2, 3])
 def test_partial_verify_commit_publishes_cursors_through_shared_helper(

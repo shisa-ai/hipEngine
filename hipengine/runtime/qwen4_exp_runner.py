@@ -7096,6 +7096,15 @@ def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
     return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
 
 
+def _verify_restore_kernel(backend: str, layers: int, matrix: int, conv: int):
+    if not 1 <= layers <= 65535 or min(matrix, conv) <= 0 or matrix % 16 or conv % 16:
+        return None
+    key = KernelKey(backend, 'gdn_state_layout', 'f32_state', 'restore_row')
+    if not is_registered(key):
+        return None
+    return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
 def _verify_combine_kernel(backend: str, rows: int, top_k: int):
     if top_k != 8 or not 1 <= rows <= 4 or _GDN_STATE_ROWS_CAPTURE.get() is None:
         return None
@@ -12088,18 +12097,28 @@ class Qwen4ExpGGUFResidentModelRunner:
         buffers = self._verify_rows_buffers
         matrix, conv = self._state_row_strides()
         last = consumed - 1
-        for binding in self.gdn_bindings.values():
-            index = int(binding.gdn_state_index)
-            self.runtime.memcpy_async(
-                self.state.gdn_matrix.ptr + index * matrix,
-                buffers["gdn_matrix_rows"].ptr + (index * count + last) * matrix,
-                matrix, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
+        layers = len(self.gdn_bindings)
+        restore = _verify_restore_kernel(self.backend, layers, matrix, conv) if layers else None
+        if restore is not None:
+            # State indices are dense by construction in bind_qwen4_exp_gdn_layer.
+            restore(
+                self.state.gdn_matrix.ptr, self.state.gdn_conv.ptr,
+                buffers['gdn_matrix_rows'].ptr, buffers['gdn_conv_rows'].ptr,
+                matrix, conv, count, last, layers, runtime=self.runtime,
             )
-            self.runtime.memcpy_async(
-                self.state.gdn_conv.ptr + index * conv,
-                buffers["gdn_conv_rows"].ptr + (index * count + last) * conv,
-                conv, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
-            )
+        else:
+            for binding in self.gdn_bindings.values():
+                index = int(binding.gdn_state_index)
+                self.runtime.memcpy_async(
+                    self.state.gdn_matrix.ptr + index * matrix,
+                    buffers["gdn_matrix_rows"].ptr + (index * count + last) * matrix,
+                    matrix, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
+                )
+                self.runtime.memcpy_async(
+                    self.state.gdn_conv.ptr + index * conv,
+                    buffers["gdn_conv_rows"].ptr + (index * count + last) * conv,
+                    conv, HipMemcpyKind.DEVICE_TO_DEVICE, 0,
+                )
         # The PLE conv history a prefill of the consumed rows leaves: restore
         # the history from before the block and rerun the conv on those rows
         # (its history update only copies inputs).
