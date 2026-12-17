@@ -16979,7 +16979,19 @@ class Qwen35GGUFResidentSession:
     def decode_graph_min_replay_steps(self) -> int | None:
         """Return this backend package's admitted graph break-even, if any."""
 
-        return self._decode_graph_min_replay_steps_cache
+        default = self._decode_graph_min_replay_steps_cache
+        if default is None or self.kv_storage_dtype != DType.BF16 or self.runner is None:
+            return default
+        # Keep the general floor intact: packed widths amortize their own graph.
+        floors = backend_package_capability(
+            self.runner.backend, "GGUF_BF16_C1_GRAPH_MIN_REPLAY_STEPS_BY_POLICY", {}
+        )
+        if not floors:
+            return default
+        minimum = floors.get(_gguf_policy_identity(self.runner.weights), default)
+        if type(minimum) is not int or minimum <= 0:
+            raise RuntimeError("scalar BF16 graph replay minimum must be a positive integer")
+        return minimum
 
     def _decode_graph_storage_admitted(self) -> bool:
         """True when this session's KV storage may use the decode graph.

@@ -3339,16 +3339,26 @@ def _pack8_exact_prefill_dispatch(
     *,
     rows: int,
     enabled: bool,
+    shape: tuple[int, int] | None = None,
 ) -> GGUFLinearDispatch:
     """Select exact resident-pack8 row reuse for populated prefill chunks."""
 
     if (
         not enabled
-        or rows < _PACK8_EXACT_PREFILL_MIN_ROWS
         or dispatch.abi != "pack8"
         or dispatch.key.variant != "pack8_prefill_bf16_bf16_out"
     ):
         return dispatch
+    if rows < _PACK8_EXACT_PREFILL_MIN_ROWS:
+        # Pair planning keeps the existing cutoff; only singleton launches
+        # can opt into shorter chunks based on their projection dimensions.
+        if shape is None:
+            return dispatch
+        cutoffs = backend_package_capability(
+            dispatch.key.backend, "GGUF_PACK8_EXACT_PREFILL_MIN_ROWS_BY_SHAPE", {}
+        )
+        if rows < cutoffs.get(shape, _PACK8_EXACT_PREFILL_MIN_ROWS):
+            return dispatch
     key = KernelKey(
         dispatch.key.backend,
         dispatch.key.layer,
@@ -3993,6 +4003,20 @@ def _require_raw_k_rowbatch_family(
     if is_registered(candidate) or _raw_k_family_is_registered(key, prefix):
         return
     raise MissingKernelError(candidate, (candidate,))
+
+
+def _raw_k_exact_prefill_default(
+    dispatch: GGUFLinearDispatch, *, rows: int, in_features: int, out_features: int,
+) -> GGUFLinearDispatch:
+    """Apply a shape-specific retile only when no owner selected a slab."""
+    if rows <= _ROWTILE_MAX_ROWS or dispatch.abi != "raw":
+        return dispatch
+    key = dispatch.key
+    overrides = backend_package_capability(key.backend, "GGUF_RAW_K_EXACT_PREFILL_VARIANTS", {})
+    leaf = overrides.get((key.layer, key.quant, key.variant, in_features, out_features))
+    if leaf is None:
+        return dispatch
+    return GGUFLinearDispatch(KernelKey(key.backend, key.layer, key.quant, leaf), "raw")
 
 
 def _raw_k_prefill_rowbatch_dispatch(
@@ -5744,8 +5768,8 @@ def _launch_gguf_linear_impl(
         )
     ):
         return
-    raw_k_rowbatch = raw_k_prefill_rowbatch()
-    if _raw_k_prefill_rowbatch.get() is None:
+    raw_k_rowbatch = _raw_k_prefill_rowbatch.get()
+    if raw_k_rowbatch is None:
         # No execution owner selected a raw-Q5/Q6 prefill slab. Fall back to
         # the backend package's qualified default when it declares one, so
         # raw-resident Q5/Q6 prefill routes through the fixed row-reuse
@@ -5983,6 +6007,7 @@ def _launch_gguf_linear_impl(
             dispatch,
             rows=rows,
             enabled=use_wmma and not use_q4_pack8_wmma,
+            shape=(in_features, out_features),
         )
         dispatch = _dense_bf16_rowtile_dispatch(
             dispatch,
@@ -6053,14 +6078,21 @@ def _launch_gguf_linear_impl(
             in_features=in_features,
             out_features=out_features,
         )
-        dispatch = _raw_k_prefill_rowbatch_dispatch(
-            dispatch,
-            rows=rows,
-            in_features=in_features,
-            out_features=out_features,
-            row_batch=raw_k_rowbatch,
-            variant=_raw_k_base_geometry(raw_k_variant),
-        )
+        # None is unbound; an explicit zero keeps the scalar rollback and
+        # occupies a separate dispatch-cache entry.
+        if raw_k_rowbatch is None and raw_k_variant == "rowbatch":
+            dispatch = _raw_k_exact_prefill_default(
+                dispatch, rows=rows, in_features=in_features, out_features=out_features,
+            )
+        else:
+            dispatch = _raw_k_prefill_rowbatch_dispatch(
+                dispatch,
+                rows=rows,
+                in_features=in_features,
+                out_features=out_features,
+                row_batch=raw_k_rowbatch or 0,
+                variant=_raw_k_base_geometry(raw_k_variant),
+            )
         dispatch = _raw_k_wave_scale_dispatch(
             dispatch, enabled=raw_k_variant in _RAW_K_WAVE_SCALE_VARIANTS)
         dispatch = _q8_dense_wide_dispatch(

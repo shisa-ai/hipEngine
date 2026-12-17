@@ -1942,6 +1942,21 @@ def test_gfx1151_q4_pack8_bulk_prefill_prefers_wmma_over_exact_tile8x8() -> None
     assert kwargs["runtime"] == "runtime-sentinel"
 
 
+@pytest.mark.parametrize("rows", [7, 127, 128, 129, 222, 256, 511])
+@pytest.mark.parametrize("k,n", [(2048, 4096), (4096, 2048), (2048, 8192), (1024, 3584)])
+def test_gfx1151_pack8_exact_chunk_reuse(monkeypatch, rows, k, n) -> None:
+    weight = _fake_weight(layout=LAYOUT_Q4_K_PACK8, quant_key="gguf_q4_k")
+    calls = []
+    monkeypatch.setitem(gguf_linear_module._LAUNCH_ABI, "pack8",
+                        lambda fn, *args: calls.append(fn))
+    launch_gguf_linear(weight, 100, 200, rows, k, n, backend="hip_gfx1151",
+                       runtime="stub", use_wmma_prefill=True, use_gemv_decode=False)
+    exact = resolve(backend="hip_gfx1151", layer="linear", quant="gguf_q4_k",
+                    variant="pack8_exact_prefill_tile8x8_bf16_bf16_out")
+    assert len(calls) == 1
+    assert (calls[0] is exact) == (rows >= 128 and k != 1024)
+
+
 def test_gfx1151_q4_pack8_bulk_prefill_keeps_exact_outside_qualified_shapes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

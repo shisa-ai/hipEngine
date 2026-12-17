@@ -25,13 +25,14 @@ def test_only_multiple_clear_losses_stop():
     assert ab.clear_screen_losses(samples(2),.05)==["case0","case1"]
 
 
-def test_screen_fails_closed_on_missing_or_wrong_outputs():
+def test_screen_requires_complete_cases_and_checks_identity_only_in_exact_mode():
     with pytest.raises(ValueError):
         ab.clear_screen_losses(samples()[:-1],.05)
     bad=samples()
     bad[0]["output_token_ids_sha256"]="wrong"
-    with pytest.raises(ValueError):
-        ab.clear_screen_losses(bad,.05)
+    assert not ab.clear_screen_losses(bad, .05)
+    with pytest.raises(ValueError, match="cross-mode output mismatch"):
+        ab.clear_screen_losses(bad, .05, allow_cross_mode_drift=False)
 
 
 def test_extension_preserves_first_pair_and_balanced_repetitions():

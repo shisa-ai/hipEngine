@@ -3702,6 +3702,40 @@ def test_qwen35_gguf_gfx1151_generation_factory_sets_backend(monkeypatch) -> Non
         assert other_quant_generator.server_plain_ar_max_active_requests is None
 
 
+def test_raw_q5_prefill_row_reuse_and_owner_rollback(monkeypatch) -> None:
+    from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv
+    from hipengine.loading.qwen35_gguf_materialize import LAYOUT_RAW_GGUF
+    from hipengine.runtime import gguf_linear as linear
+
+    calls = []
+    monkeypatch.setattr(gguf_k_gemv, "_launch", lambda quant, symbol, *a, **kw: calls.append(symbol))
+    raw = SimpleNamespace(tensor=SimpleNamespace(ptr=200))
+
+    def selected(rows, k=4096, n=2048, quant="gguf_q5_k", output="bf16"):
+        weight = SimpleNamespace(
+            backend="hip_gfx1151",
+            spec=SimpleNamespace(layout=LAYOUT_RAW_GGUF, quant_key=quant),
+            allocation=lambda name: raw,
+        )
+        linear.launch_gguf_linear(weight, 100, 300, rows, k, n, output_dtype=output,
+                                  use_wmma_prefill=False, runtime="stub")
+        return "rowbatch8" in calls.pop()
+
+    linear.clear_gguf_linear_dispatch_cache()
+    with linear.raw_k_prefill_rowbatch_session(0):
+        assert not selected(256)
+    assert selected(256)
+    assert selected(9)
+    assert selected(223)
+    assert not selected(8)
+    assert not selected(256, k=2048)
+    assert not selected(256, n=1024)
+    assert not selected(256, quant="gguf_q6_k")
+    assert not selected(256, output="f32")
+    with linear.raw_k_prefill_rowbatch_session(0):
+        assert not selected(256)
+
+
 def test_gguf_weight_backend_drives_embedding_and_linear_dispatch() -> None:
     from hipengine.loading.qwen35_gguf_materialize import LAYOUT_DENSE_BF16
     from hipengine.runtime.gguf_embedding import resolve_gguf_embedding_dispatch

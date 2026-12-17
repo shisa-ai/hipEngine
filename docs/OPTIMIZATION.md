@@ -16,6 +16,13 @@ fusion, MTP), not from polishing a scalar kernel.
 
 ## 1. The loop
 
+For every arithmetic-changing experiment, including replay screens and
+held-out comparisons, report cross-arm output differences without rejecting
+on them. Use the [production quality gate](EXECUTION-PROFILES.md#4-the-production-quality-gate)
+for promotion. Require cross-arm identity only for strict or explicitly exact
+comparisons. Keep same-schedule repeatability, ownership and accounting checks
+in every mode. A timing pass is not a quality certificate.
+
 1. **Measure the whole workload.** Run the real path (`LLM.generate()` or
    `hipengine serve`) at the target shape, then take a kernel trace (§4).
    Bucket GPU time by stage: projections, experts, attention, recurrence,
@@ -45,6 +52,12 @@ fusion, MTP), not from polishing a scalar kernel.
    default path never selects is not a win.
 
 ### DUODISCOVER: check the benchmark as well as the code
+
+Fix host, weights, profile, prompts, concurrency, timer boundaries and
+held-out regression limits before editing. Match drafting and report actual
+prompt counts, templates and cached tokens across engines. Use the same input
+IDs to isolate kernels. Keep the evaluator outside candidate edits. For MoE,
+preserve expert counts and routing locality; repeating one token changes both.
 
 1. **Choose the mechanism and replay together.** Name the target workload,
    protected shapes and the traffic, cache state and dispatch costs the replay

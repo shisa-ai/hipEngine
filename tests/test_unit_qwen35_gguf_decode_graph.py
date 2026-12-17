@@ -881,6 +881,25 @@ def test_decode_graph_storage_admission_delegates_to_the_shared_predicate(
     assert session._decode_graph_storage_admitted() is True
 
 
+def test_halo_moe_bf16_graph_floor_is_scalar_only(monkeypatch) -> None:
+    monkeypatch.delenv("HIPENGINE_GGUF_MOE_GRAPH", raising=False)
+    session = _graph_storage_session()
+    session.runner.backend = "hip_gfx1151"
+    weights = session.runner.weights
+    weights.geometry = QWEN35_MOE_H2048_E256_GEOMETRY
+    weights.file_type_name = "MOSTLY_Q4_K_M"
+    session._decode_graph_min_replay_steps_cache = session._resolve_decode_graph_min_replay_steps()
+    assert session.packed_decode_graph_min_replay_steps(2) == 64
+    assert session.decode_graph_min_replay_steps() == 15
+    weights.artifact_preset_key = "other"
+    assert session.decode_graph_min_replay_steps() == 128
+    weights.artifact_preset_key = None
+    session.kv_storage_dtype = DType.INT8_PER_TOKEN_HEAD
+    assert session.decode_graph_min_replay_steps() == 128
+    session._decode_graph_min_replay_steps_cache = None
+    assert session.decode_graph_min_replay_steps() is None
+
+
 def test_packed_decode_graph_minimum_uses_model_width_policy(monkeypatch) -> None:
     identity = (QWEN35_DENSE_H5120_GEOMETRY, "MOSTLY_Q4_K_M")
 

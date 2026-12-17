@@ -7,11 +7,17 @@ mechanism. See [`../docs/OPTIMIZATION.md`](../docs/OPTIMIZATION.md) §6.
 
 Columns: **Gate** is the operator-gate result (`pass`, `fail`, or `n/a`).
 **Decision** is `kept` (with the profile it landed in), `rejected (speed)`,
-`rejected (quality)`, or `re-screen`. `re-screen` marks a candidate rejected only by the strict-relative
-KL gate retired on 2026-12-11. It is worth re-running under the current gate.
+`rejected (quality)`, or `re-screen`. Re-screen arithmetic changes rejected
+only for strict-relative KL, top-1 agreement or cross-arm output differences.
+Use the [production quality gate](../docs/EXECUTION-PROFILES.md#4-the-production-quality-gate),
+not output identity. Exact rewrites still have to meet their declared contract.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-18 | Ornith 1.5 35B-A3B Q4_K_M / zbook gfx1151 | C1 BF16 KV decode | Replay from 15 transitions instead of 128 on H2048/E256 MoE | Alternating production HTTP TG128 26.30 → 44.11 tok/s; TG16 whole request 943 → 709 ms | Same arithmetic, all paired responses and usage matched | kept (production) | `b663c2480`, `~/halo1216-results/p0.py probe o 4 8 16 24 32 64 96 128 129 256` |
+| 2026-12-17 | Ornith 1.5 35B-A3B Q4_K_M / zbook gfx1151 | Dense Q4_K pack8 | Exact tile8x8 from 128 rows for gate/state/query dimensions | Production HTTP PP4096 335.5 → 421.6 and 422.4 tok/s | 21 bit-exact operator cases; both HTTP runs matched; adapted 256-row gold ΔNLL 0, retrieval 15 → 15 | kept (exact default) | `d95f1e0c6`, `~/halo1216-results/final_http.py`, `p8quality256.py` |
+| 2026-12-17 | Ornith 1.5 35B-A3B Q4_K_M / zbook gfx1151 | Dense Q4_K pack8 | WMMA 64×16, 222/256 rows, gate/state/query | Production HTTP PP4096 335.5 → 454.0 tok/s | Operator passed; two 4K first tokens changed. No quality conclusion. | re-screen (HTTP parity is diagnostic) | `d95f1e0c6`, `final_http.py`, 1664 traced WMMA calls |
+| 2026-12-17 | Ornith 1.5 35B-A3B Q4_K_M / zbook gfx1151 | Attention output prefill | Reuse raw Q5_K weights across eight BF16 rows, K4096/N2048 | `LLM.generate()` ~4K, three alternating warm pairs: 242.6 → 340.7 tok/s | Bit-exact operator and paired text; adapted gold ΔNLL 0, retrieval 15 → 15 | kept (exact default) | `34417fc70` baseline, `gguf_k_prefill_out_rowbatch_kernel`, `~/halo1216-results/ab.py` |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP lookup | Index discarded target predictions alongside committed successors | Offline replay, 610 cycles: no additional hits at suffixes 3/4/6/8/12; length 2 lost 71 accepted candidates vs neural; length 1 gained 8 but lost 290 | Captured IDs and cycles matched 12 production streams | rejected (coverage) | `f1e870586`, `continuation_report.py` 239b9f20 |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP draft prefill | Batch embedding/hidden projection only, keep 64-row cache tiles | `eh_paired.py 3 3`: 4K first token 1163 → 998 ms, canonical request −4.36%, nearby −4.85% | 80 pairs matched IDs, 20 operator shapes, gold and HTTP pass | kept | `b3454a552`, worklog `e32917` |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP verifier | Capture all 40 layers in one HIP graph at fixed position | Widths 3/4 at 512, 4095 and 4096, seven warm pairs each: sum of medians +0.042% excluding capture; 4K width 3 16.991 → 17.065 ms | Exact logits, hidden rows and post-partial-commit probe; rollback cursors exact | rejected (no warm gain) | `b3454a552`, `whole_verify.py` 1a51849f |

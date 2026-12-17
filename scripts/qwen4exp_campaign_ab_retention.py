@@ -21,7 +21,10 @@ def main():
     raw = json.loads(args.input.read_text())
     if raw["status"] != "completed" or raw["diagnostic_subset"] or raw.get("screen_only",False):
         raise ValueError("requires completed full-suite A/B")
-    summary = summarize_campaign_ab(raw["samples"], repetitions_per_mode=3)
+    # This packet explicitly certifies retained_exact_prefill, not arithmetic changes.
+    summary = summarize_campaign_ab(
+        raw["samples"], repetitions_per_mode=3, allow_cross_mode_drift=False
+    )
     if len(raw["samples"]) != 72 or len(summary["by_case"]) != 12:
         raise ValueError("requires canonical72 samples/12 cases")
     if any(raw["memory_after_close"][k] != 0

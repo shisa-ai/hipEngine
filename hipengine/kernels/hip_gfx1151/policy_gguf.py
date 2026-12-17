@@ -29,6 +29,12 @@ from hipengine.kernels.policy import (
 # BF16 ULP. The complete p512 A/B also exercised the attention pack8 shapes.
 # Fail closed beyond that measured row/shape matrix until it is expanded.
 GGUF_Q4_PACK8_WMMA_BULK_PREFILL = True
+# Reuse decoded weights on short dense chunks without changing FP32 reduction order.
+GGUF_PACK8_EXACT_PREFILL_MIN_ROWS_BY_SHAPE = {
+    (2048, 4096): 128,
+    (4096, 2048): 128,
+    (2048, 8192): 128,
+}
 # Q4T16 gate/up rows33-48: exact 18-prompt gate and +9.2-9.6% complete
 # prefill throughput on the gfx1151 Qwen3.8 Q4_K_M artifact.
 GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS = 48
@@ -86,6 +92,11 @@ GGUF_LINEAR_RESIDUAL_MAX_ROWS_BY_QUANT = {
 # Clean SOL-G5 p512/d128 evidence admits the state-bound composite GGUF graph
 # only when at least 128 decode transitions amortize capture/instantiate/close.
 GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS = 128
+# Scalar BF16 replay amortized capture by 15 transitions on the 35B MoE.
+# Packed widths and other KV layouts retain their separate break-even points.
+GGUF_BF16_C1_GRAPH_MIN_REPLAY_STEPS_BY_POLICY = {
+    (QWEN35_MOE_H2048_E256_GEOMETRY, "MOSTLY_Q4_K_M"): 15,
+}
 # No per-KV-policy override: the backend floor above is already the horizon the
 # INT8 uniform/per_token_head capture was screened at, and that screen was flat
 # against eager decode, so a storage-specific floor would only restate 128.
@@ -1362,6 +1373,11 @@ GGUF_Q8_T16_PREFILL_TWO_WAVE_MAX_TOKENS = 65536
 # independently admitted Q4_K_M/T16 matrix schedules and must not inherit their
 # rowbatch or output-column selectors.
 GGUF_RAW_K_PREFILL_ROWBATCH_SUPPORTED = False
+# Exact reuse of each decoded weight across eight rows. Keep the general
+# W7900 policy off; this is the raw attention output projection only.
+GGUF_RAW_K_EXACT_PREFILL_VARIANTS = {
+    ("linear", "gguf_q5_k", "prefill_bf16_bf16_out", 4096, 2048): "rowbatch8_bf16_bf16_out",
+}
 # Qwen4Exp independently qualifies the exact F32-input raw-Q8 rowbatch family;
 # this does not admit the W7900 Q5/Q6 policies above.
 GGUF_RAW_Q8_F32_PREFILL_ROWBATCH_SUPPORTED = True
@@ -1440,6 +1456,7 @@ __all__ = [
     "GGUF_AOTRITON_PREFILL",
     "GGUF_C2_PACKED_PREFILL_MAX_ROWS",
     "GGUF_COMPACT_WMMA_NO_READ_MAX_SELECTED_ROWS",
+    "GGUF_BF16_C1_GRAPH_MIN_REPLAY_STEPS_BY_POLICY",
     "GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS",
     "GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS_BY_KV_STORAGE",
     "GGUF_DECODE_GRAPH_SUBMISSION_POLICIES",
@@ -1513,6 +1530,7 @@ __all__ = [
     "GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL",
     "GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL_POLICIES",
     "GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL_SHAPES",
+    "GGUF_PACK8_EXACT_PREFILL_MIN_ROWS_BY_SHAPE",
     "GGUF_Q4_PACK8_WMMA_BULK_PREFILL",
     "GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES",
     "GGUF_Q4_T16_DENSE_LOWM_MAX_ROWS",
@@ -1630,6 +1648,7 @@ __all__ = [
     "GGUF_Q8_T16_PREFILL_TWO_WAVE",
     "GGUF_Q8_T16_PREFILL_TWO_WAVE_MAX_TOKENS",
     "GGUF_Q8_T16_SINGLE_ROWTILE_VARIANTS_BY_SHAPE",
+    "GGUF_RAW_K_EXACT_PREFILL_VARIANTS",
     "GGUF_RAW_K_PREFILL_COLTILE2_SHAPES",
     "GGUF_RAW_K_PREFILL_COLTILE_SUPPORTED",
     "GGUF_RAW_K_PREFILL_ROWBATCH",
