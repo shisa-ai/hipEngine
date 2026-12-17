@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Greedy replay | Feed fused residual normalization directly to device head | Production 47/575: 24.759/24.962 → 24.652/24.994 ms/token | pass | kept | Three alternating pairs vs 0512bdecd, identical IDs. First text +0.52/+0.07%. Two fewer downloads per replay. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Fused residual | Reuse prior stack rows for the weighted sum | Production 47/575: 24.810/25.131 → 24.748/24.976 ms/token | pass | kept | Three alternating pairs vs 006feced6, identical IDs. Fused time 0.479 → 0.414 ms despite scratch use at four and five rows. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Residual update | Normalize the stack read before writing it to memory | Production 47/575: 24.979/25.281 → 24.863/25.143 ms/token | pass | kept | Three alternating pairs vs 452c1ec3f, identical IDs. First text +0.32/−0.23%. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | NVFP4 down | Pair outputs and unroll six blocks instead of three | Production 47/575: 25.147/25.385 → 24.994/25.220 ms/token | pass | kept | Three alternating pairs vs f34d68745, identical IDs. First text −0.83/+0.15%. |

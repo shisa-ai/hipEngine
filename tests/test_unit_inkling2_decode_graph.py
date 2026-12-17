@@ -216,6 +216,36 @@ def test_ordinary_decode_drops_a_tapped_graph_even_for_the_same_session():
     model._discard_capture.assert_called_once()
 
 
+def test_greedy_replay_uses_resident_stack_without_host_downloads():
+    import numpy as np
+
+    model = _model()
+    model.config.update(rms_norm_eps=float(np.float32(1e-6)), final_logit_softcapping=20.)
+    model.decode_graph = model.resident_decode = True
+    model.resident_block = model._resident_block
+    model._graph_disabled = False
+    model.projection = Mock(scratch_generation=0)
+    model.projection.greedy_head_device.return_value = 17
+    model.weights = Mock()
+    model.weights.names = {'norm.weight': SimpleNamespace(name='norm')}
+    model.projection.resident_vector.side_effect = [41, 42]
+    session = _session(3)
+    session.attention.positions = {0: 3}
+    session._embed_step = lambda token, state: np.ones(4, np.float32)
+    session._residual_capacity = 2
+    session._output_hidden = Mock(side_effect=AssertionError('unexpected host read'))
+    state = _replay_state(Mock())
+    state['offsets']['normalized'] = 512
+    state.update(next_position=3, scratch_generation=0)
+    model._graphs[id(session)] = state
+    assert model.decode_greedy(session, 9) == 17
+    model.projection.download.assert_not_called()
+    model.projection.optional_residual_kernel.return_value.assert_called_once_with(
+        0x1000, None, None, 0x1100, 0x1110, 41, 0, 1, 1, 1, 4, 1e-6, norm_out=0x1200, norm_weights=[42])
+    model.projection.greedy_head_device.assert_called_once_with(0x1200, 4, 20.)
+    assert session.position == state['next_position'] == session.attention.positions[0] == 4
+
+
 def test_replay_launches_through_the_submission_transport_and_counts_itself():
     import numpy as np
 

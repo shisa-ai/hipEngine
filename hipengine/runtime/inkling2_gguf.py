@@ -279,7 +279,7 @@ class Inkling2GGUFText(Inkling2TextReference):
             _, state = self._graphs.popitem()
             self._discard_capture(state, state['session'])
 
-    def _graph_step(self, session, h, *, boundaries=(), captured=None, resident_taps=None):
+    def _graph_step(self, session, h, *, boundaries=(), captured=None, resident_taps=None, greedy=False):
         # Graphs retain their session's KV pointers and counter. A neighbor's prefill
         # can replace shared projection scratch, invalidating previously captured addresses.
         attention = getattr(session, 'attention', None)
@@ -293,7 +293,7 @@ class Inkling2GGUFText(Inkling2TextReference):
                 if resident_taps is not None:
                     resident_taps.append(state['base'] + state['offsets']['taps'])
                     captured = None
-                result = self._replay_graph(session, h, state, captured=captured)
+                result = self._replay_graph(session, h, state, captured=captured, greedy=greedy)
                 state['next_position'] += 1
                 return result
             self.release_session(session)
@@ -457,7 +457,7 @@ class Inkling2GGUFText(Inkling2TextReference):
         state["graph_object"] = graph
         return state["submission"]
 
-    def _replay_graph(self, session, h, state, *, captured=None):
+    def _replay_graph(self, session, h, state, *, captured=None, greedy=False):
         import ctypes as _ctypes
 
         rt = state["runtime"]
@@ -473,6 +473,22 @@ class Inkling2GGUFText(Inkling2TextReference):
             return state["base"] + state["offsets"][name]
 
         hidden = h.shape[1]
+        if (greedy and state['count'] < min(8, session._residual_capacity)
+                and np.float32(self.config['rms_norm_eps']) == np.float32(1e-6)):
+            update = self.projection.optional_residual_kernel('update_norm')
+            if update is not None:
+                # The last partial row uses epsilon 1e-6 in the host output read.
+                # Borrow the graph's spare stack row and dead normalization buffer.
+                if not hasattr(self, '_output_vectors'):
+                    w = self.weights
+                    self._output_vectors = (
+                        self.projection.resident_vector('attn_res.output_query', w.dense('attn_res.output_query')),
+                        self.projection.resident_vector(w.names['norm.weight'].name, w.dense('norm.weight')))
+                query, norm = self._output_vectors
+                count = state['count']
+                update(at('h'), None, None, at('stack'), at('stack') + count * h.nbytes, query,
+                       0, 1, count, 1, hidden, 1e-6, norm_out=at('normalized'), norm_weights=[norm])
+                return self.projection.greedy_head_device(at('normalized'), hidden, self.config['final_logit_softcapping'])
         if captured is not None:
             visits = [i for i in state['boundaries'] if i < len(self.plan.visits)]
             if visits:
@@ -831,7 +847,18 @@ class Inkling2GGUFText(Inkling2TextReference):
         if (not getattr(self, 'resident_decode', False) or not self.resident_block
                 or self.projection.optional_residual_kernel('greedy') is None or session._undo is not None):
             return session.step(token)
-        hidden = self._decode_hidden(session, token)
+        if getattr(self, 'decode_graph', False):
+            h = np.ascontiguousarray(session._embed_step(token, None)[None, :], dtype=np.float32)
+            result = self._graph_step(session, h, greedy=True)
+            if result is None:
+                result = self._resident_body(session, h, limit=None, recording=None)
+            session.position += 1
+            if not isinstance(result, tuple):
+                return result if isinstance(result, int) else self.cap_logits(result)
+            rows, blocks = result
+            hidden = session._output_hidden(rows[0], [block[0] for block in blocks])
+        else:
+            hidden = self._decode_hidden(session, token)
         result = self.projection.greedy_head(hidden, self.config['final_logit_softcapping'])
         return result if isinstance(result, int) else self.cap_logits(result)
 
