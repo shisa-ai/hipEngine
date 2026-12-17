@@ -4,7 +4,7 @@ owns: Inkling 2 Mini Strix Halo paired search results, execution costs and repli
 ---
 # Inkling 2 Mini: paired search on Strix Halo
 
-**The fidelity-checked search (B) delivered 8.96% lower decode time than
+**In the Astra pair, the fidelity-checked search (B) delivered 8.96% lower decode time than
 control (A) at 47 tokens and finished 30.85 active minutes earlier.** Both
 passed independent verification. Keep B's implementation locally. A spent substantially more time running model-quality checks, and each
 method had just one worker. This comparison cannot isolate the effect of
@@ -115,6 +115,57 @@ the separate 32K guard uses three repetitions. Held-out runs substitute the
 recorded seed before tokenization. HTTP used `http_pair.py` and the server
 commands in the artifact. Peak memory was not sampled. Raw sessions stay private.
 
-The DeepSeek 1214 replication uses fresh sessions, reversed order and provider
-timing. The lead adopted [DUODISCOVER](OPTIMIZATION.md) as the default search
-method on 2026-12-17. That decision does not establish a model-tier effect.
+## DeepSeek 1214 replication, 2026-12-17
+
+**Neither finalist qualified.** At 575 tokens median first text went from
+717.3 ms to 732.9 ms for control (+2.18%) and 742.4 ms for B (+3.50%). Both
+exceeded the 2% limit. The median of paired changes was smaller for A
+(+1.87%). We use the ratio of medians for the guard and report both rather
+than switch estimators. Keep Astra `b05854022` and test individual ports.
+
+Same gfx1151, GGUF, production commands and six orders as above. Fresh
+isolated persistent Jouzu sessions used `office-pool/local/deepseek-v4.1-flash`
+(1214 per lead, undated API alias), `xhigh`, opening ABBA. Private record:
+`~/duo-ds1214/`, `replay.py`, `report.py`, `replay/{N,A,B}`. Base `30a29642`,
+A `dd6a0aa6`, B `462af742`. Native medians in ms/token, paired time savings
+for B relative to A, and four measured HTTP pairs per depth per finalist
+(hipEngine / llama.cpp, tokens/s). These are diagnostic, not promotion results.
+
+| Prompt | Base | A | B | B saving %, median (range) | HTTP A | HTTP B |
+|---:|---:|---:|---:|---:|---:|---:|
+| 47 | 31.783 | 24.890 | 24.552 | 1.39 (1.10 to 1.48) | 40.13 / 39.09 | 40.72 / 39.13 |
+| 575 | 32.853 | 26.003 | 25.976 | 0.08 (−0.30 to 0.25) | 39.18 / 38.10 | 39.26 / 38.15 |
+| 2057 | 35.480 | 27.084 | 28.315 | −4.53 (−4.92 to −4.29) | 37.07 / 33.54 | 35.46 / 33.54 |
+| 8192 | 36.301 | 27.904 | 29.199 | −4.53 (−4.97 to −3.61) | 35.78 / 30.89 | 34.21 / 30.88 |
+| 16384 | 37.634 | 29.248 | 30.522 | −4.42 (−4.50 to −3.85) | 34.19 / 26.39 | 32.72 / 26.39 |
+| 32768 | 40.412 | 31.943 | 33.278 | −4.18 (−4.53 to −3.85) | 31.24 / 20.43 | 30.02 / 20.43 |
+
+Both beat llama.cpp on decode in every HTTP pair. Native output hashes matched
+across all three builds, including both held-out seeds at 1023, 15360 and
+31744 tokens. All held-out medians passed. Both model gates passed (4030 gold
+tokens, ΔNLL about −0.000097, retrieval 16/16). Focused tests passed/skipped:
+A 162/33, B 185/18. B's advantage fell short of 2% at both short depths and
+was 7.57 and 11.18 percentage points below Astra's respectively. This is not
+a model-tier estimate.
+
+| Search evidence | A | B |
+|---|---:|---:|
+| Best observed 47 ms/token by 1 h, provisional | 25.528 | 24.542 |
+| By 2 h, provisional | 24.805 | 24.542 |
+| Final active minutes, carried forward at 4 h | 213.45 | 128.23 |
+| Quality minutes | 60.25 | 30.19 |
+| Provider minutes to first response / full stream, summed | 13.14 / 72.95 | 7.08 / 42.06 |
+| Session tokens including cache reads | 178,907,204 | 97,458,577 |
+| Output tokens | 894,462 | 466,348 |
+| Result JSON files, including repeats and controls | 110 | 31 |
+
+Checkpoint minima use file completion within active windows, not verified
+snapshots. Neither delivered a confirmed eligible gain. B finished 85.22
+minutes sooner (39.92%). A changed its nomination and ran a second gate under
+the same rule, and saw three HTTP 503 responses. Provider times overlap work.
+Build and screening costs, unique correct candidates per hour, failed variants
+and monetary cost are unknown. B used direct production evaluations but left
+no auditable matched ranking series or seeded reject sample. Proxy cost,
+reversals, missed winners and payback are unknown. Keep the adopted
+[search method](OPTIMIZATION.md), but do not attribute the time saving to
+proxy validation.
