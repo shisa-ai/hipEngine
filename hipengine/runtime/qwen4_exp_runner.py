@@ -233,6 +233,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q6_GROUPED_K512_COL8_COALESCED_VARIANT,
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
     Q6_VOCAB_FIXED_DECODE_VARIANT,
+    Q6_VOCAB_VERIFY_VARIANT,
     qwen4_exp_gr_down_pack8_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
 )
@@ -264,11 +265,14 @@ from hipengine.runtime.moe_graph import MoeGraphCache
 def qwen4_exp_lm_head_variant(
     weight: GGUFDeviceWeight, rows: int, in_features: int, out_features: int,
 ) -> str | None:
-    """Use the registered eight-column leaf at the single-row vocabulary shape."""
-    if (rows, in_features, out_features) != (1, 2048, 248320):
+    """Choose the registered single-row or verifier vocabulary projection."""
+    if not 1 <= rows <= 4 or (in_features, out_features) != (2048, 248320):
         return None
     if weight.spec.layout != LAYOUT_RAW_GGUF:
         return None
+    if rows > 1:
+        key = KernelKey(weight.backend, 'linear', weight.spec.quant_key, Q6_VOCAB_VERIFY_VARIANT)
+        return key.variant if is_registered(key) else None
     for variant in (Q6_VOCAB_FIXED_DECODE_VARIANT, "vocab_pack8_gemv_f32_f32_out"):
         if is_registered(KernelKey(weight.backend, "linear", weight.spec.quant_key, variant)):
             return variant
@@ -11931,17 +11935,21 @@ class Qwen4ExpGGUFResidentModelRunner:
             low_rank=cfg.residual_low_rank,
             runtime=self.runtime,
         )
-        launch_gguf_linear(
-            self.resident.weight("root.lm_head"),
-            head.mixed.ptr,
-            output.logits_rows.ptr,
-            count,
-            cfg.hidden_size,
-            cfg.vocab_size,
-            activation_dtype=GGUF_ACTIVATION_F32,
-            output_dtype=GGUF_OUTPUT_F32,
-            runtime=self.runtime,
-        )
+        weight = self.resident.weight('root.lm_head')
+        variant = qwen4_exp_lm_head_variant(weight, count, cfg.hidden_size, cfg.vocab_size)
+        if variant is not None:
+            resolve(backend=weight.backend, layer='linear', quant=weight.spec.quant_key,
+                    variant=variant)(
+                head.mixed.ptr, weight.allocation('raw').tensor.ptr, output.logits_rows.ptr,
+                count, cfg.hidden_size, cfg.vocab_size, runtime=self.runtime,
+            )
+        else:
+            launch_gguf_linear(
+                weight, head.mixed.ptr, output.logits_rows.ptr, count,
+                cfg.hidden_size, cfg.vocab_size,
+                activation_dtype=GGUF_ACTIVATION_F32,
+                output_dtype=GGUF_OUTPUT_F32, runtime=self.runtime,
+            )
         assert hidden_rows is not None
         if capture_logits:
             logits = np.empty((count, cfg.vocab_size), dtype=np.float32)

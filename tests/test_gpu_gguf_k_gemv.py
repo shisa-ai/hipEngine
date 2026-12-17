@@ -281,19 +281,22 @@ def test_q6_k_vocab_pack8_matches_scalar_f32(in_features, out_features):
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-def test_q6_k_fixed_vocab_matches_pack8_and_cpu():
+@pytest.mark.parametrize('rows', [1, 2, 3, 4])
+def test_q6_k_fixed_vocab_matches_pack8_and_cpu(rows):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
         gguf_q6_k_vocab_pack8_gemv_f32_f32_out,
         gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out,
+        gguf_q6_k_gemv_rowtile_f32_f32_out,
+        gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out,
     )
 
     k, n = 2048, 264
     rng = np.random.default_rng(217)
-    x = rng.normal(size=(1, k)).astype(np.float32)
+    x = rng.normal(size=(rows, k)).astype(np.float32)
     weight = make_q6_k_weight(n, k)
-    host = np.empty((2, n), dtype=np.float32)
+    host = np.empty((2, rows, n), dtype=np.float32)
     rt = get_hip_runtime()
     library = build_gguf_k_gemv(load=True)
     buffers = []
@@ -304,9 +307,13 @@ def test_q6_k_fixed_vocab_matches_pack8_and_cpu():
         dx, dw, dy = buffers
         copy_host_array_to_device(dx, x, runtime=rt)
         copy_host_array_to_device(dw, weight, runtime=rt)
-        for fn, dst in zip((gguf_q6_k_vocab_pack8_gemv_f32_f32_out,
-                            gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out), host, strict=True):
-            fn(dx.ptr, dw.ptr, dy.ptr, 1, k, n, runtime=rt, library=library, stream=stream)
+        kernels = (
+            (gguf_q6_k_vocab_pack8_gemv_f32_f32_out, gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out)
+            if rows == 1 else
+            (gguf_q6_k_gemv_rowtile_f32_f32_out, gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out)
+        )
+        for fn, dst in zip(kernels, host, strict=True):
+            fn(dx.ptr, dw.ptr, dy.ptr, rows, k, n, runtime=rt, library=library, stream=stream)
             rt.stream_synchronize(stream)
             copy_device_to_host(host_array_ptr(dst), dy, runtime=rt)
     finally:
@@ -314,7 +321,10 @@ def test_q6_k_fixed_vocab_matches_pack8_and_cpu():
         for b in reversed(buffers):
             free(b, runtime=rt)
     np.testing.assert_array_equal(host[0].view(np.uint32), host[1].view(np.uint32))
-    np.testing.assert_allclose(host[1:2], gguf_q6_k_gemv(x, weight), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(host[1], gguf_q6_k_gemv(x, weight), rtol=1e-5, atol=1e-4)
+    decoded = dequantize_gguf_data(weight, GGMLQuantizationType.Q6_K)
+    reference = x.astype(np.float64) @ decoded.astype(np.float64).T
+    assert np.linalg.norm(host[1] - reference) <= 1e-5 * np.linalg.norm(reference)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

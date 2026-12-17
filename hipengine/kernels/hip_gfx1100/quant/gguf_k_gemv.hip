@@ -6334,17 +6334,24 @@ __global__ __launch_bounds__(Threads, 2) void gguf_q8_0_pack8_fixed_dpp_decode_k
 
 // The two K128 steps within each Q6_K block share the super-scale.
 // Preserve the parent lane's increasing K order and ordered wave sum.
-__global__ __launch_bounds__(128, 2) void q6_k_vocab_pack8_k2048_pair_dpp_kernel(
-    const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y) {
-  constexpr int K = 2048, Blocks = K / QK_K, Cols = 8;
+template<int Rows, int Cols>
+__global__ __launch_bounds__(128, 2) void q6_k_vocab_k2048_pair_dpp_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y, int n) {
+  constexpr int K = 2048, Blocks = K / QK_K;
+  static_assert(Rows * Cols <= 128);
   constexpr int RowBytes = Blocks * Q6_K_BLOCK_BYTES;
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int c0 = blockIdx.x * Cols;
   const auto* base = w + c0 * RowBytes;
-  float acc[1][Cols] = {};
+  float acc[Rows][Cols] = {};
 #pragma unroll 1
   for (int b = 0; b < Blocks; ++b) {
-    const float x0 = x[b * QK_K + tid], x1 = x[b * QK_K + tid + 128];
+    float x0[Rows], x1[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      x0[r] = x[r * K + b * QK_K + tid];
+      x1[r] = x[r * K + b * QK_K + tid + 128];
+    }
 #pragma unroll
     for (int c = 0; c < Cols; ++c) {
       const auto* block = base + c * RowBytes + b * Q6_K_BLOCK_BYTES;
@@ -6352,22 +6359,30 @@ __global__ __launch_bounds__(128, 2) void q6_k_vocab_pack8_k2048_pair_dpp_kernel
       const auto* scales = reinterpret_cast<const int8_t*>(block + 192);
       const int q0 = q6_k_quant_from_block(block, tid);
       const int q1 = q6_k_quant_from_block(block, tid + 128);
-      acc[0][c] += x0 * (d * static_cast<float>(static_cast<int>(scales[tid >> 4]) * q0));
-      acc[0][c] += x1 * (d * static_cast<float>(static_cast<int>(scales[(tid >> 4) + 8]) * q1));
+      const float w0 = d * static_cast<float>(static_cast<int>(scales[tid >> 4]) * q0);
+      const float w1 = d * static_cast<float>(static_cast<int>(scales[(tid >> 4) + 8]) * q1);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        acc[r][c] += x0[r] * w0;
+        acc[r][c] += x1[r] * w1;
+      }
     }
   }
-  h7c_reduce_wave_accumulators_dpp<1, Cols>(acc);
-  __shared__ float sums[4][Cols];
+  h7c_reduce_wave_accumulators_dpp<Rows, Cols>(acc);
+  __shared__ float sums[4][Rows * Cols];
   if (lane == 0) {
 #pragma unroll
-    for (int c = 0; c < Cols; ++c) sums[wave][c] = acc[0][c];
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) sums[wave][r * Cols + c] = acc[r][c];
+    }
   }
   __syncthreads();
-  if (tid < Cols) {
+  if (tid < Rows * Cols) {
     float total = 0.0f;
 #pragma unroll
     for (int wave_idx = 0; wave_idx < 4; ++wave_idx) total += sums[wave_idx][tid];
-    y[c0 + tid] = total;
+    y[(tid / Cols) * n + c0 + tid % Cols] = total;
   }
 }
 
@@ -6380,8 +6395,26 @@ extern "C" int hipengine_gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out(
       n > INT32_MAX / (8 * Q6_K_BLOCK_BYTES) || threads != 128) {
     return hipErrorInvalidValue;
   }
-  hipLaunchKernelGGL(q6_k_vocab_pack8_k2048_pair_dpp_kernel, dim3(n / 8), dim3(128),
-                     0, stream, x, w, y);
+  hipLaunchKernelGGL((q6_k_vocab_k2048_pair_dpp_kernel<1, 8>), dim3(n / 8), dim3(128),
+                     0, stream, x, w, y, n);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out(
+    const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,
+    int64_t n, int64_t threads, hipStream_t stream) {
+  if (!x || !w || !y || rows < 2 || rows > 4 || k != 2048 || n <= 0 || n % 8 ||
+      n > INT32_MAX / (8 * Q6_K_BLOCK_BYTES) || threads != 128) {
+    return hipErrorInvalidValue;
+  }
+  // Four rows use a smaller column tile to limit live accumulators.
+  if (rows == 4) {
+    q6_k_vocab_k2048_pair_dpp_kernel<4, 4><<<n / 4, 128, 0, stream>>>(x, w, y, n);
+  } else if (rows == 3) {
+    q6_k_vocab_k2048_pair_dpp_kernel<3, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n);
+  } else {
+    q6_k_vocab_k2048_pair_dpp_kernel<2, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n);
+  }
   return hipGetLastError();
 }
 

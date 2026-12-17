@@ -1030,6 +1030,13 @@ def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant(monkeypatch
             key.variant != row["selected_variant"] and registered(key)
         ))
         assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["strict_fallback_variant"]
+    for count in (2, 3, 4):
+        assert qwen4_exp_lm_head_variant(weight, count, 2048, 248320) == 'vocab_verify_pair_dpp_f32_f32_out'
+    for count in (0, 5, 8):
+        assert qwen4_exp_lm_head_variant(weight, count, 2048, 248320) is None
+    assert qwen4_exp_lm_head_variant(weight, 3, 2048, 248319) is None
+    # Refresh aliases after the discrete keys exist, not only before them.
+    register_gfx1151_kernels(replace=True)
     weight.backend = "hip_gfx1151"
     assert qwen4_exp_lm_head_variant(weight, 2, 2048, 248320) is None
     assert qwen4_exp_lm_head_variant(weight, 1, 2560, 248320) is None

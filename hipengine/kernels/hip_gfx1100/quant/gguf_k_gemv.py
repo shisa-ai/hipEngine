@@ -868,6 +868,10 @@ gguf_q6_k_gemv_bf16_bf16_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "
 gguf_q6_k_vocab_pack8_gemv_f32_f32_out = _make_pack8_wrapper(
     "gguf_q6_k", _symbol("gguf_q6_k", "pack8_gemv_f32_f32_out")
 )
+Q6_VOCAB_VERIFY_VARIANT = "vocab_verify_pair_dpp_f32_f32_out"
+gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out = _make_pack8_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", Q6_VOCAB_VERIFY_VARIANT)
+)
 Q6_VOCAB_FIXED_DECODE_VARIANT = "vocab_pack8_k2048_pair_dpp_f32_f32_out"
 gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out = _make_pack8_wrapper(
     "gguf_q6_k", _symbol("gguf_q6_k", Q6_VOCAB_FIXED_DECODE_VARIANT)

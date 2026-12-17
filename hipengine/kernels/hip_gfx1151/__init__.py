@@ -1094,6 +1094,9 @@ _SOURCE_BACKEND = "hip_gfx1100"
 # independent gfx1151 parity gate; the proposal graph remains unadmitted here.
 _GFX1151_ALIAS_EXCLUSIONS = frozenset(
     {
+        # The gfx1100 verifier grid is a discrete launch policy. Keep the
+        # gfx1151 rowtile owner independent of backend registration order.
+        ("linear", "gguf_q6_k", "vocab_verify_pair_dpp_f32_f32_out"),
         # The dense-H5120 narrow Q4T16 col4 rowtile and the dense-H5120
         # down+residual rowtile were admitted on 2026-09-12: independent gfx1151
         # shape crossovers (rows 2-4, bit-exact) and complete-model gates now
