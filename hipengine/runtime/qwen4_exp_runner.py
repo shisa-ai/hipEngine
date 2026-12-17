@@ -235,6 +235,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q6_GROUPED_K512_COL8_DPP_VARIANT,
     Q6_VOCAB_FIXED_DECODE_VARIANT,
     Q6_VOCAB_VERIFY_VARIANT,
+    SHARED_VERIFY_GATE_VARIANT,
     qwen4_exp_gr_down_pack8_decode,
     qwen4_exp_gr_up_mean_pack8_decode,
 )
@@ -7058,6 +7059,21 @@ def routed_f16_enabled(runner: Any, enabled: bool | None = None):
         runner.routed_f16_enabled = prior
 
 
+def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
+    if not 2 <= rows <= 4 or (hidden, ffn) != (2048, 512):
+        return None
+    if _GDN_STATE_ROWS_CAPTURE.get() is None:
+        return None
+    if gate.backend != up.backend or gate.spec.quant_key != up.spec.quant_key:
+        return None
+    if gate.spec.layout != LAYOUT_RAW_GGUF or up.spec.layout != LAYOUT_RAW_GGUF:
+        return None
+    key = KernelKey(gate.backend, 'linear_pair', gate.spec.quant_key, SHARED_VERIFY_GATE_VARIANT)
+    if not is_registered(key):
+        return None
+    return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
 def _verify_map_kernel(backend: str, experts: int, rows: int, compact: int):
     # Top-k selects distinct experts per token, so each expert sees at most
     # `rows` lanes. Both projections support at least 16 rows per tile.
@@ -9077,19 +9093,22 @@ def run_qwen4_exp_moe(
                     stream=stream,
                     runtime=active_runtime,
                 )
-    _launch_qwen4_exp_dense_pair(
-        weights["shared_gate"], weights["shared_up"], mixed_ptr,
-        scratch.shared_gate.ptr, scratch.shared_up.ptr, rows, hidden, ffn, ffn,
-        stream=stream, runtime=active_runtime,
-    )
-    qwen4_exp_silu_mul_f32(
-        scratch.shared_gate.ptr,
-        scratch.shared_up.ptr,
-        scratch.shared_intermediate.ptr,
-        rows * ffn,
-        stream=stream,
-        runtime=active_runtime,
-    )
+    gate, up = weights["shared_gate"], weights["shared_up"]
+    shared_pair = _shared_verify_gate_kernel(gate, up, rows, hidden, ffn)
+    if shared_pair is not None:
+        shared_pair(
+            mixed_ptr, gate.allocation("raw").tensor.ptr, up.allocation("raw").tensor.ptr,
+            scratch.shared_intermediate.ptr, rows, stream=stream, runtime=active_runtime,
+        )
+    else:
+        _launch_qwen4_exp_dense_pair(
+            gate, up, mixed_ptr, scratch.shared_gate.ptr, scratch.shared_up.ptr,
+            rows, hidden, ffn, ffn, stream=stream, runtime=active_runtime,
+        )
+        qwen4_exp_silu_mul_f32(
+            scratch.shared_gate.ptr, scratch.shared_up.ptr, scratch.shared_intermediate.ptr,
+            rows * ffn, stream=stream, runtime=active_runtime,
+        )
     launch_gguf_linear(
         weights["shared_down"], scratch.shared_intermediate.ptr, scratch.shared_down.ptr,
         rows, ffn, hidden,

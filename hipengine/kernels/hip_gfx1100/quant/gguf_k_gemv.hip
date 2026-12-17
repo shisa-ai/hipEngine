@@ -2539,6 +2539,47 @@ __global__ void gguf_k_pack8_rows_out_kernel(
   }
 }
 
+// The narrow shared expert uses the same K traversal and wave sum order as
+// pack8 above. Pair two gate columns with their up columns before SiLU.
+template <int ROWS>
+__global__ __launch_bounds__(128, 2) void q8_shared_verify_gate_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ gate,
+    const uint8_t* __restrict__ up, float* __restrict__ output) {
+  constexpr int K = 2048, N = 512;
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x, col = blockIdx.x * 2;
+  float acc[ROWS][4] = {};
+  for (int k = tid; k < K; k += 128) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const auto* w = (j < 2 ? gate : up) + (col + j % 2) * row_bytes;
+      const float v = q8_0_weight(w, k);
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) acc[r][j] += x[r * K + k] * v;
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<ROWS, 4>(acc);
+  __shared__ float sums[4][ROWS][4];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) sums[tid / 32][r][j] = acc[r][j];
+    }
+  }
+  __syncthreads();
+  if (tid < 2 * ROWS) {
+    const int r = tid / 2, c = tid % 2;
+    float a = 0.0f, b = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      a += sums[i][r][c];
+      b += sums[i][r][2 + c];
+    }
+    output[r * N + col + c] = a / (1.0f + expf(-a)) * b;
+  }
+}
+
 // ---- Qwen4Exp decode-shaped hyper-connection read ------------------------
 //
 // At one row the read chain is six launches: grouped norm, the pack8 down
@@ -7638,6 +7679,19 @@ extern "C" int hipengine_qwen4_exp_gr_down_pack8_decode(
       static_cast<float*>(inject_out), static_cast<int>(width),
       static_cast<int>(low_rank), silu_scale);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_qwen4_exp_shared_verify_gate(
+    const float* x, const uint8_t* gate, const uint8_t* up, float* output,
+    int64_t rows, hipStream_t stream) {
+  if (!x || !gate || !up || !output) return hipErrorInvalidValue;
+  switch (rows) {
+    case 2: q8_shared_verify_gate_kernel<2><<<256, 128, 0, stream>>>(x, gate, up, output); break;
+    case 3: q8_shared_verify_gate_kernel<3><<<256, 128, 0, stream>>>(x, gate, up, output); break;
+    case 4: q8_shared_verify_gate_kernel<4><<<256, 128, 0, stream>>>(x, gate, up, output); break;
+    default: return hipErrorInvalidValue;
+  }
+  return hipGetLastError();
 }
 
 extern "C" int hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode(

@@ -18,6 +18,8 @@ from .quant import (
 
 def register_qwen4_exp_kernels(*, replace: bool = False) -> None:
     for layer, quant, variant, launch in (
+        ('linear_pair', 'gguf_q8_0', k.SHARED_VERIFY_GATE_VARIANT,
+         k.qwen4_exp_shared_verify_gate),
         ('gr_decode', 'gguf_q8_0', k.GR_DOWN_K256_COL2_DPP_VARIANT,
          k.qwen4_exp_gr_down_k256_col2_dpp_decode),
         ('gr_decode', 'gguf_q8_0', k.GR_UP_K256_DPP_VARIANT,

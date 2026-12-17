@@ -1875,6 +1875,24 @@ def qwen4_exp_gr_down_pack8_decode(
     ))
 
 
+SHARED_VERIFY_GATE_VARIANT = "shared_verify_gate_k2048_n512_f32"
+
+
+def qwen4_exp_shared_verify_gate(
+    x_ptr: int, gate_ptr: int, up_ptr: int, output_ptr: int, rows: int,
+    *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Apply SiLU(gate) * up for two raw Q8_0 [512, 2048] matrices."""
+    if not 2 <= rows <= 4:
+        raise ValueError("shared verifier gate requires 2..4 rows")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_qwen4_exp_shared_verify_gate",
+                    [_VOID] * 4 + [_I64, _VOID])
+    _check_launch(runtime, fn(x_ptr, gate_ptr, up_ptr, output_ptr, rows, stream))
+
+
 GR_DOWN_K256_COL2_DPP_VARIANT = "gr_down_k256_col2_dpp_decode"
 GR_UP_K256_DPP_VARIANT = "gr_up_mean_k256_dpp_decode"
 

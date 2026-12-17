@@ -46,6 +46,37 @@ def test_runner_no_longer_reads_the_retired_grouped_moe_prefill_switch() -> None
     assert "GROUPED_MOE_PREFILL" not in source
 
 
+def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
+    from types import SimpleNamespace
+
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels()
+    runner = qwen4_exp_runner
+
+    def weight(quant='gguf_q8_0', layout=runner.LAYOUT_RAW_GGUF, backend='hip_gfx1100'):
+        return SimpleNamespace(backend=backend, spec=SimpleNamespace(quant_key=quant, layout=layout))
+
+    select = runner._shared_verify_gate_kernel
+    gate = weight()
+    assert select(gate, gate, 3, 2048, 512) is None
+    scope = runner._GDN_STATE_ROWS_CAPTURE
+    token = scope.set({})
+    try:
+        for rows in (2, 3, 4):
+            assert callable(select(gate, gate, rows, 2048, 512))
+        for rows in (1, 5, 16):
+            assert select(gate, gate, rows, 2048, 512) is None
+        for up in (weight('gguf_q5_k'), weight(layout='packed'), weight(backend='other')):
+            assert select(gate, up, 3, 2048, 512) is None
+        assert select(gate, gate, 3, 2560, 512) is None
+        assert select(gate, gate, 3, 2048, 640) is None
+        other = weight('gguf_q5_k')
+        assert select(other, other, 3, 2048, 512) is None
+    finally:
+        scope.reset(token)
+
+
 def test_compact_map_requires_one_wave_and_one_tile_per_expert():
     select = qwen4_exp_runner._verify_map_kernel
     args = ('hip_gfx1100', 256)
