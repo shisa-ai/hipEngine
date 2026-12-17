@@ -19,6 +19,8 @@ from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import (
     qwen4_exp_gr_write_bf16_bf16,
     qwen4_exp_gr_write_bf16_f32,
     qwen4_exp_gr_write_norm_inject,
+    qwen4_exp_gr_write_norm_decode,
+    qwen4_exp_grouped_rmsnorm_bf16_f32,
     qwen4_exp_grouped_rmsnorm_bf16_f16_scale_inject,
 )
 
@@ -37,6 +39,41 @@ pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime unavai
 def _bf16(values):
     bits = np.ascontiguousarray(values, np.float32).view(np.uint32)
     return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+@pytest.mark.parametrize("scale", [0.01, 1.0, 15.0])
+@pytest.mark.parametrize('rows', [1, 2, 3, 4])
+@pytest.mark.parametrize('block_bf16', [False, True])
+def test_decode_write_norm_matches_rounded_residual_and_fp64(scale, rows, block_bf16):
+    rt = get_hip_runtime()
+    rng = np.random.default_rng(17122026)
+    residual = _bf16(rng.normal(0, scale, (rows, 4, 2048)))
+    branch = rng.normal(0, scale, (rows, 2048)).astype('f')
+    inputs = [residual, _bf16(branch) if block_bf16 else branch,
+              rng.normal(0, scale, (rows, 4)).astype('f'), rng.normal(1, .2, (4, 2048)).astype('f')]
+    normalized = np.empty(residual.shape, dtype=np.float32)
+    outputs = [np.empty_like(residual), normalized, np.empty_like(residual), np.empty_like(normalized)]
+    buffers = [malloc(x.nbytes, runtime=rt) for x in inputs + outputs]
+    try:
+        for buf, x in zip(buffers, inputs):
+            copy_host_to_device(buf, host_array_ptr(x), runtime=rt)
+        src, block, logits, weight, old_res, old_norm, new_res, new_norm = [b.ptr for b in buffers]
+        write = qwen4_exp_gr_write_bf16_bf16 if block_bf16 else qwen4_exp_gr_write_bf16_f32
+        write(src, block, logits, old_res, rows, 4, 2048)
+        qwen4_exp_grouped_rmsnorm_bf16_f32(old_res, weight, old_norm, rows, 4, 2048)
+        qwen4_exp_gr_write_norm_decode(src, block, logits, new_res, weight, new_norm, 1e-6,
+                                       rows=rows, block_bf16=block_bf16)
+        rt.device_synchronize()
+        for buf, x in zip(buffers[4:], outputs, strict=True):
+            copy_device_to_host(host_array_ptr(x), buf, runtime=rt)
+    finally:
+        for buf in buffers:
+            free(buf, runtime=rt)
+    for parent, fused in zip(outputs[:2], outputs[2:], strict=True):
+        assert parent.tobytes() == fused.tobytes()
+    x = (outputs[2].astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    ref = x * inputs[3] / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-6)
+    assert np.linalg.norm(outputs[3] - ref) <= 1e-5 * np.linalg.norm(ref)
 
 
 @pytest.mark.parametrize("block_bf16", [False, True])

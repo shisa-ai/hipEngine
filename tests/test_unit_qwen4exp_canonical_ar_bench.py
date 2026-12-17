@@ -283,13 +283,15 @@ def test_hipengine_parser_accepts_capture_mode(tmp_path: Path) -> None:
         ["hipengine", "--model-root", str(tmp_path), "--output", str(tmp_path / "o.json")]
     )
     assert default.capture_mode == "full"
+    assert default.backend == "hip_gfx1151"
     compact = parser.parse_args(
         [
             "hipengine", "--model-root", str(tmp_path), "--output", str(tmp_path / "o.json"),
-            "--capture-mode", "compact",
+            "--capture-mode", "compact", "--backend", "hip_gfx1100",
         ]
     )
     assert compact.capture_mode == "compact"
+    assert compact.backend == "hip_gfx1100"
 
 
 def test_llamacpp_startup_default_covers_large_model_load(tmp_path: Path) -> None:

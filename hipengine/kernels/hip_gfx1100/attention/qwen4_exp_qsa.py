@@ -9,7 +9,7 @@ from hipengine.core.build import BuildArtifact, ProfileName, build_hip, plan_hip
 from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HIP_SUCCESS, HipRuntime, get_hip_runtime
-from hipengine.core.memory import malloc, free
+from hipengine.core.memory import DeviceBuffer, malloc, free
 from hipengine.kernels.registry import KernelKey, register
 from hipengine.kvcache import KVLiveSpans
 
@@ -19,6 +19,7 @@ QSA_HEAD_QUAD_SINGLE_EXP_VARIANT = "strict_h256_head_quad_single_exp_rows_spans"
 QSA_ORDERED_C1_VARIANT = "strict_h256_ordered_c1_device_count_spans"
 QSA_ORDERED_DENSE_C1_VARIANT = "strict_h256_ordered_dense_c1_live_count_spans"
 QSA_ORDERED_C1_MAX_STRIDE = 4096
+QSA_ORDERED_ROWS_VARIANT = "strict_ordered_three_pass_rows_spans"
 _ARGS_SPLIT = (
     ctypes.c_void_p,
     ctypes.c_void_p,
@@ -943,14 +944,15 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(
     stream: int = 0,
     library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
+    workspace: tuple[DeviceBuffer, DeviceBuffer] | None = None,
 ) -> None:
     """Exact ordered three-pass sparse QSA attention for multi-row (chunked) prefill.
 
     Preserves the exact ordered arithmetic of the retained decode reuse
     (``strict_ordered_three_pass_spans``): no partial-softmax reassociation.
-    Invalid/padded selections are skipped deterministically. Score and
-    coefficient scratch buffers are allocated internally and released after a
-    device synchronization.
+    Invalid/padded selections are skipped deterministically. Caller-owned
+    score and coefficient buffers stay live through stream completion. Without
+    them the wrapper allocates, synchronizes and frees its own scratch.
     """
     if spans.spans_mode != "uniform" or spans.storage_dtype != DType.BF16:
         raise ValueError("sparse QSA attention requires uniform BF16 KVLiveSpans")
@@ -967,9 +969,14 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(
     library = library or build_qwen4_exp_qsa(load=True)
     runtime = runtime or get_hip_runtime()
 
-    plane = rows * query_heads * selected_stride
-    scores = malloc(plane * DType.FP32.itemsize, runtime=runtime)
-    coefficients = malloc(2 * plane * DType.FP32.itemsize, runtime=runtime)
+    plane_bytes = rows * query_heads * selected_stride * DType.FP32.itemsize
+    if workspace is not None:
+        scores, coefficients = workspace
+        if scores.nbytes < plane_bytes or coefficients.nbytes < 2 * plane_bytes:
+            raise ValueError('ordered row QSA workspace is undersized')
+    else:
+        scores = malloc(plane_bytes, runtime=runtime)
+        coefficients = malloc(2 * plane_bytes, runtime=runtime)
     try:
         fn = signed_kernel_fn(
             library,
@@ -987,10 +994,12 @@ def qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32(
                 stream,
             ),
         )
-        runtime.device_synchronize()
+        if workspace is None:
+            runtime.device_synchronize()
     finally:
-        free(scores, runtime=runtime)
-        free(coefficients, runtime=runtime)
+        if workspace is None:
+            free(scores, runtime=runtime)
+            free(coefficients, runtime=runtime)
 
 
 def qwen4_exp_qsa_scatter_index_keys_f32(
@@ -1463,7 +1472,7 @@ def register_qwen4_exp_qsa_kernels(*, replace: bool = True) -> None:
             "hip_gfx1100",
             "qsa_sparse_attention",
             "bf16_kv",
-            "strict_ordered_three_pass_rows_spans",
+            QSA_ORDERED_ROWS_VARIANT,
         ): qwen4_exp_qsa_sparse_attention_paged_bf16_ordered_rows_f32,
         KernelKey(
             "hip_gfx1100",

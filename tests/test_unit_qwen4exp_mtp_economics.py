@@ -8,6 +8,13 @@ from scripts import qwen4exp_http_mtp_economics as http
 from scripts import qwen4exp_mtp_inprocess_bench as bench
 
 
+def test_benchmark_backend_selection():
+    parser = bench.build_parser()
+    args = ['--output', 'result.json']
+    assert parser.parse_args(args).backend == 'hip_gfx1151'
+    assert parser.parse_args([*args, '--backend', 'hip_gfx1100']).backend == 'hip_gfx1100'
+
+
 class FakeRunner:
     def __init__(self):
         self.calls = []

@@ -62,6 +62,56 @@ def test_vec8_matches_the_scalar_kernel(tokens, top_k, features):
             free(buf, runtime=runtime)
 
 
+@pytest.mark.parametrize('tokens,features', [(1, 127), (2, 128), (3, 129), (4, 2048)])
+def test_gated_lane_sum_matches_two_bf16_rounding_boundaries(tokens, features):
+    from hipengine.kernels.hip_gfx1100.fused.paro_combine import (
+        shared_gate_combine_f32_shared_out_bf16, weighted_lanes_gated_bf16,
+    )
+
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(71 + tokens)
+    rows = tokens * 8
+    values = rng.normal(size=(rows, features)).astype('f4')
+    bits = (values.view('u4') >> 16).astype('u2')
+    lanes = rng.permutation(rows).astype('i8')
+    weights = rng.uniform(0, 0.25, rows).astype('f4')
+    shared = rng.normal(size=(tokens, features)).astype('f4')
+    logits = np.linspace(-5, 4, tokens, dtype='f4')
+    buffers = []
+
+    def upload(a):
+        buf = malloc(a.nbytes, runtime=runtime)
+        buffers.append(buf)
+        copy_host_to_device(buf, host_array_ptr(a), runtime=runtime)
+        return buf.ptr
+
+    try:
+        args = tuple(map(upload, (bits, weights, lanes)))
+        extra = tuple(map(upload, (shared, logits)))
+        routed = upload(np.zeros(shared.shape, 'u2'))
+        ref, got = (np.zeros(shared.shape, 'u2') for _ in range(2))
+        inverse = upload(lanes)
+        out = upload(ref)
+        weighted_lanes_sum_out_bf16_f32w(
+            *args, inverse, routed, tokens, 8, features, runtime=runtime)
+        shared_gate_combine_f32_shared_out_bf16(
+            routed, *extra, out, tokens, features, runtime=runtime)
+        copy_device_to_host(host_array_ptr(ref), buffers[-1], runtime=runtime)
+        fused = upload(got)
+        weighted_lanes_gated_bf16(*args, *extra, fused, tokens, features, runtime=runtime)
+        copy_device_to_host(host_array_ptr(got), buffers[-1], runtime=runtime)
+    finally:
+        for buf in buffers:
+            free(buf, runtime=runtime)
+    np.testing.assert_array_equal(got, ref)
+    order = np.argsort(lanes).reshape(tokens, 8)
+    x = (bits.astype('u4') << 16).view('f4').astype('f8')
+    expected = (x[order] * weights[order, None]).sum(axis=1)
+    expected += shared.astype('f8') / (1 + np.exp(-logits.astype('f8')[:, None]))
+    np.testing.assert_allclose((got.astype('u4') << 16).view('f4'), expected,
+                               atol=0.015, rtol=0.008)
+
+
 @pytest.mark.parametrize("tokens,features", [(1, 2560), (5, 72)])
 def test_f32_shared_combine_matches_cast_then_combine(tokens, features):
     from hipengine.kernels.hip_gfx1100.convert.cast import f32_to_bf16

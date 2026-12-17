@@ -387,6 +387,7 @@ def test_the_provider_publishes_the_decision_on_the_draft_it_builds(monkeypatch)
 
     target = SimpleNamespace(
         backend="hip_gfx1151",
+        mtp_eh_prefill=True,
         runner=SimpleNamespace(qsa_ordered_decode_v2=True, runtime=object(),
                                config=object(), max_sequence_length=16))
     built = []
@@ -416,6 +417,7 @@ def test_the_provider_publishes_the_decision_on_the_draft_it_builds(monkeypatch)
 
     assert len(built) == 1
     assert built[0].qsa_ordered_decode_v2 is True
+    assert built[0].mtp_eh_prefill is True
     assert provider.draft is built[0]
 
 
@@ -455,6 +457,7 @@ def test_the_provider_publishes_the_parent_for_an_unpublished_target(monkeypatch
             candidate_budget=1))
 
     assert built[0].qsa_ordered_decode_v2 is False
+    assert built[0].mtp_eh_prefill is False
 
 
 def test_the_serving_pool_publishes_the_decision_on_each_staged_draft(monkeypatch):
@@ -468,7 +471,7 @@ def test_the_serving_pool_publishes_the_decision_on_each_staged_draft(monkeypatc
                                iter_generate=lambda **kwargs: None)
     owner = object.__new__(serving_module.Qwen4ExpServingMTP)
     owner.generator = SimpleNamespace(
-        _speculative_provider=provider,
+        _speculative_provider=provider, mtp_eh_prefill=True,
         runner=SimpleNamespace(qsa_ordered_decode_v2=True, config=object(),
                                max_sequence_length=8, runtime=object()),
         backend="hip_gfx1151")
@@ -487,6 +490,7 @@ def test_the_serving_pool_publishes_the_decision_on_each_staged_draft(monkeypatc
 
     assert len(built) == 1
     assert built[0].qsa_ordered_decode_v2 is True
+    assert built[0].mtp_eh_prefill is True
     # The provider's own draft is the first pool entry and keeps its value.
     assert owner._all_drafts[0] is provider.draft
     assert owner._all_drafts[0].qsa_ordered_decode_v2 is False

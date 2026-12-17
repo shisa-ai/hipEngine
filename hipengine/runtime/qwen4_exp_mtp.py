@@ -88,6 +88,8 @@ class Qwen4ExpGGUFMTPDraftRunner:
     # instead of reading a process-wide switch; an unpublished draft keeps the
     # ordered v1 parent.
     qsa_ordered_decode_v2: bool = False
+    # Only cache construction may batch the embedding/hidden projection.
+    mtp_eh_prefill: bool = False
 
     def __init__(
         self,

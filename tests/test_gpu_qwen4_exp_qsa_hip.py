@@ -392,9 +392,20 @@ def test_qwen4_exp_qsa_gpu_topk_rows_match_variable_host_prefixes() -> None:
 
     runtime = get_hip_runtime()
     rng = np.random.default_rng(4351)
-    ratio, budget, stride = 4, 512, 1_024
-    positions = np.asarray([2_051, 2_998, 4_095], dtype=np.int64)
+    ratio, budget, stride = 4, 512, 2_049
+    positions = np.asarray(
+        [2_051, 2_998, 4_095, 4_100, 8_193, 8_198], dtype=np.int64
+    )
     scores = rng.uniform(0.0, 10.0, size=(positions.size, stride)).astype(np.float32)
+    # Exercise both ends of the last radix byte, a tie across tiles, and
+    # adjacent bins on opposite sides of an eight-bin lane boundary.
+    scores[3] = 0.0
+    scores[4] = np.float32(1.0)
+    scores[4, 1::4] = np.nextafter(np.float32(2.0), np.float32(0.0))
+    scores[4, 0] = scores[4, 1]
+    scores[5] = (0x3F800007 + np.arange(stride, dtype=np.uint32) % 5 // 4).view(
+        np.float32
+    )
     output_shape = (positions.size, budget * ratio + ratio - 1)
     expected: list[np.ndarray] = []
     for row, position in enumerate(positions):

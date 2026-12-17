@@ -2694,17 +2694,10 @@ __global__ void gguf_q8_0_group5_pack8_kernel(
 // tree (and so the row-tile kernel's), so every output is the bits the one-row
 // pack8 GEMV and the row-tile kernel produce. For the 2..8-row verifier.
 template <typename scalar_t, typename out_t, int qtype, int ROWS>
-__launch_bounds__(256, 2)
-__global__ void gguf_k_pack8_rows_out_kernel(
-    const scalar_t* __restrict__ x,
-    const uint8_t* __restrict__ qweight,
-    out_t* __restrict__ out,
-    int in_features,
-    int out_features,
-    int out_packed) {
-  const int out_pack = blockIdx.x;
+__device__ __forceinline__ void gguf_k_pack8_rows_block(
+    const scalar_t* __restrict__ x, const uint8_t* __restrict__ qweight,
+    out_t* __restrict__ out, int in_features, int out_features, int out_pack) {
   const int tid = threadIdx.x;
-  if (out_pack >= out_packed) return;
   const int out_col = out_pack << 3;
   const int row_bytes = gguf_k_row_bytes(qtype, in_features);
   const uint8_t* __restrict__ w[8];
@@ -2737,25 +2730,139 @@ __global__ void gguf_k_pack8_rows_out_kernel(
       for (int j = 0; j < 8; ++j) acc[r][j] += xv * wv[j];
     }
   }
+  // Keep the pack8 tree, but exchange all rows at one barrier. Each
+  // output has its own thread summing the wave totals in ascending order.
+  h7c_reduce_wave_accumulators_dpp<ROWS, 8>(acc);
+  __shared__ float sums[8][ROWS * 8];
+  if ((tid & 31) == 0) {
 #pragma unroll
-  for (int r = 0; r < ROWS; ++r) {
-    float a0 = acc[r][0], a1 = acc[r][1], a2 = acc[r][2], a3 = acc[r][3];
-    float a4 = acc[r][4], a5 = acc[r][5], a6 = acc[r][6], a7 = acc[r][7];
-    GGUF_K_PACK8_REDUCE(a0, a1, a2, a3, a4, a5, a6, a7,
-                        r0, r1, r2, r3, r4, r5, r6, r7);
-    if (tid == 0) {
-      const int64_t out_base = static_cast<int64_t>(r) * out_features + out_col;
-      store_output<out_t>(out, out_base + 0, r0);
-      store_output<out_t>(out, out_base + 1, r1);
-      store_output<out_t>(out, out_base + 2, r2);
-      store_output<out_t>(out, out_base + 3, r3);
-      store_output<out_t>(out, out_base + 4, r4);
-      store_output<out_t>(out, out_base + 5, r5);
-      store_output<out_t>(out, out_base + 6, r6);
-      store_output<out_t>(out, out_base + 7, r7);
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) sums[tid >> 5][8 * r + j] = acc[r][j];
     }
-    // xchg is rewritten by the next row's reduction.
+  }
+  __syncthreads();
+  if (tid < ROWS * 8) {
+    float total = 0.0f;
+    for (int w = 0; w < (blockDim.x >> 5); ++w) total += sums[w][tid];
+    const int64_t index = static_cast<int64_t>(tid >> 3) * out_features + out_col + (tid & 7);
+    store_output<out_t>(out, index, total);
+  }
+}
+
+template <typename scalar_t, typename out_t, int qtype, int ROWS>
+__launch_bounds__(256, 2)
+__global__ void gguf_k_pack8_rows_out_kernel(
+    const scalar_t* x, const uint8_t* qweight, out_t* out,
+    int in_features, int out_features, int out_packed) {
+  if (blockIdx.x < out_packed) {
+    gguf_k_pack8_rows_block<scalar_t, out_t, qtype, ROWS>(
+        x, qweight, out, in_features, out_features, blockIdx.x);
+  }
+}
+
+// QKV and gate use the verifier's pack8 tree. One additional block per
+// coefficient and row reproduces dense_gemv_out_kernel's 256-thread tree.
+constexpr int GDN_QKV_PACKS = 8192 / 8;
+constexpr int GDN_INPUT_PACKS = GDN_QKV_PACKS + 4096 / 8;
+
+template <int ROWS>
+__global__ void q8_gdn_verify_inputs_kernel(
+    const float* x, const uint8_t* qkv, const uint8_t* gate,
+    float* qkv_out, float* gate_out, const float* alpha, const float* beta,
+    float* alpha_out, float* beta_out) {
+  const int block = blockIdx.x;
+  if (block < GDN_INPUT_PACKS) {
+    const bool first = block < GDN_QKV_PACKS;
+    gguf_k_pack8_rows_block<float, float, 8, ROWS>(
+        x, first ? qkv : gate, first ? qkv_out : gate_out, 2048,
+        first ? 8192 : 4096, first ? block : block - GDN_QKV_PACKS);
+    return;
+  }
+  const int id = block - GDN_INPUT_PACKS;
+  const int row = id / 64, col = id % 32, tid = threadIdx.x;
+  const float* weight = (id & 32 ? beta : alpha) + col * 2048;
+  float acc[2] = {};
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int k = tid * 8 + half * 1024 + j;
+      acc[half] = fmaf(x[row * 2048 + k], weight[k], acc[half]);
+    }
+  }
+  __shared__ float partial[128];
+  partial[tid] = acc[0] + acc[1];
+  __syncthreads();
+#pragma unroll
+  for (int stride = 64; stride; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
     __syncthreads();
+  }
+  if (tid == 0) (id & 32 ? beta_out : alpha_out)[row * 32 + col] = partial[0];
+}
+
+// The narrow shared expert uses the same K traversal and wave sum order as
+// pack8 above. Pair two gate columns with their up columns before SiLU.
+template <int ROWS>
+__global__ __launch_bounds__(128, 2) void q8_shared_verify_gate_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ gate,
+    const uint8_t* __restrict__ up, float* __restrict__ output,
+    const float* __restrict__ scalar, float* __restrict__ logits) {
+  constexpr int K = 2048, N = 512;
+  if (blockIdx.x >= N / 2) {
+    // Reproduce the 256-thread dense projection's first reduction level
+    // locally, then use its tree order for the remaining 128 partials.
+    const int row = blockIdx.x - N / 2;
+    const int tid = threadIdx.x;
+    float lo = 0.0f, hi = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int k = tid * 8 + j;
+      lo = fmaf(x[row * K + k], scalar[k], lo);
+      hi = fmaf(x[row * K + k + K / 2], scalar[k + K / 2], hi);
+    }
+    __shared__ float partial[128];
+    partial[tid] = lo + hi;
+    __syncthreads();
+    for (int stride = 64; stride; stride >>= 1) {
+      if (tid < stride) partial[tid] += partial[tid + stride];
+      __syncthreads();
+    }
+    if (tid == 0) logits[row] = partial[0];
+    return;
+  }
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x, col = blockIdx.x * 2;
+  float acc[ROWS][4] = {};
+  for (int k = tid; k < K; k += 128) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const auto* w = (j < 2 ? gate : up) + (col + j % 2) * row_bytes;
+      const float v = q8_0_weight(w, k);
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) acc[r][j] += x[r * K + k] * v;
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<ROWS, 4>(acc);
+  __shared__ float sums[4][ROWS][4];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) sums[tid / 32][r][j] = acc[r][j];
+    }
+  }
+  __syncthreads();
+  if (tid < 2 * ROWS) {
+    const int r = tid / 2, c = tid % 2;
+    float a = 0.0f, b = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      a += sums[i][r][c];
+      b += sums[i][r][2 + c];
+    }
+    output[r * N + col + c] = a / (1.0f + expf(-a)) * b;
   }
 }
 
@@ -2925,13 +3032,16 @@ __global__ void qwen4_exp_gr_up_mean_pack8_decode_kernel(
   }
 }
 
-// Singleton rank-256 GR down and inject in one launch. Each physical lane
+// Rank-256 GR down and inject in one launch per row grid. Each physical lane
 // owns two logical lanes so both outputs keep the pack8 parent's FMA order.
 __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode_kernel(
     const float* __restrict__ x, const uint8_t* __restrict__ weight,
     const float* __restrict__ inject_weight, float* __restrict__ low_rank_out,
     float* __restrict__ inject_out) {
   constexpr int K = 8192;
+  x += blockIdx.y * K;
+  low_rank_out += blockIdx.y * 256;
+  inject_out += blockIdx.y * 4;
   constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
   const int tid = threadIdx.x;
   if (blockIdx.x == 128) {
@@ -3003,7 +3113,7 @@ __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode
   }
 }
 
-// One singleton workgroup produces two hidden columns across four branches.
+// One workgroup produces two hidden columns across four branches of one row.
 // Keep the parent's logical waves and their serial publication order; DPP
 // uses the same in-wave 16, 8, 4, 2, 1 addition tree.
 __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_up_mean_k256_dpp_decode_kernel(
@@ -3011,6 +3121,9 @@ __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_up_mean_k256_dpp_decode_k
     const float* __restrict__ normalized, float* __restrict__ output) {
   constexpr int K = 256;
   constexpr int N = 2048;
+  x += blockIdx.y * K;
+  normalized += blockIdx.y * 4 * N;
+  output += blockIdx.y * N;
   constexpr int row_bytes = K / 32 * 34;
   const int col = blockIdx.x * 2;
   float acc[1][8] = {};
@@ -3051,6 +3164,51 @@ __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_up_mean_k256_dpp_decode_k
       }
       output[col + c] = v / 4.0f;
     }
+  }
+}
+
+// Narrow verifier: dequantize each weight once for the whole block of rows.
+// Each (row, column) has its own final writer, preserving both the ordered
+// four-wave sum and the branch order of the one-row kernel above.
+template <int ROWS>
+__global__ __launch_bounds__(128, 2) void gr_up_mean_k256_shared_rows_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    const float* __restrict__ normalized, float* __restrict__ output) {
+  constexpr int K = 256, N = 2048;
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x, col = blockIdx.x * 2;
+  float acc[ROWS][8] = {};
+#pragma unroll
+  for (int k = tid; k < K; k += 128) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float w = q8_0_weight(weight + (j / 2 * N + col + j % 2) * row_bytes, k);
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) acc[r][j] += x[r * K + k] * w;
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<ROWS, 8>(acc);
+  __shared__ float wave[4][ROWS][8];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) wave[tid / 32][r][j] = acc[r][j];
+    }
+  }
+  __syncthreads();
+  if (tid < ROWS * 2) {
+    const int r = tid / 2, c = tid % 2;
+    float sum = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      float total = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) total += wave[i][r][2 * b + c];
+      const float gate = 1.0f / (1.0f + expf(-total));
+      sum += normalized[(r * 4 + b) * N + col + c] * gate;
+    }
+    output[r * N + col + c] = sum / 4.0f;
   }
 }
 
@@ -6326,6 +6484,17 @@ int launch_gguf_k_selected_gemv_out(
   }
   const dim3 block(static_cast<unsigned int>(threads));
   const dim3 grid(static_cast<unsigned int>(out_features), static_cast<unsigned int>(rows));
+  // Each routed down row owns its input, just as in the singleton launch.
+  // The one-wave kernel retains the logical 128-thread accumulation order.
+  if constexpr (qtype == 6 && std::is_same_v<scalar_t, uint16_t> &&
+                std::is_same_v<out_t, uint16_t>) {
+    if (x_rows == rows && rows > 8 && rows <= 64 && num_experts == 256 &&
+        in_features == 512 && out_features == 2048 && threads == 128) {
+      down_k512_block_t32_decode_kernel<6, 1><<<grid, 32, 0, stream>>>(
+          x, selected, qweight, out);
+      return static_cast<int>(hipGetLastError());
+    }
+  }
   gguf_k_selected_prefill_out_kernel<scalar_t, out_t, qtype><<<grid, block, 0, stream>>>(
       x,
       selected,
@@ -6538,17 +6707,24 @@ __global__ __launch_bounds__(Threads, 2) void gguf_q8_0_pack8_fixed_dpp_decode_k
 
 // The two K128 steps within each Q6_K block share the super-scale.
 // Preserve the parent lane's increasing K order and ordered wave sum.
-__global__ __launch_bounds__(128, 2) void q6_k_vocab_pack8_k2048_pair_dpp_kernel(
-    const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y) {
-  constexpr int K = 2048, Blocks = K / QK_K, Cols = 8;
+template<int Rows, int Cols>
+__global__ __launch_bounds__(128, 2) void q6_k_vocab_k2048_pair_dpp_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y, int n) {
+  constexpr int K = 2048, Blocks = K / QK_K;
+  static_assert(Rows * Cols <= 128);
   constexpr int RowBytes = Blocks * Q6_K_BLOCK_BYTES;
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int c0 = blockIdx.x * Cols;
   const auto* base = w + c0 * RowBytes;
-  float acc[1][Cols] = {};
+  float acc[Rows][Cols] = {};
 #pragma unroll 1
   for (int b = 0; b < Blocks; ++b) {
-    const float x0 = x[b * QK_K + tid], x1 = x[b * QK_K + tid + 128];
+    float x0[Rows], x1[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      x0[r] = x[r * K + b * QK_K + tid];
+      x1[r] = x[r * K + b * QK_K + tid + 128];
+    }
 #pragma unroll
     for (int c = 0; c < Cols; ++c) {
       const auto* block = base + c * RowBytes + b * Q6_K_BLOCK_BYTES;
@@ -6556,22 +6732,30 @@ __global__ __launch_bounds__(128, 2) void q6_k_vocab_pack8_k2048_pair_dpp_kernel
       const auto* scales = reinterpret_cast<const int8_t*>(block + 192);
       const int q0 = q6_k_quant_from_block(block, tid);
       const int q1 = q6_k_quant_from_block(block, tid + 128);
-      acc[0][c] += x0 * (d * static_cast<float>(static_cast<int>(scales[tid >> 4]) * q0));
-      acc[0][c] += x1 * (d * static_cast<float>(static_cast<int>(scales[(tid >> 4) + 8]) * q1));
+      const float w0 = d * static_cast<float>(static_cast<int>(scales[tid >> 4]) * q0);
+      const float w1 = d * static_cast<float>(static_cast<int>(scales[(tid >> 4) + 8]) * q1);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        acc[r][c] += x0[r] * w0;
+        acc[r][c] += x1[r] * w1;
+      }
     }
   }
-  h7c_reduce_wave_accumulators_dpp<1, Cols>(acc);
-  __shared__ float sums[4][Cols];
+  h7c_reduce_wave_accumulators_dpp<Rows, Cols>(acc);
+  __shared__ float sums[4][Rows * Cols];
   if (lane == 0) {
 #pragma unroll
-    for (int c = 0; c < Cols; ++c) sums[wave][c] = acc[0][c];
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+      for (int c = 0; c < Cols; ++c) sums[wave][r * Cols + c] = acc[r][c];
+    }
   }
   __syncthreads();
-  if (tid < Cols) {
+  if (tid < Rows * Cols) {
     float total = 0.0f;
 #pragma unroll
     for (int wave_idx = 0; wave_idx < 4; ++wave_idx) total += sums[wave_idx][tid];
-    y[c0 + tid] = total;
+    y[(tid / Cols) * n + c0 + tid % Cols] = total;
   }
 }
 
@@ -6584,8 +6768,26 @@ extern "C" int hipengine_gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out(
       n > INT32_MAX / (8 * Q6_K_BLOCK_BYTES) || threads != 128) {
     return hipErrorInvalidValue;
   }
-  hipLaunchKernelGGL(q6_k_vocab_pack8_k2048_pair_dpp_kernel, dim3(n / 8), dim3(128),
-                     0, stream, x, w, y);
+  hipLaunchKernelGGL((q6_k_vocab_k2048_pair_dpp_kernel<1, 8>), dim3(n / 8), dim3(128),
+                     0, stream, x, w, y, n);
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out(
+    const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,
+    int64_t n, int64_t threads, hipStream_t stream) {
+  if (!x || !w || !y || rows < 2 || rows > 4 || k != 2048 || n <= 0 || n % 8 ||
+      n > INT32_MAX / (8 * Q6_K_BLOCK_BYTES) || threads != 128) {
+    return hipErrorInvalidValue;
+  }
+  // Four rows use a smaller column tile to limit live accumulators.
+  if (rows == 4) {
+    q6_k_vocab_k2048_pair_dpp_kernel<4, 4><<<n / 4, 128, 0, stream>>>(x, w, y, n);
+  } else if (rows == 3) {
+    q6_k_vocab_k2048_pair_dpp_kernel<3, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n);
+  } else {
+    q6_k_vocab_k2048_pair_dpp_kernel<2, 8><<<n / 8, 128, 0, stream>>>(x, w, y, n);
+  }
   return hipGetLastError();
 }
 
@@ -7843,13 +8045,46 @@ extern "C" int hipengine_qwen4_exp_gr_down_pack8_decode(
   return static_cast<int>(hipGetLastError());
 }
 
+extern "C" int hipengine_qwen4_exp_gdn_verify_inputs(
+    const float* x, const uint8_t* qkv, const uint8_t* gate,
+    float* qkv_out, float* gate_out, const float* alpha, const float* beta,
+    float* alpha_out, float* beta_out, int64_t rows, hipStream_t stream) {
+  if (!x || !qkv || !gate || !qkv_out || !gate_out || !alpha || !beta ||
+      !alpha_out || !beta_out) return hipErrorInvalidValue;
+#define GDN_INPUT_CASE(R) \
+  case R: q8_gdn_verify_inputs_kernel<R><<<GDN_INPUT_PACKS + 64 * R, 128, 0, stream>>>( \
+      x, qkv, gate, qkv_out, gate_out, alpha, beta, alpha_out, beta_out); break
+  switch (rows) {
+    GDN_INPUT_CASE(2);
+    GDN_INPUT_CASE(3);
+    GDN_INPUT_CASE(4);
+    default: return hipErrorInvalidValue;
+  }
+#undef GDN_INPUT_CASE
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_qwen4_exp_shared_verify_gate(
+    const float* x, const uint8_t* gate, const uint8_t* up, float* output,
+    const float* scalar, float* logits, int64_t rows, hipStream_t stream) {
+  if (!x || !gate || !up || !output || bool(scalar) != bool(logits)) return hipErrorInvalidValue;
+  const int blocks = 256 + (scalar ? rows : 0);
+  switch (rows) {
+    case 2: q8_shared_verify_gate_kernel<2><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 3: q8_shared_verify_gate_kernel<3><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 4: q8_shared_verify_gate_kernel<4><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    default: return hipErrorInvalidValue;
+  }
+  return hipGetLastError();
+}
+
 extern "C" int hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode(
     const float* normalized, const uint8_t* weight, const float* inject_weight,
     float* low_rank_out, float* inject_out, int64_t rows, int64_t width,
     int64_t low_rank, float scale, hipStream_t stream) {
-  if (!normalized || !weight || !low_rank_out || !inject_out || rows != 1 ||
+  if (!normalized || !weight || !low_rank_out || !inject_out || rows <= 0 || rows > 65535 ||
       width != 8192 || low_rank != 256 || scale != 0.25f) return hipErrorInvalidValue;
-  qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<129, 128, 0, stream>>>(
+  qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<dim3(129, rows), 128, 0, stream>>>(
       normalized, weight, inject_weight, low_rank_out, inject_out);
   return hipGetLastError();
 }
@@ -7858,10 +8093,21 @@ extern "C" int hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode(
     const float* low_rank_in, const uint8_t* weight, const float* normalized,
     float* mixed, int64_t rows, int64_t branches, int64_t hidden,
     int64_t low_rank, hipStream_t stream) {
-  if (!low_rank_in || !weight || !normalized || !mixed || rows != 1 ||
+  if (!low_rank_in || !weight || !normalized || !mixed || rows <= 0 || rows > 65535 ||
       branches != 4 || hidden != 2048 || low_rank != 256) return hipErrorInvalidValue;
-  qwen4_exp_gr_up_mean_k256_dpp_decode_kernel<<<1024, 128, 0, stream>>>(
-      low_rank_in, weight, normalized, mixed);
+  if (rows == 2) {
+    gr_up_mean_k256_shared_rows_kernel<2><<<1024, 128, 0, stream>>>(
+        low_rank_in, weight, normalized, mixed);
+  } else if (rows == 3) {
+    gr_up_mean_k256_shared_rows_kernel<3><<<1024, 128, 0, stream>>>(
+        low_rank_in, weight, normalized, mixed);
+  } else if (rows == 4) {
+    gr_up_mean_k256_shared_rows_kernel<4><<<1024, 128, 0, stream>>>(
+        low_rank_in, weight, normalized, mixed);
+  } else {
+    qwen4_exp_gr_up_mean_k256_dpp_decode_kernel<<<dim3(1024, rows), 128, 0, stream>>>(
+        low_rank_in, weight, normalized, mixed);
+  }
   return hipGetLastError();
 }
 

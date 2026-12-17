@@ -2,6 +2,18 @@
 import pytest
 
 import hipengine.runtime.qwen4_exp_batch_qsa as qsa
+from hipengine.runtime import qwen4_exp_runner as runner
+
+
+@pytest.mark.parametrize('rows,stride,heads,registered,expected', [
+    (1, 2063, 16, True, True), (3, 512, 16, True, True), (8, 4096, 16, True, True),
+    (9, 2063, 16, True, False), (2, 4097, 16, True, False),
+    (5, 2063, 24, True, False), (4, 2063, 16, False, False),
+])
+def test_ordered_narrow_prefill_key(monkeypatch, rows, stride, heads, registered, expected):
+    monkeypatch.setattr(runner, 'is_registered', lambda key: registered)
+    key = runner._ordered_narrow_qsa_key('hip_gfx1100', rows, stride, 256, heads, 2, 256)
+    assert (key is not None) is expected
 
 
 @pytest.mark.parametrize("query_heads,kv_heads", [(24, 2), (8, 2), (2, 1)])

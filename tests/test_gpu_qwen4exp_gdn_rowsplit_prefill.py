@@ -33,6 +33,42 @@ def _hip_available():
 pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime unavailable")
 
 
+@pytest.mark.parametrize('layers,rows,matrix,conv', [
+    (1, 2, 16, 16), (3, 4, 4080, 32), (5, 8, 4096, 4112),
+    (30, 3, 32 * 128 * 128 * 4, 8192 * 4 * 4),
+])
+def test_restore_verified_row_preserves_all_state_bits(layers, rows, matrix, conv):
+    from hipengine.kernels.hip_gfx1100.linear_attn.qwen4_exp_gdn import (
+        qwen4_exp_gdn_restore_row,
+    )
+
+    rt = get_hip_runtime()
+    rng = np.random.default_rng(317)
+    source = [rng.integers(256, size=(layers, rows, n), dtype=np.uint8)
+              for n in (matrix, conv)]
+    dest = [np.empty((layers, n), np.uint8) for n in (matrix, conv)]
+    buffers = []
+    stream = rt.stream_create()
+    try:
+        for host in (*dest, *source):
+            buffers.append(malloc(host.nbytes, runtime=rt))
+        for buf, host in zip(buffers[2:], source, strict=True):
+            copy_host_to_device(buf, host_array_ptr(host), runtime=rt)
+        for row in range(rows):
+            qwen4_exp_gdn_restore_row(
+                *(b.ptr for b in buffers), matrix, conv, rows, row, layers,
+                runtime=rt, stream=stream,
+            )
+            rt.stream_synchronize(stream)
+            for buf, got, expected in zip(buffers[:2], dest, source, strict=True):
+                copy_device_to_host(host_array_ptr(got), buf, runtime=rt)
+                np.testing.assert_array_equal(got, expected[:, row])
+    finally:
+        rt.stream_destroy(stream)
+        for buf in buffers:
+            free(buf, runtime=rt)
+
+
 def _run(function, host, state0, rows, v_heads, library, runtime):
     k_heads, dim = 16, 128
     dev = [malloc(a.nbytes, runtime=runtime) for a in host]
@@ -91,6 +127,37 @@ def test_rowsplit_matches_the_column_warp_owner_to_round_off(v_heads, rows):
     assert np.abs(core - parent).max() <= 1e-5 * max(1.0, np.abs(parent).max())
 
 
+def test_branch_checkpoint_preserves_rowsplit_window_phase():
+    from types import SimpleNamespace
+    from hipengine.generation.qwen4_exp_serving_prefix import Qwen4ExpServingPrefix
+
+    row = SimpleNamespace(prefill_tokens_seen=0, prefix_last_capture=0,
+                          prefix_targets=[(1, 769, 'divergence')])
+    rows, heads, dim = 1295, 32, 128
+    split = Qwen4ExpServingPrefix._prefix_chunk_length(row, rows)
+    assert 0 < split <= 769
+    rng = np.random.default_rng(412)
+    inputs = [rng.normal(0, 0.1, (rows, k)).astype(np.float32)
+              for k in (8192, heads * dim, heads, heads)]
+    weights = [rng.normal(-1, 0.1, heads).astype(np.float32),
+               -np.exp(rng.normal(-0.5, 0.1, heads)).astype(np.float32),
+               rng.normal(1, 0.05, dim).astype(np.float32)]
+    initial = rng.normal(0, 0.01, (heads, dim, dim)).astype(np.float32)
+    library = build_qwen4_exp_gdn_dpp(multi_column=True)
+    runtime = get_hip_runtime()
+
+    def run(begin, end, state):
+        return _run(qwen4_exp_gdn_prefill_rowsplit_f32,
+                    [x[begin:end] for x in inputs] + weights, state,
+                    end - begin, heads, library, runtime)
+
+    full, expected = run(0, rows, initial)
+    _, checkpoint = run(0, split, initial)
+    suffix, final = run(split, rows, checkpoint)
+    np.testing.assert_array_equal(suffix.view('u4'), full[split:].view('u4'))
+    np.testing.assert_array_equal(final.view('u4'), expected.view('u4'))
+
+
 def test_rowsplit_f16_image_is_the_cast_of_its_output():
     from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_dense_wide import f32_to_f16
 
@@ -141,8 +208,9 @@ def test_rowsplit_f16_image_is_the_cast_of_its_output():
     np.testing.assert_array_equal(got, want)
 
 
-@pytest.mark.parametrize("rows", [2, 4, 9])
-def test_rowsplit_state_rows_are_each_prefix_final_state(rows):
+@pytest.mark.parametrize("rows", [2, 3, 4, 9])
+@pytest.mark.parametrize('prefixes_only', [False, True])
+def test_rowsplit_state_rows_are_each_prefix_final_state(rows, prefixes_only):
     """Per-token states equal the final state of the prefix run, bit for bit."""
 
     runtime = get_hip_runtime()
@@ -168,12 +236,14 @@ def test_rowsplit_state_rows_are_each_prefix_final_state(rows):
     out = malloc(rows * v_heads * dim * 4, runtime=runtime)
     rows_buf = malloc(rows * state0.nbytes, runtime=runtime)
     try:
+        runtime.memset(rows_buf.ptr, 0xA5, rows_buf.nbytes)
         for d, a in zip(dev, host):
             copy_host_to_device(d, host_array_ptr(a), runtime=runtime)
         copy_host_to_device(state, host_array_ptr(state0), runtime=runtime)
         qwen4_exp_gdn_prefill_rowsplit_f32(
             *[d.ptr for d in dev], state.ptr, out.ptr, rows, k_heads, v_heads,
-            dim, dim, state_rows_ptr=rows_buf.ptr, library=library, runtime=runtime)
+            dim, dim, state_rows_ptr=rows_buf.ptr, prefixes_only=prefixes_only,
+            library=library, runtime=runtime)
         runtime.device_synchronize()
         core = np.empty((rows, v_heads * dim), np.float32)
         final = np.empty_like(state0)
@@ -186,7 +256,9 @@ def test_rowsplit_state_rows_are_each_prefix_final_state(rows):
             free(buf, runtime=runtime)
     np.testing.assert_array_equal(core.view(np.uint32), plain.view(np.uint32))
     np.testing.assert_array_equal(final.view(np.uint32), plain_state.view(np.uint32))
-    for t in range(rows):
+    if prefixes_only:
+        assert (per_row[-1].view(np.uint8) == 0xA5).all()
+    for t in range(rows - int(prefixes_only)):
         prefix = [a[: t + 1] if a.ndim == 2 and a.shape[0] == rows else a for a in host]
         _, prefix_state = _run(
             qwen4_exp_gdn_prefill_rowsplit_f32, prefix, state0, t + 1, v_heads,

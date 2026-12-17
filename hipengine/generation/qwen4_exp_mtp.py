@@ -138,6 +138,7 @@ class Qwen4ExpMTPTextProvider:
                 # the target's plan-published ordered decode prerequisite and
                 # its ordered-v2 decision rather than a process-wide switch of
                 # its own.
+                draft_runner.mtp_eh_prefill = bool(getattr(target_generator, 'mtp_eh_prefill', False))
                 draft_runner.qsa_ordered_decode = bool(
                     getattr(target_generator.runner, "qsa_ordered_decode", False)
                 )
@@ -737,17 +738,22 @@ def make_qwen4_exp_mtp_provider(
 
 
 def register_qwen4_exp_mtp_providers(*, replace: bool = True) -> None:
-    for quant in ("gguf_q4_k_m", "gguf_ud_q4_k_xl", QWEN4_35B_A3B_QUANT):
+    for backend, quant, budget in (
+        ("hip_gfx1151", "gguf_q4_k_m", _DEFAULT_CANDIDATE_BUDGET),
+        ("hip_gfx1151", "gguf_ud_q4_k_xl", _DEFAULT_CANDIDATE_BUDGET),
+        ("hip_gfx1151", QWEN4_35B_A3B_QUANT, _DEFAULT_CANDIDATE_BUDGET),
+        ("hip_gfx1100", QWEN4_35B_A3B_QUANT, 3),
+    ):
         register_speculative_provider(
             SpeculativeProviderKey(
                 provider=_PROVIDER,
                 target_model="qwen4_exp_gguf",
-                backend="hip_gfx1151",
+                backend=backend,
                 quant=quant,
             ),
             make_qwen4_exp_mtp_provider,
             replace=replace,
-            candidate_budget=_DEFAULT_CANDIDATE_BUDGET,
+            candidate_budget=budget,
         )
 
 

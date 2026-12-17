@@ -469,6 +469,47 @@ def test_the_state_row_verify_pass_binds_for_the_whole_entry() -> None:
     assert "run_qwen4_exp_gr_read(" in body
 
 
+def test_verifier_gr_policy_masks_outer_owner_and_restores_on_error(monkeypatch):
+    cls = runner_module.Qwen4ExpGGUFResidentModelRunner
+    owner = object.__new__(cls)
+    owner.closed = False
+    scope = runner_module._VERIFY_GR_DECODE_ROWS
+
+    def fail(self, inputs, **kwargs):
+        assert scope.get() is self.verify_gr_decode_rows
+        raise RuntimeError('verification interrupted')
+
+    monkeypatch.setattr(cls, '_verify_state_rows', fail)
+    for enabled in (False, True):
+        owner.verify_gr_decode_rows = enabled
+        token = scope.set(not enabled)
+        try:
+            with pytest.raises(RuntimeError, match='verification interrupted'):
+                owner.verify_target_block_state_rows((1, 2, 3))
+            assert scope.get() is not enabled
+        finally:
+            scope.reset(token)
+
+
+@pytest.mark.parametrize('rows', [1, 2, 3, 4, 5, 8])
+def test_verifier_q5_gate_is_local_to_narrow_blocks(monkeypatch, rows):
+    cls = runner_module.Qwen4ExpGGUFResidentModelRunner
+    owner = object.__new__(cls)
+    owner.closed = False
+    scope = runner_module._VERIFY_Q5K_GATE
+
+    def fail(self, inputs, **kwargs):
+        assert scope.get() is (self.verify_q5k_gate and 2 <= rows <= 4)
+        raise RuntimeError('interrupted')
+
+    monkeypatch.setattr(cls, '_verify_state_rows', fail)
+    for enabled in (False, True):
+        owner.verify_q5k_gate = enabled
+        with pytest.raises(RuntimeError, match='interrupted'):
+            owner.verify_target_block_state_rows(tuple(range(rows)))
+        assert not scope.get()
+
+
 def test_the_batch_step_binds_and_keys_the_plan_pair() -> None:
     step_source = inspect.getsource(
         batch_module.Qwen4ExpGGUFBatchRunner.step)

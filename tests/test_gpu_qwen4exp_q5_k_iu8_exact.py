@@ -355,8 +355,9 @@ _FIXTURE_CASES = [
 
 @pytest.mark.skipif(not hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize("counts,in_features,out_a,out_b", _FIXTURE_CASES)
+@pytest.mark.parametrize('static_bound', [False, True])
 def test_candidate_chain_matches_row4_parent_exactly(
-    counts, in_features, out_a, out_b
+    counts, in_features, out_a, out_b, static_bound
 ) -> None:
     """iu8-WMMA + sparse exact repair == strict row4 parent, bit for bit."""
 
@@ -367,6 +368,12 @@ def test_candidate_chain_matches_row4_parent_exactly(
         counts=counts, in_features=in_features,
         out_features_a=out_a, out_features_b=out_b,
     )
+    if static_bound:
+        from hipengine.runtime.qwen4_exp_runner import _qwen4_exp_q8_static_tile_count
+        tiles = _qwen4_exp_q8_static_tile_count(sum(counts), len(counts))
+        fixture.tile_expert = np.pad(fixture.tile_expert, (0, tiles - fixture.tile_expert.size),
+                                     constant_values=-1)
+        fixture.wmma_total_rows = tiles * 16
     candidate_allocs = _Allocs()
     parent_allocs = _Allocs()
     try:

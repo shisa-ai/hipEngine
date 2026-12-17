@@ -95,6 +95,72 @@ __device__ inline void dflash2_insert_topk_pair(
   }
 }
 
+// Each lane supplies a descending list. Ties go to the lowest lane, as in
+// the serial thread-order merge. Only the winning lane advances its cursor.
+__device__ inline int top16_winner(float value) {
+  float best = value;
+#pragma unroll
+  for (int bit = 16; bit; bit >>= 1)
+    best = fmaxf(best, __shfl_xor(best, bit, 32));
+  const auto winners = static_cast<uint64_t>(__ballot(value == best));
+  const int offset = warpSize == 64 ? (threadIdx.x & 32) : 0;
+  return __ffs(static_cast<unsigned>(winners >> offset)) - 1;
+}
+
+__global__ __launch_bounds__(256) void dflash2_top16_wave_rows_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ out_ids,
+    float* __restrict__ out_values, int64_t vocab_size) {
+  constexpr float empty = -3.4028234663852886e+38F;
+  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const int64_t row = blockIdx.x;
+  float values[16];
+  int ids[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    values[j] = empty;
+    ids[j] = INT32_MAX;
+  }
+  for (int64_t i = tid; i < vocab_size; i += 256) {
+    const float v = logits[row * vocab_size + i];
+    if (!(v > values[15])) continue;
+#pragma unroll
+    for (int j = 15; j > 0; --j) {
+      if (v > values[j]) {
+        const bool shift = v > values[j - 1];
+        values[j] = shift ? values[j - 1] : v;
+        ids[j] = shift ? ids[j - 1] : static_cast<int>(i);
+      }
+    }
+    if (v > values[0]) {
+      values[0] = v;
+      ids[0] = static_cast<int>(i);
+    }
+  }
+  __shared__ float wave_values[16][8];
+  __shared__ int wave_ids[16][8];
+  for (int rank = 0; rank < 16; ++rank) {
+    if (lane == top16_winner(values[0])) {
+      wave_values[rank][wave] = values[0];
+      wave_ids[rank][wave] = ids[0];
+#pragma unroll
+      for (int j = 0; j < 15; ++j) {
+        values[j] = values[j + 1];
+        ids[j] = ids[j + 1];
+      }
+    }
+  }
+  __syncthreads();
+  if (wave != 0) return;
+  int cursor = 0;
+  for (int rank = 0; rank < 16; ++rank) {
+    const float v = lane < 8 ? wave_values[cursor][lane] : -INFINITY;
+    if (lane == top16_winner(v)) {
+      out_values[row * 16 + rank] = v;
+      out_ids[row * 16 + rank] = wave_ids[cursor++][lane];
+    }
+  }
+}
+
 __global__ void dflash2_top16_rows_kernel(
     const float* __restrict__ logits,
     int32_t* __restrict__ out_ids,
@@ -258,7 +324,31 @@ __global__ void dflash2_sliding_attention_f32_bf16_kernel(
   const int64_t q_base = ((batch * query_len + q_row) * num_q_heads + q_head) * head_dim;
   const int32_t qpos = query_positions[batch * query_len + q_row];
 
-  for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
+  if (head_dim == 128 && blockDim.x == 128) {
+    // Four independent scores per block, with the same 64,32,...,1 tree
+    // as the shared-memory reduction below. Keep each query in registers.
+    const int lane = threadIdx.x % 32;
+    float q[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) q[i] = query[q_base + lane + 32 * i];
+    for (int64_t row = threadIdx.x / 32; row < kv_len; row += 4) {
+      const int32_t kpos = key_positions[batch * kv_len + row];
+      const int32_t dist = qpos > kpos ? qpos - kpos : kpos - qpos;
+      const bool masked = (sliding_window > 0 && dist >= sliding_window) ||
+                          (is_causal && kpos > qpos);
+      const int64_t base = ((batch * kv_len + row) * num_kv_heads + kv_head) * 128;
+      float p[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) p[i] = __fmul_rn(q[i], key[base + lane + 32 * i]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) asm volatile("" : "+v"(p[i]));
+      float dot = (p[0] + p[2]) + (p[1] + p[3]);
+#pragma unroll
+      for (int step = 16; step; step >>= 1) dot += __shfl_down(dot, step, 32);
+      if (lane == 0) scores[row] = masked ? -3.4028234663852886e+38F : dot * scale;
+    }
+    __syncthreads();
+  } else for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
     float dot = 0.0f;
     const int32_t kpos = key_positions[batch * kv_len + kv_row];
     const int32_t dist = qpos > kpos ? qpos - kpos : kpos - qpos;
@@ -288,22 +378,26 @@ __global__ void dflash2_sliding_attention_f32_bf16_kernel(
     for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
       max_score = fmaxf(max_score, scores[kv_row]);
     }
-    float denom = 0.0f;
-    for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
-      const float prob = expf(scores[kv_row] - max_score);
-      scores[kv_row] = prob;
-      denom += prob;
-    }
-    const float inv_denom = denom > 0.0f ? 1.0f / denom : 0.0f;
-    for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
-      scores[kv_row] *= inv_denom;
-    }
+    partial[0] = max_score;
   }
+  __syncthreads();
+  for (int64_t i = threadIdx.x; i < kv_len; i += blockDim.x)
+    scores[i] = expf(scores[i] - partial[0]);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float denom = 0.0f;
+    for (int64_t i = 0; i < kv_len; ++i) denom += scores[i];
+    partial[0] = denom > 0.0f ? 1.0f / denom : 0.0f;
+  }
+  __syncthreads();
+  for (int64_t i = threadIdx.x; i < kv_len; i += blockDim.x)
+    scores[i] *= partial[0];
   __syncthreads();
 
   const int64_t out_base = ((batch * query_len + q_row) * num_q_heads + q_head) * head_dim;
   for (int64_t dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
     float acc = 0.0f;
+#pragma unroll 16
     for (int64_t kv_row = 0; kv_row < kv_len; ++kv_row) {
       const int64_t v_base = ((batch * kv_len + kv_row) * num_kv_heads + kv_head) * head_dim;
       acc += scores[kv_row] * bf16_bits_to_float(value[v_base + dim]);
@@ -388,6 +482,11 @@ extern "C" int hipengine_dflash2_top16_rows(
     int64_t threads,
     hipStream_t stream) {
   const int64_t block = (threads > 0) ? threads : 256;
+  if (block == 256 && top_k == 16 && vocab_size >= 4096) {
+    hipLaunchKernelGGL(dflash2_top16_wave_rows_kernel, dim3(rows), dim3(256), 0, stream,
+                       logits, out_ids, out_values, vocab_size);
+    return hipGetLastError();
+  }
   const size_t shared = static_cast<size_t>(block) * static_cast<size_t>(top_k) *
                         (sizeof(float) + sizeof(int32_t));
   hipLaunchKernelGGL(dflash2_top16_rows_kernel,

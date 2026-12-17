@@ -22,7 +22,10 @@ def test_scatter_selection_ignores_retired_environment(monkeypatch, value, route
     monkeypatch.setenv(RETIRED, value)
     grouped = next(node for node in ast.walk(_tree())
                    if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
-                   and node.test.id == "grouped_prefill")
+                   and node.test.id == "grouped_prefill"
+                   and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                           and call.func.id == "qwen35_moe_group_scatter"
+                           for statement in node.body for call in ast.walk(statement)))
     # Execute the production scatter selection with inert launchers. Include
     # the old assignment when present so this regression fails before removal.
     selected = []
@@ -52,6 +55,31 @@ def test_scatter_selection_ignores_retired_environment(monkeypatch, value, route
     exec(compile(ast.Module(body=selected, type_ignores=[]), "<scatter-route>", "exec"), namespace)
     assert calls == (["indexed"] if routed else ["gathered"])
     assert os.environ[RETIRED] == value
+
+
+@pytest.mark.parametrize('routed, exact_down, exact_gate, q5, expected_tiles', [
+    (True, False, False, False, 0), (False, False, False, True, 8),
+    (False, True, False, False, 0), (False, False, True, False, 0),
+])
+def test_device_counted_routes_do_not_read_back_wmma_tiles(
+        routed, exact_down, exact_gate, q5, expected_tiles):
+    grouped = next(node for node in ast.walk(_tree())
+                   if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+                   and node.test.id == 'grouped_prefill')
+    readback = next(node for node in grouped.body if isinstance(node, ast.If)
+                    and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                            and call.func.id == 'copy_device_to_host' for call in ast.walk(node)))
+    maps = []
+    scratch = SimpleNamespace(**{name: SimpleNamespace(ptr=i) for i, name in enumerate(
+        ('group_expert_start', 'group_wmma_expert_start', 'group_tile_expert', 'group_wmma_total'), 1)})
+    flags = dict(routed_f16=routed, exact_grouped_down=exact_down,
+                 exact_grouped_q4_gate=exact_gate, q5_k_iu8_exact=q5, compact=24,
+                 experts=7, tile_capacity=32, wmma_total_rows=0, scratch=scratch, stream=7,
+                 active_runtime=object(), _qwen4_exp_q8_static_tile_count=runner._qwen4_exp_q8_static_tile_count,
+                 qwen35_moe_wmma_tile_map=lambda *a, **kw: maps.append(kw['tile_capacity']))
+    exec(compile(ast.Module(body=[readback], type_ignores=[]), '<tile-count>', 'exec'), flags)
+    assert maps == ([expected_tiles] if expected_tiles else [])
+    assert flags['wmma_total_rows'] == expected_tiles * 16
 
 
 def test_routed_gate_up_receives_token_rows_and_lane_map():

@@ -9,7 +9,7 @@ from hipengine.kernels.hip_gfx1100.fused.gguf_ops import gguf_rmsnorm_bf16_f32_w
 from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_q5_1 import qwen4_exp_gather_bf16_lanes
 from hipengine.kernels.registry import resolve
 from hipengine.loading.materialize import float_array_to_bf16_bits
-from hipengine.runtime.gguf_linear import launch_gguf_linear_decode_rows
+from hipengine.runtime.gguf_linear import launch_gguf_linear, launch_gguf_linear_decode_rows
 from hipengine.runtime.qwen4_exp_runner import (
     Qwen4ExpGRScratch, Qwen4ExpQSAScratch, Qwen4ExpQSAPrefillMetadata,
     run_qwen4_exp_gr_read, run_qwen4_exp_qsa_prefill_token_mixer,
@@ -123,13 +123,20 @@ class Qwen4ExpMTPPrefillWorkspace:
         qwen4_exp_gather_bf16_lanes(normalized, self.buffers["indices"].ptr,
             self.buffers["fused"].ptr, count * c.residual_branch_count * 2,
             c.hidden_size, runtime=self.runtime)
-        launch_gguf_linear_decode_rows(owner.resident.weight("nextn.eh_proj"), self.buffers["fused"].ptr,
-            self.buffers["residual"].ptr, count * c.residual_branch_count,
-            2 * c.hidden_size, c.hidden_size, activation_dtype="bf16", output_dtype="bf16",
-            runtime=self.runtime, reference_rows=c.residual_branch_count)
+        projection = (owner.resident.weight("nextn.eh_proj"), self.buffers["fused"].ptr,
+                      self.buffers["residual"].ptr, count * c.residual_branch_count,
+                      2 * c.hidden_size, c.hidden_size)
+        if owner.mtp_eh_prefill:
+            launch_gguf_linear(*projection, activation_dtype="bf16", output_dtype="bf16",
+                runtime=self.runtime, use_wmma_prefill=True, use_gemv_decode=False)
+        else:
+            launch_gguf_linear_decode_rows(*projection, activation_dtype="bf16", output_dtype="bf16",
+                runtime=self.runtime, reference_rows=c.residual_branch_count)
         weights = owner.binding.attention_gr
+        # Only the mixed rows feed the cache. Injection belongs to the
+        # residual write we skip; a quantized inject would force scalar reads.
         mixed = run_qwen4_exp_gr_read(self.buffers["residual"].ptr,
-            weights.norm_weight_ptr, weights.down, weights.up, weights.inject, self.gr,
+            weights.norm_weight_ptr, weights.down, weights.up, None, self.gr,
             rows=count, branches=c.residual_branch_count, hidden=c.hidden_size,
             low_rank=c.residual_low_rank, runtime=self.runtime, decode_rows=True)
         run_qwen4_exp_qsa_prefill_token_mixer(mixed.mixed.ptr, owner.binding.mixer,

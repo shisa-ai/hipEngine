@@ -717,6 +717,34 @@ __global__ void shared_gate_combine_batch_out_kernel(
   out[offset] = float_to_scalar<scalar_t>(value);
 }
 
+// A short verifier batch fits its entire lane permutation in each block.
+// Accumulate in original top-k order, not in the expert-sorted storage order.
+__global__ void weighted_lanes_gated_bf16_kernel(
+    const uint16_t* __restrict__ values, const float* __restrict__ weights,
+    const int64_t* __restrict__ sorted_lanes, const float* __restrict__ shared,
+    const float* __restrict__ gate_logits, uint16_t* __restrict__ out,
+    int tokens, int features) {
+  __shared__ int inverse[32];
+  const int tid = threadIdx.x;
+  if (tid < tokens * 8) inverse[sorted_lanes[tid]] = tid;
+  __syncthreads();
+  const int token = blockIdx.y;
+  const int col = blockIdx.x * blockDim.x + tid;
+  if (col >= features) return;
+  const int offset = token * features + col;
+  const float gate = 1.0f / (1.0f + expf(-gate_logits[token]));
+  float sum = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int row = inverse[token * 8 + k];
+    sum = fmaf(bf16_bits_to_float(values[row * features + col]), weights[row], sum);
+  }
+  // Both intermediate projections are rounded before the gated addition.
+  const float routed = bf16_bits_to_float(float_to_bf16_bits(sum));
+  const float rounded = bf16_bits_to_float(float_to_bf16_bits(shared[offset]));
+  out[offset] = float_to_bf16_bits(routed + gate * rounded);
+}
+
 // BF16 routed sum plus sigmoid(gate) times an FP32 shared-expert output that
 // is rounded to BF16 here (round to nearest even), as the standalone cast
 // would store it; the combine arithmetic is that of the BF16 kernels above.
@@ -1920,6 +1948,21 @@ extern "C" int hipengine_shared_gate_combine_residual_batch_out_fp16(
       tokens,
       features,
       gate_stride);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_weighted_lanes_gated_bf16(
+    const uint16_t* values, const float* weights, const int64_t* sorted_lanes,
+    const float* shared, const float* gate_logits, uint16_t* out,
+    int64_t tokens, int64_t features, hipStream_t stream) {
+  if (!values || !weights || !sorted_lanes || !shared || !gate_logits || !out ||
+      tokens < 1 || tokens > 4 || features < 1 || features > INT32_MAX / (tokens * 8)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(weighted_lanes_gated_bf16_kernel,
+                     dim3(feature_grid(features, 128).x, static_cast<unsigned>(tokens)),
+                     dim3(128), 0, stream, values, weights, sorted_lanes, shared,
+                     gate_logits, out, static_cast<int>(tokens), static_cast<int>(features));
   return static_cast<int>(hipGetLastError());
 }
 

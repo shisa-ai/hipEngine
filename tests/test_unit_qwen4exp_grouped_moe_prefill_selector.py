@@ -46,6 +46,69 @@ def test_runner_no_longer_reads_the_retired_grouped_moe_prefill_switch() -> None
     assert "GROUPED_MOE_PREFILL" not in source
 
 
+def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
+    from types import SimpleNamespace
+
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels()
+    runner = qwen4_exp_runner
+
+    def weight(quant='gguf_q8_0', layout=runner.LAYOUT_RAW_GGUF, backend='hip_gfx1100'):
+        return SimpleNamespace(backend=backend, spec=SimpleNamespace(quant_key=quant, layout=layout))
+
+    select = runner._shared_verify_gate_kernel
+    gate = weight()
+    assert select(gate, gate, 3, 2048, 512) is None
+    scope = runner._GDN_STATE_ROWS_CAPTURE
+    token = scope.set({})
+    try:
+        for rows in (2, 3, 4):
+            assert callable(select(gate, gate, rows, 2048, 512))
+        for rows in (1, 5, 16):
+            assert select(gate, gate, rows, 2048, 512) is None
+        for up in (weight('gguf_q5_k'), weight(layout='packed'), weight(backend='other')):
+            assert select(gate, up, 3, 2048, 512) is None
+        assert select(gate, gate, 3, 2560, 512) is None
+        assert select(gate, gate, 3, 2048, 640) is None
+        other = weight('gguf_q5_k')
+        assert select(other, other, 3, 2048, 512) is None
+    finally:
+        scope.reset(token)
+
+
+def test_verify_combine_requires_grouped_eight_way_rows_and_registered_backend():
+    select = qwen4_exp_runner._verify_combine_kernel
+    assert select('hip_gfx1100', 3, 8) is None
+    scope = qwen4_exp_runner._GDN_STATE_ROWS_CAPTURE
+    token = scope.set({})
+    try:
+        for rows in (1, 2, 3, 4):
+            assert callable(select('hip_gfx1100', rows, 8))
+        for rows, top_k in ((0, 8), (5, 8), (3, 7), (3, 9)):
+            assert select('hip_gfx1100', rows, top_k) is None
+        assert select('unregistered_backend', 3, 8) is None
+    finally:
+        scope.reset(token)
+
+
+def test_compact_map_requires_one_wave_and_one_tile_per_expert():
+    select = qwen4_exp_runner._verify_map_kernel
+    args = ('hip_gfx1100', 256)
+    assert select(*args, 4, 32) is None
+    scope = qwen4_exp_runner._GDN_STATE_ROWS_CAPTURE
+    token = scope.set({})
+    try:
+        for rows, lanes in ((2, 16), (3, 24), (4, 32), (16, 32)):
+            assert callable(select(*args, rows, lanes))
+        assert select(*args, 3, 33) is None
+        assert select(*args, 17, 17) is None
+        assert select('hip_gfx1100', 128, 3, 24) is None
+        assert select('unregistered_backend', 256, 3, 24) is None
+    finally:
+        scope.reset(token)
+
+
 def test_grouped_selection_is_not_an_environment_switch() -> None:
     """The grouped branch is selected by route predicates and state, not env."""
 

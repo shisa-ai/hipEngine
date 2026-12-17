@@ -281,19 +281,145 @@ def test_q6_k_vocab_pack8_matches_scalar_f32(in_features, out_features):
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
-def test_q6_k_fixed_vocab_matches_pack8_and_cpu():
+@pytest.mark.parametrize('rows', [2, 3, 4])
+def test_q8_gdn_verify_inputs_match_chain_and_float64(rows):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_f32
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q8_0_gemv_rowtile_f32_f32_out, qwen4_exp_gdn_verify_inputs,
+    )
+
+    rng = np.random.default_rng(732 + rows)
+    k = 2048
+    x = rng.normal(0, 0.05, (rows, k)).astype(np.float32)
+    widths = (8192, 4096, 32, 32)
+    weights = []
+    for n in widths[:2]:
+        blocks = rng.integers(0, 256, (n, k // 32, 34), dtype=np.uint8)
+        blocks[:, :, :2] = rng.uniform(0.001, 0.03, (n, k // 32, 1)).astype(np.float16).view(np.uint8)
+        weights.append(blocks.reshape(n, -1))
+    weights.extend(rng.normal(size=(n, k)).astype(np.float32) for n in widths[2:])
+    rt = get_hip_runtime()
+    stream = rt.stream_create()
+    buffers = []
+    outputs = [np.empty((2, rows, n), dtype=np.float32) for n in widths]
+    try:
+        for a in (x, *weights):
+            buffers.append(malloc(a.nbytes, runtime=rt))
+            copy_host_array_to_device(buffers[-1], a, runtime=rt)
+        for a in outputs:
+            buffers.append(malloc(a[0].nbytes, runtime=rt))
+        dx, qkv, gate, alpha, beta, *dst = buffers
+        for i, n in enumerate(widths):
+            launch = gguf_q8_0_gemv_rowtile_f32_f32_out if i < 2 else dense_gemv_out_f32
+            launch(dx.ptr, buffers[i + 1].ptr, dst[i].ptr, rows, k, n,
+                   threads=128 if i < 2 else 256, stream=stream, runtime=rt)
+        rt.stream_synchronize(stream)
+        for host, buf in zip(outputs, dst, strict=True):
+            copy_device_to_host(host_array_ptr(host[0]), buf, runtime=rt)
+            rt.memset(buf.ptr, 0, host[0].nbytes)
+        qwen4_exp_gdn_verify_inputs(
+            dx.ptr, qkv.ptr, gate.ptr, dst[0].ptr, dst[1].ptr, alpha.ptr, beta.ptr,
+            dst[2].ptr, dst[3].ptr, rows, stream=stream, runtime=rt)
+        rt.stream_synchronize(stream)
+        for host, buf in zip(outputs, dst, strict=True):
+            copy_device_to_host(host_array_ptr(host[1]), buf, runtime=rt)
+    finally:
+        rt.stream_destroy(stream)
+        for buf in reversed(buffers):
+            free(buf, runtime=rt)
+    for (original, fused), weight in zip(outputs, weights, strict=True):
+        np.testing.assert_array_equal(original.view(np.uint32), fused.view(np.uint32))
+        if weight.dtype == np.uint8:
+            weight = dequantize_gguf_data(weight, GGMLQuantizationType.Q8_0)
+        reference = x.astype(np.float64) @ weight.astype(np.float64).T
+        assert np.linalg.norm(fused - reference) <= 1e-5 * np.linalg.norm(reference)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize('rows', [2, 3, 4])
+@pytest.mark.parametrize('with_scalar', [False, True])
+def test_q8_shared_verify_gate_matches_chain_and_float64(rows, with_scalar):
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_f32
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
+    from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import qwen4_exp_silu_mul_f32
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q8_0_gemv_rowtile_f32_f32_out, qwen4_exp_shared_verify_gate,
+    )
+
+    k, n = 2048, 512
+    rng = np.random.default_rng(910 + rows)
+    x = rng.normal(0, 0.05, (rows, k)).astype(np.float32)
+    gate = make_q8_0_weight(n, k)
+    up = gate[::-1].copy()
+    host = np.empty((2, rows, n), dtype=np.float32)
+    rt = get_hip_runtime()
+    stream = rt.stream_create()
+    buffers = []
+    try:
+        for a in (x, gate, up, host[0], host[0], host[0]):
+            buffers.append(malloc(a.nbytes, runtime=rt))
+        dx, dg, du, g, u, out = buffers
+        for buf, a in zip(buffers[:3], (x, gate, up), strict=True):
+            copy_host_array_to_device(buf, a, runtime=rt)
+        for w, dst in ((dg, g), (du, u)):
+            gguf_q8_0_gemv_rowtile_f32_f32_out(
+                dx.ptr, w.ptr, dst.ptr, rows, k, n, threads=128, stream=stream, runtime=rt)
+        qwen4_exp_silu_mul_f32(g.ptr, u.ptr, out.ptr, rows * n, stream=stream, runtime=rt)
+        rt.stream_synchronize(stream)
+        copy_device_to_host(host_array_ptr(host[0]), out, runtime=rt)
+        kwargs = {}
+        if with_scalar:
+            scalar = rng.normal(size=k).astype('f4')
+            logits = np.empty((2, rows), dtype='f4')
+            buffers.append(malloc(scalar.nbytes, runtime=rt))
+            buffers.append(malloc(logits[0].nbytes, runtime=rt))
+            ds, dl = buffers[-2:]
+            copy_host_array_to_device(ds, scalar, runtime=rt)
+            dense_gemv_out_f32(dx.ptr, ds.ptr, dl.ptr, rows, k, 1,
+                               threads=256, stream=stream, runtime=rt)
+            rt.stream_synchronize(stream)
+            copy_device_to_host(host_array_ptr(logits[0]), dl, runtime=rt)
+            rt.memset(dl.ptr, 0, dl.nbytes)
+            kwargs = dict(scalar_ptr=ds.ptr, logits_ptr=dl.ptr)
+        qwen4_exp_shared_verify_gate(dx.ptr, dg.ptr, du.ptr, g.ptr, rows,
+                                    stream=stream, runtime=rt, **kwargs)
+        if with_scalar:
+            rt.stream_synchronize(stream)
+            copy_device_to_host(host_array_ptr(logits[1]), dl, runtime=rt)
+            np.testing.assert_array_equal(logits[0].view('u4'), logits[1].view('u4'))
+            np.testing.assert_allclose(logits[1], x.astype('f8') @ scalar, atol=2e-6, rtol=1e-5)
+        rt.stream_synchronize(stream)
+        copy_device_to_host(host_array_ptr(host[1]), g, runtime=rt)
+    finally:
+        rt.stream_destroy(stream)
+        for buf in reversed(buffers):
+            free(buf, runtime=rt)
+    np.testing.assert_array_equal(host[0].view(np.uint32), host[1].view(np.uint32))
+    logits = x.astype(np.float64) @ dequantize_gguf_data(gate, GGMLQuantizationType.Q8_0).astype(np.float64).T
+    reference = logits / (1 + np.exp(-logits)) * logits[:, ::-1]
+    assert np.linalg.norm(host[1] - reference) <= 1e-5 * np.linalg.norm(reference)
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize('rows', [1, 2, 3, 4])
+def test_q6_k_fixed_vocab_matches_pack8_and_cpu(rows):
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
     from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
         gguf_q6_k_vocab_pack8_gemv_f32_f32_out,
         gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out,
+        gguf_q6_k_gemv_rowtile_f32_f32_out,
+        gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out,
     )
 
     k, n = 2048, 264
     rng = np.random.default_rng(217)
-    x = rng.normal(size=(1, k)).astype(np.float32)
+    x = rng.normal(size=(rows, k)).astype(np.float32)
     weight = make_q6_k_weight(n, k)
-    host = np.empty((2, n), dtype=np.float32)
+    host = np.empty((2, rows, n), dtype=np.float32)
     rt = get_hip_runtime()
     library = build_gguf_k_gemv(load=True)
     buffers = []
@@ -304,9 +430,13 @@ def test_q6_k_fixed_vocab_matches_pack8_and_cpu():
         dx, dw, dy = buffers
         copy_host_array_to_device(dx, x, runtime=rt)
         copy_host_array_to_device(dw, weight, runtime=rt)
-        for fn, dst in zip((gguf_q6_k_vocab_pack8_gemv_f32_f32_out,
-                            gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out), host, strict=True):
-            fn(dx.ptr, dw.ptr, dy.ptr, 1, k, n, runtime=rt, library=library, stream=stream)
+        kernels = (
+            (gguf_q6_k_vocab_pack8_gemv_f32_f32_out, gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out)
+            if rows == 1 else
+            (gguf_q6_k_gemv_rowtile_f32_f32_out, gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out)
+        )
+        for fn, dst in zip(kernels, host, strict=True):
+            fn(dx.ptr, dw.ptr, dy.ptr, rows, k, n, runtime=rt, library=library, stream=stream)
             rt.stream_synchronize(stream)
             copy_device_to_host(host_array_ptr(dst), dy, runtime=rt)
     finally:
@@ -314,7 +444,10 @@ def test_q6_k_fixed_vocab_matches_pack8_and_cpu():
         for b in reversed(buffers):
             free(b, runtime=rt)
     np.testing.assert_array_equal(host[0].view(np.uint32), host[1].view(np.uint32))
-    np.testing.assert_allclose(host[1:2], gguf_q6_k_gemv(x, weight), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(host[1], gguf_q6_k_gemv(x, weight), rtol=1e-5, atol=1e-4)
+    decoded = dequantize_gguf_data(weight, GGMLQuantizationType.Q6_K)
+    reference = x.astype(np.float64) @ decoded.astype(np.float64).T
+    assert np.linalg.norm(host[1] - reference) <= 1e-5 * np.linalg.norm(reference)
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")

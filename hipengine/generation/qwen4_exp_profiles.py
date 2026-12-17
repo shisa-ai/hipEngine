@@ -1,4 +1,4 @@
-"""Qwen4Exp gfx1151 strict and certified production prefill/decode plans."""
+"""Qwen4Exp gfx11 prefill and decode plans."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     Q8_GROUP4_PREFILL_VARIANT,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import Q4_GATE_DECODE_NATIVE_VARIANT
+from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import Q5K_VERIFY_GATE_VARIANT
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_selected_prefill import (
     Q4K_REPAIR_WAVE32_VARIANT,
     Q4K_RISK_TOKEN_PACKED_VARIANT,
@@ -1634,6 +1635,9 @@ def _bind(
     resolved: ResolvedRuntimeProfile,
     *,
     production: bool,
+    verify_gr_decode_rows: bool = False,
+    mtp_adaptive_depth: bool = False,
+    mtp_eh_prefill: bool = False,
 ) -> None:
     _check_layout_geometry(generator, resolved)
     generator._profile_ignored_overrides = {}
@@ -2009,6 +2013,12 @@ def _bind(
         row["scope"] == _Q8_RAW_PREFILL_SCOPE and row["selected_variant"] == _Q8_WAVE_SCALE
         for row in resolved.manifest["selections"]
     )
+    generator.verify_q5k_gate = any(
+        row['selected_variant'] == Q5K_VERIFY_GATE_VARIANT for row in resolved.manifest['selections']
+    )
+    generator.verify_gr_decode_rows = verify_gr_decode_rows
+    generator.mtp_adaptive_depth = mtp_adaptive_depth
+    generator.mtp_eh_prefill = mtp_eh_prefill
     generator.gr_wave_scale = production
     # The compact F16 Q4_K dual gate/up tile pair: every plan publishes 16/16,
     # which is what the retired process keys were pinned to. ``None`` on either
@@ -2070,6 +2080,8 @@ def _bind(
         runner.expert_grid_policy = generator.expert_grid_policy
         runner.q8_dpp_reduction_enabled = generator.q8_dpp_reduction_enabled
         runner.q8_wave_scale_prefill = generator.q8_wave_scale_prefill
+        runner.verify_gr_decode_rows = verify_gr_decode_rows
+        runner.verify_q5k_gate = generator.verify_q5k_gate
         runner.gr_wave_scale = production
         runner.q4_tile_m = 16
         runner.q4_tile_n = 16
@@ -2201,16 +2213,30 @@ def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None
     _bind(generator, resolved, production=True)
 
 
+def _discrete_production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
+    _bind(generator, resolved, production=True, verify_gr_decode_rows=True,
+          mtp_adaptive_depth=True, mtp_eh_prefill=True)
+
+
 def _plan_selections(
     quant: str, *, gdn_prefill_variant: str | None = None, fast: bool = False,
+    discrete: bool = False,
 ) -> tuple[VariantSelection, ...]:
     if quant == QWEN4_35B_A3B_QUANT:
         rows = _qwen4_35b_production_selections(gdn_prefill_variant=gdn_prefill_variant)
+        if discrete:
+            rows += (_selection(
+                'moe_linear', 'verify_rows_2_4_q5k_gate_up',
+                _Q5K_IU8 if fast else Q5K_VERIFY_GATE_VARIANT, _Q5K_IU8, 'gguf_q5_k',
+            ),)
         if fast:
             return tuple(
                 replace(row, selected_variant="f16_wmma_f32_hidden_f32_out")
                 if row.scope in _BF16_PROJECTION_SCOPES else row for row in rows
             )
+        if discrete:
+            # The 16-head kernel checks the current chunk, not total context.
+            return rows
         # All-length 16-head WMMA failed mixed-language gold NLL. Keep the
         # scalar production route until the wide-chunk policy passes the
         # quality_gate.py and task checks on the production composition.
@@ -2297,10 +2323,40 @@ def register_qwen4_exp_gfx1151_profiles(
         for quant in QWEN4_EXP_QUANTS
     }
     strict_plans[QWEN4_35B_A3B_QUANT] = _qwen4_35b_strict_selections()
+    _register_plans(QWEN4_EXP_BACKEND, strict_plans, gdn_prefill_variant)
+    return True
+
+
+def register_qwen4_exp_gfx1100_profiles() -> bool:
+    """Register the 35B geometry on the discrete RDNA3 backend."""
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels()
+    backend = "hip_gfx1100"
+    wanted = {RuntimeProfileKey(QWEN4_EXP_MODEL, backend, QWEN4_35B_A3B_QUANT, profile)
+              for profile in (ExecutionProfile.STRICT, ExecutionProfile.PRODUCTION, ExecutionProfile.FAST)}
+    existing = set(registered_runtime_profile_keys())
+    if wanted <= existing:
+        return False
+    if existing & wanted:
+        raise RuntimeError("Qwen4Exp gfx1100 profile registry is partially populated")
+    strict = _qwen4_35b_strict_selections() + (_selection(
+        'moe_linear', 'verify_rows_2_4_q5k_gate_up', _Q5K_IU8, _Q5K_IU8, 'gguf_q5_k',
+    ),)
+    _register_plans(backend, {QWEN4_35B_A3B_QUANT: strict}, None,
+                    discrete=True, production_binder=_discrete_production_binder)
+    return True
+
+
+def _register_plans(
+    backend: str, strict_plans: dict[str, tuple[VariantSelection, ...]],
+    gdn_prefill_variant: str | None, *, discrete: bool = False,
+    production_binder=_production_binder,
+) -> None:
     for quant, strict_selections in strict_plans.items():
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
-            backend=QWEN4_EXP_BACKEND,
+            backend=backend,
             quant=quant,
             profile=ExecutionProfile.STRICT,
             plan=RuntimeProfilePlan(
@@ -2312,35 +2368,36 @@ def register_qwen4_exp_gfx1151_profiles(
         )
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
-            backend=QWEN4_EXP_BACKEND,
+            backend=backend,
             quant=quant,
             profile=ExecutionProfile.PRODUCTION,
             plan=RuntimeProfilePlan(
                 selections=_plan_selections(
-                    quant, gdn_prefill_variant=gdn_prefill_variant,
+                    quant, gdn_prefill_variant=gdn_prefill_variant, discrete=discrete,
                 ),
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",
-                binder=_production_binder,
+                binder=production_binder,
                 qualification_failure=_WITHHELD_PRODUCTION.get(quant),
             ),
         )
     for quant in FAST_QUANTS:
+        if quant not in strict_plans:
+            continue
         register_runtime_profile_plan(
             model=QWEN4_EXP_MODEL,
-            backend=QWEN4_EXP_BACKEND,
+            backend=backend,
             quant=quant,
             profile=ExecutionProfile.FAST,
             plan=RuntimeProfilePlan(
                 selections=_plan_selections(
-                    quant, gdn_prefill_variant=gdn_prefill_variant, fast=True,
+                    quant, gdn_prefill_variant=gdn_prefill_variant, fast=True, discrete=discrete,
                 ),
                 kv_policy="paged_bf16_qsa_index_f32",
                 graph_policy="request_owned_exact_moe_graph_c1",
                 binder=_production_binder,
             ),
         )
-    return True
 
 
 def qwen4_exp_gfx1151_profiles_registered() -> bool:
@@ -2362,5 +2419,6 @@ __all__ = [
     "QWEN4_35B_A3B_QUANT",
     "UD_LANE_QUANTS",
     "qwen4_exp_gfx1151_profiles_registered",
+    "register_qwen4_exp_gfx1100_profiles",
     "register_qwen4_exp_gfx1151_profiles",
 ]

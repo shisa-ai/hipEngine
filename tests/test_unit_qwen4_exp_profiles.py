@@ -90,6 +90,39 @@ def _isolate(monkeypatch: pytest.MonkeyPatch):
     clear_runtime_profile_registry_for_tests()
 
 
+@pytest.mark.parametrize('profile', ['strict', 'production', 'fast'])
+def test_qwen4_35b_gfx1100_public_registration(profile):
+    from hipengine.generation import register_builtin_generators
+    from hipengine.generation.registry import resolve_text_generator
+
+    register_builtin_generators()
+    owner = dict(model=QWEN4_EXP_MODEL, backend='hip_gfx1100', quant=QWEN4_35B_A3B_QUANT)
+    assert callable(resolve_text_generator(**owner))
+    plan = resolve_runtime_profile(**owner, profile=profile)
+    assert plan.source_profile == ExecutionProfile(profile)
+    assert plan.manifest['backend'] == owner['backend']
+    bound = SimpleNamespace(runner=SimpleNamespace())
+    plan.binder(bound, plan)
+    assert bound.runner.qsa_wmma_enabled is (profile != 'strict')
+    assert bound.runner.verify_gr_decode_rows is (profile == 'production')
+    assert bound.mtp_adaptive_depth is (profile == 'production')
+    assert bound.mtp_eh_prefill is (profile == 'production')
+    from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import Q5K_VERIFY_GATE_VARIANT
+    selection = _selection_map(plan).get(('moe_linear', 'verify_rows_2_4_q5k_gate_up'))
+    assert (selection['selected_variant'] == Q5K_VERIFY_GATE_VARIANT) is (profile == 'production')
+    assert selection['strict_fallback_variant'] == 'selected_dual_wmma_iu8_risk_prefill_bf16_bf16_out'
+    assert bound.runner.verify_q5k_gate is (profile == 'production')
+    for key in (('qsa_sparse_attention', 'prefill_h256_page256_sparse_rows_ge16'),
+                ('paged_attn_decode', 'qwen4exp_multirow_dense_qsa')):
+        variant = _selection_map(plan)[key]['selected_variant']
+        assert (variant == 'wmma_f16_masked_prefill_f32') is (profile != 'strict')
+    from hipengine.kernels.hip_gfx1100.attention import qwen4_exp_qsa as qsa
+    from hipengine.kernels.registry import KernelKey, is_registered
+
+    for variant in (qsa.QSA_ORDERED_C1_VARIANT, qsa.QSA_ORDERED_DENSE_C1_VARIANT):
+        assert is_registered(KernelKey(owner['backend'], 'qsa_sparse_attention', 'bf16_kv', variant))
+
+
 def _resolve(profile: ExecutionProfile, *, quant: str = QWEN4_EXP_QUANTS[0]):
     return resolve_runtime_profile(
         model=QWEN4_EXP_MODEL,
@@ -973,7 +1006,9 @@ def test_qwen4_35b_strict_binds_exact_integer_and_wave_scale_prefill(monkeypatch
     assert not other.runner.gr_dpp_reduction
 
 
-def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant():
+def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant(monkeypatch):
+    from hipengine.generation.qwen4_exp_profiles import register_qwen4_exp_gfx1100_profiles
+    from hipengine.runtime import qwen4_exp_runner as runner
     from hipengine.runtime.qwen4_exp_runner import qwen4_exp_lm_head_variant
 
     register_gfx1151_kernels(replace=True)
@@ -987,7 +1022,22 @@ def test_qwen4_35b_vocab_head_uses_the_registered_single_row_variant():
     assert row["selected_variant"] == "vocab_pack8_k2048_pair_dpp_f32_f32_out"
     assert row["strict_fallback_variant"] == "vocab_pack8_gemv_f32_f32_out"
     weight.backend = "hip_gfx1100"
-    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["strict_fallback_variant"]
+    register_qwen4_exp_gfx1100_profiles()
+    assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["selected_variant"]
+    # Exercise fallback independently of which backend packages ran earlier.
+    registered = runner.is_registered
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "is_registered", lambda key: (
+            key.variant != row["selected_variant"] and registered(key)
+        ))
+        assert qwen4_exp_lm_head_variant(weight, 1, 2048, 248320) == row["strict_fallback_variant"]
+    for count in (2, 3, 4):
+        assert qwen4_exp_lm_head_variant(weight, count, 2048, 248320) == 'vocab_verify_pair_dpp_f32_f32_out'
+    for count in (0, 5, 8):
+        assert qwen4_exp_lm_head_variant(weight, count, 2048, 248320) is None
+    assert qwen4_exp_lm_head_variant(weight, 3, 2048, 248319) is None
+    # Refresh aliases after the discrete keys exist, not only before them.
+    register_gfx1151_kernels(replace=True)
     weight.backend = "hip_gfx1151"
     assert qwen4_exp_lm_head_variant(weight, 2, 2048, 248320) is None
     assert qwen4_exp_lm_head_variant(weight, 1, 2560, 248320) is None

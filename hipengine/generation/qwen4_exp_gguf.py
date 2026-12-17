@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 import threading
 import time
@@ -982,6 +983,7 @@ class _Qwen4ExpServingRow:
     grammar: Any | None = None
     lifetime_request: GenerationRequest | None = None
     mtp_budget: int = 0
+    mtp_next_depth: int | None = None
     draft: Any | None = None
     mtp_steps: Any | None = None
     mtp_output: GenerationOutput | None = None
@@ -1100,6 +1102,8 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
     runner.q4_bundle_prefill = bool(getattr(generator, "q4_bundle_prefill", False))
     runner.q4_pair_prefill = bool(getattr(generator, "q4_pair_prefill", False))
     runner.q8_wave_scale_prefill = bool(getattr(generator, "q8_wave_scale_prefill", False))
+    runner.verify_gr_decode_rows = bool(getattr(generator, "verify_gr_decode_rows", False))
+    runner.verify_q5k_gate = bool(getattr(generator, "verify_q5k_gate", False))
     runner.gr_wave_scale = bool(getattr(generator, "gr_wave_scale", False))
     runner.gr_wide = bool(getattr(generator, "gr_wide", False))
     runner.gr_iu8_policy = getattr(generator, 'gr_iu8_policy', None)
@@ -1375,6 +1379,16 @@ class Qwen4ExpResidentServingRunner(
     def rollback_admission(self, request: RequestState) -> None:
         self._release_runner(self._row(request.request_id))
 
+    def prefill_quantum(self, request: RequestState, cap: int) -> int:
+        """Keep a resumed staging chunk intact even when the round budget changes."""
+        row = self._row(request.request_id)
+        limit = getattr(row.runner, "prefill_chunk_limit", None)
+        planned = limit(request.remaining_prefill, cap) if callable(limit) else cap
+        # A wider round can finish the suspended append and use the rest of
+        # its planned slice, but must not cut through an in-flight append.
+        pending = getattr(row.runner, "_pending_prefill_append", None)
+        return planned if pending is None else min(cap, max(planned, len(pending[2])))
+
     def prefill_batch(self, work: WorkItem, *, commit: bool) -> None:
         if not commit:
             raise ValueError("Qwen4Exp native prefill requires commit=True")
@@ -1425,9 +1439,16 @@ class Qwen4ExpResidentServingRunner(
                 prefill_kwargs["hidden_seed_consumer"] = lambda tokens, buffer: self._consume_mtp_hidden(row, tokens, buffer)
         pending = getattr(row.runner, "_pending_prefill_append", None)
         resume = getattr(row.runner, "prefill_append_resumable", None)
-        rest = ()
+        # A suspended append owns its exact token tuple. Otherwise checkpoint
+        # the shared prefix before consuming the rest of this scheduler slice.
+        # MTP primes the draft over the original chunk's hidden-seed buffer.
+        if pending is not None:
+            pending_tokens = pending[2]
+        elif row.mtp_budget or not row.prefix_targets:
+            pending_tokens = chunk
+        else:
+            pending_tokens = chunk[:self._prefix_chunk_length(row, len(chunk))]
         if callable(resume) and (resumable or pending is not None):
-            pending_tokens = pending[2] if pending is not None else chunk
             if chunk[:len(pending_tokens)] != pending_tokens:
                 raise RuntimeError("Qwen4Exp resumed prefill chunk drift")
             result = resume(pending_tokens, **prefill_kwargs)
@@ -1435,10 +1456,10 @@ class Qwen4ExpResidentServingRunner(
                 result = resume(pending_tokens, **prefill_kwargs)
             if result is None:
                 return False
-            rest = chunk[len(pending_tokens):]
-            chunk = pending_tokens
         else:
-            result = row.runner.prefill_append(chunk, **prefill_kwargs)
+            result = row.runner.prefill_append(pending_tokens, **prefill_kwargs)
+        rest = chunk[len(pending_tokens):]
+        chunk = pending_tokens
         self._check_request_live(row)
         if row.mtp_budget:
             self._prefill_mtp(row, chunk, result)
@@ -2013,13 +2034,14 @@ def make_qwen4_exp_gguf_generator_gfx1151(
     vision_model_path: str | Path | None = None,
     max_sequence_length: int | None = None,
     resident_capacity: int | None = None,
-    prefill_chunk_size: int = 512,
+    prefill_chunk_size: int | None = 512,
+    backend: str = "hip_gfx1151",
 ) -> Qwen4ExpGGUFTextGenerator:
     return Qwen4ExpGGUFTextGenerator(
         model_path=model_path,
         weight_index=weight_index,
         model_plugin=model_plugin,
-        backend="hip_gfx1151",
+        backend=backend,
         vision_model_path=vision_model_path,
         max_sequence_length=max_sequence_length,
         resident_capacity=resident_capacity,
@@ -2036,8 +2058,10 @@ def make_qwen4_exp_ud_q4_k_xl_generator_gfx1151(
     max_sequence_length: int | None = None,
     resident_capacity: int | None = None,
     prefill_chunk_size: int | None = None,
+    backend: str = "hip_gfx1151",
 ) -> Qwen4ExpGGUFTextGenerator:
     return make_qwen4_exp_gguf_generator_gfx1151(
+        backend=backend,
         model_path=model_path,weight_index=weight_index,model_plugin=model_plugin,
         vision_model_path=vision_model_path,max_sequence_length=max_sequence_length,
         resident_capacity=resident_capacity,
@@ -2064,6 +2088,10 @@ register_text_generator(
 # Qwen4-35B-A3B's UD-Q4_K_XL is a second storage layout of the same architecture
 # (Q6_K / Q5_K down experts, IQ4_NL embeddings, merged tensors). It constructs
 # through the same generator; its execution-profile plans are registered apart.
+register_text_generator(
+    model="qwen4_exp_gguf", backend="hip_gfx1100", quant=QWEN4_35B_A3B_UD_Q4_K_XL,
+    factory=partial(make_qwen4_exp_ud_q4_k_xl_generator_gfx1151, backend="hip_gfx1100"),
+)
 register_text_generator(
     model="qwen4_exp_gguf",backend="hip_gfx1151",quant=QWEN4_35B_A3B_UD_Q4_K_XL,
     factory=make_qwen4_exp_ud_q4_k_xl_generator_gfx1151,

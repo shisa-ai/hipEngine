@@ -941,6 +941,10 @@ gguf_q6_k_gemv_bf16_bf16_out = _make_wrapper("gguf_q6_k", _symbol("gguf_q6_k", "
 gguf_q6_k_vocab_pack8_gemv_f32_f32_out = _make_pack8_wrapper(
     "gguf_q6_k", _symbol("gguf_q6_k", "pack8_gemv_f32_f32_out")
 )
+Q6_VOCAB_VERIFY_VARIANT = "vocab_verify_pair_dpp_f32_f32_out"
+gguf_q6_k_vocab_verify_pair_dpp_f32_f32_out = _make_pack8_wrapper(
+    "gguf_q6_k", _symbol("gguf_q6_k", Q6_VOCAB_VERIFY_VARIANT)
+)
 Q6_VOCAB_FIXED_DECODE_VARIANT = "vocab_pack8_k2048_pair_dpp_f32_f32_out"
 gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out = _make_pack8_wrapper(
     "gguf_q6_k", _symbol("gguf_q6_k", Q6_VOCAB_FIXED_DECODE_VARIANT)
@@ -1952,6 +1956,47 @@ def qwen4_exp_gr_down_pack8_decode(
     ))
 
 
+GDN_VERIFY_INPUTS_VARIANT = "gdn_verify_inputs_k2048_qkv8192_gate4096_f32"
+
+
+def qwen4_exp_gdn_verify_inputs(
+    x_ptr: int, qkv_ptr: int, gate_ptr: int, qkv_out: int, gate_out: int,
+    alpha_ptr: int, beta_ptr: int, alpha_out: int, beta_out: int, rows: int,
+    *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Project K=2048 into raw Q8 QKV/gate and two 32-head F32 coefficients."""
+    if not 2 <= rows <= 4:
+        raise ValueError("GDN verifier inputs require 2..4 rows")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_qwen4_exp_gdn_verify_inputs",
+                    [_VOID] * 9 + [_I64, _VOID])
+    _check_launch(runtime, fn(x_ptr, qkv_ptr, gate_ptr, qkv_out, gate_out,
+                              alpha_ptr, beta_ptr, alpha_out, beta_out, rows, stream))
+
+
+SHARED_VERIFY_GATE_VARIANT = "shared_verify_gate_k2048_n512_f32"
+
+
+def qwen4_exp_shared_verify_gate(
+    x_ptr: int, gate_ptr: int, up_ptr: int, output_ptr: int, rows: int,
+    *, scalar_ptr: int = 0, logits_ptr: int = 0, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Apply Q8_0 SiLU(gate) * up and optionally project a dense F32 gate vector."""
+    if bool(scalar_ptr) != bool(logits_ptr):
+        raise ValueError('shared scalar weight and logits must be supplied together')
+    if not 2 <= rows <= 4:
+        raise ValueError("shared verifier gate requires 2..4 rows")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(library, "hipengine_qwen4_exp_shared_verify_gate",
+                    [_VOID] * 6 + [_I64, _VOID])
+    _check_launch(runtime, fn(x_ptr, gate_ptr, up_ptr, output_ptr, scalar_ptr,
+                              logits_ptr, rows, stream))
+
+
 GR_DOWN_K256_COL2_DPP_VARIANT = "gr_down_k256_col2_dpp_decode"
 GR_UP_K256_DPP_VARIANT = "gr_up_mean_k256_dpp_decode"
 
@@ -1962,9 +2007,9 @@ def qwen4_exp_gr_down_k256_col2_dpp_decode(
     silu_scale: float, *, stream: int = 0, library: ctypes.CDLL | None = None,
     runtime: HipRuntime | None = None,
 ) -> None:
-    """Exact singleton rank-256 GR down and inject, with two output columns per block."""
-    if (rows, width, low_rank, silu_scale) != (1, 8192, 256, 0.25):
-        raise ValueError("tiled GR down requires one row, width 8192, rank 256 and scale 0.25")
+    """Exact rank-256 GR down and inject, with two output columns per block."""
+    if not 1 <= rows <= 65535 or (width, low_rank, silu_scale) != (8192, 256, 0.25):
+        raise ValueError("tiled GR down requires 1..65535 rows, width 8192, rank 256 and scale 0.25")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, "hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode",
@@ -1980,9 +2025,9 @@ def qwen4_exp_gr_up_mean_k256_dpp_decode(
     rows: int, branches: int, hidden: int, low_rank: int, *, stream: int = 0,
     library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
 ) -> None:
-    """Exact rank-256 singleton GR up with an ordered wave reduction."""
-    if (rows, branches, hidden, low_rank) != (1, 4, 2048, 256):
-        raise ValueError("tiled GR up requires one row, four branches, hidden 2048 and rank 256")
+    """Exact rank-256 GR up with an ordered wave reduction."""
+    if not 1 <= rows <= 65535 or (branches, hidden, low_rank) != (4, 2048, 256):
+        raise ValueError("tiled GR up requires 1..65535 rows, four branches, hidden 2048 and rank 256")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, "hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode",

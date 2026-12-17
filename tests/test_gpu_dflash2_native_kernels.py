@@ -233,6 +233,34 @@ def test_dflash2_grouped_conv_prepare_finish_red(
 # Top-16 rows
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize('vocab,top_k', [(4095, 16), (4096, 16), (4097, 16), (248320, 16), (8193, 7)])
+def test_top16_preserves_thread_order_on_ties(_dflash2_lib, _runtime, vocab, top_k):
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_top16_rows
+
+    rng = np.random.default_rng(31)
+    logits = rng.integers(-12, 13, (3, vocab)).astype(np.float32)
+    logits[0] = 0
+    logits[1, ::256] = 50
+    logits[1, -1] = 100
+    logits[2, ::7] = -np.inf
+    # The original merge consumes each thread's sorted list in thread order.
+    ids = np.arange(vocab)
+    expected = np.stack([np.lexsort((ids, ids % 256, -row))[:top_k] for row in logits])
+    bufs = []
+    try:
+        src = _upload(_runtime, bufs, logits)
+        out = _upload(_runtime, bufs, np.zeros(expected.shape, np.int32))
+        values = _upload(_runtime, bufs, np.zeros(expected.shape, np.float32))
+        dflash2_top16_rows(src.ptr, out.ptr, values.ptr, len(logits), vocab, top_k,
+                           library=_dflash2_lib, runtime=_runtime)
+        _runtime.device_synchronize()
+        np.testing.assert_array_equal(_download(_runtime, out, expected.shape, np.int32), expected)
+        np.testing.assert_array_equal(_download(_runtime, values, expected.shape, np.float32),
+                                      np.take_along_axis(logits, expected, axis=1))
+    finally:
+        _free_all(_runtime, bufs)
+
+
 def test_dflash2_top16_rows_red(_dflash2_lib, _runtime):
     from hipengine.kernels.cpu_reference.dflash2 import dflash2_topk
     from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_top16_rows
@@ -292,6 +320,34 @@ def _cpu_sliding_attention(q, k, v, qpos, kpos, *, window, is_causal):
                 p /= p.sum()
                 out[bi, qi, h] = np.sum(p[:, None] * v[bi, :, kvh, :].astype(np.float32), axis=0)
     return out
+
+
+@pytest.mark.parametrize('length,causal', [(31, True), (129, False), (520, True), (2056, True)])
+def test_sliding_attention_h128_matches_full_block_tree(_dflash2_lib, _runtime, length, causal):
+    from hipengine.kernels.hip_gfx1100.speculative.dflash2 import dflash2_sliding_attention_f32_bf16
+
+    rng = np.random.default_rng(length)
+    b, ql, qh, kvh, hd = 2, 8, 4, 2, 128
+    q = rng.standard_normal((b, ql, qh, hd), dtype=np.float32)
+    k = rng.standard_normal((b, length, kvh, hd), dtype=np.float32)
+    v = _to_bf16_bits(rng.standard_normal(k.shape, dtype=np.float32))
+    kp = np.arange(b * length, dtype=np.int32).reshape(b, length)
+    qp = np.ascontiguousarray(kp[:, -ql:])
+    bufs = []
+    try:
+        inputs = [_upload(_runtime, bufs, x).ptr for x in (q, k, v, qp, kp)]
+        out = _upload(_runtime, bufs, np.zeros(q.shape, np.uint16))
+        results = []
+        for threads in (256, 128):
+            dflash2_sliding_attention_f32_bf16(
+                *inputs, out.ptr, b, ql, length, qh, kvh, hd, threads=threads,
+                sliding_window=min(length - 3, 2048), is_causal=causal,
+                library=_dflash2_lib, runtime=_runtime)
+            _runtime.device_synchronize()
+            results.append(_download(_runtime, out, q.shape, np.uint16))
+        np.testing.assert_array_equal(*results)
+    finally:
+        _free_all(_runtime, bufs)
 
 
 def test_dflash2_sliding_attention_red(_dflash2_lib, _runtime):

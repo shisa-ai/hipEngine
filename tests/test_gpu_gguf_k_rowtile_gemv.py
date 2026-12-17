@@ -132,6 +132,25 @@ def _run(wrapper, x_host, qw, out_host):
     return out_host
 
 
+@pytest.mark.skipif(not _hip_available(), reason="HIP unavailable")
+@pytest.mark.parametrize("threads", [64, 128, 256])
+@pytest.mark.parametrize("rows", range(2, 9))
+def test_pack8_verifier_f32_reduction(rows, threads):
+    from functools import partial
+    from hipengine.kernels.hip_gfx1100.quant import gguf_k_gemv as g
+
+    k, n = 2048, 24
+    x = np.random.default_rng(rows).standard_normal((rows, k), dtype=np.float32)
+    qw = make_q8_0_weight(n, k)
+    ref, got = [
+        _run(partial(fn, threads=threads), x, qw, np.empty((rows, n), np.float32))
+        for fn in (g.gguf_q8_0_gemv_f32_f32_out, g.gguf_q8_0_gemv_rowtile_f32_f32_out)
+    ]
+    np.testing.assert_array_equal(got.view(np.uint32), ref.view(np.uint32))
+    w = np.stack([_q8_0_dequant(row, k) for row in qw])
+    np.testing.assert_allclose(got, x.astype(np.float64) @ w.T, atol=1e-4, rtol=1e-5)
+
+
 def test_gguf_k_rowtile_registry_binds() -> None:
     register_gguf_k_gemv_kernels()
     for quant in ("gguf_q8_0", "gguf_q5_k", "gguf_q6_k"):

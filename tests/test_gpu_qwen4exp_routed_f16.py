@@ -28,12 +28,14 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     qwen4_exp_q5_1_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out,
     qwen4_exp_q5_k_routed_f16_linear_bf16_bf16_out,
+    qwen4_exp_q5_k_verify_gate_up,
     qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_routed_f16_tile_map,
+    qwen4_exp_routed_f16_verify_map,
     routed_f16_tile_capacity,
 )
-from hipengine.quant.gguf import GGMLQuantizationType
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
 from tests._gguf_synthetic_weights import (
     make_q4_k_weight,
     make_q5_k_weight,
@@ -166,6 +168,99 @@ def _assert_close(actual: np.ndarray, reference: np.ndarray) -> None:
     kl = np.sum(np.exp(ref_logp) * (ref_logp - cand_logp), axis=-1)
     assert float(kl.max()) <= 0.05
     assert np.mean(reference.argmax(axis=-1) == actual.argmax(axis=-1)) >= 0.9
+
+
+@pytest.mark.parametrize('lanes', [1, 8, 16, 24, 31, 32])
+@pytest.mark.parametrize('distinct', [1, 4, 256])
+def test_verify_map_groups_lanes_and_emits_one_tile_per_expert(device, lanes, distinct):
+    rng = np.random.default_rng(lanes + distinct)
+    selected = rng.integers(0, distinct, lanes, dtype=np.int64)
+    selected[-1] = distinct - 1
+    weights = rng.normal(size=lanes).astype(np.float32)
+    order = selected.argsort(kind='stable')
+    expected = (
+        np.searchsorted(selected[order], np.arange(257)), order, selected[order], weights[order],
+    )
+    outputs = [device.upload(np.empty_like(a)) for a in expected]
+    tiles = np.full(lanes, -1, dtype=np.int32)
+    count = np.zeros(1, dtype=np.int32)
+    tile_dev, count_dev = device.upload(tiles), device.upload(count)
+    qwen4_exp_routed_f16_verify_map(
+        device.upload(selected).ptr, device.upload(weights).ptr, *(b.ptr for b in outputs),
+        tile_dev.ptr, count_dev.ptr, lanes, library=device.library, runtime=device.runtime,
+    )
+    for buf, ref in zip(outputs, expected, strict=True):
+        np.testing.assert_array_equal(device.download(buf, ref), ref)
+    active = np.unique(selected)
+    assert device.download(count_dev, count)[0] == len(active)
+    tiles = device.download(tile_dev, tiles)
+    np.testing.assert_array_equal(np.sort(tiles[:len(active)]), active)
+    assert (tiles[len(active):] == -1).all()
+
+
+@pytest.mark.parametrize('make,gate_up', [
+    (make_q4_k_weight, qwen4_exp_q4_k_routed_f16_gate_up_silu_bf16_bf16_out),
+    (make_q5_k_weight, qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out),
+    (make_q5_k_weight, qwen4_exp_q5_k_verify_gate_up),
+])
+@pytest.mark.parametrize('width', [65, 512])
+def test_four_row_gate_matches_wide_tile(device, make, gate_up, width):
+    # Distinct experts per token: one tile per active expert at either width.
+    bounds = np.array([0, 4, 4, 6, 7, 10], dtype=np.int64)
+    lanes = np.array([0, 3, 6, 9, 1, 7, 4, 2, 5, 11], dtype=np.int64)
+    bits, _ = _inputs(4, 2048, seed=width)
+    gate = _expert_weights(make, 5, width, 2048)
+    b, tiles, count, capacity, _, _ = _tile_map(device, bounds, 64)
+    outputs = []
+    for tile_rows in (64, 4):
+        host = np.full((12, width), _SENTINEL, dtype=np.uint16)
+        out = device.upload(host)
+        gate_up(
+            device.upload(bits).ptr, b.ptr, tiles.ptr, count.ptr,
+            device.upload(gate).ptr, device.upload(np.ascontiguousarray(gate[::-1])).ptr,
+            out.ptr, 2048, width, tile_rows=tile_rows, tile_capacity=capacity,
+            row_lanes_ptr=device.upload(lanes).ptr, top_k=3,
+            library=device.library, runtime=device.runtime,
+        )
+        outputs.append(device.download(out, host))
+    np.testing.assert_array_equal(*outputs)
+    assert (outputs[1][10:] == _SENTINEL).all()
+
+
+@pytest.mark.parametrize('rows', [1, 2, 3, 4, 7, 33, 63, 64, 65, 4096])
+def test_q5_verify_gate_rounds_projections_before_silu(device, rows):
+    k, n, top_k = (2048, 512, 8) if 2 <= rows <= 4 else (256, 70, 2)
+    bounds = np.arange(top_k + 1, dtype=np.int64) * rows
+    lanes = np.arange(rows * top_k, dtype=np.int64).reshape(rows, top_k).T.copy().ravel()
+    bits, x = _inputs(rows, k, seed=rows)
+    gate = _expert_weights(make_q5_k_weight, top_k, n, k)
+    up = np.ascontiguousarray(gate[::-1])
+    b, tiles, count, capacity, _, _ = _tile_map(device, bounds, 64)
+    host = np.empty((rows * top_k, n), dtype=np.uint16)
+    out = device.upload(host)
+    qwen4_exp_q5_k_verify_gate_up(
+        device.upload(bits).ptr, b.ptr, tiles.ptr, count.ptr,
+        device.upload(gate).ptr, device.upload(up).ptr, out.ptr, k, n,
+        tile_rows=64, tile_capacity=capacity, row_lanes_ptr=device.upload(lanes).ptr,
+        top_k=top_k, library=device.library, runtime=device.runtime,
+    )
+
+    def projected(weights):
+        # Synthetic scales are binary fractions exactly representable in F16.
+        # Round each decoded weight to the WMMA operand before the F64 dot.
+        activations = x.astype(np.float16).astype(np.float64)
+        ref = np.concatenate([
+            activations @ dequantize_gguf_data(w, GGMLQuantizationType.Q5_K).astype(np.float16).T
+            for w in weights
+        ])
+        return _from_bf16(_to_bf16(ref)).astype(np.float64)
+
+    g = projected(gate)
+    reference = g / (1 + np.exp(-g)) * projected(up)
+    actual = _from_bf16(device.download(out, host))
+    error = np.linalg.norm(actual - reference) / np.linalg.norm(reference)
+    assert error <= 2e-3, (rows, error, np.max(abs(actual - reference)))
+    _assert_close(actual, reference)
 
 
 @pytest.mark.parametrize("tile_rows", [16, 48, 64, 128])

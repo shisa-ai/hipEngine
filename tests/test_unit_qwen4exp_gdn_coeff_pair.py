@@ -5,6 +5,37 @@ import pytest
 from hipengine.runtime import qwen4_exp_runner as runner
 
 
+@pytest.mark.parametrize('rows', [1, 2, 3, 4, 5, 17])
+def test_gdn_verify_inputs_admission(monkeypatch, rows):
+    def weight(layout, quant, n):
+        spec = SimpleNamespace(layout=layout, quant_key=quant, source=SimpleNamespace(shape=(n, 2048)))
+        return SimpleNamespace(backend='hip_gfx1100', spec=spec)
+
+    weights = {
+        'attn_qkv': weight(runner.LAYOUT_RAW_GGUF, 'gguf_q8_0', 8192),
+        'attn_gate': weight(runner.LAYOUT_RAW_GGUF, 'gguf_q8_0', 4096),
+        'ssm_alpha': weight(runner.LAYOUT_DENSE_F32, 'f32', 32),
+        'ssm_beta': weight(runner.LAYOUT_DENSE_F32, 'f32', 32),
+    }
+    select = runner._gdn_verify_inputs_kernel
+    args = (weights, rows, 2048, 8192, 4096, 32)
+    kernel = object()
+    monkeypatch.setattr(runner, 'resolve', lambda **kw: kernel)
+    monkeypatch.setattr(runner, 'is_registered', lambda key: False)
+    assert select(*args) is None
+    monkeypatch.setattr(runner, 'is_registered', lambda key: key.quant == 'gguf_q8_0')
+    assert select(*args) is (kernel if 2 <= rows <= 4 else None)
+    assert select(weights, rows, 2048, 4096, 4096, 32) is None
+    for owner, attr, value in ((weights['attn_gate'].spec, 'quant_key', 'gguf_q5_k'),
+                               (weights['attn_qkv'].spec, 'layout', 'packed'),
+                               (weights['ssm_alpha'].spec, 'layout', 'packed'),
+                               (weights['ssm_beta'], 'backend', 'other'),
+                               (weights['ssm_beta'].spec.source, 'shape', (32, 1024))):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, attr, value)
+            assert select(*args) is None
+
+
 @pytest.mark.parametrize('rows,k,n,layout,registered,expected', [
     (1, 2048, 32, 'dense_f32', True, True),
     (777, 2048, 32, 'dense_f32', True, True),

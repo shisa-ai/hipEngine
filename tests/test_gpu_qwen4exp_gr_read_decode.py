@@ -122,7 +122,8 @@ def run_read(rows, hidden, low_rank, *, inject=True, iters=0, dpp_up=False, dpp_
 
 @pytest.mark.parametrize(
     "rows,hidden,low_rank,inject",
-    [(1, 2560, 320, True), (1, 2560, 320, False), (3, 2560, 320, True), (2, 512, 64, True)],
+    [(1, 2560, 320, True), (1, 2560, 320, False), (3, 2560, 320, True), (2, 512, 64, True),
+     (63, 2048, 256, False), (64, 2048, 256, False)],
 )
 def test_decode_read_is_bit_identical_to_the_chain(rows, hidden, low_rank, inject):
     out, _ = run_read(rows, hidden, low_rank, inject=inject)
@@ -132,9 +133,19 @@ def test_decode_read_is_bit_identical_to_the_chain(rows, hidden, low_rank, injec
     assert np.isfinite(out["mixed_c"].view(np.float32)).all()
 
 
+@pytest.mark.parametrize('rows', [2, 3, 4, 5, 8, 17, 64])
+@pytest.mark.parametrize('inject', [True, False])
+def test_verifier_dpp_rows_match_the_chain(rows, inject):
+    out, _ = run_read(rows, 2048, 256, inject=inject, dpp_down=True, dpp_up=True)
+    for name in ('low', 'inject', 'mixed'):
+        np.testing.assert_array_equal(out[name + '_c'], out[name + '_p'])
+        assert np.isfinite(out[name + '_c'].view(np.float32)).all()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 13])
 @pytest.mark.parametrize("inject", [True, False])
-def test_singleton_dpp_up_is_bit_identical_to_the_chain(inject):
-    out, _ = run_read(1, 2048, 256, inject=inject, dpp_up=True)
+def test_dpp_up_alone_is_bit_identical_to_the_chain(rows, inject):
+    out, _ = run_read(rows, 2048, 256, inject=inject, dpp_up=True)
     for name in ("low", "inject", "mixed"):
         np.testing.assert_array_equal(out[name + "_c"], out[name + "_p"])
     assert np.isfinite(out["mixed_c"].view(np.float32)).all()

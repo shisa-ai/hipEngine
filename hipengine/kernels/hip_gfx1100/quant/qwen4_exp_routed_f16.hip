@@ -171,7 +171,8 @@ __device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
   hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
 
-template<WeightType kType, int BM, int BN, int BK, bool kPair = false>
+template<WeightType kType, int BM, int BN, int BK, bool kPair = false,
+         bool kRoundPair = false>
 __launch_bounds__(256) __global__
     void RoutedF16GEMMKernel(const void* __restrict__ w,
                              const std::uint16_t* __restrict__ x,
@@ -190,9 +191,10 @@ __launch_bounds__(256) __global__
   }
   static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
   static_assert(!kPair || BM == 128);
-  static_assert(BN % 16 == 0 && BN / 16 <= 8);
+  constexpr bool kShortPair = kPair && BN == 4;
+  static_assert(kShortPair || (BN % 16 == 0 && BN / 16 <= 8));
   static_assert(BK == 2, "one stage is one 32-byte Q4_K nibble group");
-  constexpr int kTokTiles = BN / 16;
+  constexpr int kTokTiles = kShortPair ? 1 : BN / 16;
   constexpr int kWaveRowTiles = BM / 128;  // 16-row tiles per wave
   constexpr bool kQ5 = kType == WeightType::kQ5_1;
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
@@ -285,7 +287,7 @@ __launch_bounds__(256) __global__
   std::uint32_t f_high[kWaveRowTiles];
   std::uint32_t f_dm[kWaveRowTiles];  ///< Q5_1: d | m; Q8_0: d
   int f_sb32[kWaveRowTiles];          ///< Q4_K: the K block in its superblock
-  constexpr int kActFetch = BN <= 64 ? 2 : 4;
+  constexpr int kActFetch = kShortPair ? 1 : (BN <= 64 ? 2 : 4);
   uint4 a_data[kActFetch];
 
   // Activation fetch: BN tokens x (BK * 64) bytes per stage in 16-byte
@@ -585,7 +587,8 @@ __launch_bounds__(256) __global__
             continue;
         }
         const uint4* frag =
-            s_act + ((kb * 4) * kActStride) + (j * 16) + sub_lane;
+            s_act + ((kb * 4) * kActStride) + (j * 16) +
+            (kShortPair ? sub_lane % 4 : sub_lane);
         uint4 b[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
@@ -615,7 +618,40 @@ __launch_bounds__(256) __global__
     __syncthreads();
   }
 
-  if constexpr (kPair) {
+  if constexpr (kShortPair) {
+    // WMMA repeats the four staged tokens across the fragment. Only the
+    // first copy is live. Pass up to the partner gate wave in register
+    // order instead of transposing both fragments through shared memory.
+    float* up = reinterpret_cast<float*>(lds);
+    const int token = t_local + sub_lane;
+    const bool live = sub_lane < BN && token < bucket_rows;
+    if (wave_id >= 4 && live) {
+#pragma unroll
+      for (int l = 0; l < 8; ++l) up[l * 128 + tid - 128] = acc[0][0][l];
+    }
+    __syncthreads();
+    if (wave_id < 4 && live) {
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        float g = acc[0][0][l];
+        float u = up[l * 128 + tid];
+        float value;
+        if constexpr (kRoundPair) {
+          g = __uint_as_float(unsigned(F32ToBf16(g)) << 16);
+          u = __uint_as_float(unsigned(F32ToBf16(u)) << 16);
+          value = g * SigmoidF(g) * u;
+        } else {
+          float product = u * g;
+          asm volatile("" : "+v"(product));
+          value = product * SigmoidF(g);
+          asm volatile("" : "+v"(value));
+        }
+        const int r = r_block + wave_id * 16 + 2 * l + half_id;
+        if (r < m_i) out_bf16[(bucket_begin + token) * m + r] = F32ToBf16(value);
+      }
+    }
+    return;
+  } else if constexpr (kPair) {
     // Four waves compute gate rows and four compute the matching up rows.
     // Pair them in the existing LDS allocation, keeping the K accumulation
     // order and avoiding the gate's F32 write/read between projections.
@@ -647,6 +683,14 @@ __launch_bounds__(256) __global__
             std::uint16_t values[2];
 #pragma unroll
             for (int v = 0; v < 2; ++v) {
+              if constexpr (kRoundPair) {
+                // Match the verifier's BF16 projection boundary without
+                // materializing both projections in global memory.
+                const float gate = __uint_as_float(unsigned(F32ToBf16(base[idx + v])) << 16);
+                const float up = __uint_as_float(unsigned(F32ToBf16(base[idx + v + 4 * plane])) << 16);
+                values[v] = F32ToBf16(gate * SigmoidF(gate) * up);
+                continue;
+              }
               float product = base[idx + v + 4 * plane] * base[idx + v];
               asm volatile("" : "+v"(product));
               float value = product * SigmoidF(base[idx + v]);
@@ -750,6 +794,43 @@ __launch_bounds__(256) __global__
   }
 }
 
+// One thread per expert computes its exclusive prefix. The first wave also
+// ranks lanes stably and elects one tile writer per distinct expert. Tile
+// order is independent of the sorted row order; consumers use bounds[e].
+__global__ void VerifyMapKernel(
+    const std::int64_t* selected, const float* weights, std::int64_t* bounds,
+    std::int64_t* lanes, std::int64_t* ids, float* sorted_weights,
+    std::int32_t* tiles, std::int32_t* count, int n) {
+  const int t = threadIdx.x;
+  __shared__ int experts[32];
+  if (t < 32) experts[t] = t < n ? static_cast<int>(selected[t]) : 256;
+  __syncthreads();
+  const int key = t < 32 ? experts[t] : 256;
+  int rank = 0, start = 0;
+  bool first = t < n;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const int e = experts[i];
+    start += e < t;
+    rank += e < key || (e == key && i < t);
+    first &= i >= t || e != key;
+  }
+  bounds[t] = start;
+  if (t < 32) {
+    const unsigned mask = __ballot(first);
+    if (t == 0) {
+      bounds[256] = n;
+      *count = __popc(mask);
+    }
+    if (t < n) {
+      lanes[rank] = t;
+      ids[rank] = key;
+      sorted_weights[rank] = weights[t];
+    }
+    if (first) tiles[__popc(mask & ((1u << t) - 1))] = key;
+  }
+}
+
 /// One block: expands the grouped prefix into (expert, macro tile) entries
 /// of `tile_rows` grouped rows each and publishes the live tile count.
 __global__ void RoutedTileMapKernel(const std::int64_t* __restrict__ bounds,
@@ -790,7 +871,7 @@ __global__ void RoutedTileMapKernel(const std::int64_t* __restrict__ bounds,
   }
 }
 
-template<WeightType kType, int BN>
+template<WeightType kType, int BN, bool kRoundPair = false>
 int LaunchPair(const void* gate, const void* up, const std::uint16_t* x,
                const std::int32_t* tiles, const std::int32_t* n_tiles,
                const std::int64_t* bounds, std::uint16_t* out, std::size_t m,
@@ -798,7 +879,7 @@ int LaunchPair(const void* gate, const void* up, const std::uint16_t* x,
                const std::int64_t* row_lanes = nullptr,
                std::int32_t top_k = 1) {
   const dim3 grid(static_cast<unsigned int>((m + 63) / 64), capacity);
-  hipLaunchKernelGGL((RoutedF16GEMMKernel<kType, 128, BN, 2, true>), grid,
+  hipLaunchKernelGGL((RoutedF16GEMMKernel<kType, 128, BN, 2, true, kRoundPair>), grid,
                      dim3(kThreads), 0, stream, gate, x, tiles, n_tiles,
                      bounds, out, m, k, up, row_lanes, top_k);
   return static_cast<int>(hipGetLastError());
@@ -818,6 +899,16 @@ int LaunchSingle(const void* w, const std::uint16_t* x,
 }
 
 }  // namespace
+
+extern "C" int hipengine_qwen4_exp_routed_f16_verify_map(
+    const std::int64_t* selected, const float* weights, std::int64_t* bounds,
+    std::int64_t* lanes, std::int64_t* ids, float* sorted_weights,
+    std::int32_t* tiles, std::int32_t* count, int n, hipStream_t stream) {
+  if (n < 1 || n > 32) return hipErrorInvalidValue;
+  VerifyMapKernel<<<1, 256, 0, stream>>>(
+      selected, weights, bounds, lanes, ids, sorted_weights, tiles, count, n);
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_qwen4_exp_routed_f16_tile_map(
     const std::int64_t* bounds, std::int32_t* tiles, std::int32_t* n_tiles,
@@ -856,6 +947,16 @@ extern "C" int hipengine_qwen4_exp_routed_f16_gate_up_silu_bf16_indexed(
   const auto cap = static_cast<std::uint32_t>(capacity);
   const auto um = static_cast<std::size_t>(m);
   const auto uk = static_cast<std::size_t>(k);
+  if (type == WeightType::kQ4_K && tile_rows == 4) {
+    return LaunchPair<WeightType::kQ4_K, 4>(gate, up, x, tiles, n_tiles,
+                                            bounds, out, um, uk, cap, stream,
+                                            row_lanes, top_k);
+  }
+  if (type == WeightType::kQ5_K && tile_rows == 4) {
+    return LaunchPair<WeightType::kQ5_K, 4>(gate, up, x, tiles, n_tiles,
+                                            bounds, out, um, uk, cap, stream,
+                                            row_lanes, top_k);
+  }
   if (type == WeightType::kQ4_K && tile_rows == 64) {
     return LaunchPair<WeightType::kQ4_K, 64>(gate, up, x, tiles, n_tiles,
                                              bounds, out, um, uk, cap, stream,
@@ -877,6 +978,27 @@ extern "C" int hipengine_qwen4_exp_routed_f16_gate_up_silu_bf16_indexed(
                                              row_lanes, top_k);
   }
   return static_cast<int>(hipErrorInvalidValue);
+}
+
+extern "C" int hipengine_qwen4_exp_q5_k_verify_gate_up(
+    const void* gate, const void* up, std::int64_t ggml_type,
+    const std::uint16_t* x, const std::int32_t* tiles,
+    const std::int32_t* n_tiles, const std::int64_t* bounds,
+    std::uint16_t* out, std::int64_t m, std::int64_t k,
+    std::int64_t tile_rows, std::int64_t capacity,
+    const std::int64_t* row_lanes, std::int64_t top_k, hipStream_t stream) {
+  if (!gate || !up || !x || !tiles || !n_tiles || !bounds || !out || !row_lanes ||
+      m <= 0 || k <= 0 || k % 256 || capacity <= 0 || top_k <= 0 || top_k > 1024 ||
+      (tile_rows != 4 && tile_rows != 64) ||
+      static_cast<WeightType>(ggml_type) != WeightType::kQ5_K) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (tile_rows == 4) {
+    return LaunchPair<WeightType::kQ5_K, 4, true>(
+        gate, up, x, tiles, n_tiles, bounds, out, m, k, capacity, stream, row_lanes, top_k);
+  }
+  return LaunchPair<WeightType::kQ5_K, 64, true>(
+      gate, up, x, tiles, n_tiles, bounds, out, m, k, capacity, stream, row_lanes, top_k);
 }
 
 extern "C" int hipengine_qwen4_exp_routed_f16_gate_up_silu_bf16(

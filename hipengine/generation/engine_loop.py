@@ -3009,6 +3009,7 @@ class ResidentEngineLoop:
             work = self.scheduler.next_round_robin_prefill_work(
                 chunk_size=min(self.prefill_chunk_size, prefill_budget),
                 ready=ready if callable(ready) else None,
+                quantum=getattr(self.runner, "prefill_quantum", None),
             )
             if work is None:
                 break

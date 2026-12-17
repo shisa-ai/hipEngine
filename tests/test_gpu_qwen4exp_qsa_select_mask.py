@@ -72,7 +72,9 @@ class _Device:
             free(dev, runtime=self.runtime)
 
 
-@pytest.mark.parametrize("first_position,rows", [(2051, 70), (2051, 16), (6000, 33)])
+@pytest.mark.parametrize("first_position,rows", [
+    (63, 1), (64, 2), (4093, 8), (2051, 15), (2051, 16), (2051, 17), (6000, 33), (2051, 70),
+])
 def test_causal_scorer_matches_tiled_scorer_on_visible_blocks(first_position, rows):
     rng = np.random.default_rng(first_position + rows)
     blocks = (first_position + rows) // RATIO

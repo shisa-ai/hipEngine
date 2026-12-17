@@ -18,6 +18,7 @@ import numpy as np
 
 from hipengine.kvcache import resolve_prefix_cache_mode
 from hipengine.runtime.qwen4_exp_prefix_cache import (
+    MIN_BRANCH_SUFFIX_TOKENS,
     MIN_CAPTURE_SPACING_TOKENS,
     MIN_PREFIX_TOKENS,
     PrefixCacheUnsupported,
@@ -71,12 +72,16 @@ class Qwen4ExpServingPrefix:
             return None
         length = len(row.prompt_ids)
         chunk = max(1, int(self.generator.runner.prefill_chunk_size))
+        # Restore on the same boundaries a cold prefill would use. Otherwise
+        # an earlier turn can strand a short suffix on the scalar route.
+        plan_grid = getattr(row.runner, "prefill_chunk_grid", None)
+        grid = plan_grid(length) if callable(plan_grid) else None
         restored = 0
         if length <= MIN_PREFIX_TOKENS:
             row.prefix_reason = "prompt_too_short"
         else:
             started = time.perf_counter()
-            lookup = cache.lookup(row.prompt_ids, need_draft=row.draft is not None)
+            lookup = cache.lookup(row.prompt_ids, need_draft=row.draft is not None, chunk_grid=grid)
             row.prefix_lookup = True
             row.prefix_matched_tokens = int(lookup.matched_tokens)
             snapshot = lookup.snapshot
@@ -110,7 +115,10 @@ class Qwen4ExpServingPrefix:
         targets = [(target, length - 1, "grid") for target in capture_targets(length, chunk)
                    if target > restored + MIN_CAPTURE_SPACING_TOKENS // 2]
         matched = int(getattr(row, "prefix_matched_tokens", 0))
-        if restored + MIN_CAPTURE_SPACING_TOKENS <= matched < length:
+        if grid is not None:
+            if grid[1] > restored:
+                targets.append((grid[1], grid[1], "grid"))
+        elif restored + MIN_CAPTURE_SPACING_TOKENS <= matched < length:
             # A new branch off cached history: checkpoint near the divergence so
             # the next branch from the same point restores there.
             targets.append((max(restored + 1, matched - chunk + 1), matched, "divergence"))
@@ -130,6 +138,26 @@ class Qwen4ExpServingPrefix:
         row.prefill_tokens_seen = 0
 
     # -- prefill ----------------------------------------------------------
+
+    @staticmethod
+    def _prefix_chunk_length(row, length: int) -> int:
+        """Stop at a known branch point rather than checkpointing past it."""
+        start = row.prefill_tokens_seen
+        for earliest, depth, kind in row.prefix_targets:
+            if kind != "divergence" or not start < depth < start + length:
+                continue
+            # The row-split recurrence cycles through three four-token windows.
+            # Restarting mid-cycle changes FP32 rounding, which can change
+            # expert selection. Preserve the phase relative to this append.
+            cycle = 3 * 4
+            # A narrow suffix switches projection arithmetic and was slower
+            # than a wide tail on short edits. Replay some shared rows instead.
+            limit = min(depth, start + length - MIN_BRANCH_SUFFIX_TOKENS)
+            split = limit - (limit - start) % cycle
+            if (split >= earliest and split > start
+                    and split - row.prefix_last_capture >= MIN_CAPTURE_SPACING_TOKENS):
+                return split - start
+        return length
 
     def _capture_prefix(self, row) -> None:
         """Checkpoint a completed prefill boundary when it is worth keeping."""
