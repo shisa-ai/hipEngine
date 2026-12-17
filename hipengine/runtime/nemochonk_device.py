@@ -552,7 +552,7 @@ class NemochonkDeviceRunner:
     MAX_PREFILL_TOKENS = 512
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
     GROUPED_MAX_TOKENS = 64
-    GDP_PREFILL_MIN_TOKENS = 2
+    GDP_PREFILL_MIN_TOKENS = 32
     GDP_PREFILL_MAX_HOUSEHOLDER = 6
 
     def __init__(
@@ -1108,32 +1108,120 @@ class NemochonkDeviceRunner:
         next_streams = self.ws["streams_b"]
         hidden = spec.hidden_size
         streams_count = spec.num_residual_streams
+        blocks = spec.blocks
 
-        for block in spec.blocks:
-            b = block.index
-            self.glue.wide_read(
-                streams,
-                w.ptr(f"b{b}.attn_read"),
-                w.ptr(f"b{b}.input_norm"),
-                self.ws["normed"],
+        def next_read_target(block_pos: int, for_ffn: bool):
+            block = blocks[block_pos]
+            if not for_ffn and block.has_ffn:
+                b = block.index
+                return (
+                    self.ws["ffn_input"],
+                    w.ptr(f"b{b}.ffn_read"),
+                    w.ptr(f"b{b}.post_norm"),
+                    0,
+                    0,
+                    0,
+                )
+            if block_pos + 1 < len(blocks):
+                nb = blocks[block_pos + 1]
+                nbi = nb.index
+                if nb.is_moe:
+                    return (
+                        self.ws["normed"],
+                        w.ptr(f"b{nbi}.attn_read"),
+                        w.ptr(f"b{nbi}.input_norm"),
+                        w.ptr(f"b{nbi}.shortcut_read"),
+                        w.ptr(f"b{nbi}.shortcut_norm"),
+                        self.ws["shortcut_normed"],
+                    )
+                return (
+                    self.ws["normed"],
+                    w.ptr(f"b{nbi}.attn_read"),
+                    w.ptr(f"b{nbi}.input_norm"),
+                    0,
+                    0,
+                    0,
+                )
+            return (
+                self.ws["final_hidden"],
+                w.ptr("final_read"),
+                w.ptr("final_norm"),
+                0,
+                0,
+                0,
+            )
+
+        def wide_write_fused(
+            streams_in, update, extra_update, write_logit, retention_logit, out,
+            has_extra, target,
+        ):
+            next_out, next_logit, next_norm, next_slogit, next_snorm, next_sout = target
+            self.glue.wide_write(
+                streams_in,
+                update,
+                extra_update,
+                write_logit,
+                retention_logit,
+                spec.wide_residual_max_forget,
+                out,
                 tokens,
                 hidden,
                 streams_count,
+                has_extra,
+                next_logit,
+                next_norm,
+                next_out,
+                next_slogit,
+                next_snorm,
+                next_sout,
                 spec.rms_norm_eps,
             )
-            if block.is_moe:
-                # shortcut_moe_pos1 reads the block-input residual streams before
-                # the mixer writes its update.
+
+        if blocks:
+            first = blocks[0]
+            fb = first.index
+            if first.is_moe:
+                # Co-compute the attention read and shortcut read from one pass
+                # over the block-input residual streams.
                 self.glue.wide_read(
                     streams,
-                    w.ptr(f"b{b}.shortcut_read"),
-                    w.ptr(f"b{b}.shortcut_norm"),
+                    w.ptr(f"b{fb}.attn_read"),
+                    w.ptr(f"b{fb}.input_norm"),
+                    self.ws["normed"],
+                    tokens,
+                    hidden,
+                    streams_count,
+                    spec.rms_norm_eps,
+                    w.ptr(f"b{fb}.shortcut_read"),
+                    w.ptr(f"b{fb}.shortcut_norm"),
                     self.ws["shortcut_normed"],
+                )
+            else:
+                self.glue.wide_read(
+                    streams,
+                    w.ptr(f"b{fb}.attn_read"),
+                    w.ptr(f"b{fb}.input_norm"),
+                    self.ws["normed"],
                     tokens,
                     hidden,
                     streams_count,
                     spec.rms_norm_eps,
                 )
+        else:
+            self.glue.wide_read(
+                streams,
+                w.ptr("final_read"),
+                w.ptr("final_norm"),
+                self.ws["final_hidden"],
+                tokens,
+                hidden,
+                streams_count,
+                spec.rms_norm_eps,
+            )
+
+        for block_pos, block in enumerate(blocks):
+            b = block.index
+            mixer_next = next_read_target(block_pos, False)
             if block.is_gdp:
                 in_rows = spec.gdp_conv_dim + spec.gdp_output_dim
                 self._gemm_bf16(
@@ -1212,18 +1300,15 @@ class NemochonkDeviceRunner:
                     self.ws["gdp_gated"], w.ptr(f"b{b}.gdp_o_proj"),
                     self.ws["update"], tokens, spec.gdp_output_dim, hidden,
                 )
-                self.glue.wide_write(
+                wide_write_fused(
                     streams,
                     self.ws["update"],
                     0,
                     w.ptr(f"b{b}.attn_write"),
                     w.ptr(f"b{b}.attn_ret"),
-                    spec.wide_residual_max_forget,
                     next_streams,
-                    tokens,
-                    hidden,
-                    streams_count,
                     0,
+                    mixer_next,
                 )
             else:
                 q_width = spec.q_width
@@ -1270,32 +1355,20 @@ class NemochonkDeviceRunner:
                     self.ws["attn_out"], w.ptr(f"b{b}.attn_o_proj"),
                     self.ws["update"], tokens, q_width, hidden,
                 )
-                self.glue.wide_write(
+                wide_write_fused(
                     streams,
                     self.ws["update"],
                     0,
                     w.ptr(f"b{b}.attn_write"),
                     w.ptr(f"b{b}.attn_ret"),
-                    spec.wide_residual_max_forget,
                     next_streams,
-                    tokens,
-                    hidden,
-                    streams_count,
                     0,
+                    mixer_next,
                 )
             streams, next_streams = next_streams, streams
             if not block.has_ffn:
                 continue
-            self.glue.wide_read(
-                streams,
-                w.ptr(f"b{b}.ffn_read"),
-                w.ptr(f"b{b}.post_norm"),
-                self.ws["ffn_input"],
-                tokens,
-                hidden,
-                streams_count,
-                spec.rms_norm_eps,
-            )
+            ffn_next = next_read_target(block_pos, True)
             if block.ffn == "dense":
                 inter = spec.intermediate_size
                 self._gemm_bf16(
@@ -1310,18 +1383,15 @@ class NemochonkDeviceRunner:
                     self.ws["ffn_hidden"], w.ptr(f"b{b}.ffn_w2"), self.ws["ffn_update"],
                     tokens, inter, hidden,
                 )
-                self.glue.wide_write(
+                wide_write_fused(
                     streams,
                     self.ws["ffn_update"],
                     0,
                     w.ptr(f"b{b}.ffn_write"),
                     w.ptr(f"b{b}.ffn_ret"),
-                    spec.wide_residual_max_forget,
                     next_streams,
-                    tokens,
-                    hidden,
-                    streams_count,
                     0,
+                    ffn_next,
                 )
             else:
                 latent = spec.expert_latent_dim
@@ -1466,31 +1536,17 @@ class NemochonkDeviceRunner:
                     self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
                     self.ws["ffn_update"], tokens, shared_inter, hidden,
                 )
-                self.glue.wide_write(
+                wide_write_fused(
                     streams,
                     self.ws["routed_update"],
                     self.ws["ffn_update"],
                     w.ptr(f"b{b}.ffn_write"),
                     w.ptr(f"b{b}.ffn_ret"),
-                    spec.wide_residual_max_forget,
                     next_streams,
-                    tokens,
-                    hidden,
-                    streams_count,
                     1,
+                    ffn_next,
                 )
             streams, next_streams = next_streams, streams
-
-        self.glue.wide_read(
-            streams,
-            w.ptr("final_read"),
-            w.ptr("final_norm"),
-            self.ws["final_hidden"],
-            tokens,
-            hidden,
-            streams_count,
-            spec.rms_norm_eps,
-        )
         if update_position:
             self.position = start_pos + tokens
         if not compute_logits:

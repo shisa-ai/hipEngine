@@ -282,27 +282,43 @@ __global__ void nemochonk_layer_norm_bf16_kernel(const uint16_t* x, const float*
   }
 }
 
-__global__ void nemochonk_wide_read_bf16_kernel(const uint16_t* streams, const float* read_logit,
-                                                const float* norm_weight, uint16_t* out, int rows, int hidden,
-                                                int stream_count, float eps) {
+__global__ void nemochonk_wide_read_bf16_kernel(
+    const uint16_t* streams, const float* read_logit, const float* norm_weight, uint16_t* out,
+    int rows, int hidden, int stream_count, float eps, const float* shortcut_logit,
+    const float* shortcut_norm_weight, uint16_t* shortcut_out) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   __shared__ float partial[33];
   const uint16_t* srow = streams + static_cast<int64_t>(row) * hidden * stream_count;
   uint16_t* orow = out + static_cast<int64_t>(row) * hidden;
+  uint16_t* shortcut_row = shortcut_out == nullptr
+                               ? nullptr
+                               : shortcut_out + static_cast<int64_t>(row) * hidden;
+  const bool has_shortcut = shortcut_row != nullptr;
   float factors[8];
+  float shortcut_factors[8];
   for (int s = 0; s < stream_count; ++s) {
     factors[s] = bf16_round(sigmoidf_n(read_logit[s]));
+    if (has_shortcut) shortcut_factors[s] = bf16_round(sigmoidf_n(shortcut_logit[s]));
   }
   float sum = 0.0f;
+  float shortcut_sum = 0.0f;
   for (int d = tid; d < hidden; d += blockDim.x) {
     float mixed = 0.0f;
+    float shortcut_mixed = 0.0f;
     for (int s = 0; s < stream_count; ++s) {
-      mixed += factors[s] * bf16_to_f32(srow[static_cast<int64_t>(s) * hidden + d]);
+      const float sv = bf16_to_f32(srow[static_cast<int64_t>(s) * hidden + d]);
+      mixed += factors[s] * sv;
+      if (has_shortcut) shortcut_mixed += shortcut_factors[s] * sv;
     }
     const float rounded = bf16_round(mixed);
     orow[d] = f32_to_bf16(rounded);
     sum += rounded * rounded;
+    if (has_shortcut) {
+      const float shortcut_rounded = bf16_round(shortcut_mixed);
+      shortcut_row[d] = f32_to_bf16(shortcut_rounded);
+      shortcut_sum += shortcut_rounded * shortcut_rounded;
+    }
   }
   const float variance = block_sum(sum, partial) / static_cast<float>(hidden);
   const float inv = rsqrtf(variance + eps);
@@ -310,29 +326,91 @@ __global__ void nemochonk_wide_read_bf16_kernel(const uint16_t* streams, const f
     const float v = bf16_to_f32(orow[d]);
     orow[d] = f32_to_bf16(v * inv * norm_weight[d]);
   }
+  if (has_shortcut) {
+    const float shortcut_variance =
+        block_sum(shortcut_sum, partial) / static_cast<float>(hidden);
+    const float shortcut_inv = rsqrtf(shortcut_variance + eps);
+    for (int d = tid; d < hidden; d += blockDim.x) {
+      const float v = bf16_to_f32(shortcut_row[d]);
+      shortcut_row[d] = f32_to_bf16(v * shortcut_inv * shortcut_norm_weight[d]);
+    }
+  }
 }
 
-__global__ void nemochonk_wide_write_bf16_kernel(const uint16_t* streams, const uint16_t* update,
-                                                 const uint16_t* extra_update, const float* write_logit,
-                                                 const float* retention_logit, float max_forget, uint16_t* out,
-                                                 int rows, int hidden, int stream_count, int has_extra) {
+__global__ void nemochonk_wide_write_bf16_kernel(
+    const uint16_t* streams, const uint16_t* update, const uint16_t* extra_update,
+    const float* write_logit, const float* retention_logit, float max_forget, uint16_t* out,
+    int rows, int hidden, int stream_count, int has_extra, const float* next_read_logit,
+    const float* next_norm_weight, uint16_t* next_normed, const float* next_shortcut_logit,
+    const float* next_shortcut_norm_weight, uint16_t* next_shortcut_normed, float eps) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
+  __shared__ float partial[33];
   const int64_t srow = static_cast<int64_t>(row) * hidden * stream_count;
   const int64_t urow = static_cast<int64_t>(row) * hidden;
+  uint16_t* next_row = next_normed == nullptr
+                           ? nullptr
+                           : next_normed + static_cast<int64_t>(row) * hidden;
+  uint16_t* next_shortcut_row = next_shortcut_normed == nullptr
+                                    ? nullptr
+                                    : next_shortcut_normed + static_cast<int64_t>(row) * hidden;
+  const bool has_next = next_row != nullptr;
+  const bool has_next_shortcut = next_shortcut_row != nullptr;
   float writes[8];
   float retentions[8];
+  float next_factors[8];
+  float next_shortcut_factors[8];
   for (int s = 0; s < stream_count; ++s) {
     writes[s] = 2.0f * sigmoidf_n(write_logit[s]);
     retentions[s] = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
+    if (has_next) next_factors[s] = bf16_round(sigmoidf_n(next_read_logit[s]));
+    if (has_next_shortcut) {
+      next_shortcut_factors[s] = bf16_round(sigmoidf_n(next_shortcut_logit[s]));
+    }
   }
+  float sum = 0.0f;
+  float shortcut_sum = 0.0f;
   for (int d = tid; d < hidden; d += blockDim.x) {
     float combined = bf16_to_f32(update[urow + d]);
     if (has_extra) combined += bf16_to_f32(extra_update[urow + d]);
+    float mixed = 0.0f;
+    float shortcut_mixed = 0.0f;
     for (int s = 0; s < stream_count; ++s) {
       const float residual = bf16_to_f32(streams[srow + static_cast<int64_t>(s) * hidden + d]);
-      out[srow + static_cast<int64_t>(s) * hidden + d] =
-          f32_to_bf16(fmaf(combined, writes[s], residual * retentions[s]));
+      const uint16_t bits = f32_to_bf16(fmaf(combined, writes[s], residual * retentions[s]));
+      out[srow + static_cast<int64_t>(s) * hidden + d] = bits;
+      if (has_next) {
+        const float sv = bf16_to_f32(bits);
+        mixed += next_factors[s] * sv;
+        if (has_next_shortcut) shortcut_mixed += next_shortcut_factors[s] * sv;
+      }
+    }
+    if (has_next) {
+      const float rounded = bf16_round(mixed);
+      next_row[d] = f32_to_bf16(rounded);
+      sum += rounded * rounded;
+      if (has_next_shortcut) {
+        const float shortcut_rounded = bf16_round(shortcut_mixed);
+        next_shortcut_row[d] = f32_to_bf16(shortcut_rounded);
+        shortcut_sum += shortcut_rounded * shortcut_rounded;
+      }
+    }
+  }
+  if (has_next) {
+    const float variance = block_sum(sum, partial) / static_cast<float>(hidden);
+    const float inv = rsqrtf(variance + eps);
+    for (int d = tid; d < hidden; d += blockDim.x) {
+      const float v = bf16_to_f32(next_row[d]);
+      next_row[d] = f32_to_bf16(v * inv * next_norm_weight[d]);
+    }
+    if (has_next_shortcut) {
+      const float shortcut_variance =
+          block_sum(shortcut_sum, partial) / static_cast<float>(hidden);
+      const float shortcut_inv = rsqrtf(shortcut_variance + eps);
+      for (int d = tid; d < hidden; d += blockDim.x) {
+        const float v = bf16_to_f32(next_shortcut_row[d]);
+        next_shortcut_row[d] = f32_to_bf16(v * shortcut_inv * next_shortcut_norm_weight[d]);
+      }
     }
   }
 }
@@ -1375,27 +1453,47 @@ extern "C" int hipengine_nemochonk_layer_norm_bf16(const uint16_t* x, const floa
   NEMO_LAUNCH_1D(nemochonk_layer_norm_bf16_kernel, rows, NEMO_BLOCK, x, weight, bias, out, rows, width, eps);
 }
 
-extern "C" int hipengine_nemochonk_wide_read_bf16(const uint16_t* streams, const float* read_logit,
-                                                  const float* norm_weight, uint16_t* out, int rows, int hidden,
-                                                  int stream_count, float eps, hipStream_t stream) {
-  if (rows <= 0 || hidden <= 0 || stream_count <= 0 || stream_count > 8) {
+extern "C" int hipengine_nemochonk_wide_read_bf16(
+    const uint16_t* streams, const float* read_logit, const float* norm_weight, uint16_t* out,
+    int rows, int hidden, int stream_count, float eps, const float* shortcut_logit,
+    const float* shortcut_norm_weight, uint16_t* shortcut_out, hipStream_t stream) {
+  if (rows <= 0 || hidden <= 0 || stream_count <= 0 || stream_count > 8 || streams == nullptr ||
+      read_logit == nullptr || norm_weight == nullptr || out == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_1D(nemochonk_wide_read_bf16_kernel, rows, NEMO_BLOCK, streams, read_logit, norm_weight, out, rows,
-                 hidden, stream_count, eps);
+  if (shortcut_out != nullptr &&
+      (shortcut_logit == nullptr || shortcut_norm_weight == nullptr)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  NEMO_LAUNCH_1D(nemochonk_wide_read_bf16_kernel, rows, NEMO_BLOCK, streams, read_logit, norm_weight, out,
+                 rows, hidden, stream_count, eps, shortcut_logit, shortcut_norm_weight, shortcut_out);
 }
 
-extern "C" int hipengine_nemochonk_wide_write_bf16(const uint16_t* streams, const uint16_t* update,
-                                                   const uint16_t* extra_update, const float* write_logit,
-                                                   const float* retention_logit, float max_forget, uint16_t* out,
-                                                   int rows, int hidden, int stream_count, int has_extra,
-                                                   hipStream_t stream) {
-  if (rows <= 0 || hidden <= 0 || stream_count <= 0 || stream_count > 8) {
+extern "C" int hipengine_nemochonk_wide_write_bf16(
+    const uint16_t* streams, const uint16_t* update, const uint16_t* extra_update,
+    const float* write_logit, const float* retention_logit, float max_forget, uint16_t* out,
+    int rows, int hidden, int stream_count, int has_extra, const float* next_read_logit,
+    const float* next_norm_weight, uint16_t* next_normed, const float* next_shortcut_logit,
+    const float* next_shortcut_norm_weight, uint16_t* next_shortcut_normed, float eps,
+    hipStream_t stream) {
+  if (rows <= 0 || hidden <= 0 || stream_count <= 0 || stream_count > 8 || streams == nullptr ||
+      update == nullptr || write_logit == nullptr || retention_logit == nullptr || out == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (has_extra && extra_update == nullptr) return static_cast<int>(hipErrorInvalidValue);
-  NEMO_LAUNCH_1D(nemochonk_wide_write_bf16_kernel, rows, NEMO_BLOCK, streams, update, extra_update, write_logit,
-                 retention_logit, max_forget, out, rows, hidden, stream_count, has_extra);
+  if (next_normed != nullptr && (next_read_logit == nullptr || next_norm_weight == nullptr)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (next_shortcut_normed != nullptr) {
+    if (next_normed == nullptr || next_shortcut_logit == nullptr ||
+        next_shortcut_norm_weight == nullptr) {
+      return static_cast<int>(hipErrorInvalidValue);
+    }
+  }
+  NEMO_LAUNCH_1D(nemochonk_wide_write_bf16_kernel, rows, NEMO_BLOCK, streams, update, extra_update,
+                 write_logit, retention_logit, max_forget, out, rows, hidden, stream_count,
+                 has_extra, next_read_logit, next_norm_weight, next_normed,
+                 next_shortcut_logit, next_shortcut_norm_weight, next_shortcut_normed, eps);
 }
 
 extern "C" int hipengine_nemochonk_clamped_relu2_bf16(const uint16_t* x, uint16_t* out, int64_t count,

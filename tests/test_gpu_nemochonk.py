@@ -121,6 +121,109 @@ def test_device_gdp_prefill_matches_reference_above_threshold(tmp_path: Path):
         weights.free()
 
 
+def test_device_wide_fused_read_write_matches_separate(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import (
+        float32_to_bf16_bits,
+        load_nemochonk_spec,
+    )
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.runtime.nemochonk_device import (
+        DeviceAllocator,
+        NemochonkDeviceRunner,
+        NemochonkDeviceWeights,
+    )
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="ME")
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    weights = NemochonkDeviceWeights(spec, index, target_arch="gfx1151")
+    runner = NemochonkDeviceRunner(spec, weights, context_length=32)
+    allocator = DeviceAllocator(runner.runtime)
+    try:
+        rng = np.random.default_rng(5)
+        rows, hidden, streams = 4, spec.hidden_size, spec.num_residual_streams
+        streams_bits = float32_to_bf16_bits(
+            (rng.standard_normal(rows * hidden * streams) * 0.5).astype(np.float32)
+        )
+        update_bits = float32_to_bf16_bits(
+            (rng.standard_normal(rows * hidden) * 0.2).astype(np.float32)
+        )
+        extra_bits = float32_to_bf16_bits(
+            (rng.standard_normal(rows * hidden) * 0.1).astype(np.float32)
+        )
+        wlogit = rng.standard_normal(streams).astype(np.float32)
+        rlogit = rng.standard_normal(streams).astype(np.float32)
+        nlogit = rng.standard_normal(streams).astype(np.float32)
+        nslogit = rng.standard_normal(streams).astype(np.float32)
+        nw = rng.standard_normal(hidden).astype(np.float32)
+        nsw = rng.standard_normal(hidden).astype(np.float32)
+
+        def dev(array):
+            buf = allocator.alloc(array.nbytes)
+            runner.runtime.memcpy(
+                buf, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+            )
+            return buf
+
+        streams_p = dev(streams_bits)
+        update_p = dev(update_bits)
+        extra_p = dev(extra_bits)
+        wlogit_p = dev(wlogit)
+        rlogit_p = dev(rlogit)
+        nlogit_p = dev(nlogit)
+        nslogit_p = dev(nslogit)
+        nw_p = dev(nw)
+        nsw_p = dev(nsw)
+        out_fused = allocator.alloc(rows * hidden * streams * 2)
+        out_sep = allocator.alloc(rows * hidden * streams * 2)
+        norm_fused = allocator.alloc(rows * hidden * 2)
+        norm_sep = allocator.alloc(rows * hidden * 2)
+        snorm_fused = allocator.alloc(rows * hidden * 2)
+        snorm_sep = allocator.alloc(rows * hidden * 2)
+        eps = spec.rms_norm_eps
+        runner.glue.wide_write(
+            streams_p, update_p, extra_p, wlogit_p, rlogit_p,
+            spec.wide_residual_max_forget, out_fused, rows, hidden, streams, 1,
+            nlogit_p, nw_p, norm_fused, nslogit_p, nsw_p, snorm_fused, eps,
+        )
+        runner.glue.wide_write(
+            streams_p, update_p, extra_p, wlogit_p, rlogit_p,
+            spec.wide_residual_max_forget, out_sep, rows, hidden, streams, 1,
+        )
+        runner.glue.wide_read(
+            out_sep, nlogit_p, nw_p, norm_sep, rows, hidden, streams, eps,
+            nslogit_p, nsw_p, snorm_sep,
+        )
+        runner.runtime.stream_synchronize(0)
+
+        def host(buf, count):
+            arr = np.zeros(count, dtype=np.uint16)
+            runner.runtime.memcpy(
+                arr.ctypes.data, buf, arr.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+            )
+            return arr
+
+        np.testing.assert_array_equal(
+            host(out_fused, rows * hidden * streams),
+            host(out_sep, rows * hidden * streams),
+        )
+        np.testing.assert_array_equal(
+            host(norm_fused, rows * hidden), host(norm_sep, rows * hidden)
+        )
+        np.testing.assert_array_equal(
+            host(snorm_fused, rows * hidden), host(snorm_sep, rows * hidden)
+        )
+    finally:
+        allocator.free_all()
+        runner.close()
+        weights.free()
+
+
 def test_device_sparse_indexer_chunked_and_incremental(tmp_path: Path):
     from hipengine.runtime.nemochonk_reference import NemochonkReference
 

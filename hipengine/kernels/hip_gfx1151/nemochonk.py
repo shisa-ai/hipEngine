@@ -89,20 +89,26 @@ class NemochonkGlue:
             (x, weight, bias, out, rows, width, eps),
         )
 
-    def wide_read(self, streams, read_logit, norm_weight, out, rows, hidden, stream_count, eps):
+    def wide_read(self, streams, read_logit, norm_weight, out, rows, hidden, stream_count, eps,
+                  shortcut_read_logit=0, shortcut_norm_weight=0, shortcut_out=0):
         self._call(
             "hipengine_nemochonk_wide_read_bf16",
-            (_V, _V, _V, _V, _I, _I, _I, _F),
-            (streams, read_logit, norm_weight, out, rows, hidden, stream_count, eps),
+            (_V, _V, _V, _V, _I, _I, _I, _F, _V, _V, _V),
+            (streams, read_logit, norm_weight, out, rows, hidden, stream_count, eps,
+             shortcut_read_logit, shortcut_norm_weight, shortcut_out),
         )
 
     def wide_write(self, streams, update, extra_update, write_logit, retention_logit, max_forget, out,
-                   rows, hidden, stream_count, has_extra):
+                   rows, hidden, stream_count, has_extra, next_read_logit=0, next_norm_weight=0,
+                   next_normed=0, next_shortcut_logit=0, next_shortcut_norm_weight=0,
+                   next_shortcut_normed=0, eps=0.0):
         self._call(
             "hipengine_nemochonk_wide_write_bf16",
-            (_V, _V, _V, _V, _V, _F, _V, _I, _I, _I, _I),
+            (_V, _V, _V, _V, _V, _F, _V, _I, _I, _I, _I, _V, _V, _V, _V, _V, _V, _F),
             (streams, update, extra_update, write_logit, retention_logit, max_forget, out,
-             rows, hidden, stream_count, has_extra),
+             rows, hidden, stream_count, has_extra, next_read_logit, next_norm_weight,
+             next_normed, next_shortcut_logit, next_shortcut_norm_weight, next_shortcut_normed,
+             eps),
         )
 
     def add_bf16(self, a, b, out, count):
