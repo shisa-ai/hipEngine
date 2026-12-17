@@ -128,8 +128,10 @@ class Qwen4ExpMTPPrefillWorkspace:
             2 * c.hidden_size, c.hidden_size, activation_dtype="bf16", output_dtype="bf16",
             runtime=self.runtime, reference_rows=c.residual_branch_count)
         weights = owner.binding.attention_gr
+        # Only the mixed rows feed the cache. Injection belongs to the
+        # residual write we skip; a quantized inject would force scalar reads.
         mixed = run_qwen4_exp_gr_read(self.buffers["residual"].ptr,
-            weights.norm_weight_ptr, weights.down, weights.up, weights.inject, self.gr,
+            weights.norm_weight_ptr, weights.down, weights.up, None, self.gr,
             rows=count, branches=c.residual_branch_count, hidden=c.hidden_size,
             low_rank=c.residual_low_rank, runtime=self.runtime, decode_rows=True)
         run_qwen4_exp_qsa_prefill_token_mixer(mixed.mixed.ptr, owner.binding.mixer,

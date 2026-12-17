@@ -117,6 +117,36 @@ def test_bulk_linear_preserves_parent_policy_and_trace(monkeypatch, abi, variant
     assert all(record["key"] == key for record in records)
 
 
+def test_cache_tile_reads_mixed_rows_without_residual_injection(monkeypatch):
+    from types import SimpleNamespace as NS
+    from hipengine.runtime import qwen4_exp_mtp_prefill as module
+
+    workspace = object.__new__(module.Qwen4ExpMTPPrefillWorkspace)
+    workspace.closed, workspace.rows, workspace.runtime = False, 64, object()
+    workspace.buffers = {name: NS(ptr=128) for name in (
+        'tokens', 'hidden', 'indices', 'embedding', 'normalized', 'fused', 'residual')}
+    workspace.gr = object()
+    weight = NS(spec=NS(quant_key='test'), allocation=lambda _: NS(tensor=NS(ptr=1)))
+    gr = NS(norm_weight_ptr=1, down=weight, up=weight, inject=weight)
+    workspace.owner = NS(config=NS(hidden_size=4, residual_width=16, residual_branch_count=4,
+                                   residual_low_rank=2, vocab_size=10, attention_rms_epsilon=1e-6),
+                         position=0, index=NS(count=0), max_sequence_length=64, backend='test',
+                         resident=NS(weight=lambda _: weight), binding=NS(attention_gr=gr))
+    noop = lambda *args, **kwargs: None
+    monkeypatch.setattr(module, 'resolve', lambda **kwargs: noop)
+    for name in ('copy_host_array_to_device', 'gguf_rmsnorm_bf16_f32_weight',
+                 'qwen4_exp_gather_bf16_lanes', 'launch_gguf_linear_decode_rows'):
+        monkeypatch.setattr(module, name, noop)
+
+    def read(residual, norm, down, up, inject, scratch, **kwargs):
+        assert inject is None and kwargs['decode_rows'] and kwargs['rows'] == 3
+        raise StopIteration
+
+    monkeypatch.setattr(module, 'run_qwen4_exp_gr_read', read)
+    with pytest.raises(StopIteration):
+        workspace.append([1, 2, 3], np.zeros((3, 16)))
+
+
 def test_workspace_allocation_failure_releases_owned_buffers(monkeypatch):
     from types import SimpleNamespace as NS
     from hipengine.core.memory import DeviceBuffer

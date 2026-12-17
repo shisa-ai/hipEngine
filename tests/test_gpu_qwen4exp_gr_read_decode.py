@@ -122,7 +122,8 @@ def run_read(rows, hidden, low_rank, *, inject=True, iters=0, dpp_up=False, dpp_
 
 @pytest.mark.parametrize(
     "rows,hidden,low_rank,inject",
-    [(1, 2560, 320, True), (1, 2560, 320, False), (3, 2560, 320, True), (2, 512, 64, True)],
+    [(1, 2560, 320, True), (1, 2560, 320, False), (3, 2560, 320, True), (2, 512, 64, True),
+     (63, 2048, 256, False), (64, 2048, 256, False)],
 )
 def test_decode_read_is_bit_identical_to_the_chain(rows, hidden, low_rank, inject):
     out, _ = run_read(rows, hidden, low_rank, inject=inject)
