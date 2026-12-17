@@ -175,6 +175,21 @@ class NemochonkGlue:
              state_snapshots, snapshot_tokens),
         )
 
+    def gdp_recurrence_prefill(self, convolved, decay_logits, beta_logits, a_log, dt_bias, state, out,
+                               tokens, v_heads, qk_dim, v_dim, householder, decay_stride=None,
+                               beta_stride=None, state_snapshots=0, snapshot_tokens=0):
+        if decay_stride is None:
+            decay_stride = v_heads
+        if beta_stride is None:
+            beta_stride = v_heads * householder
+        self._call(
+            "hipengine_nemochonk_gdp_recurrence_prefill_bf16",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _I, _I, _V, _I),
+            (convolved, decay_logits, beta_logits, a_log, dt_bias, state, out,
+             tokens, v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
+             state_snapshots, snapshot_tokens),
+        )
+
     def mqa_kv_append(self, k, v, k_cache, v_cache, start_pos, tokens, width):
         self._call(
             "hipengine_nemochonk_mqa_kv_append_bf16",

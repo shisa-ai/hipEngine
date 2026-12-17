@@ -11,6 +11,8 @@
 #define NEMO_CONV_MAX_KERNEL 8
 #define NEMO_GDP_MAX_QK 128
 #define NEMO_GDP_MAX_V 64
+#define NEMO_GDP_PREFILL_WARPS 8
+#define NEMO_GDP_PREFILL_MAX_HOUSEHOLDER 6
 #define NEMO_HEAD_MAX 256
 #define NEMO_ROUTER_MAX_EXPERTS 1024
 #define NEMO_SORT_MAX_EXPERTS 1024
@@ -512,6 +514,137 @@ __global__ void nemochonk_gdp_recurrence_bf16_kernel(const uint16_t* convolved, 
 // ---------------------------------------------------------------------------
 // Sparse MQA + indexer
 // ---------------------------------------------------------------------------
+
+// Parallel GDP recurrence for prefill: each warp owns one value row, holds
+// its 128-wide state row in registers (strided across 32 lanes), and all
+// warps in the block share one token's normalized q/k vectors, decay and beta.
+template <int ELEMS>
+__global__ void nemochonk_gdp_recurrence_prefill_bf16_kernel(
+    const uint16_t* convolved, const uint16_t* decay_logits, const uint16_t* beta_logits,
+    const float* a_log, const float* dt_bias, float* state, uint16_t* out, int tokens,
+    int v_heads, int qk_dim, int v_dim, int householder, int decay_stride, int beta_stride,
+    float* state_snapshots, int snapshot_tokens) {
+  __shared__ float q_norm[NEMO_GDP_MAX_QK];
+  __shared__ float k_norm[NEMO_GDP_PREFILL_MAX_HOUSEHOLDER][NEMO_GDP_MAX_QK];
+  __shared__ float beta_s[NEMO_GDP_PREFILL_MAX_HOUSEHOLDER];
+  __shared__ float decay_s;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int v_groups = (v_dim + NEMO_GDP_PREFILL_WARPS - 1) / NEMO_GDP_PREFILL_WARPS;
+  const int head = blockIdx.x / v_groups;
+  const int group = blockIdx.x - head * v_groups;
+  const int v = group * NEMO_GDP_PREFILL_WARPS + warp;
+  const bool active = v < v_dim;
+  const int conv_dim = v_heads * qk_dim + v_heads * householder * (qk_dim + v_dim);
+  const int q_base = head * qk_dim;
+  const int k_base = v_heads * qk_dim + head * householder * qk_dim;
+  const int v_base = v_heads * qk_dim + v_heads * householder * qk_dim + head * householder * v_dim;
+  const int out_dim = v_heads * v_dim;
+  const int state_head_base = head * v_dim * qk_dim;
+  constexpr int elems = ELEMS;
+  float s[ELEMS] = {};
+  if (active) {
+    for (int r = 0; r < elems; ++r) {
+      const int j = lane + (r << 5);
+      if (j < qk_dim) s[r] = state[state_head_base + v * qk_dim + j];
+    }
+  }
+  const float a = -expf(a_log[head]);
+  const float dtb = dt_bias[head];
+  const float qk_scale = rsqrtf(static_cast<float>(qk_dim));
+  const int64_t total_state = static_cast<int64_t>(v_heads) * v_dim * qk_dim;
+  for (int t = 0; t < tokens; ++t) {
+    const int64_t conv_row = static_cast<int64_t>(t) * conv_dim;
+    if (warp == 0) {
+      float sum = 0.f;
+      for (int r = 0; r < elems; ++r) {
+        const int j = lane + (r << 5);
+        if (j < qk_dim) {
+          const float qv = bf16_to_f32(convolved[conv_row + q_base + j]);
+          q_norm[j] = qv;
+          sum += qv * qv;
+        }
+      }
+      sum = warp_sum(sum);
+      const float qscale = rsqrtf(sum + 1e-6f) * qk_scale;
+      for (int r = 0; r < elems; ++r) {
+        const int j = lane + (r << 5);
+        if (j < qk_dim) q_norm[j] *= qscale;
+      }
+    } else if (warp <= householder) {
+      const int h = warp - 1;
+      float sum = 0.f;
+      for (int r = 0; r < elems; ++r) {
+        const int j = lane + (r << 5);
+        if (j < qk_dim) {
+          const float kv = bf16_to_f32(convolved[conv_row + k_base + h * qk_dim + j]);
+          k_norm[h][j] = kv;
+          sum += kv * kv;
+        }
+      }
+      sum = warp_sum(sum);
+      const float kscale = rsqrtf(sum + 1e-6f);
+      for (int r = 0; r < elems; ++r) {
+        const int j = lane + (r << 5);
+        if (j < qk_dim) k_norm[h][j] *= kscale;
+      }
+    } else if (warp == NEMO_GDP_PREFILL_WARPS - 1 && lane == 0) {
+      const float decay_logit =
+          bf16_to_f32(decay_logits[static_cast<int64_t>(t) * decay_stride + head]);
+      decay_s = expf(a * softplusf_n(decay_logit + dtb));
+      for (int h = 0; h < householder; ++h) {
+        beta_s[h] = sigmoidf_n(bf16_to_f32(
+            beta_logits[static_cast<int64_t>(t) * beta_stride + head * householder + h]));
+      }
+    }
+    __syncthreads();
+    if (active) {
+      const float decay = decay_s;
+      for (int r = 0; r < elems; ++r) s[r] *= decay;
+      for (int h = 0; h < householder; ++h) {
+        float mem_part = 0.f;
+        float k_local[ELEMS] = {};
+        for (int r = 0; r < elems; ++r) {
+          const int j = lane + (r << 5);
+          if (j < qk_dim) {
+            k_local[r] = k_norm[h][j];
+            mem_part = fmaf(s[r], k_local[r], mem_part);
+          }
+        }
+        const float memory = warp_sum(mem_part);
+        const float value =
+            bf16_to_f32(convolved[conv_row + v_base + h * v_dim + v]);
+        const float delta = (value - memory) * beta_s[h];
+        for (int r = 0; r < elems; ++r) s[r] = fmaf(delta, k_local[r], s[r]);
+      }
+      float core_part = 0.f;
+      for (int r = 0; r < elems; ++r) {
+        const int j = lane + (r << 5);
+        if (j < qk_dim) core_part = fmaf(s[r], q_norm[j], core_part);
+      }
+      const float core = warp_sum(core_part);
+      if (lane == 0) {
+        out[static_cast<int64_t>(t) * out_dim + head * v_dim + v] = f32_to_bf16(core);
+      }
+      if (state_snapshots != nullptr && t < snapshot_tokens) {
+        const int64_t snap_base =
+            static_cast<int64_t>(t) * total_state + state_head_base + v * qk_dim;
+        for (int r = 0; r < elems; ++r) {
+          const int j = lane + (r << 5);
+          if (j < qk_dim) state_snapshots[snap_base + j] = s[r];
+        }
+      }
+    }
+    __syncthreads();
+  }
+  if (active) {
+    for (int r = 0; r < elems; ++r) {
+      const int j = lane + (r << 5);
+      if (j < qk_dim) state[state_head_base + v * qk_dim + j] = s[r];
+    }
+  }
+}
 
 __global__ void nemochonk_mqa_kv_append_bf16_kernel(const uint16_t* k, const uint16_t* v, uint16_t* k_cache,
                                                     uint16_t* v_cache, int start_pos, int tokens, int width) {
@@ -1338,6 +1471,50 @@ extern "C" int hipengine_nemochonk_gdp_recurrence_bf16(
   NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_bf16_kernel, v_heads, NEMO_GDP_MAX_V, convolved, decay_logits,
                  beta_logits, a_log, dt_bias, state, out, tokens, v_heads, qk_dim, v_dim, householder,
                  decay_stride, beta_stride, state_snapshots, snapshot_tokens);
+}
+
+extern "C" int hipengine_nemochonk_gdp_recurrence_prefill_bf16(
+    const uint16_t* convolved, const uint16_t* decay_logits, const uint16_t* beta_logits,
+    const float* a_log, const float* dt_bias, float* state, uint16_t* out, int tokens,
+    int v_heads, int qk_dim, int v_dim, int householder, int decay_stride, int beta_stride,
+    float* state_snapshots, int snapshot_tokens, hipStream_t stream) {
+  if (tokens <= 0 || v_heads <= 0 || qk_dim <= 0 || qk_dim > NEMO_GDP_MAX_QK ||
+      v_dim <= 0 || v_dim > NEMO_GDP_MAX_V || householder <= 0 ||
+      householder > NEMO_GDP_PREFILL_MAX_HOUSEHOLDER || decay_stride < v_heads ||
+      beta_stride < v_heads * householder || convolved == nullptr ||
+      decay_logits == nullptr || beta_logits == nullptr || a_log == nullptr ||
+      dt_bias == nullptr || state == nullptr || out == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const int v_groups = (v_dim + NEMO_GDP_PREFILL_WARPS - 1) / NEMO_GDP_PREFILL_WARPS;
+  const int elems = (qk_dim + 31) >> 5;
+  const int blocks = v_heads * v_groups;
+  const int threads = NEMO_GDP_PREFILL_WARPS * NEMO_WAVE;
+  if (elems == 4) {
+    NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_prefill_bf16_kernel<4>, blocks, threads,
+                   convolved, decay_logits, beta_logits, a_log, dt_bias, state, out, tokens,
+                   v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
+                   state_snapshots, snapshot_tokens);
+  }
+  if (elems == 3) {
+    NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_prefill_bf16_kernel<3>, blocks, threads,
+                   convolved, decay_logits, beta_logits, a_log, dt_bias, state, out, tokens,
+                   v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
+                   state_snapshots, snapshot_tokens);
+  }
+  if (elems == 2) {
+    NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_prefill_bf16_kernel<2>, blocks, threads,
+                   convolved, decay_logits, beta_logits, a_log, dt_bias, state, out, tokens,
+                   v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
+                   state_snapshots, snapshot_tokens);
+  }
+  if (elems == 1) {
+    NEMO_LAUNCH_1D(nemochonk_gdp_recurrence_prefill_bf16_kernel<1>, blocks, threads,
+                   convolved, decay_logits, beta_logits, a_log, dt_bias, state, out, tokens,
+                   v_heads, qk_dim, v_dim, householder, decay_stride, beta_stride,
+                   state_snapshots, snapshot_tokens);
+  }
+  return static_cast<int>(hipErrorInvalidValue);
 }
 
 extern "C" int hipengine_nemochonk_mqa_kv_append_bf16(const uint16_t* k, const uint16_t* v, uint16_t* k_cache,

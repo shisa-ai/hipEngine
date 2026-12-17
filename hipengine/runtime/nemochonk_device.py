@@ -552,6 +552,8 @@ class NemochonkDeviceRunner:
     MAX_PREFILL_TOKENS = 512
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
     GROUPED_MAX_TOKENS = 64
+    GDP_PREFILL_MIN_TOKENS = 2
+    GDP_PREFILL_MAX_HOUSEHOLDER = 6
 
     def __init__(
         self,
@@ -1170,7 +1172,7 @@ class NemochonkDeviceRunner:
                     self.ws["normed"], w.ptr(f"b{b}.gdp_decay_beta"),
                     self.ws["decay_beta"], tokens, hidden, decay_beta_rows,
                 )
-                self.glue.gdp_recurrence(
+                recurrence_args = (
                     self.ws["gdp_conv"],
                     self.ws["decay_beta"],
                     self.ws["decay_beta"] + spec.gdp_v_heads * 2,
@@ -1188,6 +1190,14 @@ class NemochonkDeviceRunner:
                     state_snap if save_snapshots else 0,
                     tokens if save_snapshots else 0,
                 )
+                if (
+                    tokens >= self.GDP_PREFILL_MIN_TOKENS
+                    and not self._exact_arithmetic
+                    and spec.gdp_num_householder <= self.GDP_PREFILL_MAX_HOUSEHOLDER
+                ):
+                    self.glue.gdp_recurrence_prefill(*recurrence_args)
+                else:
+                    self.glue.gdp_recurrence(*recurrence_args)
                 self.glue.group_rms_norm_gated(
                     self.ws["gdp_core"],
                     self.ws["gdp_gate"],
