@@ -76,7 +76,11 @@ def test_token_packed_dispatch_keeps_checked_fallback():
     assert _qwen4_exp_q5k_prefill_key("hip_gfx1151", **shape).variant == packed
     for override in ({"rows": 1}, {"hidden": 2560}, {"top_k": 4}, {"ffn": 640}, {"experts": 512}):
         assert _qwen4_exp_q5k_prefill_key("hip_gfx1151", **(shape | override)).variant == checked
-    assert _qwen4_exp_q5k_prefill_key("hip_gfx1100", **shape).variant == checked
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels(replace=True)
+    assert _qwen4_exp_q5k_prefill_key("hip_gfx1100", **shape).variant == packed
+    assert _qwen4_exp_q5k_prefill_key("hip_gfx1100", **(shape | {"rows": 1})).variant == checked
 
 
 def test_native_sparse_repair_registry_keeps_generic_fallback():
@@ -98,7 +102,11 @@ def test_native_sparse_repair_registry_keeps_generic_fallback():
         assert _qwen4_exp_q5k_repair_key("hip_gfx1151", **(shape | override)).variant == (
             "selected_dual_sparse_exact_repair_bf16"
         )
-    assert _qwen4_exp_q5k_repair_key("hip_gfx1100", **shape).variant == (
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels(replace=True)
+    assert _qwen4_exp_q5k_repair_key("hip_gfx1100", **shape).variant == native
+    assert _qwen4_exp_q5k_repair_key("hip_gfx1100", **(shape | {"compact": 32769})).variant == (
         "selected_dual_sparse_exact_repair_bf16"
     )
 

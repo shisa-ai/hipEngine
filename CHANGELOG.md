@@ -118,6 +118,11 @@ between `speculative_mtp` and `speculative`. They are not interchangeable.
 
 ### Packaging and validation
 
+- Installation selects `tokenizers` below 1.0. Version 1.0 removed interfaces
+  used to reconstruct tokenizers and decode streamed tokens. Use a separate
+  environment if another application requires 1.0.
+- Developers can [compile and launch Loom kernels](docs/LOOM.md) on HIP
+  streams. Native HIP remains the default and does not require Loom.
 - The wheel ships `hipengine` without the repository's research `scripts`
   package. Run benchmark and developer commands from a checkout. The CLI
   and Python inference API remain in the wheel.

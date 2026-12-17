@@ -60,10 +60,9 @@ _GENERIC_WRAPPER_FACTORY_SHA256 = (
     "86e9b569b72c127e8b5be9633bf01da01b01940a83aef187fb6c126b26564cea"
 )
 _GENERIC_LAUNCH_WRAPPER_SHA256 = (
-    # Updated when the launch census added one telemetry call between the
-    # validation and the launch. Nothing else in the wrapper changed, so the
-    # generic launcher's arithmetic and admission are still the pinned ones.
-    "fe264362afb819218d5800768b9340d56bae3d7df5b45dc13972d23dc5324f9d"
+    # 8c04c09c4 uses the capture stream when no explicit stream is supplied.
+    # The launch arguments otherwise match the previous pin (641e9c0a0).
+    "0546c7c647a851d96d97d24f2b3e26ffcaa7c1f92ce33033f8726f71a12c4d28"
 )
 _GENERIC_VALIDATE_SHA256 = (
     "bf1cd90230a61312a75acd401fe3a8c67eac00b59476d655c0d67db354a63e11"

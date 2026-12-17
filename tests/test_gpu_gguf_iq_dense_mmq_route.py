@@ -136,7 +136,7 @@ def test_route_declines_outside_its_policy(kwargs, reason):
 
 
 @pytest.mark.parametrize("backend", ("hip_gfx1100", "hip_gfx1151"))
-@pytest.mark.parametrize("rows", (8, 16, 32, 512))
+@pytest.mark.parametrize("rows", (8, 16, 32, 64, 65, 512))
 def test_route_is_selected_inside_its_policy(backend, rows):
     with iq_mmq.iq_dense_mmq_session(True, workspace_ptr=1 << 20, workspace_nbytes=1 << 24):
         out = _dispatch("gguf_iq4_xs", rows=rows, in_features=5120,
@@ -144,7 +144,10 @@ def test_route_is_selected_inside_its_policy(backend, rows):
     # Check the selected variant against the dispatching backend's policy.
     policy = backend_package_capability(
         backend, "GGUF_IQ_DENSE_PREFILL_POLICY", {})
-    assert out.key.variant == policy["gguf_iq4_xs"]["variant"]
+    entry = policy["gguf_iq4_xs"]
+    if backend == "hip_gfx1151" and rows <= 64:
+        entry = entry["low_rows"]
+    assert out.key.variant == entry["variant"]
     assert out.abi == "raw"
 
 
@@ -181,7 +184,11 @@ def test_integer_mmq_inexpressible_quants_take_w4a16():
     with iq_mmq.iq_dense_mmq_session(True, workspace_ptr=1 << 20, workspace_nbytes=1 << 24):
         for quant in ("gguf_iq2_xs", "gguf_q3_k", "gguf_iq2_s"):
             out = _dispatch(quant, rows=512, in_features=5120, out_features=17408)
-            assert out.key.variant == _ONE_WAVE_VARIANT, quant
+            expected = ("dense_wmma_w4a16_prefill_coop_bf16_bf16_out"
+                        if quant == "gguf_q3_k" else _ONE_WAVE_VARIANT)
+            assert out.key.variant == expected, quant
+            short = _dispatch(quant, rows=127, in_features=5120, out_features=17408)
+            assert short.key.variant == _ONE_WAVE_VARIANT, quant
 
 
 def test_every_policy_quant_has_a_registered_owner():
@@ -214,10 +221,11 @@ def test_all_expressible_iq_quants_are_routed(quant):
     assert quant in policy
     with iq_mmq.iq_dense_mmq_session(True, workspace_ptr=1 << 20, workspace_nbytes=1 << 24):
         out = _dispatch(quant, rows=512, in_features=5120, out_features=17408)
-    # The variant is quant-conditional on gfx1100 (IQ4_XS routes to the
-    # cooperative shared-LDS owner); assert against the dispatching
-    # backend's own policy entry.
-    assert out.key.variant == policy[quant]["variant"]
+    # At this bulk geometry the cooperative overrides apply on gfx1151.
+    entry = policy[quant]
+    if quant in ("gguf_iq3_s", "gguf_iq4_nl", "gguf_q3_k"):
+        entry = entry["cooperative"]
+    assert out.key.variant == entry["variant"]
 
 
 def test_workspace_sizing_covers_activations_plus_metadata():

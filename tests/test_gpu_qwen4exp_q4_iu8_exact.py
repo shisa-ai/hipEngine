@@ -75,7 +75,11 @@ def test_wave32_repair_dispatch_keeps_generic_fallback():
     candidate = "selected_dual_sparse_exact_repair_k2048_wave32_bf16"
     shape = dict(compact=32768, hidden=2048, ffn=512, experts=256)
     assert _qwen4_exp_q4k_repair_key("hip_gfx1151", **shape).variant == candidate
-    assert _qwen4_exp_q4k_repair_key("hip_gfx1100", **shape).variant == parent
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels(replace=True)
+    assert _qwen4_exp_q4k_repair_key("hip_gfx1100", **shape).variant == candidate
+    assert _qwen4_exp_q4k_repair_key("hip_gfx1100", **(shape | {"compact": 32769})).variant == parent
     for override in ({"compact": 32769}, {"hidden": 2560}, {"ffn": 640}, {"experts": 128}):
         assert _qwen4_exp_q4k_repair_key("hip_gfx1151", **(shape | override)).variant == parent
 
@@ -94,7 +98,11 @@ def test_token_pack_dispatch_keeps_checked_and_two_plane_fallbacks():
     for geometry in ({"rows": 1}, {"rows": 4097}, {"hidden": 2560}, {"top_k": 4},
                      {"ffn": 640}, {"experts": 512}):
         assert _qwen4_exp_q4k_prefill_key("hip_gfx1151", **(shape | geometry)).variant == checked
-    assert _qwen4_exp_q4k_prefill_key("hip_gfx1100", **shape).variant == checked
+    from hipengine.kernels.hip_gfx1100.qwen4_exp import register_qwen4_exp_kernels
+
+    register_qwen4_exp_kernels(replace=True)
+    assert _qwen4_exp_q4k_prefill_key("hip_gfx1100", **shape).variant == packed.variant
+    assert _qwen4_exp_q4k_prefill_key("hip_gfx1100", **(shape | {"rows": 1})).variant == checked
     two_plane = _qwen4_exp_q4k_prefill_key("hip_gfx1151", **(shape | {"planes": 2}))
     assert two_plane.variant == "selected_dual_wmma_iu8_risk_p2_prefill_bf16_bf16_out"
 
