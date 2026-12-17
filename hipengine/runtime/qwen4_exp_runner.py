@@ -7116,7 +7116,7 @@ def _verify_combine_kernel(backend: str, rows: int, top_k: int):
 
 def _verify_map_kernel(backend: str, experts: int, rows: int, compact: int):
     # Top-k selects distinct experts per token, so each expert sees at most
-    # `rows` lanes. Both projections support at least 16 rows per tile.
+    # `rows` lanes. Each projection must cover that bound in one tile.
     if not (experts == 256 and 1 <= rows <= 16 and 1 <= compact <= 32):
         return None
     if _GDN_STATE_ROWS_CAPTURE.get() is None:
@@ -8135,7 +8135,10 @@ def run_qwen4_exp_moe(
                     raise RuntimeError("Qwen4Exp grouped MoE tile row count is invalid")
         if routed_f16:
             gate_quant = weights["expert_gate"].spec.quant_key
-            gate_up_tile_rows = 64 if verify_gate else _routed_f16_gate_up_tile_rows(compact, experts)
+            if verify_map is not None and rows <= 4:
+                gate_up_tile_rows = 4
+            else:
+                gate_up_tile_rows = 64 if verify_gate else _routed_f16_gate_up_tile_rows(compact, experts)
             gate_up_capacity = compact if verify_map is not None else _routed_f16_tile_map(
                 scratch,
                 compact=compact,

@@ -38,7 +38,7 @@ ROUTED_F16_GGML_TYPES = {
 }
 ROUTED_F16_GATE_UP_VARIANT = "selected_routed_f16_dual_silu_wmma_prefill_bf16_bf16_out"
 ROUTED_F16_LINEAR_VARIANT = "selected_routed_f16_wmma_prefill_bf16_bf16_out"
-_GATE_UP_TILE_ROWS = (64, 128)
+_GATE_UP_TILE_ROWS = (4, 64, 128)
 _LINEAR_TILE_ROWS = {
     "gguf_q5_1": (16, 48, 64),
     "gguf_q8_0": (16, 48, 64),
@@ -199,8 +199,8 @@ def _make_gate_up(quant: str, symbol: str = _SYMBOL_GATE_UP_INDEXED):
         ``row_lanes[r] // top_k``; without it ``x`` holds the grouped rows.
         """
 
-        if symbol == _SYMBOL_VERIFY_GATE and (tile_rows != 64 or not row_lanes_ptr):
-            raise ValueError('Q5_K verification requires indexed rows and a 64-row tile')
+        if symbol == _SYMBOL_VERIFY_GATE and (tile_rows not in (4, 64) or not row_lanes_ptr):
+            raise ValueError('Q5_K verification requires indexed rows and a 4- or 64-row tile')
         if tile_rows not in _GATE_UP_TILE_ROWS:
             raise ValueError(f"routed F16 gate/up tile rows must be in {_GATE_UP_TILE_ROWS}")
         if in_features <= 0 or in_features % 256 or out_features <= 0 or tile_capacity <= 0:

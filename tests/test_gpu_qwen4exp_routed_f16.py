@@ -198,6 +198,35 @@ def test_verify_map_groups_lanes_and_emits_one_tile_per_expert(device, lanes, di
     assert (tiles[len(active):] == -1).all()
 
 
+@pytest.mark.parametrize('make,gate_up', [
+    (make_q4_k_weight, qwen4_exp_q4_k_routed_f16_gate_up_silu_bf16_bf16_out),
+    (make_q5_k_weight, qwen4_exp_q5_k_routed_f16_gate_up_silu_bf16_bf16_out),
+    (make_q5_k_weight, qwen4_exp_q5_k_verify_gate_up),
+])
+@pytest.mark.parametrize('width', [65, 512])
+def test_four_row_gate_matches_wide_tile(device, make, gate_up, width):
+    # Distinct experts per token: one tile per active expert at either width.
+    bounds = np.array([0, 4, 4, 6, 7, 10], dtype=np.int64)
+    lanes = np.array([0, 3, 6, 9, 1, 7, 4, 2, 5, 11], dtype=np.int64)
+    bits, _ = _inputs(4, 2048, seed=width)
+    gate = _expert_weights(make, 5, width, 2048)
+    b, tiles, count, capacity, _, _ = _tile_map(device, bounds, 64)
+    outputs = []
+    for tile_rows in (64, 4):
+        host = np.full((12, width), _SENTINEL, dtype=np.uint16)
+        out = device.upload(host)
+        gate_up(
+            device.upload(bits).ptr, b.ptr, tiles.ptr, count.ptr,
+            device.upload(gate).ptr, device.upload(np.ascontiguousarray(gate[::-1])).ptr,
+            out.ptr, 2048, width, tile_rows=tile_rows, tile_capacity=capacity,
+            row_lanes_ptr=device.upload(lanes).ptr, top_k=3,
+            library=device.library, runtime=device.runtime,
+        )
+        outputs.append(device.download(out, host))
+    np.testing.assert_array_equal(*outputs)
+    assert (outputs[1][10:] == _SENTINEL).all()
+
+
 @pytest.mark.parametrize('rows', [1, 2, 3, 4, 7, 33, 63, 64, 65, 4096])
 def test_q5_verify_gate_rounds_projections_before_silu(device, rows):
     k, n, top_k = (2048, 512, 8) if 2 <= rows <= 4 else (256, 70, 2)
