@@ -3980,7 +3980,8 @@ def run_qwen4_exp_gr_read(
     competing with them. An unbound caller keeps the fused exact parent.
     """
 
-    decode_rows = decode_rows or _VERIFY_GR_DECODE_ROWS.get()
+    # The unfused fallback re-enters this function once per scalar row.
+    decode_rows = rows > 1 and (decode_rows or _VERIFY_GR_DECODE_ROWS.get())
     if scratch.closed:
         raise RuntimeError("Qwen4Exp GR scratch is closed")
     if rows <= 0 or branches <= 0 or hidden <= 0 or low_rank <= 0:

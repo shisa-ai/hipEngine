@@ -15,6 +15,26 @@ def test_pending_write_ignores_retired_switch(monkeypatch, legacy, rows):
     assert runtime._qwen4_exp_gr_defer_write(None,rows,11,22,33) is False
 
 
+def test_verifier_scalar_fallback_does_not_reenter_row_split(monkeypatch):
+    scratch = runtime.Qwen4ExpGRScratch(*(runtime.DeviceBuffer(1024, 4096) for _ in range(5)),
+                                      runtime=object())
+    calls = []
+
+    def scalar(*args, **kwargs):
+        calls.append(args[0])
+        raise StopIteration
+
+    monkeypatch.setattr(runtime, '_run_qwen4_exp_gr_norm_down', scalar)
+    token = runtime._VERIFY_GR_DECODE_ROWS.set(True)
+    try:
+        with pytest.raises(StopIteration):
+            runtime.run_qwen4_exp_gr_read(128, 256, None, None, None, scratch,
+                                         rows=3, branches=2, hidden=64, low_rank=32)
+    finally:
+        runtime._VERIFY_GR_DECODE_ROWS.reset(token)
+    assert calls == [128]
+
+
 @pytest.mark.parametrize('bf16', [False,True])
 def test_flush_keeps_payload_dtype(monkeypatch,bf16):
     calls=[]
