@@ -70,6 +70,28 @@ def _bf16_to_f32(bits: np.ndarray) -> np.ndarray:
     return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
+@pytest.mark.parametrize("rows", [1, 7, 33, 127, 128, 129, 256, 4096])
+def test_gfx1151_raw_q5_wmma(hip_test_target_arch, rows):
+    if hip_test_target_arch != "gfx1151":
+        pytest.skip("gfx1151 Q5_K prefill")
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import gguf_q5_k_wmma128_bf16_bf16_out
+    from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+    from tests.test_gpu_gguf_k_gemv import make_q5_k_weight
+
+    k, n = (4096, 2048) if rows == 256 else (512, 71)
+    weight = make_q5_k_weight(n, k)
+    x = _bf16_bits(np.random.default_rng(rows).normal(0, 0.1, (rows, k)))
+    if rows == 7:
+        x[0] = _bf16_bits(np.full(k, 131072.0))
+    ref = _bf16_to_f32(x).astype('d') @ dequantize_gguf_data(
+        weight, GGMLQuantizationType.Q5_K).reshape(n, k).astype('d').T
+    out = _run(gguf_q5_k_wmma128_bf16_bf16_out, x, weight, np.empty((rows, n), np.uint16))
+    diff = _bf16_to_f32(out) - ref
+    error = np.linalg.norm(diff) / np.linalg.norm(ref)
+    print(rows, error, np.max(np.abs(diff)))
+    assert np.isfinite(diff).all() and error <= 0.008
+
+
 def make_q8_0_weight(out_f: int, in_f: int) -> np.ndarray:
     """Valid Q8_0 bytes: per 32-wide block = fp16 scale + 32 int8 quants."""
     blocks = in_f // 32

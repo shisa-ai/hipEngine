@@ -6762,7 +6762,76 @@ __global__ __launch_bounds__(128, 2) void q6_k_vocab_k2048_pair_dpp_kernel(
   }
 }
 
+// Reuse each decoded Q5_K group across 128 tokens. Four waves each own
+// 64 tokens x 32 outputs. BF16 staging retains the input exponent range.
+__global__ void q5_k_wmma128_kernel(const uint16_t* x, const uint8_t* w,
+                                    uint16_t* y, int rows, int k, int n) {
+  using Fragment = uint16_t __attribute__((ext_vector_type(16)));
+  using Acc = float __attribute__((ext_vector_type(8)));
+  __shared__ uint16_t xs[128][40];
+  __shared__ uint16_t ws[64][40];
+  const int tid = threadIdx.x, lane = tid & 15;
+  const int m0 = blockIdx.y * 128, n0 = blockIdx.x * 64;
+  const int wm = (tid / 64) * 64, wn = ((tid / 32) & 1) * 32;
+  Acc acc[4][2] = {};
+  for (int base = 0; base < k; base += 32) {
+    const int row = min(m0 + tid, rows - 1);
+    const int col = min(n0 + tid / 2, n - 1);
+    const uint8_t* block = w + (int64_t(col) * (k / 256) + base / 256) * Q5_K_BLOCK_BYTES;
+    const int group = (base / 32) & 7;
+    const float scale = fp16_bytes_to_float(block) * q4_k_scale(block + 4, group);
+    const float bias = fp16_bytes_to_float(block + 2) * q4_k_min(block + 4, group);
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const int i = (tid & 1) * 16 + j;
+      ws[tid / 2][i] = float_to_bf16_bits(scale * q5_k_quant(block, group, i) - bias);
+      xs[tid][j] = x[int64_t(row) * k + base + j];
+      xs[tid][16 + j] = x[int64_t(row) * k + base + 16 + j];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int offset = 0; offset < 32; offset += 16) {
+      Fragment a[2], b[4];
+      #pragma unroll
+      for (int i = 0; i < 2; ++i)
+        __builtin_memcpy(&a[i], &ws[wn + i * 16 + lane][offset], sizeof(Fragment));
+      #pragma unroll
+      for (int i = 0; i < 4; ++i)
+        __builtin_memcpy(&b[i], &xs[wm + i * 16 + lane][offset], sizeof(Fragment));
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[j], b[i], acc[i][j]);
+      }
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = m0 + wm + i * 16 + lane;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      #pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const int col = n0 + wn + j * 16 + v * 2 + ((tid >> 4) & 1);
+        if (row < rows && col < n) y[int64_t(row) * n + col] = float_to_bf16_bits(acc[i][j][v]);
+      }
+    }
+  }
+}
+
 }  // namespace
+
+extern "C" int hipengine_gguf_q5_k_wmma128_bf16_bf16_out(
+    const uint16_t* x, const uint8_t* w, uint16_t* y, int64_t rows,
+    int64_t k, int64_t n, int64_t threads, hipStream_t stream) {
+  if (!x || !w || !y || rows <= 0 || rows > 128 * 65535 || k <= 0 || k % 256 ||
+      k > INT32_MAX || n <= 0 || n > INT32_MAX || threads != 128) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(q5_k_wmma128_kernel, dim3((n + 63) / 64, (rows + 127) / 128),
+                     dim3(128), 0, stream, x, w, y, int(rows), int(k), int(n));
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_gguf_q6_k_vocab_pack8_k2048_pair_dpp_f32_f32_out(
     const float* x, const uint8_t* w, float* y, int64_t rows, int64_t k,

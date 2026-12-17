@@ -238,9 +238,20 @@ compatible buffers. For example, Loom's attention kernels cannot consume
 `KVLiveSpans` directly. The bundled dense tile instantiates a template rather
 than calling the standalone export.
 
-### Other candidates
+## Strix Halo Ornith Q5_K
 
-For Ornith, start with its raw Q5_K projection rather than assuming the
-Qwen4 layout applies. Measure graph eligibility separately from arithmetic.
-A graph threshold in one model family does not establish the same problem in
-another.
+Measure graph eligibility separately from arithmetic. A graph threshold in
+one model family does not establish the same problem in another.
+
+The [stage comparison](../worklog/entries/20261217T214606.282135Z-lhl-halo-loom-profile-bdb1b7.md)
+identified the raw Q5_K attention output projection as a major prefill cost.
+The external [Ornith kernel](https://huggingface.co/loom-fun/bartowski-Ornith-1.5-35B-A3B-loom/blob/ebeabe44a393ff7c2d748637b2c6bbe641fccd3c/program/llm.loom)
+`g_gemm_q5_k_store_m256` takes FP16 activations and scale pairs and writes
+FP32. The interoperability probe used unit scales. That is unsafe for BF16
+inputs outside the FP16 range.
+
+The native HIP variant `wmma128_bf16_bf16_out` instead stages BF16 operands
+in workgroup memory, reuses decoded weights across 128 tokens and accumulates
+in FP32. It needs neither conversion buffers nor a Loom compiler. The gfx1151
+MoE production profile selects it for single-request raw Q5_K prefill at
+M/K/N = 256/4096/2048. Strict and partial chunks retain the exact path.

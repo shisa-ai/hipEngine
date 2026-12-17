@@ -333,6 +333,7 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "router_logits", "f32", "f32_hidden_k2048_e256_vector_dpp_exact"),
         KernelKey("hip_gfx1151", "qsa_dense_prefill", "bf16_kv", "h256_head_pair_initial_spans_exact"),
         KernelKey("hip_gfx1151", "linear_pair", "f32", "gdn_coeff_pair_k2048_n32_f32_out"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q5_k", "wmma128_bf16_bf16_out"),
         KernelKey("hip_gfx1151", "inkling2_router", "f32", "top8_128"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "group5_pack8_f32_f32_out"),
         KernelKey("hip_gfx1151", "dense_gemv", "bf16", "k2048_rowtile8_f32_hidden_f32_out"),
@@ -3711,15 +3712,15 @@ def test_raw_q5_prefill_row_reuse_and_owner_rollback(monkeypatch) -> None:
     monkeypatch.setattr(gguf_k_gemv, "_launch", lambda quant, symbol, *a, **kw: calls.append(symbol))
     raw = SimpleNamespace(tensor=SimpleNamespace(ptr=200))
 
-    def selected(rows, k=4096, n=2048, quant="gguf_q5_k", output="bf16"):
+    def selected(rows, k=4096, n=2048, quant="gguf_q5_k", output="bf16", *, wmma=False):
         weight = SimpleNamespace(
             backend="hip_gfx1151",
             spec=SimpleNamespace(layout=LAYOUT_RAW_GGUF, quant_key=quant),
             allocation=lambda name: raw,
         )
         linear.launch_gguf_linear(weight, 100, 300, rows, k, n, output_dtype=output,
-                                  use_wmma_prefill=False, runtime="stub")
-        return "rowbatch8" in calls.pop()
+                                  use_wmma_prefill=wmma, runtime="stub")
+        return ("wmma128" if wmma else "rowbatch8") in calls.pop()
 
     linear.clear_gguf_linear_dispatch_cache()
     with linear.raw_k_prefill_rowbatch_session(0):
@@ -3727,6 +3728,16 @@ def test_raw_q5_prefill_row_reuse_and_owner_rollback(monkeypatch) -> None:
     assert selected(256)
     assert selected(9)
     assert selected(223)
+    with linear.pack8_moe_prefill_session(True):
+        assert selected(256, wmma=True)
+        assert selected(256)
+        for rows in (33, 255, 257):
+            assert not selected(rows, wmma=True)
+        assert not selected(256, k=2048, wmma=True)
+        assert not selected(256, n=1024, wmma=True)
+        with linear.raw_k_prefill_rowbatch_session(0):
+            assert not selected(256, wmma=True)
+    assert not selected(256, wmma=True)
     assert not selected(8)
     assert not selected(256, k=2048)
     assert not selected(256, n=1024)

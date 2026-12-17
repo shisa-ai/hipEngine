@@ -1,0 +1,256 @@
+{
+  "kind": "hipengine_model_quality_gate",
+  "schema_version": 1,
+  "created_at": "2026-12-17T23:51:02.761454+00:00",
+  "command": [
+    "p3quality.py",
+    "--model",
+    "/dev/shm/halo1216/ornith.gguf",
+    "--output",
+    "/tmp/halo1216/p3quality.json"
+  ],
+  "source": {
+    "head": "350334d9d91a485562362f04726ee56994a5befa",
+    "tracked_clean": false
+  },
+  "host": {
+    "hostname": "zbook",
+    "kernel": "7.3.0-5-cachyos"
+  },
+  "model_path": "/dev/shm/halo1216/ornith.gguf",
+  "corpora": {
+    "benchmarks/prompts/quality-gate-gold-v1.jsonl": "384f4a213023bac15c617b330418683f496ddefe009b7c4ff421abacc7d0ab81",
+    "benchmarks/prompts/qwen4exp-long-retrieval-v1.jsonl": "5fa44488321b39911854ee46581c56ebfbdd105a01d02789b8bec797bf383ba1"
+  },
+  "reference": {
+    "requested_profile": "strict",
+    "profile": "strict",
+    "source_profile": "strict",
+    "fell_back_to_strict": false,
+    "manifest_sha256": "6f6af11c059dbd02d458405bfa9d70ef0ea4a38daaa47a884c4f52b7a489fc41",
+    "strict_manifest_sha256": "6f6af11c059dbd02d458405bfa9d70ef0ea4a38daaa47a884c4f52b7a489fc41",
+    "model": "qwen3_5_moe_gguf",
+    "backend": "hip_gfx1151",
+    "quant": "gguf_q4_k_m"
+  },
+  "candidate": {
+    "requested_profile": "production",
+    "profile": "production",
+    "source_profile": "production",
+    "fell_back_to_strict": false,
+    "manifest_sha256": "aed0d9c5312fb9384884c173794df5ddf508b64485d351749b5488b4eae7aa4b",
+    "strict_manifest_sha256": "6f6af11c059dbd02d458405bfa9d70ef0ea4a38daaa47a884c4f52b7a489fc41",
+    "model": "qwen3_5_moe_gguf",
+    "backend": "hip_gfx1151",
+    "quant": "gguf_q4_k_m"
+  },
+  "identical_plans": false,
+  "elapsed_seconds": 6678.3,
+  "limit": null,
+  "passed": true,
+  "checks": {
+    "gold_nll_mean": true,
+    "gold_nll_categories": true,
+    "retrieval": true,
+    "determinism": true,
+    "finite": true
+  },
+  "limits": {
+    "mean_delta_nll_max": 0.005,
+    "category_delta_nll_max": 0.02
+  },
+  "delta_nll_mean": -0.0012590931081020074,
+  "perplexity_ratio": 0.9987416992170535,
+  "delta_nll_by_category": {
+    "code": 0.0,
+    "general_en": 0.0,
+    "general_ja": 0.0,
+    "long_retrieval": -0.03437426550411822,
+    "mixed_ja_en": 0.0
+  },
+  "failing_categories": [],
+  "retrieval": {
+    "reference_correct": 15,
+    "candidate_correct": 15,
+    "items": [
+      "long_retrieval_en_p8192",
+      "long_retrieval_ja_p8192",
+      "long_retrieval_en_p16384",
+      "long_retrieval_ja_p16384"
+    ]
+  },
+  "determinism": {
+    "repeats": 3,
+    "mismatches": []
+  },
+  "gold_tokens": 3358,
+  "diagnostics": {
+    "top1_agreement": 1.0
+  },
+  "items": [
+    {
+      "id": "code_merge_intervals",
+      "category": "code",
+      "tokens": 310,
+      "reference_nll_mean": 0.3321999888862215,
+      "candidate_nll_mean": 0.3321999888862215,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "code_topological_sort",
+      "category": "code",
+      "tokens": 375,
+      "reference_nll_mean": 0.29755615928431234,
+      "candidate_nll_mean": 0.29755615928431234,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "code_lru_cache",
+      "category": "code",
+      "tokens": 368,
+      "reference_nll_mean": 0.2131684331745576,
+      "candidate_nll_mean": 0.2131684331745576,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "code_markdown_table",
+      "category": "code",
+      "tokens": 363,
+      "reference_nll_mean": 0.37207722354620615,
+      "candidate_nll_mean": 0.37207722354620615,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "general_en_plan",
+      "category": "general_en",
+      "tokens": 416,
+      "reference_nll_mean": 1.7655450482580715,
+      "candidate_nll_mean": 1.7655450482580715,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "general_en_explain",
+      "category": "general_en",
+      "tokens": 403,
+      "reference_nll_mean": 1.6153270478726256,
+      "candidate_nll_mean": 1.6153270478726256,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "general_ja_plan",
+      "category": "general_ja",
+      "tokens": 361,
+      "reference_nll_mean": 1.408511261223798,
+      "candidate_nll_mean": 1.408511261223798,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "general_ja_explain",
+      "category": "general_ja",
+      "tokens": 373,
+      "reference_nll_mean": 1.8846275527856877,
+      "candidate_nll_mean": 1.8846275527856877,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "mixed_ja_en_translate",
+      "category": "mixed_ja_en",
+      "tokens": 94,
+      "reference_nll_mean": 0.9540440369303926,
+      "candidate_nll_mean": 0.9540440369303926,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "mixed_ja_en_review",
+      "category": "mixed_ja_en",
+      "tokens": 172,
+      "reference_nll_mean": 1.2521379684395246,
+      "candidate_nll_mean": 1.2521379684395246,
+      "delta_nll_mean": 0.0
+    },
+    {
+      "id": "long_retrieval_en_p8192",
+      "category": "long_retrieval",
+      "tokens": 31,
+      "reference_nll_mean": 0.0020698723628416638,
+      "candidate_nll_mean": 0.0026285588323929298,
+      "delta_nll_mean": 0.0005586864695512651,
+      "reference_correct": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "candidate_correct": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "id": "long_retrieval_ja_p8192",
+      "category": "long_retrieval",
+      "tokens": 30,
+      "reference_nll_mean": 0.0010322192414129613,
+      "candidate_nll_mean": 0.0010992324398528472,
+      "delta_nll_mean": 6.7013198439886e-05,
+      "reference_correct": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "candidate_correct": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "id": "long_retrieval_en_p16384",
+      "category": "long_retrieval",
+      "tokens": 31,
+      "reference_nll_mean": 0.0022402012234814376,
+      "candidate_nll_mean": 0.0023290313603841293,
+      "delta_nll_mean": 8.883013690269212e-05,
+      "reference_correct": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "candidate_correct": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "id": "long_retrieval_ja_p16384",
+      "category": "long_retrieval",
+      "tokens": 31,
+      "reference_nll_mean": 0.167615639556083,
+      "candidate_nll_mean": 0.030515056725121385,
+      "delta_nll_mean": -0.1371005828309616,
+      "reference_correct": [
+        true,
+        true,
+        false,
+        true
+      ],
+      "candidate_correct": [
+        true,
+        true,
+        false,
+        true
+      ]
+    }
+  ],
+  "not_covered": [
+    "ownership (EXECUTION-PROFILES section 3 surfaces under dynamic scenarios)",
+    "task battery beyond long retrieval (code execution, structured output, tool schemas)"
+  ]
+}

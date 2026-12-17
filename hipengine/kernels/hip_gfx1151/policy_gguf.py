@@ -1377,8 +1377,11 @@ GGUF_Q8_T16_PREFILL_TWO_WAVE_MAX_TOKENS = 65536
 # independently admitted Q4_K_M/T16 matrix schedules and must not inherit their
 # rowbatch or output-column selectors.
 GGUF_RAW_K_PREFILL_ROWBATCH_SUPPORTED = False
-# Exact reuse of each decoded weight across eight rows. Keep the general
-# W7900 policy off; this is the raw attention output projection only.
+# Single-request MoE prefill uses BF16 matrix cores on full chunks.
+# Strict and partial chunks retain their existing exact paths.
+GGUF_RAW_K_MOE_WMMA_VARIANTS = {
+    ("linear", "gguf_q5_k", "prefill_bf16_bf16_out", 256, 4096, 2048): "wmma128_bf16_bf16_out",
+}
 GGUF_RAW_K_EXACT_PREFILL_VARIANTS = {
     ("linear", "gguf_q5_k", "prefill_bf16_bf16_out", 4096, 2048): "rowbatch8_bf16_bf16_out",
 }
@@ -1654,6 +1657,7 @@ __all__ = [
     "GGUF_Q8_T16_PREFILL_TWO_WAVE_MAX_TOKENS",
     "GGUF_Q8_T16_SINGLE_ROWTILE_VARIANTS_BY_SHAPE",
     "GGUF_RAW_K_EXACT_PREFILL_VARIANTS",
+    "GGUF_RAW_K_MOE_WMMA_VARIANTS",
     "GGUF_RAW_K_PREFILL_COLTILE2_SHAPES",
     "GGUF_RAW_K_PREFILL_COLTILE_SUPPORTED",
     "GGUF_RAW_K_PREFILL_ROWBATCH",

@@ -2079,7 +2079,11 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
         gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out,
         gguf_q8_0_group5_pack8_f32_f32_out,
+        gguf_q5_k_wmma128_bf16_bf16_out,
     )
+    q5_wmma = KernelKey(_capability("BACKEND"), "linear", "gguf_q5_k", "wmma128_bf16_bf16_out")
+    if replace or not is_registered(q5_wmma):
+        register(q5_wmma, gguf_q5_k_wmma128_bf16_bf16_out, replace=replace)
     from hipengine.kernels.hip_gfx1100.moe.inkling2_route_tiles import launch_decode_routes
     routes = KernelKey(_capability('BACKEND'), 'inkling2_router', 'f32', 'top8_128')
     if replace or not is_registered(routes):

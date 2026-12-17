@@ -4022,13 +4022,19 @@ def _require_raw_k_rowbatch_family(
     raise MissingKernelError(candidate, (candidate,))
 
 
-def _raw_k_exact_prefill_default(
+def _raw_k_prefill_default(
     dispatch: GGUFLinearDispatch, *, rows: int, in_features: int, out_features: int,
+    use_wmma: bool,
 ) -> GGUFLinearDispatch:
-    """Apply a shape-specific retile only when no owner selected a slab."""
+    """Apply the production tile or exact fallback for an unbound slab."""
     if rows <= _ROWTILE_MAX_ROWS or dispatch.abi != "raw":
         return dispatch
     key = dispatch.key
+    if use_wmma and _pack8_moe_prefill.get():
+        tiles = backend_package_capability(key.backend, "GGUF_RAW_K_MOE_WMMA_VARIANTS", {})
+        tile = tiles.get((key.layer, key.quant, key.variant, rows, in_features, out_features))
+        if tile is not None:
+            return GGUFLinearDispatch(KernelKey(key.backend, key.layer, key.quant, tile), "raw")
     overrides = backend_package_capability(key.backend, "GGUF_RAW_K_EXACT_PREFILL_VARIANTS", {})
     leaf = overrides.get((key.layer, key.quant, key.variant, in_features, out_features))
     if leaf is None:
@@ -6099,8 +6105,9 @@ def _launch_gguf_linear_impl(
         # None is unbound; an explicit zero keeps the scalar rollback and
         # occupies a separate dispatch-cache entry.
         if raw_k_rowbatch is None and raw_k_variant == "rowbatch":
-            dispatch = _raw_k_exact_prefill_default(
+            dispatch = _raw_k_prefill_default(
                 dispatch, rows=rows, in_features=in_features, out_features=out_features,
+                use_wmma=use_wmma,
             )
         else:
             dispatch = _raw_k_prefill_rowbatch_dispatch(

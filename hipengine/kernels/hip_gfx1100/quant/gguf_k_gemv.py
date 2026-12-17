@@ -1086,6 +1086,9 @@ gguf_q8_0_gemv_coltile32_rowbatch1_f32_f32_out = _make_wrapper(
     "gguf_q8_0",
     _symbol("gguf_q8_0", "gemv_coltile32_rowbatch1_f32_f32_out"),
 )
+gguf_q5_k_wmma128_bf16_bf16_out = _make_wrapper(
+    "gguf_q5_k", "hipengine_gguf_q5_k_wmma128_bf16_bf16_out"
+)
 gguf_q5_k_gemv_rowbatch8_bf16_bf16_out = _make_wrapper(
     "gguf_q5_k", _symbol("gguf_q5_k", "gemv_rowbatch8_bf16_bf16_out")
 )
