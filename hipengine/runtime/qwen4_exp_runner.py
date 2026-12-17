@@ -3786,12 +3786,12 @@ def _qwen4_exp_gr_pending_write(
 ) -> tuple[int, int, int, bool] | None:
     """Defer a prefill residual write into the next read's norm launch.
 
-    Preserve the established 1024-row floor; smaller chunks use the separate
-    per-branch write. Exact parity is covered by
+    Keep the 1024-row prefill floor. Narrow state-row verification uses
+    the decode write + norm instead. Exact parity is covered by
     `tests/test_gpu_qwen4exp_gr_write_norm.py`.
     """
 
-    if rows < 1024:
+    if rows < 1024 and not (2 <= rows <= 4 and _VERIFY_GR_DECODE_ROWS.get()):
         return None
     return (int(source_ptr), int(block_ptr), int(logits_ptr), False)
 
@@ -4015,8 +4015,8 @@ def run_qwen4_exp_gr_read(
         ))
     ):
         write_norm = None
-        if (pending_write is not None and not pending_write[3]
-                and (rows, branches, hidden) == (1, 4, 2048)):
+        if (pending_write is not None and (branches, hidden) == (4, 2048)
+                and 1 <= rows <= 4):
             key = KernelKey(str(down_weight.backend), 'gr_write+gr_grouped_rmsnorm',
                             'bf16_f32', GR_WRITE_NORM_DECODE)
             if is_registered(key):
@@ -4024,7 +4024,8 @@ def run_qwen4_exp_gr_read(
                                      quant=key.quant, variant=key.variant)
         if write_norm is not None:
             write_norm(*pending_write[:3], residual_ptr, norm_weight_ptr, scratch.normalized.ptr,
-                       eps, stream=stream, runtime=active_runtime)
+                       eps, rows=rows, block_bf16=pending_write[3],
+                       stream=stream, runtime=active_runtime)
         else:
             if pending_write is not None:
                 _qwen4_exp_gr_flush_write(
