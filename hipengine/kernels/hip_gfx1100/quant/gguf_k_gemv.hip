@@ -2589,8 +2589,31 @@ __global__ void q8_gdn_verify_inputs_kernel(
 template <int ROWS>
 __global__ __launch_bounds__(128, 2) void q8_shared_verify_gate_kernel(
     const float* __restrict__ x, const uint8_t* __restrict__ gate,
-    const uint8_t* __restrict__ up, float* __restrict__ output) {
+    const uint8_t* __restrict__ up, float* __restrict__ output,
+    const float* __restrict__ scalar, float* __restrict__ logits) {
   constexpr int K = 2048, N = 512;
+  if (blockIdx.x >= N / 2) {
+    // Reproduce the 256-thread dense projection's first reduction level
+    // locally, then use its tree order for the remaining 128 partials.
+    const int row = blockIdx.x - N / 2;
+    const int tid = threadIdx.x;
+    float lo = 0.0f, hi = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int k = tid * 8 + j;
+      lo = fmaf(x[row * K + k], scalar[k], lo);
+      hi = fmaf(x[row * K + k + K / 2], scalar[k + K / 2], hi);
+    }
+    __shared__ float partial[128];
+    partial[tid] = lo + hi;
+    __syncthreads();
+    for (int stride = 64; stride; stride >>= 1) {
+      if (tid < stride) partial[tid] += partial[tid + stride];
+      __syncthreads();
+    }
+    if (tid == 0) logits[row] = partial[0];
+    return;
+  }
   constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
   const int tid = threadIdx.x, col = blockIdx.x * 2;
   float acc[ROWS][4] = {};
@@ -7747,12 +7770,13 @@ extern "C" int hipengine_qwen4_exp_gdn_verify_inputs(
 
 extern "C" int hipengine_qwen4_exp_shared_verify_gate(
     const float* x, const uint8_t* gate, const uint8_t* up, float* output,
-    int64_t rows, hipStream_t stream) {
-  if (!x || !gate || !up || !output) return hipErrorInvalidValue;
+    const float* scalar, float* logits, int64_t rows, hipStream_t stream) {
+  if (!x || !gate || !up || !output || bool(scalar) != bool(logits)) return hipErrorInvalidValue;
+  const int blocks = 256 + (scalar ? rows : 0);
   switch (rows) {
-    case 2: q8_shared_verify_gate_kernel<2><<<256, 128, 0, stream>>>(x, gate, up, output); break;
-    case 3: q8_shared_verify_gate_kernel<3><<<256, 128, 0, stream>>>(x, gate, up, output); break;
-    case 4: q8_shared_verify_gate_kernel<4><<<256, 128, 0, stream>>>(x, gate, up, output); break;
+    case 2: q8_shared_verify_gate_kernel<2><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 3: q8_shared_verify_gate_kernel<3><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
+    case 4: q8_shared_verify_gate_kernel<4><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     default: return hipErrorInvalidValue;
   }
   return hipGetLastError();

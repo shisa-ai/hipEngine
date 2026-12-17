@@ -339,7 +339,9 @@ def test_q8_gdn_verify_inputs_match_chain_and_float64(rows):
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize('rows', [2, 3, 4])
-def test_q8_shared_verify_gate_matches_chain_and_float64(rows):
+@pytest.mark.parametrize('with_scalar', [False, True])
+def test_q8_shared_verify_gate_matches_chain_and_float64(rows, with_scalar):
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_f32
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import copy_device_to_host, copy_host_array_to_device, free, host_array_ptr, malloc
     from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import qwen4_exp_silu_mul_f32
@@ -368,7 +370,27 @@ def test_q8_shared_verify_gate_matches_chain_and_float64(rows):
         qwen4_exp_silu_mul_f32(g.ptr, u.ptr, out.ptr, rows * n, stream=stream, runtime=rt)
         rt.stream_synchronize(stream)
         copy_device_to_host(host_array_ptr(host[0]), out, runtime=rt)
-        qwen4_exp_shared_verify_gate(dx.ptr, dg.ptr, du.ptr, g.ptr, rows, stream=stream, runtime=rt)
+        kwargs = {}
+        if with_scalar:
+            scalar = rng.normal(size=k).astype('f4')
+            logits = np.empty((2, rows), dtype='f4')
+            buffers.append(malloc(scalar.nbytes, runtime=rt))
+            buffers.append(malloc(logits[0].nbytes, runtime=rt))
+            ds, dl = buffers[-2:]
+            copy_host_array_to_device(ds, scalar, runtime=rt)
+            dense_gemv_out_f32(dx.ptr, ds.ptr, dl.ptr, rows, k, 1,
+                               threads=256, stream=stream, runtime=rt)
+            rt.stream_synchronize(stream)
+            copy_device_to_host(host_array_ptr(logits[0]), dl, runtime=rt)
+            rt.memset(dl.ptr, 0, dl.nbytes)
+            kwargs = dict(scalar_ptr=ds.ptr, logits_ptr=dl.ptr)
+        qwen4_exp_shared_verify_gate(dx.ptr, dg.ptr, du.ptr, g.ptr, rows,
+                                    stream=stream, runtime=rt, **kwargs)
+        if with_scalar:
+            rt.stream_synchronize(stream)
+            copy_device_to_host(host_array_ptr(logits[1]), dl, runtime=rt)
+            np.testing.assert_array_equal(logits[0].view('u4'), logits[1].view('u4'))
+            np.testing.assert_allclose(logits[1], x.astype('f8') @ scalar, atol=2e-6, rtol=1e-5)
         rt.stream_synchronize(stream)
         copy_device_to_host(host_array_ptr(host[1]), g, runtime=rt)
     finally:

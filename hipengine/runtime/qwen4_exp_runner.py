@@ -9122,10 +9122,16 @@ def run_qwen4_exp_moe(
                 )
     gate, up = weights["shared_gate"], weights["shared_up"]
     shared_pair = _shared_verify_gate_kernel(gate, up, rows, hidden, ffn)
+    scalar = weights['shared_gate_weight']
+    fuse_scalar = (shared_pair is not None and scalar.backend == gate.backend
+                   and scalar.spec.layout == LAYOUT_DENSE_F32
+                   and scalar.spec.source.shape in ((hidden,), (1, hidden)))
     if shared_pair is not None:
         shared_pair(
             mixed_ptr, gate.allocation("raw").tensor.ptr, up.allocation("raw").tensor.ptr,
             scratch.shared_intermediate.ptr, rows, stream=stream, runtime=active_runtime,
+            scalar_ptr=scalar.allocation().tensor.ptr if fuse_scalar else 0,
+            logits_ptr=scratch.shared_gate_logits.ptr if fuse_scalar else 0,
         )
     else:
         _launch_qwen4_exp_dense_pair(
@@ -9143,13 +9149,13 @@ def run_qwen4_exp_moe(
         output_dtype=GGUF_OUTPUT_F32,
         stream=stream, runtime=active_runtime,
     )
-    launch_gguf_linear(
-        weights["shared_gate_weight"], mixed_ptr, scratch.shared_gate_logits.ptr,
-        rows, hidden, 1,
-        activation_dtype=GGUF_ACTIVATION_F32,
-        output_dtype=GGUF_OUTPUT_F32,
-        stream=stream, runtime=active_runtime,
-    )
+    if not fuse_scalar:
+        launch_gguf_linear(
+            scalar, mixed_ptr, scratch.shared_gate_logits.ptr, rows, hidden, 1,
+            activation_dtype=GGUF_ACTIVATION_F32,
+            output_dtype=GGUF_OUTPUT_F32,
+            stream=stream, runtime=active_runtime,
+        )
     # Both paths round the routed sum and shared output to BF16 before adding.
     if verify_combine is not None:
         verify_combine(
