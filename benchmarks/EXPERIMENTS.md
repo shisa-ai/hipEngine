@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Flash decode | Pair adjacent KV heads, four waves per head | Production 8192 decode 27.134 → 27.148 ms/token | pass | rejected (speed) | Three alternating pairs vs 373144687. Packed and tail kernels traced; flash 3.252 → 3.270 ms/token. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Flash decode | Skip inactive partials and bound merge by live count | Production 47/575/2057 decode time +0.048/+0.099/−0.008% | pass | rejected (speed) | Three alternating pairs vs 373144687. Flash at 575: 1.345 → 1.353 ms/token. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Attention preparation | Project the sink in idle KV blocks | Production 47/575: 24.656/24.977 → 24.563/24.949 ms/token | pass | kept | Three alternating pairs vs 17ae6489e, identical IDs. First text +0.22/+0.37%. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Greedy replay | Feed fused residual normalization directly to device head | Production 47/575: 24.759/24.962 → 24.652/24.994 ms/token | pass | kept | Three alternating pairs vs 0512bdecd, identical IDs. First text +0.52/+0.07%. Two fewer downloads per replay. |
