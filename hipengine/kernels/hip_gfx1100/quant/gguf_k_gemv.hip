@@ -2065,6 +2065,25 @@ __device__ __forceinline__ void pack8_project(
     float raw = 0;
     for (int g = 0; g < 4; ++g) raw += xchg[g * 8 + tid];
     const int ch = out_col + tid;
+#if defined(__gfx1151__)
+    if (width == 4) {
+      // Load all prior samples before shifting history. Keep the tap order.
+      const size_t k = size_t(ch) * 4;
+      const float h0 = history[k], h1 = history[k + 1], h2 = history[k + 2];
+      const float t0 = taps[k], t1 = taps[k + 1], t2 = taps[k + 2], t3 = taps[k + 3];
+      history[k] = raw;
+      history[k + 1] = h0;
+      history[k + 2] = h1;
+      history[k + 3] = h2;
+      float sum = 0;
+      sum += raw * t0;
+      sum += h0 * t1;
+      sum += h1 * t2;
+      sum += h2 * t3;
+      out[ch] = (raw + sum) * scale;
+      return;
+    }
+#endif
     float carry = raw, sum = 0;
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
