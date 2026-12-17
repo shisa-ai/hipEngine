@@ -169,8 +169,8 @@ def test_qwen4_discrete_mtp_is_explicit_and_bounded():
     quant = QWEN4_35B_A3B_UD_Q4_K_XL
     assert resolve_speculative_provider_candidate_budget(
         'qwen4_exp_mtp', target_model='qwen4_exp_gguf', backend='hip_gfx1100', quant=quant,
-    ) == 2
-    for depth in (1, 2, 4, 5):
+    ) == 3
+    for depth in (1, 2, 3, 4, 5):
         key = SpeculativeMTPServingKey(
             artifact_sha256=None, artifact_size_bytes=None, content_verified=False,
             backend='hip_gfx1100', target_arch='gfx1100', weight_quant=quant,

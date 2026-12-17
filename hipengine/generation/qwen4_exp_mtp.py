@@ -741,7 +741,7 @@ def register_qwen4_exp_mtp_providers(*, replace: bool = True) -> None:
         ("hip_gfx1151", "gguf_q4_k_m", _DEFAULT_CANDIDATE_BUDGET),
         ("hip_gfx1151", "gguf_ud_q4_k_xl", _DEFAULT_CANDIDATE_BUDGET),
         ("hip_gfx1151", QWEN4_35B_A3B_QUANT, _DEFAULT_CANDIDATE_BUDGET),
-        ("hip_gfx1100", QWEN4_35B_A3B_QUANT, 2),
+        ("hip_gfx1100", QWEN4_35B_A3B_QUANT, 3),
     ):
         register_speculative_provider(
             SpeculativeProviderKey(

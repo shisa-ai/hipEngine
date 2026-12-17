@@ -1635,6 +1635,7 @@ def _bind(
     *,
     production: bool,
     verify_gr_decode_rows: bool = False,
+    mtp_adaptive_depth: bool = False,
 ) -> None:
     _check_layout_geometry(generator, resolved)
     generator._profile_ignored_overrides = {}
@@ -2011,6 +2012,7 @@ def _bind(
         for row in resolved.manifest["selections"]
     )
     generator.verify_gr_decode_rows = verify_gr_decode_rows
+    generator.mtp_adaptive_depth = mtp_adaptive_depth
     generator.gr_wave_scale = production
     # The compact F16 Q4_K dual gate/up tile pair: every plan publishes 16/16,
     # which is what the retired process keys were pinned to. ``None`` on either
@@ -2205,7 +2207,7 @@ def _production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None
 
 
 def _discrete_production_binder(generator: Any, resolved: ResolvedRuntimeProfile) -> None:
-    _bind(generator, resolved, production=True, verify_gr_decode_rows=True)
+    _bind(generator, resolved, production=True, verify_gr_decode_rows=True, mtp_adaptive_depth=True)
 
 
 def _plan_selections(

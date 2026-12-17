@@ -117,6 +117,10 @@ class Qwen4ExpServingMTP:
             row.mtp_budget = 0
             return
         row.mtp_budget = min(int(candidate_budget), provider.candidate_budget)
+        # Keep the registered ceiling intact for mixed batching and accounting.
+        if (row.mtp_budget == 3 and getattr(self.generator, 'mtp_adaptive_depth', False)
+                and provider.config.adaptive_depth):
+            row.mtp_next_depth = 2
 
     def speculative_desired_candidate_count(self, request):
         return self.generator._speculative_provider.candidate_budget
@@ -146,6 +150,7 @@ class Qwen4ExpServingMTP:
             return None  # The prompt's initial root is emitted by decode_batch.
         if self._demotion_wanted(row):
             return None  # decode_batch returns this automatic row to the batch.
+        depth = row.mtp_next_depth or row.mtp_budget
         return SpeculativeCapability(
             capability_key="qwen4exp:request-owned-mtp:c1",
             target_key="qwen4_exp_gguf", provider_key="qwen4_exp_mtp",
@@ -154,9 +159,9 @@ class Qwen4ExpServingMTP:
             kv_backend_key="bf16", attachment=ProviderAttachment.TARGET_ATTACHED,
             catchup_mode=ProviderCatchupMode.TARGET_OUTPUT,
             supported_modes=("verify_chain",), supported_sampling_modes=("greedy", "processed"),
-            max_requests=1, max_candidates_per_request=row.mtp_budget,
-            max_frontier_rows=row.mtp_budget + 1, proposal_widths=(1,),
-            target_row_buckets=tuple(range(1, row.mtp_budget + 2)),
+            max_requests=1, max_candidates_per_request=depth,
+            max_frontier_rows=depth + 1, proposal_widths=(1,),
+            target_row_buckets=tuple(range(1, depth + 2)),
             target_transaction_mode=SpecTransactionMode.REVERSIBLE_JOURNAL,
             provider_transaction_mode=SpecTransactionMode.RESERVED_APPEND,
             graph_supported=False, eager_supported=True,
@@ -342,6 +347,8 @@ class Qwen4ExpServingMTP:
             raise RuntimeError("Flash-Next speculative step did not execute a cycle")
         ids = progress.token_ids
         accepted = cycle.accepted
+        if row.mtp_next_depth is not None:
+            row.mtp_next_depth = row.mtp_budget if accepted == len(cycle.candidates) else 2
         accept = AcceptResult(
             request_ids=plan.request_ids, accepted_counts=(accepted,),
             accepted_tokens=(ids[:accepted],), transaction_id=transaction.transaction_id,

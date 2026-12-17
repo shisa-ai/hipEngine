@@ -983,6 +983,7 @@ class _Qwen4ExpServingRow:
     grammar: Any | None = None
     lifetime_request: GenerationRequest | None = None
     mtp_budget: int = 0
+    mtp_next_depth: int | None = None
     draft: Any | None = None
     mtp_steps: Any | None = None
     mtp_output: GenerationOutput | None = None

@@ -100,7 +100,7 @@ class _Draft(_DraftRunner):
         self.trim(snapshot.position)
 
 
-def _driver(*, capacity=1, monkeypatch=None):
+def _driver(*, capacity=1, monkeypatch=None, budget=2, adaptive=True, discrete=False):
     """Build the request-owned c1 MTP driver around stand-in runners.
 
     The caller pins ``HIPENGINE_QWEN4_EXP_AR_BATCH=0`` for the lifetime of the
@@ -116,9 +116,11 @@ def _driver(*, capacity=1, monkeypatch=None):
         resident_capacity=capacity,
     )
     generator._resident = SimpleNamespace(close=lambda: None)
+    generator.mtp_adaptive_depth = discrete
     provider = Qwen4ExpMTPTextProvider(
         target_generator=generator,
-        config=SpeculativeProviderConfig(provider="qwen4_exp_mtp", draft_model="unused.gguf", candidate_budget=2),
+        config=SpeculativeProviderConfig(provider="qwen4_exp_mtp", draft_model="unused.gguf", candidate_budget=budget,
+                                         adaptive_depth=adaptive),
         draft_runner=draft, draft_resident=object(),
     )
     generator.attach_speculative_provider(provider)
@@ -140,6 +142,23 @@ def _finish(driver, submission):
             return driver.take_result(submission)[0], events
         events.extend(driver.poll(max_ticks=1))
     raise AssertionError("request did not complete")
+
+
+@pytest.mark.parametrize('discrete,adaptive', [(True, True), (False, True), (True, False)])
+def test_mtp_depth_tracks_only_committed_request_local_acceptance(discrete, adaptive):
+    driver, _, draft = _driver(budget=3, discrete=discrete, adaptive=adaptive)
+    try:
+        enabled = discrete and adaptive
+        third = (15, 16, 17) if enabled else (16, 17, 18)
+        draft.proposals = ((11, 12, 13), (99, 15, 16), third, (18, 19, 20))
+        for _ in range(2):
+            request = replace(_request(), max_tokens=10)
+            output, _events = _finish(driver, driver.submit_speculative_detailed(request))
+            cycles = output.telemetry.diagnostics['cycles']
+            assert [len(c['candidates']) for c in cycles[:3]] == ([2, 3, 2] if enabled else [3, 3, 3])
+            assert output.generated_token_ids == tuple(range(10, 20))
+    finally:
+        driver.close()
 
 
 def test_qwen4exp_mtp_submission_does_not_run_generation():

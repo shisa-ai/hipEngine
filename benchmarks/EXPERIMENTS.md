@@ -12,6 +12,8 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP draft head | Score 65536 or 32768 prefix rows instead of 98304 | Three paired repeats: 65536 saved under 1% per request on all four cases; 32768 triggered 65 full-head calls on 4K code, 76.53 → 73.66 tok/s | Same token IDs across widths | rejected | `c65d375f6`, `MTPSubsetHead` |
+| 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP depth | Three Q8 candidates vs two | Three warm repeats: 4K median 80.96 → 83.16 tok/s but held-out 1K code 88.36 → 85.01 | Four-row ΔNLL −0.00359, retrieval 16/16, all 18 served answers identical to two | rejected as default | `c65d375f6`, `depth3-gate.json` |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP depth | Four Q8 candidates vs two | 4K median 80.96 → 86.92 tok/s, code 512 90.00 → 82.57 | Five-row ΔNLL −0.00419, retrieval 16/16, served tasks 7/18 vs strict 9/18 | rejected (quality) | `2c0823ba5`, `depth4-gate.json` |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP catch-up | Cache only on bonus and zero-budget steps | Three warm pairs: 4K code 2835 → 2825 ms, mixed 2750 → 2736 ms, English 1K 1809 → 1792 ms | 24 exact streams | rejected (small gain) | `2c0823ba5`, `iter_generate` |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP verifier | Recurrent layer graphs after compact cursor publication | Code 4K 76.66 → 76.14 tok/s, mixed 80.93 → 80.23, English 1K 85.63 → 84.95 | 21660 replays, exact IDs | rejected (slower) | `2c0823ba5`, `verify_ab.py` |
