@@ -89,6 +89,24 @@ class NemochonkReferenceState:
     mtp_indexer_k: np.ndarray | None = None
     mtp_position: int = 0
 
+    def copy(self) -> "NemochonkReferenceState":
+        """Return an independent copy of every mutable cache and position."""
+        return NemochonkReferenceState(
+            gdp_conv={k: v.copy() for k, v in self.gdp_conv.items()},
+            gdp_state={k: v.copy() for k, v in self.gdp_state.items()},
+            mqa_k={k: v.copy() for k, v in self.mqa_k.items()},
+            mqa_v={k: v.copy() for k, v in self.mqa_v.items()},
+            indexer_k={k: v.copy() for k, v in self.indexer_k.items()},
+            position=self.position,
+            capacity=self.capacity,
+            mtp_k=None if self.mtp_k is None else self.mtp_k.copy(),
+            mtp_v=None if self.mtp_v is None else self.mtp_v.copy(),
+            mtp_indexer_k=(
+                None if self.mtp_indexer_k is None else self.mtp_indexer_k.copy()
+            ),
+            mtp_position=self.mtp_position,
+        )
+
 
 class NemochonkReference:
     """Single-sequence NumPy reference over the NemoChonk text model."""
@@ -430,6 +448,27 @@ class NemochonkReference:
         return_hidden: bool = False,
         update_state: bool = True,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        """Run the target model, optionally without committing any state."""
+        saved_state = None if update_state else self.state.copy()
+        try:
+            return self._forward_impl(
+                token_ids,
+                positions=positions,
+                return_hidden=return_hidden,
+                update_state=update_state,
+            )
+        finally:
+            if saved_state is not None:
+                self.state = saved_state
+
+    def _forward_impl(
+        self,
+        token_ids: Sequence[int],
+        *,
+        positions: Sequence[int] | None = None,
+        return_hidden: bool = False,
+        update_state: bool = True,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         spec = self.spec
         w = self.weights
         ids = np.asarray(token_ids, dtype=np.int64)
@@ -556,6 +595,28 @@ class NemochonkReference:
         return results
 
     def mtp_forward(
+        self,
+        token_ids: Sequence[int],
+        target_hidden: np.ndarray,
+        *,
+        positions: Sequence[int] | None = None,
+        return_hidden: bool = False,
+        update_state: bool = True,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        """Run one MTP layer, optionally without committing its cache state."""
+        saved_state = None if update_state else self.state.copy()
+        try:
+            return self._mtp_forward_impl(
+                token_ids,
+                target_hidden,
+                positions=positions,
+                return_hidden=return_hidden,
+            )
+        finally:
+            if saved_state is not None:
+                self.state = saved_state
+
+    def _mtp_forward_impl(
         self,
         token_ids: Sequence[int],
         target_hidden: np.ndarray,

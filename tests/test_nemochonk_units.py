@@ -199,6 +199,47 @@ def test_reference_matches_incremental_and_sparse_selection(tmp_path: Path):
     assert hidden.shape == (2, spec.hidden_size)
 
 
+def test_reference_noncommitting_forward_preserves_state(tmp_path: Path):
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    spec = load_nemochonk_spec(index)
+    ref = NemochonkReference(spec, NemochonkHostWeights(spec, index), capacity=64)
+    ref.forward([10, 11, 12])
+    before = ref.state.copy()
+
+    speculative = ref.forward([13, 14], update_state=False)
+    assert ref.state.position == before.position
+    assert ref.state.mtp_position == before.mtp_position
+    for field in ("gdp_conv", "gdp_state", "mqa_k", "mqa_v", "indexer_k"):
+        saved = getattr(before, field)
+        current = getattr(ref.state, field)
+        assert current.keys() == saved.keys()
+        for key in saved:
+            np.testing.assert_array_equal(current[key], saved[key])
+
+    committed = ref.forward([13, 14])
+    np.testing.assert_array_equal(speculative, committed)
+
+    hidden = ref.forward([13, 14], return_hidden=True)[1]
+    mtp_before = ref.state.copy()
+    mtp_speculative = ref.mtp_forward(
+        [13, 14], hidden, positions=[0, 1], update_state=False
+    )
+    assert ref.state.mtp_position == mtp_before.mtp_position
+    for field in ("mtp_k", "mtp_v", "mtp_indexer_k"):
+        saved = getattr(mtp_before, field)
+        current = getattr(ref.state, field)
+        if saved is None:
+            assert current is None
+        else:
+            np.testing.assert_array_equal(current, saved)
+    mtp_committed = ref.mtp_forward([13, 14], hidden, positions=[0, 1])
+    np.testing.assert_array_equal(mtp_speculative, mtp_committed)
+
+
 def test_generator_mtp_serving_plan_capability(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.models.nemochonk import NEMOCHONK
