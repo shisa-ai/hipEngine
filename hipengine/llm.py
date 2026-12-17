@@ -1571,6 +1571,9 @@ class LLM:
 
     def count_tokens(self, text: str) -> int:
         """Return tokenizer token count when the resolved generator exposes one."""
+        precomputed = getattr(text, "token_ids", None)
+        if precomputed is not None:
+            return len(precomputed)
         generator = self._get_text_generator()
         counter = getattr(generator, "count_tokens", None)
         if not callable(counter):
@@ -1579,7 +1582,9 @@ class LLM:
 
     def tokenize(self, text: str) -> tuple[int, ...]:
         """Return tokenizer token ids when the resolved generator exposes them."""
-
+        precomputed = getattr(text, "token_ids", None)
+        if precomputed is not None:
+            return tuple(int(token) for token in precomputed)
         generator = self._get_text_generator()
         tokenizer = getattr(generator, "tokenize", None)
         if not callable(tokenizer):

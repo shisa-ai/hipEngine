@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,14 +38,15 @@ from hipengine.tokenization.nemochonk import TekkenTokenizer
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
 
 
-def _message_content(message: Mapping[str, Any]) -> str:
-    content = message.get("content", "")
-    if isinstance(content, list):
-        return "".join(
-            str(part.get("text", "")) if isinstance(part, dict) else str(part)
-            for part in content
-        )
-    return str(content)
+class _RenderedChatPrompt(str):
+    """Rendered chat text carrying its authoritative structured token ids."""
+
+    token_ids: tuple[int, ...]
+
+    def __new__(cls, text: str, token_ids: Sequence[int]) -> "_RenderedChatPrompt":
+        obj = super().__new__(cls, text)
+        obj.token_ids = tuple(int(token) for token in token_ids)
+        return obj
 
 
 def render_nemochonk_chat_prompt(
@@ -58,45 +58,30 @@ def render_nemochonk_chat_prompt(
     add_generation_prompt: bool = True,
     reasoning_effort: str | None = None,
 ) -> str:
-    """Render a Mistral v15 chat transcript to literal Tekken prompt text."""
+    """Render a Mistral v15 chat transcript to prompt text plus exact ids.
+
+    The returned string is a ``str`` subclass carrying ``token_ids``.  Chat
+    callers must use those structured ids rather than re-tokenizing the text
+    with special-token splitting, which would treat literal control-token
+    text inside message content as structural delimiters.
+    """
 
     if tools:
         raise NotImplementedError("NemoChonk server tool-call rendering is not implemented")
-    if reasoning_effort is None:
-        reasoning_effort = "high" if enable_thinking else "low"
-    pieces: list[str] = [tokenizer.special_tokens[tokenizer.bos_id]]
-    settings_emitted = False
     normalized = [
         message.model_dump() if hasattr(message, "model_dump") else dict(message)
         for message in messages
     ]
     if not normalized:
         normalized = [{"role": "user", "content": ""}]
-    for message in normalized:
-        role = str(message.get("role", "user"))
-        content = _message_content(message)
-        if role == "system":
-            pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[SYSTEM_PROMPT]"]])
-            pieces.append(content)
-            pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[/SYSTEM_PROMPT]"]])
-        elif role == "user":
-            if not settings_emitted:
-                settings = {"reasoning_effort": reasoning_effort}
-                pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[MODEL_SETTINGS]"]])
-                pieces.append(json.dumps(settings, ensure_ascii=False, sort_keys=True))
-                pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[/MODEL_SETTINGS]"]])
-                settings_emitted = True
-            pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[INST]"]])
-            pieces.append(content)
-            pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[/INST]"]])
-        elif role == "assistant":
-            pieces.append(content)
-            pieces.append(tokenizer.special_tokens[tokenizer.eos_id])
-        else:
-            raise ValueError(f"unsupported chat role {role!r}")
-    if add_generation_prompt and normalized[-1].get("role") != "user":
-        pieces.append(tokenizer.special_tokens[tokenizer.special_token_ids["[INST]"]])
-    return "".join(pieces)
+    token_ids = tokenizer.encode_messages(
+        normalized,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+        add_generation_prompt=add_generation_prompt,
+    )
+    rendered = tokenizer.decode(token_ids, skip_special=False)
+    return _RenderedChatPrompt(rendered, token_ids)
 
 
 @dataclass
@@ -182,6 +167,9 @@ class NemochonkGenerator:
 
     # -- text --------------------------------------------------------------
     def tokenize(self, text: str) -> tuple[int, ...]:
+        precomputed = getattr(text, "token_ids", None)
+        if precomputed is not None:
+            return tuple(int(token) for token in precomputed)
         return self.tokenizer.encode_special(str(text))
 
     def tokenize_chat(
@@ -196,6 +184,9 @@ class NemochonkGenerator:
         )
 
     def count_tokens(self, text: str) -> int:
+        precomputed = getattr(text, "token_ids", None)
+        if precomputed is not None:
+            return len(precomputed)
         return len(self.tokenize(text))
 
     def decode(self, token_ids: Sequence[int], *, skip_special: bool = False) -> str:

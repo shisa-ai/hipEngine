@@ -10764,15 +10764,14 @@ def _render_chat_prompt_with_model_protocol(
     if getattr(target,"chat_template_reasoning_effort",False) and thinking.effort is not None:
         renderer_kwargs["reasoning_effort"] = thinking.effort
     try:
-        return str(
-            renderer(
-                messages,
-                tools=tools,
-                enable_thinking=_model_template_thinking_enabled(thinking),
-                add_generation_prompt=True,
-                **renderer_kwargs,
-            )
+        rendered = renderer(
+            messages,
+            tools=tools,
+            enable_thinking=_model_template_thinking_enabled(thinking),
+            add_generation_prompt=True,
+            **renderer_kwargs,
         )
+        return rendered if isinstance(rendered, str) else str(rendered)
     except NotImplementedError as exc:
         raise OpenAIHTTPError(400, str(exc), code="unsupported_parameter") from exc
 

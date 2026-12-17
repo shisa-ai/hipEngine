@@ -313,18 +313,35 @@ class TekkenTokenizer:
 
     def encode_messages(
         self,
-        messages: Sequence[dict[str, Any]],
+        messages: Sequence[Any],
         *,
         enable_thinking: bool = True,
         reasoning_effort: str | None = None,
+        add_generation_prompt: bool = False,
     ) -> tuple[int, ...]:
-        """Render a multi-turn chat message list in the v15 format."""
+        """Encode a structured multi-turn chat list as v15 token ids.
+
+        Content is always encoded with the ordinary text tokenizer, never with
+        special-token splitting, so literal control-token text in a message
+        cannot inject chat structure.
+        """
 
         if reasoning_effort is None:
             reasoning_effort = "high" if enable_thinking else "low"
+        normalized: list[dict[str, Any]] = []
+        for message in messages:
+            if hasattr(message, "model_dump"):
+                item = dict(message.model_dump())
+            elif isinstance(message, dict):
+                item = dict(message)
+            else:
+                item = dict(message)
+            normalized.append(item)
+        if not normalized:
+            normalized = [{"role": "user", "content": ""}]
         tokens: list[int] = [self.bos_id]
         settings_emitted = False
-        for message in messages:
+        for message in normalized:
             role = str(message.get("role", "user"))
             content = message.get("content", "")
             if isinstance(content, list):
@@ -349,6 +366,8 @@ class TekkenTokenizer:
                 tokens.append(self.eos_id)
             else:
                 raise ValueError(f"unsupported chat role {role!r}")
+        if add_generation_prompt and normalized[-1].get("role") != "user":
+            tokens.append(self.special_token_ids["[INST]"])
         return tuple(tokens)
 
 
