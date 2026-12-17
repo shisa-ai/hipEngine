@@ -63,9 +63,10 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py`: 50 passed (spec, loader, tokenizer, reference,
+  tests/test_gpu_nemochonk.py`: 53 passed (spec, loader, tokenizer, reference,
   MXFP4/E4M3 quantization, FP8 indexer/KV/MTP paths, GDP, sparse indexer,
-  MXFP4 experts, MTP, exact verification and snapshot restore).
+  MXFP4 experts, MTP, device argmax/hidden handoff, adaptive depth, exact
+  verification and snapshot restore).
 - Real-checkpoint greedy generation: prompt `"The capital of France is"`,
   24 tokens, `temperature=0.0`, `top_p=1.0`, `ignore_eos=True` produced
   `" Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The
@@ -86,6 +87,15 @@ libraries, 2026-12-18) against the pinned snapshot above:
   prefill was 10.97 s against 10.92 s, 8-token AR 11.38 s against 11.35 s, and
   MTP 11.46 s against 11.42 s, with identical generated ids and MTP acceptance
   stats. FP8 halves trunk KV cache bytes.
+- Greedy MTP now keeps target/MTP hidden rows and verification logits on the
+  device, uses a split GPU argmax kernel, batches the all-accepted last-draft
+  and bonus MTP update into one forward, and adapts candidate depth between 3
+  and 1 from recent acceptance. Fixed depth 3 on the 24-token greedy run
+  improved from 1.008 s (23.8 tok/s) to 0.972 s (24.7 tok/s), with identical
+  ids. On 16-token greedy prompts, adaptive depth matched fixed depth 3 when
+  acceptance was high (capital 0.761 s against 0.761 s; sky 0.847 s against
+  0.847 s) and improved over depth 3 when acceptance was low (code 0.957 s
+  against 1.036 s; story 0.961 s against 1.039 s).
 - Product path exercised through `hipengine.LLM(snapshot,
   max_sequence_length=4096)`: `LLM.generate(...)` returned the continuation
   above and `LLM.generate(..., SamplingParams(..., speculative_mtp=True))`
@@ -100,8 +110,8 @@ in a persistent process after load, prompt `"The capital of France is"`,
 
 | Path | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
-| Autoregressive (default FP8 path) | 1.341 s | 17.9 tok/s |
-| Speculative MTP (depth 3, default FP8 path) | 1.008 s | 23.8 tok/s |
+| Autoregressive (default FP8 path) | 1.340 s | 17.9 tok/s |
+| Speculative MTP (depth 3, default FP8 path) | 0.972 s | 24.7 tok/s |
 
 BF16 (`HIPENGINE_NEMOCHONK_FP8=off`) measured 1.338 s AR and 1.005 s MTP on the
 same run; the FP8 paths are within 0.3% on decode and 0.7% on 2560-token
@@ -142,9 +152,11 @@ elementwise/normalization glue.
   remain open.
 - **MTP admission.** Explicit requests are admitted by the model capability
   declaration on `gfx1151` (`bf16` KV, FP8 indexer per checkpoint, one row,
-  depth ≤3, greedy and sampled modes). Automatic MTP is off because there are no retained serving-evidence
-  rows. MTP is a single-layer sequential drafter; sampled MTP has only short
-  real-checkpoint and tiny-fixture coverage.
+  depth ≤3, greedy and sampled modes). Greedy MTP uses the device-resident
+  path and adaptive depth; sampled/processed-argmax MTP keeps host logits for
+  its sampler. Automatic MTP is off because there are no retained
+  serving-evidence rows. MTP is a single-layer sequential drafter; sampled MTP
+  has only short real-checkpoint and tiny-fixture coverage.
 - **Quality and comparison gates.** No gold-text NLL, task battery, or
   same-host llama.cpp/vLLM/Gufo comparison has been recorded yet. The measured
   numbers above are a bring-up baseline, not a published cross-engine result.

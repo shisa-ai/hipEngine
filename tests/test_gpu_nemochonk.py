@@ -596,6 +596,49 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         generator.close()
 
 
+def test_generator_mtp_greedy_uses_device_resident_path(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        request = GenerationRequest(
+            prompts=[(5, 6, 7, 8)],
+            max_tokens=8,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        ar = generator.generate_detailed(request)[0]
+        mtp_runner = generator._ensure_mtp_runner()
+
+        def host_forward_forbidden(*args, **kwargs):
+            raise AssertionError("greedy MTP path should not call host forward")
+
+        mtp_runner.forward = host_forward_forbidden
+        mtp = generator.generate_speculative_mtp_detailed(request)[0]
+        assert mtp.generated_token_ids == ar.generated_token_ids
+        stats = generator.last_mtp_stats
+        assert stats is not None
+        assert stats["target_forwards"] == stats["iterations"]
+    finally:
+        generator.close()
+
+
 def test_generator_mtp_penalties_stops_context_and_stats(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.generation.registry import GenerationRequest
@@ -716,12 +759,20 @@ def test_generator_mtp_forced_rejections_at_each_slot(tmp_path: Path):
         target = list(ar.generated_token_ids)
         mtp_runner = generator._ensure_mtp_runner()
         original_forward = mtp_runner.forward
+        original_argmax = mtp_runner.argmax_logits
         old_budget = getattr(generator, "speculative_candidate_budget", None)
         try:
             generator.speculative_candidate_budget = 3
 
             def install_forced(forced: list[int]):
                 state = {"index": 0}
+
+                def patched_argmax(logits_ptr: int, rows: int) -> list[int]:
+                    if rows == 1 and state["index"] < len(forced):
+                        token = int(forced[state["index"]])
+                        state["index"] += 1
+                        return [token]
+                    return original_argmax(logits_ptr, rows)
 
                 def patched(*args, **kwargs):
                     result = original_forward(*args, **kwargs)
@@ -739,6 +790,7 @@ def test_generator_mtp_forced_rejections_at_each_slot(tmp_path: Path):
                         return logits
                     return result
 
+                mtp_runner.argmax_logits = patched_argmax
                 mtp_runner.forward = patched
                 return state
 
@@ -763,6 +815,7 @@ def test_generator_mtp_forced_rejections_at_each_slot(tmp_path: Path):
             assert stats["correction_positions"][:2] == [0, 0]
         finally:
             mtp_runner.forward = original_forward
+            mtp_runner.argmax_logits = original_argmax
             if old_budget is None:
                 if hasattr(generator, "speculative_candidate_budget"):
                     delattr(generator, "speculative_candidate_budget")
@@ -797,6 +850,100 @@ def test_device_exact_verification_matches_sequential_decode(tmp_path: Path):
         for row in range(len(tokens)):
             assert np.array_equal(batch[row], expected[row])
     finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_argmax_and_forward_device_parity(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import bf16_bits_to_float32
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", with_mtp=True)
+    mtp_runner = NemochonkMTPDeviceRunner(spec, weights, context_length=128)
+    runtime = runner.runtime
+    allocator = runner.allocator
+    hidden = spec.hidden_size
+
+    def upload(array: np.ndarray) -> int:
+        array = np.ascontiguousarray(array)
+        ptr = allocator.alloc(array.nbytes)
+        runtime.memcpy(ptr, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+        return ptr
+
+    def download(ptr: int, shape: tuple[int, ...], dtype) -> np.ndarray:
+        array = np.zeros(shape, dtype=dtype)
+        runtime.memcpy(array.ctypes.data, ptr, array.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+        return array
+
+    try:
+        # Argmax ties must choose the lower token id like np.argmax.
+        logits = np.array(
+            [
+                [1.0, 3.0, 3.0, 2.0, -5.0],
+                [-1.0, -1.0, -2.0, -1.0, -3.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        logits_dev = upload(logits)
+        ids_dev = allocator.alloc(logits.shape[0] * 4)
+        runner.glue.argmax_f32(logits_dev, ids_dev, logits.shape[0], logits.shape[1])
+        runtime.stream_synchronize(0)
+        got_ids = download(ids_dev, (logits.shape[0],), np.int32)
+        np.testing.assert_array_equal(got_ids, np.argmax(logits, axis=-1))
+
+        tokens = [5, 6, 7]
+        host_logits, host_hidden = runner.forward(
+            tokens, all_logits=True, return_hidden=True
+        )
+        runner.reset()
+        logits_ptr, hidden_ptr = runner.forward_device(
+            tokens, all_logits=True, return_hidden=True
+        )
+        np.testing.assert_array_equal(
+            runner.argmax_logits(logits_ptr, len(tokens)),
+            np.argmax(host_logits, axis=-1),
+        )
+        got_hidden = bf16_bits_to_float32(
+            download(hidden_ptr, (len(tokens), hidden), np.uint16).reshape(-1)
+        ).reshape(len(tokens), hidden)
+        np.testing.assert_array_equal(got_hidden, host_hidden)
+
+        hidden_dst = allocator.alloc(len(tokens) * hidden * 2)
+        runner.reset()
+        logits_ptr, copied_ptr = runner.forward_device(
+            tokens, all_logits=True, hidden_dst=hidden_dst
+        )
+        assert copied_ptr == hidden_dst
+        np.testing.assert_array_equal(
+            runner.argmax_logits(logits_ptr, len(tokens)),
+            np.argmax(host_logits, axis=-1),
+        )
+        copied_hidden = bf16_bits_to_float32(
+            download(hidden_dst, (len(tokens), hidden), np.uint16).reshape(-1)
+        ).reshape(len(tokens), hidden)
+        np.testing.assert_array_equal(copied_hidden, host_hidden)
+
+        mtp_tokens = [6, 7]
+        mtp_hidden = host_hidden[:2]
+        mtp_runner.reset()
+        mtp_logits, mtp_host_hidden = mtp_runner.forward(
+            mtp_tokens, mtp_hidden, return_hidden=True
+        )
+        mtp_runner.reset()
+        mtp_logits_ptr, mtp_hidden_ptr = mtp_runner.forward_device(
+            mtp_tokens, target_hidden=mtp_hidden, return_hidden=True
+        )
+        assert mtp_runner.argmax_logits(mtp_logits_ptr, 1) == [
+            int(np.argmax(mtp_logits[-1]))
+        ]
+        got_mtp_hidden = bf16_bits_to_float32(
+            download(mtp_hidden_ptr, (len(mtp_tokens), hidden), np.uint16).reshape(-1)
+        ).reshape(len(mtp_tokens), hidden)
+        np.testing.assert_array_equal(got_mtp_hidden, mtp_host_hidden)
+    finally:
+        mtp_runner.close()
         runner.close()
         weights.free()
 

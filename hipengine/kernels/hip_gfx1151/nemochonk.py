@@ -266,6 +266,13 @@ class NemochonkGlue:
             (indices, tokens, start_pos, topk),
         )
 
+    def argmax_f32(self, logits, out, rows, vocab_size, partial_values=0, partial_indices=0, splits=1):
+        self._call(
+            "hipengine_nemochonk_argmax_f32",
+            (_V, _V, _I, _I, _V, _V, _I),
+            (logits, out, rows, vocab_size, partial_values, partial_indices, splits),
+        )
+
     def mqa_flash_attention(self, q, k_cache, v_cache, indices, out, tokens, start_pos,
                             num_heads, head_dim, topk, scale, sparse):
         self._call(

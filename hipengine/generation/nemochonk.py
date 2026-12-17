@@ -18,7 +18,12 @@ from hipengine.generation.registry import (
     GenerationRequest,
     register_text_generator,
 )
-from hipengine.generation.sampling import RowSamplingState, row_seed_for_index, select_token
+from hipengine.generation.sampling import (
+    RowSamplingState,
+    row_seed_for_index,
+    sampler_fast_path_blockers,
+    select_token,
+)
 from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
 from hipengine.loading.nemochonk import load_nemochonk_spec
 from hipengine.loading.safetensors import WeightIndex
@@ -36,6 +41,50 @@ from hipengine.runtime.nemochonk_device import (
 from hipengine.tokenization.nemochonk import TekkenTokenizer
 
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
+
+
+class _AdaptiveMTPDepth:
+    """Choose between checkpoint depth and depth 1 from recent acceptance."""
+
+    def __init__(self, max_depth: int, *, adaptive: bool) -> None:
+        self.max_depth = max(1, int(max_depth))
+        self.adaptive = bool(adaptive) and self.max_depth > 1
+        self.depth = self.max_depth
+        self._recent: list[tuple[int, int]] = []
+        self._low_streak = 0
+        self._high_streak = 0
+
+    def update(self, accepted: int, budget: int) -> None:
+        if not self.adaptive or budget != self.depth:
+            return
+        self._recent.append((int(accepted), int(budget)))
+        window = 4 if self.depth > 1 else 6
+        if len(self._recent) > window:
+            self._recent.pop(0)
+        if len(self._recent) < window:
+            return
+        rate = sum(a for a, _ in self._recent) / max(1, sum(b for _, b in self._recent))
+        if self.depth > 1:
+            self._low_streak = self._low_streak + 1 if rate < 0.35 else 0
+            if self._low_streak >= 2:
+                self.depth = 1
+                self._recent.clear()
+                self._low_streak = self._high_streak = 0
+        else:
+            self._high_streak = self._high_streak + 1 if rate > 0.55 else 0
+            if self._high_streak >= 2:
+                self.depth = self.max_depth
+                self._recent.clear()
+                self._low_streak = self._high_streak = 0
+
+
+def _mtp_depth_controller(generator: Any, mtp: Any) -> _AdaptiveMTPDepth:
+    explicit = getattr(generator, "speculative_candidate_budget", None)
+    if explicit is None:
+        return _AdaptiveMTPDepth(int(mtp.depth), adaptive=True)
+    return _AdaptiveMTPDepth(
+        max(1, min(int(mtp.depth), int(explicit))), adaptive=False
+    )
 
 
 class _RenderedChatPrompt(str):
@@ -423,6 +472,230 @@ class NemochonkGenerator:
         )
         return np.asarray(logits[0], dtype=np.float32), hidden
 
+    def _generate_row_mtp_gpu(
+        self,
+        runner: NemochonkDeviceRunner,
+        mtp_runner: NemochonkMTPDeviceRunner,
+        request: GenerationRequest,
+        row_index: int,
+        prompt_ids: Sequence[int],
+    ) -> GenerationOutput:
+        """Greedy MTP path keeping hidden rows and logits on the device."""
+
+        spec = self.spec
+        mtp = spec.mtp
+        assert mtp is not None
+        started = time.perf_counter()
+        stats: dict[str, Any] = {
+            "iterations": 0,
+            "drafts_drafted": 0,
+            "drafts_accepted": 0,
+            "corrections": 0,
+            "correction_positions": [],
+            "bonus_tokens": 0,
+            "target_forwards": 0,
+            "verification_rows": 0,
+            "mtp_forwards": 0,
+            "emitted_tokens": 0,
+        }
+        self.last_mtp_stats = None
+        hidden = spec.hidden_size
+        state = RowSamplingState(
+            prompt_tokens=prompt_ids,
+            seed=row_seed_for_index(request, row_index),
+            row_index=row_index,
+        )
+        generated: list[int] = []
+        finish_reason = "length"
+        eos_token_id: int | None = None
+        stop_ids = set(request.stop_token_ids)
+        configured_eos = (
+            self.tokenizer.eos_id
+            if request.eos_token_id is None
+            else int(request.eos_token_id)
+        )
+        sampler_mode = "greedy"
+
+        def emit(token_id: int) -> bool:
+            nonlocal finish_reason, eos_token_id
+            generated.append(token_id)
+            if token_id in stop_ids:
+                finish_reason = "stop"
+                eos_token_id = token_id
+                return True
+            if not request.ignore_eos and token_id == configured_eos:
+                finish_reason = "stop"
+                eos_token_id = token_id
+                return True
+            if len(generated) >= request.max_tokens:
+                finish_reason = "length"
+                return True
+            return False
+
+        prefill_hidden = runner.runtime.malloc(len(prompt_ids) * hidden * 2)
+        try:
+            runner.reset()
+            chunk = runner.max_tokens
+            logits_ptr = 0
+            for offset in range(0, len(prompt_ids), chunk):
+                part = prompt_ids[offset : offset + chunk]
+                last = offset + len(part) >= len(prompt_ids)
+                logits_ptr, _ = runner.forward_device(
+                    part,
+                    compute_logits=last,
+                    hidden_dst=prefill_hidden + offset * hidden * 2,
+                )
+            root_token = runner.argmax_logits(logits_ptr, 1)[0]
+            state.observe(root_token)
+            done = emit(root_token)
+            if not done:
+                mtp_tokens = list(prompt_ids[1:]) + [root_token]
+                mtp_runner.reset()
+                draft_logits_ptr = 0
+                draft_hidden_ptr = 0
+                mtp_chunk = mtp_runner.max_tokens
+                for offset in range(0, len(mtp_tokens), mtp_chunk):
+                    part_tokens = mtp_tokens[offset : offset + mtp_chunk]
+                    last = offset + len(part_tokens) >= len(mtp_tokens)
+                    stats["mtp_forwards"] += 1
+                    logits_ptr, hidden_ptr = mtp_runner.forward_device(
+                        part_tokens,
+                        target_hidden_ptr=prefill_hidden + offset * hidden * 2,
+                        start_pos=offset,
+                        compute_logits=last,
+                        return_hidden=last,
+                    )
+                    if last:
+                        draft_logits_ptr = logits_ptr
+                        draft_hidden_ptr = (
+                            hidden_ptr + (len(part_tokens) - 1) * hidden * 2
+                        )
+                runner.runtime.free(prefill_hidden)
+                prefill_hidden = 0
+                if draft_logits_ptr == 0:
+                    raise RuntimeError("MTP prefill returned no draft logits")
+                depth_controller = _mtp_depth_controller(self, mtp)
+                while True:
+                    raise_if_generation_deadline_expired(request)
+                    stats["iterations"] += 1
+                    n = runner.position
+                    remaining = request.max_tokens - len(generated)
+                    budget = max(1, min(depth_controller.depth, remaining))
+                    stats["drafts_drafted"] += budget
+                    candidates: list[int] = []
+                    cur_logits_ptr = draft_logits_ptr
+                    cur_hidden_ptr = draft_hidden_ptr
+                    cur_pos = mtp_runner.position
+                    for j in range(budget):
+                        candidate = mtp_runner.argmax_logits(cur_logits_ptr, 1)[0]
+                        candidates.append(candidate)
+                        if j + 1 < budget:
+                            stats["mtp_forwards"] += 1
+                            logits_ptr, hidden_ptr = mtp_runner.forward_device(
+                                [candidate],
+                                target_hidden_ptr=cur_hidden_ptr,
+                                start_pos=cur_pos,
+                                compute_logits=True,
+                                return_hidden=True,
+                            )
+                            cur_logits_ptr = logits_ptr
+                            cur_hidden_ptr = hidden_ptr
+                            cur_pos += 1
+                    batch_tokens = [root_token] + candidates
+                    batch_rows = len(batch_tokens)
+                    stats["target_forwards"] += 1
+                    stats["verification_rows"] += batch_rows
+                    logits_ptr, hidden_ptr = runner.forward_device(
+                        batch_tokens,
+                        start_pos=n,
+                        update_position=False,
+                        all_logits=True,
+                        return_hidden=True,
+                        save_snapshots=True,
+                        exact_arithmetic=True,
+                    )
+                    target_ids = runner.argmax_logits(logits_ptr, batch_rows)
+                    accepted_drafts = 0
+                    stopped = False
+                    correction: int | None = None
+                    for j in range(budget):
+                        target_token = target_ids[j]
+                        state.observe(target_token)
+                        stopped = emit(target_token)
+                        if target_token == candidates[j]:
+                            accepted_drafts += 1
+                            if stopped:
+                                break
+                            continue
+                        correction = target_token
+                        break
+                    stats["drafts_accepted"] += accepted_drafts
+                    if stopped:
+                        break
+                    depth_controller.update(accepted_drafts, budget)
+                    if correction is not None:
+                        stats["corrections"] += 1
+                        stats["correction_positions"].append(accepted_drafts)
+                        accepted = 1 + accepted_drafts
+                        runner.restore_gdp_snapshot(accepted)
+                        runner.position = n + accepted
+                        trim_pos = n + accepted - 1
+                        mtp_runner.trim(trim_pos)
+                        stats["mtp_forwards"] += 1
+                        logits_ptr, hidden_base = mtp_runner.forward_device(
+                            [correction],
+                            target_hidden_ptr=hidden_ptr
+                            + (accepted - 1) * hidden * 2,
+                            start_pos=trim_pos,
+                            compute_logits=True,
+                            return_hidden=True,
+                        )
+                        draft_logits_ptr = logits_ptr
+                        draft_hidden_ptr = hidden_base
+                        root_token = correction
+                        continue
+                    bonus = target_ids[batch_rows - 1]
+                    stats["bonus_tokens"] += 1
+                    state.observe(bonus)
+                    stopped = emit(bonus)
+                    if stopped:
+                        break
+                    runner.position = n + batch_rows
+                    trim_pos = mtp_runner.position
+                    mtp_runner.trim(trim_pos)
+                    last_draft = candidates[-1]
+                    stats["mtp_forwards"] += 1
+                    logits_ptr, hidden_base = mtp_runner.forward_device(
+                        [last_draft, bonus],
+                        target_hidden_ptr=hidden_ptr
+                        + (batch_rows - 2) * hidden * 2,
+                        start_pos=trim_pos,
+                        compute_logits=True,
+                        return_hidden=True,
+                    )
+                    draft_logits_ptr = logits_ptr
+                    draft_hidden_ptr = hidden_base + hidden * 2
+                    root_token = bonus
+        finally:
+            if prefill_hidden:
+                runner.runtime.free(prefill_hidden)
+        text = self.tokenizer.decode(generated, skip_special=False)
+        stats["emitted_tokens"] = len(generated)
+        self.last_mtp_stats = stats
+        self.last_generation_seconds = time.perf_counter() - started
+        return GenerationOutput(
+            text=text,
+            generated_token_ids=tuple(generated),
+            prompt_tokens=len(prompt_ids),
+            finish_details=FinishDetails(
+                reason=finish_reason,
+                eos_token_id=eos_token_id,
+                length_limit=request.max_tokens if finish_reason == "length" else None,
+                sampler_mode=sampler_mode,
+                phase="decode",
+            ),
+        )
+
     def _generate_row_mtp(
         self,
         runner: NemochonkDeviceRunner,
@@ -431,6 +704,10 @@ class NemochonkGenerator:
         row_index: int,
         prompt_ids: Sequence[int],
     ) -> GenerationOutput:
+        if not sampler_fast_path_blockers(request):
+            return self._generate_row_mtp_gpu(
+                runner, mtp_runner, request, row_index, prompt_ids
+            )
         spec = self.spec
         mtp = spec.mtp
         assert mtp is not None
@@ -524,19 +801,13 @@ class NemochonkGenerator:
                     draft_hidden = np.asarray(hidden_part[-1], dtype=np.float32)
             if draft_logits is None or draft_hidden is None:
                 raise RuntimeError("MTP prefill returned no draft logits")
-            depth = max(
-                1,
-                min(
-                    int(mtp.depth),
-                    int(getattr(self, "speculative_candidate_budget", mtp.depth)),
-                ),
-            )
+            depth_controller = _mtp_depth_controller(self, mtp)
             while True:
                 raise_if_generation_deadline_expired(request)
                 stats["iterations"] += 1
                 n = runner.position
                 remaining = request.max_tokens - len(generated)
-                budget = max(1, min(depth, remaining))
+                budget = max(1, min(depth_controller.depth, remaining))
                 stats["drafts_drafted"] += budget
                 candidates: list[int] = []
                 cur_logits = draft_logits
@@ -590,6 +861,7 @@ class NemochonkGenerator:
                 stats["drafts_accepted"] += accepted_drafts
                 if stopped:
                     break
+                depth_controller.update(accepted_drafts, budget)
                 if correction is not None:
                     # Accepted prefix is root + accepted_drafts drafts.
                     stats["corrections"] += 1

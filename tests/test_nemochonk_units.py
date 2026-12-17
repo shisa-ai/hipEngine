@@ -349,6 +349,28 @@ def test_generator_mtp_serving_plan_capability(tmp_path: Path):
         generator.close()
 
 
+def test_adaptive_mtp_depth_policy():
+    from hipengine.generation.nemochonk import _AdaptiveMTPDepth
+
+    high = _AdaptiveMTPDepth(3, adaptive=True)
+    for _ in range(10):
+        high.update(3, 3)
+    assert high.depth == 3
+
+    low = _AdaptiveMTPDepth(3, adaptive=True)
+    for _ in range(5):
+        low.update(0, 3)
+    assert low.depth == 1
+    for _ in range(8):
+        low.update(1, 1)
+    assert low.depth == 3
+
+    fixed = _AdaptiveMTPDepth(3, adaptive=False)
+    for _ in range(10):
+        fixed.update(0, 3)
+    assert fixed.depth == 3
+
+
 def test_e4m3_quantization_helpers():
     values = np.array(
         [

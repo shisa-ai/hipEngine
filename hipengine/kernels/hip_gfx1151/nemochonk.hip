@@ -931,6 +931,136 @@ __global__ void nemochonk_prefix_indices_i32_kernel(int32_t* indices, int tokens
   for (int i = threadIdx.x; i < topk; i += blockDim.x) row[i] = i <= pos ? i : -1;
 }
 
+// Greedy argmax over FP32 logits rows, lowest token id on ties.
+__global__ void nemochonk_argmax_f32_kernel(const float* logits, int32_t* out,
+                                            int rows, int vocab_size) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int lane = tid & (NEMO_WAVE - 1);
+  const int warp = tid >> 5;
+  const int warps = blockDim.x >> 5;
+  const float* src = logits + static_cast<int64_t>(row) * vocab_size;
+  float best = -INFINITY;
+  int best_idx = 0;
+  for (int i = tid; i < vocab_size; i += blockDim.x) {
+    const float value = src[i];
+    if (value > best || (value == best && i < best_idx)) {
+      best = value;
+      best_idx = i;
+    }
+  }
+  for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, offset);
+    const int other_idx = __shfl_xor_sync(0xffffffffffffffffULL, best_idx, offset);
+    if (other > best || (other == best && other_idx < best_idx)) {
+      best = other;
+      best_idx = other_idx;
+    }
+  }
+  __shared__ float shared_value[32];
+  __shared__ int32_t shared_index[32];
+  if (lane == 0) {
+    shared_value[warp] = best;
+    shared_index[warp] = best_idx;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    best = lane < warps ? shared_value[lane] : -INFINITY;
+    best_idx = lane < warps ? shared_index[lane] : 0;
+    for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
+      const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, offset);
+      const int other_idx = __shfl_xor_sync(0xffffffffffffffffULL, best_idx, offset);
+      if (other > best || (other == best && other_idx < best_idx)) {
+        best = other;
+        best_idx = other_idx;
+      }
+    }
+    if (lane == 0) out[row] = best_idx;
+  }
+}
+
+__global__ void nemochonk_argmax_partial_f32_kernel(
+    const float* logits, float* partial_values, int32_t* partial_indices,
+    int rows, int vocab_size, int splits) {
+  const int row = blockIdx.x;
+  const int split = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int lane = tid & (NEMO_WAVE - 1);
+  const int warp = tid >> 5;
+  const int warps = blockDim.x >> 5;
+  const int chunk = (vocab_size + splits - 1) / splits;
+  const int begin = split * chunk;
+  const int end = begin + chunk < vocab_size ? begin + chunk : vocab_size;
+  const float* src = logits + static_cast<int64_t>(row) * vocab_size;
+  float best = -INFINITY;
+  int best_idx = 0;
+  for (int i = begin + tid; i < end; i += blockDim.x) {
+    const float value = src[i];
+    if (value > best || (value == best && i < best_idx)) {
+      best = value;
+      best_idx = i;
+    }
+  }
+  for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, offset);
+    const int other_idx = __shfl_xor_sync(0xffffffffffffffffULL, best_idx, offset);
+    if (other > best || (other == best && other_idx < best_idx)) {
+      best = other;
+      best_idx = other_idx;
+    }
+  }
+  __shared__ float shared_value[32];
+  __shared__ int32_t shared_index[32];
+  if (lane == 0) {
+    shared_value[warp] = best;
+    shared_index[warp] = best_idx;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    best = lane < warps ? shared_value[lane] : -INFINITY;
+    best_idx = lane < warps ? shared_index[lane] : 0;
+    for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
+      const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, offset);
+      const int other_idx = __shfl_xor_sync(0xffffffffffffffffULL, best_idx, offset);
+      if (other > best || (other == best && other_idx < best_idx)) {
+        best = other;
+        best_idx = other_idx;
+      }
+    }
+    if (lane == 0) {
+      const int slot = row * splits + split;
+      partial_values[slot] = best;
+      partial_indices[slot] = best_idx;
+    }
+  }
+}
+
+__global__ void nemochonk_argmax_reduce_f32_kernel(
+    const float* partial_values, const int32_t* partial_indices, int32_t* out,
+    int rows, int splits) {
+  const int row = blockIdx.x;
+  const int lane = threadIdx.x;
+  float best = -INFINITY;
+  int best_idx = 0;
+  for (int s = lane; s < splits; s += 32) {
+    const float value = partial_values[row * splits + s];
+    const int idx = partial_indices[row * splits + s];
+    if (value > best || (value == best && idx < best_idx)) {
+      best = value;
+      best_idx = idx;
+    }
+  }
+  for (int offset = NEMO_WAVE / 2; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, offset);
+    const int other_idx = __shfl_xor_sync(0xffffffffffffffffULL, best_idx, offset);
+    if (other > best || (other == best && other_idx < best_idx)) {
+      best = other;
+      best_idx = other_idx;
+    }
+  }
+  if (lane == 0) out[row] = best_idx;
+}
+
 // Flash MQA prefill attention: eight query heads per block share each staged
 // K/V tile in shared memory; every warp keeps its head's online-softmax state
 // and output accumulator in registers.
@@ -2320,6 +2450,30 @@ extern "C" int hipengine_nemochonk_indexer_topk_f32(const float* scores, int32_t
   }
   NEMO_LAUNCH_1D(nemochonk_indexer_topk_f32_kernel, rows, NEMO_BLOCK, scores, indices, rows,
                  start_pos, capacity, topk);
+}
+
+extern "C" int hipengine_nemochonk_argmax_f32(
+    const float* logits, int32_t* out, int rows, int vocab_size,
+    float* partial_values, int32_t* partial_indices, int splits, hipStream_t stream) {
+  if (rows <= 0 || vocab_size <= 0 || logits == nullptr || out == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (partial_values == nullptr || partial_indices == nullptr || splits <= 1) {
+    NEMO_LAUNCH_1D(nemochonk_argmax_f32_kernel, rows, NEMO_BLOCK, logits, out, rows,
+                   vocab_size);
+  }
+  const int chunk = (vocab_size + splits - 1) / splits;
+  if (chunk <= 0 || splits > 32) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(splits), 1);
+  dim3 block(NEMO_BLOCK, 1, 1);
+  hipLaunchKernelGGL(nemochonk_argmax_partial_f32_kernel, grid, block, 0, stream,
+                     logits, partial_values, partial_indices, rows, vocab_size, splits);
+  hipLaunchKernelGGL(nemochonk_argmax_reduce_f32_kernel, dim3(static_cast<unsigned>(rows)),
+                     dim3(NEMO_WAVE), 0, stream, partial_values, partial_indices, out,
+                     rows, splits);
+  return static_cast<int>(hipGetLastError());
 }
 
 extern "C" int hipengine_nemochonk_prefix_indices_i32(int32_t* indices, int tokens, int start_pos,

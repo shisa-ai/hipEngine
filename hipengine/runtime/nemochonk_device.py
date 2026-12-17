@@ -738,10 +738,14 @@ class NemochonkDeviceRunner:
         )
         self.sparse_score_rows = max_score_rows
         self._alloc_f32("scores", max_score_rows * self.context_length)
+        self._alloc_i32("argmax_ids", 8)
+        self._alloc_f32("argmax_values", 8 * 16)
+        self._alloc_i32("argmax_indices", 8 * 16)
 
         self._ids_host = np.zeros(t, dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
+        self._argmax_host = np.zeros(8, dtype=np.int32)
 
     def _allocate_state(self) -> None:
         spec = self.spec
@@ -1188,6 +1192,70 @@ class NemochonkDeviceRunner:
         finally:
             self._exact_arithmetic = previous_exact
 
+    def forward_device(
+        self,
+        token_ids: Sequence[int],
+        *,
+        start_pos: int | None = None,
+        update_position: bool = True,
+        all_logits: bool = False,
+        return_hidden: bool = False,
+        compute_logits: bool = True,
+        save_snapshots: bool = False,
+        exact_arithmetic: bool = False,
+        hidden_dst: int = 0,
+    ) -> tuple[int, int]:
+        """Run a forward pass keeping logits and hidden rows on the device.
+
+        Returns ``(logits_ptr, hidden_ptr)``.  ``logits_ptr`` is the device
+        workspace row set (one row for ``all_logits=False``, ``tokens`` rows
+        for ``all_logits=True`` with at most eight rows).  ``hidden_ptr`` is
+        either ``hidden_dst`` or the device final-hidden workspace.
+        """
+
+        previous_exact = self._exact_arithmetic
+        self._exact_arithmetic = bool(exact_arithmetic)
+        try:
+            return self._forward_impl(
+                token_ids,
+                start_pos=start_pos,
+                update_position=update_position,
+                all_logits=all_logits,
+                return_hidden=return_hidden,
+                compute_logits=compute_logits,
+                save_snapshots=save_snapshots,
+                device_outputs=True,
+                hidden_dst=int(hidden_dst),
+            )
+        finally:
+            self._exact_arithmetic = previous_exact
+
+    def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
+        if rows <= 0:
+            return []
+        if rows > 8:
+            raise ValueError("argmax_logits supports at most eight rows")
+        if not logits_ptr:
+            raise ValueError("argmax_logits needs a device logits pointer")
+        splits = 16 if self.spec.vocab_size >= 4096 else 4
+        self.glue.argmax_f32(
+            logits_ptr,
+            self.ws["argmax_ids"],
+            rows,
+            self.spec.vocab_size,
+            self.ws["argmax_values"],
+            self.ws["argmax_indices"],
+            splits,
+        )
+        host = self._argmax_host[:rows]
+        self.runtime.memcpy(
+            host.ctypes.data,
+            self.ws["argmax_ids"],
+            rows * 4,
+            HipMemcpyKind.DEVICE_TO_HOST,
+        )
+        return [int(value) for value in host]
+
     def _forward_impl(
         self,
         token_ids: Sequence[int],
@@ -1198,7 +1266,9 @@ class NemochonkDeviceRunner:
         return_hidden: bool = False,
         compute_logits: bool = True,
         save_snapshots: bool = False,
-    ) -> np.ndarray | tuple[np.ndarray, np.ndarray] | None:
+        device_outputs: bool = False,
+        hidden_dst: int = 0,
+    ) -> Any:
         spec = self.spec
         w = self.weights
         tokens = len(token_ids)
@@ -1748,6 +1818,43 @@ class NemochonkDeviceRunner:
             streams, next_streams = next_streams, streams
         if update_position:
             self.position = start_pos + tokens
+        hidden_ptr = 0
+        if hidden_dst:
+            if hidden_dst != self.ws["final_hidden"]:
+                self.runtime.memcpy(
+                    int(hidden_dst),
+                    self.ws["final_hidden"],
+                    tokens * hidden * 2,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+            hidden_ptr = int(hidden_dst)
+        elif return_hidden:
+            hidden_ptr = self.ws["final_hidden"]
+        if device_outputs:
+            if not compute_logits:
+                return 0, hidden_ptr
+            lm_head = w.ptr("lm_head")
+            if all_logits:
+                if tokens > 8:
+                    raise ValueError("device all_logits supports at most eight rows")
+                self._gemm_f32(
+                    self.ws["final_hidden"],
+                    lm_head,
+                    self.ws["logits"],
+                    tokens,
+                    hidden,
+                    spec.vocab_size,
+                )
+            else:
+                self._gemm_f32(
+                    self.ws["final_hidden"] + (tokens - 1) * hidden * 2,
+                    lm_head,
+                    self.ws["logits"],
+                    1,
+                    hidden,
+                    spec.vocab_size,
+                )
+            return self.ws["logits"], hidden_ptr
         if not compute_logits:
             if return_hidden:
                 hidden_out = np.empty((tokens, hidden), dtype=np.uint16)
@@ -1926,6 +2033,9 @@ class NemochonkMTPDeviceRunner:
         self._alloc_bf16("idx_weights", t * mtp.dsa_n_heads)
         self._alloc_i32("indices", t * mtp.dsa_topk)
         self._alloc_f32("logits", 8 * spec.vocab_size)
+        self._alloc_i32("argmax_ids", 8)
+        self._alloc_f32("argmax_values", 8 * 16)
+        self._alloc_i32("argmax_indices", 8 * 16)
         max_score_rows = max(
             1,
             min(t, self.SCORE_BUFFER_BYTES // max(1, 4 * self.context_length)),
@@ -1935,6 +2045,7 @@ class NemochonkMTPDeviceRunner:
         self._ids_host = np.zeros(t, dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
+        self._argmax_host = np.zeros(8, dtype=np.int32)
 
     def _allocate_state(self) -> None:
         spec = self.spec
@@ -2059,7 +2170,8 @@ class NemochonkMTPDeviceRunner:
     def _gemm_f32(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         if rows == 1:
             dense_gemv_bf16_f32_out(
-                x, weight, out, 1, in_features, out_features, runtime=self.runtime
+                x, weight, out, 1, in_features, out_features,
+                threads=128, runtime=self.runtime,
             )
             return
         for offset in range(0, rows, 8):
@@ -2229,6 +2341,81 @@ class NemochonkMTPDeviceRunner:
         compute_logits: bool = True,
         return_hidden: bool = False,
     ) -> Any:
+        return self._forward_impl(
+            token_ids,
+            target_hidden=target_hidden,
+            start_pos=start_pos,
+            update_position=update_position,
+            all_logits=all_logits,
+            compute_logits=compute_logits,
+            return_hidden=return_hidden,
+            device_outputs=False,
+        )
+
+    def forward_device(
+        self,
+        token_ids: Sequence[int],
+        *,
+        target_hidden: np.ndarray | None = None,
+        target_hidden_ptr: int = 0,
+        start_pos: int | None = None,
+        update_position: bool = True,
+        compute_logits: bool = True,
+        return_hidden: bool = False,
+    ) -> tuple[int, int]:
+        """Run MTP while keeping hidden rows and logits on the device."""
+
+        return self._forward_impl(
+            token_ids,
+            target_hidden=target_hidden,
+            target_hidden_ptr=int(target_hidden_ptr),
+            start_pos=start_pos,
+            update_position=update_position,
+            all_logits=False,
+            compute_logits=compute_logits,
+            return_hidden=return_hidden,
+            device_outputs=True,
+        )
+
+    def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
+        if rows <= 0:
+            return []
+        if rows > 8:
+            raise ValueError("argmax_logits supports at most eight rows")
+        if not logits_ptr:
+            raise ValueError("argmax_logits needs a device logits pointer")
+        splits = 16 if self.spec.vocab_size >= 4096 else 4
+        self.glue.argmax_f32(
+            logits_ptr,
+            self.ws["argmax_ids"],
+            rows,
+            self.spec.vocab_size,
+            self.ws["argmax_values"],
+            self.ws["argmax_indices"],
+            splits,
+        )
+        host = self._argmax_host[:rows]
+        self.runtime.memcpy(
+            host.ctypes.data,
+            self.ws["argmax_ids"],
+            rows * 4,
+            HipMemcpyKind.DEVICE_TO_HOST,
+        )
+        return [int(value) for value in host]
+
+    def _forward_impl(
+        self,
+        token_ids: Sequence[int],
+        *,
+        target_hidden: np.ndarray | None = None,
+        target_hidden_ptr: int = 0,
+        start_pos: int | None = None,
+        update_position: bool = True,
+        all_logits: bool = False,
+        compute_logits: bool = True,
+        return_hidden: bool = False,
+        device_outputs: bool = False,
+    ) -> Any:
         spec = self.spec
         mtp = spec.mtp
         assert mtp is not None
@@ -2240,11 +2427,19 @@ class NemochonkMTPDeviceRunner:
             raise ValueError(
                 f"MTP forward accepts at most {self.max_tokens} tokens per call"
             )
-        hidden = np.asarray(target_hidden, dtype=np.float32)
-        if hidden.shape != (tokens, spec.hidden_size):
-            raise ValueError(
-                f"target_hidden must have shape {(tokens, spec.hidden_size)}, got {hidden.shape}"
-            )
+        if target_hidden is not None:
+            hidden = np.asarray(target_hidden, dtype=np.float32)
+            if hidden.shape != (tokens, spec.hidden_size):
+                raise ValueError(
+                    f"target_hidden must have shape {(tokens, spec.hidden_size)}, got {hidden.shape}"
+                )
+            hidden_bits = float32_to_bf16_bits(hidden.reshape(-1))
+            self._memcpy_h2d(self.ws["target_hidden"], hidden_bits)
+            hidden_src = self.ws["target_hidden"]
+        else:
+            if not target_hidden_ptr:
+                raise ValueError("MTP forward needs target_hidden or target_hidden_ptr")
+            hidden_src = int(target_hidden_ptr)
         if start_pos is None:
             start_pos = self.position
         start_pos = int(start_pos)
@@ -2256,8 +2451,6 @@ class NemochonkMTPDeviceRunner:
         ids = _validate_token_ids(token_ids, spec.vocab_size)
         self._ids_host[:tokens] = ids
         self._memcpy_h2d(self.ws["ids"], self._ids_host[:tokens])
-        hidden_bits = float32_to_bf16_bits(hidden.reshape(-1))
-        self._memcpy_h2d(self.ws["target_hidden"], hidden_bits)
         self.glue.embed(
             w.ptr("embed"), self.ws["ids"], self.ws["embed"], tokens, spec.hidden_size
         )
@@ -2267,7 +2460,7 @@ class NemochonkMTPDeviceRunner:
                 tokens, spec.hidden_size, spec.rms_norm_eps,
             )
             self.glue.rms_norm(
-                self.ws["target_hidden"], w.ptr("mtp.norm_h"), self.ws["norm_h"],
+                hidden_src, w.ptr("mtp.norm_h"), self.ws["norm_h"],
                 tokens, spec.hidden_size, spec.rms_norm_eps,
             )
         else:
@@ -2276,7 +2469,7 @@ class NemochonkMTPDeviceRunner:
                 spec.hidden_size, tokens, spec.hidden_size,
             )
             self._copy_rows(
-                self.ws["target_hidden"], spec.hidden_size, self.ws["norm_h"],
+                hidden_src, spec.hidden_size, self.ws["norm_h"],
                 spec.hidden_size, tokens, spec.hidden_size,
             )
         self.glue.concat_two(
@@ -2576,6 +2769,20 @@ class NemochonkMTPDeviceRunner:
         )
         if update_position:
             self.position = start_pos + tokens
+        hidden_ptr = self.ws["final_hidden"] if return_hidden else 0
+        if device_outputs:
+            if not compute_logits:
+                return 0, hidden_ptr
+            lm_head = w.ptr("lm_head")
+            self._gemm_f32(
+                self.ws["final_hidden"] + (tokens - 1) * spec.hidden_size * 2,
+                lm_head,
+                self.ws["logits"],
+                1,
+                spec.hidden_size,
+                spec.vocab_size,
+            )
+            return self.ws["logits"], hidden_ptr
         hidden_out = None
         if return_hidden:
             hidden_bits = np.empty((tokens, spec.hidden_size), dtype=np.uint16)

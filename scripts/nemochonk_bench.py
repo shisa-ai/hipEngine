@@ -338,6 +338,40 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 generator.speculative_candidate_budget = old_budget
 
+    if mtp_runner is not None and args.mtp_adaptive:
+        old_budget = getattr(generator, "speculative_candidate_budget", None)
+        try:
+            if hasattr(generator, "speculative_candidate_budget"):
+                delattr(generator, "speculative_candidate_budget")
+            adaptive_outputs = []
+            adaptive_seconds = []
+            adaptive_stats = []
+            for _ in range(args.repeats):
+                output, seconds = _generate_once(generator, request, mtp=True)
+                adaptive_outputs.append(output)
+                adaptive_seconds.append(seconds)
+                if generator.last_mtp_stats is not None:
+                    adaptive_stats.append(dict(generator.last_mtp_stats))
+            adaptive_median = statistics.median(adaptive_seconds)
+            adaptive_tokens = len(adaptive_outputs[-1].generated_token_ids or ())
+            mtp_results["adaptive"] = {
+                "tokens": adaptive_tokens,
+                "seconds": adaptive_seconds,
+                "median_seconds": adaptive_median,
+                "median_tok_per_s": adaptive_tokens / adaptive_median
+                if adaptive_median > 0
+                else None,
+                "generated_token_ids": list(
+                    adaptive_outputs[-1].generated_token_ids or ()
+                ),
+                "matches_ar": list(adaptive_outputs[-1].generated_token_ids or ())
+                == ar["generated_token_ids"],
+                "stats": _aggregate_stats(adaptive_stats),
+            }
+        finally:
+            if old_budget is not None:
+                generator.speculative_candidate_budget = old_budget
+
     profile = None
     if args.profile_stages:
         profile = _profile_decode(generator, prompt_ids)
@@ -388,6 +422,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--decode-tokens", type=int, default=24)
     parser.add_argument("--mtp-depths", type=_parse_depths, default=_parse_depths("1,2,3"))
+    parser.add_argument(
+        "--mtp-adaptive",
+        action="store_true",
+        help="also benchmark the default adaptive candidate-depth policy",
+    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
