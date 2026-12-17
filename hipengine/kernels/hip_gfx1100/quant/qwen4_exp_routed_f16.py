@@ -101,6 +101,32 @@ def _check(err: int, runtime: HipRuntime, name: str) -> None:
         raise RuntimeError(f"{name} failed: {runtime.error_string(err)}")
 
 
+VERIFY_MAP_VARIANT = "routed_f16_verify_map32"
+
+
+def qwen4_exp_routed_f16_verify_map(
+    selected_ptr: int, weights_ptr: int, bounds_ptr: int, lanes_ptr: int,
+    ids_ptr: int, sorted_weights_ptr: int, tiles_ptr: int, count_ptr: int,
+    compact: int, *, stream: int = 0, library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Group 1..32 lanes for 256 experts, emitting one tile per active expert.
+
+    Requires 257 int64 bounds, compact int32 tile slots and a single int32
+    count. Each expert's rows must fit one tile in both consumers.
+    """
+    if not 1 <= compact <= 32:
+        raise ValueError("verify map needs 1..32 lanes")
+    library = library or build_qwen4_exp_routed_f16(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = library.hipengine_qwen4_exp_routed_f16_verify_map
+    fn.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int, ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    err = fn(selected_ptr, weights_ptr, bounds_ptr, lanes_ptr, ids_ptr,
+             sorted_weights_ptr, tiles_ptr, count_ptr, compact, stream)
+    _check(err, runtime, fn.__name__)
+
+
 def qwen4_exp_routed_f16_tile_map(
     expert_start_ptr: int,
     tiles_ptr: int,
@@ -291,6 +317,11 @@ qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out = _make_linear("gguf_q6_k")
 
 def register_qwen4_exp_routed_f16_kernels(*, replace: bool = False) -> None:
     register(
+        KernelKey("hip_gfx1100", "moe_group_compact", "generic", VERIFY_MAP_VARIANT),
+        qwen4_exp_routed_f16_verify_map,
+        replace=replace,
+    )
+    register(
         KernelKey("hip_gfx1100", "moe_linear", "gguf_q5_k", Q5K_VERIFY_GATE_VARIANT),
         qwen4_exp_q5_k_verify_gate_up,
         replace=replace,
@@ -334,6 +365,8 @@ def register_qwen4_exp_routed_f16_kernels(*, replace: bool = False) -> None:
 register_qwen4_exp_routed_f16_kernels()
 
 __all__ = [
+    "VERIFY_MAP_VARIANT",
+    "qwen4_exp_routed_f16_verify_map",
     "Q5K_VERIFY_GATE_VARIANT",
     "qwen4_exp_q5_k_verify_gate_up",
     "ROUTED_F16_GATE_UP_VARIANT",

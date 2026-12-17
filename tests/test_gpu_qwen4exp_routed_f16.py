@@ -32,6 +32,7 @@ from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     qwen4_exp_q6_k_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_q8_0_routed_f16_linear_bf16_bf16_out,
     qwen4_exp_routed_f16_tile_map,
+    qwen4_exp_routed_f16_verify_map,
     routed_f16_tile_capacity,
 )
 from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
@@ -167,6 +168,34 @@ def _assert_close(actual: np.ndarray, reference: np.ndarray) -> None:
     kl = np.sum(np.exp(ref_logp) * (ref_logp - cand_logp), axis=-1)
     assert float(kl.max()) <= 0.05
     assert np.mean(reference.argmax(axis=-1) == actual.argmax(axis=-1)) >= 0.9
+
+
+@pytest.mark.parametrize('lanes', [1, 8, 16, 24, 31, 32])
+@pytest.mark.parametrize('distinct', [1, 4, 256])
+def test_verify_map_groups_lanes_and_emits_one_tile_per_expert(device, lanes, distinct):
+    rng = np.random.default_rng(lanes + distinct)
+    selected = rng.integers(0, distinct, lanes, dtype=np.int64)
+    selected[-1] = distinct - 1
+    weights = rng.normal(size=lanes).astype(np.float32)
+    order = selected.argsort(kind='stable')
+    expected = (
+        np.searchsorted(selected[order], np.arange(257)), order, selected[order], weights[order],
+    )
+    outputs = [device.upload(np.empty_like(a)) for a in expected]
+    tiles = np.full(lanes, -1, dtype=np.int32)
+    count = np.zeros(1, dtype=np.int32)
+    tile_dev, count_dev = device.upload(tiles), device.upload(count)
+    qwen4_exp_routed_f16_verify_map(
+        device.upload(selected).ptr, device.upload(weights).ptr, *(b.ptr for b in outputs),
+        tile_dev.ptr, count_dev.ptr, lanes, library=device.library, runtime=device.runtime,
+    )
+    for buf, ref in zip(outputs, expected, strict=True):
+        np.testing.assert_array_equal(device.download(buf, ref), ref)
+    active = np.unique(selected)
+    assert device.download(count_dev, count)[0] == len(active)
+    tiles = device.download(tile_dev, tiles)
+    np.testing.assert_array_equal(np.sort(tiles[:len(active)]), active)
+    assert (tiles[len(active):] == -1).all()
 
 
 @pytest.mark.parametrize('rows', [1, 2, 3, 4, 7, 33, 63, 64, 65, 4096])

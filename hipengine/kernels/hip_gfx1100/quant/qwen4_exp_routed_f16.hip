@@ -759,6 +759,43 @@ __launch_bounds__(256) __global__
   }
 }
 
+// One thread per expert computes its exclusive prefix. The first wave also
+// ranks lanes stably and elects one tile writer per distinct expert. Tile
+// order is independent of the sorted row order; consumers use bounds[e].
+__global__ void VerifyMapKernel(
+    const std::int64_t* selected, const float* weights, std::int64_t* bounds,
+    std::int64_t* lanes, std::int64_t* ids, float* sorted_weights,
+    std::int32_t* tiles, std::int32_t* count, int n) {
+  const int t = threadIdx.x;
+  __shared__ int experts[32];
+  if (t < 32) experts[t] = t < n ? static_cast<int>(selected[t]) : 256;
+  __syncthreads();
+  const int key = t < 32 ? experts[t] : 256;
+  int rank = 0, start = 0;
+  bool first = t < n;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const int e = experts[i];
+    start += e < t;
+    rank += e < key || (e == key && i < t);
+    first &= i >= t || e != key;
+  }
+  bounds[t] = start;
+  if (t < 32) {
+    const unsigned mask = __ballot(first);
+    if (t == 0) {
+      bounds[256] = n;
+      *count = __popc(mask);
+    }
+    if (t < n) {
+      lanes[rank] = t;
+      ids[rank] = key;
+      sorted_weights[rank] = weights[t];
+    }
+    if (first) tiles[__popc(mask & ((1u << t) - 1))] = key;
+  }
+}
+
 /// One block: expands the grouped prefix into (expert, macro tile) entries
 /// of `tile_rows` grouped rows each and publishes the live tile count.
 __global__ void RoutedTileMapKernel(const std::int64_t* __restrict__ bounds,
@@ -827,6 +864,16 @@ int LaunchSingle(const void* w, const std::uint16_t* x,
 }
 
 }  // namespace
+
+extern "C" int hipengine_qwen4_exp_routed_f16_verify_map(
+    const std::int64_t* selected, const float* weights, std::int64_t* bounds,
+    std::int64_t* lanes, std::int64_t* ids, float* sorted_weights,
+    std::int32_t* tiles, std::int32_t* count, int n, hipStream_t stream) {
+  if (n < 1 || n > 32) return hipErrorInvalidValue;
+  VerifyMapKernel<<<1, 256, 0, stream>>>(
+      selected, weights, bounds, lanes, ids, sorted_weights, tiles, count, n);
+  return hipGetLastError();
+}
 
 extern "C" int hipengine_qwen4_exp_routed_f16_tile_map(
     const std::int64_t* bounds, std::int32_t* tiles, std::int32_t* n_tiles,

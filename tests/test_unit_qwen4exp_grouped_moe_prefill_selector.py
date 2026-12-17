@@ -46,6 +46,23 @@ def test_runner_no_longer_reads_the_retired_grouped_moe_prefill_switch() -> None
     assert "GROUPED_MOE_PREFILL" not in source
 
 
+def test_compact_map_requires_one_wave_and_one_tile_per_expert():
+    select = qwen4_exp_runner._verify_map_kernel
+    args = ('hip_gfx1100', 256)
+    assert select(*args, 4, 32) is None
+    scope = qwen4_exp_runner._GDN_STATE_ROWS_CAPTURE
+    token = scope.set({})
+    try:
+        for rows, lanes in ((2, 16), (3, 24), (4, 32), (16, 32)):
+            assert callable(select(*args, rows, lanes))
+        assert select(*args, 3, 33) is None
+        assert select(*args, 17, 17) is None
+        assert select('hip_gfx1100', 128, 3, 24) is None
+        assert select('unregistered_backend', 256, 3, 24) is None
+    finally:
+        scope.reset(token)
+
+
 def test_grouped_selection_is_not_an_environment_switch() -> None:
     """The grouped branch is selected by route predicates and state, not env."""
 

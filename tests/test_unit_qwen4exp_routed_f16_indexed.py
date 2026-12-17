@@ -22,7 +22,10 @@ def test_scatter_selection_ignores_retired_environment(monkeypatch, value, route
     monkeypatch.setenv(RETIRED, value)
     grouped = next(node for node in ast.walk(_tree())
                    if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
-                   and node.test.id == "grouped_prefill")
+                   and node.test.id == "grouped_prefill"
+                   and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                           and call.func.id == "qwen35_moe_group_scatter"
+                           for statement in node.body for call in ast.walk(statement)))
     # Execute the production scatter selection with inert launchers. Include
     # the old assignment when present so this regression fails before removal.
     selected = []

@@ -111,6 +111,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
 )
 from hipengine.kernels.hip_gfx1100.quant.qwen4_exp_routed_f16 import (
     Q5K_VERIFY_GATE_VARIANT,
+    VERIFY_MAP_VARIANT,
     ROUTED_F16_GATE_UP_VARIANT,
     ROUTED_F16_LINEAR_VARIANT,
     qwen4_exp_routed_f16_tile_map,
@@ -7057,6 +7058,19 @@ def routed_f16_enabled(runner: Any, enabled: bool | None = None):
         runner.routed_f16_enabled = prior
 
 
+def _verify_map_kernel(backend: str, experts: int, rows: int, compact: int):
+    # Top-k selects distinct experts per token, so each expert sees at most
+    # `rows` lanes. Both projections support at least 16 rows per tile.
+    if not (experts == 256 and 1 <= rows <= 16 and 1 <= compact <= 32):
+        return None
+    if _GDN_STATE_ROWS_CAPTURE.get() is None:
+        return None
+    key = KernelKey(backend, "moe_group_compact", "generic", VERIFY_MAP_VARIANT)
+    if not is_registered(key):
+        return None
+    return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
 def _routed_f16_gate_up_tile_rows(compact_rows: int, experts: int) -> int:
     """Macro tile for the paired gate/up GEMM from the mean expert bucket."""
 
@@ -7957,7 +7971,15 @@ def run_qwen4_exp_moe(
             }
         )
     )
-    if grouped_prefill:
+    verify_map = _verify_map_kernel(backend, experts, rows, compact) if routed_f16 else None
+    if verify_map is not None:
+        verify_map(
+            scratch.selected.ptr, scratch.routing.ptr, scratch.group_expert_start.ptr,
+            scratch.group_sorted_lanes.ptr, scratch.group_sorted_experts.ptr,
+            scratch.group_sorted_weights.ptr, scratch.group_tile_expert.ptr,
+            scratch.group_wmma_total.ptr, compact, stream=stream, runtime=active_runtime,
+        )
+    elif grouped_prefill:
         active_runtime.memset_async(
             scratch.group_counts.ptr, 0, scratch.group_counts.nbytes, stream
         )
@@ -8019,6 +8041,7 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
+    if grouped_prefill:
         tile_capacity = scratch.group_tile_expert.nbytes // DType.INT64.itemsize
         wmma_total_rows = 0
         # Routed F16 builds its own device-counted maps for both projections.
@@ -8056,7 +8079,7 @@ def run_qwen4_exp_moe(
         if routed_f16:
             gate_quant = weights["expert_gate"].spec.quant_key
             gate_up_tile_rows = 64 if verify_gate else _routed_f16_gate_up_tile_rows(compact, experts)
-            gate_up_capacity = _routed_f16_tile_map(
+            gate_up_capacity = compact if verify_map is not None else _routed_f16_tile_map(
                 scratch,
                 compact=compact,
                 experts=experts,
@@ -8464,7 +8487,7 @@ def run_qwen4_exp_moe(
             down_tile_rows = min(
                 down_tile_max, _routed_f16_down_tile_rows(compact, experts)
             )
-            down_capacity = _routed_f16_tile_map(
+            down_capacity = compact if verify_map is not None else _routed_f16_tile_map(
                 scratch,
                 compact=compact,
                 experts=experts,
