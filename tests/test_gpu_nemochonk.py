@@ -238,7 +238,7 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
     try:
         assert generator.supports_speculative_mtp
         for temperature, seed in ((0.0, None), (0.8, 123)):
-            for prompt in ([5], [5, 6, 7, 8], list(range(5, 17))):
+            for prompt in ([5], [5, 6, 7, 8], list(range(5, 17)), list(range(5, 37))):
                 request = GenerationRequest(
                     prompts=[tuple(prompt)],
                     max_tokens=12,

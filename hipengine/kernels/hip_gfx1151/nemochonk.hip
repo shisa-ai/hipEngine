@@ -146,10 +146,11 @@ __device__ __forceinline__ void mxfp4_warp_dot_rows(const uint16_t* x, const uin
 // Two output rows per warp, keeping each row's exact per-lane accumulation
 // order while sharing the activation load and adding a second independent
 // FMA chain.
+template <bool TwoRows>
 __device__ __forceinline__ void mxfp4_warp_dot_two_rows(
     const uint16_t* x, const uint8_t* w0, const uint8_t* w1,
     const uint8_t* s0, const uint8_t* s1, int k, int lane,
-    bool valid1, float& acc0, float& acc1) {
+    float& acc0, float& acc1) {
   acc0 = 0.0f;
   acc1 = 0.0f;
   const int half_bytes = k >> 1;
@@ -170,7 +171,7 @@ __device__ __forceinline__ void mxfp4_warp_dot_two_rows(
       acc0 = fmaf(e2m1_value(lo0 >> 4) * sc0, x1, acc0);
       acc0 = fmaf(e2m1_value(hi0 & 0x0F) * sc0, x2, acc0);
       acc0 = fmaf(e2m1_value(hi0 >> 4) * sc0, x3, acc0);
-      if (valid1) {
+      if constexpr (TwoRows) {
         const uint16_t p1 = *reinterpret_cast<const uint16_t*>(w1 + byte_idx);
         const float sc1 = e8m0_value(s1[c0 >> 5]);
         const uint8_t lo1 = static_cast<uint8_t>(p1 & 0xFFu);
@@ -294,15 +295,19 @@ __global__ void nemochonk_wide_write_bf16_kernel(const uint16_t* streams, const 
   const int tid = threadIdx.x;
   const int64_t srow = static_cast<int64_t>(row) * hidden * stream_count;
   const int64_t urow = static_cast<int64_t>(row) * hidden;
+  float writes[8];
+  float retentions[8];
+  for (int s = 0; s < stream_count; ++s) {
+    writes[s] = 2.0f * sigmoidf_n(write_logit[s]);
+    retentions[s] = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
+  }
   for (int d = tid; d < hidden; d += blockDim.x) {
     float combined = bf16_to_f32(update[urow + d]);
     if (has_extra) combined += bf16_to_f32(extra_update[urow + d]);
     for (int s = 0; s < stream_count; ++s) {
-      const float write = 2.0f * sigmoidf_n(write_logit[s]);
-      const float retention = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
       const float residual = bf16_to_f32(streams[srow + static_cast<int64_t>(s) * hidden + d]);
       out[srow + static_cast<int64_t>(s) * hidden + d] =
-          f32_to_bf16(fmaf(combined, write, residual * retention));
+          f32_to_bf16(fmaf(combined, writes[s], residual * retentions[s]));
     }
   }
 }
@@ -892,9 +897,15 @@ __global__ void nemochonk_mxfp4_grouped_relu2_kernel(const uint16_t* x, const ui
   const uint8_t* srow = scale + base_row * (k / 32);
   const bool valid1 = row + 1 < n;
   float acc0, acc1;
-  mxfp4_warp_dot_two_rows(
-      x + static_cast<int64_t>(t) * k, wrow, wrow + (k / 2),
-      srow, srow + (k / 32), k, lane, valid1, acc0, acc1);
+  if (valid1) {
+    mxfp4_warp_dot_two_rows<true>(
+        x + static_cast<int64_t>(t) * k, wrow, wrow + (k / 2),
+        srow, srow + (k / 32), k, lane, acc0, acc1);
+  } else {
+    mxfp4_warp_dot_two_rows<false>(
+        x + static_cast<int64_t>(t) * k, wrow, wrow + (k / 2),
+        srow, srow + (k / 32), k, lane, acc0, acc1);
+  }
   const float total0 = warp_sum(acc0);
   if (lane == 0) {
     const float rounded = bf16_round(total0);
@@ -918,20 +929,36 @@ __global__ void nemochonk_mxfp4_grouped_accum_kernel(const uint16_t* x, const ui
                                                      const uint8_t* scale, const int32_t* selected,
                                                      const float* weights, float* accum, int tokens,
                                                      int top_k, int k, int n) {
-  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int row = blockIdx.x * 8 + (threadIdx.x >> 5) * 2;
   if (row >= n) return;
   const int slot = blockIdx.y;
   const int t = blockIdx.z;
   const int lane = threadIdx.x & 31;
   const int pair = t * top_k + slot;
   const int expert = selected[pair];
-  const uint8_t* wrow = w + (static_cast<int64_t>(expert) * n + row) * (k / 2);
-  const uint8_t* srow = scale + (static_cast<int64_t>(expert) * n + row) * (k / 32);
-  float acc[1];
-  mxfp4_warp_dot_rows(x + static_cast<int64_t>(pair) * k, wrow, srow, k, 1, lane, acc);
-  const float total = warp_sum(acc[0]);
+  const int64_t base_row = static_cast<int64_t>(expert) * n + row;
+  const uint8_t* wrow = w + base_row * (k / 2);
+  const uint8_t* srow = scale + base_row * (k / 32);
+  const bool valid1 = row + 1 < n;
+  float acc0, acc1;
+  if (valid1) {
+    mxfp4_warp_dot_two_rows<true>(
+        x + static_cast<int64_t>(pair) * k, wrow, wrow + (k / 2),
+        srow, srow + (k / 32), k, lane, acc0, acc1);
+  } else {
+    mxfp4_warp_dot_two_rows<false>(
+        x + static_cast<int64_t>(pair) * k, wrow, wrow + (k / 2),
+        srow, srow + (k / 32), k, lane, acc0, acc1);
+  }
+  const float total0 = warp_sum(acc0);
   if (lane == 0) {
-    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(total);
+    accum[static_cast<int64_t>(pair) * n + row] = weights[pair] * bf16_round(total0);
+  }
+  if (valid1) {
+    const float total1 = warp_sum(acc1);
+    if (lane == 0) {
+      accum[static_cast<int64_t>(pair) * n + row + 1] = weights[pair] * bf16_round(total1);
+    }
   }
 }
 
@@ -1272,7 +1299,7 @@ extern "C" int hipengine_nemochonk_mxfp4_grouped_accum(const uint16_t* x, const 
       weights == nullptr || accum == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
   }
-  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_kernel, (n + 3) / 4, top_k, tokens, 128, x, w, scale,
+  NEMO_LAUNCH_3D(nemochonk_mxfp4_grouped_accum_kernel, (n + 7) / 8, top_k, tokens, 128, x, w, scale,
                  selected, weights, accum, tokens, top_k, k, n);
 }
 

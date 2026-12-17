@@ -88,17 +88,17 @@ in a persistent process after load, prompt `"The capital of France is"`,
 
 | Path | Time (24 tokens) | Rate |
 | --- | ---: | ---: |
-| Autoregressive | 1.402 s | 17.1 tok/s |
-| Speculative MTP (depth 3) | 1.073 s | 22.35 tok/s |
+| Autoregressive | 1.390 s | 17.3 tok/s |
+| Speculative MTP (depth 3) | 1.048 s | 22.9 tok/s |
 
 Supporting measurements from the same host:
 
 | Measurement | Result |
 | --- | --- |
-| Single-token decode, sum of GPU kernel event spans | 57.9 ms |
-| Largest decode stages | `gdp_in_proj` 17.2 ms, BF16 LM head 7.5 ms, grouped MXFP4 expert-down 5.4 ms, shared expert up 4.1 ms, grouped MXFP4 expert-up 3.5 ms, shared expert down 3.6 ms, GDP recurrence 2.7 ms |
+| Single-token decode, sum of GPU kernel event spans | 57.4 ms |
+| Largest decode stages | `gdp_in_proj` 17.2 ms, BF16 LM head 7.4 ms, grouped MXFP4 expert-down 5.1 ms, shared expert down 4.1 ms, shared expert up 3.6 ms, grouped MXFP4 expert-up 3.1 ms, GDP recurrence 2.7 ms |
 | Prompt prefill, 5 / 24 / 64 tokens | 103.7 / 369.8 / 736.2 ms |
-| Four-row exact verification batch (all logits, hidden, GDP snapshots) | 80.4 ms |
+| Four-row exact verification batch (all logits, hidden, GDP snapshots) | 77.5 ms |
 
 A single token reads roughly 9 GB of active weights: BF16 GDP projections
 (~3.9 GB), BF16 LM head (1.61 GB), shared experts (~1.4 GB), selected MXFP4
