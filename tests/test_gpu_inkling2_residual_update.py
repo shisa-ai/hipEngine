@@ -121,3 +121,46 @@ def test_grouped_input_norms_equal_the_separate_normalizations(count, rows):
     assert np.isfinite(separate).all()
     np.testing.assert_array_equal(grouped.view(np.uint32), separate.view(np.uint32))
     assert not np.array_equal(grouped[0], sources[0][0])
+
+
+@pytest.mark.parametrize("blocks,queries", [(0, 1), (1, 1), (4, 1), (1, 3), (4, 3)])
+@pytest.mark.parametrize("rows", [1, 3])
+def test_residual_update_fused_norm_equals_separate_normalization(blocks, queries, rows):
+    arch = _available()
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(811 + blocks * 5 + queries + rows)
+    a = rng.standard_normal((rows, _WIDTH)).astype(np.float32)
+    stack = rng.standard_normal((blocks, rows, _WIDTH)).astype(np.float32)
+    query = rng.standard_normal((queries, _WIDTH)).astype(np.float32)
+    weights = rng.uniform(0.5, 1.5, (queries, _WIDTH)).astype(np.float32)
+    separate = np.full((queries, rows, _WIDTH), np.nan, np.float32)
+    fused = np.full_like(separate, np.nan)
+    with ExitStack() as owned:
+        def upload(data, nbytes=None):
+            ptr = runtime.malloc(nbytes or data.nbytes)
+            owned.callback(runtime.free, ptr)
+            if data is not None:
+                runtime.memcpy(ptr, data.ctypes.data, data.nbytes, Copy.HOST_TO_DEVICE)
+            return ptr
+
+        ap = upload(a)
+        sp = upload(stack, rows * _WIDTH * (blocks + 1) * 4)
+        qp = upload(query)
+        wp = [upload(w) for w in weights]
+        rp = upload(None, queries * rows * _WIDTH * 4)
+        np_out = upload(None, separate.nbytes)
+        for target, fused_norm in ((separate, False), (fused, True)):
+            runtime.memcpy(sp, stack.ctypes.data, stack.nbytes, Copy.HOST_TO_DEVICE)
+            runtime.memset(np_out, 0xFF, separate.nbytes)
+            if fused_norm:
+                launch_residual_update(ap, 0, 0, sp, sp + stack.nbytes, qp, 0, rows, blocks, queries, _WIDTH, _EPS,
+                                       target_arch=arch, norm_weights=wp, norm_out=np_out)
+            else:
+                launch_residual_update(ap, 0, 0, sp, sp + stack.nbytes, qp, rp, rows, blocks, queries, _WIDTH, _EPS,
+                                       target_arch=arch)
+                for i in range(queries):
+                    launch_row_norm_mul(rp + i * rows * _WIDTH * 4, wp[i], np_out + i * rows * _WIDTH * 4,
+                                        rows, _WIDTH, _EPS, target_arch=arch)
+            runtime.memcpy(target.ctypes.data, np_out, separate.nbytes, Copy.DEVICE_TO_HOST)
+    assert np.isfinite(separate).all()
+    np.testing.assert_array_equal(fused.view(np.uint32), separate.view(np.uint32))

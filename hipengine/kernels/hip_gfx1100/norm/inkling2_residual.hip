@@ -225,10 +225,11 @@ constexpr int kRows = 8;         // templated row counts of the fused residual s
 // inkling2_residual_read over the stored rows: the new row stays in registers as the FP32 values the
 // stack row would hold, and every value keeps the separate kernels' reduction tree. `ROWS` is the number
 // of rows read, the new row last.
-template <int ROWS>
+template <int ROWS, bool NORM>
 __device__ __forceinline__ void residual_update_rows(
         const float* a, const float* b, float* h, const float* stack, float* row_out, const float* query,
-        float* out, int rows, int blocks, int queries, int width, float eps, float divisor) {
+        float* out, const float* nw0, const float* nw1, const float* nw2, float* norm_out, int rows, int blocks,
+        int queries, int width, float eps, float divisor) {
     __shared__ float tree[kWaves][ROWS + 1];   // per-wave sums: ROWS dot products, then the square sum
     __shared__ float total[ROWS + 1];          // block sums, then the softmax weights
     __shared__ float root_shared;
@@ -320,7 +321,11 @@ __device__ __forceinline__ void residual_update_rows(
         for (int r = 0; r < ROWS; ++r) total[r] = __fmul_rn(total[r], norm_inverse);
     }
     __syncthreads();
-    float* target = out + (size_t(which) * rows + row) * width;
+    float* target = out ? out + (size_t(which) * rows + row) * width : nullptr;
+    float norm_squares = 0.0f;
+    float norm_kept[NORM ? kPerThread : 1];
+    float norm_weight[NORM ? kPerThread : 1];
+    const float* weight = which == 0 ? nw0 : which == 1 ? nw1 : nw2;
     #pragma unroll
     for (int m = 0; m < kPerThread; ++m) {
         const int j = threadIdx.x + m * blockDim.x;
@@ -331,26 +336,56 @@ __device__ __forceinline__ void residual_update_rows(
                 acc += __fmul_rn(total[r], values[size_t(r) * stride + j]);
             }
             acc += __fmul_rn(total[ROWS - 1], __fmul_rn(kept[m], inverse));
-            target[j] = acc;
+            if (target) target[j] = acc;
+            if constexpr (NORM) {
+                norm_kept[m] = acc;
+                norm_weight[m] = weight[j];
+                norm_squares += acc * acc;
+            }
+        }
+    }
+    if constexpr (NORM) {
+        #pragma unroll
+        for (int shift = 16; shift; shift /= 2) norm_squares += __shfl_down(norm_squares, shift, 32);
+        if (threadIdx.x % 32 == 0) tree[threadIdx.x / 32][0] = norm_squares;
+        __syncthreads();
+        float sum = 0.0f;
+        for (int w = 0; w < kWaves; ++w) sum += tree[w][0];
+        const float norm_inverse = inverse_root(sum, width, eps);
+        float* norm_target = norm_out + (size_t(which) * rows + row) * width;
+        #pragma unroll
+        for (int m = 0; m < kPerThread; ++m) {
+            const int j = threadIdx.x + m * blockDim.x;
+            if (j < width) norm_target[j] = __fmul_rn(__fmul_rn(norm_kept[m], norm_inverse), norm_weight[m]);
         }
     }
 }
 
 // Up to kRows rows read: one instantiation per count, so that the per-row accumulators are registers.
-template <int ROWS>
+template <int ROWS, bool NORM>
 __global__ void inkling2_residual_update_rows(const float* a, const float* b, float* h, const float* stack,
-                                              float* row_out, const float* query, float* out, int rows, int blocks,
-                                              int queries, int width, float eps, float divisor) {
-    residual_update_rows<ROWS>(a, b, h, stack, row_out, query, out, rows, blocks, queries, width, eps, divisor);
+                                              float* row_out, const float* query, float* out, const float* nw0,
+                                              const float* nw1, const float* nw2, float* norm_out, int rows,
+                                              int blocks, int queries, int width, float eps, float divisor) {
+    residual_update_rows<ROWS, NORM>(a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, rows, blocks,
+                                     queries, width, eps, divisor);
 }
 
 template <int ROWS>
 bool launch_update(const dim3& grid, int rows, const float* a, const float* b, float* h, const float* stack,
-                   float* row_out, const float* query, float* out, int blocks, int queries, int width, float eps,
+                   float* row_out, const float* query, float* out, const float* nw0, const float* nw1,
+                   const float* nw2, float* norm_out, int blocks, int queries, int width, float eps,
                    hipStream_t stream) {
     if (ROWS == blocks + 1) {
-        hipLaunchKernelGGL((inkling2_residual_update_rows<ROWS>), grid, dim3(kThreads), 0, stream, a, b, h, stack,
-                           row_out, query, out, rows, blocks, queries, width, eps, 1.0f / sqrtf(float(width)));
+        if (norm_out) {
+            hipLaunchKernelGGL((inkling2_residual_update_rows<ROWS, true>), grid, dim3(kThreads), 0, stream, a, b, h,
+                               stack, row_out, query, out, nw0, nw1, nw2, norm_out, rows, blocks, queries, width, eps,
+                               1.0f / sqrtf(float(width)));
+        } else {
+            hipLaunchKernelGGL((inkling2_residual_update_rows<ROWS, false>), grid, dim3(kThreads), 0, stream, a, b, h,
+                               stack, row_out, query, out, nw0, nw1, nw2, norm_out, rows, blocks, queries, width, eps,
+                               1.0f / sqrtf(float(width)));
+        }
         return true;
     }
     return false;
@@ -468,9 +503,13 @@ __global__ void inkling2_residual_update_many(const float* a, const float* b, fl
 
 extern "C" int hipengine_inkling2_residual_update(
         const float* a, const float* b, float* h, const float* stack, float* row_out, const float* query,
-        float* out, int rows, int blocks, int queries, int width, float eps, hipStream_t stream) {
-    if (!a || !stack || !row_out || !query || !out || rows <= 0 || blocks < 0 || blocks >= 64 || queries <= 0
-            || queries > 8 || width <= 0 || width > kThreads * kPerThread || size_t(rows) * size_t(queries) > 65535)
+        float* out, const float* nw0, const float* nw1, const float* nw2, float* norm_out, int rows, int blocks,
+        int queries, int width, float eps, hipStream_t stream) {
+    if (!a || !stack || !row_out || !query || (!out && !norm_out) || rows <= 0 || blocks < 0 || blocks >= 64
+            || queries <= 0 || queries > 8 || width <= 0 || width > kThreads * kPerThread
+            || size_t(rows) * size_t(queries) > 65535)
+        return hipErrorInvalidValue;
+    if (norm_out && (!nw0 || queries > 3 || (queries > 1 && (!nw1 || !nw2)) || blocks >= 8))
         return hipErrorInvalidValue;
     // Blocks read `a` while every block writes h, so an aliased h needs the single-query form.
     if (h == a && queries != 1) return hipErrorInvalidValue;
@@ -478,14 +517,14 @@ extern "C" int hipengine_inkling2_residual_update(
     const float divisor = 1.0f / sqrtf(float(width));
     bool launched = false;
     switch (blocks + 1) {
-        case 1: launched = launch_update<1>(grid, rows, a, b, h, stack, row_out, query, out, blocks, queries, width, eps, stream); break;
-        case 2: launched = launch_update<2>(grid, rows, a, b, h, stack, row_out, query, out, blocks, queries, width, eps, stream); break;
-        case 3: launched = launch_update<3>(grid, rows, a, b, h, stack, row_out, query, out, blocks, queries, width, eps, stream); break;
-        case 4: launched = launch_update<4>(grid, rows, a, b, h, stack, row_out, query, out, blocks, queries, width, eps, stream); break;
-        case 5: launched = launch_update<5>(grid, rows, a, b, h, stack, row_out, query, out, blocks, queries, width, eps, stream); break;
-        case 6: launched = launch_update<6>(grid, rows, a, b, h, stack, row_out, query, out, blocks, queries, width, eps, stream); break;
-        case 7: launched = launch_update<7>(grid, rows, a, b, h, stack, row_out, query, out, blocks, queries, width, eps, stream); break;
-        case 8: launched = launch_update<8>(grid, rows, a, b, h, stack, row_out, query, out, blocks, queries, width, eps, stream); break;
+        case 1: launched = launch_update<1>(grid, rows, a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, blocks, queries, width, eps, stream); break;
+        case 2: launched = launch_update<2>(grid, rows, a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, blocks, queries, width, eps, stream); break;
+        case 3: launched = launch_update<3>(grid, rows, a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, blocks, queries, width, eps, stream); break;
+        case 4: launched = launch_update<4>(grid, rows, a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, blocks, queries, width, eps, stream); break;
+        case 5: launched = launch_update<5>(grid, rows, a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, blocks, queries, width, eps, stream); break;
+        case 6: launched = launch_update<6>(grid, rows, a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, blocks, queries, width, eps, stream); break;
+        case 7: launched = launch_update<7>(grid, rows, a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, blocks, queries, width, eps, stream); break;
+        case 8: launched = launch_update<8>(grid, rows, a, b, h, stack, row_out, query, out, nw0, nw1, nw2, norm_out, blocks, queries, width, eps, stream); break;
         default:
             hipLaunchKernelGGL(inkling2_residual_update_many, grid, dim3(kThreads),
                                size_t(2 * (blocks + 1) + 2 * (kThreads / 32)) * sizeof(float), stream, a, b, h, stack,

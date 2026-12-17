@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Residual update | Normalize the stack read before writing it to memory | Production 47/575: 24.979/25.281 → 24.863/25.143 ms/token | pass | kept | Three alternating pairs vs 452c1ec3f, identical IDs. First text +0.32/−0.23%. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | NVFP4 down | Pair outputs and unroll six blocks instead of three | Production 47/575: 25.147/25.385 → 24.994/25.220 ms/token | pass | kept | Three alternating pairs vs f34d68745, identical IDs. First text −0.83/+0.15%. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | NVFP4 down | Share inputs across three output rows | Production 47/575: 25.399/25.777 → 25.093/25.437 ms/token | pass | kept | Three alternating pairs, identical IDs. First text +0.31/+0.10%. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | NVFP4 gate/up | Two waves per block, route on grid Y | Production 47/575: 25.392/25.712 → 25.313/25.856 ms/token | pass | rejected (speed) | 575 first text +2.08%, three warmed runs, identical IDs. |

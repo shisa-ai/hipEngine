@@ -265,7 +265,8 @@ class Inkling2GGUFDeviceProjections(Inkling2DeviceDense):
             self._residual = {variant: partial(resolve(backend=key.backend, layer=key.layer, quant=key.quant,
                                                        variant=variant), target_arch=self._target_arch)
                               for variant, key in keys.items()}
-            for variant, name in (("residual_update", "update"), ("row_norm_mul_group", "norm_group"),
+            for variant, name in (("residual_update", "update"), ("residual_update_norm", "update_norm"),
+                                  ("row_norm_mul_group", "norm_group"),
                                   ("greedy", "greedy")):
                 fused = KernelKey(backend, "inkling2_residual", "inkling2_mixed", variant)
                 if is_registered(fused):
