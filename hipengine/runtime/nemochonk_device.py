@@ -57,6 +57,46 @@ class NemochonkDeviceError(RuntimeError):
     pass
 
 
+def _memcpy_async_or_sync(
+    runtime: Any,
+    dst: int,
+    src: int,
+    nbytes: int,
+    kind: HipMemcpyKind,
+) -> None:
+    """Enqueue a stream-ordered copy without stalling the host when supported."""
+
+    if hasattr(runtime, "memcpy_async"):
+        runtime.memcpy_async(dst, src, nbytes, kind, 0)
+    else:
+        runtime.memcpy(dst, src, nbytes, kind)
+
+
+def _upload_token_ids(
+    runtime: Any,
+    dst: int,
+    host_buf: np.ndarray,
+    ids: np.ndarray,
+) -> None:
+    tokens = len(ids)
+    host_buf[:tokens] = ids
+    if tokens == 1:
+        _memcpy_async_or_sync(
+            runtime,
+            dst,
+            host_buf.ctypes.data,
+            tokens * 4,
+            HipMemcpyKind.HOST_TO_DEVICE,
+        )
+    else:
+        runtime.memcpy(
+            dst,
+            host_buf.ctypes.data,
+            tokens * 4,
+            HipMemcpyKind.HOST_TO_DEVICE,
+        )
+
+
 def _gemm_bf16_rowtile4(
     runtime: Any,
     x: int,
@@ -1013,13 +1053,15 @@ class NemochonkDeviceRunner:
                     f"{self.max_snapshot_tokens}"
                 )
             index = accepted - 1
-            self.runtime.memcpy(
+            _memcpy_async_or_sync(
+                self.runtime,
                 conv_history,
                 conv_snap + index * conv_bytes,
                 conv_bytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
-            self.runtime.memcpy(
+            _memcpy_async_or_sync(
+                self.runtime,
                 gdp_state,
                 state_snap + index * state_bytes,
                 state_bytes,
@@ -1420,8 +1462,7 @@ class NemochonkDeviceRunner:
                 f"save_snapshots supports at most {self.max_snapshot_tokens} tokens"
             )
         ids = _validate_token_ids(token_ids, spec.vocab_size)
-        self._ids_host[:tokens] = ids
-        self._memcpy_h2d(self.ws["ids"], self._ids_host[:tokens])
+        _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         self.glue.embed(
             w.ptr("embed"), self.ws["ids"], self.ws["embed"], tokens, spec.hidden_size
         )
@@ -1950,7 +1991,8 @@ class NemochonkDeviceRunner:
         hidden_ptr = 0
         if hidden_dst:
             if hidden_dst != self.ws["final_hidden"]:
-                self.runtime.memcpy(
+                _memcpy_async_or_sync(
+                    self.runtime,
                     int(hidden_dst),
                     self.ws["final_hidden"],
                     tokens * hidden * 2,
@@ -2574,8 +2616,7 @@ class NemochonkMTPDeviceRunner:
                 f"{self.context_length}"
             )
         ids = _validate_token_ids(token_ids, spec.vocab_size)
-        self._ids_host[:tokens] = ids
-        self._memcpy_h2d(self.ws["ids"], self._ids_host[:tokens])
+        _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         self.glue.embed(
             w.ptr("embed"), self.ws["ids"], self.ws["embed"], tokens, spec.hidden_size
         )

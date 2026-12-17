@@ -136,6 +136,12 @@ Supporting measurements from the same host:
 | Prompt prefill, 5 / 24 / 64 tokens | 95.9 / 252.2 / 570.8 ms |
 | Four-row exact verification batch (all logits, hidden, GDP snapshots) | 77.5 ms |
 
+HIP graph capture was evaluated and rejected on speed: the 24-token AR run is
+99.87% GPU-busy (1.7 ms total event-to-wall gap) and MTP depth 3 is 99.58%
+GPU-busy (4.2 ms gap), below graph launch plus retarget overhead. Single-token
+id uploads, hidden-row copies and GDP snapshot restores use stream-ordered
+async copies; sampled and greedy decode remain launched per step.
+
 A single token reads roughly 9 GB of active weights: BF16 GDP projections
 (~3.9 GB), BF16 LM head (1.61 GB), shared experts (~1.4 GB), selected MXFP4
 experts and scales (~0.94 GB), attention/dense FFN/router (~1.2 GB). The
