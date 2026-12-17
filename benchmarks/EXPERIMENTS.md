@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP recurrent verifier | Replay grouped GDN via direct AQL packets | Three warm pairs each, code/mixed 4K and English 1K: total 20017 → 21401 ms (+6.91%) | 7359 replays, 24 streams and cycle traces exact | rejected | `6faa0869f`, `packet_run.py` 629fa7d5 |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP recurrent verifier | Replay grouped GDN via PM4 with retained dispatch packets for routed GEMM | Three warm pairs each, code/mixed 4K and English 1K: total 19956 → 20353 ms (+1.99%) | 7359 replays, 24 streams and cycle traces exact | rejected | `e2967ad4f`, `packet_run.py` 629fa7d5 |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP shared expert | Compute scalar gate in extra gate/up blocks and merge routed addition into down | Three warm pairs each, code/mixed 4K and English 1K: total 19924 → 19838 ms (−0.43%) | Live scalar and BF16 checks, 24 streams exact | rejected (below noise) | `60ddbd885`, `twoshared.hip` ffda0f56 |
 | 2026-12-17 | Qwen4-35B-A3B UD-Q4_K_XL / epyc W7900 | MTP shared down | Fuse Q8 projection and gated routed addition with BF16 rounding | Three warm pairs each, code/mixed 4K and English 1K: total 19911 → 19901 ms | Live BF16 bits and 24 streams exact | rejected (below noise) | `dd6565031`, `downjoin.hip` a2d97d01 |
