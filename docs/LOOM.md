@@ -220,6 +220,21 @@ the target verifier uses the exact Q5_K gate/up repair path. The faster
 rounded gate missed the code-task threshold with DFlash2. NextN verification
 keeps its existing policy.
 
+### W7900 measurements
+
+The [Qwen4 matrix](../benchmarks/results/2026-12-18-qwen4-loom-w7900-matrix.json)
+compares public hipEngine streams, standalone Loom HTTP and Citron server
+timings. They share a target quant, prompt lengths and output budget, not
+identical timing boundaries. Use the two Q8_0 DFlash2 rows to isolate the
+benefit of the Loom draft kernels. Both use the same target prefill.
+NextN MTP was faster than either DFlash2 route in hipEngine.
+
+The [kernel inventory](../benchmarks/results/2026-12-18-qwen4-loom-w7900-roots.json)
+groups the standalone exports by disposition. A compiled kernel still needs
+compatible buffers. For example, Loom's attention kernels cannot consume
+`KVLiveSpans` directly. The bundled dense tile instantiates a template rather
+than calling the standalone export.
+
 ### Other candidates
 
 For Ornith, start with its raw Q5_K projection rather than assuming the

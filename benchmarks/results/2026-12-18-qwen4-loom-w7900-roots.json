@@ -1,0 +1,576 @@
+{
+  "counts": {
+    "Loom attention pages, coordinates or selection state": 50,
+    "Loom compact head, carry or plan buffers": 27,
+    "Loom draft ring, branches, masks or selector state": 25,
+    "Loom lookup, history or cache state": 14,
+    "Loom recurrent state, history and commit layout": 19,
+    "Loom residual streams and fused publication": 40,
+    "Loom row maps, capture or residual layout": 12,
+    "compile failure: AMDGPU/023": 3,
+    "compile failure: LOWERING/045": 3,
+    "compile failure: SUBRANGE/024": 1,
+    "compile failure: TARGET/001": 1,
+    "different weight format": 12,
+    "legacy geometry or expert record layout": 13,
+    "link failure: SYMBOL/020": 6,
+    "preparation, counter or prefetch for other routes": 4,
+    "production (adapted)": 7,
+    "screened, not selected": 106
+  },
+  "note": "Standalone link and compile with token capacity 4096, verification width 4. Failures apply to this configuration, not the whole program. Screened includes isolated GPU operator tests; it does not mean faster in generation. Production dense Q8 uses a specialized template, not a standalone export.",
+  "package": "loom-fun/Qwen4-35B-A3B-UD-Q4_K_XL-loom",
+  "revision": "da3648458a5fd85b7e354a98f38bb69aec30bc90",
+  "roots": {
+    "Loom attention pages, coordinates or selection state": {
+      "pages.loom": [
+        "flash_next_map_tokens"
+      ],
+      "qsa_attention.loom": [
+        "qsa_append_kv",
+        "qsa_append_kv_mixed",
+        "qsa_append_kv_remapped"
+      ],
+      "qsa_attention_decode.loom": [
+        "qsa_attention_partial_dec_m1",
+        "qsa_attention_partial_dec_m4"
+      ],
+      "qsa_cohorts.loom": [
+        "qsa_merge_cohorts"
+      ],
+      "qsa_fused_qkv.loom": [
+        "qsa_fused_attn_q_norm_rope",
+        "qsa_fused_attn_k_append",
+        "qsa_fused_attn_v_append"
+      ],
+      "qsa_indexer.loom": [
+        "qsa_pool_blocks",
+        "qsa_prepare_blocks",
+        "qsa_prepare_blocks_mixed",
+        "qsa_prepare_blocks_remapped",
+        "qsa_publish_tail",
+        "qsa_publish_tail_commit",
+        "qsa_publish_coordinates_text",
+        "qsa_publish_coordinates_mixed",
+        "qsa_publish_coordinates_remapped",
+        "qsa_publish_coordinates_commit",
+        "qsa_pool_prepare_blocks",
+        "qsa_pool_prepare_blocks_mixed",
+        "qsa_pool_prepare_blocks_remapped"
+      ],
+      "qsa_matrix.loom": [
+        "qsa_cohort_attention"
+      ],
+      "qsa_score_fused.loom": [
+        "qsa_score_fused_sample",
+        "qsa_select_fused_thresh",
+        "qsa_score_fused_filter",
+        "qsa_select_fused_survivors",
+        "qsa_select_fused_fallback"
+      ],
+      "qsa_score_tiled.loom": [
+        "qsa_score_tiled",
+        "qsa_score_tiled_short",
+        "qsa_score_regq"
+      ],
+      "qsa_select_decode.loom": [
+        "qsa_select_blocks_dec_v2",
+        "qsa_score_dec_v2",
+        "qsa_score_dec_i4_g32",
+        "qsa_select_cand1024_dec",
+        "qsa_rerank_bf16_1024_dec",
+        "qsa_select_512_from_1024_dec"
+      ],
+      "qsa_selection.loom": [
+        "qsa_score_blocks",
+        "qsa_select_blocks",
+        "qsa_select_blocks_short",
+        "qsa_select_blocks_narrow"
+      ],
+      "qsa_split_attention.loom": [
+        "qsa_attention_prefill",
+        "qsa_attention_partial",
+        "qsa_attention_merge",
+        "qsa_attention_partial_pair"
+      ],
+      "qsa_wmma_packed.loom": [
+        "qsa_build_union4",
+        "qsa_attend_dense_pair2",
+        "qsa_attend_q4reg",
+        "qsa_attend_fallback"
+      ]
+    },
+    "Loom compact head, carry or plan buffers": {
+      "draft_vocab.loom": [
+        "flash_next_draft_plan",
+        "flash_next_draft_common_head",
+        "flash_next_draft_rare_head",
+        "flash_next_draft_sample"
+      ],
+      "head_q6_k.loom": [
+        "head_q6_k_wmma_m16_gated",
+        "flash_next_draft_common_head_q6_k",
+        "flash_next_draft_rare_head_q6_k",
+        "flash_next_draft_common_argmax_q6_k"
+      ],
+      "mtp.loom": [
+        "flash_next_mtp_normalize_warm",
+        "flash_next_mtp_propose_prep",
+        "flash_next_mtp_fuse"
+      ],
+      "mtp_compact_head.loom": [
+        "flash_next_prepare_mtp_q4_0_head_kernel",
+        "flash_next_prepare_mtp_sketch_kernel",
+        "flash_next_mtp_compact_head_argmax_m1",
+        "flash_next_mtp_compact_head_argmax_m4",
+        "flash_next_mtp_compact_head_reduce",
+        "flash_next_mtp_compact_head_logits_m1",
+        "flash_next_mtp_compact_sketch_m1",
+        "flash_next_mtp_compact_rescore_m1",
+        "flash_next_mtp_compact_head_logits_m4",
+        "flash_next_mtp_compact_head_sample"
+      ],
+      "mtp_matrix.loom": [
+        "flash_next_mtp_embedding_matrix",
+        "flash_next_mtp_hidden_matrix"
+      ],
+      "mtp_state.loom": [
+        "flash_next_mtp_compact",
+        "flash_next_mtp_restore",
+        "flash_next_mtp_ids",
+        "flash_next_mtp_commit"
+      ]
+    },
+    "Loom draft ring, branches, masks or selector state": {
+      "dflash_attn_lds.loom": [
+        "dflash_attn_lds_split",
+        "dflash_attn_lds_combine"
+      ],
+      "dflash_ops.loom": [
+        "dflash_warm_plan",
+        "dflash_ring_kv_store",
+        "dflash_conv",
+        "dflash_qk_prep",
+        "dflash_prepare_blocks",
+        "dflash_extract_masked",
+        "dflash_ring_kv_store_all5",
+        "dflash_conv_res_rmsnorm",
+        "dflash_conv_outnorm_extract"
+      ],
+      "dflash_selector.loom": [
+        "dflash_vocab_update",
+        "dflash_head_plan",
+        "dflash_lm_head",
+        "dflash_topk16",
+        "dflash_compact_target"
+      ],
+      "dflash_sketch.loom": [
+        "dflash_quantize_q2s_inplace",
+        "dflash_pack_q2s_stage",
+        "dflash_pack_q2s_commit",
+        "dflash_quant_masked_q8_1_s1",
+        "dflash_quant_masked_q8_1_ms",
+        "dflash_lm_head_sketch_s1",
+        "dflash_lm_head_sketch_ms",
+        "dflash_lm_head_sketch_tail",
+        "dflash_topk64_rescore"
+      ]
+    },
+    "Loom lookup, history or cache state": {
+      "lookup.loom": [
+        "flash_next_lookup_query",
+        "flash_next_lookup_scan",
+        "flash_next_lookup_select"
+      ],
+      "lookup_cohort.loom": [
+        "flash_next_lookup_prep_query",
+        "flash_next_lookup_parameters",
+        "flash_next_lookup_publish",
+        "flash_next_lookup_select_publish",
+        "flash_next_lookup_hidden"
+      ],
+      "ple_consumer.loom": [
+        "flash_next_ple_gate_normalize",
+        "flash_next_ple_convolve"
+      ],
+      "ple_hash.loom": [
+        "flash_next_ple_hash_ids",
+        "flash_next_ple_publish_history",
+        "flash_next_ple_publish_history_commit"
+      ],
+      "ple_lookup.loom": [
+        "flash_next_ple_lookup_iq4"
+      ]
+    },
+    "Loom recurrent state, history and commit layout": {
+      "gdn.loom": [
+        "gdn_convolve",
+        "gdn_convolve_commit",
+        "gdn_recur",
+        "gdn_recur_commit",
+        "gdn_gate",
+        "gdn_gate_short"
+      ],
+      "gdn_commit_fused.loom": [
+        "gdn_ring_flush_prefill",
+        "gdn_commit_clear_counters",
+        "gdn_commit_fused",
+        "gdn_commit_fused_5l"
+      ],
+      "gdn_decode.loom": [
+        "gdn_decode",
+        "gdn_decode_s4",
+        "gdn_decode_cap",
+        "gdn_decode_s4_cap"
+      ],
+      "gdn_fusion.loom": [
+        "gdn_fused_projection",
+        "gdn_fused_boundary"
+      ],
+      "gdn_window.loom": [
+        "gdn_recur_window",
+        "gdn_prep_card",
+        "gdn_split_card"
+      ]
+    },
+    "Loom residual streams and fused publication": {
+      "hyperconnection.loom": [
+        "hc_normalize",
+        "hc_down",
+        "hc_down_inject",
+        "hc_down_inject_q8",
+        "hc_inject_only_q8",
+        "hc_up_mix",
+        "hc_combine_normalize",
+        "hc_combine_normalize_wide",
+        "hc_prefetch_weight",
+        "flash_next_prefetch",
+        "hc_normalize_inject",
+        "hc_down_inject_q8_le8_1pass",
+        "hc_matrix_down_sk8_red_fused",
+        "hc_down_le4_mma_fast",
+        "hc_combine_invrms_wide",
+        "hc_combine_invrms_wide_xpad",
+        "hc_normalize_invrms_wide",
+        "hc_down_le15_mma_fast",
+        "hc_up_bfly4f_m1_exact",
+        "hc_up_bfly4f_le15",
+        "hc_down_ss_dot32_m1_g4",
+        "hc_down_ss_le4_g4_8w_p3",
+        "hc_down_ss_m8_g4_8w"
+      ],
+      "hyperconnection_matrix.loom": [
+        "hc_matrix_down",
+        "hc_matrix_down_sk8",
+        "hc_matrix_down_sk8_scaled",
+        "hc_matrix_up",
+        "hc_matrix_down_sk8_n256_fused",
+        "hc_matrix_up_scaled_q4",
+        "hc_matrix_up_scaled_q4_xpad",
+        "hc_matrix_up_scaled_q4_xpad_m128",
+        "hc_down_sk8_regw_9w_fused",
+        "hc_down_sk8_regw_9w_fused_ss",
+        "hc_down_sk8_regw_9w_fused_ss_xpad",
+        "hc_down_sk1_m64_fused_ss_xpad"
+      ],
+      "hyperconnection_s4.loom": [
+        "hc_up_s4_16f_100",
+        "hc_fused_cdu_le4",
+        "hc_fused_cdu_le8"
+      ],
+      "qwen4_moe_prefill.loom": [
+        "q4_hc_combine_invrms_moe_wide",
+        "q4_hc_combine_moe_wide"
+      ]
+    },
+    "Loom row maps, capture or residual layout": {
+      "embedding.loom": [
+        "flash_next_embedding_q8_0",
+        "flash_next_mtp_embedding",
+        "flash_next_mtp_embedding_warm"
+      ],
+      "last_layer.loom": [
+        "flash_next_finish_plan",
+        "flash_next_finish_gather",
+        "flash_next_finish_publish",
+        "flash_next_finish_scatter"
+      ],
+      "speculation.loom": [
+        "flash_next_capture_rows",
+        "flash_next_capture_gdn3",
+        "flash_next_capture_gdn_ab",
+        "flash_next_capture_ids",
+        "flash_next_commit_ple_history"
+      ]
+    },
+    "compile failure: AMDGPU/023": {
+      "qsa_indexer.loom": [
+        "qsa_prepare_queries",
+        "qsa_prepare_queries_mixed",
+        "qsa_prepare_queries_remapped"
+      ]
+    },
+    "compile failure: LOWERING/045": {
+      "expert_matrix.loom": [
+        "expert_matrix"
+      ],
+      "q8_projection.loom": [
+        "flash_next_q8_matrix_128",
+        "flash_next_q8_matrix_256"
+      ]
+    },
+    "compile failure: SUBRANGE/024": {
+      "dflash_selector.loom": [
+        "dflash_chain_publish"
+      ]
+    },
+    "compile failure: TARGET/001": {
+      "hyperconnection.loom": [
+        "hc_combine"
+      ]
+    },
+    "different weight format": {
+      "dflash_ops.loom": [
+        "dflash_embed_iq4_nl"
+      ],
+      "dflash_q4k.loom": [
+        "dflash_linear_q4k",
+        "dflash_swiglu_q4k",
+        "dflash_linear_q6k"
+      ],
+      "expert_buckets_f16.loom": [
+        "expert_m1_down_q51_f16",
+        "expert_bucket_f16_down_q51_le8",
+        "expert_bucket_q8_gate_up_dc_le8",
+        "expert_bucket_f16_down_q51_gt8"
+      ],
+      "experts.loom": [
+        "q4_expert_gate_up_q8",
+        "q4_expert_down_q8"
+      ],
+      "f32_projection.loom": [
+        "flash_next_alpha_beta_wmma_small",
+        "flash_next_alpha_beta_matrix"
+      ]
+    },
+    "legacy geometry or expert record layout": {
+      "expert_block.loom": [
+        "expert_input_half"
+      ],
+      "expert_buckets.loom": [
+        "expert_routes",
+        "expert_bucket_gate_up_q4k",
+        "expert_m1_gate_up_q4k",
+        "expert_bucket_gate_up_q4k_le4",
+        "expert_bucket_gate_up_q8_le8",
+        "expert_bucket_gate_up_q5k",
+        "expert_bucket_gate_up_q8",
+        "expert_bucket_down_q51",
+        "expert_bucket_down_q8"
+      ],
+      "expert_matrix.loom": [
+        "shared_matrix"
+      ],
+      "projection.loom": [
+        "gdn_alpha_beta_dot",
+        "gdn_alpha_beta_panels"
+      ]
+    },
+    "link failure: SYMBOL/020": {
+      "dflash_ops.loom": [
+        "dflash_tap_hc_mixed",
+        "dflash_warm_gather"
+      ],
+      "ple_cache.loom": [
+        "flash_next_ple_cache_plan",
+        "flash_next_ple_cache_publish",
+        "flash_next_ple_cache_begin"
+      ],
+      "ple_cache_lookup.loom": [
+        "flash_next_ple_lookup_stream"
+      ]
+    },
+    "preparation, counter or prefetch for other routes": {
+      "qwen4_router_sk8.loom": [
+        "q4_route_zero_counter"
+      ],
+      "routing.loom": [
+        "expert_route_prefetch"
+      ],
+      "weights_prepare.loom": [
+        "flash_next_prepare_bf16_rows",
+        "flash_next_prepare_head_screen_rows"
+      ]
+    },
+    "production (adapted)": {
+      "dflash_wmma_le8.loom": [
+        "dflash_linear_q8_wmma_le8"
+      ],
+      "head_q6_k.loom": [
+        "head_q6_k_wmma_m16"
+      ],
+      "qwen4_moe_prefill.loom": [
+        "q4_expert_routes",
+        "q4_moe_gate_q4k",
+        "q4_moe_gate_q5k",
+        "q4_moe_down_q5k_prefill",
+        "q4_moe_down_q6k_prefill"
+      ]
+    },
+    "screened, not selected": {
+      "dflash_ops.loom": [
+        "dflash_linear_q8",
+        "dflash_matrix_q8",
+        "dflash_matrix_q8_wide",
+        "dflash_swiglu_q8",
+        "dflash_rmsnorm_bf16",
+        "dflash_rmsnorm_f32",
+        "dflash_swiglu"
+      ],
+      "dflash_wmma_le8.loom": [
+        "dflash_swiglu_q8_wmma_le8",
+        "dflash_linear_q8_wmma_m32",
+        "dflash_swiglu_q8_wmma_m32",
+        "dflash_qkv_q8_wmma_le8"
+      ],
+      "expert_buckets_f16.loom": [
+        "expert_routes_le15",
+        "expert_m1_gate_up_q4k_f16",
+        "expert_m1_gate_up_q4k_f16_bf16h",
+        "expert_bucket_f16_gate_up_q4k_le8",
+        "expert_bucket_f16_gate_up_q4k_bf16h_le8",
+        "expert_bucket_f16_gate_up_q5k_le8",
+        "expert_bucket_f16_gate_up_q5k_bf16h_le8",
+        "expert_bucket_f16_gate_up_q4k_gt8",
+        "expert_bucket_f16_gate_up_q4k_bf16h_gt8",
+        "expert_bucket_f16_gate_up_q5k_gt8",
+        "expert_bucket_f16_gate_up_q5k_bf16h_gt8"
+      ],
+      "experts.loom": [
+        "q4_expert_gate_up_q4k",
+        "q4_expert_gate_up_q5k",
+        "q4_expert_down_q5k",
+        "q4_expert_down_q6k",
+        "q4_shared_gate_up_q8",
+        "experts_combine"
+      ],
+      "f32_projection.loom": [
+        "flash_next_route_wmma_small",
+        "flash_next_route_matrix",
+        "flash_next_alpha_beta_q8"
+      ],
+      "gdn_beta_alpha_q8.loom": [
+        "gdn_beta_alpha_q8"
+      ],
+      "head_q6_k.loom": [
+        "head_q6_k_m1",
+        "head_q6_k_wmma_m32"
+      ],
+      "mtp.loom": [
+        "flash_next_mtp_normalize"
+      ],
+      "projection.loom": [
+        "flash_next_linear_q8",
+        "flash_next_linear_q8_wide",
+        "flash_next_linear_q8_narrow"
+      ],
+      "projection_qkv.loom": [
+        "flash_next_project_qkv_le8",
+        "flash_next_project_qkv"
+      ],
+      "q8_decode_sk8.loom": [
+        "q8_dec_sk8_le5",
+        "q8_dec_sk8_le5_4w",
+        "q8_dec_k512_le5",
+        "q8_dec_m16_nodup_1w",
+        "q8_dec_m16_nodup_2w",
+        "q8_dec_m16_nodup_4w",
+        "q8_dec_raw_le5",
+        "q8_dec_qkv_sk8_le5",
+        "q8_dec_qkv_m16_nodup_8w",
+        "q8_dec_kv512_sk8_le5",
+        "q8_dec_g2_m1_8w",
+        "q8_dec_g4_le4_8w",
+        "q8_dec_g4_le4_4w",
+        "q8_dec_g4_le4_2w",
+        "q8_dec_qkvz_le4_8w",
+        "q8_dec_g4_le8_8w",
+        "q8_dec_g4_le8_4w",
+        "q8_dec_g4_le8_2w",
+        "q8_dec_qkvz_g4_le8_8w",
+        "q8_dec_qkvz_m16_8w"
+      ],
+      "q8_projection.loom": [
+        "flash_next_q8_matrix_256_xpad"
+      ],
+      "qsa_indexer.loom": [
+        "qsa_index_dot",
+        "qsa_index_matrix",
+        "qsa_index_dot_coal_dyn"
+      ],
+      "qwen4_moe_decode_coal.loom": [
+        "q4_gate_coal_m1_q4k",
+        "q4_gate_coal_m1_q5k",
+        "q4_gate_coal_q4k",
+        "q4_gate_coal_q5k",
+        "q4_down_coal_q5k",
+        "q4_down_coal_q6k",
+        "q4_down_coal_m1_q5k",
+        "q4_down_coal_m1_q6k"
+      ],
+      "qwen4_moe_down_0ulp.loom": [
+        "q4_down_0ulp_m1_q5k",
+        "q4_down_0ulp_m1_q6k",
+        "q4_down_0ulp_le15_q5k",
+        "q4_down_0ulp_le15_q6k",
+        "q4_fast_routes_le15"
+      ],
+      "qwen4_moe_gate_0ulp.loom": [
+        "q4_gate_0ulp_m1_q4k",
+        "q4_gate_0ulp_m1_q5k",
+        "q4_gate_0ulp_le15_q4k",
+        "q4_gate_0ulp_le15_q5k"
+      ],
+      "qwen4_moe_prefill.loom": [
+        "q4_cvt_bf16_to_f16",
+        "q4_moe_gate_f16_q4k",
+        "q4_moe_gate_f16_q5k"
+      ],
+      "qwen4_moe_s4_0ulp.loom": [
+        "q4_fast_routes_le16",
+        "q4_s4_gate_0ulp_q4k",
+        "q4_s4_gate_0ulp_q5k",
+        "q4_s4_down_0ulp_q5k",
+        "q4_s4_down_0ulp_q6k"
+      ],
+      "qwen4_router_sk8.loom": [
+        "q4_route_wmma_small",
+        "q4_route_matrix",
+        "q4_route_c8_le4",
+        "q4_route_fused_top10",
+        "q4_route_fused_top10_tasks"
+      ],
+      "qwen4_shared_bf16_exact.loom": [
+        "q4_shared_bf16_le15",
+        "q4_shared_bf16_m9_16",
+        "q4_shared_bf16_64x128",
+        "q4_shared_bf16_g1_m1_2w",
+        "q4_shared_bf16_g2_le4_2w",
+        "q4_shared_bf16_g2_le8_2w"
+      ],
+      "routing.loom": [
+        "route_project_single",
+        "route_project_shared",
+        "route_top10",
+        "route_top10_fast_routes_le16"
+      ],
+      "routing_matrix.loom": [
+        "route_project_tile"
+      ],
+      "weights_prepare.loom": [
+        "flash_next_prepare_q8_channels"
+      ]
+    }
+  },
+  "target": "gfx1100"
+}

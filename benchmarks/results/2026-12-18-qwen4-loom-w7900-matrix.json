@@ -1,0 +1,716 @@
+{
+  "host": {
+    "hostname": "epyc",
+    "kernel": "7.3.0-4-cachyos",
+    "rocm_platform": "7.15.0a20260711",
+    "hipcc_version": "HIP version: 7.15.0-0000000\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git aa451e1fe6a793394d6733051b1778633063ae96+PATCHED:440716f8b87be9d8e20ed910e10e5b6d14d57cf6)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix"
+  },
+  "device": "Radeon PRO W7900, gfx1100, TheRock",
+  "model": {
+    "architecture": "qwen4exp",
+    "model_root": "/models/gguf/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL",
+    "first_part": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "first_part_sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+    "tokenizer_backend": "huggingface_tokenizers"
+  },
+  "source": {
+    "base": "d04fa322c7b06617095f3a5f95fc5926a9f9deac",
+    "tracked_clean": false,
+    "landed": "1d16e06c2"
+  },
+  "canonical_profile": {
+    "requested": "production",
+    "manifest_sha256": "be6378192a2447996bba8201647e751a268017960cca1e49a0ada9f7fd964b96",
+    "strict_manifest_sha256": "0d84559ec1b7f6a99f9dc4a5e332e395774ce0c574904b2f6e859bfe0bdea9ca",
+    "fell_back_to_strict": false
+  },
+  "fixture_sha256": "c359e90c8e2f7d97c7dd0489c2c10888f00c29b0f3f4dc114957a96926c93384",
+  "workload": "C1, greedy, 129 outputs incl. first, 128 transitions, code / English / Japanese / mixed x 512 / 1024 / 4096. One warm visit, three timed visits per case. No reused prompt tokens. hipEngine BF16 KV. Other engines use their own KV policies.",
+  "statistics": "[min, median, max]. Decode is aggregate transitions / aggregate time per visit. First token uses individual requests. Stable compares timed IDs (Loom: text). Sequential mode runs, not interleaved A/B.",
+  "surfaces": {
+    "full": "hipEngine public stream. Native: no Loom. Hybrid: eligible Loom prefill. MTP: NextN Q8_0, budget 3.",
+    "served-df": "hipEngine public speculative stream, hybrid target, budget 3. Native/hybrid refer to draft projections and head. Q8_0 file unless labeled BF16; both use internal Q8 projections.",
+    "loom": "Standalone Loom HTTP, requested drafter. First content to stream end; prompt length verified, not ID parity.",
+    "citron": "Citron server timings; first_ms is prompt_ms, not client TTFT. Probed: DFlash2 Q8_0. One unstable timed prompt."
+  },
+  "commands": [
+    "source /tmp/q4w/env && bash /tmp/q4w/loom/final-matrix.sh",
+    "source /tmp/q4w/env && bash /tmp/q4w/loom/repair.sh",
+    "python /tmp/q4w/loom/publish.py"
+  ],
+  "commands_note": "Local campaign drivers, not repository entry points. External rows reuse earlier matched captures. No per-arm peak memory or external logits collected.",
+  "direct_runner": {
+    "peak_allocated_GiB": 26.759609699249268,
+    "prefill_tok_s": {
+      "512": [
+        3068.796,
+        3110.402,
+        3133.849
+      ],
+      "1024": [
+        4145.989,
+        4187.519,
+        4213.852
+      ],
+      "4096": [
+        5353.749,
+        5365.249,
+        5377.662
+      ]
+    },
+    "note": "Canonical compact runner, not public streaming."
+  },
+  "quality": {
+    "passed": true,
+    "checks": {
+      "gold_nll_mean": true,
+      "gold_nll_categories": true,
+      "retrieval": true,
+      "determinism": true,
+      "finite": true
+    },
+    "gold_tokens": 3358,
+    "delta_nll_mean": -0.0037144950803251696,
+    "retrieval": {
+      "reference_correct": 16,
+      "candidate_correct": 16,
+      "items": [
+        "long_retrieval_en_p8192",
+        "long_retrieval_ja_p8192",
+        "long_retrieval_en_p16384",
+        "long_retrieval_ja_p16384"
+      ]
+    }
+  },
+  "serving_checks": "Both draft files passed cancel/reuse. 18 regular and 18 extended HTTP accounting checks; some truncated on both arms. At 2048 output tokens strict passed 6 code tasks, DFlash2 5 (rate limiter failed). Native and Loom draft Q8_0 matched all 36 timed outputs.",
+  "results": {
+    "full-native": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          70.137,
+          70.221,
+          70.315
+        ],
+        "first_ms": [
+          206.119,
+          289.695,
+          821.613
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          73.743,
+          73.823,
+          73.894
+        ],
+        "first_ms": [
+          206.119,
+          209.055,
+          210.634
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          71.373,
+          71.531,
+          71.571
+        ],
+        "first_ms": [
+          287.962,
+          289.695,
+          293.197
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          65.781,
+          65.804,
+          65.963
+        ],
+        "first_ms": [
+          816.026,
+          817.655,
+          821.613
+        ]
+      }
+    },
+    "full-hybrid": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          70.194,
+          70.245,
+          70.373
+        ],
+        "first_ms": [
+          182.978,
+          267.651,
+          796.048
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          73.841,
+          73.915,
+          73.962
+        ],
+        "first_ms": [
+          182.978,
+          184.752,
+          186.286
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          71.382,
+          71.53,
+          71.56
+        ],
+        "first_ms": [
+          265.41,
+          267.651,
+          269.774
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          65.795,
+          65.846,
+          66.072
+        ],
+        "first_ms": [
+          790.921,
+          793.358,
+          796.048
+        ]
+      }
+    },
+    "full-mtp": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          112.273,
+          112.448,
+          112.464
+        ],
+        "first_ms": [
+          178.858,
+          273.278,
+          856.428
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          116.856,
+          117.02,
+          117.07
+        ],
+        "first_ms": [
+          178.858,
+          180.515,
+          182.859
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          112.352,
+          113.166,
+          113.172
+        ],
+        "first_ms": [
+          270.442,
+          273.278,
+          274.96
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          107.564,
+          107.698,
+          107.823
+        ],
+        "first_ms": [
+          846.065,
+          849.334,
+          856.428
+        ]
+      },
+      "accepted_over_proposed": [
+        2760,
+        4497
+      ]
+    },
+    "served-df-native-3-3": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          76.709,
+          76.787,
+          76.875
+        ],
+        "first_ms": [
+          169.559,
+          256.309,
+          825.654
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          80.459,
+          80.633,
+          80.661
+        ],
+        "first_ms": [
+          169.559,
+          172.67,
+          174.611
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          77.494,
+          77.568,
+          77.787
+        ],
+        "first_ms": [
+          253.715,
+          256.309,
+          258.622
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          72.59,
+          72.594,
+          72.615
+        ],
+        "first_ms": [
+          791.42,
+          793.508,
+          825.654
+        ]
+      },
+      "accepted_over_proposed": [
+        2676,
+        4611
+      ]
+    },
+    "served-df-hybrid-3-3": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          91.035,
+          91.09,
+          91.202
+        ],
+        "first_ms": [
+          170.286,
+          255.383,
+          828.309
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          96.083,
+          96.092,
+          96.316
+        ],
+        "first_ms": [
+          170.286,
+          172.279,
+          173.94
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          92.496,
+          92.628,
+          92.682
+        ],
+        "first_ms": [
+          253.405,
+          255.383,
+          258.014
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          85.206,
+          85.245,
+          85.311
+        ],
+        "first_ms": [
+          790.169,
+          793.453,
+          828.309
+        ]
+      },
+      "accepted_over_proposed": [
+        2661,
+        4632
+      ]
+    },
+    "served-df-bf16-3-3": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          91.355,
+          91.391,
+          91.498
+        ],
+        "first_ms": [
+          170.231,
+          256.343,
+          825.879
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          97.294,
+          97.325,
+          97.518
+        ],
+        "first_ms": [
+          170.231,
+          172.338,
+          174.709
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          92.83,
+          92.923,
+          93.072
+        ],
+        "first_ms": [
+          252.993,
+          256.343,
+          258.639
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          84.804,
+          84.828,
+          84.845
+        ],
+        "first_ms": [
+          791.467,
+          794.366,
+          825.879
+        ]
+      },
+      "accepted_over_proposed": [
+        2670,
+        4626
+      ]
+    },
+    "loom-off": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          137.96,
+          137.991,
+          138.155
+        ],
+        "first_ms": [
+          106.29,
+          161.38,
+          514.118
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          139.036,
+          139.073,
+          139.207
+        ],
+        "first_ms": [
+          106.29,
+          107.216,
+          108.974
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          138.773,
+          138.795,
+          138.978
+        ],
+        "first_ms": [
+          159.758,
+          161.38,
+          163.064
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          136.089,
+          136.166,
+          136.317
+        ],
+        "first_ms": [
+          508.513,
+          511.513,
+          514.118
+        ]
+      }
+    },
+    "loom-mtp": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          237.689,
+          237.722,
+          237.917
+        ],
+        "first_ms": [
+          108.11,
+          163.827,
+          517.079
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          246.053,
+          246.089,
+          246.487
+        ],
+        "first_ms": [
+          108.11,
+          109.498,
+          112.435
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          246.515,
+          246.577,
+          246.769
+        ],
+        "first_ms": [
+          161.316,
+          163.827,
+          165.375
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          222.103,
+          222.219,
+          222.269
+        ],
+        "first_ms": [
+          511.808,
+          514.162,
+          517.079
+        ]
+      }
+    },
+    "loom-dflash2": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          242.338,
+          242.449,
+          242.644
+        ],
+        "first_ms": [
+          110.778,
+          166.565,
+          519.084
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          238.307,
+          238.532,
+          238.562
+        ],
+        "first_ms": [
+          110.778,
+          112.55,
+          113.561
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          265.091,
+          265.133,
+          265.611
+        ],
+        "first_ms": [
+          164.643,
+          166.565,
+          169.194
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          226.713,
+          226.743,
+          226.934
+        ],
+        "first_ms": [
+          515.49,
+          517.402,
+          519.084
+        ]
+      }
+    },
+    "loom-auto": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          236.496,
+          236.649,
+          236.817
+        ],
+        "first_ms": [
+          110.894,
+          166.614,
+          521.097
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          244.21,
+          244.255,
+          244.556
+        ],
+        "first_ms": [
+          110.894,
+          112.531,
+          113.644
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          243.186,
+          243.568,
+          243.576
+        ],
+        "first_ms": [
+          165.247,
+          166.614,
+          170.443
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          223.301,
+          223.342,
+          223.546
+        ],
+        "first_ms": [
+          516.01,
+          518.412,
+          521.097
+        ]
+      }
+    },
+    "citron-plain": {
+      "stable_prompts": 12,
+      "all": {
+        "decode_tok_s": [
+          145.414,
+          145.453,
+          145.643
+        ],
+        "first_ms": [
+          296.147,
+          520.297,
+          1471.321
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          146.649,
+          146.954,
+          147.06
+        ],
+        "first_ms": [
+          296.147,
+          316.389,
+          323.469
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          145.585,
+          145.588,
+          146.164
+        ],
+        "first_ms": [
+          507.122,
+          520.297,
+          543.231
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          143.746,
+          143.852,
+          144.032
+        ],
+        "first_ms": [
+          1374.686,
+          1422.271,
+          1471.321
+        ]
+      }
+    },
+    "citron-probed": {
+      "stable_prompts": 11,
+      "all": {
+        "decode_tok_s": [
+          221.037,
+          223.948,
+          224.545
+        ],
+        "first_ms": [
+          289.882,
+          479.253,
+          1591.154
+        ]
+      },
+      "512": {
+        "decode_tok_s": [
+          227.719,
+          233.376,
+          233.603
+        ],
+        "first_ms": [
+          289.882,
+          299.306,
+          321.439
+        ]
+      },
+      "1024": {
+        "decode_tok_s": [
+          233.205,
+          234.837,
+          235.331
+        ],
+        "first_ms": [
+          473.828,
+          479.253,
+          493.701
+        ]
+      },
+      "4096": {
+        "decode_tok_s": [
+          204.376,
+          205.513,
+          207.592
+        ],
+        "first_ms": [
+          1492.396,
+          1522.48,
+          1591.154
+        ]
+      }
+    }
+  }
+}
