@@ -364,6 +364,93 @@ def test_generator_mtp_penalties_stops_context_and_stats(tmp_path: Path):
         generator.close()
 
 
+def test_generator_mtp_forced_rejections_at_each_slot(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=64,
+    )
+    try:
+        request = GenerationRequest(
+            prompts=[(5, 6, 7, 8)],
+            max_tokens=8,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        ar = generator.generate_detailed(request)[0]
+        target = list(ar.generated_token_ids)
+        mtp_runner = generator._ensure_mtp_runner()
+        original_forward = mtp_runner.forward
+        old_budget = getattr(generator, "speculative_candidate_budget", None)
+        try:
+            generator.speculative_candidate_budget = 3
+
+            def install_forced(forced: list[int]):
+                state = {"index": 0}
+
+                def patched(*args, **kwargs):
+                    result = original_forward(*args, **kwargs)
+                    if kwargs.get("compute_logits", True) and state["index"] < len(forced):
+                        token = int(forced[state["index"]])
+                        state["index"] += 1
+                        if isinstance(result, tuple):
+                            logits = np.array(result[0], copy=True, dtype=np.float32)
+                            logits[-1, :] = -1e9
+                            logits[-1, token] = 1e9
+                            return (logits, *result[1:])
+                        logits = np.array(result, copy=True, dtype=np.float32)
+                        logits[-1, :] = -1e9
+                        logits[-1, token] = 1e9
+                        return logits
+                    return result
+
+                mtp_runner.forward = patched
+                return state
+
+            for slot in range(3):
+                forced = list(target[1:4])
+                forced[slot] = (forced[slot] + 1) % params["vocab_size"]
+                install_forced(forced)
+                output = generator.generate_speculative_mtp_detailed(request)[0]
+                assert list(output.generated_token_ids) == target
+                stats = generator.last_mtp_stats
+                assert stats is not None
+                assert stats["correction_positions"][0] == slot
+
+            # Two consecutive first-slot rejections must also recover exactly.
+            wrong0 = (target[1] + 1) % params["vocab_size"]
+            wrong1 = (target[2] + 1) % params["vocab_size"]
+            install_forced([wrong0, 0, 0, wrong1])
+            output = generator.generate_speculative_mtp_detailed(request)[0]
+            assert list(output.generated_token_ids) == target
+            stats = generator.last_mtp_stats
+            assert stats is not None
+            assert stats["correction_positions"][:2] == [0, 0]
+        finally:
+            mtp_runner.forward = original_forward
+            if old_budget is None:
+                if hasattr(generator, "speculative_candidate_budget"):
+                    delattr(generator, "speculative_candidate_budget")
+            else:
+                generator.speculative_candidate_budget = old_budget
+    finally:
+        generator.close()
+
+
 def test_device_exact_verification_matches_sequential_decode(tmp_path: Path):
     spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", index_topk=8)
     try:
