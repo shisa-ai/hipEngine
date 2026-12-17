@@ -218,6 +218,29 @@ class NemochonkGlue:
             (q, k_cache, weights, out, tokens, start_pos, n_heads, head_dim, capacity, weights_scale),
         )
 
+    def indexer_topk(self, scores, indices, rows, start_pos, capacity, topk):
+        self._call(
+            "hipengine_nemochonk_indexer_topk_f32",
+            (_V, _V, _I, _I, _I, _I),
+            (scores, indices, rows, start_pos, capacity, topk),
+        )
+
+    def prefix_indices(self, indices, tokens, start_pos, topk):
+        self._call(
+            "hipengine_nemochonk_prefix_indices_i32",
+            (_V, _I, _I, _I),
+            (indices, tokens, start_pos, topk),
+        )
+
+    def mqa_flash_attention(self, q, k_cache, v_cache, indices, out, tokens, start_pos,
+                            num_heads, head_dim, topk, scale, sparse):
+        self._call(
+            "hipengine_nemochonk_mqa_flash_attention_bf16",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _I),
+            (q, k_cache, v_cache, indices, out, tokens, start_pos, num_heads, head_dim,
+             topk, scale, sparse),
+        )
+
     def mqa_dense_attention(self, q, k_cache, v_cache, out, tokens, start_pos, num_heads, head_dim, scale):
         self._call(
             "hipengine_nemochonk_mqa_dense_attention_bf16",

@@ -554,6 +554,7 @@ class NemochonkDeviceRunner:
     GROUPED_MAX_TOKENS = 64
     GDP_PREFILL_MIN_TOKENS = 32
     GDP_PREFILL_MAX_HOUSEHOLDER = 6
+    MQA_FLASH_MIN_TOKENS = 16
 
     def __init__(
         self,
@@ -698,12 +699,8 @@ class NemochonkDeviceRunner:
         self._alloc_f32("scores", max_score_rows * self.context_length)
 
         self._ids_host = np.zeros(t, dtype=np.int32)
-        self._indices_host = np.zeros((t, spec.index_topk), dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
-        self._scores_host = np.zeros(
-            (max_score_rows, self.context_length), dtype=np.float32
-        )
 
     def _allocate_state(self) -> None:
         spec = self.spec
@@ -959,12 +956,7 @@ class NemochonkDeviceRunner:
         indices_ptr = self.ws["indices"]
         if not block_spec.has_indexer:
             if start_pos + tokens <= spec.index_topk:
-                for t in range(tokens):
-                    pos = start_pos + t
-                    row = self._indices_host[t]
-                    row[: pos + 1] = np.arange(pos + 1, dtype=np.int32)
-                    row[pos + 1 :] = -1
-                self._memcpy_h2d(indices_ptr, self._indices_host[:tokens])
+                self.glue.prefix_indices(indices_ptr, tokens, start_pos, spec.index_topk)
                 return indices_ptr
             raise NemochonkCapabilityMiss(
                 "sparse MQA block without its own indexer cannot serve context > topk"
@@ -1012,22 +1004,14 @@ class NemochonkDeviceRunner:
                 self.context_length,
                 weights_scale,
             )
-            scores = self._scores_host[:rows]
-            self._memcpy_d2h(scores, self.ws["scores"])
-            for local in range(rows):
-                t = offset + local
-                pos = start_pos + t
-                row = self._indices_host[t]
-                if pos + 1 <= spec.index_topk:
-                    row[: pos + 1] = np.arange(pos + 1, dtype=np.int32)
-                    row[pos + 1 :] = -1
-                else:
-                    score_row = scores[local, : pos + 1]
-                    selected = np.argsort(-score_row, kind="stable")[: spec.index_topk]
-                    selected.sort()
-                    row[:] = -1
-                    row[: spec.index_topk] = selected.astype(np.int32)
-        self._memcpy_h2d(indices_ptr, self._indices_host[:tokens])
+            self.glue.indexer_topk(
+                self.ws["scores"],
+                indices_ptr + offset * spec.index_topk * 4,
+                rows,
+                row_start,
+                self.context_length,
+                spec.index_topk,
+            )
         return indices_ptr
 
     # -- forward -----------------------------------------------------------
@@ -1338,19 +1322,37 @@ class NemochonkDeviceRunner:
                 if block.has_indexer:
                     self._prepare_indexer_k(b, self.ws["normed"], start_pos, tokens)
                 scale = float(spec.head_dim ** -0.5)
+                use_flash = (
+                    tokens >= self.MQA_FLASH_MIN_TOKENS
+                    and spec.head_dim % 8 == 0
+                )
                 if start_pos + tokens <= min(spec.index_topk, 2048):
-                    self.glue.mqa_dense_attention(
-                        self.ws["q"], k_cache, v_cache, self.ws["attn_out"],
-                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                        scale,
-                    )
+                    if use_flash:
+                        self.glue.mqa_flash_attention(
+                            self.ws["q"], k_cache, v_cache, 0, self.ws["attn_out"],
+                            tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                            0, scale, 0,
+                        )
+                    else:
+                        self.glue.mqa_dense_attention(
+                            self.ws["q"], k_cache, v_cache, self.ws["attn_out"],
+                            tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                            scale,
+                        )
                 else:
                     indices = self._select_indices(b, self.ws["normed"], start_pos, tokens)
-                    self.glue.mqa_sparse_attention(
-                        self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
-                        tokens, spec.num_attention_heads, spec.head_dim,
-                        spec.index_topk, scale,
-                    )
+                    if use_flash:
+                        self.glue.mqa_flash_attention(
+                            self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
+                            tokens, 0, spec.num_attention_heads, spec.head_dim,
+                            spec.index_topk, scale, 1,
+                        )
+                    else:
+                        self.glue.mqa_sparse_attention(
+                            self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
+                            tokens, spec.num_attention_heads, spec.head_dim,
+                            spec.index_topk, scale,
+                        )
                 self._gemm_bf16(
                     self.ws["attn_out"], w.ptr(f"b{b}.attn_o_proj"),
                     self.ws["update"], tokens, q_width, hidden,
@@ -1600,6 +1602,7 @@ class NemochonkMTPDeviceRunner:
     MAX_PREFILL_TOKENS = 512
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
     GROUPED_MAX_TOKENS = 64
+    MQA_FLASH_MIN_TOKENS = 16
 
     def __init__(
         self,
@@ -1725,12 +1728,8 @@ class NemochonkMTPDeviceRunner:
         self.sparse_score_rows = max_score_rows
         self._alloc_f32("scores", max_score_rows * self.context_length)
         self._ids_host = np.zeros(t, dtype=np.int32)
-        self._indices_host = np.zeros((t, mtp.dsa_topk), dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
-        self._scores_host = np.zeros(
-            (max_score_rows, self.context_length), dtype=np.float32
-        )
 
     def _allocate_state(self) -> None:
         spec = self.spec
@@ -1916,22 +1915,14 @@ class NemochonkMTPDeviceRunner:
                 self.context_length,
                 weights_scale,
             )
-            scores = self._scores_host[:rows]
-            self._memcpy_d2h(scores, self.ws["scores"])
-            for local in range(rows):
-                t = offset + local
-                pos = start_pos + t
-                row = self._indices_host[t]
-                if pos + 1 <= mtp.dsa_topk:
-                    row[: pos + 1] = np.arange(pos + 1, dtype=np.int32)
-                    row[pos + 1 :] = -1
-                else:
-                    score_row = scores[local, : pos + 1]
-                    selected = np.argsort(-score_row, kind="stable")[: mtp.dsa_topk]
-                    selected.sort()
-                    row[:] = -1
-                    row[: mtp.dsa_topk] = selected.astype(np.int32)
-        self._memcpy_h2d(indices_ptr, self._indices_host[:tokens])
+            self.glue.indexer_topk(
+                self.ws["scores"],
+                indices_ptr + offset * mtp.dsa_topk * 4,
+                rows,
+                row_start,
+                self.context_length,
+                mtp.dsa_topk,
+            )
         return indices_ptr
 
     def forward(
@@ -2028,18 +2019,33 @@ class NemochonkMTPDeviceRunner:
         )
         self._prepare_indexer_k(self.ws["normed"], start_pos, tokens)
         scale = float(spec.head_dim ** -0.5)
+        use_flash = tokens >= self.MQA_FLASH_MIN_TOKENS and spec.head_dim % 8 == 0
         if start_pos + tokens <= min(mtp.dsa_topk, 2048):
-            self.glue.mqa_dense_attention(
-                self.ws["q"], self.k_cache, self.v_cache, self.ws["attn_out"],
-                tokens, start_pos, spec.num_attention_heads, spec.head_dim, scale,
-            )
+            if use_flash:
+                self.glue.mqa_flash_attention(
+                    self.ws["q"], self.k_cache, self.v_cache, 0, self.ws["attn_out"],
+                    tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                    0, scale, 0,
+                )
+            else:
+                self.glue.mqa_dense_attention(
+                    self.ws["q"], self.k_cache, self.v_cache, self.ws["attn_out"],
+                    tokens, start_pos, spec.num_attention_heads, spec.head_dim, scale,
+                )
         else:
             indices = self._select_indices(self.ws["normed"], start_pos, tokens)
-            self.glue.mqa_sparse_attention(
-                self.ws["q"], self.k_cache, self.v_cache, indices,
-                self.ws["attn_out"], tokens, spec.num_attention_heads,
-                spec.head_dim, mtp.dsa_topk, scale,
-            )
+            if use_flash:
+                self.glue.mqa_flash_attention(
+                    self.ws["q"], self.k_cache, self.v_cache, indices,
+                    self.ws["attn_out"], tokens, 0, spec.num_attention_heads,
+                    spec.head_dim, mtp.dsa_topk, scale, 1,
+                )
+            else:
+                self.glue.mqa_sparse_attention(
+                    self.ws["q"], self.k_cache, self.v_cache, indices,
+                    self.ws["attn_out"], tokens, spec.num_attention_heads,
+                    spec.head_dim, mtp.dsa_topk, scale,
+                )
         self._gemm_bf16(
             self.ws["attn_out"], w.ptr("mtp.o_proj"), self.ws["attn_update"], tokens,
             q_width, spec.hidden_size,
