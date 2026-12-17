@@ -12,6 +12,7 @@ KL gate retired on 2026-12-11. It is worth re-running under the current gate.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | NVFP4 down | Pair outputs and unroll six blocks instead of three | Production 47/575: 25.147/25.385 → 24.994/25.220 ms/token | pass | kept | Three alternating pairs vs f34d68745, identical IDs. First text −0.83/+0.15%. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | NVFP4 down | Share inputs across three output rows | Production 47/575: 25.399/25.777 → 25.093/25.437 ms/token | pass | kept | Three alternating pairs, identical IDs. First text +0.31/+0.10%. |
 | 2026-12-17 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | NVFP4 gate/up | Two waves per block, route on grid Y | Production 47/575: 25.392/25.712 → 25.313/25.856 ms/token | pass | rejected (speed) | 575 first text +2.08%, three warmed runs, identical IDs. |
 | 2026-12-16 | Inkling 2 Mini UD-Q4_K_M / gfx1151 | Production decode | Group five Q8 projections, fuse routing and gathers, share short-window K/V, partition gain writes, retain controller inputs, unroll narrow FP32 | Including prior expert changes: 47/575 prompt tokens, 31.793/32.803 → 25.399/25.968 ms per token | pass | kept | [Six-depth checks](../worklog/entries/20261216T043733.936807Z-experiment-inkling2-gfx1151-b21921.md) |

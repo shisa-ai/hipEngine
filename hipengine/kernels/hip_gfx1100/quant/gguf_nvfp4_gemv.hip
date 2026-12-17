@@ -349,7 +349,12 @@ int launch_shared_selected(const float * x, const uint8_t * weights, float * out
 #endif
 constexpr int down_rows = INKLING_DOWN_ROWS;
 static_assert(2304 % down_rows == 0);
-__global__ __launch_bounds__(8 * wave) void gguf_nvfp4_top8_down_mix_kernel(
+#if INKLING_DOWN_ROWS == 2
+__global__ __launch_bounds__(8 * wave, 2)
+#else
+__global__ __launch_bounds__(8 * wave)
+#endif
+void gguf_nvfp4_top8_down_mix_kernel(
         const float* x, const uint8_t* weights, float* out, const int32_t* ids,
         const float* scales, const float* mix, int experts) {
     constexpr int inputs = 1152, outputs = 2304, blocks = inputs / values_per_block;
@@ -363,7 +368,11 @@ __global__ __launch_bounds__(8 * wave) void gguf_nvfp4_top8_down_mix_kernel(
         const size_t row = static_cast<size_t>(expert) * outputs + base;
         const auto* packed = weights + row * row_bytes;
         const float* input = x + route * inputs + first;
+#if INKLING_DOWN_ROWS == 2
+        #pragma unroll 6
+#else
         #pragma unroll 3
+#endif
         for (int b = 0; b < blocks; ++b) {
             const float lo = input[0], hi = input[8];
             #pragma unroll

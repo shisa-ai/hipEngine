@@ -24,7 +24,7 @@ def _ambient(stream):
 @lru_cache(maxsize=None)
 def _library(target_arch):
     # The host grid and device indexing must use the same tile size.
-    flags = ("-DINKLING_DOWN_ROWS=3",) if target_arch == "gfx1151" else ()
+    flags = ("-DINKLING_DOWN_ROWS=2",) if target_arch == "gfx1151" else ()
     return build_hip(sources=[Path(__file__).with_suffix(".hip")], family="gguf_nvfp4_gemv",
                      profile="decode", target_arch=target_arch, extra_flags=flags, output_name="gguf_nvfp4_gemv.so")
 
