@@ -92,6 +92,11 @@ GGUF_LINEAR_RESIDUAL_MAX_ROWS_BY_QUANT = {
 # Clean SOL-G5 p512/d128 evidence admits the state-bound composite GGUF graph
 # only when at least 128 decode transitions amortize capture/instantiate/close.
 GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS = 128
+# Scalar BF16 replay amortized capture by 15 transitions on the 35B MoE.
+# Packed widths and other KV layouts retain their separate break-even points.
+GGUF_BF16_C1_GRAPH_MIN_REPLAY_STEPS_BY_POLICY = {
+    (QWEN35_MOE_H2048_E256_GEOMETRY, "MOSTLY_Q4_K_M"): 15,
+}
 # No per-KV-policy override: the backend floor above is already the horizon the
 # INT8 uniform/per_token_head capture was screened at, and that screen was flat
 # against eager decode, so a storage-specific floor would only restate 128.
@@ -1451,6 +1456,7 @@ __all__ = [
     "GGUF_AOTRITON_PREFILL",
     "GGUF_C2_PACKED_PREFILL_MAX_ROWS",
     "GGUF_COMPACT_WMMA_NO_READ_MAX_SELECTED_ROWS",
+    "GGUF_BF16_C1_GRAPH_MIN_REPLAY_STEPS_BY_POLICY",
     "GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS",
     "GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS_BY_KV_STORAGE",
     "GGUF_DECODE_GRAPH_SUBMISSION_POLICIES",
