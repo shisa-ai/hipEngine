@@ -342,8 +342,13 @@ int launch_shared_selected(const float * x, const uint8_t * weights, float * out
                        out_features, routes_per_input, ids, scales);
     return hipGetLastError();
 }
-// One wave per route, one block per output. Keep the selected projection's
+// Reuse each input pair across adjacent outputs. Keep the selected projection's
 // reduction order and the separate rounding of each weighted contribution.
+#ifndef INKLING_DOWN_ROWS
+#define INKLING_DOWN_ROWS 1
+#endif
+constexpr int down_rows = INKLING_DOWN_ROWS;
+static_assert(2304 % down_rows == 0);
 __global__ __launch_bounds__(8 * wave) void gguf_nvfp4_top8_down_mix_kernel(
         const float* x, const uint8_t* weights, float* out, const int32_t* ids,
         const float* scales, const float* mix, int experts) {
@@ -351,36 +356,46 @@ __global__ __launch_bounds__(8 * wave) void gguf_nvfp4_top8_down_mix_kernel(
     const int route = threadIdx.x / wave, lane = threadIdx.x % wave;
     const int group = lane / 8, first = group * 16 + lane % 8;
     const int expert = ids[route];
-    float sum = 0.0f;
+    constexpr int rows = down_rows, row_bytes = blocks * bytes_per_block;
+    const int base = blockIdx.x * rows;
+    float sum[rows] = {};
     if (expert >= 0 && expert < experts) {
-        const size_t row = static_cast<size_t>(expert) * outputs + blockIdx.x;
-        const auto* packed = weights + row * blocks * bytes_per_block;
+        const size_t row = static_cast<size_t>(expert) * outputs + base;
+        const auto* packed = weights + row * row_bytes;
         const float* input = x + route * inputs + first;
-#if defined(__gfx1151__)
-        #pragma unroll 18
-#else
         #pragma unroll 3
-#endif
         for (int b = 0; b < blocks; ++b) {
-            const float scale = expert_scale(packed[group]);
-            const unsigned codes = packed[4 + lane];
-            sum = fmaf(scale * expert_value(codes & 15), input[0], sum);
-            sum = fmaf(scale * expert_value(codes >> 4), input[8], sum);
+            const float lo = input[0], hi = input[8];
+            #pragma unroll
+            for (int r = 0; r < rows; ++r) {
+                const auto* block = packed + r * row_bytes;
+                const float scale = expert_scale(block[group]);
+                const unsigned codes = block[4 + lane];
+                sum[r] = fmaf(scale * expert_value(codes & 15), lo, sum[r]);
+                sum[r] = fmaf(scale * expert_value(codes >> 4), hi, sum[r]);
+            }
             packed += bytes_per_block;
             input += values_per_block;
         }
-        for (int shift = wave / 2; shift; shift /= 2) sum += __shfl_down(sum, shift, wave);
-        if (scales) sum *= scales[route];
+        #pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            for (int shift = wave / 2; shift; shift /= 2) sum[r] += __shfl_down(sum[r], shift, wave);
+            if (scales) sum[r] *= scales[route];
+        }
     }
-    __shared__ float parts[8];
-    if (lane == 0) parts[route] = sum;
+    __shared__ float parts[rows][8];
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < rows; ++r) parts[r][route] = sum[r];
+    }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (threadIdx.x < rows) {
         #pragma clang fp contract(off)
+        const int r = threadIdx.x;
         float total = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) total += parts[j] * mix[j];
-        out[blockIdx.x] = total;
+        for (int j = 0; j < 8; ++j) total += parts[r][j] * mix[j];
+        out[base + r] = total;
     }
 }
 }  // namespace
@@ -389,7 +404,7 @@ extern "C" int hipengine_gguf_nvfp4_selected_top8_down_mix_f32_f32_out(
         const float* x, const uint8_t* weights, float* out, const int32_t* ids,
         const float* scales, const float* mix, int experts, hipStream_t stream) {
     if (!x || !weights || !out || !ids || !mix || experts <= 0) return hipErrorInvalidValue;
-    hipLaunchKernelGGL(gguf_nvfp4_top8_down_mix_kernel, dim3(2304), dim3(8 * wave), 0, stream,
+    hipLaunchKernelGGL(gguf_nvfp4_top8_down_mix_kernel, dim3(2304 / down_rows), dim3(8 * wave), 0, stream,
                        x, weights, out, ids, scales, mix, experts);
     return hipGetLastError();
 }
