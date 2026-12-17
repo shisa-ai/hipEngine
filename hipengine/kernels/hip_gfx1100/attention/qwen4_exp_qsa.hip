@@ -795,22 +795,62 @@ __global__ __launch_bounds__(128) void qsa_sparse_attention_paged_bf16_ordered_c
   const float* alpha = coefficients + head * selected_stride;
   const float* beta = alpha + 16 * selected_stride;
   float acc = 0.0f;
-  constexpr int unroll = 32;
   int i = 0;
-  for (; i + unroll <= count; i += unroll) {
-    float values[unroll];
-    int token[unroll];
+  if constexpr (BATCHED) {
+    // Load the next packet before consuming the current one. Broadcast
+    // token indices, but keep each lane's ordered FMA chain independent.
+    constexpr int width = 16;
+    struct Packet {
+      float value[width], a[width], b[width];
+      int token[width];
+    };
+    const auto load = [&](Packet& packet, int start) {
 #pragma unroll
-    for (int u = 0; u < unroll; ++u) {
-      token[u] = tokens[i + u];
-      const int safe = token[u] < 0 ? 0 : token[u];
-      values[u] = bf16_bits_to_float(
-          value_cache[(static_cast<int64_t>(safe) * 2 + kv_head) * 256 + dim]);
+      for (int j = 0; j < width; ++j) {
+        const int token = __builtin_amdgcn_readfirstlane(tokens[start + j]);
+        packet.token[j] = token;
+        const int safe = token < 0 ? 0 : token;
+        packet.value[j] = bf16_bits_to_float(
+            value_cache[(static_cast<int64_t>(safe) * 2 + kv_head) * 256 + dim]);
+        packet.a[j] = alpha[start + j];
+        packet.b[j] = beta[start + j];
+      }
+    };
+    const auto consume = [&](const Packet& packet) {
+#pragma unroll
+      for (int j = 0; j < width; ++j) {
+        if (packet.token[j] >= 0)
+          acc = fmaf(acc, packet.a[j], packet.value[j] * packet.b[j]);
+      }
+    };
+    if (count >= width) {
+      Packet current;
+      load(current, 0);
+      for (i = width; i + width <= count; i += width) {
+        Packet next;
+        load(next, i);
+        consume(current);
+        current = next;
+      }
+      consume(current);
     }
+  } else {
+    constexpr int unroll = 32;
+    for (; i + unroll <= count; i += unroll) {
+      float values[unroll];
+      int token[unroll];
 #pragma unroll
-    for (int u = 0; u < unroll; ++u) {
-      if (token[u] >= 0)
-        acc = fmaf(acc, alpha[i + u], values[u] * beta[i + u]);
+      for (int u = 0; u < unroll; ++u) {
+        token[u] = tokens[i + u];
+        const int safe = token[u] < 0 ? 0 : token[u];
+        values[u] = bf16_bits_to_float(
+            value_cache[(static_cast<int64_t>(safe) * 2 + kv_head) * 256 + dim]);
+      }
+#pragma unroll
+      for (int u = 0; u < unroll; ++u) {
+        if (token[u] >= 0)
+          acc = fmaf(acc, alpha[i + u], values[u] * beta[i + u]);
+      }
     }
   }
   for (; i < count; ++i) {

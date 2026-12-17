@@ -102,12 +102,20 @@ def test_ordered_dense_c1_uses_i64_live_count(stride, count):
 
 
 @pytest.mark.skipif(not hip_available(), reason='HIP unavailable')
-@pytest.mark.parametrize('rows,stride', [(2, 33), (3, 2051), (7, 640), (8, 4096), (9, 513), (11, 2)])
+@pytest.mark.parametrize('rows,stride', [
+    (3, 15), (3, 16), (3, 17), (4, 31), (4, 32), (2, 33), (4, 83),
+    (3, 2051), (7, 640), (8, 4096), (9, 513), (11, 2),
+])
 def test_ordered_rows_reuses_scratch_with_distinct_page_tables(rows, stride):
     from tests.test_gpu_qwen4exp_qsa_h256_wave import Fixture
 
     f = Fixture(rows, stride, edge=True, page256=True, query_heads=16)
     try:
+        # Invalid positions in both full packets and the scalar tail must
+        # not change the recurrence or leak into the next row's page table.
+        if stride == 83:
+            f.selected[0, [15, 16, 31, 32, 79, 80]] = -1
+            f.ds = f.upload(f.selected)
         f.run(False)
         workspace = tuple(f.upload(np.full((planes, rows, 16, stride), np.nan, np.float32))
                           for planes in (1, 2))
@@ -116,7 +124,21 @@ def test_ordered_rows_reuses_scratch_with_distinct_page_tables(rows, stride):
             rows=rows, selected_stride=stride, block_size=256, query_heads=16,
             kv_heads=2, head_dim=256, library=f.library, runtime=f.runtime, workspace=workspace)
         f.runtime.device_synchronize()
-        np.testing.assert_array_equal(f.download(True).view('u4'), f.download(False).view('u4'))
+        got = f.download(True)
+        np.testing.assert_array_equal(got.view('u4'), f.download(False).view('u4'))
+        if rows <= 8:
+            from tests.test_gpu_qwen4exp_qsa_h256_wave import bf16_to_float32
+
+            selected = f.selected[0, :f.counts[0]]
+            selected = selected[(selected >= 0) & (selected < 4352)]
+            physical = f.tables[0, selected // 256] * 256 + selected % 256
+            keys = bf16_to_float32(f.key[physical]).astype(np.float64)
+            values = bf16_to_float32(f.value[physical]).astype(np.float64)
+            for head, query in enumerate(f.query[0]):
+                scores = keys[:, head // 8] @ query.astype(np.float64) / 16
+                weights = np.exp(scores - scores.max())
+                expected = weights @ values[:, head // 8] / weights.sum()
+                np.testing.assert_allclose(got[0, head], expected, rtol=2e-4, atol=2e-5)
     finally:
         f.close()
 
