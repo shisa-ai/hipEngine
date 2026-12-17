@@ -1468,6 +1468,29 @@ def shared_gate_combine_out_bf16(
     )
 
 
+def weighted_lanes_gated_bf16(
+    values_ptr: int, weights_ptr: int, sorted_lanes_ptr: int,
+    shared_ptr: int, gate_logits_ptr: int, out_ptr: int,
+    tokens: int, features: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Combine eight routed lanes per token with the gated FP32 shared output.
+
+    sorted_lanes must be a permutation of the original token-major lane indices.
+    """
+    _check_matrix_shape(tokens, features, 128)
+    if tokens > 4 or features > (2**31 - 1) // (tokens * 8):
+        raise ValueError('gated lane sum needs at most four tokens and int32 offsets')
+    library = library or build_paro_combine(load=True)
+    fn = library.hipengine_weighted_lanes_gated_bf16
+    fn.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int64] * 2 + [ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    err = fn(values_ptr, weights_ptr, sorted_lanes_ptr, shared_ptr, gate_logits_ptr,
+             out_ptr, tokens, features, stream)
+    if err != HIP_SUCCESS:
+        (runtime or get_hip_runtime()).check(err)
+
+
 def shared_gate_combine_f32_shared_out_bf16(
     expert_ptr: int,
     shared_ptr: int,
@@ -1685,6 +1708,11 @@ def shared_gate_combine_residual_out_fp16(
 
 
 def register_paro_combine_kernels(*, replace: bool = True) -> None:
+    register(
+        KernelKey('hip_gfx1100', 'weighted_lanes_sum+shared_gate_combine', 'bf16', 'top8'),
+        weighted_lanes_gated_bf16,
+        replace=replace,
+    )
     for quant in ("bf16", "w4_paro"):
         register(
             KernelKey("hip_gfx1100", "weighted_lanes_sum", quant, "out"),

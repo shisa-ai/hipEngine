@@ -7096,6 +7096,15 @@ def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
     return resolve(backend=key.backend, layer=key.layer, quant=key.quant, variant=key.variant)
 
 
+def _verify_combine_kernel(backend: str, rows: int, top_k: int):
+    if top_k != 8 or not 1 <= rows <= 4 or _GDN_STATE_ROWS_CAPTURE.get() is None:
+        return None
+    key = KernelKey(backend, 'weighted_lanes_sum+shared_gate_combine', 'bf16', 'top8')
+    if not is_registered(key):
+        return None
+    return resolve(backend=backend, layer=key.layer, quant=key.quant, variant=key.variant)
+
+
 def _verify_map_kernel(backend: str, experts: int, rows: int, compact: int):
     # Top-k selects distinct experts per token, so each expert sees at most
     # `rows` lanes. Both projections support at least 16 rows per tile.
@@ -8009,6 +8018,7 @@ def run_qwen4_exp_moe(
             }
         )
     )
+    verify_combine = _verify_combine_kernel(backend, rows, top_k) if grouped_prefill else None
     verify_map = _verify_map_kernel(backend, experts, rows, compact) if routed_f16 else None
     if verify_map is not None:
         verify_map(
@@ -8847,18 +8857,13 @@ def run_qwen4_exp_moe(
                 hidden,
                 selected_ptr=scratch.group_sorted_experts.ptr,
             )
-        weighted_lanes_sum_out_bf16_f32w(
-            scratch.expert_down.ptr,
-            scratch.group_sorted_weights.ptr,
-            scratch.group_sorted_lanes.ptr,
-            scratch.group_lane_to_row.ptr,
-            scratch.routed.ptr,
-            rows,
-            top_k,
-            hidden,
-            stream=stream,
-            runtime=active_runtime,
-        )
+        if verify_combine is None:
+            weighted_lanes_sum_out_bf16_f32w(
+                scratch.expert_down.ptr, scratch.group_sorted_weights.ptr,
+                scratch.group_sorted_lanes.ptr, scratch.group_lane_to_row.ptr,
+                scratch.routed.ptr, rows, top_k, hidden,
+                stream=stream, runtime=active_runtime,
+            )
     else:
         gate_weight = weights["expert_gate"]
         up_weight = weights["expert_up"]
@@ -9145,18 +9150,19 @@ def run_qwen4_exp_moe(
         output_dtype=GGUF_OUTPUT_F32,
         stream=stream, runtime=active_runtime,
     )
-    # The combine rounds the FP32 shared output to BF16 itself, which is
-    # bit-identical to the separate cast followed by the BF16 combine.
-    shared_gate_combine_f32_shared_out_bf16(
-        scratch.routed.ptr,
-        scratch.shared_down.ptr,
-        scratch.shared_gate_logits.ptr,
-        scratch.output.ptr,
-        rows,
-        hidden,
-        stream=stream,
-        runtime=active_runtime,
-    )
+    # Both paths round the routed sum and shared output to BF16 before adding.
+    if verify_combine is not None:
+        verify_combine(
+            scratch.expert_down.ptr, scratch.group_sorted_weights.ptr,
+            scratch.group_sorted_lanes.ptr, scratch.shared_down.ptr,
+            scratch.shared_gate_logits.ptr, scratch.output.ptr, rows, hidden,
+            stream=stream, runtime=active_runtime,
+        )
+    else:
+        shared_gate_combine_f32_shared_out_bf16(
+            scratch.routed.ptr, scratch.shared_down.ptr, scratch.shared_gate_logits.ptr,
+            scratch.output.ptr, rows, hidden, stream=stream, runtime=active_runtime,
+        )
     return Qwen4ExpMoEDeviceResult(scratch.output, scratch.selected, scratch.routing)
 
 

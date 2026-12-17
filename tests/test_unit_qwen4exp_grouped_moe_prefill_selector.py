@@ -77,6 +77,21 @@ def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
         scope.reset(token)
 
 
+def test_verify_combine_requires_grouped_eight_way_rows_and_registered_backend():
+    select = qwen4_exp_runner._verify_combine_kernel
+    assert select('hip_gfx1100', 3, 8) is None
+    scope = qwen4_exp_runner._GDN_STATE_ROWS_CAPTURE
+    token = scope.set({})
+    try:
+        for rows in (1, 2, 3, 4):
+            assert callable(select('hip_gfx1100', rows, 8))
+        for rows, top_k in ((0, 8), (5, 8), (3, 7), (3, 9)):
+            assert select('hip_gfx1100', rows, top_k) is None
+        assert select('unregistered_backend', 3, 8) is None
+    finally:
+        scope.reset(token)
+
+
 def test_compact_map_requires_one_wave_and_one_tile_per_expert():
     select = qwen4_exp_runner._verify_map_kernel
     args = ('hip_gfx1100', 256)
