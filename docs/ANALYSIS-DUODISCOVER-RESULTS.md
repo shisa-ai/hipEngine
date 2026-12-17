@@ -6,11 +6,32 @@ owns: Inkling 2 Mini Strix Halo paired search results, execution costs and repli
 
 **In the Astra pair, the fidelity-checked search (B) delivered 8.96% lower decode time than
 control (A) at 47 tokens and finished 30.85 active minutes earlier.** Both
-passed independent verification. Keep B's implementation locally. A spent substantially more time running model-quality checks, and each
+passed independent verification. A spent substantially more time running model-quality checks, and each
 method had just one worker. This comparison cannot isolate the effect of
 checking proxy rankings.
 
 [Protocol](campaigns/DUODISCOVER.md) · [Commands, hashes and measurement ranges](../benchmarks/results/2026-12-16-gfx1151-inkling2-duodiscover.json)
+
+## Historical branches
+
+Each branch preserves the worker's original commits from the same isolated
+[base snapshot](https://github.com/shisa-ai/hipEngine/tree/30a296427a9ad89fb6ac6ab574816fd37bd74ce4).
+Follow the branch link to browse the code or the commit link to see the changes
+from that snapshot. Compare against the snapshot, not `main`: the workers
+started with a separate Git history.
+
+| Search | A: control | B: DUODISCOVER |
+|---|---|---|
+| Astra | [Branch](https://github.com/shisa-ai/hipEngine/tree/duodiscover/inkling2-mini/astra/control) · [1739418c](https://github.com/shisa-ai/hipEngine/compare/30a296427...1739418c42138531685c5001cbc865efc1415353) | [Branch](https://github.com/shisa-ai/hipEngine/tree/duodiscover/inkling2-mini/astra/duodiscover) · [141403c3](https://github.com/shisa-ai/hipEngine/compare/30a296427...141403c345a9c6cedf0438c0d9a0e0b6fabf87fc) |
+| DeepSeek 1214 | [Branch](https://github.com/shisa-ai/hipEngine/tree/duodiscover/inkling2-mini/deepseek-1214/control) · [dd6a0aa6](https://github.com/shisa-ai/hipEngine/compare/30a296427...dd6a0aa6c5645ca7324dcac5f72d09f8c45a649f) | [Branch](https://github.com/shisa-ai/hipEngine/tree/duodiscover/inkling2-mini/deepseek-1214/duodiscover) · [462af742](https://github.com/shisa-ai/hipEngine/compare/30a296427...462af742df9f61b741af1b90805976a253802ea8) |
+
+**What landed on `main`:** Astra B, then individually tested changes from
+both DeepSeek branches. The [consolidated implementation](https://github.com/shisa-ai/hipEngine/compare/b05854022...1f86b75905c3d792d3ac98e7a27495ddfcb1140c)
+reproduced Astra's output IDs on all standard and held-out prompts on Strix
+Halo. The [consolidation report](../worklog/entries/20261217T033229.529942Z-lhl-inkling2-consolidation-f1a806.md)
+covers the fresh native and HTTP comparisons. These results are separate
+from the search scores below. W7900 hardware verification of the consolidated
+changes remains outstanding.
 
 ## Independent replay
 
@@ -91,8 +112,7 @@ File counts include controls and repeats, not unique candidates.
 
 Both optimized NVFP4 and Q5_K experts. B also grouped five Q8 projections,
 fused router selection with gathers and changed attention and controller work.
-The alternatives overlap, so local `inkling2-mini-gfx1151` at `b05854022`
-uses B without stacking A. Its runtime, tests and scripts match B byte for byte.
+The alternatives overlap, so `b05854022` adopted B without stacking A. Its runtime, tests and scripts match B byte for byte.
 
 B logged 59 replay rows across 17 sweeps. Their coarse timers totaled 42 s,
 about 2% per row of a median 35 s successful two-depth check, excluding setup. At
@@ -121,7 +141,7 @@ commands in the artifact. Peak memory was not sampled. Raw sessions stay private
 717.3 ms to 732.9 ms for control (+2.18%) and 742.4 ms for B (+3.50%). Both
 exceeded the 2% limit. The median of paired changes was smaller for A
 (+1.87%). We use the ratio of medians for the guard and report both rather
-than switch estimators. Keep Astra `b05854022` and test individual ports.
+than switch estimators. Neither branch replaced Astra `b05854022` wholesale.
 
 Same gfx1151, GGUF, production commands and six orders as above. Fresh
 isolated persistent Jouzu sessions used `office-pool/local/deepseek-v4.1-flash`
