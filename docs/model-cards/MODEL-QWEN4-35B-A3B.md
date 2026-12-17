@@ -5,9 +5,9 @@ owns: Qwen4-35B-A3B model support: the GGUF contract, what runs on gfx1151, comp
 # Qwen4-35B-A3B on hipEngine
 
 Qwen4-35B-A3B text generation runs through `hipengine.LLM` and `hipengine serve`
-on the `hip_gfx1151` backend. The production profile is the default and
-prefills about 3.5x faster than the strict reference; `fast` resolves to the
-same selections.
+on `hip_gfx1151` and `hip_gfx1100`. The default `production` profile uses the
+same prefill routes as `fast` on both backends. On `hip_gfx1100`, production
+also keeps its dedicated Q5_K verifier and MTP scheduling choices.
 
 Qwen4 shares the `qwen4exp` GGUF architecture with Qwen3.8-Flash-Next at a
 second declared geometry (40 layers, hidden size 2048, 256 experts with 8
@@ -51,12 +51,16 @@ exact sparse attention on eligible 256-token pages in prefill, and ordered
 sparse attention in request-owned single-sequence decode. The shared serving
 batch has its own decode attention path.
 
-The production plan is Qwen3.8-Flash-Next's UD lane on top of the strict plan:
-routed F16 expert prefill, WMMA sparse attention prefill, the F16 router, the
-dense-wide projection, and the row-split recurrence. The dense projection stays
-F32: the F16 WMMA route is inside the operator gate, but its mixed
-Japanese/English gold-text delta was +0.028 against the 0.02 category limit;
-the strict projection measures +0.013. Measured 2026-12-11 on the 8060S
+Production uses routed F16 experts, the F16 router, wide Q8 projections and
+row-split recurrence. The 16-head dense and sparse attention kernels use WMMA
+when the current chunk has at least 512 rows and the mask fits. Short chunks
+keep the reference path. The BF16 per-layer embedding and indexer projections
+use F16 WMMA for 512–4,096 rows at input width 2,048 and output widths 128,
+512, 2,048 or 8,192. The general dense projection stays F32: changing it to
+F16 missed the mixed Japanese/English quality limit.
+
+The following measurements predate the wide attention and projection
+promotion. Measured 2026-12-11 on the 8060S
 (canonical AR fixture, compact capture, three measured runs per case and one
 warmup; production columns from the same-session A/B):
 
@@ -67,7 +71,7 @@ warmup; production columns from the same-session A/B):
 | code, 4,096 | 480 | 1,772 | 44.1 | 46.3 |
 | mixed_ja_en, 4,096 | 488 | 1,775 | 44.1 | 46.3 |
 
-The production plan passes the model-quality gate
+That earlier production plan passed the model-quality gate
 (`scripts/quality_gate.py`,
 `benchmarks/results/2026-12-11-gfx1151-qwen4-35b-quality-gate-dense-f16.json`):
 mean ΔNLL +0.0009 nats/token, retrieval 16/16, two repeats bit-identical, and
@@ -108,5 +112,6 @@ The [Radeon 8060S throughput comparison](../../benchmarks/README.md#qwen4-35b-a3
   Q4 sidecar matching the target's expert quant and the model-quality gate are
   the next steps. Plain decoding is unaffected.
 - Vision: the mmproj was not exercised.
-- `hip_gfx1100`: not exercised.
+- The wide projection promotion on `hip_gfx1100` has registry coverage here;
+  the 8060S measurements do not establish W7900 performance.
 - Concurrency: the C2/C4/C8/C16 wave has not been measured.

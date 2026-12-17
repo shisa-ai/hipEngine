@@ -80,6 +80,7 @@ def _assert_qwen4_layout_inherits_the_ud_production_plan():
     fast = engine(execution_profile="fast")
     assert fast.resolved_execution_profile == "fast"
     assert fast.execution_profile_fell_back_to_strict is False
+    assert selected(default) == selected(fast)
     assert set(selected(fast)) == set(selected(strict))
     for dtype in ("bf16", "f32"):
         key = ("dense_gemv", f"prefill_rows_ge64_n_ge16_k_multiple32_dense_projection_{dtype}")
@@ -93,7 +94,11 @@ def _assert_qwen4_layout_inherits_the_ud_production_plan():
         "wmma_f16_masked_prefill_f32")
     flash_next = engine(quant="gguf_ud_q4_k_xl", execution_profile="production")
     for key in changed:
-        assert selected(production)[key] == selected(flash_next)[key], key
+        if key[1] in {"prefill_rows_512_4096_k2048_n2048_or_8192_dense_bf16",
+                      "prefill_rows_512_4096_k2048_n128_or_512_dense_bf16"}:
+            assert selected(production)[key] == "f16_wmma_f32_hidden_f32_out"
+        else:
+            assert selected(production)[key] == selected(flash_next)[key], key
 
     # batch_invariant has no plan: it is refused, not run as strict.
     with pytest.raises(Exception, match="no batch_invariant execution-profile plan"):

@@ -2229,20 +2229,11 @@ def _plan_selections(
                 'moe_linear', 'verify_rows_2_4_q5k_gate_up',
                 _Q5K_IU8 if fast else Q5K_VERIFY_GATE_VARIANT, _Q5K_IU8, 'gguf_q5_k',
             ),)
-        if fast:
-            return tuple(
-                replace(row, selected_variant="f16_wmma_f32_hidden_f32_out")
-                if row.scope in _BF16_PROJECTION_SCOPES else row for row in rows
-            )
-        if discrete:
-            # The 16-head kernel checks the current chunk, not total context.
-            return rows
-        # All-length 16-head WMMA failed mixed-language gold NLL. Keep the
-        # scalar production route until the wide-chunk policy passes the
-        # quality_gate.py and task checks on the production composition.
+        # Both profiles use wide attention and the shape-guarded PLE and
+        # indexer projections. Keep the generic dense projection unchanged.
         return tuple(
-            replace(row, selected_variant=row.strict_fallback_variant)
-            if row.selected_variant == _QSA_WMMA_VARIANT else row for row in rows
+            replace(row, selected_variant="f16_wmma_f32_hidden_f32_out")
+            if row.scope in _BF16_PROJECTION_SCOPES else row for row in rows
         )
     if quant in F16_ROUTE_QUANTS:
         return _f16_route_selections(gdn_prefill_variant=gdn_prefill_variant)
