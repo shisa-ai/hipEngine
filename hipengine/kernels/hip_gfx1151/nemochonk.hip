@@ -245,12 +245,12 @@ __global__ void nemochonk_wide_write_bf16_kernel(const uint16_t* streams, const 
   for (int d = tid; d < hidden; d += blockDim.x) {
     float combined = bf16_to_f32(update[urow + d]);
     if (has_extra) combined += bf16_to_f32(extra_update[urow + d]);
-    combined = bf16_round(combined);
     for (int s = 0; s < stream_count; ++s) {
-      const float write = bf16_round(2.0f * sigmoidf_n(write_logit[s]));
-      const float retention = bf16_round(1.0f - max_forget * sigmoidf_n(-retention_logit[s]));
+      const float write = 2.0f * sigmoidf_n(write_logit[s]);
+      const float retention = 1.0f - max_forget * sigmoidf_n(-retention_logit[s]);
       const float residual = bf16_to_f32(streams[srow + static_cast<int64_t>(s) * hidden + d]);
-      out[srow + static_cast<int64_t>(s) * hidden + d] = f32_to_bf16(residual * retention + combined * write);
+      out[srow + static_cast<int64_t>(s) * hidden + d] =
+          f32_to_bf16(fmaf(combined, write, residual * retention));
     }
   }
 }
@@ -321,8 +321,7 @@ __global__ void nemochonk_gdp_conv_bf16_kernel(const uint16_t* mixed, const uint
     window[kernel_size - 1] = bf16_to_f32(mixed[static_cast<int64_t>(t) * mixed_stride + d]);
     float raw = 0.0f;
     for (int k = 0; k < kernel_size; ++k) raw += window[k] * wgt[k];
-    const float v = bf16_round(raw);
-    const float silu = v * sigmoidf_n(v);
+    const float silu = raw * sigmoidf_n(raw);
     out[static_cast<int64_t>(t) * conv_dim + d] = f32_to_bf16(silu);
     for (int j = 0; j < kernel_size - 1; ++j) window[j] = window[j + 1];
     if (history_snapshots != nullptr && t < snapshot_tokens) {

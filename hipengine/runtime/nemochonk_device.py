@@ -1,9 +1,10 @@
 """Device-resident NemoChonk / Mistral Large 5 text runtime.
 
 All trunk weights and routed-expert MXFP4 banks stay on the device. Activations
-are BF16 at the same boundaries as the NumPy reference, and projections use the
-existing dense BF16 GEMV/WMMA kernels. Routed experts run one token at a time
-through the MXFP4 GEMV glue.
+are BF16 at the same boundaries as the NumPy reference. Projections use dense
+BF16 GEMV/WMMA kernels; exact verification batches use the row-tile GEMV
+reduction order so speculative decoding matches single-token decode bitwise.
+Routed experts run through the MXFP4 GEMV/multirow glue kernels.
 """
 
 from __future__ import annotations
@@ -21,7 +22,9 @@ import numpy as np
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_gemv_bf16_f32_out,
+    dense_gemv_bf16_f32_out_rowtile2,
     dense_gemv_out_bf16,
+    dense_gemv_rowtile_out_bf16,
     dense_prefill_wmma_out_bf16,
     dense_prefill_wmma_out_bf16_m64,
 )
@@ -573,6 +576,7 @@ class NemochonkDeviceRunner:
         self.max_tokens = min(self.MAX_PREFILL_TOKENS, self.context_length)
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
+        self._exact_arithmetic = False
         self._allocate_workspace()
         self._allocate_state()
 
@@ -795,6 +799,33 @@ class NemochonkDeviceRunner:
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
             )
             return
+        if self._exact_arithmetic:
+            # Verification batches must reproduce the single-token decode
+            # kernels' reduction order so greedy speculative decoding agrees
+            # token-for-token with autoregressive decoding.
+            for offset in range(0, rows, 4):
+                part = min(4, rows - offset)
+                if part == 1:
+                    dense_gemv_out_bf16(
+                        x + offset * in_features * 2,
+                        weight,
+                        out + offset * out_features * 2,
+                        1,
+                        in_features,
+                        out_features,
+                        runtime=self.runtime,
+                    )
+                else:
+                    dense_gemv_rowtile_out_bf16(
+                        x + offset * in_features * 2,
+                        weight,
+                        out + offset * out_features * 2,
+                        part,
+                        in_features,
+                        out_features,
+                        runtime=self.runtime,
+                    )
+            return
         if in_features % 32 == 0 and out_features % 128 == 0:
             dense_prefill_wmma_out_bf16(
                 x, weight, out, rows, in_features, out_features, runtime=self.runtime
@@ -813,6 +844,30 @@ class NemochonkDeviceRunner:
             dense_gemv_bf16_f32_out(
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
             )
+            return
+        if self._exact_arithmetic:
+            for offset in range(0, rows, 2):
+                part = min(2, rows - offset)
+                if part == 1:
+                    dense_gemv_bf16_f32_out(
+                        x + offset * in_features * 2,
+                        weight,
+                        out + offset * out_features * 4,
+                        1,
+                        in_features,
+                        out_features,
+                        runtime=self.runtime,
+                    )
+                else:
+                    dense_gemv_bf16_f32_out_rowtile2(
+                        x + offset * in_features * 2,
+                        weight,
+                        out + offset * out_features * 4,
+                        part,
+                        in_features,
+                        out_features,
+                        runtime=self.runtime,
+                    )
             return
         chunk = 8
         for offset in range(0, rows, chunk):
@@ -958,6 +1013,34 @@ class NemochonkDeviceRunner:
 
     # -- forward -----------------------------------------------------------
     def forward(
+        self,
+        token_ids: Sequence[int],
+        *,
+        start_pos: int | None = None,
+        update_position: bool = True,
+        all_logits: bool = False,
+        return_hidden: bool = False,
+        compute_logits: bool = True,
+        save_snapshots: bool = False,
+        exact_arithmetic: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray] | None:
+        spec = self.spec
+        previous_exact = self._exact_arithmetic
+        self._exact_arithmetic = bool(exact_arithmetic)
+        try:
+            return self._forward_impl(
+                token_ids,
+                start_pos=start_pos,
+                update_position=update_position,
+                all_logits=all_logits,
+                return_hidden=return_hidden,
+                compute_logits=compute_logits,
+                save_snapshots=save_snapshots,
+            )
+        finally:
+            self._exact_arithmetic = previous_exact
+
+    def _forward_impl(
         self,
         token_ids: Sequence[int],
         *,
@@ -1413,7 +1496,7 @@ class NemochonkDeviceRunner:
             chunk = 8
             for offset in range(0, tokens, chunk):
                 rows = min(chunk, tokens - offset)
-                self.glue.gemv_bf16_f32_multirow(
+                self._gemm_f32(
                     self.ws["final_hidden"] + offset * hidden * 2,
                     lm_head,
                     self.ws["logits"],
@@ -1541,6 +1624,13 @@ class NemochonkMTPDeviceRunner:
         self._alloc_bf16("final_hidden", t * hidden)
         self._alloc_bf16("expert_hidden", expert_hidden)
         self._alloc_f32("expert_accum", latent)
+        max_pairs = t * spec.num_experts_per_tok
+        self._alloc_bf16("pair_inputs", max_pairs * latent)
+        self._alloc_f32("pair_accum", max_pairs * latent)
+        self._alloc_bf16("pair_hidden", 8 * expert_hidden)
+        self._alloc_f32("pair_weights", max_pairs)
+        self._alloc_i32("pair_tokens", max_pairs)
+        self._alloc_i32("slot_pair", max_pairs)
         self._alloc_bf16("idx_q_input", t * hidden)
         self._alloc_bf16("idx_q", t * idx_width)
         self._alloc_bf16("idx_wk_weights", t * idx_wk)
@@ -1560,6 +1650,9 @@ class NemochonkMTPDeviceRunner:
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
         self._router_host = np.zeros((t, spec.num_experts), dtype=np.float32)
+        self._pair_tokens_host = np.zeros((max_pairs,), dtype=np.int32)
+        self._slot_pair_host = np.zeros((max_pairs,), dtype=np.int32)
+        self._pair_weights_host = np.zeros((max_pairs,), dtype=np.float32)
         self._scores_host = np.zeros(
             (max_score_rows, self.context_length), dtype=np.float32
         )
@@ -1917,13 +2010,13 @@ class NemochonkMTPDeviceRunner:
             bank_s1 = w.ptr("mtp.expert_w1_scale")
             bank_w2 = w.ptr("mtp.expert_w2")
             bank_s2 = w.ptr("mtp.expert_w2_scale")
-            accum_ptr = self.ws["expert_accum"]
-            for t in range(tokens):
+            if tokens == 1:
+                accum_ptr = self.ws["expert_accum"]
                 self.runtime.memset(accum_ptr, 0, latent * 4)
-                x_ptr = self.ws["routed_in"] + t * latent * 2
+                x_ptr = self.ws["routed_in"]
                 for slot in range(top_k):
-                    expert = int(order[t, slot])
-                    weight = float(selected_scores[t, slot])
+                    expert = int(order[0, slot])
+                    weight = float(selected_scores[0, slot])
                     self.glue.mxfp4_gemv_relu2(
                         x_ptr,
                         bank_w1 + expert * w1_bytes,
@@ -1944,7 +2037,69 @@ class NemochonkMTPDeviceRunner:
                     )
                 self.glue.f32_to_bf16(
                     accum_ptr,
-                    self.ws["routed_latent"] + t * latent * 2,
+                    self.ws["routed_latent"],
+                    latent,
+                )
+            else:
+                pairs = tokens * top_k
+                flat_experts = order.reshape(-1)
+                flat_scores = selected_scores.reshape(-1)
+                pair_order = np.argsort(flat_experts, kind="stable")
+                sorted_experts = flat_experts[pair_order]
+                pair_tokens = (pair_order // top_k).astype(np.int32)
+                pair_weights = flat_scores[pair_order].astype(np.float32)
+                slot_pair = np.empty((pairs,), dtype=np.int32)
+                slot_pair[pair_order] = np.arange(pairs, dtype=np.int32)
+                self._pair_tokens_host[:pairs] = pair_tokens
+                self._slot_pair_host[:pairs] = slot_pair
+                self._pair_weights_host[:pairs] = pair_weights
+                self._memcpy_h2d(self.ws["pair_tokens"], self._pair_tokens_host[:pairs])
+                self._memcpy_h2d(self.ws["slot_pair"], self._slot_pair_host[:pairs])
+                self._memcpy_h2d(self.ws["pair_weights"], self._pair_weights_host[:pairs])
+                self.glue.gather_rows_bf16(
+                    self.ws["routed_in"],
+                    self.ws["pair_tokens"],
+                    self.ws["pair_inputs"],
+                    pairs,
+                    latent,
+                )
+                start = 0
+                while start < pairs:
+                    expert = int(sorted_experts[start])
+                    end = start + 1
+                    while end < pairs and int(sorted_experts[end]) == expert:
+                        end += 1
+                    chunk_start = start
+                    while chunk_start < end:
+                        rows = min(8, end - chunk_start)
+                        self.glue.mxfp4_gemm_relu2_multirow(
+                            self.ws["pair_inputs"] + chunk_start * latent * 2,
+                            bank_w1 + expert * w1_bytes,
+                            bank_s1 + expert * w1_scale_bytes,
+                            self.ws["pair_hidden"],
+                            rows,
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                        self.glue.mxfp4_gemm_accum_multirow(
+                            self.ws["pair_hidden"],
+                            bank_w2 + expert * w2_bytes,
+                            bank_s2 + expert * w2_scale_bytes,
+                            self.ws["pair_accum"] + chunk_start * latent * 4,
+                            self.ws["pair_weights"] + chunk_start * 4,
+                            rows,
+                            expert_hidden,
+                            latent,
+                        )
+                        chunk_start += rows
+                    start = end
+                self.glue.pair_reduce_f32_to_bf16(
+                    self.ws["pair_accum"],
+                    self.ws["slot_pair"],
+                    self.ws["routed_latent"],
+                    tokens,
+                    top_k,
                     latent,
                 )
             self.glue.rms_norm(

@@ -490,6 +490,7 @@ class NemochonkGenerator:
                     all_logits=True,
                     return_hidden=True,
                     save_snapshots=True,
+                    exact_arithmetic=True,
                 )
                 batch_logits = np.asarray(batch_logits, dtype=np.float32)
                 batch_hidden = np.asarray(batch_hidden, dtype=np.float32)

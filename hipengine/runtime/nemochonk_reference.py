@@ -142,12 +142,11 @@ class NemochonkReference:
         residual = streams.reshape(rows, spec.num_residual_streams, spec.hidden_size)
         write_logit = np.asarray(self.weights[f"{prefix}.write_logit"], dtype=np.float32)
         retention_logit = np.asarray(self.weights[f"{prefix}.retention_logit"], dtype=np.float32)
-        write = round_bf16(2.0 * _sigmoid(write_logit))
-        retention = round_bf16(1.0 - spec.wide_residual_max_forget * _sigmoid(-retention_logit))
+        write = 2.0 * _sigmoid(write_logit)
+        retention = 1.0 - spec.wide_residual_max_forget * _sigmoid(-retention_logit)
         combined = np.asarray(update, dtype=np.float32)
         if extra_update is not None:
             combined = combined + np.asarray(extra_update, dtype=np.float32)
-        combined = round_bf16(combined)
         out = (
             residual * retention[None, :, None]
             + combined[:, None, :] * write[None, :, None]
@@ -197,7 +196,7 @@ class NemochonkReference:
         for t in range(tokens):
             window = np.concatenate((history, mixed[t : t + 1]), axis=0)
             raw = np.sum(window * conv_weight.T, axis=0)
-            convolved[t] = round_bf16(_silu(round_bf16(raw)))
+            convolved[t] = round_bf16(_silu(raw))
             history = window[1:]
             q_t = convolved[t, :q_dim].reshape(heads, qk_dim).astype(np.float32)
             k_t = convolved[t, q_dim : q_dim + k_dim].reshape(heads, householder, qk_dim).astype(np.float32)
@@ -355,12 +354,12 @@ class NemochonkReference:
         activated = _clamped_relu2(hidden, self.spec.activation_clamp_scale)
         return _linear(activated, w[f"{prefix}.w2.weight"])
 
-    def _latent_moe(
+    def _latent_moe_parts(
         self,
         ffn_input: np.ndarray,
         shortcut_normed: np.ndarray,
         block: int | str,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray]:
         spec = self.spec
         prefix = f"{block}.mlp" if isinstance(block, str) else f"model.layers.{block}.mlp"
         w = self.weights
@@ -409,6 +408,17 @@ class NemochonkReference:
             routed_output, w[f"{prefix}.routed_expert_up_proj.weight"]
         )
         shared = self._dense_ffn(ffn_input, f"{prefix}.shared_experts")
+        return routed_output, shared
+
+    def _latent_moe(
+        self,
+        ffn_input: np.ndarray,
+        shortcut_normed: np.ndarray,
+        block: int | str,
+    ) -> np.ndarray:
+        routed_output, shared = self._latent_moe_parts(
+            ffn_input, shortcut_normed, block
+        )
         return round_bf16(routed_output + shared)
 
     # -- forward -----------------------------------------------------------
@@ -466,10 +476,20 @@ class NemochonkReference:
                 )
                 if block.ffn == "dense":
                     update2 = self._dense_ffn(ffn_input, f"{prefix}.mlp")
+                    streams = self._wide_write(
+                        streams, update2, f"{prefix}.ffn_wide_residual"
+                    )
                 else:
                     assert shortcut_normed is not None
-                    update2 = self._latent_moe(ffn_input, shortcut_normed, b)
-                streams = self._wide_write(streams, update2, f"{prefix}.ffn_wide_residual")
+                    routed_update, shared_update = self._latent_moe_parts(
+                        ffn_input, shortcut_normed, b
+                    )
+                    streams = self._wide_write(
+                        streams,
+                        routed_update,
+                        f"{prefix}.ffn_wide_residual",
+                        extra_update=shared_update,
+                    )
         final_hidden = self._wide_read(
             streams, "model.wide_residual_readout", w["model.norm.weight"]
         )

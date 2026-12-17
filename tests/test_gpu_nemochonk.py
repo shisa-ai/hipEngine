@@ -273,3 +273,65 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         assert stopped.generated_token_ids == first.generated_token_ids
     finally:
         generator.close()
+
+
+def test_device_exact_verification_matches_sequential_decode(tmp_path: Path):
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", index_topk=8)
+    try:
+        prompt = [1, 2, 3]
+        runner.reset()
+        logits = runner.forward(prompt)[0]
+        tokens: list[int] = []
+        expected = []
+        for _ in range(4):
+            token = int(np.argmax(logits))
+            tokens.append(token)
+            logits = runner.forward([token])[0]
+            expected.append(logits)
+        runner.reset()
+        runner.forward(prompt, compute_logits=False)
+        batch = runner.forward(
+            tokens,
+            start_pos=len(prompt),
+            update_position=False,
+            all_logits=True,
+            exact_arithmetic=True,
+        )
+        for row in range(len(tokens)):
+            assert np.array_equal(batch[row], expected[row])
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_gdp_snapshot_restore_matches_prefix(tmp_path: Path):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", with_mtp=True)
+    try:
+        ref = NemochonkReference(spec, host)
+        prompt = [1, 2, 3, 4]
+        batch = [10, 11, 12]
+        nxt = [20, 21]
+        for accepted in (1, 2):
+            runner.reset()
+            ref.reset()
+            runner.forward(prompt, compute_logits=False)
+            ref.forward(prompt)
+            runner.forward(
+                batch,
+                start_pos=4,
+                update_position=False,
+                all_logits=True,
+                return_hidden=True,
+                save_snapshots=True,
+            )
+            runner.restore_gdp_snapshot(accepted)
+            runner.position = 4 + accepted
+            ref.forward(batch[:accepted])
+            device = runner.forward(nxt, all_logits=True)
+            reference = ref.forward(nxt)
+            np.testing.assert_allclose(device, reference, atol=2e-5, rtol=2e-5)
+    finally:
+        runner.close()
+        weights.free()

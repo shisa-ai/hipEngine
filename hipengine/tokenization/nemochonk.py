@@ -287,19 +287,19 @@ class TekkenTokenizer:
         *,
         system: str | None = None,
         enable_thinking: bool = True,
-        reasoning_effort: str | None = "high",
+        reasoning_effort: str | None = None,
     ) -> tuple[int, ...]:
         """Render one-turn v15 chat text to token ids.
 
         Format: ``<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][MODEL_SETTINGS]{...}
         [/MODEL_SETTINGS][INST]user[/INST]``.  Reasoning effort is always sent
-        in the model settings block (the checkpoint's schema defaults to
-        ``high``); ``enable_thinking=False`` selects ``low`` when no explicit
-        effort was requested.
+        in the model settings block; the default is ``high`` when thinking is
+        enabled and ``low`` when ``enable_thinking=False``.  An explicit
+        ``reasoning_effort`` overrides that default.
         """
 
-        if reasoning_effort is None and not enable_thinking:
-            reasoning_effort = "low"
+        if reasoning_effort is None:
+            reasoning_effort = "high" if enable_thinking else "low"
         tokens: list[int] = [self.bos_id]
         if system is not None:
             tokens.append(self.special_token_ids["[SYSTEM_PROMPT]"])
@@ -316,10 +316,12 @@ class TekkenTokenizer:
         messages: Sequence[dict[str, Any]],
         *,
         enable_thinking: bool = True,
-        reasoning_effort: str | None = "high",
+        reasoning_effort: str | None = None,
     ) -> tuple[int, ...]:
         """Render a multi-turn chat message list in the v15 format."""
 
+        if reasoning_effort is None:
+            reasoning_effort = "high" if enable_thinking else "low"
         tokens: list[int] = [self.bos_id]
         settings_emitted = False
         for message in messages:
@@ -337,8 +339,7 @@ class TekkenTokenizer:
                 tokens.append(self.special_token_ids["[/SYSTEM_PROMPT]"])
             elif role == "user":
                 if not settings_emitted:
-                    effort = "low" if (not enable_thinking and reasoning_effort is None) else reasoning_effort
-                    tokens.extend(self._encode_settings(effort))
+                    tokens.extend(self._encode_settings(reasoning_effort))
                     settings_emitted = True
                 tokens.append(self.special_token_ids["[INST]"])
                 tokens.extend(self.encode(content))

@@ -161,7 +161,10 @@ def test_tekken_tokenizer_roundtrip_and_chat(tmp_path: Path):
     assert chat[0] == tokenizer.bos_id
     assert tokenizer.special_token_ids["[SYSTEM_PROMPT]"] in chat
     assert tokenizer.special_token_ids["[INST]"] in chat
-    assert tokenizer.decode(chat, skip_special=True) == 'sys{"reasoning_effort": "high"}hi'
+    assert tokenizer.decode(chat, skip_special=True) == 'sys{"reasoning_effort": "low"}hi'
+    assert '{"reasoning_effort": "high"}' in tokenizer.decode(
+        tokenizer.encode_chat("hi", reasoning_effort="high"), skip_special=True
+    )
     messages = [
         {"role": "system", "content": "s"},
         {"role": "user", "content": "u"},
