@@ -1362,9 +1362,10 @@ extern "C" int hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_compact32_shar
 }
 
 // R12 ladder step 1.  NUM_WAVES is a schedule knob only; the BF16 owner below
-// is the measured one (NUM_WAVES = 2, 88 VGPR, 1 KiB LDS, 64-thread block) and
-// the FP16 sibling carries the same value so the two exports differ only in the
-// activation staging type.
+// uses four waves (64 output columns per block, 128-thread block) after the
+// K64 activation staging screen: 256 experts x 32 rows measured 3.60 -> 3.30 ms
+// versus two waves. The FP16 sibling carries the same value so the two exports
+// differ only in the activation staging type.
 extern "C" int hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_bf16_bf16_out(
     const uint16_t* x,
     const int64_t* expert_start_compact,
@@ -1380,7 +1381,7 @@ extern "C" int hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_b
     int64_t num_experts,
     int64_t wmma_total_rows,
     hipStream_t stream) {
-  return launch_selected_dual_t16_pair32_nwave<uint16_t, false, 2>(
+  return launch_selected_dual_t16_pair32_nwave<uint16_t, false, 4>(
       x,
       expert_start_compact,
       expert_start_wmma,
@@ -1412,7 +1413,7 @@ extern "C" int hipengine_gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_f
     int64_t num_experts,
     int64_t wmma_total_rows,
     hipStream_t stream) {
-  return launch_selected_dual_t16_pair32_nwave<half_t, false, 2>(
+  return launch_selected_dual_t16_pair32_nwave<half_t, false, 4>(
       x,
       expert_start_compact,
       expert_start_wmma,
