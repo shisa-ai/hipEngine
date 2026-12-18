@@ -110,6 +110,19 @@ libraries, 2026-12-18) against the pinned snapshot above:
   long-retrieval suite (91 gold tokens, prompts 6,553-14,150 tokens) scored
   16/16 correct answers on both arms with ΔNLL -0.00003; combined ΔNLL over
   3,267 tokens was +0.00163 and top-1 agreement was 98.56% (diagnostic).
+- Committed 18-prompt task battery (10 `mtpbench-code-general-ja` prompts plus
+  8 `gdn-prefill-category-heldouts` prompts), exact rendered chat token ids,
+  greedy generation: code items with natural EOS and a 1024/1536-token cap
+  scored 5/6 on both BF16 strict and W8 production (compile plus pytest or
+  script assertions; `heldout_code_interval_schedule` did not complete on
+  either arm), and non-code items at 128 tokens passed language/script
+  presence checks 11/12 on both arms (`heldout_general_ja_speculative` stayed
+  in English reasoning). Combined task-battery result was 16/18 on both arms,
+  with no W8 regression against strict.
+- Same-host external comparator baseline is unavailable: no llama.cpp, Gufo or
+  vLLM binary is installed, and the local `~/llama.cpp` and `~/gufo-src` trees
+  contain no NemoChonk / Mistral Large 5 support. The throughput table above
+  is therefore the hipEngine bring-up baseline, not a cross-engine result.
 - BF16 strict real-checkpoint greedy generation: prompt `"The capital of
   France is"`, 24 tokens, `temperature=0.0`, `top_p=1.0`, `ignore_eos=True`
   produced `" Paris. The capital of Germany is Berlin. The capital of Italy is
@@ -227,11 +240,12 @@ elementwise/normalization glue.
   its sampler. Automatic MTP is off because there are no retained
   serving-evidence rows. MTP is a single-layer sequential drafter; sampled MTP
   has only short real-checkpoint and tiny-fixture coverage.
-- **Quality and comparison gates.** Gold-text NLL and long-retrieval checks
-  pass for the W8 trunk route; the broader task battery (code execution,
-  structured output, tool schemas) and same-host llama.cpp/vLLM/Gufo
-  comparison remain open. The measured numbers above are a bring-up baseline,
-  not a published cross-engine result.
+- **Quality and comparison gates.** Gold-text NLL, long-retrieval and the
+  committed 18-prompt task battery pass with no W8 regression against strict
+  (16/18 both; code 5/6 both). Structured-output/tool-schema task coverage and
+  a same-host llama.cpp/vLLM/Gufo comparator remain open; no installed engine
+  supports the snapshot on this host. The measured numbers above are a
+  bring-up baseline, not a published cross-engine result.
 - **HTTP serve qualification.** `LLM.generate()` and the MTP route were
   exercised directly; the OpenAI HTTP server path has not been qualified for
   this model.
