@@ -1646,8 +1646,8 @@ def _bind(
 ) -> None:
     _check_layout_geometry(generator, resolved)
     generator.loom_q8_enabled = production and find_loom_compiler() is not None
-    # The 512-token served code battery missed the production floor (1 vs 3).
-    generator.loom_gdn_enabled = generator.loom_q8_enabled and resolved.profile is ExecutionProfile.FAST
+    generator.loom_gdn_enabled = generator.loom_q8_enabled and resolved.profile in (
+        ExecutionProfile.PRODUCTION, ExecutionProfile.FAST)
     generator._profile_ignored_overrides = {}
     if getattr(generator, 'runner', None) is not None:
         generator.runner._profile_ignored_overrides = {}

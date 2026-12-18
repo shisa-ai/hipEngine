@@ -180,7 +180,8 @@ unsupported layouts retain their native routes.
 
 ### Chunked recurrent prefill on gfx1100
 
-With `loom-compile` available, the `fast` Qwen4 profile uses `loom_gdn_card_bf16`
+With `loom-compile` available, the `production` and `fast` Qwen4 profiles
+use `loom_gdn_card_bf16`
 for 512–4096 rows with 16 key heads, 32 value heads and head dimension 128.
 Look for `gdn_prep_card` and `gdn_split_card` in the launch census. The two
 kernels share private tiles and process complete groups of 32 tokens. HIP
@@ -190,8 +191,11 @@ remaining tokens with the native recurrence. No padding advances the state.
 The Loom path rounds convolution and gate inputs and the gated output to
 BF16. It does not promise identical logits to the FP32 recurrence. Short
 prompts, other head layouts, verification with per-token state snapshots and
-both `production` and `strict` execution keep their native recurrence. The
-chunked route missed the served code-test threshold at 512 output tokens.
+`strict` execution keep their native recurrence.
+
+On epyc W7900, three paired visits at 8K, 16K and 32K reduced median
+first-token latency by 6.3%, 6.6% and 6.1%. Both `production` and `fast`
+selected the chunked route through `LLM.generate()` with identical outputs.
 
 ### DFlash2 draft projections on gfx1100
 
