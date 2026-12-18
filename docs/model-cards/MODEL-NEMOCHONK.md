@@ -235,10 +235,18 @@ libraries, 2026-12-18) against the pinned snapshot above:
   (AR: 27.0 / 41.3 / 63.1 / 80.8 tok/s). With eight distinct 64-token prompts
   and 32 decode tokens, adaptive MTP acceptance was 179/213 drafts (84.0%) and
   aggregate MTP decode was 59.8 tok/s against 74.3 tok/s AR, so MTP remains an
-  explicit request path rather than an automatic default. Radix prefix reuse
-  works for speculative rows as well: AR-only entries are skipped when no
-  hidden prefix exists, and a speculative entry replaces/extends the prefix
-  with hidden rows for later MTP requests.
+  explicit request path rather than an automatic default. The retained
+  serving-evidence artifact
+  `benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json`
+  (produced by `scripts/nemochonk_mtp_serving_evidence.py`) measures widths
+  1-8 for both all-accepted and distinct-prompt cases: adaptive MTP was
+  1.20-1.99x AR on all-accepted prompts, but 0.81-1.03x AR on mixed-acceptance
+  distinct prompts at widths 3-8 (five of six below AR; width 8 measured
+  60.0 vs 74.5 tok/s at 84% acceptance). Automatic serving therefore stays
+  explicit-only. Radix prefix reuse works for speculative rows as well:
+  AR-only entries are skipped when no hidden prefix exists, and a speculative
+  entry replaces/extends the prefix with hidden rows and MTP KV for later MTP
+  requests.
 - HTTP serving qualification on `gfx1151` with `hipengine serve
   --max-context-tokens 2048` (eager load, default startup chat and MTP smoke):
   `/health`, `/v1/models`, non-streaming and streaming
@@ -370,10 +378,13 @@ elementwise/normalization glue.
   rows, depth ≤3, greedy and sampled modes). Greedy MTP uses the
   device-resident batched draft/verify path and adaptive depth;
   sampled/processed-argmax MTP keeps host logits for its sampler. Automatic MTP
-  is off because there are no retained serving-evidence rows. MTP is a
+  stays off: retained serving evidence
+  (`benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json`, widths
+  1-8) measured adaptive MTP 1.20-1.99x AR on all-accepted prompts but
+  0.81-1.03x AR on mixed-acceptance distinct prompts at widths 3-8 (five of six
+  below AR; width 8 60.0 vs 74.5 tok/s at 84% acceptance). MTP is a
   single-layer sequential drafter; sampled MTP has only short real-checkpoint
-  and tiny-fixture coverage, and explicit batched MTP can trail AR when draft
-  acceptance is low at width eight.
+  and tiny-fixture coverage.
 - **Quality and comparison gates.** Gold-text NLL, long-retrieval and the
   committed 18-prompt task battery pass with no W8 regression against strict
   (16/18 both; code 5/6 both). Structured-output/tool-schema task coverage and

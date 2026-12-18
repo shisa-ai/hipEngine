@@ -726,6 +726,57 @@ def test_mtp_telemetry_publishes_server_accounting_block():
     assert prefix["prefilled_tokens"] == 8
 
 
+def test_mtp_serving_evidence_artifact_supports_explicit_only_decision():
+    import json
+    from pathlib import Path
+
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.speculative.serving import SpeculativeMTPServingKey
+
+    artifact = Path(
+        "benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json"
+    )
+    payload = json.loads(artifact.read_text())
+    assert payload["schema"] == "hipengine.nemochonk.mtp_serving_evidence.v1"
+    rows = payload["rows"]
+    assert {(row["scenario"], row["width"]) for row in rows} == {
+        (scenario, width)
+        for scenario in ("all_accepted", "distinct_prompts")
+        for width in range(1, 9)
+    }
+    assert all(row["tokens_match"] for row in rows)
+    all_accepted = [
+        row for row in rows if row["scenario"] == "all_accepted"
+    ]
+    distinct = [
+        row for row in rows if row["scenario"] == "distinct_prompts"
+    ]
+    assert all(row["mtp_to_ar"] > 1.0 for row in all_accepted)
+    assert any(row["mtp_to_ar"] < 1.0 for row in distinct if row["width"] >= 3)
+    implementation = NEMOCHONK.speculative_mtp_serving_implementations[0]
+    assert implementation.automatic_eligible is False
+    decision = NEMOCHONK.resolve_speculative_mtp_serving_plan(
+        key=SpeculativeMTPServingKey(
+            artifact_sha256=None,
+            artifact_size_bytes=None,
+            content_verified=False,
+            backend="hip_gfx1151",
+            target_arch="gfx1151",
+            weight_quant=NEMOCHONK.default_quant,
+            kv_storage="bf16",
+            kv_layout="uniform",
+            realized_group_rows=8,
+            resident_capacity=8,
+            candidate_budget=3,
+            sampling_mode="greedy_fast",
+            memory_fit=True,
+        ),
+        request_mode="explicit",
+    )
+    assert decision.admitted is True
+    assert decision.automatic_eligible is False
+
+
 def test_mtp_streaming_hook_buffers_blocking_output():
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.generation.registry import (

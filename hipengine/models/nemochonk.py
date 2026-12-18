@@ -626,9 +626,12 @@ class NemochonkModel:
     mtp_scope: str = "single-layer sequential MTP drafter"
     generation_surfaces: tuple[str, ...] = ("text",)
     # Resident capacity 1-8, BF16 KV, and the checkpoint's depth-3 drafter
-    # with per-slot MTP state and batched draft/verify passes. No retained
-    # automatic-promotion evidence exists yet, so explicit requests admit on
-    # this capability declaration and automatic serving stays off.
+    # with per-slot MTP state and batched draft/verify passes. Retained serving
+    # evidence (benchmarks/results/2026-12-18-nemochonk-mtp-serving-evidence.json)
+    # measured adaptive MTP at 1.20-1.99x AR on all-accepted prompts but
+    # 0.81-1.03x AR on mixed-acceptance distinct prompts at widths 3-8 (five of
+    # six below AR, c8 0.81x). Automatic serving therefore stays off; explicit
+    # requests admit on this capability declaration.
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (
