@@ -21,6 +21,7 @@ _CONFIG = {
 }
 _GATE_ROOT = {
     ('gguf_q4_k', False): 'q4_gate_0ulp_le15_q4k',
+    ('gguf_q5_k', False): 'q4_gate_0ulp_le15_q5k',
     ('gguf_q5_k', True): 'q4_gate_0ulp_le15_q5k_round',
 }
 _DOWN_ROOT = {
@@ -73,6 +74,7 @@ def _run_down(quant, mid, selected, lanes, weight, out, rows, *, library, stream
 def register_loom_verify_kernels(*, replace: bool = False) -> None:
     for quant, rounded, variant in (
         ('gguf_q4_k', False, GATE_VARIANT),
+        ('gguf_q5_k', False, GATE_VARIANT),
         ('gguf_q5_k', True, GATE_ROUNDED_VARIANT),
     ):
         register(

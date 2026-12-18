@@ -478,6 +478,19 @@ kernel.def target(@q4_gt0_w32) @q4_gate_0ulp_le15_q4k(%active_rows: index) {
 }
 
 
+kernel.def target(@q4_gt0_w32) @q4_gate_0ulp_le15_q5k(%active_rows: index) {
+  %ffn = config.get @flash_next.moe.ffn_size : index %top_k = config.get @flash_next.moe.top_k : index
+  %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c32 = index.constant 32 : index %c64 = index.constant 64 : index
+  %live = index.cmp ugt, %active_rows, %c0 : index %nt = index.div %ffn, %c32 : index
+  %gx = scf.select %live, %nt, %c0 : index %gy = scf.select %live, %active_rows, %c0 : index %gz = scf.select %live, %top_k, %c0 : index
+  kernel.launch.config workgroups(%gx, %gy, %gz) workgroup_size(%c64, %c1, %c1) : index
+} launch(%inp: buffer, %ids: buffer, %lanes: buffer, %gate: buffer, %up: buffer, %out: buffer) {
+  %t = scalar.constant true : i1
+  func.call @q4_gate_0ulp_le15_body(%t, %inp, %ids, %lanes, %gate, %up, %out) : (i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+
 kernel.def target(@q4_gt0_w32) @q4_gate_0ulp_le15_q5k_round(%active_rows: index) {
   %ffn = config.get @flash_next.moe.ffn_size : index %top_k = config.get @flash_next.moe.top_k : index
   %c0 = index.constant 0 : index %c1 = index.constant 1 : index %c32 = index.constant 32 : index %c64 = index.constant 64 : index

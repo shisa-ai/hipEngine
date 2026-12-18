@@ -243,9 +243,11 @@ from hipengine.kernels.hip_gfx1100.linear.f16_mirror import (
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
+    GDN_VERIFY_INPUTS_CONV_VARIANT,
     GDN_VERIFY_INPUTS_VARIANT,
     GR_DOWN_K256_COL2_DPP_VARIANT,
     GR_UP_K256_DPP_VARIANT,
+    SHARED_DOWN_COMBINE_VARIANT,
     GR_UP_K256_PARALLEL_PREFILL_VARIANT,
     Q5_GATE_DECODE_BLOCK_VARIANT,
     Q5_GROUPED_K512_PINGPONG_VARIANT,
@@ -7724,8 +7726,6 @@ def _try_loom_verify(weights, scratch, rows, hidden, ffn, experts, top_k, verify
         return None
     if down.spec.quant_key not in ('gguf_q5_k', 'gguf_q6_k'):
         return None
-    if gate_quant == 'gguf_q5_k' and not verify_gate:
-        return None
     if any(w.spec.layout != LAYOUT_RAW_GGUF or w.backend != owner.backend for w in (gate, up, down)):
         return None
     gate_key = KernelKey(
@@ -9336,13 +9336,23 @@ def run_qwen4_exp_moe(
             scratch.shared_gate.ptr, scratch.shared_up.ptr, scratch.shared_intermediate.ptr,
             rows * ffn, stream=stream, runtime=active_runtime,
         )
-    launch_gguf_linear(
-        weights["shared_down"], scratch.shared_intermediate.ptr, scratch.shared_down.ptr,
-        rows, ffn, hidden,
-        activation_dtype=GGUF_ACTIVATION_F32,
-        output_dtype=GGUF_OUTPUT_F32,
-        stream=stream, runtime=active_runtime,
-    )
+    shared_down = weights["shared_down"]
+    fused_shared_combine = None
+    if (verify_combine is not None and 2 <= rows <= 4
+            and (hidden, ffn) == (2048, 512)
+            and shared_down.spec.quant_key == 'gguf_q8_0'
+            and shared_down.spec.layout == LAYOUT_RAW_GGUF
+            and shared_down.spec.source.shape == (hidden, ffn)
+            and shared_down.backend == gate.backend):
+        key = KernelKey(
+            shared_down.backend, 'shared_down+combine',
+            shared_down.spec.quant_key, SHARED_DOWN_COMBINE_VARIANT,
+        )
+        if is_registered(key):
+            fused_shared_combine = resolve(
+                backend=key.backend, layer=key.layer, quant=key.quant,
+                variant=key.variant,
+            )
     if not fuse_scalar:
         launch_gguf_linear(
             scalar, mixed_ptr, scratch.shared_gate_logits.ptr, rows, hidden, 1,
@@ -9350,19 +9360,36 @@ def run_qwen4_exp_moe(
             output_dtype=GGUF_OUTPUT_F32,
             stream=stream, runtime=active_runtime,
         )
-    # Both paths round the routed sum and shared output to BF16 before adding.
-    if verify_combine is not None:
-        verify_combine(
+    if fused_shared_combine is not None:
+        fused_shared_combine(
+            scratch.shared_intermediate.ptr,
+            shared_down.allocation("raw").tensor.ptr,
             scratch.expert_down.ptr, scratch.group_sorted_weights.ptr,
-            scratch.group_sorted_lanes.ptr, scratch.shared_down.ptr,
-            scratch.shared_gate_logits.ptr, scratch.output.ptr, rows, hidden,
-            stream=stream, runtime=active_runtime,
+            scratch.group_sorted_lanes.ptr, scratch.shared_gate_logits.ptr,
+            scratch.output.ptr, rows, stream=stream, runtime=active_runtime,
         )
     else:
-        shared_gate_combine_f32_shared_out_bf16(
-            scratch.routed.ptr, scratch.shared_down.ptr, scratch.shared_gate_logits.ptr,
-            scratch.output.ptr, rows, hidden, stream=stream, runtime=active_runtime,
+        launch_gguf_linear(
+            shared_down, scratch.shared_intermediate.ptr, scratch.shared_down.ptr,
+            rows, ffn, hidden,
+            activation_dtype=GGUF_ACTIVATION_F32,
+            output_dtype=GGUF_OUTPUT_F32,
+            stream=stream, runtime=active_runtime,
         )
+        # Both paths round the routed sum and shared output to BF16 before adding.
+        if verify_combine is not None:
+            verify_combine(
+                scratch.expert_down.ptr, scratch.group_sorted_weights.ptr,
+                scratch.group_sorted_lanes.ptr, scratch.shared_down.ptr,
+                scratch.shared_gate_logits.ptr, scratch.output.ptr, rows, hidden,
+                stream=stream, runtime=active_runtime,
+            )
+        else:
+            shared_gate_combine_f32_shared_out_bf16(
+                scratch.routed.ptr, scratch.shared_down.ptr,
+                scratch.shared_gate_logits.ptr, scratch.output.ptr, rows, hidden,
+                stream=stream, runtime=active_runtime,
+            )
     return Qwen4ExpMoEDeviceResult(scratch.output, scratch.selected, scratch.routing)
 
 
@@ -10531,10 +10558,48 @@ def run_qwen4_exp_gdn_token_mixer(
             "serial fallback cannot publish state rows"
         )
     captured: set[str] = set()
+    peer_prefill = (
+        qwen4_exp_gdn_peer_prefill_selected(
+            head_dim=head_dim, published=gdn_peer_prefill_layers
+        )
+        and _qwen4_exp_gdn_peer_layer_allowed(
+            weights, published=gdn_peer_prefill_layers
+        )
+    )
+    colwarps_prefill = (
+        qwen4_exp_gdn_colwarps_prefill_selected(
+            head_dim=head_dim, published=gdn_colwarps_prefill)
+        and qwen4_exp_gdn_colwarps_layer_allowed(
+            weights['attn_qkv'], published=gdn_colwarps_layers)
+    )
     inputs = _gdn_verify_inputs_kernel(
         weights, rows, hidden, qkv_width, core_width, num_v_heads,
     ) if state_rows_capture else None
-    if inputs is not None:
+    fused_conv_inputs = None
+    if (inputs is not None and rows >= 2 and conv_kernel == 4
+            and (colwarps_prefill or not peer_prefill)):
+        key = KernelKey(
+            weights['attn_qkv'].backend, 'gdn_inputs',
+            weights['attn_qkv'].spec.quant_key,
+            GDN_VERIFY_INPUTS_CONV_VARIANT,
+        )
+        vectors = (conv_state_ptr | conv_weight_ptr | state_rows_capture[1])
+        if is_registered(key) and (vectors & 15) == 0:
+            fused_conv_inputs = resolve(
+                backend=key.backend, layer=key.layer, quant=key.quant,
+                variant=key.variant,
+            )
+    if fused_conv_inputs is not None:
+        fused_conv_inputs(
+            mixed_ptr, weights['attn_qkv'].allocation('raw').tensor.ptr,
+            weights['attn_gate'].allocation('raw').tensor.ptr, scratch.gate.ptr,
+            weights['ssm_alpha'].allocation().tensor.ptr,
+            weights['ssm_beta'].allocation().tensor.ptr,
+            scratch.alpha.ptr, scratch.beta.ptr,
+            conv_state_ptr, conv_weight_ptr, scratch.conv.ptr,
+            state_rows_capture[1], rows, stream=stream, runtime=active_runtime,
+        )
+    elif inputs is not None:
         inputs(
             mixed_ptr, weights['attn_qkv'].allocation('raw').tensor.ptr,
             weights['attn_gate'].allocation('raw').tensor.ptr, scratch.qkv.ptr, scratch.gate.ptr,
@@ -10587,24 +10652,25 @@ def run_qwen4_exp_gdn_token_mixer(
         )
     else:
         if gdn_exact_bulk_conv:
-            resolve(
-                backend=str(weights["attn_qkv"].backend),
-                layer="linear_attn_conv_prefill",
-                quant="qwen4_exp",
-                variant="f32_decode_exact_k4",
-            )(
-                scratch.qkv.ptr,
-                conv_state_ptr,
-                conv_weight_ptr,
-                scratch.conv.ptr,
-                rows,
-                qkv_width,
-                conv_kernel,
-                stream=stream,
-                runtime=active_runtime,
-                **({"state_rows_ptr": state_rows_capture[1]}
-                   if state_rows_capture else {}),
-            )
+            if fused_conv_inputs is None:
+                resolve(
+                    backend=str(weights["attn_qkv"].backend),
+                    layer="linear_attn_conv_prefill",
+                    quant="qwen4_exp",
+                    variant="f32_decode_exact_k4",
+                )(
+                    scratch.qkv.ptr,
+                    conv_state_ptr,
+                    conv_weight_ptr,
+                    scratch.conv.ptr,
+                    rows,
+                    qkv_width,
+                    conv_kernel,
+                    stream=stream,
+                    runtime=active_runtime,
+                    **({"state_rows_ptr": state_rows_capture[1]}
+                       if state_rows_capture else {}),
+                )
             captured.add("conv")
         else:
             for row in range(rows):
@@ -10618,20 +10684,6 @@ def run_qwen4_exp_gdn_token_mixer(
                     stream=stream,
                     runtime=active_runtime,
                 )
-        peer_prefill = (
-            qwen4_exp_gdn_peer_prefill_selected(
-                head_dim=head_dim, published=gdn_peer_prefill_layers
-            )
-            and _qwen4_exp_gdn_peer_layer_allowed(
-                weights, published=gdn_peer_prefill_layers
-            )
-        )
-        colwarps_prefill = (
-            qwen4_exp_gdn_colwarps_prefill_selected(
-                head_dim=head_dim, published=gdn_colwarps_prefill)
-            and qwen4_exp_gdn_colwarps_layer_allowed(
-                weights['attn_qkv'], published=gdn_colwarps_layers)
-        )
         if colwarps_prefill:
             tile16_variant = _qwen4_exp_gdn_tile16_variant(gdn_tile16_variant)
             tile16 = (

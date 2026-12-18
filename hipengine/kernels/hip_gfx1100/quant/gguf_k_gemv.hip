@@ -2693,10 +2693,12 @@ __global__ void gguf_q8_0_group5_pack8_kernel(
 // row. Each row keeps pack8's per-thread k order, statement form and reduction
 // tree (and so the row-tile kernel's), so every output is the bits the one-row
 // pack8 GEMV and the row-tile kernel produce. For the 2..8-row verifier.
-template <typename scalar_t, typename out_t, int qtype, int ROWS>
+template <typename scalar_t, typename out_t, int qtype, int ROWS,
+          bool STORE_SHARED = false>
 __device__ __forceinline__ void gguf_k_pack8_rows_block(
     const scalar_t* __restrict__ x, const uint8_t* __restrict__ qweight,
-    out_t* __restrict__ out, int in_features, int out_features, int out_pack) {
+    out_t* __restrict__ out, int in_features, int out_features, int out_pack,
+    float* shared_totals = nullptr) {
   const int tid = threadIdx.x;
   const int out_col = out_pack << 3;
   const int row_bytes = gguf_k_row_bytes(qtype, in_features);
@@ -2745,8 +2747,12 @@ __device__ __forceinline__ void gguf_k_pack8_rows_block(
   if (tid < ROWS * 8) {
     float total = 0.0f;
     for (int w = 0; w < (blockDim.x >> 5); ++w) total += sums[w][tid];
-    const int64_t index = static_cast<int64_t>(tid >> 3) * out_features + out_col + (tid & 7);
-    store_output<out_t>(out, index, total);
+    if constexpr (STORE_SHARED) {
+      shared_totals[tid] = total;
+    } else {
+      const int64_t index = static_cast<int64_t>(tid >> 3) * out_features + out_col + (tid & 7);
+      store_output<out_t>(out, index, total);
+    }
   }
 }
 
@@ -2800,6 +2806,108 @@ __global__ void q8_gdn_verify_inputs_kernel(
     __syncthreads();
   }
   if (tid == 0) (id & 32 ? beta_out : alpha_out)[row * 32 + col] = partial[0];
+}
+
+// QKV/gate/coefficients plus the exact K4 verify conv. The QKV blocks keep
+// their pack8 projection totals in shared memory and run the same per-channel
+// history update as qwen4_exp_conv_verify_kernel, removing one launch and the
+// qkv_out round trip while preserving its arithmetic and state-row snapshots.
+template <int ROWS>
+__global__ void q8_gdn_verify_inputs_conv_kernel(
+    const float* x, const uint8_t* qkv, const uint8_t* gate,
+    float* gate_out, const float* alpha, const float* beta,
+    float* alpha_out, float* beta_out, float4* conv_state,
+    const float4* conv_weight, float* conv_out, float4* state_rows) {
+  const int block = blockIdx.x;
+  __shared__ float qkv_totals[ROWS * 8];
+  if (block < GDN_INPUT_PACKS) {
+    if (block < GDN_QKV_PACKS) {
+      gguf_k_pack8_rows_block<float, float, 8, ROWS, true>(
+          x, qkv, nullptr, 2048, 8192, block, qkv_totals);
+      __syncthreads();
+      if (threadIdx.x < 8) {
+        const int channel = block * 8 + threadIdx.x;
+        const float4 w = conv_weight[channel];
+        float4 history = conv_state[channel];
+#pragma unroll
+        for (int row = 0; row < ROWS; ++row) {
+          const int index = row * 8192 + channel;
+          history = make_float4(history.y, history.z, history.w,
+                                qkv_totals[row * 8 + threadIdx.x]);
+          float acc = 0.0f;
+          acc += history.x * w.x;
+          acc += history.y * w.y;
+          acc += history.z * w.z;
+          acc += history.w * w.w;
+          conv_out[index] = acc / (1.0f + expf(-acc));
+          state_rows[index] = history;
+        }
+        conv_state[channel] = history;
+      }
+    } else {
+      gguf_k_pack8_rows_block<float, float, 8, ROWS>(
+          x, gate, gate_out, 2048, 4096, block - GDN_QKV_PACKS);
+    }
+    return;
+  }
+  const int id = block - GDN_INPUT_PACKS;
+  const int row = id / 64, col = id % 32, tid = threadIdx.x;
+  const float* weight = (id & 32 ? beta : alpha) + col * 2048;
+  float acc[2] = {};
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int k = tid * 8 + half * 1024 + j;
+      acc[half] = fmaf(x[row * 2048 + k], weight[k], acc[half]);
+    }
+  }
+  __shared__ float partial[128];
+  partial[tid] = acc[0] + acc[1];
+  __syncthreads();
+#pragma unroll
+  for (int stride = 64; stride; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) (id & 32 ? beta_out : alpha_out)[row * 32 + col] = partial[0];
+}
+
+// Shared expert down projection plus the verifier's routed/shared combine.
+// The 512->2048 pack8 projection keeps its per-column totals in shared memory
+// and immediately applies weighted_lanes_gated_bf16_kernel's arithmetic,
+// removing the shared_down F32 round trip and the combine launch.
+template <int ROWS>
+__global__ void q8_shared_down_combine_kernel(
+    const float* x, const uint8_t* weight,
+    const uint16_t* routed_values, const float* routing_weights,
+    const int64_t* sorted_lanes, const float* gate_logits,
+    uint16_t* output) {
+  constexpr int K = 512;
+  constexpr int N = 2048;
+  const int tid = threadIdx.x;
+  __shared__ float totals[ROWS * 8];
+  __shared__ int inverse[32];
+  if (tid < ROWS * 8) inverse[sorted_lanes[tid]] = tid;
+  gguf_k_pack8_rows_block<float, float, 8, ROWS, true>(
+      x, weight, nullptr, K, N, blockIdx.x, totals);
+  __syncthreads();
+  if (tid < ROWS * 8) {
+    const int token = tid >> 3;
+    const int col = blockIdx.x * 8 + (tid & 7);
+    const int offset = token * N + col;
+    const float gate = 1.0f / (1.0f + expf(-gate_logits[token]));
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int row = inverse[token * 8 + k];
+      sum = fmaf(bf16_bits_to_float(routed_values[row * N + col]),
+                 routing_weights[row], sum);
+    }
+    const float routed = round_to_bf16_float(sum);
+    const float rounded = round_to_bf16_float(totals[tid]);
+    output[offset] = float_to_bf16_bits(routed + gate * rounded);
+  }
 }
 
 // The narrow shared expert uses the same K traversal and wave sum order as
@@ -8235,6 +8343,61 @@ extern "C" int hipengine_qwen4_exp_gdn_verify_inputs(
     default: return hipErrorInvalidValue;
   }
 #undef GDN_INPUT_CASE
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_qwen4_exp_gdn_verify_inputs_conv(
+    const float* x, const uint8_t* qkv, const uint8_t* gate,
+    float* gate_out, const float* alpha, const float* beta,
+    float* alpha_out, float* beta_out, float* conv_state,
+    const float* conv_weight, float* conv_out, float* state_rows,
+    int64_t rows, hipStream_t stream) {
+  if (!x || !qkv || !gate || !gate_out || !alpha || !beta || !alpha_out ||
+      !beta_out || !conv_state || !conv_weight || !conv_out || !state_rows)
+    return hipErrorInvalidValue;
+  const uintptr_t vectors = reinterpret_cast<uintptr_t>(conv_state) |
+      reinterpret_cast<uintptr_t>(conv_weight) |
+      reinterpret_cast<uintptr_t>(state_rows);
+  if ((vectors % alignof(float4)) != 0) return hipErrorInvalidValue;
+#define GDN_INPUT_CONV_CASE(R) \
+  case R: \
+    q8_gdn_verify_inputs_conv_kernel<R><<<GDN_INPUT_PACKS + 64 * R, 128, 0, \
+                                          stream>>>( \
+        x, qkv, gate, gate_out, alpha, beta, alpha_out, beta_out, \
+        reinterpret_cast<float4*>(conv_state), \
+        reinterpret_cast<const float4*>(conv_weight), conv_out, \
+        reinterpret_cast<float4*>(state_rows)); \
+    break
+  switch (rows) {
+    GDN_INPUT_CONV_CASE(2);
+    GDN_INPUT_CONV_CASE(3);
+    GDN_INPUT_CONV_CASE(4);
+    default: return hipErrorInvalidValue;
+  }
+#undef GDN_INPUT_CONV_CASE
+  return hipGetLastError();
+}
+
+extern "C" int hipengine_qwen4_exp_shared_down_combine(
+    const float* x, const uint8_t* weight, const uint16_t* routed_values,
+    const float* routing_weights, const int64_t* sorted_lanes,
+    const float* gate_logits, uint16_t* output, int64_t rows,
+    hipStream_t stream) {
+  if (!x || !weight || !routed_values || !routing_weights || !sorted_lanes ||
+      !gate_logits || !output) return hipErrorInvalidValue;
+#define SHARED_DOWN_COMBINE_CASE(R)                                          \
+  case R:                                                                    \
+    q8_shared_down_combine_kernel<R><<<2048 / 8, 128, 0, stream>>>(          \
+        x, weight, routed_values, routing_weights, sorted_lanes,             \
+        gate_logits, output);                                                \
+    break
+  switch (rows) {
+    SHARED_DOWN_COMBINE_CASE(2);
+    SHARED_DOWN_COMBINE_CASE(3);
+    SHARED_DOWN_COMBINE_CASE(4);
+    default: return hipErrorInvalidValue;
+  }
+#undef SHARED_DOWN_COMBINE_CASE
   return hipGetLastError();
 }
 

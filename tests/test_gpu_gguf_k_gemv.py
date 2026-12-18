@@ -340,6 +340,177 @@ def test_q8_gdn_verify_inputs_match_chain_and_float64(rows):
 
 
 @pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize('rows', [2, 3, 4])
+def test_q8_shared_down_combine_matches_chain(rows):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import (
+        copy_device_to_host, copy_host_array_to_device, free, host_array_ptr,
+        malloc,
+    )
+    from hipengine.kernels.hip_gfx1100.fused.paro_combine import (
+        weighted_lanes_gated_bf16,
+    )
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        gguf_q8_0_gemv_rowtile_f32_f32_out, qwen4_exp_shared_down_combine,
+    )
+
+    rng = np.random.default_rng(751 + rows)
+    k, n, compact = 512, 2048, rows * 8
+    x = rng.normal(0, 0.05, (rows, k)).astype(np.float32)
+    blocks = rng.integers(0, 256, (n, k // 32, 34), dtype=np.uint8)
+    blocks[:, :, :2] = rng.uniform(
+        0.001, 0.03, (n, k // 32, 1)).astype(np.float16).view(np.uint8)
+    weight = blocks.reshape(n, -1)
+    routed_f32 = rng.normal(0, 0.1, (compact, n)).astype(np.float32)
+    # BF16 values via high 16 bits of an F32 bit pattern, finite and small.
+    routed = (routed_f32.view(np.uint32) >> 16).astype(np.uint16)
+    routing = rng.uniform(0.01, 0.2, compact).astype(np.float32)
+    sorted_lanes = rng.permutation(compact).astype(np.int64)
+    gate_logits = rng.normal(0, 0.5, rows).astype(np.float32)
+    rt = get_hip_runtime()
+    stream = rt.stream_create()
+    buffers = []
+    shared_outs = [np.empty((rows, n), dtype=np.float32) for _ in range(2)]
+    outputs = [np.empty((rows, n), dtype=np.uint16) for _ in range(2)]
+    try:
+        for a in (x, weight, routed, routing, sorted_lanes, gate_logits):
+            buffers.append(malloc(a.nbytes, runtime=rt))
+            copy_host_array_to_device(buffers[-1], a, runtime=rt)
+        dx, dw, drouted, drouting, dlanes, dgate = buffers
+        dshared = [malloc(shared_outs[0].nbytes, runtime=rt) for _ in range(2)]
+        buffers.extend(dshared)
+        dout = [malloc(outputs[0].nbytes, runtime=rt) for _ in range(2)]
+        buffers.extend(dout)
+        gguf_q8_0_gemv_rowtile_f32_f32_out(
+            dx.ptr, dw.ptr, dshared[0].ptr, rows, k, n, threads=128,
+            stream=stream, runtime=rt)
+        weighted_lanes_gated_bf16(
+            drouted.ptr, drouting.ptr, dlanes.ptr, dshared[0].ptr, dgate.ptr,
+            dout[0].ptr, rows, n, stream=stream, runtime=rt)
+        qwen4_exp_shared_down_combine(
+            dx.ptr, dw.ptr, drouted.ptr, drouting.ptr, dlanes.ptr, dgate.ptr,
+            dout[1].ptr, rows, stream=stream, runtime=rt)
+        rt.stream_synchronize(stream)
+        for host, buf in zip(outputs, dout, strict=True):
+            copy_device_to_host(host_array_ptr(host), buf, runtime=rt)
+    finally:
+        rt.stream_destroy(stream)
+        for buf in reversed(buffers):
+            free(buf, runtime=rt)
+    np.testing.assert_array_equal(outputs[0], outputs[1])
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+@pytest.mark.parametrize('rows', [2, 3, 4])
+def test_q8_gdn_verify_inputs_conv_matches_chain(rows):
+    from hipengine.core.hip import get_hip_runtime
+    from hipengine.core.memory import (
+        copy_device_to_host, copy_host_array_to_device, free, host_array_ptr,
+        malloc,
+    )
+    from hipengine.kernels.hip_gfx1100.linear_attn.conv import (
+        qwen4_exp_linear_attn_conv_prefill_exact_f32,
+    )
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        qwen4_exp_gdn_verify_inputs, qwen4_exp_gdn_verify_inputs_conv,
+    )
+
+    rng = np.random.default_rng(741 + rows)
+    k, channels = 2048, 8192
+    x = rng.normal(0, 0.05, (rows, k)).astype(np.float32)
+    weights = []
+    for n in (8192, 4096):
+        blocks = rng.integers(0, 256, (n, k // 32, 34), dtype=np.uint8)
+        blocks[:, :, :2] = rng.uniform(
+            0.001, 0.03, (n, k // 32, 1)).astype(np.float16).view(np.uint8)
+        weights.append(blocks.reshape(n, -1))
+    weights.extend(rng.normal(size=(n, k)).astype(np.float32) for n in (32, 32))
+    conv_weight = rng.normal(size=(channels, 4)).astype(np.float32)
+    conv_state0 = rng.normal(size=(channels, 4)).astype(np.float32)
+    rt = get_hip_runtime()
+    stream = rt.stream_create()
+    buffers = []
+    gate_outs = [np.empty((rows, 4096), dtype=np.float32) for _ in range(2)]
+    coeff_outs = [
+        [np.empty((rows, 32), dtype=np.float32) for _ in range(2)]
+        for _ in range(2)
+    ]
+    conv_outs = [np.empty((rows, channels), dtype=np.float32) for _ in range(2)]
+    state_outs = [
+        np.empty((rows, channels, 4), dtype=np.float32) for _ in range(2)
+    ]
+    state_finals = [
+        np.empty((channels, 4), dtype=np.float32) for _ in range(2)
+    ]
+    try:
+        for a in (x, *weights, conv_weight):
+            buffers.append(malloc(a.nbytes, runtime=rt))
+            copy_host_array_to_device(buffers[-1], a, runtime=rt)
+        dx, qkv, gate, alpha, beta, dconv_w = buffers
+        qkv_out = malloc(rows * channels * 4, runtime=rt)
+        buffers.append(qkv_out)
+        dgate = [malloc(gate_outs[0].nbytes, runtime=rt) for _ in range(2)]
+        buffers.extend(dgate)
+        dalpha = [malloc(coeff_outs[0][0].nbytes, runtime=rt) for _ in range(2)]
+        dbeta = [malloc(coeff_outs[0][1].nbytes, runtime=rt) for _ in range(2)]
+        buffers.extend(dalpha + dbeta)
+        dconv_out = [malloc(conv_outs[0].nbytes, runtime=rt) for _ in range(2)]
+        buffers.extend(dconv_out)
+        dstate_rows = [malloc(state_outs[0].nbytes, runtime=rt) for _ in range(2)]
+        buffers.extend(dstate_rows)
+        dconv_state = [malloc(state_finals[0].nbytes, runtime=rt) for _ in range(2)]
+        buffers.extend(dconv_state)
+        for buf in dconv_state:
+            copy_host_array_to_device(buf, conv_state0, runtime=rt)
+        # Chain: verify inputs, then exact verify conv with state snapshots.
+        qwen4_exp_gdn_verify_inputs(
+            dx.ptr, qkv.ptr, gate.ptr, qkv_out.ptr, dgate[0].ptr,
+            alpha.ptr, beta.ptr, dalpha[0].ptr, dbeta[0].ptr, rows,
+            stream=stream, runtime=rt,
+        )
+        rt.stream_synchronize(stream)
+        qwen4_exp_linear_attn_conv_prefill_exact_f32(
+            qkv_out.ptr, dconv_state[0].ptr, dconv_w.ptr, dconv_out[0].ptr,
+            rows, channels, 4, state_rows_ptr=dstate_rows[0].ptr,
+            stream=stream, runtime=rt,
+        )
+        # Fused: one launch produces conv_out and state snapshots.
+        qwen4_exp_gdn_verify_inputs_conv(
+            dx.ptr, qkv.ptr, gate.ptr, dgate[1].ptr,
+            alpha.ptr, beta.ptr, dalpha[1].ptr, dbeta[1].ptr,
+            dconv_state[1].ptr, dconv_w.ptr, dconv_out[1].ptr,
+            dstate_rows[1].ptr, rows, stream=stream, runtime=rt,
+        )
+        rt.stream_synchronize(stream)
+        for host, buf in zip(gate_outs, dgate, strict=True):
+            copy_device_to_host(host_array_ptr(host), buf, runtime=rt)
+        for side in range(2):
+            for host, buf in zip(coeff_outs[side], (dalpha[side], dbeta[side]),
+                                 strict=True):
+                copy_device_to_host(host_array_ptr(host), buf, runtime=rt)
+            copy_device_to_host(host_array_ptr(conv_outs[side]), dconv_out[side],
+                                runtime=rt)
+            copy_device_to_host(host_array_ptr(state_outs[side]), dstate_rows[side],
+                                runtime=rt)
+            copy_device_to_host(host_array_ptr(state_finals[side]), dconv_state[side],
+                                runtime=rt)
+    finally:
+        rt.stream_destroy(stream)
+        for buf in reversed(buffers):
+            free(buf, runtime=rt)
+    for pair in (gate_outs, conv_outs, state_outs, state_finals):
+        np.testing.assert_array_equal(pair[0].view(np.uint32),
+                                      pair[1].view(np.uint32))
+    for side in range(2):
+        for pair in coeff_outs[side]:
+            assert pair.shape == (rows, 32)
+    np.testing.assert_array_equal(
+        coeff_outs[0][0].view(np.uint32), coeff_outs[1][0].view(np.uint32))
+    np.testing.assert_array_equal(
+        coeff_outs[0][1].view(np.uint32), coeff_outs[1][1].view(np.uint32))
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
 @pytest.mark.parametrize('rows', [1, 2, 3, 4])
 @pytest.mark.parametrize('with_scalar', [False, True])
 def test_q8_shared_verify_gate_matches_chain_and_float64(rows, with_scalar):

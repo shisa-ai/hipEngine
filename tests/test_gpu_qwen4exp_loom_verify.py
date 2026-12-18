@@ -92,6 +92,8 @@ def test_loom_verify_gate_and_down_are_bit_exact(hip_test_target_arch):
         cases = (
             (4, 5, GATE_VARIANT, False, rf.ROUTED_F16_GATE_UP_VARIANT),
             (4, 6, GATE_VARIANT, False, rf.ROUTED_F16_GATE_UP_VARIANT),
+            (5, 5, GATE_VARIANT, False, rf.ROUTED_F16_GATE_UP_VARIANT),
+            (5, 6, GATE_VARIANT, False, rf.ROUTED_F16_GATE_UP_VARIANT),
             (5, 5, GATE_ROUNDED_VARIANT, True, rf.Q5K_VERIFY_GATE_VARIANT),
             (5, 6, GATE_ROUNDED_VARIANT, True, rf.Q5K_VERIFY_GATE_VARIANT),
         )

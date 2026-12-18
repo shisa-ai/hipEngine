@@ -1979,6 +1979,58 @@ def qwen4_exp_gdn_verify_inputs(
                               alpha_ptr, beta_ptr, alpha_out, beta_out, rows, stream))
 
 
+GDN_VERIFY_INPUTS_CONV_VARIANT = (
+    "gdn_verify_inputs_conv_k2048_qkv8192_gate4096_f32"
+)
+
+
+def qwen4_exp_gdn_verify_inputs_conv(
+    x_ptr: int, qkv_ptr: int, gate_ptr: int, gate_out: int,
+    alpha_ptr: int, beta_ptr: int, alpha_out: int, beta_out: int,
+    conv_state_ptr: int, conv_weight_ptr: int, conv_out: int,
+    state_rows_ptr: int, rows: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Project GDN inputs and run the exact K4 verify conv in one launch."""
+    if not 2 <= rows <= 4:
+        raise ValueError("fused GDN verify inputs require 2..4 rows")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(
+        library, "hipengine_qwen4_exp_gdn_verify_inputs_conv",
+        [_VOID] * 12 + [_I64, _VOID],
+    )
+    _check_launch(runtime, fn(
+        x_ptr, qkv_ptr, gate_ptr, gate_out, alpha_ptr, beta_ptr, alpha_out,
+        beta_out, conv_state_ptr, conv_weight_ptr, conv_out, state_rows_ptr,
+        rows, stream,
+    ))
+
+
+SHARED_DOWN_COMBINE_VARIANT = "shared_down_combine_k512_n2048_f32_bf16"
+
+
+def qwen4_exp_shared_down_combine(
+    x_ptr: int, weight_ptr: int, routed_values_ptr: int,
+    routing_weights_ptr: int, sorted_lanes_ptr: int, gate_logits_ptr: int,
+    output_ptr: int, rows: int, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Project shared-expert down and combine routed/shared outputs."""
+    if not 2 <= rows <= 4:
+        raise ValueError("fused shared down combine requires 2..4 rows")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(
+        library, "hipengine_qwen4_exp_shared_down_combine",
+        [_VOID] * 7 + [_I64, _VOID],
+    )
+    _check_launch(runtime, fn(
+        x_ptr, weight_ptr, routed_values_ptr, routing_weights_ptr,
+        sorted_lanes_ptr, gate_logits_ptr, output_ptr, rows, stream,
+    ))
+
+
 SHARED_VERIFY_GATE_VARIANT = "shared_verify_gate_k2048_n512_f32"
 
 
