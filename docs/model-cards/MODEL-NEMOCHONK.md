@@ -389,9 +389,12 @@ elementwise/normalization glue.
 
 - **Text only.** The checkpoint's Pixtral vision tower is not implemented; no
   image/video input surface exists.
-- **Backend coverage.** `gfx1151` is validated. A `gfx1100` generator factory
-  is registered, but the path has not been exercised or measured there, and the
-  MTP serving declaration admits `gfx1151` only.
+- **Backend coverage.** `gfx1151` is the only registered and validated
+  NemoChonk backend. `hip_gfx1100` has no NemoChonk generator registration or
+  device kernels; direct generator construction fails with
+  `NemochonkCapabilityMiss` naming `hip_gfx1151 only`, and explicit registry
+  resolution fails with a missing-generation-implementation error. The MTP
+  serving declaration admits `gfx1151` only.
 - **Resident capacity up to eight.** The scheduler-owned runner keeps one
   GDP state slot and paged `KVLiveSpans` block table per active request (up to
   eight, default capacity eight; `max_active_requests` /

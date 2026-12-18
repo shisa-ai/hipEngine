@@ -294,6 +294,34 @@ def test_reference_noncommitting_forward_preserves_state(tmp_path: Path):
     np.testing.assert_array_equal(mtp_speculative, mtp_committed)
 
 
+def test_only_gfx1151_registered_and_refused_elsewhere(tmp_path: Path):
+    from hipengine.generation import register_builtin_generators, registered_text_generators
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import MissingGeneratorError, resolve_text_generator
+    from hipengine.models.nemochonk import NEMOCHONK
+
+    register_builtin_generators()
+    keys = [key for key in registered_text_generators() if key.model == "nemochonk"]
+    assert keys
+    assert {key.backend for key in keys} == {"hip_gfx1151"}
+    with pytest.raises(MissingGeneratorError, match="hip_gfx1100"):
+        resolve_text_generator(
+            model="nemochonk",
+            backend="hip_gfx1100",
+            quant=NEMOCHONK.default_quant,
+        )
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
+    with pytest.raises(NemochonkCapabilityMiss, match="hip_gfx1151 only"):
+        NemochonkGenerator(
+            model_path=path,
+            weight_index=load_weight_index(path),
+            model_plugin=NEMOCHONK,
+            backend="hip_gfx1100",
+            context_length=128,
+        )
+
+
 def test_generator_mtp_serving_plan_capability(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.models.nemochonk import NEMOCHONK

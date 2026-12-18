@@ -243,6 +243,11 @@ class NemochonkGenerator:
             raise NemochonkCapabilityMiss(
                 f"NemoChonk device runtime requires a HIP backend, got {self.backend!r}"
             )
+        if self.backend != "hip_gfx1151":
+            raise NemochonkCapabilityMiss(
+                "NemoChonk device runtime supports hip_gfx1151 only, "
+                f"got {self.backend!r}"
+            )
         self.spec = load_nemochonk_spec(self.weight_index)
         if self.execution_profile not in (None, "strict", "default"):
             raise ValueError(
@@ -2976,20 +2981,10 @@ def _make_generator(
     return generator
 
 
-def make_nemochonk_generator_gfx1100(**kwargs: Any) -> NemochonkGenerator:
-    return _make_generator(backend="hip_gfx1100", **kwargs)
-
-
 def make_nemochonk_generator_gfx1151(**kwargs: Any) -> NemochonkGenerator:
     return _make_generator(backend="hip_gfx1151", **kwargs)
 
 
-register_text_generator(
-    model=NEMOCHONK.name,
-    backend="hip_gfx1100",
-    quant=NEMOCHONK_DEFAULT_QUANT,
-    factory=make_nemochonk_generator_gfx1100,
-)
 register_text_generator(
     model=NEMOCHONK.name,
     backend="hip_gfx1151",
@@ -2999,7 +2994,6 @@ register_text_generator(
 
 __all__ = [
     "NemochonkGenerator",
-    "make_nemochonk_generator_gfx1100",
     "make_nemochonk_generator_gfx1151",
     "render_nemochonk_chat_prompt",
 ]
