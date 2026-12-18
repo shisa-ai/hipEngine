@@ -2697,6 +2697,109 @@ def test_generator_resident_radix_prefix_reuses_without_session_key(tmp_path: Pa
         gen.close()
 
 
+def test_generator_resident_mtp_radix_prefix_reuses_hidden(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    prompt = tuple((offset * 7 + offset * 3) % 200 + 1 for offset in range(520))
+
+    def make_generator():
+        return NemochonkGenerator(
+            model_path=path,
+            weight_index=index,
+            model_plugin=NEMOCHONK,
+            backend="hip_gfx1151",
+            context_length=1024,
+        )
+
+    def run_speculative(adapter, request):
+        submission = adapter.submit_speculative_detailed(request)
+        ticks = 0
+        while not adapter.generation_complete(submission):
+            adapter.poll(max_ticks=1)
+            ticks += 1
+            if ticks > 400:
+                raise RuntimeError("resident MTP prefix request stalled")
+        return adapter.take_result(submission)[0]
+
+    gen = make_generator()
+    fresh = make_generator()
+    try:
+        request = GenerationRequest(
+            prompts=(prompt,),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        adapter = SubmitPollTextGenerator(
+            gen,
+            capacity=2,
+            config=EngineLoopConfig(
+                max_active_requests=2,
+                max_prefill_chunk_tokens=64,
+                prefill_decode_policy="protect_ttft",
+            ),
+        )
+        fresh_adapter = SubmitPollTextGenerator(
+            fresh,
+            capacity=1,
+            config=EngineLoopConfig(
+                max_active_requests=1,
+                max_prefill_chunk_tokens=64,
+                prefill_decode_policy="protect_ttft",
+            ),
+        )
+        try:
+            # An AR-only entry has no target hidden prefix, so speculative
+            # requests must not reuse it.
+            ar = adapter.generate_detailed(request)[0]
+            first = run_speculative(adapter, request)
+            second = run_speculative(adapter, request)
+            expected_ar = fresh_adapter.generate_detailed(request)[0]
+            expected_mtp = run_speculative(fresh_adapter, request)
+            for actual in (ar, first, second):
+                assert actual.generated_token_ids == expected_ar.generated_token_ids
+                assert actual.text == expected_ar.text
+            assert first.generated_token_ids == expected_mtp.generated_token_ids
+            assert first.text == expected_mtp.text
+            assert second.generated_token_ids == expected_mtp.generated_token_ids
+            assert second.text == expected_mtp.text
+            first_prefix = first.telemetry.diagnostics["prefix_cache"]
+            second_prefix = second.telemetry.diagnostics["prefix_cache"]
+            assert first_prefix["reused_tokens"] == 0
+            assert second_prefix["reused_tokens"] == 512
+            assert second_prefix["prefilled_tokens"] == len(prompt) - 512
+            spec = second.telemetry.diagnostics["specdec2_mtp2"]
+            assert spec["cycles"] >= 1
+            assert spec["mtp_output_tokens"] == len(
+                second.generated_token_ids
+            ) - 1
+            resident = gen._resident_model_runner
+            assert resident is not None and resident._device_runner is not None
+            obs = resident._device_runner.prefix_cache_observability()
+            assert obs["hidden_entries"] >= 1
+            assert obs["hits"] >= 1
+        finally:
+            fresh_adapter.close()
+            adapter.close()
+    finally:
+        fresh.close()
+        gen.close()
+
+
 def test_device_mtp_batch_forward_matches_single_slot(tmp_path: Path):
     from hipengine.core.hip import HipMemcpyKind
     from hipengine.loading.nemochonk import float32_to_bf16_bits

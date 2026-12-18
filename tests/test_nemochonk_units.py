@@ -709,6 +709,21 @@ def test_mtp_telemetry_publishes_server_accounting_block():
     assert block["provider_readiness"] == "ready"
     assert block["plan_group_rows"] == 1
     assert "output_spans" not in block
+    assert telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+    cached = NemochonkGenerator._mtp_telemetry(
+        stats,
+        prompt_tokens=520,
+        generated_tokens=6,
+        sampler_mode="greedy",
+        execution_path="nemochonk_resident_mtp_batch",
+        reused_tokens=512,
+        prefix_cache_mode="radix",
+    )
+    prefix = cached.diagnostics["prefix_cache"]
+    assert prefix["mode"] == "radix"
+    assert prefix["matched_tokens"] == 512
+    assert prefix["reused_tokens"] == 512
+    assert prefix["prefilled_tokens"] == 8
 
 
 def test_mtp_streaming_hook_buffers_blocking_output():

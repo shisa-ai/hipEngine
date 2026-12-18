@@ -936,6 +936,7 @@ class NemochonkGenerator:
                 generated_tokens=len(generated),
                 sampler_mode=sampler_mode,
                 execution_path="nemochonk_mtp_device_resident",
+                prefix_cache_mode=self._prefix_cache_mode,
             ),
             finish_details=FinishDetails(
                 reason=finish_reason,
@@ -1181,6 +1182,7 @@ class NemochonkGenerator:
                 generated_tokens=len(generated),
                 sampler_mode=sampler_mode,
                 execution_path="nemochonk_mtp_host_sampled",
+                prefix_cache_mode=self._prefix_cache_mode,
             ),
             finish_details=FinishDetails(
                 reason=finish_reason,
@@ -1392,6 +1394,8 @@ class NemochonkGenerator:
         generated_tokens: int,
         sampler_mode: str,
         execution_path: str,
+        reused_tokens: int = 0,
+        prefix_cache_mode: str = "off",
     ) -> GenerationTelemetry:
         cycles = max(0, int(stats.get("iterations", 0)))
         accepted = max(0, int(stats.get("drafts_accepted", 0)))
@@ -1437,7 +1441,17 @@ class NemochonkGenerator:
                 execution_path=execution_path,
             ),
             event="generation_complete",
-            diagnostics={"specdec2_mtp2": accounting},
+            diagnostics={
+                "specdec2_mtp2": accounting,
+                "prefix_cache": {
+                    "mode": prefix_cache_mode,
+                    "lookup": prefix_cache_mode != "off",
+                    "matched_tokens": int(reused_tokens),
+                    "reused_tokens": int(reused_tokens),
+                    "prefilled_tokens": int(prompt_tokens) - int(reused_tokens),
+                    "source_kind": "resident_session",
+                },
+            },
         )
 
     def stream_speculative_mtp_detailed(
@@ -1869,17 +1883,23 @@ class NemochonkResidentModelRunner:
         if getattr(self.generator, "_prefix_cache_mode", "off") == "off":
             return 0
         device = self._require_device_runner()
-        entry = device.match_prefix_entry(row.prompt_ids)
+        speculative = bool(getattr(row, "speculative", False))
+        if speculative and not row.prompt_hidden_ptr:
+            return 0
+        entry = device.match_prefix_entry(
+            row.prompt_ids, require_hidden=speculative
+        )
         if entry is None:
             return 0
         if time.monotonic() - entry.last_used > _NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS:
             return 0
-        # Speculative rows need the MTP hidden/KV prefix as well; until that
-        # state is checkpointed alongside the target, keep them fresh.
-        if getattr(row, "speculative", False):
-            return 0
         assert row.slot is not None
-        if not device.restore_prefix_entry(entry, slot=row.slot):
+        if not device.restore_prefix_entry(
+            entry,
+            slot=row.slot,
+            hidden_dst=int(row.prompt_hidden_ptr) if speculative else 0,
+            require_hidden=speculative,
+        ):
             return 0
         self._prefix_checkpoint_tokens = entry.tokens
         self._prefix_checkpoint_key = entry.key
@@ -1895,7 +1915,6 @@ class NemochonkResidentModelRunner:
         action = request.resident_session_cache_action
         if (
             getattr(self.generator, "_prefix_cache_mode", "off") == "off"
-            or row.speculative
             or (action is not None and action not in _SAFE_RESIDENT_CACHE_ACTIONS)
         ):
             return
@@ -1904,6 +1923,11 @@ class NemochonkResidentModelRunner:
             return
         if position > len(row.prompt_ids) or row.slot is None:
             return
+        hidden_prefix_ptr = 0
+        if row.speculative:
+            if not row.prompt_hidden_ptr:
+                return
+            hidden_prefix_ptr = int(row.prompt_hidden_ptr)
         key = request.resident_session_key
         tokens = tuple(int(token) for token in row.prompt_ids[:position])
         device.save_prefix_tokens(
@@ -1911,6 +1935,7 @@ class NemochonkResidentModelRunner:
             position,
             slot=int(row.slot),
             key=None if key is None else str(key),
+            hidden_prefix_ptr=hidden_prefix_ptr,
         )
         self._prefix_checkpoint_tokens = tokens
         self._prefix_checkpoint_key = None if key is None else str(key)
@@ -2287,6 +2312,14 @@ class NemochonkResidentModelRunner:
                 )
             if not chunk:
                 continue
+            if (
+                row.speculative
+                and row.prompt_hidden_ptr == 0
+                and int(row.request.max_tokens) > 0
+            ):
+                row.prompt_hidden_ptr = device.allocator.alloc(
+                    len(row.prompt_ids) * device.spec.hidden_size * 2
+                )
             if row.prefill_tokens_seen == 0 and row.position == 0:
                 reuse = self._prefix_reuse_tokens(row)
                 if reuse:
@@ -2295,10 +2328,6 @@ class NemochonkResidentModelRunner:
             row.prefill_tokens_seen += len(chunk)
             if int(row.request.max_tokens) == 0:
                 continue
-            if row.speculative and row.prompt_hidden_ptr == 0:
-                row.prompt_hidden_ptr = device.allocator.alloc(
-                    len(row.prompt_ids) * device.spec.hidden_size * 2
-                )
             prompt_complete = row.prefill_tokens_seen == len(row.prompt_ids)
             if prompt_complete:
                 while row.position < row.prefill_tokens_seen:
@@ -2540,6 +2569,8 @@ class NemochonkResidentModelRunner:
                 generated_tokens=len(generated),
                 sampler_mode=row.sampler_mode,
                 execution_path="nemochonk_resident_mtp_batch",
+                reused_tokens=row.reused_tokens,
+                prefix_cache_mode=self.generator._prefix_cache_mode,
             )
         else:
             telemetry = self.generator._prefix_cache_telemetry(

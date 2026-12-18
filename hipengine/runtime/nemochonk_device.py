@@ -1213,6 +1213,8 @@ class _NemochonkPrefixEntry:
     pages: tuple[int, ...]
     key: str | None = None
     last_used: float = 0.0
+    hidden_ptr: int = 0
+    hidden_bytes: int = 0
 
 
 @dataclass(slots=True)
@@ -1862,6 +1864,13 @@ class NemochonkDeviceRunner:
                 except KeyError:
                     pass
         entry.gdp_entries = []
+        if entry.hidden_ptr:
+            try:
+                self.allocator.free(entry.hidden_ptr)
+            except KeyError:
+                pass
+            entry.hidden_ptr = 0
+            entry.hidden_bytes = 0
         try:
             self._prefix_entries.remove(entry)
         except ValueError:
@@ -1887,6 +1896,7 @@ class NemochonkDeviceRunner:
         *,
         slot: int = 0,
         key: str | None = None,
+        hidden_prefix_ptr: int = 0,
     ) -> _NemochonkPrefixEntry:
         position = int(position)
         if position <= 0 or position > self.context_length:
@@ -1896,9 +1906,15 @@ class NemochonkDeviceRunner:
         token_tuple = () if tokens is None else tuple(int(token) for token in tokens)
         if token_tuple and len(token_tuple) != position:
             raise ValueError("prefix entry tokens must match its position")
+        hidden_prefix_ptr = int(hidden_prefix_ptr)
+        if hidden_prefix_ptr < 0:
+            raise ValueError("prefix hidden source pointer must be non-negative")
         # Replace an identical token entry, and evict LRU entries beyond the cap.
         for existing in list(self._prefix_entries):
             if token_tuple and existing.tokens == token_tuple:
+                if existing.hidden_ptr and not hidden_prefix_ptr:
+                    existing.last_used = time.monotonic()
+                    continue
                 self._release_prefix_entry(existing)
         while len(self._prefix_entries) >= self.max_prefix_entries:
             victim = min(self._prefix_entries, key=lambda item: item.last_used)
@@ -1918,6 +1934,16 @@ class NemochonkDeviceRunner:
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
         pages = self.kv_store.retain_prefix(slot, position)
+        hidden_bytes = position * self.spec.hidden_size * 2 if hidden_prefix_ptr else 0
+        hidden_ptr = self.allocator.alloc(hidden_bytes) if hidden_bytes else 0
+        if hidden_ptr:
+            _memcpy_async_or_sync(
+                self.runtime,
+                hidden_ptr,
+                hidden_prefix_ptr,
+                hidden_bytes,
+                HipMemcpyKind.DEVICE_TO_DEVICE,
+            )
         entry = _NemochonkPrefixEntry(
             tokens=token_tuple,
             position=position,
@@ -1925,6 +1951,8 @@ class NemochonkDeviceRunner:
             pages=pages,
             key=key,
             last_used=time.monotonic(),
+            hidden_ptr=hidden_ptr,
+            hidden_bytes=hidden_bytes,
         )
         self._prefix_entries.append(entry)
         self.prefix_checkpoint_position = position
@@ -1942,16 +1970,28 @@ class NemochonkDeviceRunner:
         *,
         slot: int = 0,
         key: str | None = None,
+        hidden_prefix_ptr: int = 0,
     ) -> _NemochonkPrefixEntry:
-        return self._save_prefix_entry(tokens, position, slot=slot, key=key)
+        return self._save_prefix_entry(
+            tokens,
+            position,
+            slot=slot,
+            key=key,
+            hidden_prefix_ptr=hidden_prefix_ptr,
+        )
 
     def match_prefix_entry(
-        self, prompt_tokens: Sequence[int]
+        self,
+        prompt_tokens: Sequence[int],
+        *,
+        require_hidden: bool = False,
     ) -> _NemochonkPrefixEntry | None:
         prompt = tuple(int(token) for token in prompt_tokens)
         best: _NemochonkPrefixEntry | None = None
         for entry in self._prefix_entries:
             if not entry.tokens or len(entry.tokens) >= len(prompt):
+                continue
+            if require_hidden and not entry.hidden_ptr:
                 continue
             if prompt[: len(entry.tokens)] != entry.tokens:
                 continue
@@ -1964,9 +2004,24 @@ class NemochonkDeviceRunner:
             self.kv_store.misses += 1
         return best
 
-    def _restore_prefix_entry(self, entry: _NemochonkPrefixEntry, slot: int = 0) -> bool:
+    def _restore_prefix_entry(
+        self,
+        entry: _NemochonkPrefixEntry,
+        slot: int = 0,
+        *,
+        hidden_dst: int = 0,
+        require_hidden: bool = False,
+    ) -> bool:
         if entry not in self._prefix_entries:
             return False
+        hidden_dst = int(hidden_dst)
+        if hidden_dst < 0:
+            return False
+        if require_hidden and (not entry.hidden_ptr or not hidden_dst):
+            return False
+        if hidden_dst and entry.hidden_ptr:
+            if entry.hidden_bytes != entry.position * self.spec.hidden_size * 2:
+                return False
         if not self.kv_store.restore_prefix(slot, entry.pages):
             return False
         live_entries = self._state_entries_for_slot(slot)
@@ -1984,6 +2039,14 @@ class NemochonkDeviceRunner:
                 live_bytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
+        if hidden_dst and entry.hidden_ptr:
+            _memcpy_async_or_sync(
+                self.runtime,
+                hidden_dst,
+                entry.hidden_ptr,
+                entry.hidden_bytes,
+                HipMemcpyKind.DEVICE_TO_DEVICE,
+            )
         self.kv_store.set_live_count(slot, entry.position)
         entry.last_used = time.monotonic()
         if int(slot) == 0:
@@ -1991,9 +2054,19 @@ class NemochonkDeviceRunner:
         return True
 
     def restore_prefix_entry(
-        self, entry: _NemochonkPrefixEntry, *, slot: int = 0
+        self,
+        entry: _NemochonkPrefixEntry,
+        *,
+        slot: int = 0,
+        hidden_dst: int = 0,
+        require_hidden: bool = False,
     ) -> bool:
-        return self._restore_prefix_entry(entry, int(slot))
+        return self._restore_prefix_entry(
+            entry,
+            int(slot),
+            hidden_dst=hidden_dst,
+            require_hidden=require_hidden,
+        )
 
     def restore_prefix_checkpoint(self, position: int, *, slot: int = 0) -> bool:
         """Restore a saved state into one slot; returns False when unavailable."""
@@ -2017,6 +2090,9 @@ class NemochonkDeviceRunner:
     def prefix_cache_observability(self) -> dict[str, Any]:
         return {
             "entries": len(self._prefix_entries),
+            "hidden_entries": sum(
+                1 for entry in self._prefix_entries if entry.hidden_ptr
+            ),
             "hits": int(self.kv_store.hits),
             "misses": int(self.kv_store.misses),
             "used_pages": self.kv_store.used_pages,

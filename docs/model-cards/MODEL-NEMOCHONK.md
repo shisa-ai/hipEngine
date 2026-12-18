@@ -18,8 +18,8 @@ while multi-token prefill above four rows and the direct-generator `strict`
 profile use the BF16 trunk. The default serving runner owns up to eight
 per-request GDP/MQA state slots backed by a shared paged KV pool with
 `KVLiveSpans` block tables, copy-on-write pages and retained shared prefixes
-(default capacity eight); it batches independent AR and MTP rows through shared
-weight passes. MTP draft candidates use a W8A16 copy of the LM head for fused
+for AR and MTP rows (default capacity eight); it batches independent AR and MTP
+rows through shared weight passes. MTP draft candidates use a W8A16 copy of the LM head for fused
 argmax; target verification keeps the BF16 LM-head weights. The checkpoint declares FP8 for its
 sparse indexer (trunk and MTP) and trunk KV cache; `HIPENGINE_NEMOCHONK_FP8=auto`
 follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
@@ -76,7 +76,7 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 94 passed
+  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 95 passed
   (spec, loader, tokenizer, reference, MXFP4/E4M3 quantization, FP8
   indexer/KV/MTP paths, GDP, sparse indexer, MXFP4 grouped and sorted experts,
   paged `KVLiveSpans` sparse MQA/indexer, shared prefix pages and copy-on-write,
@@ -212,9 +212,12 @@ libraries, 2026-12-18) against the pinned snapshot above:
   divergent slot, pool-pressure eviction and retained-prefix reuse. A 520-token
   prompt through the resident scheduler prefilled fresh in 2.241 s and reused
   512 tokens in 0.139 s on a second identical request (16.1x), with identical
-  greedy token ids and text. Paged storage did not regress the 64-token
-  throughput baseline (AR 0.940 s, fixed-depth-3 MTP 0.911 s, adaptive MTP
-  0.854 s).
+  greedy token ids and text. The same 520-token prompt through the speculative
+  path prefilled fresh in 2.358 s and reused 512 tokens in 0.211 s (11.2x)
+  with identical greedy output; MTP prefix entries store the target hidden
+  prefix rows so the drafter can be primed after target-state restore. Paged
+  storage did not regress the 64-token throughput baseline (AR 0.940 s,
+  fixed-depth-3 MTP 0.911 s, adaptive MTP 0.854 s).
 - Batched MTP qualification on `gfx1151` (real checkpoint, W8/FP8 default,
   per-request MTP state slots and paged KV): batched draft, batched all-accepted
   update and batched target verification matched AR token-for-token across
@@ -229,7 +232,10 @@ libraries, 2026-12-18) against the pinned snapshot above:
   (AR: 27.0 / 41.3 / 63.1 / 80.8 tok/s). With eight distinct 64-token prompts
   and 32 decode tokens, adaptive MTP acceptance was 179/213 drafts (84.0%) and
   aggregate MTP decode was 59.8 tok/s against 74.3 tok/s AR, so MTP remains an
-  explicit request path rather than an automatic default.
+  explicit request path rather than an automatic default. Radix prefix reuse
+  works for speculative rows as well: AR-only entries are skipped when no
+  hidden prefix exists, and a speculative entry replaces/extends the prefix
+  with hidden rows for later MTP requests.
 - HTTP serving qualification on `gfx1151` with `hipengine serve
   --max-context-tokens 2048` (eager load, default startup chat and MTP smoke):
   `/health`, `/v1/models`, non-streaming and streaming
@@ -340,9 +346,11 @@ elementwise/normalization glue.
   `declare_serving_capacity` selects 1-8) and batches AR and MTP decode rows
   with W8 rowtile4/8/16 and F32-output rowtile4/8 projection tiles. Target and
   MTP KV caches share a paged pool with copy-on-write pages; retained
-  512-token prefix entries are shared across slots and sessions for AR
-  requests. Speculative MTP rows currently prefill fresh because their hidden
-  and MTP KV prefix is not checkpointed; MTP prefix reuse remains open. Compact
+  512-token prefix entries are shared across slots and sessions for AR and MTP
+  requests. MTP prefix reuse restores target state and saved target hidden
+  rows, then re-primes the drafter over the shared prefix; the MTP KV cache
+  itself is not checkpointed, so reused MTP prefill still pays the drafter
+  pass. Compact
   DMS, stream-many, logprobs, grammar/tool constraints, multi-token stops,
   forced-token queues and thinking budgets are refused with a named
   `NotImplementedError` by request validation.
