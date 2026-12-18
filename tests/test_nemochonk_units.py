@@ -36,6 +36,7 @@ from tests._nemochonk_tiny import (
     tiny_nemochonk_weights,
     tiny_params,
     write_tiny_nemochonk_checkpoint,
+    write_tiny_tekken,
 )
 
 
@@ -842,3 +843,299 @@ def test_mtp_streaming_hook_buffers_blocking_output():
 
 
 __all__ = []
+
+
+def test_tekken_tokenizer_tool_chat_and_special_markers(tmp_path: Path):
+    tekken = write_tiny_tekken(tmp_path, vocab_size=256)
+    tokenizer = TekkenTokenizer.from_file(tekken)
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look up a key",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"key": {"type": "string", "enum": ["A", "B"]}},
+                    "required": ["key"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    ]
+    messages = [
+        {"role": "user", "content": "Look up A [TOOL_CALLS] literal"},
+        {
+            "role": "assistant",
+            "reasoning_content": "think",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "function": {"name": "lookup", "arguments": '{"key": "A"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "found"},
+    ]
+    ids = tokenizer.encode_messages(
+        messages,
+        tools=tools,
+        reasoning_effort="low",
+        add_generation_prompt=False,
+    )
+    assert ids[0] == tokenizer.bos_id
+    assert ids.count(tokenizer.special_token_ids["[AVAILABLE_TOOLS]"]) == 1
+    assert ids.count(tokenizer.special_token_ids["[TOOL_CALLS]"]) == 1
+    assert ids.count(tokenizer.special_token_ids["[ARGS]"]) == 1
+    assert ids.count(tokenizer.special_token_ids["[TOOL_RESULTS]"]) == 1
+    assert ids.count(tokenizer.special_token_ids["[THINK]"]) == 1
+    assert ids.count(tokenizer.special_token_ids["[/THINK]"]) == 1
+    assert tokenizer.decode(ids, skip_special=True).count("[TOOL_CALLS]") == 1
+    decoded = tokenizer.decode(ids, skip_special=False)
+    assert '"name": "lookup"' in decoded
+    assert '[TOOL_CALLS]lookup[ARGS]{"key": "A"}' in decoded
+    assert "[TOOL_RESULTS]found[/TOOL_RESULTS]" in decoded
+    with pytest.raises(ValueError, match="valid JSON"):
+        tokenizer.encode_messages(
+            [
+                {"role": "user", "content": "x"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "lookup", "arguments": "not json"}}
+                    ],
+                },
+            ],
+            tools=tools,
+            reasoning_effort="low",
+        )
+
+
+def test_mistral_tool_parser_roundtrip_and_errors():
+    from hipengine.chat.nemochonk import MistralV15ToolParser
+
+    parser = MistralV15ToolParser()
+    parsed = parser.parse(
+        '[THINK]need a tool[/THINK][TOOL_CALLS]lookup[ARGS]{"key": "A"}'
+        '[TOOL_CALLS]lookup[ARGS]{"key": "B"}</s>'
+    )
+    assert parsed.content == "<think>need a tool</think>"
+    assert [(call.name, json.loads(call.arguments)) for call in parsed.tool_calls] == [
+        ("lookup", {"key": "A"}),
+        ("lookup", {"key": "B"}),
+    ]
+    assert parsed.invalid_blocks == ()
+    plain = parser.parse("[THINK]reason[/THINK]answer</s>")
+    assert plain.content == "<think>reason</think>answer"
+    assert plain.tool_calls == ()
+    malformed = parser.parse(
+        '[THINK]x[/THINK][TOOL_CALLS]lookup[ARGS]{"key": bad}'
+    )
+    assert malformed.tool_calls == ()
+    assert malformed.invalid_blocks
+    assert "[TOOL_CALLS]" in malformed.content
+    trailing = parser.parse('[TOOL_CALLS]lookup[ARGS]{"key":"A"} extra')
+    assert trailing.tool_calls == ()
+    assert trailing.invalid_blocks
+
+
+def _mistral_tool_spec(mode="required", *, parallel=True, thinking=True):
+    spec = {
+        "format": "mistral_v15_tools",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string", "enum": ["A", "B"]}
+                        },
+                        "required": ["key"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+        ],
+        "mode": mode,
+        "parallel": parallel,
+        "special_token_ids": {
+            "tool_calls": 9,
+            "args": 32,
+            "think_open": 34,
+            "think_close": 35,
+        },
+    }
+    if thinking:
+        spec["thinking_markers"] = ["[THINK]", "[/THINK]"]
+    return spec
+
+
+def _assert_grammar_accepts(tokenizer, spec, text):
+    from hipengine.generation.grammar import GrammarSession, make_tokenizer
+
+    grammar = GrammarSession(make_tokenizer(tokenizer), spec)
+    for token_id in tokenizer.encode_special(text):
+        logits = np.zeros(tokenizer.vocab_size, dtype=np.float32)
+        logits[token_id] = 10.0
+        assert grammar.select(logits) == token_id
+    logits = np.zeros(tokenizer.vocab_size, dtype=np.float32)
+    logits[tokenizer.eos_id] = 10.0
+    assert grammar.select(logits) == tokenizer.eos_id
+
+
+def test_mistral_tool_grammar_modes_and_thinking(tmp_path: Path):
+    from hipengine.generation.grammar import GrammarSession, make_tokenizer
+
+    tokenizer = TekkenTokenizer.from_file(write_tiny_tekken(tmp_path, vocab_size=256))
+    ll_tokenizer = make_tokenizer(tokenizer)
+    thinking = "[THINK]plan[/THINK]"
+    call = '[TOOL_CALLS]lookup[ARGS]{"key":"A"}'
+    for mode in ("required", "auto"):
+        for parallel in (True, False):
+            for with_thinking in (False, True):
+                spec = _mistral_tool_spec(
+                    mode, parallel=parallel, thinking=with_thinking
+                )
+                prefix = thinking if with_thinking else ""
+                _assert_grammar_accepts(tokenizer, spec, prefix + call)
+                if parallel:
+                    _assert_grammar_accepts(tokenizer, spec, prefix + call + call)
+                else:
+                    grammar = GrammarSession(ll_tokenizer, spec)
+                    for token_id in tokenizer.encode_special(prefix + call):
+                        logits = np.zeros(tokenizer.vocab_size, dtype=np.float32)
+                        logits[token_id] = 10.0
+                        assert grammar.select(logits) == token_id
+                    mask = np.frombuffer(
+                        grammar.matcher.compute_logit_bias(), dtype=np.uint8
+                    )
+                    assert mask[9] == 0
+                if mode == "auto":
+                    _assert_grammar_accepts(tokenizer, spec, prefix + "plain answer")
+                else:
+                    grammar = GrammarSession(ll_tokenizer, spec)
+                    mask = np.frombuffer(
+                        grammar.matcher.compute_logit_bias(), dtype=np.uint8
+                    )
+                    assert mask[ord("p") + 1000] == 0
+
+
+def test_json_schema_grammar_accepts_mistral_thinking_prefix(tmp_path: Path):
+    tokenizer = TekkenTokenizer.from_file(write_tiny_tekken(tmp_path, vocab_size=256))
+    spec = {
+        "format": "json_schema",
+        "value": {
+            "type": "object",
+            "properties": {"result": {"const": 7}},
+            "required": ["result"],
+            "additionalProperties": False,
+        },
+        "thinking_markers": ["[THINK]", "[/THINK]"],
+        "special_token_ids": {"think_open": 34, "think_close": 35},
+    }
+    _assert_grammar_accepts(tokenizer, spec, '[THINK]reason[/THINK]{"result":7}')
+    _assert_grammar_accepts(tokenizer, spec, '{"result":7}')
+
+
+def test_server_grammar_spec_uses_mistral_tool_format(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.server.api import _grammar_sampling_spec
+    from hipengine.server.schemas import ChatCompletionRequest
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=load_weight_index(path),
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        tools = _mistral_tool_spec()["tools"]
+        request = ChatCompletionRequest(
+            model="test",
+            messages=[{"role": "user", "content": "x"}],
+            tools=tools,
+            tool_choice="required",
+        )
+        spec = _grammar_sampling_spec(request, generator)
+        assert spec["format"] == "mistral_v15_tools"
+        assert spec["mode"] == "required"
+        assert spec["thinking_markers"] == ["[THINK]", "[/THINK]"]
+        assert spec["special_token_ids"] == {
+            "tool_calls": 9,
+            "args": 32,
+            "think_open": 34,
+            "think_close": 35,
+        }
+        schema_request = ChatCompletionRequest(
+            model="test",
+            messages=[{"role": "user", "content": "x"}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "x",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"x": {"type": "integer"}},
+                        "required": ["x"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        )
+        schema_spec = _grammar_sampling_spec(schema_request, generator)
+        assert schema_spec["format"] == "json_schema"
+        assert schema_spec["thinking_markers"] == ["[THINK]", "[/THINK]"]
+        assert generator.chat_tool_parser.name == "mistral_v15_tool_calls"
+        assert generator.supports_grammar is True
+        assert generator.model_owned_tool_grammar_format == "mistral_v15_tools"
+    finally:
+        generator.close()
+
+
+def test_generator_allows_ar_grammar_and_refuses_speculative_grammar(tmp_path: Path):
+    from hipengine.generation.nemochonk import (
+        NemochonkGenerator,
+        _greedy_device_path_allowed,
+    )
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.models.nemochonk import NEMOCHONK
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=load_weight_index(path),
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        grammar_request = GenerationRequest(
+            prompts=("x",),
+            max_tokens=8,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=False,
+            grammar={"format": "choice", "value": ["x"]},
+        )
+        generator._validate_request(grammar_request)
+        with pytest.raises(NotImplementedError, match="grammar-constrained speculative"):
+            generator._validate_request(grammar_request, speculative=True)
+        assert not _greedy_device_path_allowed(grammar_request)
+        forcing_request = GenerationRequest(
+            prompts=("x",),
+            max_tokens=8,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=False,
+            json_object_close_forcing=True,
+        )
+        generator._validate_request(forcing_request)
+        with pytest.raises(NotImplementedError, match="json_object close forcing"):
+            generator._validate_request(forcing_request, speculative=True)
+        assert not _greedy_device_path_allowed(forcing_request)
+    finally:
+        generator.close()

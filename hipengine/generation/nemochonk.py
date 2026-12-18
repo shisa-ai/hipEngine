@@ -5,13 +5,14 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from hipengine.chat.nemochonk import MistralV15ToolParser
 from hipengine.dispatch import RequestState, SlotMove, WorkItem
 from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
 from hipengine.generation.deadline import (
@@ -107,9 +108,12 @@ def _greedy_device_path_allowed(request: GenerationRequest) -> bool:
 
     Stop token ids and multi-token stop sequences only control when decoding
     stops; next-token selection is still a pure argmax, so the device path
-    handles them.
+    handles them. Grammar masks and tokenizer-aware output constraints change
+    the support and require the host selection path.
     """
 
+    if getattr(request, "grammar", None) is not None:
+        return False
     blockers = set(sampler_fast_path_blockers(request))
     return not (blockers - {"stop_token_ids", "stop_token_sequences"})
 
@@ -167,6 +171,7 @@ def render_nemochonk_chat_prompt(
     enable_thinking: bool = True,
     add_generation_prompt: bool = True,
     reasoning_effort: str | None = None,
+    special_markers: Mapping[str, int] | None = None,
 ) -> str:
     """Render a Mistral v15 chat transcript to prompt text plus exact ids.
 
@@ -176,8 +181,6 @@ def render_nemochonk_chat_prompt(
     text inside message content as structural delimiters.
     """
 
-    if tools:
-        raise NotImplementedError("NemoChonk server tool-call rendering is not implemented")
     normalized = [
         message.model_dump() if hasattr(message, "model_dump") else dict(message)
         for message in messages
@@ -186,9 +189,11 @@ def render_nemochonk_chat_prompt(
         normalized = [{"role": "user", "content": ""}]
     token_ids = tokenizer.encode_messages(
         normalized,
+        tools=tools,
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         add_generation_prompt=add_generation_prompt,
+        special_markers=special_markers,
     )
     rendered = tokenizer.decode(token_ids, skip_special=False)
     return _RenderedChatPrompt(rendered, token_ids)
@@ -211,6 +216,7 @@ class NemochonkGenerator:
     _runner: NemochonkDeviceRunner | None = field(default=None, init=False, repr=False)
     _mtp_runner: NemochonkMTPDeviceRunner | None = field(default=None, init=False, repr=False)
     _resident_model_runner: Any | None = field(default=None, init=False, repr=False)
+    _vision_runner: Any | None = field(default=None, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _load_seconds: float | None = field(default=None, init=False, repr=False)
@@ -226,8 +232,16 @@ class NemochonkGenerator:
     )
     _prefix_checkpoint_key: str | None = field(default=None, init=False, repr=False)
     _prefix_checkpoint_at: float | None = field(default=None, init=False, repr=False)
+    _grammar_tokenizer: Any | None = field(default=None, init=False, repr=False)
 
+    chat_tool_parser: MistralV15ToolParser = field(
+        default_factory=MistralV15ToolParser, init=False, repr=False
+    )
     supports_speculative_mtp = False
+    supports_grammar = True
+    model_owned_tool_grammar = True
+    model_owned_tool_grammar_format = "mistral_v15_tools"
+    grammar_thinking_markers = ("[THINK]", "[/THINK]")
     supports_stream_many = False
     supports_resident_session_kv = True
     supports_stream_logprobs = True
@@ -235,6 +249,100 @@ class NemochonkGenerator:
     server_plain_ar_max_active_requests = 8
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
+    vision_media_input = "items"
+    vision_uses_chat_template = True
+
+    @property
+    def supports_vision(self) -> bool:
+        return self.spec.vision is not None
+
+    @property
+    def vision_prompt_marker(self) -> str:
+        from hipengine.generation.nemochonk_multimodal import NEMOCHONK_IMAGE_MARKER
+
+        return NEMOCHONK_IMAGE_MARKER
+
+    @property
+    def vision_max_pixels(self) -> int:
+        vision = self.spec.vision
+        return 0 if vision is None else int(vision.max_image_size) ** 2
+
+    @property
+    def grammar_special_token_ids(self) -> dict[str, int]:
+        ids = self.tokenizer.special_token_ids
+        names = {
+            "tool_calls": "[TOOL_CALLS]",
+            "args": "[ARGS]",
+            "think_open": "[THINK]",
+            "think_close": "[/THINK]",
+        }
+        missing = [name for name in names.values() if name not in ids]
+        if missing:
+            raise ValueError(
+                "NemoChonk tokenizer is missing grammar control tokens: "
+                + ", ".join(missing)
+            )
+        return {role: int(ids[name]) for role, name in names.items()}
+
+    @property
+    def grammar_tokenizer(self):
+        from hipengine.generation.grammar import make_tokenizer
+
+        with self._lock:
+            if self._grammar_tokenizer is None:
+                self._grammar_tokenizer = make_tokenizer(self.tokenizer)
+            return self._grammar_tokenizer
+
+    def _grammar_session(self, request: GenerationRequest):
+        if request.grammar is None:
+            return None
+        from hipengine.generation.grammar import GrammarSession
+
+        return GrammarSession(self.grammar_tokenizer, request.grammar)
+
+    def _row_sampling_state(
+        self,
+        request: GenerationRequest,
+        prompt_ids: Sequence[int],
+        row_index: int,
+    ) -> RowSamplingState:
+        return RowSamplingState(
+            prompt_tokens=prompt_ids,
+            seed=row_seed_for_index(request, row_index),
+            row_index=row_index,
+            json_object_close_forcing=bool(request.json_object_close_forcing),
+        )
+
+    def _select_token_for_row(
+        self,
+        logits: np.ndarray,
+        request: GenerationRequest,
+        state: RowSamplingState,
+        grammar: Any | None,
+    ):
+        scores = logits if grammar is None else grammar.mask_logits(logits)
+        params = (
+            request
+            if request.eos_token_id is not None
+            else replace(request, eos_token_id=self.tokenizer.eos_id)
+        )
+        selection = select_token(
+            scores,
+            params,
+            state,
+            token_text_for_id=self.tokenizer.decode_token,
+        )
+        if grammar is not None:
+            if not np.isfinite(scores[int(selection.token_id)]):
+                raise ValueError("grammar selected a disallowed token")
+            grammar.accept_token(int(selection.token_id))
+        if state.has_token_text_constraint:
+            state.observe_selected_token_text(
+                self.tokenizer.decode_token(int(selection.token_id)),
+                remaining_tokens=int(request.max_tokens) - int(state.step_index),
+                encode_text=self.tokenizer.encode,
+            )
+        return selection
 
     def __post_init__(self) -> None:
         self.model_path = Path(self.weight_index.model_path).expanduser().resolve()
@@ -401,6 +509,13 @@ class NemochonkGenerator:
         add_generation_prompt: bool = True,
         reasoning_effort: str | None = None,
     ) -> str:
+        special_markers = None
+        if self.spec.vision is not None:
+            from hipengine.generation.nemochonk_multimodal import NEMOCHONK_IMAGE_MARKER
+
+            special_markers = {
+                NEMOCHONK_IMAGE_MARKER: int(self.tokenizer.special_token_ids["[IMG]"])
+            }
         return render_nemochonk_chat_prompt(
             messages,
             self.tokenizer,
@@ -408,6 +523,7 @@ class NemochonkGenerator:
             enable_thinking=enable_thinking,
             add_generation_prompt=add_generation_prompt,
             reasoning_effort=reasoning_effort,
+            special_markers=special_markers,
         )
 
     def speculative_candidate_budget_default(self) -> int:
@@ -538,11 +654,32 @@ class NemochonkGenerator:
         self._mtp_runner = mtp_runner
         return mtp_runner
 
+    def _ensure_vision_runner(self):
+        if self._vision_runner is not None:
+            return self._vision_runner
+        vision = self.spec.vision
+        if vision is None:
+            raise NemochonkCapabilityMiss(
+                "checkpoint declares no vision_encoder; image input is unavailable"
+            )
+        from hipengine.runtime.nemochonk_vision import NemochonkVisionRunner
+
+        runner = NemochonkVisionRunner(
+            self.weight_index,
+            self.spec,
+            backend=self.backend,
+        )
+        self._vision_runner = runner
+        return runner
+
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+            if self._vision_runner is not None:
+                self._vision_runner.close()
+                self._vision_runner = None
             if self._resident_model_runner is not None:
                 runner = self._resident_model_runner
                 self._resident_model_runner = None
@@ -596,6 +733,123 @@ class NemochonkGenerator:
                 )
             return tuple(outputs)
 
+    def _multimodal_prompt_ids(
+        self,
+        prompt: Any,
+        grids: Sequence[tuple[int, int]],
+    ) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
+        from hipengine.generation.nemochonk_multimodal import (
+            NEMOCHONK_IMAGE_MARKER,
+            expand_nemochonk_image_tokens,
+        )
+
+        vision = self.spec.vision
+        if vision is None:
+            raise NotImplementedError("checkpoint declares no vision_encoder")
+        image_token = int(self.tokenizer.special_token_ids["[IMG]"])
+        token_ids = getattr(prompt, "token_ids", None)
+        if token_ids is not None:
+            base = tuple(int(token) for token in token_ids)
+        else:
+            text = str(prompt)
+            marker = NEMOCHONK_IMAGE_MARKER
+            if marker not in text:
+                if len(grids) and text.count("[IMG]") == len(grids):
+                    text = text.replace("[IMG]", marker)
+                elif grids:
+                    text = "".join(marker for _ in grids) + text
+            rendered = render_nemochonk_chat_prompt(
+                [{"role": "user", "content": text}],
+                self.tokenizer,
+                enable_thinking=True,
+                add_generation_prompt=True,
+                special_markers={marker: image_token},
+            )
+            base = tuple(int(token) for token in rendered.token_ids)
+        return expand_nemochonk_image_tokens(base, grids, vision)
+
+    def count_multimodal_tokens(self, prompt: Any, image: Any) -> int:
+        """Count expanded image-prompt tokens without loading the vision tower."""
+
+        from hipengine.generation.nemochonk_multimodal import (
+            nemochonk_image_grid,
+            nemochonk_image_rgb,
+            nemochonk_media_images,
+        )
+
+        with self._lock:
+            self._require_open()
+            vision = self.spec.vision
+            if vision is None:
+                raise NotImplementedError("checkpoint declares no vision_encoder")
+            grids = []
+            for value in nemochonk_media_images(image):
+                rgb = nemochonk_image_rgb(value)
+                grids.append(nemochonk_image_grid(rgb.shape[0], rgb.shape[1], vision))
+            ids, _spans = self._multimodal_prompt_ids(prompt, grids)
+            return len(ids)
+
+    def generate_multimodal_detailed(
+        self,
+        prompt: Any,
+        image: Any,
+        request: GenerationRequest,
+    ) -> GenerationOutput:
+        """Encode ordered images and generate from the image-aware prompt."""
+
+        from dataclasses import replace
+
+        from hipengine.generation.nemochonk_multimodal import (
+            nemochonk_embedding_overrides,
+            nemochonk_media_images,
+            preprocess_nemochonk_image,
+        )
+
+        self._validate_request(request)
+        if len(request.prompts) != 1:
+            raise ValueError("NemoChonk image generation requires one prompt per request")
+        with self._lock:
+            self._require_open()
+            vision_config = self.spec.vision
+            if vision_config is None:
+                raise NotImplementedError("checkpoint declares no vision_encoder")
+            raise_if_generation_deadline_expired(request)
+            images = tuple(
+                preprocess_nemochonk_image(value, vision_config)
+                for value in nemochonk_media_images(image)
+            )
+            if not images:
+                raise ValueError("NemoChonk image input requires at least one image")
+            ids, spans = self._multimodal_prompt_ids(prompt, [item.grid for item in images])
+            self._validate_prompt_length(len(ids), request.max_tokens)
+            if request.max_tokens == 0:
+                return GenerationOutput(
+                    text="",
+                    generated_token_ids=(),
+                    prompt_tokens=len(ids),
+                    finish_details=FinishDetails(
+                        reason="length", length_limit=0, sampler_mode="greedy", phase="decode"
+                    ),
+                )
+            vision = self._ensure_vision_runner()
+            features = [vision.encode(item, request=request) for item in images]
+            overrides = nemochonk_embedding_overrides(features, spans)
+            runner = self._ensure_runner()
+            runner.clear_prefix_checkpoint()
+            self._prefix_checkpoint_tokens = ()
+            self._prefix_checkpoint_key = None
+            self._prefix_checkpoint_at = None
+            prepared = replace(request, prompts=(ids,))
+            result = self._generate_row(
+                runner,
+                prepared,
+                0,
+                ids,
+                reuse_tokens=0,
+                embedding_overrides=overrides,
+            )
+            return replace(result, prompt_tokens=len(ids))
+
     def _prompt_ids(self, request: GenerationRequest, row_index: int) -> Sequence[int]:
         prompt_ids = request.prompt_token_ids(row_index, self.tokenize)
         if not prompt_ids:
@@ -613,6 +867,28 @@ class NemochonkGenerator:
                 f"prompt of {prompt_tokens} tokens plus {max_tokens} generated "
                 f"tokens exceeds the {self.context_length}-token context"
             )
+
+    def _decode_generated(
+        self,
+        generated: Sequence[int],
+        *,
+        finish_reason: str | None = None,
+    ) -> str:
+        """Decode output while omitting the terminal default EOS marker.
+
+        NemoChonk keeps special tokens in decoded text so ``[THINK]`` and
+        ``[TOOL_CALLS]`` survive for the chat parser. The default ``</s>`` EOS
+        marker is still a stop marker rather than visible completion text.
+        """
+
+        tokens = list(int(token) for token in generated)
+        if (
+            tokens
+            and finish_reason == "stop"
+            and tokens[-1] == int(self.tokenizer.eos_id)
+        ):
+            tokens = tokens[:-1]
+        return self.tokenizer.decode(tokens, skip_special=False)
 
     def _prefix_cache_telemetry(
         self,
@@ -701,6 +977,7 @@ class NemochonkGenerator:
         *,
         reuse_tokens: int = 0,
         request: GenerationRequest | None = None,
+        embedding_overrides: Mapping[int, np.ndarray] | None = None,
     ) -> np.ndarray:
         start = int(reuse_tokens)
         if start:
@@ -716,8 +993,9 @@ class NemochonkGenerator:
             result = runner.forward(
                 part,
                 compute_logits=last,
+                embedding_overrides=embedding_overrides,
             )
-            if request is not None:
+            if request is not None and embedding_overrides is None:
                 self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
             if last:
                 logits = result
@@ -972,7 +1250,7 @@ class NemochonkGenerator:
         finally:
             if prefill_hidden:
                 runner.runtime.free(prefill_hidden)
-        text = self.tokenizer.decode(generated, skip_special=False)
+        text = self._decode_generated(generated, finish_reason=finish_reason)
         stats["emitted_tokens"] = len(generated)
         self.last_mtp_stats = stats
         self.last_generation_seconds = time.perf_counter() - started
@@ -1225,7 +1503,7 @@ class NemochonkGenerator:
                 draft_logits = np.asarray(step_logits[-1], dtype=np.float32)
                 draft_hidden = np.asarray(step_hidden[-1], dtype=np.float32)
                 root_token = bonus
-        text = self.tokenizer.decode(generated, skip_special=False)
+        text = self._decode_generated(generated, finish_reason=finish_reason)
         stats["emitted_tokens"] = len(generated)
         self.last_mtp_stats = stats
         self.last_generation_seconds = time.perf_counter() - started
@@ -1291,6 +1569,7 @@ class NemochonkGenerator:
         prompt_ids: Sequence[int],
         *,
         reuse_tokens: int = 0,
+        embedding_overrides: Mapping[int, np.ndarray] | None = None,
     ) -> GenerationOutput:
         """Pure greedy AR path keeping logits on device for GPU argmax."""
 
@@ -1306,8 +1585,13 @@ class NemochonkGenerator:
         for offset in range(start, len(prompt_ids), chunk):
             part = prompt_ids[offset : offset + chunk]
             last = offset + len(part) >= len(prompt_ids)
-            logits_ptr, _ = runner.forward_device(part, compute_logits=last)
-            self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
+            logits_ptr, _ = runner.forward_device(
+                part,
+                compute_logits=last,
+                embedding_overrides=embedding_overrides,
+            )
+            if embedding_overrides is None:
+                self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
         if logits_ptr == 0:
             raise RuntimeError("the NemoChonk prompt pass returned no logits")
         state = RowSamplingState(
@@ -1348,7 +1632,7 @@ class NemochonkGenerator:
             logits_ptr, _ = runner.forward_device([token_id], compute_logits=True)
             token_id = int(runner.argmax_logits(logits_ptr, 1)[0])
             state.observe(token_id)
-        text = self.tokenizer.decode(generated, skip_special=False)
+        text = self._decode_generated(generated, finish_reason=finish_reason)
         self.last_generation_seconds = time.perf_counter() - started
         return GenerationOutput(
             text=text,
@@ -1377,6 +1661,7 @@ class NemochonkGenerator:
         prompt_ids: Sequence[int],
         *,
         reuse_tokens: int = 0,
+        embedding_overrides: Mapping[int, np.ndarray] | None = None,
     ) -> GenerationOutput:
         if _greedy_device_path_allowed(request):
             return self._generate_row_greedy_gpu(
@@ -1385,6 +1670,7 @@ class NemochonkGenerator:
                 row_index,
                 prompt_ids,
                 reuse_tokens=reuse_tokens,
+                embedding_overrides=embedding_overrides,
             )
         started = time.perf_counter()
         row_logits = self._prefill(
@@ -1392,12 +1678,10 @@ class NemochonkGenerator:
             prompt_ids,
             reuse_tokens=reuse_tokens,
             request=request,
+            embedding_overrides=embedding_overrides,
         )
-        state = RowSamplingState(
-            prompt_tokens=prompt_ids,
-            seed=row_seed_for_index(request, row_index),
-            row_index=row_index,
-        )
+        state = self._row_sampling_state(request, prompt_ids, row_index)
+        grammar = self._grammar_session(request)
         generated: list[int] = []
         finish_reason = "length"
         eos_token_id: int | None = None
@@ -1413,11 +1697,11 @@ class NemochonkGenerator:
         token_logprobs: list[TokenLogprob] = []
         for step in range(request.max_tokens):
             raise_if_generation_deadline_expired(request)
-            selection = select_token(
+            selection = self._select_token_for_row(
                 row_logits,
                 request,
                 state,
-                token_text_for_id=self.tokenizer.decode_token,
+                grammar,
             )
             sampler_mode = "greedy" if request.temperature <= 0.0 else str(selection.mode.value)
             token_id = int(selection.token_id)
@@ -1448,7 +1732,7 @@ class NemochonkGenerator:
                 break
             next_logits = runner.forward([token_id])
             row_logits = np.asarray(next_logits[0], dtype=np.float32)
-        text = self.tokenizer.decode(generated, skip_special=False)
+        text = self._decode_generated(generated, finish_reason=finish_reason)
         self.last_generation_seconds = time.perf_counter() - started
         return GenerationOutput(
             text=text,
@@ -1563,12 +1847,12 @@ class NemochonkGenerator:
     # -- refusals ----------------------------------------------------------
     def _validate_request(self, request: GenerationRequest, *, speculative: bool = False) -> None:
         blockers: list[str] = []
-        if request.grammar is not None:
-            blockers.append("grammar-constrained decoding")
+        if request.grammar is not None and speculative:
+            blockers.append("grammar-constrained speculative decoding")
         if request.tool_call_constraint is not None:
             blockers.append("tool-call constraints")
-        if request.json_object_close_forcing:
-            blockers.append("json_object close forcing")
+        if request.json_object_close_forcing and speculative:
+            blockers.append("json_object close forcing with speculative MTP")
         if (
             request.thinking_hard_token_cap is not None
             or request.thinking_close_token_ids
@@ -1606,6 +1890,7 @@ class _NemochonkResidentRow:
     prompt_ids: tuple[int, ...]
     row_index: int
     sampling: RowSamplingState
+    grammar: Any | None = None
     slot: int | None = None
     prefill_tokens_seen: int = 0
     position: int = 0
@@ -1796,11 +2081,10 @@ class NemochonkResidentModelRunner:
                 request=request,
                 prompt_ids=prompt_ids,
                 row_index=row_index,
-                sampling=RowSamplingState(
-                    prompt_tokens=prompt_ids,
-                    seed=row_seed_for_index(request, row_index),
-                    row_index=row_index,
+                sampling=self.generator._row_sampling_state(
+                    request, prompt_ids, row_index
                 ),
+                grammar=self.generator._grammar_session(request),
             )
 
     def speculative_desired_candidate_count(self, request: GenerationRequest) -> int:
@@ -1923,11 +2207,10 @@ class NemochonkResidentModelRunner:
             row.prompt_hidden_ptr = 0
         if row.speculative and self._mtp_runner is not None:
             self._mtp_runner.reset_slot(slot)
-        row.sampling = RowSamplingState(
-            prompt_tokens=row.prompt_ids,
-            seed=row_seed_for_index(row.request, row.row_index),
-            row_index=row.row_index,
+        row.sampling = self.generator._row_sampling_state(
+            row.request, row.prompt_ids, row.row_index
         )
+        row.grammar = self.generator._grammar_session(row.request)
 
     def rollback_admission(self, request: RequestState) -> None:
         row = self._rows.get(int(request.request_id))
@@ -2024,11 +2307,11 @@ class NemochonkResidentModelRunner:
             row.sampler_mode = "greedy"
         else:
             logits = device.copy_logits_row(logits_ptr, index, int(row_count))
-            selection = select_token(
+            selection = self.generator._select_token_for_row(
                 logits,
                 request,
                 row.sampling,
-                token_text_for_id=self.generator.tokenizer.decode_token,
+                row.grammar,
             )
             token_id = int(selection.token_id)
             row.sampler_mode = (
@@ -2750,8 +3033,15 @@ class NemochonkResidentModelRunner:
                 row.generated_logprobs.append(token_logprob)
                 row.next_token_logprob = None
             finish = self._finish_details_for(row, token_id)
+            decode_ids = row.generated_ids
+            if (
+                finish is not None
+                and finish.reason == "stop"
+                and int(token_id) == int(self.generator.tokenizer.eos_id)
+            ):
+                decode_ids = row.generated_ids[:-1]
             full_text = self.generator.tokenizer.decode(
-                row.generated_ids, skip_special=False
+                decode_ids, skip_special=False
             )
             if not full_text.startswith(row.decoded_text):
                 raise RuntimeError(
@@ -2816,11 +3106,11 @@ class NemochonkResidentModelRunner:
                     logits = device.copy_logits_row(
                         logits_ptr, index, len(advancing)
                     )
-                    selection = select_token(
+                    selection = self.generator._select_token_for_row(
                         logits,
                         row.request,
                         row.sampling,
-                        token_text_for_id=self.generator.tokenizer.decode_token,
+                        row.grammar,
                     )
                     next_token = int(selection.token_id)
                     row.sampler_mode = (
@@ -2875,7 +3165,10 @@ class NemochonkResidentModelRunner:
                 reused_tokens=row.reused_tokens,
             )
         self._outputs[request_id] = GenerationOutput(
-            text=self.generator.tokenizer.decode(generated, skip_special=False),
+            text=self.generator._decode_generated(
+                generated,
+                finish_reason=None if finish is None else finish.reason,
+            ),
             token_logprobs=(
                 ()
                 if row.speculative

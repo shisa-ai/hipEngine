@@ -4,7 +4,7 @@ import re
 from copy import deepcopy
 
 import numpy as np
-from llguidance import LLMatcher, LLTokenizer, StructTag, grammar_from
+from llguidance import LLMatcher, LLTokenizer, StructTag, TokenizerWrapper, grammar_from
 
 
 def _literal(value):
@@ -102,7 +102,126 @@ def xml_tool_grammar(tools, *, mode="auto", selected_name=None, parallel=True):
     return json.dumps(dict(grammars=[root,*required_rules]))
 
 
+
+def _special_token_lark(token_id):
+    if isinstance(token_id, bool) or not isinstance(token_id, int) or token_id < 0:
+        raise ValueError(f"invalid special token id {token_id!r}")
+    return f"<[{token_id}]>"
+
+
+_MISTRAL_SPECIAL_DEFAULTS = {
+    "tool_calls": 9,
+    "args": 32,
+    "think_open": 34,
+    "think_close": 35,
+}
+
+
+def _mistral_special_ids(spec):
+    special_ids = dict(_MISTRAL_SPECIAL_DEFAULTS)
+    provided = spec.get("special_token_ids") if isinstance(spec, dict) else None
+    if isinstance(provided, dict):
+        for key in special_ids:
+            if key in provided and provided[key] is not None:
+                special_ids[key] = provided[key]
+    return special_ids
+
+
+def _mistral_thinking_rule(special_ids):
+    return (
+        f"thinking: {_special_token_lark(special_ids['think_open'])} "
+        f"/(.|\\n)*/ {_special_token_lark(special_ids['think_close'])}"
+    )
+
+
+def _mistral_grammar(spec):
+    """Build the complete JSON grammar document for Mistral tools."""
+
+    thinking = bool(spec.get("thinking_markers"))
+    tools = spec.get("tools") or ()
+    mode = spec.get("mode", "auto")
+    parallel = bool(spec.get("parallel", True))
+    selected_name = spec.get("name")
+    ids = _mistral_special_ids(spec)
+    tool_calls = _special_token_lark(ids["tool_calls"])
+    args = _special_token_lark(ids["args"])
+    call_rules = []
+    for tool in tools:
+        function = tool.get("function", tool)
+        name = function["name"]
+        if (
+            not isinstance(name, str)
+            or not name
+            or re.search(r"[\[\]<>\s]", name)
+        ):
+            raise ValueError("tool name cannot be represented by the Mistral protocol")
+        if selected_name is not None and name != selected_name:
+            continue
+        schema = deepcopy(function.get("parameters", {"type": "object", "properties": {}}))
+        if schema is None:
+            schema = {"type": "object", "properties": {}}
+        if not isinstance(schema, dict):
+            raise ValueError("Mistral tool parameters must be an object schema")
+        if schema.get("type", "object") != "object":
+            raise ValueError("Mistral tools require an object schema")
+        call_rules.append(
+            f'call_{len(call_rules)}: {tool_calls} {_literal(name)} {args} '
+            f"%json {json.dumps(schema, ensure_ascii=False)}"
+        )
+    if not call_rules:
+        raise ValueError("no available tool for requested tool choice")
+    prefix = "thinking? " if thinking else ""
+    thinking_rule = ("\n" + _mistral_thinking_rule(ids)) if thinking else ""
+    call_alias = "call: " + " | ".join(
+        f"call_{index}" for index in range(len(call_rules))
+    )
+    call_body = "\n".join(call_rules) + "\n" + call_alias
+    if mode == "auto":
+        repetition = "(call text)*" if parallel else "(call text)?"
+        tool_root_lark = (
+            f"start: {prefix}text {repetition}\n"
+            "text: /(.|\\n)*/"
+            f"{thinking_rule}\n{call_body}"
+        )
+    else:
+        if parallel:
+            start = f"start: {prefix}call (call)*"
+        else:
+            start = f"start: {prefix}call_0"
+        tool_root_lark = start + f"{thinking_rule}\n{call_body}"
+    answer = spec.get("answer")
+    if answer is not None and mode == "auto":
+        answer_body = _compile_body(answer)
+        if answer_body.lstrip().startswith("{"):
+            answer_grammars = json.loads(answer_body)["grammars"]
+        else:
+            answer_grammars = [{"lark_grammar": answer_body}]
+        answer_inner_name = "answer_inner"
+        answer_grammars[0]["name"] = answer_inner_name
+        answer_start = f"start: {prefix}@{answer_inner_name}"
+        if thinking:
+            answer_start += "\n" + _mistral_thinking_rule(ids)
+        answer_root = {"name": "answer_root", "lark_grammar": answer_start}
+        tool_root = {"name": "tool_root", "lark_grammar": tool_root_lark}
+        combined = {
+            "name": "combined_root",
+            "lark_grammar": "start: @tool_root | @answer_root",
+        }
+        return json.dumps(
+            {
+                "grammars": [
+                    combined,
+                    tool_root,
+                    answer_root,
+                    *answer_grammars,
+                ]
+            }
+        )
+    return json.dumps({"grammars": [{"name": "root", "lark_grammar": tool_root_lark}]})
+
 def _compile_body(spec):
+    if spec["format"] in {"mistral_tools", "mistral_v15_tools"}:
+        return _mistral_grammar(spec)
     if spec["format"] == "qwen4exp_tools":
         if spec.get("answer") is not None and spec["mode"]=="auto":
             calls = json.loads(xml_tool_grammar(spec["tools"],mode="required",selected_name=spec.get("name"),
@@ -123,6 +242,24 @@ def _compile_body(spec):
 
 def compile_spec(spec):
     body = _compile_body(spec)
+    thinking_markers = spec.get("thinking_markers")
+    if thinking_markers and spec.get("format") not in {"mistral_tools", "mistral_v15_tools"}:
+        if not isinstance(thinking_markers, (list, tuple)) or len(thinking_markers) != 2:
+            raise ValueError("thinking_markers must be a pair of marker strings")
+        ids = _mistral_special_ids(spec)
+        grammars = json.loads(body)["grammars"] if body.lstrip().startswith("{") else [
+            {"name": "answer", "lark_grammar": body}]
+        first_name = grammars[0].get("name") or "answer"
+        grammars[0]["name"] = first_name
+        root = {
+            "name": "thinking_root",
+            "lark_grammar": (
+                f"start: thinking? @{first_name}\n"
+                f"thinking: {_special_token_lark(ids['think_open'])} "
+                f"/(.|\\n)*/ {_special_token_lark(ids['think_close'])}"
+            ),
+        }
+        return json.dumps({"grammars": [root, *grammars]})
     if not spec.get("reasoning_open"):
         return body
     grammars = json.loads(body)["grammars"] if body.lstrip().startswith("{") else [
@@ -179,6 +316,32 @@ class GrammarSession:
         return token
 
 
+class _TekkenTokenizerAdapter:
+    """llguidance TokenizerWrapper adapter for the torch-free Tekken tokenizer."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.eos_token_id = int(tokenizer.eos_id)
+        self.bos_token_id = int(tokenizer.bos_id)
+        self.tokens = tuple(
+            str(token).encode("utf-8") for token in tokenizer.special_tokens
+        ) + tuple(tokenizer.token_bytes)
+        self.special_token_ids = tuple(range(int(tokenizer.num_special_tokens)))
+
+    def __call__(self, value):
+        if isinstance(value, (bytes, bytearray)):
+            raise TypeError("Tekken tokenizer adapter expects text")
+        return [int(token) for token in self.tokenizer.encode_special(value)]
+
+
 def make_tokenizer(tokenizer):
-    return LLTokenizer(tokenizer.encoder.to_str(),n_vocab=len(tokenizer.tokens),
-                       eos_token=tokenizer.eos_token_id)
+    if hasattr(tokenizer, "encoder") and hasattr(tokenizer, "tokens"):
+        return LLTokenizer(tokenizer.encoder.to_str(),n_vocab=len(tokenizer.tokens),
+                           eos_token=tokenizer.eos_token_id)
+    if hasattr(tokenizer, "encode_special") and hasattr(tokenizer, "token_bytes"):
+        return LLTokenizer(
+            TokenizerWrapper(_TekkenTokenizerAdapter(tokenizer)),
+            n_vocab=int(tokenizer.vocab_size),
+            eos_token=int(tokenizer.eos_id),
+        )
+    raise TypeError("unsupported tokenizer for grammar masks")

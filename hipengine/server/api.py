@@ -8104,11 +8104,16 @@ def create_app(config: ServerConfig, *, llm: Any | None = None) -> FastAPI:
         has_media = request_has_media(request.messages)
         if has_media and attached_engine is None:
             attached_engine = get_llm()
+        vision_target = (
+            _model_chat_protocol_target(attached_engine, initialize=True)
+            if has_media and attached_engine is not None
+            else attached_engine
+        )
         multimodal_capable = bool(
             config.vision_model is not None
             or (
-                attached_engine is not None
-                and getattr(attached_engine, "supports_vision", False)
+                vision_target is not None
+                and getattr(vision_target, "supports_vision", False)
             )
         )
         try:
@@ -13811,13 +13816,23 @@ def _grammar_sampling_spec(request, engine):
     if tools:
         mode,name = tool_choice_mode(request.tool_choice)
         if mode!="none" and getattr(target,"model_owned_tool_grammar",False):
-            spec = {"format":"qwen4exp_tools","tools":tools,
+            grammar_format = str(
+                getattr(target, "model_owned_tool_grammar_format", "qwen4exp_tools")
+            )
+            spec = {"format":grammar_format,"tools":tools,
                     "mode":"required" if mode in {"required","function"} else "auto",
                     "name":name,"answer":spec,"parallel":request.parallel_tool_calls is not False}
     if spec is not None:
+        thinking_markers = getattr(target, "grammar_thinking_markers", None)
+        special_ids = getattr(target, "grammar_special_token_ids", None)
+        if special_ids is not None:
+            spec["special_token_ids"] = dict(special_ids)
         if isinstance(request,ChatCompletionRequest):
-            thinking = _thinking_control_from_request(request,chat_default_max_tokens=None)
-            spec["reasoning_open"] = _model_template_thinking_enabled(thinking)
+            if thinking_markers:
+                spec["thinking_markers"] = list(thinking_markers)
+            else:
+                thinking = _thinking_control_from_request(request,chat_default_max_tokens=None)
+                spec["reasoning_open"] = _model_template_thinking_enabled(thinking)
         from hipengine.generation.grammar import compile_spec
         from llguidance import LLMatcher
         try:

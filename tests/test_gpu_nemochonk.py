@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import time
 from pathlib import Path
 
@@ -2619,7 +2620,10 @@ def test_device_paged_pool_evicts_prefix_entries_on_pressure(tmp_path: Path):
 
 def test_generator_named_serving_feature_refusals(tmp_path: Path):
     from hipengine.generation.constraints import ToolCallConstraintSpec
-    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.nemochonk import (
+        NemochonkGenerator,
+        render_nemochonk_chat_prompt,
+    )
     from hipengine.generation.registry import GenerationRequest
     from hipengine.loading.safetensors import load_weight_index
     from hipengine.models.nemochonk import NEMOCHONK
@@ -2646,7 +2650,6 @@ def test_generator_named_serving_feature_refusals(tmp_path: Path):
             ignore_eos=True,
         )
         cases = (
-            (dict(grammar={"format": "json_object"}), "grammar-constrained decoding"),
             (
                 dict(
                     tool_call_constraint=ToolCallConstraintSpec(
@@ -2655,7 +2658,6 @@ def test_generator_named_serving_feature_refusals(tmp_path: Path):
                 ),
                 "tool-call constraints",
             ),
-            (dict(json_object_close_forcing=True), "json_object close forcing"),
             (
                 dict(
                     thinking_hard_token_cap=2,
@@ -2682,14 +2684,24 @@ def test_generator_named_serving_feature_refusals(tmp_path: Path):
             request = GenerationRequest(**base, **overrides)
             with pytest.raises(NotImplementedError, match=expected):
                 generator._validate_request(request)
-        from hipengine.generation.nemochonk import render_nemochonk_chat_prompt
-
-        with pytest.raises(NotImplementedError, match="tool-call rendering"):
-            render_nemochonk_chat_prompt(
-                ({"role": "user", "content": "hi"},),
-                generator.tokenizer,
-                tools=({"type": "function", "function": {"name": "search"}},),
-            )
+        grammar_request = GenerationRequest(
+            **base, grammar={"format": "choice", "value": ["x"]}
+        )
+        generator._validate_request(grammar_request)
+        with pytest.raises(NotImplementedError, match="grammar-constrained speculative"):
+            generator._validate_request(grammar_request, speculative=True)
+        forcing_request = GenerationRequest(
+            **base, json_object_close_forcing=True
+        )
+        generator._validate_request(forcing_request)
+        with pytest.raises(NotImplementedError, match="json_object close forcing"):
+            generator._validate_request(forcing_request, speculative=True)
+        rendered = render_nemochonk_chat_prompt(
+            ({"role": "user", "content": "hi"},),
+            generator.tokenizer,
+            tools=({"type": "function", "function": {"name": "search"}},),
+        )
+        assert generator.tokenizer.special_token_ids["[AVAILABLE_TOOLS]"] in rendered.token_ids
     finally:
         generator.close()
 
@@ -4323,3 +4335,274 @@ def test_generator_resident_mtp_prefix_reuse_capacity8(
     finally:
         adapter.close()
         gen.close()
+
+
+def _vision_reference(config, weights: dict[str, np.ndarray], pixels_chw: np.ndarray, gh: int, gw: int):
+    """NumPy float32 reference for the Pixtral tower and projector."""
+
+    from hipengine.generation.nemochonk_multimodal import nemochonk_patch_columns
+
+    n = gh * gw
+    h = int(config.hidden_size)
+    inter = int(config.intermediate_size)
+    heads = int(config.num_attention_heads)
+    dim = int(config.head_dim)
+    patch = int(config.patch_size)
+    merge = int(config.spatial_merge_size)
+
+    def rmsnorm(x, w):
+        return x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-5) * w
+
+    def rope(x):
+        out = x.copy()
+        pos_h = np.repeat(np.arange(gh), gw)
+        pos_w = np.tile(np.arange(gw), gh)
+        quarter = dim // 4
+        for token in range(n):
+            for head in range(heads):
+                base = head * dim
+                for pair in range(dim // 2):
+                    axis = pair // quarter
+                    local = pair % quarter
+                    pos = pos_h[token] if axis == 0 else pos_w[token]
+                    exponent = (4 * local) / dim if axis == 0 else (4 * local + 2) / dim
+                    angle = pos * config.rope_theta ** (-exponent)
+                    cs, sn = np.cos(angle), np.sin(angle)
+                    a, b = x[token, base + 2 * pair], x[token, base + 2 * pair + 1]
+                    out[token, base + 2 * pair] = a * cs - b * sn
+                    out[token, base + 2 * pair + 1] = a * sn + b * cs
+        return out
+
+    def gelu(x):
+        if config.projector_gelu_tanh_approximate:
+            return 0.5 * x * (1 + np.tanh(0.7978845608028654 * (x + 0.044715 * x**3)))
+        from scipy.special import erf
+
+        return 0.5 * x * (1 + erf(x / np.sqrt(2.0)))
+
+    cols = nemochonk_patch_columns(pixels_chw, patch)
+    x = cols @ weights["vision_encoder.patch_conv.weight"].reshape(h, -1).T
+    x = rmsnorm(x, weights["vision_encoder.ln_pre.weight"])
+    for layer in range(int(config.num_hidden_layers)):
+        p = f"vision_encoder.transformer.layers.{layer}"
+        xn = rmsnorm(x, weights[f"{p}.attention_norm.weight"])
+        q = xn @ weights[f"{p}.attention.wq.weight"].T
+        k = xn @ weights[f"{p}.attention.wk.weight"].T
+        v = xn @ weights[f"{p}.attention.wv.weight"].T
+        q = rope(q) * (dim ** -0.5)
+        k = rope(k)
+        attn = np.zeros_like(x)
+        for head in range(heads):
+            qh = q[:, head * dim : (head + 1) * dim]
+            kh = k[:, head * dim : (head + 1) * dim]
+            vh = v[:, head * dim : (head + 1) * dim]
+            scores = qh @ kh.T
+            scores -= scores.max(axis=1, keepdims=True)
+            probs = np.exp(scores)
+            probs /= probs.sum(axis=1, keepdims=True)
+            attn[:, head * dim : (head + 1) * dim] = probs @ vh
+        x = x + attn @ weights[f"{p}.attention.wo.weight"].T
+        xn = rmsnorm(x, weights[f"{p}.ffn_norm.weight"])
+        gate = xn @ weights[f"{p}.feed_forward.w1.weight"].T
+        up = xn @ weights[f"{p}.feed_forward.w3.weight"].T
+        ff = (gate / (1 + np.exp(-gate))) * up
+        x = x + ff @ weights[f"{p}.feed_forward.w2.weight"].T
+    x = rmsnorm(x, weights["pre_mm_projector_norm.weight"])
+    oh, ow = gh // merge, gw // merge
+    merged = np.zeros((oh * ow, h * merge * merge), dtype=np.float32)
+    index = 0
+    for by in range(oh):
+        for bx in range(ow):
+            srcs = [
+                (by * merge + dy) * gw + (bx * merge + dx)
+                for dy in range(merge)
+                for dx in range(merge)
+            ]
+            merged[index] = x[srcs].T.reshape(-1)
+            index += 1
+    projected = merged @ weights["patch_merger.merging_layer.weight"].T
+    adapted = projected @ weights["vision_language_adapter.w_in.weight"].T
+    adapted = gelu(adapted)
+    return adapted @ weights["vision_language_adapter.w_out.weight"].T
+
+
+@pytest.mark.parametrize("shape", [(8, 8), (8, 4)])
+def test_vision_runner_matches_numpy_reference(shape: tuple[int, int]):
+    from hipengine.generation.nemochonk_multimodal import preprocess_nemochonk_image
+    from hipengine.models.nemochonk import NemochonkVisionConfig
+    from hipengine.runtime.nemochonk_vision import NemochonkVisionRunner
+
+    config = NemochonkVisionConfig(
+        hidden_size=8,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=12,
+        patch_size=2,
+        spatial_merge_size=2,
+        image_size=8,
+        max_image_size=8,
+        num_channels=3,
+        rope_theta=10000.0,
+        image_token_id=10,
+        image_break_token_id=12,
+        image_end_token_id=13,
+        mm_projector_id="patch_merge",
+        add_pre_mm_projector_layer_norm=True,
+        adapter_bias=False,
+        projector_gelu_tanh_approximate=True,
+    )
+    rng = np.random.default_rng(42)
+
+    def rand(*dims):
+        return (rng.standard_normal(dims) * 0.15).astype(np.float32)
+
+    h, inter, patch, merge = 8, 12, 2, 2
+    text_hidden = 10
+    weights: dict[str, np.ndarray] = {
+        "vision_encoder.patch_conv.weight": rand(h, 3, patch, patch),
+        "vision_encoder.ln_pre.weight": 1.0 + rand(h),
+        "pre_mm_projector_norm.weight": 1.0 + rand(h),
+        "patch_merger.merging_layer.weight": rand(h, h * merge * merge),
+        "vision_language_adapter.w_in.weight": rand(text_hidden, h),
+        "vision_language_adapter.w_out.weight": rand(text_hidden, text_hidden),
+    }
+    for layer in range(2):
+        p = f"vision_encoder.transformer.layers.{layer}"
+        weights[f"{p}.attention_norm.weight"] = 1.0 + rand(h)
+        weights[f"{p}.ffn_norm.weight"] = 1.0 + rand(h)
+        for projection in ("wq", "wk", "wv", "wo"):
+            weights[f"{p}.attention.{projection}.weight"] = rand(h, h)
+        weights[f"{p}.feed_forward.w1.weight"] = rand(inter, h)
+        weights[f"{p}.feed_forward.w3.weight"] = rand(inter, h)
+        weights[f"{p}.feed_forward.w2.weight"] = rand(h, inter)
+
+    image = rng.integers(0, 256, (*shape, 3), dtype=np.uint8)
+    preprocessed = preprocess_nemochonk_image(image, config)
+    reference = _vision_reference(
+        config,
+        weights,
+        preprocessed.pixels_chw,
+        preprocessed.patch_grid[0],
+        preprocessed.patch_grid[1],
+    )
+    runner = NemochonkVisionRunner(
+        backend="hip_gfx1151",
+        config=config,
+        weights=weights,
+        text_hidden_size=text_hidden,
+    )
+    try:
+        actual = runner.encode(preprocessed)
+        assert actual.shape == (preprocessed.num_soft_tokens, text_hidden)
+        np.testing.assert_allclose(actual, reference, atol=2e-5, rtol=2e-5)
+    finally:
+        runner.close()
+
+
+def test_generator_multimodal_tiny_injects_image_and_matches_count(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.nemochonk_multimodal import NEMOCHONK_IMAGE_MARKER
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_vision=True, vocab_size=1256, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model", params=params)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=load_weight_index(path),
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        rendered = generator.render_chat_prompt(
+            [{"role": "user", "content": NEMOCHONK_IMAGE_MARKER + " what color?"}]
+        )
+        red = np.zeros((8, 8, 3), dtype=np.uint8)
+        red[..., 0] = 255
+        blue = np.zeros((8, 8, 3), dtype=np.uint8)
+        blue[..., 2] = 255
+        media = {"items": [{"type": "image", "data": red}]}
+        expected_prompt_tokens = generator.count_multimodal_tokens(rendered, media)
+        outputs = []
+        for temperature, seed, image in ((0.0, None, red), (0.8, 123, blue)):
+            request = GenerationRequest(
+                prompts=("what color?",),
+                max_tokens=4,
+                temperature=temperature,
+                top_p=1.0,
+                ignore_eos=True,
+                seed=seed,
+            )
+            output = generator.generate_multimodal_detailed(
+                rendered,
+                {"items": [{"type": "image", "data": image}]},
+                request,
+            )
+            assert output.prompt_tokens == expected_prompt_tokens
+            assert len(output.generated_token_ids) == 4
+            outputs.append(output.generated_token_ids)
+        assert outputs[0] != outputs[1]
+        assert generator._prefix_checkpoint_tokens == ()
+        assert generator._prefix_checkpoint_key is None
+    finally:
+        generator.close()
+
+
+def test_generator_grammar_matches_resident_path(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(
+        pattern="M-M*E", with_mtp=True, index_topk=8, vocab_size=1256
+    )
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=load_weight_index(path),
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        request = GenerationRequest(
+            prompts=((5, 6, 7),),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=False,
+            grammar={"format": "choice", "value": ["x"]},
+        )
+        direct = generator.generate_detailed(request)[0]
+        assert direct.text == "x"
+        assert direct.generated_token_ids[0] == generator.tokenizer.encode("x")[0]
+
+        adapter = SubmitPollTextGenerator(
+            generator,
+            capacity=1,
+            config=EngineLoopConfig(
+                max_active_requests=1,
+                max_prefill_chunk_tokens=8,
+                prefill_decode_policy="protect_ttft",
+            ),
+        )
+        try:
+            resident = adapter.generate_detailed(request)[0]
+            assert resident.generated_token_ids == direct.generated_token_ids
+            assert resident.text == direct.text
+            assert resident.finish_details.sampler_mode == "greedy"
+        finally:
+            adapter.close()
+    finally:
+        generator.close()

@@ -46,6 +46,7 @@ def tiny_params(
     fp8_kv_cache: bool = False,
     mtp_fp8_indexer: bool | None = None,
     mtp_fp8_kv_cache: bool | None = None,
+    with_vision: bool = False,
 ) -> dict[str, Any]:
     if mtp_fp8_indexer is None:
         mtp_fp8_indexer = fp8_indexer
@@ -118,7 +119,29 @@ def tiny_params(
             "use_load_balancing_bias": True,
             "router_bias_space": "score",
         },
-        "vision_encoder": None,
+        "vision_encoder": (
+            {
+                "image_token_id": 10,
+                "image_break_token_id": 12,
+                "image_end_token_id": 13,
+                "intermediate_size": 12,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "mm_projector_id": "patch_merge",
+                "spatial_merge_size": 2,
+                "hidden_size": 8,
+                "num_channels": 3,
+                "image_size": 8,
+                "max_image_size": 8,
+                "patch_size": 2,
+                "rope_theta": 10000.0,
+                "add_pre_mm_projector_layer_norm": True,
+                "adapter_bias": False,
+                "projector_gelu_tanh_approximate": True,
+            }
+            if with_vision
+            else None
+        ),
         "mtp": (
             {
                 "n_layers": 1,
@@ -352,6 +375,29 @@ def tiny_nemochonk_weights(params: dict[str, Any], *, seed: int = 7) -> dict[str
                     weights[f"{prefix}.experts.{expert}.w1.weight_scale"] = scale1
                     weights[f"{prefix}.experts.{expert}.w2.weight"] = packed2
                     weights[f"{prefix}.experts.{expert}.w2.weight_scale"] = scale2
+    if params.get("vision_encoder"):
+        vis = params["vision_encoder"]
+        vh = int(vis["hidden_size"])
+        vinter = int(vis["intermediate_size"])
+        vpatch = int(vis["patch_size"])
+        vmerge = int(vis["spatial_merge_size"])
+        weights["vision_encoder.patch_conv.weight"] = matrix(
+            vh, int(vis["num_channels"]) * vpatch * vpatch, 0.05
+        ).reshape(vh, int(vis["num_channels"]), vpatch, vpatch)
+        weights["vision_encoder.ln_pre.weight"] = round_bf16(1.0 + vector(vh, 0.05))
+        weights["pre_mm_projector_norm.weight"] = round_bf16(1.0 + vector(vh, 0.05))
+        weights["patch_merger.merging_layer.weight"] = matrix(vh, vh * vmerge * vmerge, 0.05)
+        weights["vision_language_adapter.w_in.weight"] = matrix(dim, vh, 0.05)
+        weights["vision_language_adapter.w_out.weight"] = matrix(dim, dim, 0.05)
+        for layer in range(int(vis["num_hidden_layers"])):
+            vp = f"vision_encoder.transformer.layers.{layer}"
+            weights[f"{vp}.attention_norm.weight"] = round_bf16(1.0 + vector(vh, 0.05))
+            weights[f"{vp}.ffn_norm.weight"] = round_bf16(1.0 + vector(vh, 0.05))
+            for proj in ("wq", "wk", "wv", "wo"):
+                weights[f"{vp}.attention.{proj}.weight"] = matrix(vh, vh, 0.05)
+            weights[f"{vp}.feed_forward.w1.weight"] = matrix(vinter, vh, 0.05)
+            weights[f"{vp}.feed_forward.w3.weight"] = matrix(vinter, vh, 0.05)
+            weights[f"{vp}.feed_forward.w2.weight"] = matrix(vh, vinter, 0.05)
     if params.get("mtp"):
         mtp = params["mtp"]
         mtp_dsa = mtp["dsa"]

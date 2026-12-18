@@ -1,0 +1,350 @@
+"""Torch-free Pixtral vision tower and patch-merge projector for NemoChonk.
+
+The tower is the checkpoint's Mistral Pixtral encoder: a 14x14 patch
+convolution, 30 pre-norm transformer blocks with 2D RoPE and RMSNorm, then a
+2x2 spatial merge, pre-projector RMSNorm, patch-merge linear and two-layer
+GELU language adapter. Contractions run through rocBLAS SGEMM on FP32
+dequantized BF16 weights; the non-linear glue uses raw-pointer gfx11 kernels.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+import numpy as np
+
+from hipengine.core.memory import (
+    DeviceBuffer,
+    copy_device_to_host,
+    copy_host_array_to_device,
+    free,
+    host_array_ptr,
+    malloc,
+)
+from hipengine.core.rocblas import Rocblas
+from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.generation.nemochonk_multimodal import (
+    NemochonkImage,
+    nemochonk_patch_columns,
+)
+from hipengine.kernels.hip_gfx1100.vision.pixtral_vision import (
+    pixtral_vision_elementwise,
+    pixtral_vision_merge,
+    pixtral_vision_norm,
+    pixtral_vision_rope2d,
+    pixtral_vision_softmax,
+    pixtral_vision_transpose,
+    register_pixtral_vision_kernels,
+)
+from hipengine.loading.nemochonk import (
+    expected_nemochonk_vision_tensors,
+    plan_nemochonk_vision_tensors,
+    read_nemochonk_vision_tensor,
+)
+from hipengine.models.nemochonk import NemochonkSpec, NemochonkVisionConfig
+
+_VISION_NORM_EPS = 1e-5
+_ATTENTION_QUERY_BLOCK = 256
+
+
+class NemochonkVisionRunner:
+    """Resident Pixtral vision weights with request-local scratch."""
+
+    def __init__(
+        self,
+        weight_index: Any | None = None,
+        spec: NemochonkSpec | None = None,
+        *,
+        backend: str,
+        config: NemochonkVisionConfig | None = None,
+        weights: Mapping[str, np.ndarray] | None = None,
+        text_hidden_size: int | None = None,
+    ) -> None:
+        if not str(backend).startswith("hip_"):
+            raise ValueError("NemoChonk vision requires a HIP backend")
+        if config is None:
+            if spec is None or spec.vision is None:
+                raise ValueError("NemoChonk vision requires a vision config")
+            config = spec.vision
+        if weights is None and (weight_index is None or spec is None):
+            raise ValueError("NemoChonk vision needs a WeightIndex and spec, or explicit weights")
+        if text_hidden_size is None:
+            if spec is not None:
+                text_hidden_size = int(spec.hidden_size)
+            elif weights is not None and "vision_language_adapter.w_out.weight" in weights:
+                text_hidden_size = int(np.asarray(weights["vision_language_adapter.w_out.weight"]).shape[0])
+            else:
+                raise ValueError("text_hidden_size is required with explicit vision weights")
+        register_pixtral_vision_kernels()
+        self.config = config
+        self.backend = str(backend)
+        self.text_hidden_size = int(text_hidden_size)
+        self._weights: dict[str, DeviceBuffer] = {}
+        self._owned: list[DeviceBuffer] = []
+        self.blas: Rocblas | None = None
+        self.closed = False
+        try:
+            self._load_weights(weight_index, spec, weights)
+            self.blas = Rocblas.load()
+        except BaseException:
+            self.close()
+            raise
+
+    def _load_weights(
+        self,
+        weight_index: Any | None,
+        spec: NemochonkSpec | None,
+        weights: Mapping[str, np.ndarray] | None,
+    ) -> None:
+        expected = expected_nemochonk_vision_tensors(self.config)
+        expected["vision_language_adapter.w_in.weight"] = (
+            self.text_hidden_size,
+            self.config.hidden_size,
+        )
+        expected["vision_language_adapter.w_out.weight"] = (
+            self.text_hidden_size,
+            self.text_hidden_size,
+        )
+        if weights is not None:
+            for canonical, shape in expected.items():
+                if canonical not in weights:
+                    raise ValueError(f"missing Pixtral vision weight {canonical!r}")
+                array = np.ascontiguousarray(weights[canonical], dtype=np.float32)
+                if tuple(array.shape) != tuple(shape):
+                    raise ValueError(
+                        f"Pixtral vision weight {canonical!r} has shape {array.shape}, expected {shape}"
+                    )
+                self._upload(canonical, array)
+            return
+        assert weight_index is not None and spec is not None
+        plan = plan_nemochonk_vision_tensors(weight_index, spec)
+        for canonical in expected:
+            array = read_nemochonk_vision_tensor(plan[canonical])
+            self._upload(canonical, array)
+            del array
+
+    def _upload(self, name: str, array: np.ndarray) -> None:
+        value = np.ascontiguousarray(array, dtype=np.float32)
+        buffer = malloc(value.nbytes)
+        self._owned.append(buffer)
+        copy_host_array_to_device(buffer, value, value.nbytes)
+        self._weights[name] = buffer
+
+    def _ptr(self, name: str) -> int:
+        return self._weights[name].ptr
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self.blas is not None:
+            self.blas.close()
+            self.blas = None
+        for buffer in reversed(self._owned):
+            free(buffer)
+        self._owned.clear()
+        self._weights.clear()
+
+    def encode(self, image: NemochonkImage, *, request: Any | None = None) -> np.ndarray:
+        """Encode one preprocessed image into projected [soft_tokens, text_hidden] rows."""
+
+        if self.closed:
+            raise RuntimeError("NemoChonk vision runner is closed")
+        cfg = self.config
+        pixels = np.ascontiguousarray(image.pixels_chw, dtype=np.float32)
+        expected_shape = (int(cfg.num_channels), int(image.target_size[0]), int(image.target_size[1]))
+        if pixels.shape != expected_shape or not np.isfinite(pixels).all():
+            raise ValueError(
+                f"invalid Pixtral image tensor: expected {expected_shape}, got {pixels.shape}"
+            )
+        gh, gw = map(int, image.patch_grid)
+        if gh <= 0 or gw <= 0 or gh % cfg.spatial_merge_size or gw % cfg.spatial_merge_size:
+            raise ValueError("Pixtral patch grid must be positive and divide by spatial_merge_size")
+        h, inter, heads, dim = (
+            int(cfg.hidden_size),
+            int(cfg.intermediate_size),
+            int(cfg.num_attention_heads),
+            int(cfg.head_dim),
+        )
+        merge = int(cfg.spatial_merge_size)
+        n = gh * gw
+        m = (gh // merge) * (gw // merge)
+        if m != image.num_soft_tokens:
+            raise ValueError("Pixtral image token geometry does not match the image grid")
+        if request is not None:
+            raise_if_generation_deadline_expired(request)
+
+        patch_cols = nemochonk_patch_columns(pixels, int(cfg.patch_size))
+        if patch_cols.shape[0] != n:
+            raise ValueError("Pixtral patch extraction produced an unexpected patch count")
+        pos_h = np.repeat(np.arange(gh, dtype=np.int32), gw)
+        pos_w = np.tile(np.arange(gw, dtype=np.int32), gh)
+
+        buffers: list[DeviceBuffer] = []
+
+        def alloc(shape: tuple[int, ...], dtype: Any = np.float32, value: Any = None) -> int:
+            array = None if value is None else np.ascontiguousarray(value, dtype=dtype)
+            nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+            buffer = malloc(nbytes)
+            buffers.append(buffer)
+            if array is not None:
+                copy_host_array_to_device(buffer, array, array.nbytes)
+            return buffer.ptr
+
+        def norm(x: int, name: str, y: int, rows: int = n, width: int = h) -> None:
+            pixtral_vision_norm(x, self._ptr(name), y, rows, width, _VISION_NORM_EPS)
+
+        def element(x: int, b: int, y: int, size: int, op: int, lo: float = 0.0) -> None:
+            pixtral_vision_elementwise(x, b, y, size, op, lo)
+
+        def linear(
+            x: int,
+            name: str,
+            y: int,
+            *,
+            rows: int = n,
+            width: int = h,
+            out: int = h,
+        ) -> None:
+            assert self.blas is not None
+            self.blas.sgemm_rowmajor_nt(
+                x, self._ptr(name), y,
+                rows=rows, in_features=width, out_features=out,
+            )
+
+        try:
+            patches = alloc(patch_cols.shape, value=patch_cols)
+            xy_h = alloc(pos_h.shape, dtype=np.int32, value=pos_h)
+            xy_w = alloc(pos_w.shape, dtype=np.int32, value=pos_w)
+            x = alloc((n, h))
+            normed = alloc((n, h))
+            q = alloc((n, h))
+            k = alloc((n, h))
+            v = alloc((n, h))
+            qh = alloc((n, h))
+            kh = alloc((n, h))
+            vh = alloc((n, h))
+            attn_hm = alloc((n, h))
+            attn_out = alloc((n, h))
+            projected = alloc((n, h))
+            gate = alloc((n, inter))
+            up = alloc((n, inter))
+            qblock = min(n, _ATTENTION_QUERY_BLOCK)
+            scores = alloc((qblock, n))
+            merged = alloc((m, h * merge * merge))
+            merged_proj = alloc((m, h))
+            adapter_in = alloc((m, self.text_hidden_size))
+            output = alloc((m, self.text_hidden_size))
+
+            # Patch convolution (14x14 stride 14) as one matmul.
+            linear(
+                patches,
+                "vision_encoder.patch_conv.weight",
+                x,
+                rows=n,
+                width=patch_cols.shape[1],
+                out=h,
+            )
+            norm(x, "vision_encoder.ln_pre.weight", normed)
+            x, normed = normed, x
+
+            scale = float(dim) ** -0.5
+            for layer in range(int(cfg.num_hidden_layers)):
+                if request is not None:
+                    raise_if_generation_deadline_expired(request)
+                prefix = f"vision_encoder.transformer.layers.{layer}"
+                norm(x, f"{prefix}.attention_norm.weight", normed)
+                linear(normed, f"{prefix}.attention.wq.weight", q)
+                linear(normed, f"{prefix}.attention.wk.weight", k)
+                linear(normed, f"{prefix}.attention.wv.weight", v)
+                pixtral_vision_rope2d(
+                    q, xy_h, xy_w, q, n, heads, dim, float(cfg.rope_theta)
+                )
+                pixtral_vision_rope2d(
+                    k, xy_h, xy_w, k, n, heads, dim, float(cfg.rope_theta)
+                )
+                element(q, 0, q, n * h, 4, scale)
+                pixtral_vision_transpose(q, qh, n, heads, dim, 0)
+                pixtral_vision_transpose(k, kh, n, heads, dim, 0)
+                pixtral_vision_transpose(v, vh, n, heads, dim, 0)
+                assert self.blas is not None
+                for head in range(heads):
+                    if request is not None:
+                        raise_if_generation_deadline_expired(request)
+                    k_head = kh + head * n * dim * 4
+                    v_head = vh + head * n * dim * 4
+                    for q_start in range(0, n, qblock):
+                        q_rows = min(qblock, n - q_start)
+                        q_chunk = qh + (head * n + q_start) * dim * 4
+                        self.blas.sgemm_rowmajor_nt(
+                            q_chunk,
+                            k_head,
+                            scores,
+                            rows=q_rows,
+                            in_features=dim,
+                            out_features=n,
+                        )
+                        pixtral_vision_softmax(scores, q_rows, n)
+                        out_chunk = attn_hm + (head * n + q_start) * dim * 4
+                        self.blas.sgemm_rowmajor_nn(
+                            scores,
+                            v_head,
+                            out_chunk,
+                            rows=q_rows,
+                            in_features=n,
+                            out_features=dim,
+                        )
+                pixtral_vision_transpose(attn_hm, attn_out, n, heads, dim, 1)
+                linear(attn_out, f"{prefix}.attention.wo.weight", projected)
+                element(x, projected, x, n * h, 0)
+                norm(x, f"{prefix}.ffn_norm.weight", normed)
+                linear(normed, f"{prefix}.feed_forward.w1.weight", gate, out=inter)
+                linear(normed, f"{prefix}.feed_forward.w3.weight", up, out=inter)
+                element(gate, 0, gate, n * inter, 1)  # silu
+                element(gate, up, gate, n * inter, 2)  # silu(gate) * up
+                linear(gate, f"{prefix}.feed_forward.w2.weight", projected, width=inter, out=h)
+                element(x, projected, x, n * h, 0)
+
+            norm(x, "pre_mm_projector_norm.weight", normed)
+            pixtral_vision_merge(normed, merged, gh, gw, h, merge)
+            linear(
+                merged,
+                "patch_merger.merging_layer.weight",
+                merged_proj,
+                rows=m,
+                width=h * merge * merge,
+                out=h,
+            )
+            linear(
+                merged_proj,
+                "vision_language_adapter.w_in.weight",
+                adapter_in,
+                rows=m,
+                width=h,
+                out=self.text_hidden_size,
+            )
+            gelu_op = 3 if cfg.projector_gelu_tanh_approximate else 5
+            element(adapter_in, 0, adapter_in, m * self.text_hidden_size, gelu_op)
+            linear(
+                adapter_in,
+                "vision_language_adapter.w_out.weight",
+                output,
+                rows=m,
+                width=self.text_hidden_size,
+                out=self.text_hidden_size,
+            )
+            result = np.empty((m, self.text_hidden_size), dtype=np.float32)
+            copy_device_to_host(
+                host_array_ptr(result),
+                DeviceBuffer(output, result.nbytes),
+                result.nbytes,
+            )
+            if not np.isfinite(result).all():
+                raise FloatingPointError("NemoChonk vision encoder produced non-finite features")
+            return result
+        finally:
+            for buffer in reversed(buffers):
+                free(buffer)
+
+
+__all__ = ["NemochonkVisionRunner"]

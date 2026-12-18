@@ -4,7 +4,7 @@ owns: Mistral Large 5 / NemoChonk model support: text runtime, MTP drafter, meas
 ---
 # MODEL-NEMOCHONK.md — NemoChonk / Mistral Large 5 on hipEngine
 
-Status: **implemented, text-only, `gfx1151` validated** (2026-12-18).
+Status: **implemented, text + Pixtral vision, structured outputs and tool calling, `gfx1151` validated** (2026-12-19).
 
 The pinned checkpoint is `mistralai/NemoChonk-Nano-95B-A7B-Preview`
 (snapshot `9cd610c3f4de49ebdaed5ca745acee74757713d6`). hipEngine runs its
@@ -24,8 +24,9 @@ argmax; target verification keeps the BF16 LM-head weights. The checkpoint decla
 sparse indexer (trunk and MTP) and trunk KV cache; `HIPENGINE_NEMOCHONK_FP8=auto`
 follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
 attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
-`indexer`, `kv`, or `both` force individual paths. The vision tower declared by
-the checkpoint is not implemented.
+`indexer`, `kv`, or `both` force individual paths. The checkpoint's Pixtral
+vision tower, 2x2 patch-merge projector and language adapter are implemented
+for PNG image inputs through the shared multimodal HTTP path on `gfx1151`.
 
 ## Geometry and model contract
 
@@ -42,7 +43,7 @@ the checkpoint is not implemented.
 | Vocabulary / head | 262144, untied BF16 LM head |
 | Context | checkpoint declares 1,048,576; default resident context is capped at 8192 |
 | MTP head | single layer, depth 3, MoE with shortcut, Megatron norm strategy, sparse MQA indexer |
-| Vision | declared by checkpoint (`vision_declared=True`); not implemented |
+| Vision | Pixtral tower: 30 layers, hidden 2048, 16 heads, intermediate 6144, patch 14, spatial merge 2, image size 1540; `patch_merge` projector with pre-projector LayerNorm, GELU-tanh and no adapter bias; image/break/end token ids 10/12/13 |
 
 The 40-block `hybrid_layer_pattern` maps each checkpoint sublayer index to one
 decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
@@ -51,15 +52,19 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 
 | Owner | Responsibility |
 | --- | --- |
-| `hipengine/models/nemochonk.py` | spec parsing, sublayer/block mapping, weight-name mapping, model plugin and MTP serving declaration |
-| `hipengine/loading/nemochonk.py` | safetensors source planning, BF16 trunk upload, MXFP4 expert-bank packing, MTP tensor planning |
-| `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering |
+| `hipengine/models/nemochonk.py` | spec parsing, sublayer/block mapping, weight-name mapping, vision config, model plugin and MTP serving declaration |
+| `hipengine/loading/nemochonk.py` | safetensors source planning, BF16 trunk upload, MXFP4 expert-bank packing, MTP tensor planning, vision tensor planning/reading |
+| `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering with tools/tool results and image marker expansion |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
 | `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, paged `KVLiveSpans` KV store and shared prefix entries, batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped and sorted MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
 | `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, paged and flat sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped/sorted experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
 | `hipengine/kernels/hip_gfx1100/quant/w8a16_linear.hip` + `.py` | W8A16 dense-trunk lowp GEMV and bitwise-matching four/eight/sixteen-row row-tile linear |
-| `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR/MTP resident runner, shared radix prefix cache, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver |
+| `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR/MTP resident runner, shared radix prefix cache, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver, grammar masks and tokenizer-aware JSON close forcing |
+| `hipengine/chat/nemochonk.py` | Mistral v15 `[THINK]`/`[TOOL_CALLS]` reasoning and tool-call parser |
+| `hipengine/generation/grammar.py` | Tekken tokenizer adapter, Mistral v15 special-token tool grammar and optional `[THINK]` prefix wrapper |
+| `hipengine/generation/nemochonk_multimodal.py` | Pixtral image preprocessing, patch columns, embedding overrides and token counting |
+| `hipengine/runtime/nemochonk_vision.py` + `hipengine/kernels/hip_gfx1100/vision/pixtral_vision.hip` + `.py` | Pixtral vision tower, patch-merge projector and language adapter on device |
 
 The device runner keeps all trunk weights, expert banks, paged KV storage, GDP
 state and MTP weights resident. Sparse MQA uses dense attention while the
@@ -152,8 +157,10 @@ libraries, 2026-12-18) against the pinned snapshot above:
   16/16 retrieval on both arms and 98.56% top-1 agreement (diagnostic). All
   four structured-output/tool-schema probes returned named refusals:
   `json_object` close forcing, grammar-constrained decoding, tool-call
-  constraints and tool-call rendering. The candidate arm ran one repeat, so
-  determinism was not independently re-run.
+  constraints and tool-call rendering; those refusals were superseded by the
+  structured-output/tool-calling qualification above, while the artifact is
+  retained unchanged as the historical quality-gate record. The candidate arm
+  ran one repeat, so determinism was not independently re-run.
 - Same-host external comparator baseline is unavailable: `llama-cli`,
   `llama-server`, `vllm` and `gufo` binaries are not installed, no
   `vllm`/`llama_cpp`/`gufo` Python module is present, and the local
@@ -318,6 +325,40 @@ libraries, 2026-12-18) against the pinned snapshot above:
   emitted interleaved choices; tools, `response_format=json_object`, hard
   thinking caps and explicit-MTP logprobs returned named HTTP 400
   `unsupported_parameter` refusals.
+- Pixtral vision qualification on `gfx1151` against the pinned snapshot:
+  `tests/test_unit_nemochonk_multimodal.py`,
+  `tests/test_integration_nemochonk_server_vision.py` and the tiny GPU
+  reference/tiny-generator vision cases passed; a real 64x64 solid-red PNG
+  through `/v1/chat/completions` returned `content="Red"` with
+  `reasoning_content`, `multimodal=true`, 38 prompt / 19 completion tokens and
+  `finish_reason="stop"` (28.29 s including lazy model and vision-runner
+  startup). The vision tower and projector are loaded lazily on the first
+  image request; `count_multimodal_tokens` expands the image grid without
+  loading the tower.
+- Structured-output and tool-calling qualification on `gfx1151` against the
+  pinned snapshot: real chat requests returned clean `reasoning_content` and
+  visible content; `response_format=json_schema` produced `{"result": 7}` and
+  `response_format=json_object` produced `{"answer": 4}` with `finish_reason
+  ="stop"`; `tools` with `tool_choice=required`, `auto`, a specific function
+  and `parallel_tool_calls=false` emitted parsed `lookup` tool calls with
+  `{"key": "A"}` / `{"key": "B"}`; a multi-turn assistant tool call plus tool
+  result produced the answer `"The lookup for key **A** returned **42**."`;
+  streaming chat emitted reasoning, content and tool-call deltas;
+  `guided_choice=["apple","banana"]` returned `apple` and
+  `guided_regex="[a-z]+"` returned `abc`; `/v1/completions` with
+  `guided_json` returned `{"result": 7}`. The Mistral grammar references
+  `[TOOL_CALLS]`/`[ARGS]`/`[THINK]`/`[/THINK]` by numeric token id, allows
+  the optional `[THINK]...[/THINK]` prefix the checkpoint emits even when
+  prompt thinking is disabled, and rejects malformed or truncated arguments.
+  AR grammar requests route to the resident AR path; speculative MTP refuses
+  grammar and JSON close forcing by name.
+- Longer-context sanity check on `gfx1151` against the pinned snapshot with
+  `max_sequence_length=32768`: a 16,380-token prompt generated 4 greedy tokens
+  in 74.329 s and a 32,764-token prompt generated 4 greedy tokens in
+  82.525 s (both `finish_reason="length"`, finite token ids); a 32,765-token
+  prompt plus 4 generated tokens was refused with `prompt of 32765 tokens plus
+  4 generated tokens exceeds the 32768-token context`. The 16K and 32K runs
+  used token-id prompts to isolate context handling rather than prose quality.
 
 ### Measured throughput
 
@@ -400,17 +441,15 @@ elementwise/normalization glue.
 
 ## Open limits
 
-- **Text only (vision deferred).** The checkpoint declares a Pixtral-style
-  `vision_encoder` in `params.json`: 30 layers, hidden 2048, 16 attention
-  heads, intermediate 6144, patch 14, spatial merge 2, image size 1540,
-  image/break/end token ids 10/12/13, and a `patch_merge` projector with
-  pre-projector LayerNorm, GELU-tanh approximation and no adapter bias. No
-  vision tower, image preprocessing, multimodal projector, multimodal chat
-  rendering or HTTP image/video surface is implemented; multimodal inputs are
-  not accepted. Implementing it would require a Pixtral vision encoder and
-  patch-merge projector, image-token expansion through chat rendering and the
-  prefix cache, and multimodal HTTP validation; deferred until there is
-  product demand for image input.
+- **Vision scope.** Pixtral vision is implemented on `gfx1151` for PNG
+  `image_url` inputs through `/v1/chat/completions`, including multiple image
+  items, the 2x2 patch-merge projector, language adapter, image-token
+  expansion and embedding overrides; the model card's HTTP multimodal surface
+  still refuses streaming, `n>1`, tools, continuation/session, grammar,
+  logprobs and remote image URLs, and uses the shared 1540x1540 / 8 MiB PNG
+  bounds. Vision weights are not used by text-only requests and are loaded
+  lazily. Real-checkpoint vision quality is sanity-qualified with a solid-red
+  image; broader visual benchmarks remain open.
 - **Backend coverage.** `gfx1151` is the only registered and validated
   NemoChonk backend. `hip_gfx1100` has no NemoChonk generator registration or
   device kernels; direct generator construction fails with
@@ -433,17 +472,19 @@ elementwise/normalization glue.
   (`/v1/hipengine/capabilities` reports `live_many_chunks.available=true`).
   Compact DMS is refused at `LLM` construction with named
   `NotImplementedError`/`ValueError` ("no DMS sidecar implementation" /
-  "no compact DMS serving adapter"). Grammar-constrained decoding, tool-call
-  constraints/rendering, `json_object`/root-object schema close forcing,
-  forced-token queues, forced sequence completion and thinking budgets are
-  refused with named `NotImplementedError`s by request validation (HTTP 400
-  `unsupported_parameter`); guided regex/choice/non-object JSON requests use
-  server post-generation result validation rather than grammar enforcement,
-  and tool-schema task coverage remains open.
+  "no compact DMS serving adapter"). Grammar-constrained decoding, Mistral
+  tool-call rendering/parsing and `json_object`/root-object schema close
+  forcing are supported on the AR resident and serial paths (grammar and close
+  forcing are refused with speculative MTP); the legacy XML
+  `tool_call_constraint`, forced-token queues, forced sequence completion and
+  thinking budgets remain refused with named `NotImplementedError`s by request
+  validation (HTTP 400 `unsupported_parameter`).
 - **Context qualification.** The resident context defaults to
   `min(max_position_embeddings, 8192)` and was exercised at the 2047/2048/2049
   dense-to-sparse boundary, 4096, 8180+12 to the 8192 limit, and long-retrieval
-  prompts up to 14,150 tokens with explicit 16,384 context. Boundary,
+  prompts up to 14,150 tokens with explicit 16,384 context, plus real-checkpoint
+  16K and 32K prompt sanity runs at 32,768 context (4 greedy tokens each;
+  32,768 overflow refused). Boundary,
   dispatch, sparse-index validity, product AR/MTP parity, memory scaling,
   3000-token AR/MTP generation, scheduler chunk-size equivalence, and paged
   pool pressure/eviction/TTL at 8192 and 16384 are validated. Multi-request
@@ -471,18 +512,20 @@ elementwise/normalization glue.
   (16/18 both; code 5/6 both). The retained quality-gate artifact
   `benchmarks/results/2026-12-18-nemochonk-quality-gate.json` records strict
   0.81551 versus W8 0.81718 gold NLL, combined ΔNLL +0.00163 over 3,267
-  tokens, 16/16 retrieval on both arms, and named refusals for the
-  structured-output/tool-schema probes; actual constrained tool/structured
-  generation remains unsupported. No installed llama.cpp, Gufo or vLLM engine
+  tokens, 16/16 retrieval on both arms, and historical named refusals for the
+  structured-output/tool-schema probes; constrained JSON, guided formats and
+  Mistral tool calls are now implemented and real-checkpoint qualified above.
+  No installed llama.cpp, Gufo or vLLM engine
   supports the snapshot on this host, so the measured throughput numbers above
   are a hipEngine bring-up baseline, not a published cross-engine result.
 - **HTTP serve qualification.** HTTP serving is qualified on `gfx1151` for
   non-streaming, streaming, explicit MTP (including buffered streaming and
   eight concurrent requests), stateful and keyless radix prefix reuse,
   four/eight concurrent AR requests through the batched resident runner,
-  multi-token stop strings, AR logprobs/top_logprobs, and `n=2` live-many
-  streaming. Named HTTP 400 refusals cover tools, JSON-object close forcing,
-  thinking budgets and speculative-MTP logprobs.
+  multi-token stop strings, AR logprobs/top_logprobs, `n=2` live-many
+  streaming, structured outputs, tool calling and PNG vision. Named HTTP 400
+  refusals cover thinking budgets, the legacy XML tool-call constraint and
+  speculative-MTP logprobs.
 
 ## Usage
 

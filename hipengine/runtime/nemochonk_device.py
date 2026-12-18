@@ -17,6 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 import numpy as np
@@ -2579,6 +2580,7 @@ class NemochonkDeviceRunner:
         compute_logits: bool = True,
         save_snapshots: bool = False,
         exact_arithmetic: bool = False,
+        embedding_overrides: Mapping[int, np.ndarray] | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray] | None:
         spec = self.spec
         previous_exact = self._exact_arithmetic
@@ -2592,6 +2594,7 @@ class NemochonkDeviceRunner:
                 return_hidden=return_hidden,
                 compute_logits=compute_logits,
                 save_snapshots=save_snapshots,
+                embedding_overrides=embedding_overrides,
             )
         finally:
             self._exact_arithmetic = previous_exact
@@ -2608,6 +2611,7 @@ class NemochonkDeviceRunner:
         save_snapshots: bool = False,
         exact_arithmetic: bool = False,
         hidden_dst: int = 0,
+        embedding_overrides: Mapping[int, np.ndarray] | None = None,
     ) -> tuple[int, int]:
         """Run a forward pass keeping logits and hidden rows on the device.
 
@@ -2630,6 +2634,7 @@ class NemochonkDeviceRunner:
                 save_snapshots=save_snapshots,
                 device_outputs=True,
                 hidden_dst=int(hidden_dst),
+                embedding_overrides=embedding_overrides,
             )
         finally:
             self._exact_arithmetic = previous_exact
@@ -2662,6 +2667,51 @@ class NemochonkDeviceRunner:
         )
         return [int(value) for value in host]
 
+    def _apply_embedding_overrides(
+        self,
+        overrides: Mapping[int, np.ndarray],
+        start_pos: int,
+        tokens: int,
+    ) -> None:
+        """Overwrite embedding rows for absolute positions in this chunk.
+
+        Image rows are uploaded in contiguous runs (a row of image tokens
+        between break tokens) to keep the H2D copy count small.
+        """
+
+        from hipengine.core.memory import DeviceBuffer, copy_host_array_to_device
+        from hipengine.loading.nemochonk import float32_to_bf16_bits
+
+        hidden = self.spec.hidden_size
+        end = start_pos + tokens
+        selected: list[tuple[int, np.ndarray]] = []
+        for raw_pos, raw_row in sorted(overrides.items()):
+            pos = int(raw_pos)
+            if pos < start_pos or pos >= end:
+                continue
+            row = np.asarray(raw_row, dtype=np.float32)
+            if row.shape != (hidden,) or not np.isfinite(row).all():
+                raise ValueError(
+                    "embedding override row must be finite and match hidden_size"
+                )
+            selected.append((pos, row))
+        index = 0
+        while index < len(selected):
+            run_start = selected[index][0]
+            rows = [selected[index][1]]
+            index += 1
+            while index < len(selected) and selected[index][0] == run_start + len(rows):
+                rows.append(selected[index][1])
+                index += 1
+            block = np.ascontiguousarray(np.stack(rows, axis=0), dtype=np.float32)
+            bits = float32_to_bf16_bits(block)
+            dst = self.ws["embed"] + (run_start - start_pos) * hidden * 2
+            copy_host_array_to_device(
+                DeviceBuffer(dst, bits.nbytes),
+                bits,
+                runtime=self.runtime,
+            )
+
     def _forward_impl(
         self,
         token_ids: Sequence[int],
@@ -2674,6 +2724,7 @@ class NemochonkDeviceRunner:
         save_snapshots: bool = False,
         device_outputs: bool = False,
         hidden_dst: int = 0,
+        embedding_overrides: Mapping[int, np.ndarray] | None = None,
     ) -> Any:
         spec = self.spec
         w = self.weights
@@ -2704,6 +2755,10 @@ class NemochonkDeviceRunner:
         self.glue.embed(
             w.ptr("embed"), self.ws["ids"], self.ws["embed"], tokens, spec.hidden_size
         )
+        if embedding_overrides:
+            self._apply_embedding_overrides(
+                embedding_overrides, start_pos, tokens
+            )
         self.glue.repeat_streams(
             self.ws["embed"],
             self.ws["streams_a"],

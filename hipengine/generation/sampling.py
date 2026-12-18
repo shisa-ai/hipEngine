@@ -874,6 +874,8 @@ def speculative_mtp_sampling_blockers(params: Any) -> tuple[str, ...]:
     """
 
     blockers = list(sampler_fast_path_blockers(params))
+    if getattr(params, "grammar", None) is not None:
+        blockers.append("grammar")
     if getattr(params, "eos_token_id", None) is not None:
         blockers.append("eos_token_id")
     if bool(getattr(params, "ignore_eos", False)):

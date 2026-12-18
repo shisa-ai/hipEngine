@@ -172,6 +172,49 @@ class Rocblas:
             "rocblas_sgemm",
         )
 
+    def sgemm_rowmajor_nn(
+        self,
+        x_ptr: int,
+        weight_ptr: int,
+        out_ptr: int,
+        *,
+        rows: int,
+        in_features: int,
+        out_features: int,
+        stream: int = 0,
+    ) -> None:
+        """Compute row-major F32 ``out[rows,out] = x[rows,in] @ weight[in,out]``.
+
+        ``weight`` is row-major ``[in_features, out_features]``. rocBLAS is
+        column-major, so the transposed view computes ``C_col = B^T @ A^T``.
+        """
+
+        _check_shape(
+            rows=rows, in_features=in_features, out_features=out_features
+        )
+        self.set_stream(_capture_stream() if not stream else stream)
+        alpha = ctypes.c_float(1.0)
+        beta = ctypes.c_float(0.0)
+        _check(
+            self.library.rocblas_sgemm(
+                ctypes.c_void_p(self.handle),
+                ctypes.c_int(ROCBLAS_OPERATION_NONE),
+                ctypes.c_int(ROCBLAS_OPERATION_NONE),
+                ctypes.c_int(out_features),
+                ctypes.c_int(rows),
+                ctypes.c_int(in_features),
+                ctypes.byref(alpha),
+                ctypes.c_void_p(weight_ptr),
+                ctypes.c_int(out_features),
+                ctypes.c_void_p(x_ptr),
+                ctypes.c_int(in_features),
+                ctypes.byref(beta),
+                ctypes.c_void_p(out_ptr),
+                ctypes.c_int(out_features),
+            ),
+            "rocblas_sgemm",
+        )
+
     def sgemv_rowmajor_nt(
         self,
         x_ptr: int,

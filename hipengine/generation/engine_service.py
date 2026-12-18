@@ -702,8 +702,14 @@ class EngineService:
 
         self._control("reconfigure_engine_loop", config)
 
-    def generate_multimodal_detailed(self, prompt: str, image: Any, request: GenerationRequest):
-        return self._control("generate_multimodal_detailed", str(prompt), image, request)
+    def generate_multimodal_detailed(self, prompt: Any, image: Any, request: GenerationRequest):
+        return self._control("generate_multimodal_detailed", prompt, image, request)
+
+    def count_multimodal_tokens(self, prompt: Any, image: Any) -> int | None:
+        if not callable(getattr(self._driver, "count_multimodal_tokens", None)):
+            return None
+        result = self._control("count_multimodal_tokens", prompt, image)
+        return None if result is None else int(result)
 
     @property
     def supports_vision(self) -> bool:

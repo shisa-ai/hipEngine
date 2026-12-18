@@ -634,7 +634,7 @@ class LLM:
         """Return the model's expanded image-prompt count, or None if unavailable."""
 
         counter = getattr(self._get_text_generator(), 'count_multimodal_tokens', None)
-        return int(counter(str(prompt), image)) if callable(counter) else None
+        return int(counter(prompt, image)) if callable(counter) else None
 
     def generate_multimodal_detailed(
         self,
@@ -655,7 +655,7 @@ class LLM:
                 raise NotImplementedError("multimodal speculative MTP generation is not implemented")
             raise NotImplementedError("multimodal generation is not supported")
         request = _generation_request((str(prompt),), params)
-        output = detailed(str(prompt), image, request)
+        output = detailed(prompt, image, request)
         return output if isinstance(output, GenerationOutput) else GenerationOutput(text=str(output))
 
     def transcribe(self, audio, *, sample_rate=24000, context="", max_new_tokens=256, seed=20260914):

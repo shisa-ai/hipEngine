@@ -85,6 +85,37 @@ class NemochonkMTPConfig:
 
 
 @dataclass(frozen=True)
+class NemochonkVisionConfig:
+    """Pixtral vision tower, patch-merge projector and language adapter."""
+
+    hidden_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    intermediate_size: int
+    patch_size: int
+    spatial_merge_size: int
+    image_size: int
+    max_image_size: int
+    num_channels: int
+    rope_theta: float
+    image_token_id: int
+    image_break_token_id: int
+    image_end_token_id: int
+    mm_projector_id: str
+    add_pre_mm_projector_layer_norm: bool
+    adapter_bias: bool
+    projector_gelu_tanh_approximate: bool
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_attention_heads
+
+    @property
+    def patch_merge_size(self) -> int:
+        return self.patch_size * self.spatial_merge_size
+
+
+@dataclass(frozen=True)
 class NemochonkSpec:
     hidden_size: int
     num_hidden_layers: int
@@ -138,6 +169,8 @@ class NemochonkSpec:
     vision_declared: bool
     # raw checkpoint sublayer -> block mapping
     sublayer_blocks: tuple[int, ...]
+    # parsed Pixtral vision config when the checkpoint declares one
+    vision: NemochonkVisionConfig | None = None
 
     @property
     def gdp_q_dim(self) -> int:
@@ -389,7 +422,11 @@ def parse_nemochonk_spec(config: Mapping[str, Any]) -> NemochonkSpec:
         raise NemochonkCapabilityMiss("dsa.topk is required")
     blocks = tuple(_parse_sharing(dsa, pattern, raw_blocks))
 
-    vision = config.get("vision_encoder") is not None
+    vision_raw = config.get("vision_encoder")
+    vision = vision_raw is not None
+    vision_config = _parse_vision_config(vision_raw) if isinstance(vision_raw, Mapping) else None
+    if vision and vision_config is None:
+        raise NemochonkCapabilityMiss("vision_encoder must be a configuration object")
     mtp_raw = config.get("mtp")
     mtp: NemochonkMTPConfig | None = None
     if isinstance(mtp_raw, Mapping) and mtp_raw:
@@ -489,7 +526,60 @@ def parse_nemochonk_spec(config: Mapping[str, Any]) -> NemochonkSpec:
         mtp=mtp,
         vision_declared=vision,
         sublayer_blocks=tuple(sublayer_blocks),
+        vision=vision_config,
     )
+
+
+def _parse_vision_config(raw: Mapping[str, Any]) -> NemochonkVisionConfig:
+    def require(key: str) -> Any:
+        if key not in raw:
+            raise NemochonkCapabilityMiss(f"vision_encoder.{key} is required")
+        return raw[key]
+
+    config = NemochonkVisionConfig(
+        hidden_size=int(require("hidden_size")),
+        num_hidden_layers=int(require("num_hidden_layers")),
+        num_attention_heads=int(require("num_attention_heads")),
+        intermediate_size=int(require("intermediate_size")),
+        patch_size=int(require("patch_size")),
+        spatial_merge_size=int(raw.get("spatial_merge_size", 1)),
+        image_size=int(raw.get("image_size", raw.get("max_image_size", 0))),
+        max_image_size=int(raw.get("max_image_size", raw.get("image_size", 0))),
+        num_channels=int(raw.get("num_channels", 3)),
+        rope_theta=float(raw.get("rope_theta", 10000.0)),
+        image_token_id=int(require("image_token_id")),
+        image_break_token_id=int(require("image_break_token_id")),
+        image_end_token_id=int(require("image_end_token_id")),
+        mm_projector_id=str(raw.get("mm_projector_id", "")),
+        add_pre_mm_projector_layer_norm=bool(raw.get("add_pre_mm_projector_layer_norm", False)),
+        adapter_bias=bool(raw.get("adapter_bias", False)),
+        projector_gelu_tanh_approximate=bool(
+            raw.get("projector_gelu_tanh_approximate", False)
+        ),
+    )
+    if config.hidden_size <= 0 or config.num_attention_heads <= 0:
+        raise NemochonkCapabilityMiss("vision_encoder hidden_size and num_attention_heads must be positive")
+    if config.hidden_size % config.num_attention_heads:
+        raise NemochonkCapabilityMiss("vision_encoder hidden_size must divide by num_attention_heads")
+    if config.head_dim % 2:
+        raise NemochonkCapabilityMiss("Pixtral vision RoPE requires an even head dimension")
+    if config.patch_size <= 0 or config.spatial_merge_size <= 0:
+        raise NemochonkCapabilityMiss("vision_encoder patch_size and spatial_merge_size must be positive")
+    if config.mm_projector_id != "patch_merge":
+        raise NemochonkCapabilityMiss(
+            f"unsupported vision projector {config.mm_projector_id!r}; expected 'patch_merge'"
+        )
+    if config.add_pre_mm_projector_layer_norm is not True:
+        raise NemochonkCapabilityMiss("Pixtral vision requires pre_mm_projector_norm")
+    if config.adapter_bias:
+        raise NemochonkCapabilityMiss("vision_language_adapter bias is not implemented")
+    if config.num_channels != 3:
+        raise NemochonkCapabilityMiss(
+            f"Pixtral vision requires 3 RGB channels, got {config.num_channels}"
+        )
+    if config.image_size <= 0 or config.max_image_size <= 0:
+        raise NemochonkCapabilityMiss("vision_encoder image_size/max_image_size must be positive")
+    return config
 
 
 def blocks_of_sublayers(pattern: str) -> list[int]:
@@ -620,8 +710,8 @@ class NemochonkModel:
     architectures: tuple[str, ...] = NEMOCHONK_ARCHITECTURES
     default_quant: str = NEMOCHONK_DEFAULT_QUANT
     default_backend: str = "auto"
-    vision_supported: bool = False
-    vision_scope: str = "text-only; the Pixtral vision tower is not implemented"
+    vision_supported: bool = True
+    vision_scope: str = "Pixtral vision tower with 2x2 patch-merge projector and language adapter"
     mtp_supported: bool = True
     mtp_scope: str = "single-layer sequential MTP drafter"
     generation_surfaces: tuple[str, ...] = ("text",)
@@ -704,6 +794,7 @@ __all__ = [
     "NemochonkMTPConfig",
     "NemochonkModel",
     "NemochonkSpec",
+    "NemochonkVisionConfig",
     "blocks_of_sublayers",
     "map_nemochonk_mtp_weight_name",
     "map_nemochonk_weight_name",

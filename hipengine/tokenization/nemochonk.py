@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -281,6 +282,27 @@ class TekkenTokenizer:
             self.special_token_ids["[/MODEL_SETTINGS]"],
         ]
 
+    def _encode_content(
+        self,
+        content: str,
+        special_markers: Mapping[str, int] | None = None,
+    ) -> tuple[int, ...]:
+        if not special_markers:
+            return self.encode(content)
+        pattern = regex.compile(
+            "(" + "|".join(regex.escape(name) for name in sorted(special_markers, key=len, reverse=True)) + ")"
+        )
+        tokens: list[int] = []
+        position = 0
+        for match in pattern.finditer(content):
+            if match.start() > position:
+                tokens.extend(self.encode(content[position:match.start()]))
+            tokens.append(int(special_markers[match.group(0)]))
+            position = match.end()
+        if position < len(content):
+            tokens.extend(self.encode(content[position:]))
+        return tuple(tokens)
+
     def encode_chat(
         self,
         user: str,
@@ -288,6 +310,7 @@ class TekkenTokenizer:
         system: str | None = None,
         enable_thinking: bool = True,
         reasoning_effort: str | None = None,
+        special_markers: Mapping[str, int] | None = None,
     ) -> tuple[int, ...]:
         """Render one-turn v15 chat text to token ids.
 
@@ -303,36 +326,106 @@ class TekkenTokenizer:
         tokens: list[int] = [self.bos_id]
         if system is not None:
             tokens.append(self.special_token_ids["[SYSTEM_PROMPT]"])
-            tokens.extend(self.encode(str(system)))
+            tokens.extend(self._encode_content(str(system), special_markers))
             tokens.append(self.special_token_ids["[/SYSTEM_PROMPT]"])
         tokens.extend(self._encode_settings(reasoning_effort))
         tokens.append(self.special_token_ids["[INST]"])
-        tokens.extend(self.encode(str(user)))
+        tokens.extend(self._encode_content(str(user), special_markers))
         tokens.append(self.special_token_ids["[/INST]"])
         return tuple(tokens)
+
+    @staticmethod
+    def _normalize_tool_definitions(tools: Sequence[Any] | None) -> list[dict[str, Any]]:
+        """Normalize OpenAI tool definitions to Mistral v15's JSON shape."""
+
+        normalized: list[dict[str, Any]] = []
+        for index, tool in enumerate(tools or ()):
+            if hasattr(tool, "model_dump"):
+                raw = dict(tool.model_dump())
+            elif isinstance(tool, Mapping):
+                raw = dict(tool)
+            else:
+                raise TypeError(f"tool {index} must be a mapping")
+            function = raw.get("function", raw)
+            if not isinstance(function, Mapping):
+                raise ValueError(f"tool {index} function must be a mapping")
+            name = function.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"tool {index} function.name must be a non-empty string")
+            parameters = function.get("parameters", {"type": "object", "properties": {}})
+            if parameters is None:
+                parameters = {"type": "object", "properties": {}}
+            if not isinstance(parameters, Mapping):
+                raise ValueError(f"tool {index} parameters must be a JSON object")
+            normalized.append(
+                {
+                    "type": str(raw.get("type", "function")),
+                    "function": {
+                        "name": name,
+                        "description": str(function.get("description", "")),
+                        "parameters": dict(parameters),
+                    },
+                }
+            )
+        return normalized
+
+    @staticmethod
+    def _normalize_tool_arguments(value: Any, *, tool_name: str) -> dict[str, Any]:
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return {}
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"tool call {tool_name!r} arguments must be valid JSON"
+                ) from exc
+        if not isinstance(value, Mapping):
+            raise ValueError(f"tool call {tool_name!r} arguments must be an object")
+        return dict(value)
+
+    @staticmethod
+    def _message_text(content: Any) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, list):
+            return "".join(
+                str(part.get("text", "")) if isinstance(part, Mapping) else str(part)
+                for part in content
+            )
+        return str(content)
 
     def encode_messages(
         self,
         messages: Sequence[Any],
         *,
+        tools: Sequence[Any] | None = None,
         enable_thinking: bool = True,
         reasoning_effort: str | None = None,
         add_generation_prompt: bool = False,
+        special_markers: Mapping[str, int] | None = None,
     ) -> tuple[int, ...]:
-        """Encode a structured multi-turn chat list as v15 token ids.
+        """Encode a structured multi-turn v15 chat list as token ids.
 
         Content is always encoded with the ordinary text tokenizer, never with
         special-token splitting, so literal control-token text in a message
-        cannot inject chat structure.
+        cannot inject chat structure. Tool definitions use the Mistral v15
+        ``[AVAILABLE_TOOLS]`` JSON block at the first user turn; assistant tool
+        calls use ``[TOOL_CALLS]name[ARGS]{json}`` and tool results use
+        ``[TOOL_RESULTS]content[/TOOL_RESULTS]``.
         """
 
         if reasoning_effort is None:
             reasoning_effort = "high" if enable_thinking else "low"
+        normalized_tools = self._normalize_tool_definitions(tools)
         normalized: list[dict[str, Any]] = []
         for message in messages:
             if hasattr(message, "model_dump"):
                 item = dict(message.model_dump())
-            elif isinstance(message, dict):
+            elif isinstance(message, Mapping):
                 item = dict(message)
             else:
                 item = dict(message)
@@ -341,32 +434,81 @@ class TekkenTokenizer:
             normalized = [{"role": "user", "content": ""}]
         tokens: list[int] = [self.bos_id]
         settings_emitted = False
+        tools_emitted = False
+
+        def emit_tools() -> None:
+            nonlocal tools_emitted
+            if not normalized_tools or tools_emitted:
+                return
+            payload = json.dumps(normalized_tools, ensure_ascii=False)
+            tokens.append(self.special_token_ids["[AVAILABLE_TOOLS]"])
+            tokens.extend(self.encode(payload))
+            tokens.append(self.special_token_ids["[/AVAILABLE_TOOLS]"])
+            tools_emitted = True
+
         for message in normalized:
             role = str(message.get("role", "user"))
             content = message.get("content", "")
-            if isinstance(content, list):
-                content = "".join(
-                    str(part.get("text", "")) if isinstance(part, dict) else str(part)
-                    for part in content
-                )
-            content = str(content)
+            if role == "assistant":
+                reasoning = message.get("reasoning_content")
+                if reasoning:
+                    tokens.append(self.special_token_ids["[THINK]"])
+                    tokens.extend(self._encode_content(str(reasoning), special_markers))
+                    tokens.append(self.special_token_ids["[/THINK]"])
+                content_text = self._message_text(content)
+                if content_text:
+                    tokens.extend(self._encode_content(content_text, special_markers))
+                tool_calls = message.get("tool_calls") or ()
+                if isinstance(tool_calls, Mapping):
+                    tool_calls = (tool_calls,)
+                for tool_call in tool_calls:
+                    if hasattr(tool_call, "model_dump"):
+                        raw_call = dict(tool_call.model_dump())
+                    elif isinstance(tool_call, Mapping):
+                        raw_call = dict(tool_call)
+                    else:
+                        raise TypeError("assistant tool_calls entries must be mappings")
+                    function = raw_call.get("function", raw_call)
+                    if not isinstance(function, Mapping):
+                        raise ValueError("tool call function must be a mapping")
+                    name = function.get("name")
+                    if not isinstance(name, str) or not name:
+                        raise ValueError("tool call function.name must be non-empty")
+                    arguments = self._normalize_tool_arguments(
+                        function.get("arguments", {}), tool_name=name
+                    )
+                    tokens.append(self.special_token_ids["[TOOL_CALLS]"])
+                    tokens.extend(self.encode(name))
+                    tokens.append(self.special_token_ids["[ARGS]"])
+                    tokens.extend(
+                        self.encode(json.dumps(arguments, ensure_ascii=False))
+                    )
+                tokens.append(self.eos_id)
+                continue
+            if role == "tool":
+                content_text = self._message_text(content)
+                tokens.append(self.special_token_ids["[TOOL_RESULTS]"])
+                tokens.extend(self._encode_content(content_text, special_markers))
+                tokens.append(self.special_token_ids["[/TOOL_RESULTS]"])
+                continue
+            content_text = self._message_text(content)
             if role == "system":
                 tokens.append(self.special_token_ids["[SYSTEM_PROMPT]"])
-                tokens.extend(self.encode(content))
+                tokens.extend(self._encode_content(content_text, special_markers))
                 tokens.append(self.special_token_ids["[/SYSTEM_PROMPT]"])
             elif role == "user":
                 if not settings_emitted:
+                    emit_tools()
                     tokens.extend(self._encode_settings(reasoning_effort))
                     settings_emitted = True
                 tokens.append(self.special_token_ids["[INST]"])
-                tokens.extend(self.encode(content))
+                tokens.extend(self._encode_content(content_text, special_markers))
                 tokens.append(self.special_token_ids["[/INST]"])
-            elif role == "assistant":
-                tokens.extend(self.encode(content))
-                tokens.append(self.eos_id)
             else:
                 raise ValueError(f"unsupported chat role {role!r}")
-        if add_generation_prompt and normalized[-1].get("role") != "user":
+        if normalized_tools and not tools_emitted:
+            emit_tools()
+        if add_generation_prompt and normalized[-1].get("role") not in {"user", "tool"}:
             tokens.append(self.special_token_ids["[INST]"])
         return tuple(tokens)
 

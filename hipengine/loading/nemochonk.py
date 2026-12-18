@@ -168,6 +168,108 @@ def _dense_shape_plan(spec: NemochonkSpec) -> dict[str, tuple[str, tuple[int, ..
 
 def expected_nemochonk_tensors(spec: NemochonkSpec) -> dict[str, tuple[str, tuple[int, ...]]]:
     return _dense_shape_plan(spec)
+def expected_nemochonk_vision_tensors(
+    vision: Any,
+) -> dict[str, tuple[int, ...]]:
+    """Canonical Pixtral vision tensor name -> expected shape."""
+
+    h = int(vision.hidden_size)
+    inter = int(vision.intermediate_size)
+    patch = int(vision.patch_size)
+    merge = int(vision.spatial_merge_size)
+    out = {
+        "vision_encoder.patch_conv.weight": (
+            h,
+            int(vision.num_channels),
+            patch,
+            patch,
+        ),
+        "vision_encoder.ln_pre.weight": (h,),
+        "pre_mm_projector_norm.weight": (h,),
+        "patch_merger.merging_layer.weight": (h, h * merge * merge),
+    }
+    for layer in range(int(vision.num_hidden_layers)):
+        prefix = f"vision_encoder.transformer.layers.{layer}"
+        out[f"{prefix}.attention_norm.weight"] = (h,)
+        out[f"{prefix}.ffn_norm.weight"] = (h,)
+        for projection in ("wq", "wk", "wv", "wo"):
+            out[f"{prefix}.attention.{projection}.weight"] = (h, h)
+        out[f"{prefix}.feed_forward.w1.weight"] = (inter, h)
+        out[f"{prefix}.feed_forward.w3.weight"] = (inter, h)
+        out[f"{prefix}.feed_forward.w2.weight"] = (h, inter)
+    # Adapter input/output dimensions come from the text model; the loader
+    # validates those two tensors explicitly against the checkpoint.
+    return out
+
+
+def _vision_tensor_raw_name(index: WeightIndex, canonical: str) -> str | None:
+    if canonical in index.tensors:
+        return canonical
+    prefixed = "mm_embeddings." + canonical
+    if prefixed in index.tensors:
+        return prefixed
+    return None
+
+
+def plan_nemochonk_vision_tensors(
+    index: WeightIndex,
+    spec: NemochonkSpec,
+) -> dict[str, TensorInfo]:
+    """Resolve and validate every Pixtral vision/adapter tensor in ``index``."""
+
+    vision = spec.vision
+    if vision is None:
+        raise NemochonkWeightError("checkpoint does not declare vision_encoder")
+    expected = expected_nemochonk_vision_tensors(vision)
+    expected["vision_language_adapter.w_in.weight"] = (spec.hidden_size, vision.hidden_size)
+    expected["vision_language_adapter.w_out.weight"] = (spec.hidden_size, spec.hidden_size)
+    resolved: dict[str, TensorInfo] = {}
+    missing: list[str] = []
+    for canonical, shape in expected.items():
+        raw = _vision_tensor_raw_name(index, canonical)
+        if raw is None:
+            missing.append(canonical)
+            continue
+        info = index.tensors[raw]
+        if tuple(info.shape) != tuple(shape):
+            raise NemochonkWeightError(
+                f"vision tensor {raw!r} has shape {tuple(info.shape)}, expected {tuple(shape)}"
+            )
+        if info.dtype not in ("BF16", "F32", "F16"):
+            raise NemochonkWeightError(
+                f"vision tensor {raw!r} has unsupported dtype {info.dtype!r}"
+            )
+        resolved[canonical] = info
+    if missing:
+        preview = ", ".join(missing[:8])
+        more = "" if len(missing) <= 8 else f" (+{len(missing) - 8} more)"
+        raise NemochonkWeightError(
+            f"checkpoint is missing required vision tensors: {preview}{more}"
+        )
+    return resolved
+
+
+def read_nemochonk_vision_tensor(info: TensorInfo) -> np.ndarray:
+    """Read one vision tensor as contiguous float32."""
+
+    payload = read_tensor_storage_bytes(info)
+    if info.dtype == "BF16":
+        bits = np.frombuffer(payload, dtype=np.uint16)
+        return np.ascontiguousarray(
+            bf16_bits_to_float32(bits).reshape(info.shape), dtype=np.float32
+        )
+    if info.dtype == "F32":
+        return np.ascontiguousarray(
+            np.frombuffer(payload, dtype=np.float32).reshape(info.shape), dtype=np.float32
+        )
+    if info.dtype == "F16":
+        return np.ascontiguousarray(
+            np.frombuffer(payload, dtype=np.float16).astype(np.float32).reshape(info.shape),
+            dtype=np.float32,
+        )
+    raise NemochonkWeightError(f"vision tensor {info.name!r} has unsupported dtype {info.dtype!r}")
+
+
 
 
 def expected_nemochonk_mtp_tensors(spec: NemochonkSpec) -> dict[str, tuple[str, tuple[int, ...]]]:
@@ -551,6 +653,9 @@ class NemochonkHostWeights:
 
 __all__ = [
     "NemochonkHostWeights",
+    "expected_nemochonk_vision_tensors",
+    "plan_nemochonk_vision_tensors",
+    "read_nemochonk_vision_tensor",
     "expected_nemochonk_mtp_tensors",
     "plan_nemochonk_mtp_tensor_sources",
     "NemochonkTensorSource",
