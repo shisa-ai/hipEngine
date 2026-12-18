@@ -104,3 +104,83 @@ def test_w8a16_rowtile4_rejects_rows_above_four():
 
     with pytest.raises(ValueError, match="rows must be between 1 and 4"):
         w8a16_rowtile4_out_bf16(0, 0, 0, 0, 5, 8, 8)
+
+
+@pytest.mark.parametrize(
+    ("width", "max_rows", "kernel_name"),
+    [(8, 8, "w8a16_rowtile8_out_bf16"), (16, 16, "w8a16_rowtile16_out_bf16")],
+)
+def test_w8a16_wide_rowtiles_match_lowp_bitwise(
+    width: int, max_rows: int, kernel_name: str
+):
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.hip_gfx1100.quant import w8a16_linear
+    from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
+        w8a16_linear_bf16_lowp_out,
+    )
+
+    kernel = getattr(w8a16_linear, kernel_name)
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(19)
+    hidden, out_features = 3074, 67
+    qweight = rng.integers(-127, 128, size=(out_features, hidden), dtype=np.int8)
+    scales = (rng.random(out_features, dtype=np.float32) * 0.02 + 0.001).astype(
+        np.float32
+    )
+    for rows in (1, 3, 4, 5, 7, 8, 9, max_rows):
+        if rows > max_rows:
+            continue
+        x = rng.standard_normal(rows * hidden).astype(np.float32)
+        xb = (x.view(np.uint32) >> 16).astype(np.uint16)
+        x_ptr = runtime.malloc(xb.nbytes)
+        w_ptr = runtime.malloc(qweight.nbytes)
+        s_ptr = runtime.malloc(scales.nbytes)
+        lowp_ptr = runtime.malloc(rows * out_features * 2)
+        tile_ptr = runtime.malloc(rows * out_features * 2)
+        try:
+            runtime.memcpy(x_ptr, xb.ctypes.data, xb.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            runtime.memcpy(w_ptr, qweight.ctypes.data, qweight.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            runtime.memcpy(s_ptr, scales.ctypes.data, scales.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            for row in range(rows):
+                w8a16_linear_bf16_lowp_out(
+                    x_ptr + row * hidden * 2,
+                    w_ptr,
+                    s_ptr,
+                    lowp_ptr + row * out_features * 2,
+                    1,
+                    hidden,
+                    out_features,
+                    threads=128,
+                    runtime=runtime,
+                )
+            kernel(
+                x_ptr,
+                w_ptr,
+                s_ptr,
+                tile_ptr,
+                rows,
+                hidden,
+                out_features,
+                runtime=runtime,
+            )
+            runtime.stream_synchronize(0)
+            lowp = np.empty((rows, out_features), dtype=np.uint16)
+            tile = np.empty_like(lowp)
+            runtime.memcpy(lowp.ctypes.data, lowp_ptr, lowp.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            runtime.memcpy(tile.ctypes.data, tile_ptr, tile.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            np.testing.assert_array_equal(tile, lowp)
+        finally:
+            for ptr in (x_ptr, w_ptr, s_ptr, lowp_ptr, tile_ptr):
+                runtime.free(ptr)
+
+
+def test_w8a16_wide_rowtiles_reject_rows_above_width():
+    from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
+        w8a16_rowtile16_out_bf16,
+        w8a16_rowtile8_out_bf16,
+    )
+
+    with pytest.raises(ValueError, match="rows must be between 1 and 8"):
+        w8a16_rowtile8_out_bf16(0, 0, 0, 0, 9, 8, 8)
+    with pytest.raises(ValueError, match="rows must be between 1 and 16"):
+        w8a16_rowtile16_out_bf16(0, 0, 0, 0, 17, 8, 8)

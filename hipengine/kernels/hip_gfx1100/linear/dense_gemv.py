@@ -61,6 +61,7 @@ _SYMBOL_BF16_ROWTILE4_FULL_OUT = "hipengine_dense_gemv_rowtile4_full_out_bf16"
 _SYMBOL_BF16_ROWTILE8_OUT = "hipengine_dense_gemv_rowtile8_out_bf16"
 _SYMBOL_BF16_ROWTILE16_OUT = "hipengine_dense_gemv_rowtile16_out_bf16"
 _SYMBOL_BF16_F32_OUT_ROWTILE4_FULL = "hipengine_dense_gemv_bf16_f32_out_rowtile4_full"
+_SYMBOL_BF16_F32_OUT_ROWTILE8_FULL = "hipengine_dense_gemv_bf16_f32_out_rowtile8_full"
 _ARGTYPES_DENSE_GEMV_FULL_TILE = (
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
@@ -747,6 +748,31 @@ def dense_gemv_bf16_f32_out_rowtile4_full(
     runtime = runtime or get_hip_runtime()
     fn = signed_kernel_fn(
         library, _SYMBOL_BF16_F32_OUT_ROWTILE4_FULL, _ARGTYPES_DENSE_GEMV_FULL_TILE, ctypes.c_int
+    )
+    err = fn(x_ptr, weight_ptr, out_ptr, in_features, out_features, stream)
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def dense_gemv_bf16_f32_out_rowtile8_full(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Eight-row unrounded FP32 GEMV without per-row guards or scalar loads."""
+
+    if in_features <= 0 or out_features <= 0 or in_features % 8:
+        raise ValueError("dense BF16 F32 rowtile8 requires in_features % 8 == 0")
+    library = library or _dense_gemv_library()
+    runtime = runtime or get_hip_runtime()
+    fn = signed_kernel_fn(
+        library, _SYMBOL_BF16_F32_OUT_ROWTILE8_FULL, _ARGTYPES_DENSE_GEMV_FULL_TILE, ctypes.c_int
     )
     err = fn(x_ptr, weight_ptr, out_ptr, in_features, out_features, stream)
     if int(err) != HIP_SUCCESS:

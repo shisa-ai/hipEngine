@@ -28,12 +28,15 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
 )
 from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
     w8a16_linear_bf16_lowp_out,
+    w8a16_rowtile16_out_bf16,
     w8a16_rowtile4_out_bf16,
+    w8a16_rowtile8_out_bf16,
 )
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_gemv_bf16_f32_out,
     dense_gemv_bf16_f32_out_rowtile4,
     dense_gemv_bf16_f32_out_rowtile4_full,
+    dense_gemv_bf16_f32_out_rowtile8_full,
     dense_gemv_out_bf16,
     dense_gemv_rowtile4_full_out_bf16,
     dense_gemv_rowtile8_out_bf16,
@@ -163,8 +166,30 @@ def _gemm_bf16_w8(
             threads=128,
             runtime=runtime,
         )
-    else:
+    elif rows <= 4:
         w8a16_rowtile4_out_bf16(
+            x,
+            qweight,
+            qscale,
+            out,
+            rows,
+            in_features,
+            out_features,
+            runtime=runtime,
+        )
+    elif rows <= 8:
+        w8a16_rowtile8_out_bf16(
+            x,
+            qweight,
+            qscale,
+            out,
+            rows,
+            in_features,
+            out_features,
+            runtime=runtime,
+        )
+    else:
+        w8a16_rowtile16_out_bf16(
             x,
             qweight,
             qscale,
@@ -1644,7 +1669,7 @@ class NemochonkDeviceRunner:
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         w8 = self.weights.w8_for(weight)
-        if w8 is not None and rows <= 4:
+        if w8 is not None and rows <= 16:
             _gemm_bf16_w8(
                 self.runtime,
                 x,
@@ -1707,6 +1732,11 @@ class NemochonkDeviceRunner:
         # The 4-row tile keeps each row's K traversal and reduction order
         # identical to the single-row kernel while reading the weight once per
         # tile; it is both faster and bit-compatible with c1 decode.
+        if rows == 8 and in_features % 8 == 0:
+            dense_gemv_bf16_f32_out_rowtile8_full(
+                x, weight, out, in_features, out_features, runtime=self.runtime
+            )
+            return
         for offset in range(0, rows, 4):
             part = min(4, rows - offset)
             xo = x + offset * in_features * 2

@@ -193,8 +193,8 @@ class NemochonkGenerator:
     supports_stream_many = False
     supports_resident_session_kv = True
     supports_stream_logprobs = False
-    resident_capacity = 4
-    server_plain_ar_max_active_requests = 4
+    resident_capacity = 8
+    server_plain_ar_max_active_requests = 8
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
 
@@ -244,15 +244,16 @@ class NemochonkGenerator:
 
     def declare_serving_capacity(self, capacity: int | None) -> None:
         if capacity is None:
-            resolved = 4
+            resolved = int(self.resident_capacity)
         else:
             resolved = int(capacity)
         if resolved <= 0:
             raise ValueError("NemoChonk serving capacity must be positive")
-        if resolved > 4:
+        if resolved > NemochonkResidentModelRunner.MAX_CAPACITY:
             raise NotImplementedError(
-                f"the NemoChonk path serves at most 4 resident requests, not {resolved}; "
-                "wider decode needs rowtile8/16 W8 kernels"
+                f"the NemoChonk path serves at most "
+                f"{NemochonkResidentModelRunner.MAX_CAPACITY} resident requests, "
+                f"not {resolved}"
             )
         self.resident_capacity = resolved
         self.server_plain_ar_max_active_requests = resolved
@@ -1510,7 +1511,7 @@ class NemochonkResidentModelRunner:
     pass while attention and GDP recurrence stay per slot.
     """
 
-    MAX_CAPACITY = 4
+    MAX_CAPACITY = 8
     EXECUTION_PATH = "nemochonk_resident_batch"
 
     def __init__(self, generator: NemochonkGenerator, *, capacity: int) -> None:

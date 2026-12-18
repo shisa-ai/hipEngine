@@ -1980,11 +1980,13 @@ def test_generator_resident_batch_matches_serial_and_prefix_reuse(tmp_path: Path
         context_length=128,
     )
     try:
-        assert generator.resident_capacity == 4
+        assert generator.resident_capacity == 8
         generator.declare_serving_capacity(2)
         assert generator.resident_capacity == 2
+        generator.declare_serving_capacity(8)
+        assert generator.resident_capacity == 8
         with pytest.raises(NotImplementedError):
-            generator.declare_serving_capacity(5)
+            generator.declare_serving_capacity(9)
         generator.declare_serving_capacity(2)
         prompts = (tuple(range(5, 17)), tuple(range(20, 32)))
         requests = tuple(
@@ -2083,3 +2085,109 @@ def test_generator_resident_batch_matches_serial_and_prefix_reuse(tmp_path: Path
             adapter.close()
     finally:
         generator.close()
+
+
+def test_dense_gemv_f32_rowtile8_matches_single_row_bitwise():
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+        dense_gemv_bf16_f32_out,
+        dense_gemv_bf16_f32_out_rowtile8_full,
+    )
+
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(23)
+    for hidden, out_features in ((3072, 67), (768, 256)):
+        x = rng.standard_normal(8 * hidden).astype(np.float32)
+        w = rng.standard_normal(hidden * out_features).astype(np.float32)
+        xb = (x.view(np.uint32) >> 16).astype(np.uint16)
+        wb = (w.view(np.uint32) >> 16).astype(np.uint16)
+        x_ptr = runtime.malloc(xb.nbytes)
+        w_ptr = runtime.malloc(wb.nbytes)
+        single_ptr = runtime.malloc(8 * out_features * 4)
+        tile_ptr = runtime.malloc(8 * out_features * 4)
+        try:
+            runtime.memcpy(x_ptr, xb.ctypes.data, xb.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            runtime.memcpy(w_ptr, wb.ctypes.data, wb.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            for row in range(8):
+                dense_gemv_bf16_f32_out(
+                    x_ptr + row * hidden * 2,
+                    w_ptr,
+                    single_ptr + row * out_features * 4,
+                    1,
+                    hidden,
+                    out_features,
+                    runtime=runtime,
+                )
+            dense_gemv_bf16_f32_out_rowtile8_full(
+                x_ptr,
+                w_ptr,
+                tile_ptr,
+                hidden,
+                out_features,
+                runtime=runtime,
+            )
+            runtime.stream_synchronize(0)
+            single = np.empty((8, out_features), dtype=np.float32)
+            tile = np.empty_like(single)
+            runtime.memcpy(single.ctypes.data, single_ptr, single.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            runtime.memcpy(tile.ctypes.data, tile_ptr, tile.nbytes, HipMemcpyKind.DEVICE_TO_HOST)
+            np.testing.assert_array_equal(tile, single)
+        finally:
+            for ptr in (x_ptr, w_ptr, single_ptr, tile_ptr):
+                runtime.free(ptr)
+
+
+def test_device_batch_eight_slots_w8_match_serial(tmp_path: Path):
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkBatchSegment,
+        NemochonkDeviceRunner,
+    )
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path,
+        "M-M*E",
+        use_w8_trunk=True,
+        state_slots=8,
+        context_length=128,
+        index_topk=8,
+    )
+    serial = NemochonkDeviceRunner(spec, weights, context_length=128)
+    try:
+        prompts = tuple(
+            tuple((index * 9 + offset * 3) % 200 + 1 for offset in range(12))
+            for index in range(8)
+        )
+        first_tokens = []
+        for slot, prompt in enumerate(prompts):
+            logits, _ = runner.forward_batch(
+                [NemochonkBatchSegment(slot, prompt, 0)], all_logits=False
+            )
+            first_tokens.append(int(runner.argmax_logits(logits, 1)[0]))
+        device_logits, _ = runner.forward_batch(
+            [
+                NemochonkBatchSegment(slot, (first_tokens[slot],), len(prompt))
+                for slot, prompt in enumerate(prompts)
+            ],
+            all_logits=True,
+        )
+        expected = []
+        for slot, prompt in enumerate(prompts):
+            serial.reset()
+            serial.forward_batch(
+                [NemochonkBatchSegment(0, prompt, 0)],
+                all_logits=False,
+                compute_logits=False,
+            )
+            serial_logits, _ = serial.forward_batch(
+                [NemochonkBatchSegment(0, (first_tokens[slot],), len(prompt))],
+                all_logits=False,
+            )
+            row = runner.copy_logits_row(device_logits, slot, 8)
+            expected_logits = serial.copy_logits_row(serial_logits, 0, 1)
+            np.testing.assert_allclose(row, expected_logits, atol=2e-5, rtol=2e-5)
+            expected.append(int(expected_logits.argmax()))
+        assert runner.argmax_logits(device_logits, 8) == expected
+    finally:
+        serial.close()
+        runner.close()
+        weights.free()

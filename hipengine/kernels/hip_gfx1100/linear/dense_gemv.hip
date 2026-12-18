@@ -1868,6 +1868,83 @@ __global__ void dense_gemv_bf16_f32_out_rowtile4_full_kernel(
   }
 }
 
+__global__ void dense_gemv_bf16_f32_out_rowtile8_full_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    float* __restrict__ out,
+    int64_t in_features,
+    int64_t out_features) {
+  const int64_t out_col = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int64_t w_base = out_col * in_features;
+  const uint16_t* __restrict__ x0 = x;
+  const uint16_t* __restrict__ x1 = x + in_features;
+  const uint16_t* __restrict__ x2 = x + 2 * in_features;
+  const uint16_t* __restrict__ x3 = x + 3 * in_features;
+  const uint16_t* __restrict__ x4 = x + 4 * in_features;
+  const uint16_t* __restrict__ x5 = x + 5 * in_features;
+  const uint16_t* __restrict__ x6 = x + 6 * in_features;
+  const uint16_t* __restrict__ x7 = x + 7 * in_features;
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  const int64_t vec_stride = static_cast<int64_t>(blockDim.x) * 8;
+  const int64_t main_end = (in_features / vec_stride) * vec_stride;
+  for (int64_t k_base = static_cast<int64_t>(tid) * 8; k_base < main_end; k_base += vec_stride) {
+    bf16x8_t wv;
+    __builtin_memcpy(&wv, weight + w_base + k_base, sizeof(wv));
+    float w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = bf16_bits_to_float(wv[i]);
+    bf16x8_t xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7;
+    __builtin_memcpy(&xv0, x0 + k_base, sizeof(xv0));
+    __builtin_memcpy(&xv1, x1 + k_base, sizeof(xv1));
+    __builtin_memcpy(&xv2, x2 + k_base, sizeof(xv2));
+    __builtin_memcpy(&xv3, x3 + k_base, sizeof(xv3));
+    __builtin_memcpy(&xv4, x4 + k_base, sizeof(xv4));
+    __builtin_memcpy(&xv5, x5 + k_base, sizeof(xv5));
+    __builtin_memcpy(&xv6, x6 + k_base, sizeof(xv6));
+    __builtin_memcpy(&xv7, x7 + k_base, sizeof(xv7));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[0] = fmaf(bf16_bits_to_float(xv0[i]), w[i], acc[0]);
+      acc[1] = fmaf(bf16_bits_to_float(xv1[i]), w[i], acc[1]);
+      acc[2] = fmaf(bf16_bits_to_float(xv2[i]), w[i], acc[2]);
+      acc[3] = fmaf(bf16_bits_to_float(xv3[i]), w[i], acc[3]);
+      acc[4] = fmaf(bf16_bits_to_float(xv4[i]), w[i], acc[4]);
+      acc[5] = fmaf(bf16_bits_to_float(xv5[i]), w[i], acc[5]);
+      acc[6] = fmaf(bf16_bits_to_float(xv6[i]), w[i], acc[6]);
+      acc[7] = fmaf(bf16_bits_to_float(xv7[i]), w[i], acc[7]);
+    }
+  }
+  for (int64_t in_col = main_end + tid; in_col < in_features; in_col += blockDim.x) {
+    const float w = bf16_bits_to_float(weight[w_base + in_col]);
+    acc[0] = fmaf(bf16_bits_to_float(x0[in_col]), w, acc[0]);
+    acc[1] = fmaf(bf16_bits_to_float(x1[in_col]), w, acc[1]);
+    acc[2] = fmaf(bf16_bits_to_float(x2[in_col]), w, acc[2]);
+    acc[3] = fmaf(bf16_bits_to_float(x3[in_col]), w, acc[3]);
+    acc[4] = fmaf(bf16_bits_to_float(x4[in_col]), w, acc[4]);
+    acc[5] = fmaf(bf16_bits_to_float(x5[in_col]), w, acc[5]);
+    acc[6] = fmaf(bf16_bits_to_float(x6[in_col]), w, acc[6]);
+    acc[7] = fmaf(bf16_bits_to_float(x7[in_col]), w, acc[7]);
+  }
+  __shared__ float sdata[8][256];
+#pragma unroll
+  for (int row = 0; row < 8; ++row) sdata[row][tid] = acc[row];
+  __syncthreads();
+  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+#pragma unroll
+      for (int row = 0; row < 8; ++row) sdata[row][tid] += sdata[row][tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+#pragma unroll
+    for (int row = 0; row < 8; ++row) {
+      out[static_cast<int64_t>(row) * out_features + out_col] = sdata[row][0];
+    }
+  }
+}
+
 extern "C" int hipengine_dense_gemv_bf16_f32_out_rowtile4_full(
     const uint16_t* x,
     const uint16_t* weight,
@@ -1880,6 +1957,30 @@ extern "C" int hipengine_dense_gemv_bf16_f32_out_rowtile4_full(
   }
   hipLaunchKernelGGL(
       dense_gemv_bf16_f32_out_rowtile4_full_kernel,
+      dim3(static_cast<unsigned int>(out_features)),
+      dim3(256),
+      0,
+      stream,
+      x,
+      weight,
+      out,
+      in_features,
+      out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dense_gemv_bf16_f32_out_rowtile8_full(
+    const uint16_t* x,
+    const uint16_t* weight,
+    float* out,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  if (in_features <= 0 || out_features <= 0 || (in_features % 8) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      dense_gemv_bf16_f32_out_rowtile8_full_kernel,
       dim3(static_cast<unsigned int>(out_features)),
       dim3(256),
       0,
