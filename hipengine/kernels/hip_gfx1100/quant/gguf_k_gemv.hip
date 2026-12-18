@@ -3116,6 +3116,107 @@ __global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_decode
   }
 }
 
+// Shared-row form: dequantize each down weight once and apply it to every row.
+// Per-row k order, DPP wave tree and eight-wave sum order match the single-row
+// kernel above, including the fused inject-logit branch.
+template <int ROWS>
+__global__ __launch_bounds__(128, 2) void qwen4_exp_gr_down_k256_col2_dpp_shared_rows_kernel(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    const float* __restrict__ inject_weight, float* __restrict__ low_rank_out,
+    float* __restrict__ inject_out) {
+  constexpr int K = 8192;
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const int tid = threadIdx.x;
+  if (blockIdx.x == 256) {
+    __shared__ float partial[ROWS][4][256];
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const int logical = tid + group * 128;
+      float acc[ROWS][4] = {};
+      if (inject_weight) {
+        for (int base = logical * 8; base < K; base += 2048) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int k = base + j;
+            float wv[4];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) wv[b] = inject_weight[b * K + k];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+              const float v = x[r * K + k];
+#pragma unroll
+              for (int b = 0; b < 4; ++b) acc[r][b] = fmaf(v, wv[b], acc[r][b]);
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) partial[r][b][logical] = acc[r][b];
+      }
+    }
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+      if (tid < stride) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+          for (int b = 0; b < 4; ++b) {
+            partial[r][b][tid] += partial[r][b][tid + stride];
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (tid < 4) {
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) inject_out[r * 4 + tid] = partial[r][tid][0];
+    }
+    return;
+  }
+  const int col = blockIdx.x;
+  const auto* w = weight + col * row_bytes;
+  float acc[ROWS][2][1] = {};
+  for (int base = 0; base < K; base += 256) {
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const int k = base + group * 128 + tid;
+      const float wv = q8_0_weight(w, k);
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) {
+        const float v = x[r * K + k];
+        acc[r][group][0] += v * wv;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    h7c_reduce_wave_accumulators_dpp<2, 1>(acc[r]);
+  }
+  __shared__ float wave[ROWS][8][1];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int group = 0; group < 2; ++group) {
+        wave[r][group * 4 + tid / 32][0] = acc[r][group][0];
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+      float total = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) total += wave[r][i][0];
+      const float v = total * 0.25f;
+      low_rank_out[r * 256 + col] = v / (1.0f + expf(-v));
+    }
+  }
+}
+
 // One workgroup produces two hidden columns across four branches of one row.
 // Keep the parent's logical waves and their serial publication order; DPP
 // uses the same in-wave 16, 8, 4, 2, 1 addition tree.
@@ -8089,8 +8190,19 @@ extern "C" int hipengine_qwen4_exp_gr_down_k256_col2_dpp_decode(
     int64_t low_rank, float scale, hipStream_t stream) {
   if (!normalized || !weight || !low_rank_out || !inject_out || rows <= 0 || rows > 65535 ||
       width != 8192 || low_rank != 256 || scale != 0.25f) return hipErrorInvalidValue;
-  qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<dim3(129, rows), 128, 0, stream>>>(
-      normalized, weight, inject_weight, low_rank_out, inject_out);
+  if (rows == 2) {
+    qwen4_exp_gr_down_k256_col2_dpp_shared_rows_kernel<2><<<257, 128, 0, stream>>>(
+        normalized, weight, inject_weight, low_rank_out, inject_out);
+  } else if (rows == 3) {
+    qwen4_exp_gr_down_k256_col2_dpp_shared_rows_kernel<3><<<257, 128, 0, stream>>>(
+        normalized, weight, inject_weight, low_rank_out, inject_out);
+  } else if (rows == 4) {
+    qwen4_exp_gr_down_k256_col2_dpp_shared_rows_kernel<4><<<257, 128, 0, stream>>>(
+        normalized, weight, inject_weight, low_rank_out, inject_out);
+  } else {
+    qwen4_exp_gr_down_k256_col2_dpp_decode_kernel<<<dim3(129, rows), 128, 0, stream>>>(
+        normalized, weight, inject_weight, low_rank_out, inject_out);
+  }
   return hipGetLastError();
 }
 
