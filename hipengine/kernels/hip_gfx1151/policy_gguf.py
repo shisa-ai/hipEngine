@@ -155,7 +155,19 @@ GGUF_PRIVATE_C1_DECODE_SCRATCH_ARENA_POLICIES = {
 }
 # Clean LCP-2A six-case exactness, balanced-wall, and 250-transition natural
 # gates admit compiler-cacheable compact-scale direct LDS32 GDN on gfx1151.
-GGUF_GDN_PREFILL_AUTO_MODE = "chain_lds32_direct_nonvolatile"
+# The row-split recurrence keeps that prepared chain and replaces the single
+# lane-per-row state recurrence with four lanes per value column and a
+# four-token LDS window (adapted from the Qwen4Exp gfx1151 rowsplit layout).
+# On Ornith Q4_K_M it measured 2.2x on the GDN prefill leaf (2.33 ms vs 5.03
+# ms at 1024 tokens) and +8.0%/+9.6% end-to-end pp1024/pp4096 in the ordinary
+# production server. Against the exact route, the model-quality gate passed
+# with mean delta NLL +0.00184, worst category +0.00929, and retrieval 16/16
+# for prompts up to 8,192 tokens; at 16,380 tokens the drift missed one
+# long-retrieval answer (15/16), so larger prompts keep the exact direct
+# nonvolatile recurrence. Strict-exact keeps the direct nonvolatile route at
+# every size.
+GGUF_GDN_PREFILL_AUTO_MODE = "chain_rowsplit"
+GGUF_GDN_PREFILL_ROWSPLIT_MAX_ROWS = 8192
 # Qwen3.5-0.8B has one V head per K head and only 64 exact-LDS32 blocks at
 # pp512. Complete 18-prompt semantic/decode gates and paired full-engine screens
 # admit the existing Vulkan-shaped cluster8 recurrence only for the listed
@@ -1552,6 +1564,7 @@ __all__ = [
     "GGUF_GDN_PREFILL_AUTO_MODES_BY_QUANT_SHAPE",
     "GGUF_GDN_PREFILL_COMPACT_PEER_CHUNK_ROWS",
     "GGUF_GDN_PREFILL_EXACT_MODE",
+    "GGUF_GDN_PREFILL_ROWSPLIT_MAX_ROWS",
     "GGUF_HOST_TOKEN_EMBEDDING_C1",
     "GGUF_HOST_TOKEN_EMBEDDING_C1_GGML_TYPES",
     "GGUF_IQ_DENSE_DECODE_POLICY",

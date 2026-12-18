@@ -3143,7 +3143,7 @@ def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
     assert GFX1100_GGUF_GDN_PREFILL_AUTO_MODE == "chain_compact_peer_wave32"
     assert GFX1100_GGUF_GDN_PREFILL_AUTO_MODES_BY_QUANT_SHAPE == {}
     assert GFX1100_GGUF_GDN_PREFILL_EXACT_MODE == "chain_lds32_direct_nonvolatile"
-    assert _capability("GGUF_GDN_PREFILL_AUTO_MODE") == "chain_lds32_direct_nonvolatile"
+    assert _capability("GGUF_GDN_PREFILL_AUTO_MODE") == "chain_rowsplit"
     assert _capability("GGUF_GDN_PREFILL_AUTO_MODES_BY_QUANT_SHAPE") == {
         ("MOSTLY_Q4_K_M", 16, 16, 128, 128): "chain_peer_cluster8",
         ("MOSTLY_Q4_K_M", 16, 48, 128, 128): "chain_peer_cluster8",
@@ -3153,6 +3153,7 @@ def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
         ("MOSTLY_Q8_0", 16, 16, 128, 128): "chain_peer_cluster8",
     }
     assert _capability("GGUF_GDN_PREFILL_COMPACT_PEER_CHUNK_ROWS") == 1024
+    assert _capability("GGUF_GDN_PREFILL_ROWSPLIT_MAX_ROWS") == 8192
     assert _capability("GGUF_GDN_PREFILL_EXACT_MODE") == "chain_lds32_direct_nonvolatile"
     assert GFX1100_GGUF_PAGED_ATTN_PARALLEL_REDUCE is True
     assert GFX1100_GGUF_PAGED_ATTN_PARALLEL_REDUCE_MIN_CONTEXT == 32768
@@ -3629,7 +3630,7 @@ def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
             "hip_gfx1151",
             "GGUF_GDN_PREFILL_AUTO_MODE",
         )
-        == "chain_lds32_direct_nonvolatile"
+        == "chain_rowsplit"
     )
     assert (
         backend_package_capability(
@@ -3892,7 +3893,7 @@ def test_gguf_gdn_plan_resolves_every_key_for_runner_backend(
     assert plan.has_chain
     assert plan.has_exact_chain
     assert plan.has_fused
-    assert len(resolved) == 35
+    assert len(resolved) == 37
     assert set(resolved) == {"hip_gfx1151"}
 
 

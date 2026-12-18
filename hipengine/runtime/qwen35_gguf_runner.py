@@ -4246,6 +4246,7 @@ class Qwen35GGUFFullStackRunner:
         use_direct_lds32 = mode in {
             "chain_lds32_direct",
             "chain_lds32_direct_nonvolatile",
+            "chain_rowsplit",
         }
         direct_recurrent = plan.exact_recurrent_lds32_direct
         direct_recurrent_segments = plan.exact_recurrent_segments_lds32_direct
@@ -4256,6 +4257,35 @@ class Qwen35GGUFFullStackRunner:
                 plan.exact_recurrent_segments_lds32_direct_nonvolatile
             )
             direct_route_available = plan.has_exact_chain_lds32_direct_nonvolatile
+        elif mode == "chain_rowsplit":
+            direct_recurrent = plan.rowsplit_recurrent
+            direct_recurrent_segments = plan.rowsplit_recurrent_segments
+            direct_route_available = plan.has_chain_rowsplit
+            rowsplit_max_rows = _gguf_gdn_prefill_backend_rowsplit_max_rows(
+                self.backend
+            )
+            prefill_total_rows = int(
+                getattr(
+                    getattr(scratch, "prefill_spans", None),
+                    "max_live_count",
+                    rows,
+                )
+            )
+            if (
+                rowsplit_max_rows > 0
+                and max(int(rows), prefill_total_rows) > rowsplit_max_rows
+            ):
+                if not plan.has_exact_chain_lds32_direct_nonvolatile:
+                    raise RuntimeError(
+                        "GGUF GDN prefill mode 'chain_rowsplit' above "
+                        f"{rowsplit_max_rows} rows requires the exact direct "
+                        "nonvolatile fallback kernels"
+                    )
+                direct_recurrent = plan.exact_recurrent_lds32_direct_nonvolatile
+                direct_recurrent_segments = (
+                    plan.exact_recurrent_segments_lds32_direct_nonvolatile
+                )
+                direct_route_available = True
         if mode == "chain_tile64":
             exact_recurrent = plan.exact_recurrent_tile64
             exact_recurrent_segments = plan.exact_recurrent_segments_tile64
@@ -4354,6 +4384,15 @@ class Qwen35GGUFFullStackRunner:
                 "the compact-scale prepare, nonvolatile direct LDS32 recurrent, "
                 "and RMSNorm-gate kernels must all be registered"
             )
+        if (
+            requested_mode == "chain_rowsplit"
+            and not plan.has_chain_rowsplit
+        ):
+            raise RuntimeError(
+                "explicit GGUF GDN prefill mode 'chain_rowsplit' is unavailable; "
+                "the compact-scale prepare, row-split recurrent, and "
+                "RMSNorm-gate kernels must all be registered"
+            )
         if requested_mode == "chain_wave32" and not plan.has_exact_chain_wave32:
             raise RuntimeError(
                 "explicit GGUF GDN prefill mode 'chain_wave32' is unavailable; "
@@ -4379,6 +4418,7 @@ class Qwen35GGUFFullStackRunner:
             "chain_lds32",
             "chain_lds32_direct",
             "chain_lds32_direct_nonvolatile",
+            "chain_rowsplit",
             "chain_wave32",
             "chain_wave32_tree",
         } or (plan.has_chain and not use_fused)
@@ -30757,6 +30797,7 @@ def _gguf_prefill_scratch_liveness_disabled_fields(
     if effective_mode in {
         "chain_lds32_direct",
         "chain_lds32_direct_nonvolatile",
+        "chain_rowsplit",
     }:
         disabled_fields = _GGUF_PREFILL_SCRATCH_COMPACT_DISABLED_FIELDS
     elif effective_mode in {
@@ -33025,6 +33066,18 @@ _GDN_PREFILL_EXACT_RECURRENT_SEGMENTS_LDS32_DIRECT_NONVOLATILE_KEY = KernelKey(
     "gguf_qwen35",
     "f32_decode_order_exact_segments_lds32_direct_nonvolatile",
 )
+_GDN_PREFILL_RECURRENT_ROWSPLIT_KEY = KernelKey(
+    "hip_gfx1100",
+    "gdn_prefill_recurrent",
+    "gguf_qwen35",
+    "f32_rowsplit",
+)
+_GDN_PREFILL_RECURRENT_SEGMENTS_ROWSPLIT_KEY = KernelKey(
+    "hip_gfx1100",
+    "gdn_prefill_recurrent",
+    "gguf_qwen35",
+    "f32_rowsplit_segments",
+)
 _GDN_PREFILL_EXACT_RECURRENT_WAVE32_KEY = KernelKey(
     "hip_gfx1100",
     "gdn_prefill_recurrent",
@@ -33115,6 +33168,7 @@ _GGUF_GDN_PREFILL_MODES = frozenset(
         "chain_lds32",
         "chain_lds32_direct",
         "chain_lds32_direct_nonvolatile",
+        "chain_rowsplit",
         "chain_wave32",
         "chain_wave32_tree",
     }
@@ -33247,6 +33301,8 @@ class _GGUFGDNPrefillPlan:
     exact_recurrent_segments_lds32_direct_nonvolatile: object | None = None
     exact_recurrent_wave32: object | None = None
     exact_recurrent_segments_wave32: object | None = None
+    rowsplit_recurrent: object | None = None
+    rowsplit_recurrent_segments: object | None = None
     recurrent_wave32_tree: object | None = None
     recurrent_segments_wave32_tree: object | None = None
     recurrent_peer_wave32: object | None = None
@@ -33360,6 +33416,15 @@ class _GGUFGDNPrefillPlan:
         )
 
     @property
+    def has_chain_rowsplit(self) -> bool:
+        return (
+            self.exact_prepare_compact is not None
+            and self.rowsplit_recurrent is not None
+            and self.rmsnorm_gate is not None
+            and self.exact_recurrent_lds32_direct_nonvolatile is not None
+        )
+
+    @property
     def has_exact_chain_wave32(self) -> bool:
         return (
             self.exact_prepare is not None
@@ -33392,6 +33457,7 @@ def _gguf_gdn_prefill_plan_has_mode(plan: _GGUFGDNPrefillPlan, mode: str) -> boo
         "chain_lds32": plan.has_exact_chain_lds32,
         "chain_lds32_direct": plan.has_exact_chain_lds32_direct,
         "chain_lds32_direct_nonvolatile": plan.has_exact_chain_lds32_direct_nonvolatile,
+        "chain_rowsplit": plan.has_chain_rowsplit,
         "chain_wave32": plan.has_exact_chain_wave32,
         "chain_wave32_tree": plan.has_chain_wave32_tree,
     }.get(str(mode), False)
@@ -33479,6 +33545,32 @@ def _gguf_gdn_prefill_backend_compact_peer_chunk_rows(backend: str) -> int:
     if rows < 0:
         raise RuntimeError(
             "backend GGUF GDN compact-peer chunk rows must be non-negative"
+        )
+    return rows
+
+
+def _gguf_gdn_prefill_backend_rowsplit_max_rows(backend: str) -> int:
+    """Resolve the architecture-scoped row-split GDN prefill row cap.
+
+    ``0`` keeps no cap (explicit diagnostic selection on other backends);
+    a positive value sends larger slabs to the exact direct nonvolatile
+    recurrence so long-context drift stays inside the model-quality envelope.
+    """
+
+    raw = backend_package_capability(
+        backend,
+        "GGUF_GDN_PREFILL_ROWSPLIT_MAX_ROWS",
+        0,
+    )
+    try:
+        rows = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "backend GGUF GDN row-split max rows must be an integer"
+        ) from exc
+    if rows < 0:
+        raise RuntimeError(
+            "backend GGUF GDN row-split max rows must be non-negative"
         )
     return rows
 
@@ -34018,6 +34110,10 @@ def _resolve_gguf_gdn_prefill_plan(
         exact_recurrent_wave32=_resolve(_GDN_PREFILL_EXACT_RECURRENT_WAVE32_KEY),
         exact_recurrent_segments_wave32=_resolve(
             _GDN_PREFILL_EXACT_RECURRENT_SEGMENTS_WAVE32_KEY
+        ),
+        rowsplit_recurrent=_resolve(_GDN_PREFILL_RECURRENT_ROWSPLIT_KEY),
+        rowsplit_recurrent_segments=_resolve(
+            _GDN_PREFILL_RECURRENT_SEGMENTS_ROWSPLIT_KEY
         ),
         recurrent_wave32_tree=_resolve(_GDN_PREFILL_RECURRENT_WAVE32_TREE_KEY),
         recurrent_segments_wave32_tree=_resolve(

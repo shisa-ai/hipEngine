@@ -2575,6 +2575,217 @@ qwen35_gdn_prefill_recurrent_decode_order_exact_lds32_direct_nonvolatile_kernel(
       num_v_heads, head_v_dim);
 }
 
+// Row-split GDN recurrence adapted from the Qwen4Exp gfx1151 rowsplit
+// layout: four lanes share one value column, each holding 32 state rows as
+// eight float4 vectors, and four waves cover 32 columns per block. Q/K rows,
+// V and the per-token scales are prefetched into a double-buffered LDS window
+// of four tokens, with one block barrier per window.
+template <int kLanesPerRow = 4, int kWaves = 4>
+__launch_bounds__(kWaves * 32, 2)
+__global__ void
+qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel(
+    const float* __restrict__ conv_out,
+    const float* __restrict__ beta,
+    const float* __restrict__ decay,
+    const float* __restrict__ query_scale,
+    const float* __restrict__ key_scale,
+    float* recurrent_state,
+    float* __restrict__ out,
+    const int32_t* __restrict__ cu_seqlens,
+    const int64_t* __restrict__ state_indices,
+    int64_t total_tokens,
+    int64_t segments,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_v_dim) {
+  constexpr int d = 128;
+  constexpr int kKeysPerLane = d / kLanesPerRow;
+  constexpr int kVec = kKeysPerLane / 4;
+  constexpr int kRowsPerWave = 32 / kLanesPerRow;
+  constexpr int kRowsPerBlock = kRowsPerWave * kWaves;
+  constexpr int kW = 4;
+  static_assert(kLanesPerRow == 2 || kLanesPerRow == 4, "lanes must be 2 or 4");
+  static_assert(kKeysPerLane % 4 == 0, "keys per lane must be float4 aligned");
+  static_assert(kWaves >= kW, "one wave stages one token's q and k");
+  __shared__ float4 s_q[2][kW][d / 4];
+  __shared__ float4 s_k[2][kW][d / 4];
+  __shared__ float s_v[2][kW][kRowsPerBlock];
+  __shared__ float s_scalars[2][kW][4];
+
+  const bool segmented = cu_seqlens != nullptr;
+  const int64_t segment = blockIdx.x;
+  const int64_t v_head = blockIdx.y;
+  const int64_t row_block = blockIdx.z;
+  if (segmented ? (segment >= segments) : (segment != 0)) {
+    return;
+  }
+  if (v_head >= num_v_heads ||
+      row_block * kRowsPerBlock >= head_v_dim) {
+    return;
+  }
+  const int64_t start = segmented ? static_cast<int64_t>(cu_seqlens[segment]) : 0;
+  const int64_t end =
+      segmented ? static_cast<int64_t>(cu_seqlens[segment + 1]) : total_tokens;
+  if (end <= start) {
+    return;
+  }
+  const int n_tokens = static_cast<int>(end - start);
+  const int last_local = n_tokens - 1;
+  const int n_windows = (n_tokens + kW - 1) / kW;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int segment_lane = lane % kLanesPerRow;
+  const int row_local = (tid >> 5) * kRowsPerWave + lane / kLanesPerRow;
+  const int row = static_cast<int>(row_block) * kRowsPerBlock + row_local;
+  const bool row_valid = row < head_v_dim;
+  const int64_t k_head =
+      qwen35_gdn_k_head_from_v_head(v_head, num_k_heads, num_v_heads);
+  const int64_t key_dim = num_k_heads * d;
+  const int64_t value_dim = num_v_heads * head_v_dim;
+  const int64_t qkv_width = 2 * key_dim + value_dim;
+  const int64_t state_slot =
+      segmented ? state_indices[segment] : 0;
+  const int64_t state_stride = num_v_heads * d * head_v_dim;
+  float* __restrict__ state_col =
+      recurrent_state + state_slot * state_stride + v_head * d * head_v_dim + row;
+
+  float4 state[kVec];
+  if (row_valid) {
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const int j = segment_lane * kKeysPerLane + i * 4;
+      state[i] = make_float4(
+          state_col[static_cast<int64_t>(j + 0) * head_v_dim],
+          state_col[static_cast<int64_t>(j + 1) * head_v_dim],
+          state_col[static_cast<int64_t>(j + 2) * head_v_dim],
+          state_col[static_cast<int64_t>(j + 3) * head_v_dim]);
+    }
+  }
+
+  const int qk_tok = tid >> 5;
+  const int qk_vec = tid & 31;
+  const int v_tok = tid >> 5;
+  const int v_row = tid & 31;
+  const int sc_tok = tid >> 2;
+  const int sc_idx = tid & 3;
+  float4 qreg, kreg;
+  float vreg = 0.0f;
+  float sreg = 0.0f;
+  const auto load_window = [&](int w) {
+    const int t_qk = start + min(w * kW + qk_tok, last_local);
+    const int64_t qk_base = t_qk * qkv_width;
+    qreg = reinterpret_cast<const float4*>(
+        conv_out + qk_base + k_head * d)[qk_vec];
+    kreg = reinterpret_cast<const float4*>(
+        conv_out + qk_base + key_dim + k_head * d)[qk_vec];
+    const int t_v = start + min(w * kW + v_tok, last_local);
+    vreg = conv_out[t_v * qkv_width + 2 * key_dim + v_head * head_v_dim +
+                    static_cast<int>(row_block) * kRowsPerBlock + v_row];
+    if (tid < 16) {
+      const int t_sc = start + min(w * kW + sc_tok, last_local);
+      if (sc_idx == 0) {
+        sreg = query_scale[t_sc * num_k_heads + k_head];
+      } else if (sc_idx == 1) {
+        sreg = key_scale[t_sc * num_k_heads + k_head];
+      } else if (sc_idx == 2) {
+        sreg = beta[t_sc * num_v_heads + v_head];
+      } else {
+        sreg = decay[t_sc * num_v_heads + v_head];
+      }
+    }
+  };
+  const auto store_window = [&](int slot) {
+    if (tid < 16) {
+      s_scalars[slot][sc_tok][sc_idx] = sreg;
+    }
+    const int qk_slot = (qk_vec % kVec) * kLanesPerRow + (qk_vec / kVec);
+    s_q[slot][qk_tok][qk_slot] = qreg;
+    s_k[slot][qk_tok][qk_slot] = kreg;
+    s_v[slot][v_tok][v_row] = vreg;
+  };
+
+  load_window(0);
+  store_window(0);
+  __syncthreads();
+  for (int w = 0; w < n_windows; ++w) {
+    const int slot = w & 1;
+    if (w + 1 < n_windows) {
+      load_window(w + 1);
+    }
+    const int t_end = min(kW, n_tokens - w * kW);
+    for (int tl = 0; tl < t_end; ++tl) {
+      if (row_valid) {
+        const float q_scale = s_scalars[slot][tl][0];
+        const float k_scale = s_scalars[slot][tl][1];
+        const float beta_value = s_scalars[slot][tl][2];
+        const float decay_value = s_scalars[slot][tl][3];
+        const float4* __restrict__ q4 = s_q[slot][tl];
+        const float4* __restrict__ k4 = s_k[slot][tl];
+        float u = 0.0f;
+        float4 kn[kVec];
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          const int idx = i * kLanesPerRow + segment_lane;
+          const float4 kv = k4[idx];
+          state[i].x *= decay_value;
+          state[i].y *= decay_value;
+          state[i].z *= decay_value;
+          state[i].w *= decay_value;
+          kn[i] = make_float4(
+              kv.x * k_scale, kv.y * k_scale, kv.z * k_scale, kv.w * k_scale);
+          u += state[i].x * kn[i].x + state[i].y * kn[i].y +
+               state[i].z * kn[i].z + state[i].w * kn[i].w;
+        }
+#pragma unroll
+        for (int offset = 1; offset < kLanesPerRow; offset <<= 1) {
+          u += __shfl_xor(u, offset);
+        }
+        const float value = s_v[slot][tl][row_local];
+        const float delta = (value - u) * beta_value;
+        float out_acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          const int idx = i * kLanesPerRow + segment_lane;
+          const float4 qv = q4[idx];
+          state[i].x += delta * kn[i].x;
+          state[i].y += delta * kn[i].y;
+          state[i].z += delta * kn[i].z;
+          state[i].w += delta * kn[i].w;
+          const float qx = qv.x * q_scale;
+          const float qy = qv.y * q_scale;
+          const float qz = qv.z * q_scale;
+          const float qw = qv.w * q_scale;
+          out_acc += state[i].x * qx + state[i].y * qy +
+                     state[i].z * qz + state[i].w * qw;
+        }
+#pragma unroll
+        for (int offset = 1; offset < kLanesPerRow; offset <<= 1) {
+          out_acc += __shfl_xor(out_acc, offset);
+        }
+        if (segment_lane == 0) {
+          const int64_t token = start + w * kW + tl;
+          out[token * value_dim + v_head * head_v_dim + row] = out_acc;
+        }
+      }
+    }
+    if (w + 1 < n_windows) {
+      store_window(slot ^ 1);
+      __syncthreads();
+    }
+  }
+
+  if (row_valid) {
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const int j = segment_lane * kKeysPerLane + i * 4;
+      state_col[static_cast<int64_t>(j + 0) * head_v_dim] = state[i].x;
+      state_col[static_cast<int64_t>(j + 1) * head_v_dim] = state[i].y;
+      state_col[static_cast<int64_t>(j + 2) * head_v_dim] = state[i].z;
+      state_col[static_cast<int64_t>(j + 3) * head_v_dim] = state[i].w;
+    }
+  }
+}
+
 __global__ void
 qwen35_gdn_prefill_recurrent_decode_order_exact_segments_lds32_direct_kernel(
     const float* __restrict__ conv_out,
@@ -7027,6 +7238,107 @@ hipengine_qwen35_gdn_prefill_recurrent_decode_order_exact_segments_lds32_direct_
       out,
       cu_seqlens,
       state_indices,
+      segments,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int
+hipengine_qwen35_gdn_prefill_recurrent_rowsplit_f32(
+    const float* conv_out,
+    const float* beta,
+    const float* decay,
+    const float* query_scale,
+    const float* key_scale,
+    float* recurrent_state,
+    float* out,
+    int64_t total_tokens,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    hipStream_t stream) {
+  if (total_tokens <= 0 || num_k_heads <= 0 ||
+      num_v_heads <= 0 || head_k_dim != 128 || head_v_dim <= 0 ||
+      head_v_dim > 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kLanesPerRow = 4;
+  constexpr int kWaves = 4;
+  constexpr int kRowsPerBlock = (32 / kLanesPerRow) * kWaves;
+  hipLaunchKernelGGL(
+      (qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel<kLanesPerRow, kWaves>),
+      dim3(
+          1u,
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>((head_v_dim + kRowsPerBlock - 1) / kRowsPerBlock)),
+      dim3(kWaves * 32),
+      0,
+      stream,
+      conv_out,
+      beta,
+      decay,
+      query_scale,
+      key_scale,
+      recurrent_state,
+      out,
+      nullptr,
+      nullptr,
+      total_tokens,
+      1,
+      num_k_heads,
+      num_v_heads,
+      head_v_dim);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int
+hipengine_qwen35_gdn_prefill_recurrent_rowsplit_segments_f32(
+    const float* conv_out,
+    const float* beta,
+    const float* decay,
+    const float* query_scale,
+    const float* key_scale,
+    float* recurrent_state,
+    float* out,
+    const int32_t* cu_seqlens,
+    const int64_t* state_indices,
+    int64_t total_tokens,
+    int64_t segments,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    hipStream_t stream) {
+  if (total_tokens <= 0 || segments <= 0 || num_k_heads <= 0 ||
+      num_v_heads <= 0 || head_k_dim != 128 || head_v_dim <= 0 ||
+      head_v_dim > 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  constexpr int kLanesPerRow = 4;
+  constexpr int kWaves = 4;
+  constexpr int kRowsPerBlock = (32 / kLanesPerRow) * kWaves;
+  hipLaunchKernelGGL(
+      (qwen35_gdn_prefill_recurrent_segments_rowsplit_kernel<kLanesPerRow, kWaves>),
+      dim3(
+          static_cast<unsigned int>(segments),
+          static_cast<unsigned int>(num_v_heads),
+          static_cast<unsigned int>((head_v_dim + kRowsPerBlock - 1) / kRowsPerBlock)),
+      dim3(kWaves * 32),
+      0,
+      stream,
+      conv_out,
+      beta,
+      decay,
+      query_scale,
+      key_scale,
+      recurrent_state,
+      out,
+      cu_seqlens,
+      state_indices,
+      total_tokens,
       segments,
       num_k_heads,
       num_v_heads,

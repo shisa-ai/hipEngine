@@ -57,12 +57,12 @@ def test_resolver_matrix_gfx1151(monkeypatch):
         qgr._gguf_gdn_prefill_session_mode(
             "hip_gfx1151", weights=moe_unkeyed, cfg=moe_unkeyed.config
         )
-        == "chain_lds32_direct_nonvolatile"
+        == "chain_rowsplit"
     )
     # Backend-only call (no model context) also keeps the default.
     assert (
         qgr._gguf_gdn_prefill_session_mode("hip_gfx1151")
-        == "chain_lds32_direct_nonvolatile"
+        == "chain_rowsplit"
     )
 
 

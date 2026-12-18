@@ -346,7 +346,7 @@ def test_resolve_gguf_gdn_prefill_plan_returns_complete_chain() -> None:
 def test_resolve_gguf_gdn_prefill_plan_uses_gfx1151_package_default() -> None:
     plan = qgr._resolve_gguf_gdn_prefill_plan("hip_gfx1151")
 
-    assert plan.auto_mode == "chain_lds32_direct_nonvolatile"
+    assert plan.auto_mode == "chain_rowsplit"
     assert plan.auto_modes_by_quant_shape == {
         ("mostly_q4_k_m", 16, 16, 128, 128): "chain_peer_cluster8",
         # Qwen3.8-27B K_M: clustered recurrence for the single-request route.
@@ -359,6 +359,7 @@ def test_resolve_gguf_gdn_prefill_plan_uses_gfx1151_package_default() -> None:
     assert plan.has_exact_chain_lds32
     assert plan.has_exact_chain_lds32_direct
     assert plan.has_exact_chain_lds32_direct_nonvolatile
+    assert plan.has_chain_rowsplit
 
 
 @pytest.mark.parametrize(
@@ -874,6 +875,98 @@ def test_run_gdn_prefill_explicit_nonvolatile_direct_uses_compact_abi(
     assert [name for name, _ in calls] == [
         "exact_prepare_compact",
         expected_recurrent,
+        "rmsnorm_gate",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected_recurrent"),
+    (
+        (64, "rowsplit"),
+        (512, "rowsplit_segments"),
+        (8193, "exact_segments_lds32_nonvolatile"),
+    ),
+)
+def test_run_gdn_prefill_explicit_rowsplit_uses_compact_abi(
+    monkeypatch: pytest.MonkeyPatch,
+    rows: int,
+    expected_recurrent: str,
+) -> None:
+    monkeypatch.setenv("HIPENGINE_GGUF_GDN_PREFILL_MODE", "chain_rowsplit")
+    runner = _new_runner()
+    runner.backend = "hip_gfx1151"
+    calls: list[tuple[str, object]] = []
+    runner._gguf_gdn_prefill_plan_cache = qgr._GGUFGDNPrefillPlan(
+        prepare=None,
+        recurrent=None,
+        recurrent_segments=None,
+        rmsnorm_gate=_recorder(calls, "rmsnorm_gate"),
+        fused_decode_order=_recorder(calls, "fused_decode_order"),
+        exact_prepare_compact=_recorder(calls, "exact_prepare_compact"),
+        rowsplit_recurrent=_recorder(calls, "rowsplit"),
+        rowsplit_recurrent_segments=_recorder(calls, "rowsplit_segments"),
+        exact_recurrent_lds32_direct_nonvolatile=_recorder(
+            calls, "exact_lds32_nonvolatile"
+        ),
+        exact_recurrent_segments_lds32_direct_nonvolatile=_recorder(
+            calls, "exact_segments_lds32_nonvolatile"
+        ),
+    )
+
+    runner._run_gdn_prefill(
+        layer=_make_layer(),
+        scratch=_make_scratch(),
+        cfg=_make_cfg(),
+        rows=rows,
+        recurrent_state=SimpleNamespace(ptr=0xDEAD0006),
+        stream=7,
+        runtime="runtime-sentinel",
+    )
+
+    assert [name for name, _ in calls] == [
+        "exact_prepare_compact",
+        expected_recurrent,
+        "rmsnorm_gate",
+    ]
+
+
+def test_run_gdn_prefill_rowsplit_long_chunk_uses_exact_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIPENGINE_GGUF_GDN_PREFILL_MODE", "chain_rowsplit")
+    runner = _new_runner()
+    runner.backend = "hip_gfx1151"
+    calls: list[tuple[str, object]] = []
+    runner._gguf_gdn_prefill_plan_cache = qgr._GGUFGDNPrefillPlan(
+        prepare=None,
+        recurrent=None,
+        recurrent_segments=None,
+        rmsnorm_gate=_recorder(calls, "rmsnorm_gate"),
+        fused_decode_order=_recorder(calls, "fused_decode_order"),
+        exact_prepare_compact=_recorder(calls, "exact_prepare_compact"),
+        rowsplit_recurrent=_recorder(calls, "rowsplit"),
+        rowsplit_recurrent_segments=_recorder(calls, "rowsplit_segments"),
+        exact_recurrent_lds32_direct_nonvolatile=_recorder(
+            calls, "exact_lds32_nonvolatile"
+        ),
+        exact_recurrent_segments_lds32_direct_nonvolatile=_recorder(
+            calls, "exact_segments_lds32_nonvolatile"
+        ),
+    )
+
+    runner._run_gdn_prefill(
+        layer=_make_layer(),
+        scratch=_make_scratch(prefill_total_rows=16_380),
+        cfg=_make_cfg(),
+        rows=1_024,
+        recurrent_state=SimpleNamespace(ptr=0xDEAD0007),
+        stream=7,
+        runtime="runtime-sentinel",
+    )
+
+    assert [name for name, _ in calls] == [
+        "exact_prepare_compact",
+        "exact_segments_lds32_nonvolatile",
         "rmsnorm_gate",
     ]
 
@@ -1716,7 +1809,9 @@ def _make_layer():
     return SimpleNamespace(weight=weight)
 
 
-def _make_scratch(*, include_gdn_segment_fields: bool = True) -> SimpleNamespace:
+def _make_scratch(
+    *, include_gdn_segment_fields: bool = True, prefill_total_rows: int | None = None
+) -> SimpleNamespace:
     fields = {
         "conv_out": SimpleNamespace(ptr=0xC0),
         "linear_alpha": SimpleNamespace(ptr=0xC1),
@@ -1735,6 +1830,8 @@ def _make_scratch(*, include_gdn_segment_fields: bool = True) -> SimpleNamespace
     if include_gdn_segment_fields:
         fields["gdn_cu_seqlens"] = SimpleNamespace(ptr=0xF0)
         fields["gdn_state_indices"] = SimpleNamespace(ptr=0xF1)
+    if prefill_total_rows is not None:
+        fields["prefill_spans"] = SimpleNamespace(max_live_count=prefill_total_rows)
     return SimpleNamespace(**fields)
 
 

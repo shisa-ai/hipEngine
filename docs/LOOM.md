@@ -255,3 +255,25 @@ in workgroup memory, reuses decoded weights across 128 tokens and accumulates
 in FP32. It needs neither conversion buffers nor a Loom compiler. The gfx1151
 MoE production profile selects it for single-request raw Q5_K prefill at
 M/K/N = 256/4096/2048. Strict and partial chunks retain the exact path.
+
+The same native-HIP adaptation covered shared Q6_K prefill: Loom-shaped
+64/128/256-row schedules split each 64-column output slab into 32-column wave
+groups with two M16x16 accumulators per wave, cutting VGPR pressure. On gfx1151
+they measured 35% faster Q6_K prefill at 128 rows and 2.5x faster on the wide
+(5120, 10240) shape at 256 rows than the previous shared schedule. Production
+selects them by row band and shape; strict keeps the retained path.
+
+GDN prefill adopted the Qwen4Exp gfx1151 row-split layout as the
+`chain_rowsplit` route. Four lanes share one value column, each holding 32
+state rows as eight `float4` vectors, and four waves cover 32 columns per
+block; Q/K rows, V and per-token scales are prefetched into a four-token LDS
+window. On Strix Halo with Ornith Q4_K_M the GDN prefill leaf measured 2.33 ms
+against 5.03 ms at 1024 tokens (2.2x), and the ordinary production HTTP server
+medians improved +8.0% at pp1024 and +9.6% at pp4096 (four repetitions each).
+The kernel agrees with the exact direct LDS32 recurrence to FP32 round-off.
+Against the exact route, the model-quality gate passed with mean ΔNLL +0.00184,
+worst category +0.00929 and retrieval 16/16 for prompts up to 8,192 tokens.
+A 16,380-token slab drifted enough to miss one long-retrieval answer (15/16),
+so `GGUF_GDN_PREFILL_ROWSPLIT_MAX_ROWS = 8192` sends larger prompts to the
+exact direct nonvolatile recurrence. Strict-exact keeps that route at every
+size.
