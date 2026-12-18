@@ -525,9 +525,16 @@ def test_gfx1151_backend_admits_dense_q6_qmicro_planar_exact_routes() -> None:
         "GGUF_DENSE_Q6_T16_QMICRO_PLANAR_EXCLUDED_SLOTS",
         (),
     ) == ("attn_qkv",)
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED3R1_SHAPES") == frozenset(
+        {(5_120, 10_240), (2_048, 8_192)}
+    )
     assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_MIN_ROWS") == 96
     assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES") == frozenset(
         {(5_120, 10_240), (2_048, 8_192)}
+    )
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_MIN_ROWS") == 160
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_SHAPES") == frozenset(
+        {(2_048, 8_192)}
     )
     assert _capability("GGUF_Q6_PLANAR_PREFILL_SHARED4_MIN_ROWS") == 256
     assert (
@@ -875,6 +882,9 @@ def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
     def shared8r3(*args, **kwargs):
         calls.append(("shared8r3", args, kwargs))
 
+    def shared8r2o4(*args, **kwargs):
+        calls.append(("shared8r2o4", args, kwargs))
+
     monkeypatch.setattr(
         gfx1151_backend,
         "gguf_q6_k_t16_wmma_prefill_bf16_bf16_out",
@@ -895,6 +905,11 @@ def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
         "gguf_q6_k_t16_wmma_prefill_shared8r3_bf16_bf16_out",
         shared8r3,
     )
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out",
+        shared8r2o4,
+    )
     fn = gguf_q6_k_t16_wmma_prefill_gfx1151_bf16_bf16_out
     fn(1, 2, 3, 512, 5_120, 10_240, stream=7)
     fn(1, 2, 3, 1_024, 5_120, 10_240, stream=13)
@@ -909,6 +924,8 @@ def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
     fn(1, 2, 3, 1_024, 2_048, 8_192, stream=22)
     fn(1, 2, 3, 96, 2_048, 8_192, stream=23)
     fn(1, 2, 3, 95, 2_048, 8_192, stream=24)
+    fn(1, 2, 3, 160, 2_048, 8_192, stream=25)
+    fn(1, 2, 3, 159, 2_048, 8_192, stream=26)
 
     assert calls == [
         ("shared8r3", (1, 2, 3, 512, 5_120, 10_240), {"stream": 7}),
@@ -920,10 +937,12 @@ def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
         ("shared6r1", (1, 2, 3, 95, 5_120, 10_240), {"stream": 9}),
         ("shared6r1", (1, 2, 3, 49, 5_120, 10_240), {"stream": 12}),
         ("retained", (1, 2, 3, 1_024, 5_120, 5_120), {"stream": 10}),
-        ("shared8r3", (1, 2, 3, 512, 2_048, 8_192), {"stream": 21}),
-        ("shared8r3", (1, 2, 3, 1_024, 2_048, 8_192), {"stream": 22}),
-        ("shared4", (1, 2, 3, 96, 2_048, 8_192), {"stream": 23}),
-        ("retained", (1, 2, 3, 95, 2_048, 8_192), {"stream": 24}),
+        ("shared8r2o4", (1, 2, 3, 512, 2_048, 8_192), {"stream": 21}),
+        ("shared8r2o4", (1, 2, 3, 1_024, 2_048, 8_192), {"stream": 22}),
+        ("shared6r1", (1, 2, 3, 96, 2_048, 8_192), {"stream": 23}),
+        ("shared6r1", (1, 2, 3, 95, 2_048, 8_192), {"stream": 24}),
+        ("shared8r2o4", (1, 2, 3, 160, 2_048, 8_192), {"stream": 25}),
+        ("shared4", (1, 2, 3, 159, 2_048, 8_192), {"stream": 26}),
     ]
 
 

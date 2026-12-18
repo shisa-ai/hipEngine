@@ -616,7 +616,11 @@ void q6_k_t16_wmma_prefill_shared_bf16_kernel(
   constexpr int OUT_COLS_PER_BLOCK = OUT_TILES_PER_BLOCK * T16_COLS;
   constexpr int ROWS_PER_WAVE = ROW_TILES_PER_WAVE * 16;
   constexpr int ROWS_PER_BLOCK = WAVES_PER_BLOCK * ROWS_PER_WAVE;
-  __shared__ half_t weight_tile[OUT_COLS_PER_BLOCK * QK_K];
+  // Pad each decoded column by one 16-byte WMMA fragment so lanes reading
+  // adjacent columns spread across LDS banks while keeping each lane's 16 K
+  // halves 16-byte aligned and contiguous.
+  constexpr int WEIGHT_TILE_STRIDE = QK_K + 8;
+  __shared__ half_t weight_tile[OUT_COLS_PER_BLOCK * WEIGHT_TILE_STRIDE];
 
   const int tid = threadIdx.x;
   const int wave = tid >> 5;
@@ -643,8 +647,8 @@ void q6_k_t16_wmma_prefill_shared_bf16_kernel(
     constexpr int DECODE_UNITS = OUT_COLS_PER_BLOCK * Q6_GROUPS16;
     for (int decode_unit = tid; decode_unit < DECODE_UNITS;
          decode_unit += blockDim.x) {
-      const int local_col = decode_unit / Q6_GROUPS16;
-      const int kt = decode_unit % Q6_GROUPS16;
+      const int local_col = decode_unit % OUT_COLS_PER_BLOCK;
+      const int kt = decode_unit / OUT_COLS_PER_BLOCK;
       const int tm = local_col / T16_COLS;
       const int col = local_col % T16_COLS;
       const int64_t col_tile = col_tile_base + tm;
@@ -663,7 +667,7 @@ void q6_k_t16_wmma_prefill_shared_bf16_kernel(
 #pragma unroll
       for (int kk = 0; kk < 16; ++kk) {
         const int q = t16_q6_quant(tile, k_off + kk, col);
-        weight_tile[local_col * QK_K + k_off + kk] =
+        weight_tile[local_col * WEIGHT_TILE_STRIDE + k_off + kk] =
             static_cast<half_t>(scale * static_cast<float>(q));
       }
     }
@@ -695,7 +699,7 @@ void q6_k_t16_wmma_prefill_shared_bf16_kernel(
 #pragma unroll
         for (int kk = 0; kk < 16; ++kk) {
           b[kk] = weight_tile[
-              (tm * T16_COLS + lane16) * QK_K + k_off + kk];
+              (tm * T16_COLS + lane16) * WEIGHT_TILE_STRIDE + k_off + kk];
         }
 #pragma unroll
         for (int tn = 0; tn < ROW_TILES_PER_WAVE; ++tn) {
@@ -3145,6 +3149,31 @@ hipengine_gguf_q6_k_t16_wmma_prefill_shared6r1_bf16_bf16_out(
   constexpr int OUT_TILES = 2;
   constexpr int WAVES = 6;
   constexpr int ROW_TILES = 1;
+  const dim3 block(WAVES * 32);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + OUT_TILES * T16_COLS - 1) /
+                                (OUT_TILES * T16_COLS)),
+      static_cast<unsigned int>((rows + WAVES * ROW_TILES * 16 - 1) /
+                                (WAVES * ROW_TILES * 16)));
+  hipLaunchKernelGGL(
+      (q6_k_t16_wmma_prefill_shared_bf16_kernel<WAVES, ROW_TILES, OUT_TILES>),
+      grid, block, 0, stream,
+      reinterpret_cast<const uint16_t*>(x),
+      reinterpret_cast<const uint8_t*>(tiles),
+      reinterpret_cast<uint16_t*>(out), rows, in_features, out_features);
+  return hipGetLastError();
+}
+
+extern "C" int
+hipengine_gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out(
+    const void* x, const void* tiles, void* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  if (!x || !tiles || !out || rows <= 0 || in_features <= 0 ||
+      out_features <= 0 || (in_features % QK_K) != 0 ||
+      (out_features % T16_COLS) != 0) return hipErrorInvalidValue;
+  constexpr int OUT_TILES = 4;
+  constexpr int WAVES = 8;
+  constexpr int ROW_TILES = 2;
   const dim3 block(WAVES * 32);
   const dim3 grid(
       static_cast<unsigned int>((out_features + OUT_TILES * T16_COLS - 1) /

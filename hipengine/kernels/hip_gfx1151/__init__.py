@@ -115,6 +115,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
     gguf_q6_k_t16_wmma_prefill_shared3r1_bf16_bf16_out,
     gguf_q6_k_t16_wmma_prefill_shared4_bf16_bf16_out,
     gguf_q6_k_t16_wmma_prefill_shared6r1_bf16_bf16_out,
+    gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out,
     gguf_q6_k_t16_wmma_prefill_shared8r3_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
@@ -811,6 +812,11 @@ def gguf_q6_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(
         if _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_MIN_ROWS") <= row_count
         <= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_MAX_ROWS")
         and shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED3R1_SHAPES")
+        else gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out
+        if row_count >= _capability(
+            "GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_MIN_ROWS"
+        )
+        and shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_SHAPES")
         else gguf_q6_k_t16_wmma_prefill_shared8r3_bf16_bf16_out
         if _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R3_MIN_ROWS") <= row_count
         <= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R3_MAX_ROWS")
