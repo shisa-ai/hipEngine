@@ -32,6 +32,7 @@ from hipengine.kernels.hip_gfx1100.linear.lm_head import (
 )
 from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
     w8a16_linear_bf16_lowp_out,
+    w8a16_prefill_wmma128_out_bf16,
     w8a16_rowtile16_out_bf16,
     w8a16_rowtile4_out_bf16,
     w8a16_rowtile8_out_bf16,
@@ -2312,6 +2313,21 @@ class NemochonkDeviceRunner:
             elif _prefill_wmma_uses_m64(rows, out_features):
                 dense_prefill_bf16_wmma_out_bf16_m64(
                     x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                )
+            elif w8 is not None and out_features >= 4096:
+                # On-the-fly W8 dequantization wins once the output width
+                # makes the weight stream HBM-bound; narrower output tiles
+                # stay on the BF16 WMMA kernel where conversion issue cost
+                # outweighs the halved weight traffic.
+                w8a16_prefill_wmma128_out_bf16(
+                    x,
+                    w8[0],
+                    w8[1],
+                    out,
+                    rows,
+                    in_features,
+                    out_features,
+                    runtime=self.runtime,
                 )
             else:
                 dense_prefill_bf16_wmma_out_bf16(

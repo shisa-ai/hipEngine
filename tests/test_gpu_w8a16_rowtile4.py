@@ -184,3 +184,80 @@ def test_w8a16_wide_rowtiles_reject_rows_above_width():
         w8a16_rowtile8_out_bf16(0, 0, 0, 0, 9, 8, 8)
     with pytest.raises(ValueError, match="rows must be between 1 and 16"):
         w8a16_rowtile16_out_bf16(0, 0, 0, 0, 17, 8, 8)
+
+
+def test_w8a16_prefill_wmma128_matches_reference_and_edge_shapes():
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
+        w8a16_prefill_wmma128_out_bf16,
+    )
+    from hipengine.quant.w8a16 import dequantize_w8a16_per_output
+
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(23)
+    cases = (
+        (1, 32, 1),
+        (7, 96, 63),
+        (65, 128, 64),
+        (129, 160, 130),
+        (257, 64, 129),
+        (33, 3072, 128),
+    )
+    for rows, hidden, out_features in cases:
+        qweight = rng.integers(-127, 128, size=(out_features, hidden), dtype=np.int8)
+        scales = (rng.random(out_features, dtype=np.float32) * 0.02 + 0.001).astype(
+            np.float32
+        )
+        reference_weight = dequantize_w8a16_per_output(qweight, scales).astype(np.float64)
+        x = rng.standard_normal(rows * hidden).astype(np.float32)
+        xb = (x.view(np.uint32) >> 16).astype(np.uint16)
+        x_ptr = runtime.malloc(xb.nbytes)
+        w_ptr = runtime.malloc(qweight.nbytes)
+        s_ptr = runtime.malloc(scales.nbytes)
+        out_ptr = runtime.malloc(rows * out_features * 2)
+        try:
+            runtime.memcpy(x_ptr, xb.ctypes.data, xb.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            runtime.memcpy(w_ptr, qweight.ctypes.data, qweight.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            runtime.memcpy(s_ptr, scales.ctypes.data, scales.nbytes, HipMemcpyKind.HOST_TO_DEVICE)
+            w8a16_prefill_wmma128_out_bf16(
+                x_ptr,
+                w_ptr,
+                s_ptr,
+                out_ptr,
+                rows,
+                hidden,
+                out_features,
+                runtime=runtime,
+            )
+            runtime.stream_synchronize(0)
+            actual_bits = np.empty((rows, out_features), dtype=np.uint16)
+            runtime.memcpy(
+                actual_bits.ctypes.data,
+                out_ptr,
+                actual_bits.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            actual = (
+                (actual_bits.astype(np.uint32) << 16)
+                .view(np.float32)
+                .reshape(rows, out_features)
+            )
+            x_bf16 = (xb.astype(np.uint32) << 16).view(np.float32).reshape(rows, hidden)
+            expected = x_bf16.astype(np.float64) @ reference_weight.T
+            rel_l2 = float(
+                np.linalg.norm(actual.astype(np.float64) - expected)
+                / max(np.linalg.norm(expected), 1e-12)
+            )
+            assert rel_l2 <= 1.0e-2
+        finally:
+            for ptr in (x_ptr, w_ptr, s_ptr, out_ptr):
+                runtime.free(ptr)
+
+
+def test_w8a16_prefill_wmma128_rejects_unaligned_hidden():
+    from hipengine.kernels.hip_gfx1100.quant.w8a16_linear import (
+        w8a16_prefill_wmma128_out_bf16,
+    )
+
+    with pytest.raises(ValueError, match="divisible by 32"):
+        w8a16_prefill_wmma128_out_bf16(0, 0, 0, 0, 16, 40, 64)

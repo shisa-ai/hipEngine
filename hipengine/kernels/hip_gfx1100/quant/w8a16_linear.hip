@@ -9,6 +9,9 @@ namespace {
 
 using half_t = _Float16;
 
+typedef uint16_t w8_bf16x16_t __attribute__((ext_vector_type(16)));
+typedef float w8_f32x8_t __attribute__((ext_vector_type(8)));
+
 __device__ inline float bf16_bits_to_float(uint16_t value) {
   union {
     uint32_t u32;
@@ -954,6 +957,134 @@ bool valid_threads(int64_t threads) {
   return threads == 64 || threads == 128 || threads == 256 || threads == 512;
 }
 
+
+__device__ inline uint32_t w8_bf16_pair_bits(uint32_t word, int byte0, int byte1, float scale) {
+  const int q0 = static_cast<int>(static_cast<int8_t>((word >> (8 * byte0)) & 0xFFu));
+  const int q1 = static_cast<int>(static_cast<int8_t>((word >> (8 * byte1)) & 0xFFu));
+  const uint32_t b0 = float_to_bf16_bits(static_cast<float>(q0) * scale);
+  const uint32_t b1 = float_to_bf16_bits(static_cast<float>(q1) * scale);
+  return b0 | (b1 << 16);
+}
+
+// W8A16 prefill WMMA: 128 token rows x 64 output columns per block, four
+// waves, eight BF16 WMMA accumulators per wave. Weights are staged as int8
+// and dequantized to BF16 shared tiles; this halves weight HBM traffic while
+// keeping the exact per-output-channel symmetric W8 contract.
+__launch_bounds__(128, 2)
+__global__ void w8a16_prefill_wmma128_bf16_out_kernel(
+    const uint16_t* __restrict__ hidden_states,
+    const int8_t* __restrict__ weight,
+    const float* __restrict__ weight_scale,
+    uint16_t* __restrict__ out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features) {
+  constexpr int kTileRows = 128;
+  constexpr int kTileCols = 64;
+  constexpr int kTileK = 32;
+  constexpr int kStride = kTileK + 8;
+  __shared__ uint16_t sX[kTileRows][kStride];
+  __shared__ uint16_t sW[kTileCols][kStride];
+  const int tid = threadIdx.x;
+  const int lane = tid & 15;
+  const int m0 = static_cast<int>(blockIdx.y) * kTileRows;
+  const int n0 = static_cast<int>(blockIdx.x) * kTileCols;
+  const int wm = (tid >> 6) * 64;
+  const int wn = ((tid >> 5) & 1) * 32;
+  const int xrow = m0 + tid;
+  const int wcol = n0 + (tid >> 1);
+  const int whalf = (tid & 1) * 16;
+  const bool xvalid = xrow < rows;
+  const bool wvalid = wcol < out_features;
+  const float wscale = wvalid ? weight_scale[wcol] : 0.0f;
+
+  w8_f32x8_t acc[4][2];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      acc[i][j] = w8_f32x8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+  }
+
+  const uint4 zero4 = uint4{0u, 0u, 0u, 0u};
+  for (int base = 0; base < in_features; base += kTileK) {
+    __syncthreads();
+    if (xvalid) {
+      const uint16_t* src = hidden_states + static_cast<int64_t>(xrow) * in_features + base;
+      *reinterpret_cast<uint4*>(&sX[tid][0]) = *reinterpret_cast<const uint4*>(src);
+      *reinterpret_cast<uint4*>(&sX[tid][8]) = *reinterpret_cast<const uint4*>(src + 8);
+      *reinterpret_cast<uint4*>(&sX[tid][16]) = *reinterpret_cast<const uint4*>(src + 16);
+      *reinterpret_cast<uint4*>(&sX[tid][24]) = *reinterpret_cast<const uint4*>(src + 24);
+    } else {
+      *reinterpret_cast<uint4*>(&sX[tid][0]) = zero4;
+      *reinterpret_cast<uint4*>(&sX[tid][8]) = zero4;
+      *reinterpret_cast<uint4*>(&sX[tid][16]) = zero4;
+      *reinterpret_cast<uint4*>(&sX[tid][24]) = zero4;
+    }
+    if (wvalid) {
+      const int8_t* src = weight + static_cast<int64_t>(wcol) * in_features + base + whalf;
+      const uint4 qv = *reinterpret_cast<const uint4*>(src);
+      uint4 p0;
+      p0.x = w8_bf16_pair_bits(qv.x, 0, 1, wscale);
+      p0.y = w8_bf16_pair_bits(qv.x, 2, 3, wscale);
+      p0.z = w8_bf16_pair_bits(qv.y, 0, 1, wscale);
+      p0.w = w8_bf16_pair_bits(qv.y, 2, 3, wscale);
+      uint4 p1;
+      p1.x = w8_bf16_pair_bits(qv.z, 0, 1, wscale);
+      p1.y = w8_bf16_pair_bits(qv.z, 2, 3, wscale);
+      p1.z = w8_bf16_pair_bits(qv.w, 0, 1, wscale);
+      p1.w = w8_bf16_pair_bits(qv.w, 2, 3, wscale);
+      *reinterpret_cast<uint4*>(&sW[tid >> 1][whalf]) = p0;
+      *reinterpret_cast<uint4*>(&sW[tid >> 1][whalf + 8]) = p1;
+    } else {
+      *reinterpret_cast<uint4*>(&sW[tid >> 1][whalf]) = zero4;
+      *reinterpret_cast<uint4*>(&sW[tid >> 1][whalf + 8]) = zero4;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int offset = 0; offset < kTileK; offset += 16) {
+      w8_bf16x16_t a[2];
+      w8_bf16x16_t b[4];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        __builtin_memcpy(
+            &a[j], &sW[wn + j * 16 + lane][offset], sizeof(w8_bf16x16_t));
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        __builtin_memcpy(
+            &b[i], &sX[wm + i * 16 + lane][offset], sizeof(w8_bf16x16_t));
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a[j], b[i], acc[i][j]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = m0 + wm + i * 16 + lane;
+    if (row >= rows) continue;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const int col = n0 + wn + j * 16 + v * 2 + ((tid >> 4) & 1);
+        if (col < out_features) {
+          out[static_cast<int64_t>(row) * out_features + col] =
+              float_to_bf16_bits(acc[i][j][v]);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int hipengine_w8a16_linear_bf16_f32_out(
@@ -1095,6 +1226,38 @@ extern "C" int hipengine_w8a16_rowtile16_out_bf16(
   hipLaunchKernelGGL(
       (w8a16_linear_rowtile_n_bf16_out_kernel<16>),
       dim3(static_cast<unsigned int>(out_features)),
+      dim3(128),
+      0,
+      stream,
+      hidden_states,
+      weight,
+      weight_scale,
+      out,
+      rows,
+      hidden_size,
+      out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_w8a16_prefill_wmma128_out_bf16(
+    const uint16_t* hidden_states,
+    const int8_t* weight,
+    const float* weight_scale,
+    uint16_t* out,
+    int64_t rows,
+    int64_t hidden_size,
+    int64_t out_features,
+    int64_t threads,
+    hipStream_t stream) {
+  if (rows <= 0 || hidden_size <= 0 || out_features <= 0 ||
+      (hidden_size % 32) != 0 || threads != 128) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      w8a16_prefill_wmma128_bf16_out_kernel,
+      dim3(
+          static_cast<unsigned int>((out_features + 63) / 64),
+          static_cast<unsigned int>((rows + 127) / 128)),
       dim3(128),
       0,
       stream,
