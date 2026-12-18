@@ -532,9 +532,33 @@ def test_gfx1151_backend_admits_dense_q6_qmicro_planar_exact_routes() -> None:
     assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES") == frozenset(
         {(5_120, 10_240), (2_048, 8_192)}
     )
-    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_MIN_ROWS") == 160
-    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_SHAPES") == frozenset(
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_MIN_ROWS") == 65
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_MAX_ROWS") == 96
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_SHAPES") == frozenset(
         {(2_048, 8_192)}
+    )
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM4X4_MAX_ROWS") == 64
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM4X4_SHAPES") == frozenset(
+        {(5_120, 10_240), (2_048, 8_192)}
+    )
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_MIN_ROWS") == 97
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_MAX_ROWS") == 128
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_SHAPES") == frozenset(
+        {(5_120, 10_240), (2_048, 8_192)}
+    )
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_WIDE_MIN_ROWS") == 257
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_WIDE_MAX_ROWS") == 384
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_WIDE_SHAPES") == frozenset(
+        {(5_120, 10_240)}
+    )
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM16X2_MIN_ROWS") == 193
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM16X2_MAX_ROWS") == 256
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_LOOM16X2_SHAPES") == frozenset(
+        {(2_048, 8_192)}
+    )
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_MIN_ROWS") == 129
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_SHAPES") == frozenset(
+        {(5_120, 10_240), (2_048, 8_192)}
     )
     assert _capability("GGUF_Q6_PLANAR_PREFILL_SHARED4_MIN_ROWS") == 256
     assert (
@@ -865,7 +889,7 @@ def test_gfx1151_q6_planar_shared4r6_routes_high_rows_by_shape(
     ]
 
 
-def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
+def test_gfx1151_q6_standard_prefill_schedule_bands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
@@ -873,17 +897,20 @@ def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
     def retained(*args, **kwargs):
         calls.append(("retained", args, kwargs))
 
-    def shared4(*args, **kwargs):
-        calls.append(("shared4", args, kwargs))
-
     def shared6r1(*args, **kwargs):
         calls.append(("shared6r1", args, kwargs))
 
-    def shared8r3(*args, **kwargs):
-        calls.append(("shared8r3", args, kwargs))
-
     def shared8r2o4(*args, **kwargs):
         calls.append(("shared8r2o4", args, kwargs))
+
+    def loom4x4(*args, **kwargs):
+        calls.append(("loom4x4", args, kwargs))
+
+    def loom8x2(*args, **kwargs):
+        calls.append(("loom8x2", args, kwargs))
+
+    def loom16x2(*args, **kwargs):
+        calls.append(("loom16x2", args, kwargs))
 
     monkeypatch.setattr(
         gfx1151_backend,
@@ -892,57 +919,75 @@ def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
     )
     monkeypatch.setattr(
         gfx1151_backend,
-        "gguf_q6_k_t16_wmma_prefill_shared4_bf16_bf16_out",
-        shared4,
-    )
-    monkeypatch.setattr(
-        gfx1151_backend,
         "gguf_q6_k_t16_wmma_prefill_shared6r1_bf16_bf16_out",
         shared6r1,
-    )
-    monkeypatch.setattr(
-        gfx1151_backend,
-        "gguf_q6_k_t16_wmma_prefill_shared8r3_bf16_bf16_out",
-        shared8r3,
     )
     monkeypatch.setattr(
         gfx1151_backend,
         "gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out",
         shared8r2o4,
     )
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q6_k_t16_wmma_prefill_shared_loom4x4_bf16_bf16_out",
+        loom4x4,
+    )
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q6_k_t16_wmma_prefill_shared_loom8x2_bf16_bf16_out",
+        loom8x2,
+    )
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q6_k_t16_wmma_prefill_shared_loom16x2_bf16_bf16_out",
+        loom16x2,
+    )
     fn = gguf_q6_k_t16_wmma_prefill_gfx1151_bf16_bf16_out
-    fn(1, 2, 3, 512, 5_120, 10_240, stream=7)
-    fn(1, 2, 3, 1_024, 5_120, 10_240, stream=13)
-    fn(1, 2, 3, 1_025, 5_120, 10_240, stream=14)
-    fn(1, 2, 3, 288, 5_120, 10_240, stream=11)
-    fn(1, 2, 3, 256, 5_120, 10_240, stream=16)
-    fn(1, 2, 3, 96, 5_120, 10_240, stream=8)
-    fn(1, 2, 3, 95, 5_120, 10_240, stream=9)
-    fn(1, 2, 3, 49, 5_120, 10_240, stream=12)
-    fn(1, 2, 3, 1_024, 5_120, 5_120, stream=10)
-    fn(1, 2, 3, 512, 2_048, 8_192, stream=21)
-    fn(1, 2, 3, 1_024, 2_048, 8_192, stream=22)
-    fn(1, 2, 3, 96, 2_048, 8_192, stream=23)
-    fn(1, 2, 3, 95, 2_048, 8_192, stream=24)
-    fn(1, 2, 3, 160, 2_048, 8_192, stream=25)
-    fn(1, 2, 3, 159, 2_048, 8_192, stream=26)
-
+    cases = [
+        (16, 5_120, 10_240, "retained"),
+        (17, 5_120, 10_240, "loom4x4"),
+        (64, 5_120, 10_240, "loom4x4"),
+        (65, 5_120, 10_240, "shared6r1"),
+        (96, 5_120, 10_240, "shared6r1"),
+        (97, 5_120, 10_240, "loom8x2"),
+        (128, 5_120, 10_240, "loom8x2"),
+        (129, 5_120, 10_240, "shared8r2o4"),
+        (256, 5_120, 10_240, "shared8r2o4"),
+        (257, 5_120, 10_240, "loom8x2"),
+        (384, 5_120, 10_240, "loom8x2"),
+        (385, 5_120, 10_240, "shared8r2o4"),
+        (1_024, 5_120, 10_240, "shared8r2o4"),
+        (16, 2_048, 8_192, "retained"),
+        (17, 2_048, 8_192, "loom4x4"),
+        (64, 2_048, 8_192, "loom4x4"),
+        (65, 2_048, 8_192, "shared6r1"),
+        (96, 2_048, 8_192, "shared6r1"),
+        (97, 2_048, 8_192, "loom8x2"),
+        (128, 2_048, 8_192, "loom8x2"),
+        (129, 2_048, 8_192, "shared6r1"),
+        (192, 2_048, 8_192, "shared6r1"),
+        (193, 2_048, 8_192, "loom16x2"),
+        (256, 2_048, 8_192, "loom16x2"),
+        (257, 2_048, 8_192, "shared6r1"),
+        (384, 2_048, 8_192, "shared6r1"),
+        (385, 2_048, 8_192, "shared8r2o4"),
+        (512, 2_048, 8_192, "shared8r2o4"),
+        (1_024, 2_048, 8_192, "shared8r2o4"),
+        (1_024, 5_120, 5_120, "retained"),
+    ]
+    for index, (rows, in_features, out_features, _) in enumerate(cases):
+        fn(
+            1,
+            2,
+            3,
+            rows,
+            in_features,
+            out_features,
+            stream=index,
+        )
     assert calls == [
-        ("shared8r3", (1, 2, 3, 512, 5_120, 10_240), {"stream": 7}),
-        ("shared8r3", (1, 2, 3, 1_024, 5_120, 10_240), {"stream": 13}),
-        ("shared4", (1, 2, 3, 1_025, 5_120, 10_240), {"stream": 14}),
-        ("shared8r3", (1, 2, 3, 288, 5_120, 10_240), {"stream": 11}),
-        ("shared8r3", (1, 2, 3, 256, 5_120, 10_240), {"stream": 16}),
-        ("shared6r1", (1, 2, 3, 96, 5_120, 10_240), {"stream": 8}),
-        ("shared6r1", (1, 2, 3, 95, 5_120, 10_240), {"stream": 9}),
-        ("shared6r1", (1, 2, 3, 49, 5_120, 10_240), {"stream": 12}),
-        ("retained", (1, 2, 3, 1_024, 5_120, 5_120), {"stream": 10}),
-        ("shared8r2o4", (1, 2, 3, 512, 2_048, 8_192), {"stream": 21}),
-        ("shared8r2o4", (1, 2, 3, 1_024, 2_048, 8_192), {"stream": 22}),
-        ("shared6r1", (1, 2, 3, 96, 2_048, 8_192), {"stream": 23}),
-        ("shared6r1", (1, 2, 3, 95, 2_048, 8_192), {"stream": 24}),
-        ("shared8r2o4", (1, 2, 3, 160, 2_048, 8_192), {"stream": 25}),
-        ("shared4", (1, 2, 3, 159, 2_048, 8_192), {"stream": 26}),
+        (expected, (1, 2, 3, rows, in_features, out_features), {"stream": index})
+        for index, (rows, in_features, out_features, expected) in enumerate(cases)
     ]
 
 

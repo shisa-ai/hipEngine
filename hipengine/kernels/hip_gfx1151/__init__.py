@@ -117,6 +117,9 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
     gguf_q6_k_t16_wmma_prefill_shared6r1_bf16_bf16_out,
     gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out,
     gguf_q6_k_t16_wmma_prefill_shared8r3_bf16_bf16_out,
+    gguf_q6_k_t16_wmma_prefill_shared_loom4x4_bf16_bf16_out,
+    gguf_q6_k_t16_wmma_prefill_shared_loom8x2_bf16_bf16_out,
+    gguf_q6_k_t16_wmma_prefill_shared_loom16x2_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_t16_selected_gemv import (
     gguf_q4_k_t16_dense_dual_interleaved_tile2_local32_silu_bf16_bf16_out,
@@ -804,30 +807,42 @@ def gguf_q6_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(
     row_count = int(rows)
     shape = (int(in_features), int(out_features))
     fn = (
-        gguf_q6_k_t16_wmma_prefill_shared3r1_bf16_bf16_out
-        if _capability("GGUF_Q6_PREFILL_SHARED3R1_MIN_ROWS") <= row_count
-        <= _capability("GGUF_Q6_PREFILL_SHARED3R1_MAX_ROWS")
-        and shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED3R1_SHAPES")
+        gguf_q6_k_t16_wmma_prefill_bf16_bf16_out
+        if row_count <= 16
+        else gguf_q6_k_t16_wmma_prefill_shared_loom4x4_bf16_bf16_out
+        if row_count <= _capability("GGUF_Q6_STANDARD_PREFILL_LOOM4X4_MAX_ROWS")
+        and shape in _capability("GGUF_Q6_STANDARD_PREFILL_LOOM4X4_SHAPES")
         else gguf_q6_k_t16_wmma_prefill_shared6r1_bf16_bf16_out
         if _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_MIN_ROWS") <= row_count
         <= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_MAX_ROWS")
         and shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED3R1_SHAPES")
-        else gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out
-        if row_count >= _capability(
-            "GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_MIN_ROWS"
+        else gguf_q6_k_t16_wmma_prefill_shared_loom8x2_bf16_bf16_out
+        if _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_MIN_ROWS") <= row_count
+        <= _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_MAX_ROWS")
+        and shape in _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_SHAPES")
+        else gguf_q6_k_t16_wmma_prefill_shared6r1_bf16_bf16_out
+        if shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_SHAPES")
+        and (
+            _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_MID_MIN_ROWS")
+            <= row_count
+            <= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_MID_MAX_ROWS")
+            or _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_HIGH_MIN_ROWS")
+            <= row_count
+            <= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED6R1_HIGH_MAX_ROWS")
         )
+        else gguf_q6_k_t16_wmma_prefill_shared_loom16x2_bf16_bf16_out
+        if shape in _capability("GGUF_Q6_STANDARD_PREFILL_LOOM16X2_SHAPES")
+        and _capability("GGUF_Q6_STANDARD_PREFILL_LOOM16X2_MIN_ROWS")
+        <= row_count
+        <= _capability("GGUF_Q6_STANDARD_PREFILL_LOOM16X2_MAX_ROWS")
+        else gguf_q6_k_t16_wmma_prefill_shared_loom8x2_bf16_bf16_out
+        if shape in _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_WIDE_SHAPES")
+        and _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_WIDE_MIN_ROWS")
+        <= row_count
+        <= _capability("GGUF_Q6_STANDARD_PREFILL_LOOM8X2_WIDE_MAX_ROWS")
+        else gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out
+        if row_count >= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_MIN_ROWS")
         and shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R2O4_SHAPES")
-        else gguf_q6_k_t16_wmma_prefill_shared8r3_bf16_bf16_out
-        if _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R3_MIN_ROWS") <= row_count
-        <= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R3_MAX_ROWS")
-        and shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES")
-        else gguf_q6_k_t16_wmma_prefill_shared8r3_bf16_bf16_out
-        if _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R3_HIGH_MIN_ROWS") <= row_count
-        <= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED8R3_HIGH_MAX_ROWS")
-        and shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES")
-        else gguf_q6_k_t16_wmma_prefill_shared4_bf16_bf16_out
-        if row_count >= _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_MIN_ROWS")
-        and shape in _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES")
         else gguf_q6_k_t16_wmma_prefill_bf16_bf16_out
     )
     return fn(

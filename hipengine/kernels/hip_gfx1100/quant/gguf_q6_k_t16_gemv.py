@@ -196,6 +196,10 @@ _Q6_T16_WMMA_PREFILL_SHARED6R1_BF16_BF16 = (
 _Q6_T16_WMMA_PREFILL_SHARED8R2O4_BF16_BF16 = (
     "hipengine_gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out"
 )
+_Q6_T16_WMMA_PREFILL_SHARED_LOOM_BF16_BF16 = {
+    key: f"hipengine_gguf_q6_k_t16_wmma_prefill_shared_loom{key}_bf16_bf16_out"
+    for key in ("8x2", "16x2", "4x4")
+}
 _Q6_T16_WMMA_PREFILL_SHARED8R3_BF16_BF16 = (
     "hipengine_gguf_q6_k_t16_wmma_prefill_shared8r3_bf16_bf16_out"
 )
@@ -590,6 +594,36 @@ def gguf_q6_k_t16_wmma_prefill_shared6r1_bf16_bf16_out(
         x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,
         stream=stream, library=library, runtime=runtime,
     )
+
+
+def _make_shared_loom(key: str):
+    symbol = _Q6_T16_WMMA_PREFILL_SHARED_LOOM_BF16_BF16[key]
+
+    def wrapper(
+        x_ptr: int,
+        tiles_ptr: int,
+        out_ptr: int,
+        rows: int,
+        in_features: int,
+        out_features: int,
+        *,
+        stream: int = 0,
+        library: ctypes.CDLL | None = None,
+        runtime: HipRuntime | None = None,
+    ) -> None:
+        _launch(
+            symbol,
+            x_ptr, tiles_ptr, out_ptr, rows, in_features, out_features,
+            stream=stream, library=library, runtime=runtime,
+        )
+
+    wrapper.__name__ = f"gguf_q6_k_t16_wmma_prefill_shared_loom{key}_bf16_bf16_out"
+    return wrapper
+
+
+gguf_q6_k_t16_wmma_prefill_shared_loom8x2_bf16_bf16_out = _make_shared_loom("8x2")
+gguf_q6_k_t16_wmma_prefill_shared_loom16x2_bf16_bf16_out = _make_shared_loom("16x2")
+gguf_q6_k_t16_wmma_prefill_shared_loom4x4_bf16_bf16_out = _make_shared_loom("4x4")
 
 
 def gguf_q6_k_t16_wmma_prefill_shared8r2o4_bf16_bf16_out(

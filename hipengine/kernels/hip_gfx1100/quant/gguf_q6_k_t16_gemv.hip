@@ -601,6 +601,128 @@ void q6_k_t16_wmma_prefill_bf16_kernel(
   }
 }
 
+// Loom-shaped shared-weight standard-Q6 kernel: ROW_GROUPS 16-row wave groups
+// and OUT_GROUPS 32-column wave groups cover a (ROW_GROUPS*16) x
+// (OUT_GROUPS*32) output tile. Every wave holds only two M16xN16 accumulators,
+// keeping VGPR pressure low while the weight slab and activation slab are
+// staged in LDS once per 64-K step and reused across the wave groups.
+template <int ROW_GROUPS, int OUT_GROUPS>
+__launch_bounds__(ROW_GROUPS * OUT_GROUPS * 32, 1)
+__global__ void q6_k_t16_wmma_prefill_shared_loom_bf16_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ tiles,
+    uint16_t* __restrict__ out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features) {
+  constexpr int THREADS = ROW_GROUPS * OUT_GROUPS * 32;
+  constexpr int OUT_COLS = OUT_GROUPS * 2 * T16_COLS;
+  constexpr int BLOCK_ROWS = ROW_GROUPS * 16;
+  constexpr int STAGE_K = 4;
+  constexpr int STAGE_STRIDE = STAGE_K * 16 + 8;
+  __shared__ half_t weight_tile[OUT_COLS * STAGE_STRIDE];
+  __shared__ half16_t activation_tile[STAGE_K * BLOCK_ROWS];
+
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int wave_lane = tid & 31;
+  const int lane16 = wave_lane & 15;
+  const int half_id = wave_lane >> 4;
+  const int row_group = wave / OUT_GROUPS;
+  const int out_group = wave % OUT_GROUPS;
+  const int64_t block_col_tile_base =
+      static_cast<int64_t>(blockIdx.x) * (OUT_COLS / T16_COLS);
+  const int64_t block_row_base = static_cast<int64_t>(blockIdx.y) * BLOCK_ROWS;
+  const int64_t blocks_per_row = in_features / QK_K;
+  const int64_t out_tiles = out_features / T16_COLS;
+  const int64_t wave_row_base = block_row_base + row_group * 16;
+
+  float8_t acc[2] = {
+      float8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
+      float8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
+  };
+
+  for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
+    for (int group = 0; group < Q6_GROUPS16 / STAGE_K; ++group) {
+      for (int idx = tid; idx < BLOCK_ROWS * STAGE_K; idx += THREADS) {
+        const int row_s = idx >> 2;
+        const int kt_s = idx & 3;
+        const int64_t input_row = block_row_base + row_s;
+        const bool valid_row = input_row < rows;
+        activation_tile[kt_s * BLOCK_ROWS + row_s] = load_bf16_row_half16(
+            x,
+            valid_row ? input_row : 0,
+            in_features,
+            blk * QK_K + group * STAGE_K * 16 + kt_s * 16,
+            valid_row);
+      }
+      for (int idx = tid; idx < OUT_COLS * STAGE_K; idx += THREADS) {
+        const int local_col = idx >> 2;
+        const int kt_s = idx & 3;
+        const int tm = local_col / T16_COLS;
+        const int col = local_col % T16_COLS;
+        const int64_t col_tile = block_col_tile_base + tm;
+        const int64_t safe_col_tile =
+            col_tile < out_tiles ? col_tile : out_tiles - 1;
+        const uint8_t* __restrict__ tile =
+            tiles + (safe_col_tile * blocks_per_row + blk) *
+                        Q6_T16_BLOCK_BYTES;
+        const float d =
+            fp16_bytes_to_float(tile + Q6_T16_D_OFFSET + col * 2);
+        const int8_t* __restrict__ scales =
+            reinterpret_cast<const int8_t*>(tile + Q6_T16_SCALE_OFFSET);
+        const int kt_global = group * STAGE_K + kt_s;
+        const float scale =
+            d * static_cast<float>(scales[kt_global * T16_COLS + col]);
+        const int k_off = kt_s * 16;
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+          const int q = t16_q6_quant(tile, kt_global * 16 + kk, col);
+          weight_tile[local_col * STAGE_STRIDE + k_off + kk] =
+              static_cast<half_t>(scale * static_cast<float>(q));
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int kt_s = 0; kt_s < STAGE_K; ++kt_s) {
+        const half16_t a =
+            activation_tile[kt_s * BLOCK_ROWS + row_group * 16 + lane16];
+#pragma unroll
+        for (int tm = 0; tm < 2; ++tm) {
+          const int local_col = out_group * 32 + tm * 16 + lane16;
+          half16_t b;
+#pragma unroll
+          for (int kk = 0; kk < 16; ++kk) {
+            b[kk] = weight_tile[
+                local_col * STAGE_STRIDE + kt_s * 16 + kk];
+          }
+          acc[tm] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+              a, b, acc[tm]);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  const int64_t out_col_base =
+      (block_col_tile_base + out_group * 2) * T16_COLS;
+#pragma unroll
+  for (int tm = 0; tm < 2; ++tm) {
+    const int64_t out_col = out_col_base + tm * 16 + lane16;
+    if (out_col >= out_features) {
+      continue;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int64_t out_row = wave_row_base + half_id + j * 2;
+      if (out_row < rows) {
+        out[out_row * out_features + out_col] =
+            float_to_bf16_bits(acc[tm][j]);
+      }
+    }
+  }
+}
+
 // Parameterized shared-weight standard-T16 companion. Each workgroup decodes
 // one output slab into LDS, then its waves consume independent M16 row tiles.
 // W1 instantiates two waves x one row tile x two output tiles for R20-R32.
@@ -3162,6 +3284,50 @@ hipengine_gguf_q6_k_t16_wmma_prefill_shared6r1_bf16_bf16_out(
       reinterpret_cast<const uint8_t*>(tiles),
       reinterpret_cast<uint16_t*>(out), rows, in_features, out_features);
   return hipGetLastError();
+}
+
+template <int ROW_GROUPS, int OUT_GROUPS>
+static inline int launch_q6_k_t16_wmma_prefill_shared_loom_bf16(
+    const void* x, const void* tiles, void* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  if (!x || !tiles || !out || rows <= 0 || in_features <= 0 ||
+      out_features <= 0 || (in_features % QK_K) != 0 ||
+      (out_features % T16_COLS) != 0) return hipErrorInvalidValue;
+  constexpr int OUT_COLS = OUT_GROUPS * 2 * T16_COLS;
+  constexpr int BLOCK_ROWS = ROW_GROUPS * 16;
+  const dim3 block(ROW_GROUPS * OUT_GROUPS * 32);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + OUT_COLS - 1) / OUT_COLS),
+      static_cast<unsigned int>((rows + BLOCK_ROWS - 1) / BLOCK_ROWS));
+  hipLaunchKernelGGL(
+      (q6_k_t16_wmma_prefill_shared_loom_bf16_kernel<ROW_GROUPS, OUT_GROUPS>),
+      grid, block, 0, stream,
+      reinterpret_cast<const uint16_t*>(x),
+      reinterpret_cast<const uint8_t*>(tiles),
+      reinterpret_cast<uint16_t*>(out), rows, in_features, out_features);
+  return hipGetLastError();
+}
+
+extern "C" int
+hipengine_gguf_q6_k_t16_wmma_prefill_shared_loom8x2_bf16_bf16_out(
+    const void* x, const void* tiles, void* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  return launch_q6_k_t16_wmma_prefill_shared_loom_bf16<8, 2>(
+      x, tiles, out, rows, in_features, out_features, stream);
+}
+extern "C" int
+hipengine_gguf_q6_k_t16_wmma_prefill_shared_loom16x2_bf16_bf16_out(
+    const void* x, const void* tiles, void* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  return launch_q6_k_t16_wmma_prefill_shared_loom_bf16<16, 2>(
+      x, tiles, out, rows, in_features, out_features, stream);
+}
+extern "C" int
+hipengine_gguf_q6_k_t16_wmma_prefill_shared_loom4x4_bf16_bf16_out(
+    const void* x, const void* tiles, void* out, int64_t rows,
+    int64_t in_features, int64_t out_features, hipStream_t stream) {
+  return launch_q6_k_t16_wmma_prefill_shared_loom_bf16<4, 4>(
+      x, tiles, out, rows, in_features, out_features, stream);
 }
 
 extern "C" int

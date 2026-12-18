@@ -1262,6 +1262,61 @@ def test_q6_t16_standard_shared4_wmma_is_bit_exact_to_retained_wmma(
 
 
 @pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
+@pytest.mark.parametrize(
+    ("variant", "rows"),
+    [
+        ("4x4", 17),
+        ("4x4", 63),
+        ("8x2", 97),
+        ("8x2", 128),
+        ("16x2", 193),
+        ("16x2", 256),
+    ],
+)
+def test_q6_t16_standard_shared_loom_wmma_is_bit_exact_to_retained_wmma(
+    q6_t16_library,
+    variant: str,
+    rows: int,
+) -> None:
+    in_features, out_features = 2_048, 8_192
+    rng = np.random.default_rng(0x10A3 + rows)
+    qweight = make_q6_k_weight(out_features, in_features)
+    tiles = repack_gguf_q6_k_tile16(qweight[None, ...]).tiles
+    x = _f32_to_bf16_u16(
+        rng.normal(0.0, 0.3, size=(rows, in_features)).astype(np.float32)
+    )
+    candidate = getattr(
+        t16_mod,
+        f"gguf_q6_k_t16_wmma_prefill_shared_loom{variant}_bf16_bf16_out",
+        None,
+    )
+    assert candidate is not None
+
+    expected = _run_single(
+        t16_mod.gguf_q6_k_t16_wmma_prefill_bf16_bf16_out,
+        x,
+        tiles,
+        rows,
+        in_features,
+        out_features,
+        np.uint16,
+        q6_t16_library,
+    )
+    actual = _run_single(
+        candidate,
+        x,
+        tiles,
+        rows,
+        in_features,
+        out_features,
+        np.uint16,
+        q6_t16_library,
+    )
+
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.skipif(not HIP_AVAILABLE, reason="HIP runtime is not available")
 @pytest.mark.parametrize("rows", [257, 1_024])
 def test_q6_t16_standard_shared8r2o4_wmma_is_bit_exact_to_retained_wmma(
     q6_t16_library,
