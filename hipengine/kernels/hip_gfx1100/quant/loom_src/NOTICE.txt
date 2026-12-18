@@ -8,6 +8,8 @@ program/kernel/q8_matrix_pfmoe.loom (unchanged)
 qwen4_experts.loom: prefill subset of program/kernel/qwen4_moe_prefill.loom
 with program/shared/motif/format/ggml/q4_k.loom and the token count helper
 from program/kernel/work.loom inlined; adapted to read 64-bit IDs.
+gdn_card.loom: prep and split kernels from program/kernel/gdn_window.loom,
+adapted to a single contiguous span and hipEngine-owned recurrent state.
 dflash_linear.loom: linear subset of program/kernel/dflash_wmma_le8.loom
 with the token count helper from program/kernel/work.loom inlined.
 head_q6_k.loom: M1 and M16 subset of program/kernel/head_q6_k.loom with

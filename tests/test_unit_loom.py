@@ -1,5 +1,6 @@
 """Loom build identity and HIP module ownership without a compiler or GPU."""
 import ctypes as ct
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -89,6 +90,22 @@ def test_exact_variant_and_target(monkeypatch, backend, arch):
         rt.library.hipModuleLaunchKernel.assert_not_called()
     with pytest.raises(ValueError, match='HIP backend'):
         BF16_TO_F32.prepare('cpu_reference')
+
+
+def test_module_artifact_registration_tracks_function_handle():
+    from hipengine.core.module_kernels import module_kernel
+
+    lib = Mock()
+    rt = SimpleNamespace(library=lib, check=Mock())
+
+    def get_function(handle, module, name):
+        handle._obj.value = 0x123456
+
+    lib.hipModuleGetFunction.side_effect = get_function
+    kernel = LoomKernel('kernel.hsaco', 'test', runtime=rt)
+    assert module_kernel(0x123456) == ('test', Path('kernel.hsaco'))
+    kernel.close()
+    assert module_kernel(0x123456) is None
 
 
 def test_module_cleanup_and_capture_stream(monkeypatch):

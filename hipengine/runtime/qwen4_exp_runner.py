@@ -112,8 +112,15 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
     qwen4_exp_qsa_wmma_gather_kv_f16,
     qwen4_exp_qsa_wmma_selection_mask,
 )
+from hipengine.kernels.hip_gfx1100.linear_attn import loom_gdn
 from hipengine.kernels.hip_gfx1100.quant.loom_experts import (
     LoomExperts, TASK_BYTES, VARIANT as LOOM_EXPERT_VARIANT,
+)
+from hipengine.kernels.hip_gfx1100.quant.loom_verify import (
+    GATE_ROUNDED_VARIANT as LOOM_VERIFY_GATE_ROUNDED_VARIANT,
+    GATE_VARIANT as LOOM_VERIFY_GATE_VARIANT,
+    LINEAR_VARIANT as LOOM_VERIFY_LINEAR_VARIANT,
+    LoomVerify,
 )
 from hipengine.kernels.hip_gfx1100.quant.loom_q8 import (
     LoomQ8, prefer_loom_q8, VARIANT as LOOM_Q8_VARIANT,
@@ -293,6 +300,7 @@ def qwen4_exp_lm_head_variant(
 
 
 _LOOM_PREFILL = contextvars.ContextVar('qwen4_loom_prefill', default=None)
+_LOOM_VERIFY = contextvars.ContextVar('qwen4_loom_verify', default=None)
 
 
 @contextlib.contextmanager
@@ -7704,6 +7712,47 @@ def _qwen4_exp_selected_down_decode_variant(
     return _qwen4_exp_selected_gemv_variant(quant)
 
 
+def _try_loom_verify(weights, scratch, rows, hidden, ffn, experts, top_k, verify_gate, runtime):
+    owner = _LOOM_VERIFY.get()
+    if owner is None or not 2 <= rows <= 4:
+        return None
+    if (hidden, ffn, experts, top_k) != (2048, 512, 256, 8):
+        return None
+    gate, up, down = (weights[name] for name in ('expert_gate', 'expert_up', 'expert_down'))
+    gate_quant = gate.spec.quant_key
+    if gate_quant != up.spec.quant_key or gate_quant not in ('gguf_q4_k', 'gguf_q5_k'):
+        return None
+    if down.spec.quant_key not in ('gguf_q5_k', 'gguf_q6_k'):
+        return None
+    if gate_quant == 'gguf_q5_k' and not verify_gate:
+        return None
+    if any(w.spec.layout != LAYOUT_RAW_GGUF or w.backend != owner.backend for w in (gate, up, down)):
+        return None
+    gate_key = KernelKey(
+        owner.backend, 'moe_linear', gate_quant,
+        LOOM_VERIFY_GATE_ROUNDED_VARIANT if verify_gate else LOOM_VERIFY_GATE_VARIANT,
+    )
+    down_key = KernelKey(owner.backend, 'moe_linear', down.spec.quant_key, LOOM_VERIFY_LINEAR_VARIANT)
+    if not is_registered(gate_key):
+        return None
+    if not verify_gate and not is_registered(down_key):
+        return None
+    if runtime is not owner.runtime:
+        raise RuntimeError('Loom verify runtime mismatch')
+    library = getattr(owner, '_loom_verify', None)
+    if library is None:
+        library = owner._loom_verify = LoomVerify(backend=owner.backend, runtime=runtime)
+    if library.runtime is not runtime or library.backend != owner.backend:
+        raise RuntimeError('Loom verify workspace runtime or backend mismatch')
+    gate_op = resolve(
+        backend=gate_key.backend, layer=gate_key.layer, quant=gate_key.quant, variant=gate_key.variant,
+    )
+    down_op = None if verify_gate else resolve(
+        backend=down_key.backend, layer=down_key.layer, quant=down_key.quant, variant=down_key.variant,
+    )
+    return library, gate_op, down_op
+
+
 def _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k, stream, runtime):
     owner = _LOOM_PREFILL.get()
     if (owner is None or not 128 <= rows <= 4096 or (hidden, ffn, experts, top_k) != (2048, 512, 256, 8)
@@ -8200,6 +8249,11 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
+    loom_verify = (
+        _try_loom_verify(weights, scratch, rows, hidden, ffn, experts, top_k,
+                         verify_gate, active_runtime)
+        if routed_f16 and not loom_routed and verify_map is not None else None
+    )
     if loom_routed:
         pass  # The fused owner has already published scratch.routed.
     elif grouped_prefill:
@@ -8239,40 +8293,54 @@ def run_qwen4_exp_moe(
                     raise RuntimeError("Qwen4Exp grouped MoE tile row count is invalid")
         if routed_f16:
             gate_quant = weights["expert_gate"].spec.quant_key
-            if verify_map is not None and rows <= 4:
-                gate_up_tile_rows = 4
+            if loom_verify is not None and loom_verify[1] is not None:
+                library, gate_op, _down_op = loom_verify
+                gate_op(
+                    scratch.hidden_bf16.ptr,
+                    scratch.selected.ptr,
+                    scratch.group_sorted_lanes.ptr,
+                    weights["expert_gate"].allocation("raw").tensor.ptr,
+                    weights["expert_up"].allocation("raw").tensor.ptr,
+                    scratch.expert_intermediate.ptr,
+                    rows,
+                    library=library,
+                    stream=stream,
+                )
             else:
-                gate_up_tile_rows = 64 if verify_gate else _routed_f16_gate_up_tile_rows(compact, experts)
-            gate_up_capacity = compact if verify_map is not None else _routed_f16_tile_map(
-                scratch,
-                compact=compact,
-                experts=experts,
-                tile_rows=gate_up_tile_rows,
-                stream=stream,
-                runtime=active_runtime,
-            )
-            resolve(
-                backend=backend,
-                layer="moe_linear",
-                quant=gate_quant,
-                variant=Q5K_VERIFY_GATE_VARIANT if verify_gate else ROUTED_F16_GATE_UP_VARIANT,
-            )(
-                scratch.hidden_bf16.ptr,
-                scratch.group_expert_start.ptr,
-                scratch.group_tile_expert.ptr,
-                scratch.group_wmma_total.ptr,
-                weights["expert_gate"].allocation("raw").tensor.ptr,
-                weights["expert_up"].allocation("raw").tensor.ptr,
-                scratch.expert_intermediate.ptr,
-                hidden,
-                ffn,
-                tile_rows=gate_up_tile_rows,
-                tile_capacity=gate_up_capacity,
-                row_lanes_ptr=scratch.group_sorted_lanes.ptr,
-                top_k=top_k,
-                stream=stream,
-                runtime=active_runtime,
-            )
+                if verify_map is not None and rows <= 4:
+                    gate_up_tile_rows = 4
+                else:
+                    gate_up_tile_rows = 64 if verify_gate else _routed_f16_gate_up_tile_rows(compact, experts)
+                gate_up_capacity = compact if verify_map is not None else _routed_f16_tile_map(
+                    scratch,
+                    compact=compact,
+                    experts=experts,
+                    tile_rows=gate_up_tile_rows,
+                    stream=stream,
+                    runtime=active_runtime,
+                )
+                resolve(
+                    backend=backend,
+                    layer="moe_linear",
+                    quant=gate_quant,
+                    variant=Q5K_VERIFY_GATE_VARIANT if verify_gate else ROUTED_F16_GATE_UP_VARIANT,
+                )(
+                    scratch.hidden_bf16.ptr,
+                    scratch.group_expert_start.ptr,
+                    scratch.group_tile_expert.ptr,
+                    scratch.group_wmma_total.ptr,
+                    weights["expert_gate"].allocation("raw").tensor.ptr,
+                    weights["expert_up"].allocation("raw").tensor.ptr,
+                    scratch.expert_intermediate.ptr,
+                    hidden,
+                    ffn,
+                    tile_rows=gate_up_tile_rows,
+                    tile_capacity=gate_up_capacity,
+                    row_lanes_ptr=scratch.group_sorted_lanes.ptr,
+                    top_k=top_k,
+                    stream=stream,
+                    runtime=active_runtime,
+                )
         elif exact_grouped_q4_gate:
             q4_iu8_exact = (
                 _qwen4_exp_q4_iu8_exact_enabled(q4_iu8_exact_enabled)
@@ -8645,7 +8713,19 @@ def run_qwen4_exp_moe(
                 stream=stream,
                 runtime=active_runtime,
             )
-        if routed_f16 and not verify_gate:
+        if loom_verify is not None and loom_verify[2] is not None:
+            library, _gate_op, down_op = loom_verify
+            down_op(
+                scratch.expert_intermediate.ptr,
+                scratch.selected.ptr,
+                scratch.group_sorted_lanes.ptr,
+                weights["expert_down"].allocation("raw").tensor.ptr,
+                scratch.expert_down.ptr,
+                rows,
+                library=library,
+                stream=stream,
+            )
+        elif routed_f16 and not verify_gate:
             down_tile_rows = min(
                 down_tile_max, _routed_f16_down_tile_rows(compact, experts)
             )
@@ -10597,6 +10677,20 @@ def run_qwen4_exp_gdn_token_mixer(
                     # commits read snapshots in commit_target_block_rows.
                     state_rows_kwargs["prefixes_only"] = True
                     captured.add("recurrence")
+                owner = _LOOM_PREFILL.get()
+                if (getattr(owner, 'loom_gdn_enabled', False) and not state_rows_capture
+                        and tile16_variant == 'qwen4exp_gdn_rowsplit_prefill'
+                        and loom_gdn.supports(rows, num_k_heads, num_v_heads, head_dim)):
+                    key = KernelKey(weights['attn_qkv'].backend, 'gdn_recurrence_norm_gate',
+                                    'f32_state', loom_gdn.VARIANT)
+                    if is_registered(key):
+                        workspace = getattr(owner, '_loom_gdn', None)
+                        if workspace is None:
+                            workspace = owner._loom_gdn = loom_gdn.LoomGDN(
+                                backend=key.backend, runtime=active_runtime)
+                        core_image_kwargs['workspace'] = workspace
+                        tile16 = resolve(backend=key.backend, layer=key.layer,
+                                         quant=key.quant, variant=key.variant)
                 tile16(
                     scratch.conv.ptr,
                     scratch.gate.ptr,
@@ -10617,7 +10711,7 @@ def run_qwen4_exp_gdn_token_mixer(
                     **core_image_kwargs,
                     **state_rows_kwargs,
                 )
-                if core_image_kwargs:
+                if 'core_f16_ptr' in core_image_kwargs:
                     declare_f16_mirror(
                         scratch.core.ptr, core_count, image_workspace.ptr
                     )
@@ -12087,13 +12181,17 @@ class Qwen4ExpGGUFResidentModelRunner:
             # rounded Q5_K gate. Keep the exact repair path for those rows.
             verify_gate = (self.verify_q5k_gate and not self.mixed_taps
                            and 2 <= len(input_token_ids) <= 4)
+            loom_verify = (getattr(self, 'loom_q8_enabled', False)
+                           and 2 <= len(input_token_ids) <= 4)
             token = _VERIFY_GR_DECODE_ROWS.set(self.verify_gr_decode_rows)
             gate_token = _VERIFY_Q5K_GATE.set(verify_gate)
+            loom_token = _LOOM_VERIFY.set(self if loom_verify else None)
             try:
                 return self._verify_state_rows(
                     input_token_ids, capture_logits=capture_logits
                 )
             finally:
+                _LOOM_VERIFY.reset(loom_token)
                 _VERIFY_Q5K_GATE.reset(gate_token)
                 _VERIFY_GR_DECODE_ROWS.reset(token)
 
@@ -13655,9 +13753,15 @@ class Qwen4ExpGGUFResidentModelRunner:
         self._verify_rows_buffers = {}
         self._verify_rows_capacity = 0
         self._pending_verify_block = None
+        if getattr(self, '_loom_gdn', None) is not None:
+            self._loom_gdn.close()
+            self._loom_gdn = None
         if getattr(self, '_loom_experts', None) is not None:
             self._loom_experts.close()
             self._loom_experts = None
+        if getattr(self, '_loom_verify', None) is not None:
+            self._loom_verify.close()
+            self._loom_verify = None
         if getattr(self, '_loom_q8', None) is not None:
             self._loom_q8.close()
             self._loom_q8 = None

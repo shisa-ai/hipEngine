@@ -120,7 +120,9 @@ def _pointer_value(value: object) -> int:
     return int(raw or 0)
 
 
-def _copy_extra_buffer(extra: object, segment_size: int) -> bytes | None:
+def _copy_extra_buffer(
+    extra: object, metadata: AmdgpuKernelMetadata, context: LaunchContext,
+) -> bytes | None:
     if not bool(extra):
         return None
     buffer_address = 0
@@ -142,11 +144,21 @@ def _copy_extra_buffer(extra: object, segment_size: int) -> bytes | None:
     if not buffer_address or not size_address:
         raise Pm4InspectionError("HIP launch-extra list lacks buffer pointer or size")
     size = int(ctypes.c_size_t.from_address(size_address).value)
-    if size != segment_size:
+    if size == metadata.kernarg_size:
+        return ctypes.string_at(buffer_address, size)
+    # Module launches pack only the explicit arguments; the hidden tail is
+    # supplied from the launch geometry when the kernel is lowered.
+    explicit_fields = [
+        field for field in metadata.args if not field.value_kind.startswith("hidden_")
+    ]
+    explicit_end = max((field.offset + field.size for field in explicit_fields), default=0)
+    if size != explicit_end:
         raise Pm4InspectionError(
-            f"HIP packed kernarg size {size} does not match metadata size {segment_size}"
+            f"HIP packed kernarg size {size} does not match metadata size {metadata.kernarg_size}"
         )
-    return ctypes.string_at(buffer_address, size)
+    data = ctypes.string_at(buffer_address, size)
+    explicit_values = [data[field.offset:field.offset + field.size] for field in explicit_fields]
+    return pack_kernargs(metadata, explicit_values, context)
 
 
 def pack_kernel_node_params(
@@ -157,7 +169,7 @@ def pack_kernel_node_params(
 ) -> bytes:
     """Copy a live HIP graph node's argument values into an owned segment."""
 
-    packed_extra = _copy_extra_buffer(extra, metadata.kernarg_size)
+    packed_extra = _copy_extra_buffer(extra, metadata, context)
     if packed_extra is not None:
         return packed_extra
 

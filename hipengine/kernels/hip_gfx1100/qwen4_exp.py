@@ -4,7 +4,7 @@ from hipengine.kernels.registry import KernelKey, is_registered, register
 from .attention import qwen4_exp_qsa as qsa
 from .attention import qwen4_exp_qsa_wmma  # noqa: F401 - import-time registrations
 from .linear import dense_gemv as dense
-from .linear_attn import qwen4_exp_gdn as gdn
+from .linear_attn import loom_gdn, qwen4_exp_gdn as gdn
 from .moe import router
 from .quant import (
     gguf_k_gemv as k,
@@ -34,6 +34,7 @@ def register_qwen4_exp_kernels(*, replace: bool = False) -> None:
          dense.dense_gemv_bf16w_k2048_rowtile8),
         ('dense_gemv', 'bf16', dense.DENSE_BF16_K2048_ROWTILE8_COL2_VARIANT,
          dense.dense_gemv_bf16w_k2048_rowtile8_col2),
+        ('gdn_recurrence_norm_gate', 'f32_state', loom_gdn.VARIANT, loom_gdn.prefill),
         ('gdn_recurrence_norm_gate', 'f32_state', 'qwen4exp_gdn_rowsplit_prefill',
          gdn.qwen4_exp_gdn_prefill_rowsplit_f32),
         ('gdn_recurrence_norm_gate', 'f32_state', 'qwen4exp_gdn_rowsplit_decode',

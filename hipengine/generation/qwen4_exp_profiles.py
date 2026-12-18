@@ -1646,6 +1646,8 @@ def _bind(
 ) -> None:
     _check_layout_geometry(generator, resolved)
     generator.loom_q8_enabled = production and find_loom_compiler() is not None
+    generator.loom_gdn_enabled = generator.loom_q8_enabled and resolved.profile in (
+        ExecutionProfile.PRODUCTION, ExecutionProfile.FAST)
     generator._profile_ignored_overrides = {}
     if getattr(generator, 'runner', None) is not None:
         generator.runner._profile_ignored_overrides = {}
@@ -2075,6 +2077,7 @@ def _bind(
         runner.q51_row_publish = q51_row_publish
         runner.q51_exact_grouped_down = True
         runner.loom_q8_enabled = generator.loom_q8_enabled
+        runner.loom_gdn_enabled = generator.loom_gdn_enabled
         runner.routed_f16_enabled = generator.routed_f16_enabled
         runner.q51_wmma_down = False
         runner.q51_out8 = True

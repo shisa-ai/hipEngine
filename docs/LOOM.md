@@ -178,8 +178,49 @@ expert width 512 and eight routes among 256 experts. Look for
 `q4_expert_routes` in the launch census. The kernel reads 64-bit expert IDs
 and builds 128-lane records in unused grouped scratch. Gate and down run as
 a unit because the intermediate is FP16, not the BF16 expected by native
-down projections. HIP still computes the weighted sum. The verifier and
-unsupported layouts retain their native routes.
+down projections. HIP still computes the weighted sum. Other verifier shapes
+and unsupported layouts retain their native routes.
+
+### Chunked recurrent prefill on gfx1100
+
+With `loom-compile` available, the `production` and `fast` Qwen4 profiles
+use `loom_gdn_card_bf16`
+for 512–4096 rows with 16 key heads, 32 value heads and head dimension 128.
+Look for `gdn_prep_card` and `gdn_split_card` in the launch census. The two
+kernels share private tiles and process complete groups of 32 tokens. HIP
+transposes the FP32 state back to the runner's layout before processing any
+remaining tokens with the native recurrence. No padding advances the state.
+The first use allocates 154804224 bytes (about 147.6 MiB) of temporary GPU
+storage per runner.
+
+The Loom path rounds convolution and gate inputs and the gated output to
+BF16. It does not promise identical logits to the FP32 recurrence. Short
+prompts, other head layouts, verification with per-token state snapshots and
+`strict` execution keep their native recurrence.
+
+On epyc W7900, three paired visits at 8K, 16K and 32K reduced median
+first-token latency by 6.3%, 6.6% and 6.1%. Both `production` and `fast`
+selected the chunked route through `LLM.generate()` with identical outputs.
+
+### Small-row expert verification on gfx1100
+
+With `loom-compile` available, Qwen4 `production` and `fast` verification
+rows 2–4 use Loom's small-row gate/up and down kernels where the quant pair is
+supported: Q4_K gate/up with Q5_K or Q6_K down, and the rounded Q5_K gate on
+production verification rows. The kernels write the verifier's compact sorted
+row order and are bit-exact with the native routed-F16 and verify-gate
+kernels. Loom modules register their function handles and HSACO paths so the
+PM4 graph inspector lowers them alongside HIP stub kernels, including the
+module launch's hidden block-count argument. `strict` keeps the native path.
+
+On epyc W7900, a four-row NextN verification replay was 13.92–13.98 ms GPU
+time natively versus 13.52–13.55 ms with Loom (PM4 timestamps, 40 replays per
+arm in both orders); wall time was 15.61–15.63 ms versus 15.14–15.15 ms.
+Production NextN streams over three paired visits generated identical tokens
+and accepted counts at 113.37 → 116.26 tok/s (code-p512) and 115.94 → 119.63
+tok/s (general_en-p512). A subsequent HIP change sharing GR down weights
+across verification rows reached 117.44 and 120.38 tok/s on the same streams
+(see [`benchmarks/EXPERIMENTS.md`](../benchmarks/EXPERIMENTS.md)).
 
 ### DFlash2 draft projections on gfx1100
 

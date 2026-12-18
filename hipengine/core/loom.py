@@ -18,6 +18,7 @@ from typing import Mapping
 
 from hipengine.core.build import _environment_requires_cached_build, _resolve_cache_root
 from hipengine.core.hip import HipRuntime, capture_stream, get_hip_runtime
+from hipengine.core.module_kernels import register_module_kernel, unregister_module_kernel
 
 
 def find_loom_compiler(compiler: str | Path = 'loom-compile') -> str | None:
@@ -70,6 +71,7 @@ class LoomKernel:
         self.runtime = runtime or get_hip_runtime()
         self._module = ct.c_void_p()
         self._function = ct.c_void_p()
+        self._registered_function = None
         lib = self.runtime.library
         self.runtime.check(lib.hipModuleLoad(ct.byref(self._module), os.fsencode(path)))
         self._closed = False
@@ -80,6 +82,9 @@ class LoomKernel:
         except BaseException:
             self.close()
             raise
+        if self._function.value is not None:
+            self._registered_function = self._function.value
+            register_module_kernel(self._registered_function, root, path)
 
     def launch(self, args: ct.Structure, *, grid: tuple[int, int, int],
                block: tuple[int, int, int], stream: int = 0) -> None:
@@ -97,6 +102,9 @@ class LoomKernel:
 
     def close(self) -> None:
         if not self._closed:
+            if self._registered_function is not None:
+                unregister_module_kernel(self._registered_function)
+                self._registered_function = None
             self.runtime.check(self.runtime.library.hipModuleUnload(self._module))
             self._closed = True
 
