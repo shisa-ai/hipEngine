@@ -1693,6 +1693,98 @@ __global__ void dense_prefill_bf16_wmma128_out_kernel(
   }
 }
 
+
+// Small-output / router-gate BF16 WMMA prefill tile: 32 token rows x 64
+// output columns, 128 threads (4 waves), two accumulators per wave. The
+// smaller row tile increases block parallelism for narrow projections such as
+// router logits while keeping vectorized 16-byte staging and FP32 output.
+template <typename out_t>
+__launch_bounds__(128, 4)
+__global__ void dense_prefill_bf16_wmma32x64_out_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    out_t* __restrict__ out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features) {
+  constexpr int kTileRows = 32;
+  constexpr int kTileCols = 64;
+  constexpr int kTileK = 32;
+  constexpr int kStride = kTileK + 8;
+  __shared__ uint16_t sX[kTileRows][kStride];
+  __shared__ uint16_t sW[kTileCols][kStride];
+  const int tid = threadIdx.x;
+  const int lane = tid & 15;
+  const int m0 = static_cast<int>(blockIdx.y) * kTileRows;
+  const int n0 = static_cast<int>(blockIdx.x) * kTileCols;
+  const int wm = (tid >> 6) * 16;
+  const int wn = ((tid >> 5) & 1) * 32;
+  const int xrow_local = tid >> 2;
+  const int xq = (tid & 3) * 8;
+  const int xrow = m0 + xrow_local;
+  const int wcol_local = tid >> 1;
+  const int whalf = (tid & 1) * 16;
+  const int wcol = n0 + wcol_local;
+  const bool xvalid = xrow < rows;
+  const bool wvalid = wcol < out_features;
+
+  float8_t acc[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) acc[j] = dense_wmma_zero_acc();
+
+  const uint4 zero4 = uint4{0u, 0u, 0u, 0u};
+  for (int base = 0; base < in_features; base += kTileK) {
+    __syncthreads();
+    if (xvalid) {
+      const uint16_t* src = x + static_cast<int64_t>(xrow) * in_features + base + xq;
+      *reinterpret_cast<uint4*>(&sX[xrow_local][xq]) =
+          *reinterpret_cast<const uint4*>(src);
+    } else {
+      *reinterpret_cast<uint4*>(&sX[xrow_local][xq]) = zero4;
+    }
+    if (wvalid) {
+      const uint16_t* src = weight + static_cast<int64_t>(wcol) * in_features + base + whalf;
+      *reinterpret_cast<uint4*>(&sW[wcol_local][whalf]) =
+          *reinterpret_cast<const uint4*>(src);
+      *reinterpret_cast<uint4*>(&sW[wcol_local][whalf + 8]) =
+          *reinterpret_cast<const uint4*>(src + 8);
+    } else {
+      *reinterpret_cast<uint4*>(&sW[wcol_local][whalf]) = zero4;
+      *reinterpret_cast<uint4*>(&sW[wcol_local][whalf + 8]) = zero4;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int offset = 0; offset < kTileK; offset += 16) {
+      bf16x16_t b;
+      __builtin_memcpy(&b, &sX[wm + lane][offset], sizeof(bf16x16_t));
+      bf16x16_t a[2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        __builtin_memcpy(
+            &a[j], &sW[wn + j * 16 + lane][offset], sizeof(bf16x16_t));
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[j], b, acc[j]);
+      }
+    }
+  }
+
+  const int row = m0 + wm + lane;
+  if (row >= rows) return;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const int col = n0 + wn + j * 16 + v * 2 + ((tid >> 4) & 1);
+      if (col < out_features) {
+        out[static_cast<int64_t>(row) * out_features + col] =
+            float_to_scalar<out_t>(acc[j][v]);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int hipengine_dense_gemv_out_bf16(
@@ -2756,6 +2848,66 @@ extern "C" int hipengine_dense_prefill_bf16_wmma_out_bf16(
       dim3(
           static_cast<unsigned int>((out_features + 63) / 64),
           static_cast<unsigned int>((rows + 127) / 128)),
+      dim3(128),
+      0,
+      stream,
+      x,
+      weight,
+      out,
+      rows,
+      in_features,
+      out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dense_prefill_bf16_wmma_f32_out(
+    const uint16_t* x,
+    const uint16_t* weight,
+    float* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  constexpr int kTileK = 32;
+  if (rows <= 0 || in_features <= 0 || out_features <= 0 ||
+      (in_features % kTileK) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      (dense_prefill_bf16_wmma32x64_out_kernel<float>),
+      dim3(
+          static_cast<unsigned int>((out_features + 63) / 64),
+          static_cast<unsigned int>((rows + 31) / 32)),
+      dim3(128),
+      0,
+      stream,
+      x,
+      weight,
+      out,
+      rows,
+      in_features,
+      out_features);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_dense_prefill_bf16_wmma_bf16_out(
+    const uint16_t* x,
+    const uint16_t* weight,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  constexpr int kTileK = 32;
+  if (rows <= 0 || in_features <= 0 || out_features <= 0 ||
+      (in_features % kTileK) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  hipLaunchKernelGGL(
+      (dense_prefill_bf16_wmma32x64_out_kernel<uint16_t>),
+      dim3(
+          static_cast<unsigned int>((out_features + 63) / 64),
+          static_cast<unsigned int>((rows + 31) / 32)),
       dim3(128),
       0,
       stream,

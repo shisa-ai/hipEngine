@@ -84,6 +84,8 @@ _SYMBOL_DENSE_PREFILL_WMMA_OUT_BF16 = "hipengine_dense_prefill_wmma_out_bf16"
 _SYMBOL_DENSE_PREFILL_WMMA_OUT_BF16_M64 = "hipengine_dense_prefill_wmma_out_bf16_m64"
 _SYMBOL_DENSE_PREFILL_BF16_WMMA_OUT_BF16 = "hipengine_dense_prefill_bf16_wmma_out_bf16"
 _SYMBOL_DENSE_PREFILL_BF16_WMMA_OUT_BF16_M64 = "hipengine_dense_prefill_bf16_wmma_out_bf16_m64"
+_SYMBOL_DENSE_PREFILL_BF16_WMMA_F32_OUT = "hipengine_dense_prefill_bf16_wmma_f32_out"
+_SYMBOL_DENSE_PREFILL_BF16_WMMA_BF16_OUT = "hipengine_dense_prefill_bf16_wmma_bf16_out"
 _SYMBOL_DENSE_PREFILL_WMMA_RESIDUAL_OUT_BF16 = (
     "hipengine_dense_prefill_wmma_out_bf16_residual_bf16_out"
 )
@@ -1230,6 +1232,48 @@ def dense_prefill_bf16_wmma_out_bf16_m64(
 
     _dense_prefill_bf16_wmma(
         _SYMBOL_DENSE_PREFILL_BF16_WMMA_OUT_BF16_M64,
+        x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
+def dense_prefill_bf16_wmma_f32_out(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Native BF16 32x64 WMMA prefill GEMM with FP32 output."""
+
+    _dense_prefill_bf16_wmma(
+        _SYMBOL_DENSE_PREFILL_BF16_WMMA_F32_OUT,
+        x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
+        stream=stream, library=library, runtime=runtime,
+    )
+
+
+def dense_prefill_bf16_wmma_bf16_out(
+    x_ptr: int,
+    weight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Native BF16 32x64 WMMA prefill GEMM with BF16 output."""
+
+    _dense_prefill_bf16_wmma(
+        _SYMBOL_DENSE_PREFILL_BF16_WMMA_BF16_OUT,
         x_ptr, weight_ptr, out_ptr, rows, in_features, out_features,
         stream=stream, library=library, runtime=runtime,
     )

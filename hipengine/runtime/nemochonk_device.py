@@ -47,6 +47,8 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_gemv_rowtile8_out_bf16,
     dense_gemv_rowtile16_out_bf16,
     dense_gemv_rowtile_out_bf16,
+    dense_prefill_bf16_wmma_bf16_out,
+    dense_prefill_bf16_wmma_f32_out,
     dense_prefill_bf16_wmma_out_bf16,
     dense_prefill_bf16_wmma_out_bf16_m64,
 )
@@ -2311,9 +2313,15 @@ class NemochonkDeviceRunner:
             if _prefill_skinny_rows_use_rowtile(rows, out_features):
                 self._gemm_bf16_rowtile(x, weight, out, rows, in_features, out_features)
             elif _prefill_wmma_uses_m64(rows, out_features):
-                dense_prefill_bf16_wmma_out_bf16_m64(
-                    x, weight, out, rows, in_features, out_features, runtime=self.runtime
-                )
+                if out_features < 1024:
+                    dense_prefill_bf16_wmma_bf16_out(
+                        x, weight, out, rows, in_features, out_features,
+                        runtime=self.runtime,
+                    )
+                else:
+                    dense_prefill_bf16_wmma_out_bf16_m64(
+                        x, weight, out, rows, in_features, out_features, runtime=self.runtime
+                    )
             elif w8 is not None and out_features >= 4096:
                 # On-the-fly W8 dequantization wins once the output width
                 # makes the weight stream HBM-bound; narrower output tiles
@@ -2374,7 +2382,18 @@ class NemochonkDeviceRunner:
                         xo, weight, oo, part, in_features, out_features, runtime=self.runtime
                     )
             return
-        # Prefill rows above one keep the established generic multirow order so
+        if rows > 24 and in_features % 32 == 0:
+            dense_prefill_bf16_wmma_f32_out(
+                x,
+                weight,
+                out,
+                rows,
+                in_features,
+                out_features,
+                runtime=self.runtime,
+            )
+            return
+        # Short production rows keep the established generic multirow order so
         # prefill chunking does not change router/projection arithmetic.
         chunk = 8
         for offset in range(0, rows, chunk):
