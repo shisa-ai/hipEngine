@@ -139,6 +139,7 @@ def _run_dispatch(rows: int, *, capacity_tokens: int = 2051):
                 context=_Buffer(CONTEXT_PTR, 1024),
             ),
             'metadata': SimpleNamespace(spans=record_spans),
+            'moving': False,  # Ordinary prefill, outside verification capture.
             'dense_rows': rows,
             'start': 0,
             'query_heads': QUERY_HEADS,

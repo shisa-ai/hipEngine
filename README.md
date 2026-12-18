@@ -4,9 +4,9 @@ hipEngine is a ROCm-native local inference engine built primarily for AMD
 Radeon GPUs. It pairs a small Python host with custom HIP kernels for torch-free
 model loading, generation, and OpenAI-compatible serving on supported hardware.
 
-**Current release: v0.9.0.** Adds Qwen4, Hy4 Flash, Inkling 2 Mini, Muse Glimmer
-and dense Llama models, plus image input for Gemma 4.
-See the [release notes](CHANGELOG.md#v090---2026-12-18) for scope and limitations.
+**Current release: v0.9.1.** Speeds up Qwen4 on Radeon Pro W7900 and Ornith
+on Strix Halo, and adds optional DFlash2 drafting for Qwen4.
+See the [release notes](CHANGELOG.md#v091---2026-12-18) for scope and limitations.
 
 ## Why use hipEngine?
 

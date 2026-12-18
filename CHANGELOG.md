@@ -6,6 +6,54 @@ This changelog is for package/API releases. Performance rollup history remains i
 [`benchmarks/CHANGELOG.md`](benchmarks/CHANGELOG.md), with detailed benchmark
 evidence under [`benchmarks/results/`](benchmarks/results/).
 
+## v0.9.1 - 2026-12-18
+
+### Highlights
+
+- **Radeon Pro W7900:** Qwen4-35B-A3B processes prompts and generates text
+  faster with ordinary decoding and NextN multi-token prediction.
+- **Strix Halo:** Ornith 1.5 35B-A3B processes prompts faster with native HIP.
+  No additional compiler is required.
+- **Optional tools:** serve Qwen4 with a DFlash2 draft model or install
+  the `loom` extra for supported GPU kernels.
+
+### Upgrade
+
+```bash
+python -m pip install --upgrade hipengine==0.9.1
+```
+
+For the optional Loom compiler on Linux x86-64 with Python 3.12 or newer,
+install `python -m pip install 'hipengine[loom]==0.9.1'` instead. hipEngine
+looks for the compiler in the serving environment. Without it, supported
+models continue to use native HIP kernels.
+
+### Qwen4 on W7900
+
+- Single-request generation reuses GPU commands across tokens. Separate
+  attention paths handle dense and sparse layers, and NextN reuses the
+  commands that check proposed tokens. Prompt processing also batches
+  embedding lookups and reuses converted inputs across routed experts.
+- [DFlash2 serving](docs/LOOM.md#serve-qwen4-with-dflash2) uses a separate
+  BF16 or Q8_0 GGUF draft model, not the NextN head. Select
+  `qwen4_exp_dflash2`, serve one active request and send
+  `"speculative_mtp": true`. Check `hipengine.speculative_mtp.used` in the
+  response. The target uses the exact Q5_K correction during verification.
+- NextN was the fastest hipEngine option in the [W7900 comparison](worklog/entries/20261218T012152.090311Z-lhl-qwen4-w7900-19dc60.md).
+  All three modes passed retrieval but solved one fewer code task than
+  `strict`. The comparison used development builds, not a rerun of the two
+  release tags.
+
+### Strix Halo prompt processing
+
+Eligible single-request mixture-of-experts prompts now reuse weights across
+rows in full 256-row chunks. The raw Q5_K projection uses BF16 matrix
+operations without separate conversion buffers. Partial chunks and `strict`
+keep their previous paths. See the [Ornith implementation notes](docs/LOOM.md)
+and [quality checks](benchmarks/results/2026-12-17-gfx1151-ornith-q5-wmma-quality.json).
+
+[All changes since v0.9.0](https://github.com/shisa-ai/hipEngine/compare/v0.9.0...v0.9.1)
+
 ## v0.9.0 - 2026-12-18
 
 ### Highlights
