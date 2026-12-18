@@ -213,11 +213,14 @@ libraries, 2026-12-18) against the pinned snapshot above:
   prompt through the resident scheduler prefilled fresh in 2.241 s and reused
   512 tokens in 0.139 s on a second identical request (16.1x), with identical
   greedy token ids and text. The same 520-token prompt through the speculative
-  path prefilled fresh in 2.358 s and reused 512 tokens in 0.211 s (11.2x)
+  path prefilled fresh in 2.343 s and reused 512 tokens in 0.158 s (14.8x)
   with identical greedy output; MTP prefix entries store the target hidden
-  prefix rows so the drafter can be primed after target-state restore. Paged
-  storage did not regress the 64-token throughput baseline (AR 0.940 s,
-  fixed-depth-3 MTP 0.911 s, adaptive MTP 0.854 s).
+  prefix rows and MTP KV pages/position, so reused speculative prefill only
+  processes the suffix plus root token (tiny-fixture MTP forward tokens fell
+  from 520 to 9, with a divergent suffix exercising shared-page copy-on-write
+  and preserving the retained entry). Paged storage did not regress the
+  64-token throughput baseline (AR 0.940 s, fixed-depth-3 MTP 0.911 s,
+  adaptive MTP 0.854 s).
 - Batched MTP qualification on `gfx1151` (real checkpoint, W8/FP8 default,
   per-request MTP state slots and paged KV): batched draft, batched all-accepted
   update and batched target verification matched AR token-for-token across
@@ -349,10 +352,9 @@ elementwise/normalization glue.
   with W8 rowtile4/8/16 and F32-output rowtile4/8 projection tiles. Target and
   MTP KV caches share a paged pool with copy-on-write pages; retained
   512-token prefix entries are shared across slots and sessions for AR and MTP
-  requests. MTP prefix reuse restores target state and saved target hidden
-  rows, then re-primes the drafter over the shared prefix; the MTP KV cache
-  itself is not checkpointed, so reused MTP prefill still pays the drafter
-  pass. Compact DMS, stream-many, logprobs, grammar/tool constraints,
+  requests. MTP prefix reuse restores target state, saved target hidden rows
+  and MTP KV pages/position, so the drafter resumes from the shared prefix.
+  Compact DMS, stream-many, logprobs, grammar/tool constraints,
   multi-token stops,
   forced-token queues and thinking budgets are refused with a named
   `NotImplementedError` by request validation.

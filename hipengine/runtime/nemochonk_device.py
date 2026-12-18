@@ -1215,6 +1215,9 @@ class _NemochonkPrefixEntry:
     last_used: float = 0.0
     hidden_ptr: int = 0
     hidden_bytes: int = 0
+    mtp_runner: Any = None
+    mtp_pages: tuple[int, ...] = ()
+    mtp_position: int = 0
 
 
 @dataclass(slots=True)
@@ -1871,6 +1874,11 @@ class NemochonkDeviceRunner:
                 pass
             entry.hidden_ptr = 0
             entry.hidden_bytes = 0
+        if entry.mtp_pages and entry.mtp_runner is not None:
+            entry.mtp_runner.release_prefix_pages(entry.mtp_pages)
+            entry.mtp_pages = ()
+        entry.mtp_runner = None
+        entry.mtp_position = 0
         try:
             self._prefix_entries.remove(entry)
         except ValueError:
@@ -1897,6 +1905,8 @@ class NemochonkDeviceRunner:
         slot: int = 0,
         key: str | None = None,
         hidden_prefix_ptr: int = 0,
+        mtp_runner: Any = None,
+        mtp_position: int = 0,
     ) -> _NemochonkPrefixEntry:
         position = int(position)
         if position <= 0 or position > self.context_length:
@@ -1909,10 +1919,20 @@ class NemochonkDeviceRunner:
         hidden_prefix_ptr = int(hidden_prefix_ptr)
         if hidden_prefix_ptr < 0:
             raise ValueError("prefix hidden source pointer must be non-negative")
+        mtp_position = int(mtp_position)
+        if mtp_position < 0:
+            raise ValueError("prefix MTP position must be non-negative")
+        if mtp_runner is not None and mtp_position > self.context_length:
+            raise ValueError("prefix MTP position exceeds context length")
         # Replace an identical token entry, and evict LRU entries beyond the cap.
         for existing in list(self._prefix_entries):
             if token_tuple and existing.tokens == token_tuple:
-                if existing.hidden_ptr and not hidden_prefix_ptr:
+                preserve = (
+                    existing.hidden_ptr and not hidden_prefix_ptr
+                ) or (
+                    existing.mtp_runner is not None and mtp_runner is None
+                )
+                if preserve:
                     existing.last_used = time.monotonic()
                     continue
                 self._release_prefix_entry(existing)
@@ -1944,6 +1964,9 @@ class NemochonkDeviceRunner:
                 hidden_bytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
+        mtp_pages: tuple[int, ...] = ()
+        if mtp_runner is not None and mtp_position > 0:
+            mtp_pages = mtp_runner.retain_prefix_pages(slot, mtp_position)
         entry = _NemochonkPrefixEntry(
             tokens=token_tuple,
             position=position,
@@ -1953,6 +1976,9 @@ class NemochonkDeviceRunner:
             last_used=time.monotonic(),
             hidden_ptr=hidden_ptr,
             hidden_bytes=hidden_bytes,
+            mtp_runner=mtp_runner,
+            mtp_pages=mtp_pages,
+            mtp_position=mtp_position,
         )
         self._prefix_entries.append(entry)
         self.prefix_checkpoint_position = position
@@ -1971,6 +1997,8 @@ class NemochonkDeviceRunner:
         slot: int = 0,
         key: str | None = None,
         hidden_prefix_ptr: int = 0,
+        mtp_runner: Any = None,
+        mtp_position: int = 0,
     ) -> _NemochonkPrefixEntry:
         return self._save_prefix_entry(
             tokens,
@@ -1978,6 +2006,8 @@ class NemochonkDeviceRunner:
             slot=slot,
             key=key,
             hidden_prefix_ptr=hidden_prefix_ptr,
+            mtp_runner=mtp_runner,
+            mtp_position=mtp_position,
         )
 
     def match_prefix_entry(
@@ -1985,6 +2015,7 @@ class NemochonkDeviceRunner:
         prompt_tokens: Sequence[int],
         *,
         require_hidden: bool = False,
+        require_mtp: bool = False,
     ) -> _NemochonkPrefixEntry | None:
         prompt = tuple(int(token) for token in prompt_tokens)
         best: _NemochonkPrefixEntry | None = None
@@ -1992,6 +2023,8 @@ class NemochonkDeviceRunner:
             if not entry.tokens or len(entry.tokens) >= len(prompt):
                 continue
             if require_hidden and not entry.hidden_ptr:
+                continue
+            if require_mtp and entry.mtp_runner is None:
                 continue
             if prompt[: len(entry.tokens)] != entry.tokens:
                 continue
@@ -2011,6 +2044,8 @@ class NemochonkDeviceRunner:
         *,
         hidden_dst: int = 0,
         require_hidden: bool = False,
+        mtp_runner: Any = None,
+        require_mtp: bool = False,
     ) -> bool:
         if entry not in self._prefix_entries:
             return False
@@ -2022,6 +2057,11 @@ class NemochonkDeviceRunner:
         if hidden_dst and entry.hidden_ptr:
             if entry.hidden_bytes != entry.position * self.spec.hidden_size * 2:
                 return False
+        if require_mtp and (
+            entry.mtp_runner is None
+            or (mtp_runner is not None and entry.mtp_runner is not mtp_runner)
+        ):
+            return False
         if not self.kv_store.restore_prefix(slot, entry.pages):
             return False
         live_entries = self._state_entries_for_slot(slot)
@@ -2047,6 +2087,11 @@ class NemochonkDeviceRunner:
                 entry.hidden_bytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
+        if entry.mtp_runner is not None:
+            if not entry.mtp_runner.restore_prefix_pages(
+                slot, entry.mtp_pages, entry.mtp_position
+            ):
+                return False
         self.kv_store.set_live_count(slot, entry.position)
         entry.last_used = time.monotonic()
         if int(slot) == 0:
@@ -2060,12 +2105,16 @@ class NemochonkDeviceRunner:
         slot: int = 0,
         hidden_dst: int = 0,
         require_hidden: bool = False,
+        mtp_runner: Any = None,
+        require_mtp: bool = False,
     ) -> bool:
         return self._restore_prefix_entry(
             entry,
             int(slot),
             hidden_dst=hidden_dst,
             require_hidden=require_hidden,
+            mtp_runner=mtp_runner,
+            require_mtp=require_mtp,
         )
 
     def restore_prefix_checkpoint(self, position: int, *, slot: int = 0) -> bool:
@@ -2092,6 +2141,9 @@ class NemochonkDeviceRunner:
             "entries": len(self._prefix_entries),
             "hidden_entries": sum(
                 1 for entry in self._prefix_entries if entry.hidden_ptr
+            ),
+            "mtp_entries": sum(
+                1 for entry in self._prefix_entries if entry.mtp_runner is not None
             ),
             "hits": int(self.kv_store.hits),
             "misses": int(self.kv_store.misses),
@@ -4143,7 +4195,9 @@ class NemochonkMTPDeviceRunner:
             self.context_length + self.kv_page_size - 1
         ) // self.kv_page_size
         pool_pages = (
-            self.state_slots * max_pages
+            # Reserve four slot-widths for retained radix prefix entries,
+            # matching the target runner's prefix-entry cap.
+            (self.state_slots + 4) * max_pages
             if self.kv_pool_pages is None
             else self.kv_pool_pages
         )
@@ -4175,6 +4229,35 @@ class NemochonkMTPDeviceRunner:
         self._positions[slot] = 0
         if slot == 0:
             self.position = 0
+
+    def retain_prefix_pages(
+        self, slot: int, position: int
+    ) -> tuple[int, ...]:
+        return self.kv_store.retain_prefix(int(slot), int(position))
+
+    def release_prefix_pages(self, pages: Sequence[int]) -> None:
+        if pages:
+            self.kv_store.release_pages(pages)
+
+    def restore_prefix_pages(
+        self,
+        slot: int,
+        pages: Sequence[int],
+        position: int,
+    ) -> bool:
+        slot = int(slot)
+        position = int(position)
+        if slot < 0 or slot >= self.state_slots:
+            return False
+        if position < 0 or position > self.context_length:
+            return False
+        if not self.kv_store.restore_prefix(slot, pages):
+            return False
+        self.kv_store.set_live_count(slot, position)
+        self._positions[slot] = position
+        if slot == 0:
+            self.position = position
+        return True
 
     def reset(self) -> None:
         for slot in range(self.state_slots):

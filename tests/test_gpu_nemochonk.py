@@ -2697,7 +2697,9 @@ def test_generator_resident_radix_prefix_reuses_without_session_key(tmp_path: Pa
         gen.close()
 
 
-def test_generator_resident_mtp_radix_prefix_reuses_hidden(tmp_path: Path):
+def test_generator_resident_mtp_radix_prefix_reuses_hidden(
+    tmp_path: Path, monkeypatch
+):
     from hipengine.generation.engine_loop import (
         EngineLoopConfig,
         SubmitPollTextGenerator,
@@ -2706,6 +2708,7 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(tmp_path: Path):
     from hipengine.generation.registry import GenerationRequest
     from hipengine.loading.safetensors import load_weight_index
     from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
     from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
 
     params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
@@ -2714,6 +2717,19 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(tmp_path: Path):
     )
     index = load_weight_index(path)
     prompt = tuple((offset * 7 + offset * 3) % 200 + 1 for offset in range(520))
+    divergent_prompt = prompt[:512] + tuple(
+        (offset * 11 + 3) % 200 + 1 for offset in range(8)
+    )
+    original_mtp_forward = NemochonkMTPDeviceRunner.forward_device
+    mtp_forward_tokens: list[int] = []
+
+    def recording_mtp_forward(self, token_ids, *args, **kwargs):
+        mtp_forward_tokens.append(len(token_ids))
+        return original_mtp_forward(self, token_ids, *args, **kwargs)
+
+    monkeypatch.setattr(
+        NemochonkMTPDeviceRunner, "forward_device", recording_mtp_forward
+    )
 
     def make_generator():
         return NemochonkGenerator(
@@ -2744,6 +2760,13 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(tmp_path: Path):
             top_p=1.0,
             ignore_eos=True,
         )
+        divergent_request = GenerationRequest(
+            prompts=(divergent_prompt,),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
         adapter = SubmitPollTextGenerator(
             gen,
             capacity=2,
@@ -2763,25 +2786,59 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(tmp_path: Path):
             ),
         )
         try:
-            # An AR-only entry has no target hidden prefix, so speculative
+            # An AR-only entry has no target hidden/MTP prefix, so speculative
             # requests must not reuse it.
             ar = adapter.generate_detailed(request)[0]
+            mtp_forward_tokens.clear()
             first = run_speculative(adapter, request)
+            first_mtp_tokens = list(mtp_forward_tokens)
+            mtp_forward_tokens.clear()
             second = run_speculative(adapter, request)
+            second_mtp_tokens = list(mtp_forward_tokens)
+            mtp_forward_tokens.clear()
+            divergent = run_speculative(adapter, divergent_request)
+            divergent_mtp_tokens = list(mtp_forward_tokens)
+            mtp_forward_tokens.clear()
+            third = run_speculative(adapter, request)
+            third_mtp_tokens = list(mtp_forward_tokens)
             expected_ar = fresh_adapter.generate_detailed(request)[0]
             expected_mtp = run_speculative(fresh_adapter, request)
-            for actual in (ar, first, second):
+            expected_divergent = fresh_adapter.generate_detailed(
+                divergent_request
+            )[0]
+            for actual in (ar, first, second, third):
                 assert actual.generated_token_ids == expected_ar.generated_token_ids
                 assert actual.text == expected_ar.text
             assert first.generated_token_ids == expected_mtp.generated_token_ids
             assert first.text == expected_mtp.text
             assert second.generated_token_ids == expected_mtp.generated_token_ids
             assert second.text == expected_mtp.text
+            assert third.generated_token_ids == expected_mtp.generated_token_ids
+            assert third.text == expected_mtp.text
+            assert (
+                divergent.generated_token_ids
+                == expected_divergent.generated_token_ids
+            )
+            assert divergent.text == expected_divergent.text
+            assert sum(first_mtp_tokens) == len(prompt)
+            for reused_tokens in (
+                second_mtp_tokens,
+                divergent_mtp_tokens,
+                third_mtp_tokens,
+            ):
+                assert sum(reused_tokens) == len(prompt) - 511
             first_prefix = first.telemetry.diagnostics["prefix_cache"]
             second_prefix = second.telemetry.diagnostics["prefix_cache"]
+            divergent_prefix = divergent.telemetry.diagnostics["prefix_cache"]
+            third_prefix = third.telemetry.diagnostics["prefix_cache"]
             assert first_prefix["reused_tokens"] == 0
-            assert second_prefix["reused_tokens"] == 512
-            assert second_prefix["prefilled_tokens"] == len(prompt) - 512
+            for reused_prefix in (
+                second_prefix,
+                divergent_prefix,
+                third_prefix,
+            ):
+                assert reused_prefix["reused_tokens"] == 512
+                assert reused_prefix["prefilled_tokens"] == len(prompt) - 512
             spec = second.telemetry.diagnostics["specdec2_mtp2"]
             assert spec["cycles"] >= 1
             assert spec["mtp_output_tokens"] == len(
@@ -2791,6 +2848,7 @@ def test_generator_resident_mtp_radix_prefix_reuses_hidden(tmp_path: Path):
             assert resident is not None and resident._device_runner is not None
             obs = resident._device_runner.prefix_cache_observability()
             assert obs["hidden_entries"] >= 1
+            assert obs["mtp_entries"] >= 1
             assert obs["hits"] >= 1
         finally:
             fresh_adapter.close()
