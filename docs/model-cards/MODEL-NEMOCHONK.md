@@ -130,7 +130,10 @@ libraries, 2026-12-18) against the pinned snapshot above:
   raised `positions 8192..8192 exceed context 8192`. Product `LLM.generate`
   AR and MTP matched at 2049 and 4096 tokens. FP8 auto and `off` produced the
   same top-1 and 8-token greedy continuations at every tested length; prefill
-  was 194-237 tok/s (2047-2049), 210 tok/s (4096), and 219 tok/s (8180);
+  was 194-237 tok/s (2047-2049), 210 tok/s (4096), and 219 tok/s (8180)
+  before the prefill optimization stack; after the combined W8/FP8 WMMA stack
+  real-checkpoint prefill medians are 635.4 ms at 512 tokens (805.8 tok/s),
+  1127.3 ms at 1024 (908.4 tok/s), and 4698.8 ms at 4096 (871.7 tok/s);
   single-token decode was 22.0/21.8/21.8/20.8/19.1 tok/s. Runner workspace
   plus state grew from 467 MB at 2048 to 482/512/572 MB at 4096/8192/16384;
   FP8 off used 553 MB at 8192 (40.6 MB more). Cross-chunk arithmetic paths
@@ -159,13 +162,15 @@ libraries, 2026-12-18) against the pinned snapshot above:
   3,267 tokens was +0.00163 and top-1 agreement was 98.56% (diagnostic).
 - Committed 18-prompt task battery (10 `mtpbench-code-general-ja` prompts plus
   8 `gdn-prefill-category-heldouts` prompts), exact rendered chat token ids,
-  greedy generation: code items with natural EOS and a 1024/1536-token cap
-  scored 5/6 on both BF16 strict and W8 production (compile plus pytest or
-  script assertions; `heldout_code_interval_schedule` did not complete on
-  either arm), and non-code items at 128 tokens passed language/script
-  presence checks 11/12 on both arms (`heldout_general_ja_speculative` stayed
-  in English reasoning). Combined task-battery result was 16/18 on both arms,
-  with no W8 regression against strict.
+  greedy generation: on the current combined stack, code items with natural
+  EOS and a 1024/1536-token cap scored 5/6 on W8 production and 4/6 on BF16
+  strict (compile plus pytest or script assertions;
+  `heldout_code_interval_schedule` did not complete on either arm and strict
+  `code_merge_intervals` emitted a failing test assertion), and non-code items
+  at 128 tokens passed language/script presence checks 11/12 on both arms
+  (`heldout_general_ja_speculative` stayed in English reasoning). Combined
+  task-battery result was 16/18 production versus 15/18 strict, with no W8
+  regression against strict.
 - Retained production quality-gate artifact:
   `benchmarks/results/2026-12-18-nemochonk-quality-gate.json`, produced by
   `uv run python scripts/nemochonk_quality_gate.py --model <snapshot>
@@ -421,6 +426,23 @@ number of active rows. With eight distinct 64-token prompts (same 32 decode
 tokens), adaptive MTP accepted 179 of 213 drafts (84.0%) and measured 59.8
 tok/s aggregate decode against 74.3 tok/s AR on the same host.
 
+Combined prefill stack (W8 trunk + FP8 indexer/KV + WMMA routed experts,
+dense/router/GDP/attention and 1024-token single-request chunks), measured on
+`gfx1151` with `scripts/nemochonk_bench.py --prefill-lengths 512,1024,4096
+--repeats 3` on the pinned snapshot:
+
+| Prompt tokens | Prefill median | Rate |
+| ---: | ---: | ---: |
+| 512 | 635.4 ms | 805.8 tok/s |
+| 1024 | 1127.3 ms | 908.4 tok/s |
+| 4096 | 4698.8 ms | 871.7 tok/s |
+
+Against the loop's starting 512-token baseline of 2.125 s (240.9 tok/s), the
+combined stack is 3.34x faster; 4096 tokens was 5764.8 ms before the 1024-token
+chunk policy and 5316.0 ms before WMMA attention. On the same bench run, AR
+decode was 0.941 s (25.5 tok/s) and MTP depth 3 was 0.913 s (26.3 tok/s,
+token-identical to AR).
+
 Before the W8 trunk route, the same host measured 1.321 s AR (18.2 tok/s) and
 0.799 s adaptive MTP (30.1 tok/s) with the draft-only W8 LM head. The W8 trunk
 run produced a different greedy continuation on this prompt
@@ -527,12 +549,17 @@ elementwise/normalization glue.
   edge smoke, while long-context sampled MTP remains unmeasured.
 - **Quality and comparison gates.** Gold-text NLL, long-retrieval and the
   committed 18-prompt task battery pass with no W8 regression against strict
-  (16/18 both; code 5/6 both). The retained quality-gate artifact
+  (current combined stack: production 16/18 with code 5/6 and non-code 11/12;
+  strict 15/18 with code 4/6 and non-code 11/12). The retained historical
+  quality-gate artifact
   `benchmarks/results/2026-12-18-nemochonk-quality-gate.json` records strict
   0.81551 versus W8 0.81718 gold NLL, combined ΔNLL +0.00163 over 3,267
   tokens, 16/16 retrieval on both arms, and historical named refusals for the
   structured-output/tool-schema probes; constrained JSON, guided formats and
   Mistral tool calls are now implemented and real-checkpoint qualified above.
+  The current combined stack quality/retrieval rerun passed with combined
+  ΔNLL -0.00176 over 3,267 tokens, category deltas within limits, 16/16
+  retrieval on both arms and 0.9783 top-1 agreement (diagnostic).
   No installed llama.cpp, Gufo or vLLM engine
   supports the snapshot on this host, so the measured throughput numbers above
   are a hipEngine bring-up baseline, not a published cross-engine result.
