@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping
 
-from hipengine.runtime.gguf_launch_policy import own_launch_decision
+from hipengine.runtime.gguf_launch_policy import own_launch_decision, pack8_c1_variant
 from hipengine.core.dtype import DType
 from hipengine.core.hip import get_hip_runtime
 from hipengine.core.specdec2_scope import (
@@ -5913,8 +5913,14 @@ def _launch_gguf_linear_impl(
                 rows=rows, out_features=out_features, variant="pack8_gemv_f32_f32_out",
             ) or 128
             fixed_q8_decode = effective_threads == fixed_threads
+    c1_variant = (
+        pack8_c1_variant(resolved_backend, rows, in_features)
+        if not threads and registered_variant is None and not _pack8_gemv_exact_threads.get()
+        else None
+    )
     cache_key = (
         generation(),
+        c1_variant,
         fixed_q8_decode,
         _dense_wide_key,
         _staged_f32_key,
@@ -6220,6 +6226,10 @@ def _launch_gguf_linear_impl(
         # Off unless explicitly bound, and it never claims a dispatch the exact
         # chain would otherwise own. See the docstring for the gate it owes.
         dispatch = _raw_k_staged_f32_dispatch(dispatch, weight=weight)
+        if c1_variant and dispatch.key == KernelKey(
+            resolved_backend, "linear", "gguf_q4_k", "pack8_bf16_bf16_out"
+        ):
+            dispatch = GGUFLinearDispatch(replace(dispatch.key, variant=c1_variant), dispatch.abi)
         if fixed_q8_decode and dispatch.abi == "raw" and (
             dispatch.key.layer, dispatch.key.quant, dispatch.key.variant
         ) == ("linear", "gguf_q8_0", "pack8_gemv_f32_f32_out"):

@@ -65,6 +65,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_q8_1_selected_prefill import 
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import (
     gguf_q4_k_pack8_dual_prefill_bf16_bf16_out,
     gguf_q4_k_pack8_dual_silu_bf16_bf16_out,
+    gguf_q4_k_pack8_gemv_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_k_t16_selected_prefill import (
     gguf_q4_k_t16_wmma_prefill_bf16_bf16_out,
@@ -170,6 +171,11 @@ def _capability(name):
 # ``backend_package_capability`` / ``_capability``; there are no policy
 # re-export aliases here.
 TARGET_ARCH = _policy_capability.TARGET_ARCH
+
+
+def _q4_pack8_t128(*args, **kwargs):
+    kwargs["threads"] = 128
+    return gguf_q4_k_pack8_gemv_bf16_bf16_out(*args, **kwargs)
 
 
 def _qwen35_08b_q4_pack8_dual_silu_t128(*args, **kwargs):
@@ -2532,6 +2538,9 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         key = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k_t16_v1", variant)
         if replace or not is_registered(key):
             register(key, fn, replace=replace)
+    single = KernelKey(_capability("BACKEND"), "linear", "gguf_q4_k", "pack8_t128_bf16_bf16_out")
+    if replace or not is_registered(single):
+        register(single, _q4_pack8_t128, replace=replace)
     q4_pack8_decode_pair_key = KernelKey(
         _capability("BACKEND"),
         "linear_pair",

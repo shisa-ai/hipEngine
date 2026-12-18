@@ -306,6 +306,20 @@ def test_binder_owns_broad_rowtile_policy_without_rewriting_any_env(
     expected = profile is ExecutionProfile.PRODUCTION
     assert generator.target_q8_t16_rowtile_all is expected
     assert generator.use_pack8_moe_prefill is expected
+    q4 = _scope_map(resolved.manifest)[("linear", "q4_pack8_c1")]
+    assert q4["strict_fallback_variant"] == "pack8_bf16_bf16_out"
+    assert q4["selected_variant"] == (
+        "pack8_t128_bf16_bf16_out" if expected else "pack8_bf16_bf16_out"
+    )
+    from hipengine.runtime.gguf_launch_policy import launch_decision_session, pack8_c1_variant
+
+    with launch_decision_session(generator.launch_decision_owner):
+        for k in (768, 1024, 4096):
+            variant = pack8_c1_variant(QWEN36_GGUF_BACKEND, 1, k)
+            assert variant == (q4["selected_variant"] if expected and k >= 1024 else None)
+        assert pack8_c1_variant("hip_gfx1100", 1, 2048) is None
+        assert pack8_c1_variant(QWEN36_GGUF_BACKEND, 2, 2048) is None
+    assert pack8_c1_variant(QWEN36_GGUF_BACKEND, 1, 2048) is None
     assert os.environ.get(ROWTILE_ALL_ENV) == inherited
     assert os.environ[pair] == "caller-pair"
     assert os.environ[col8] == "caller-column"

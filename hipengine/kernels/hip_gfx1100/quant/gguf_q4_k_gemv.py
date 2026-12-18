@@ -885,15 +885,8 @@ def gguf_q4_k_pack8_dual_silu_bf16_bf16_out(
 
 
 def _pack8_threads(in_features: int, threads: int, *, rows: int = 0) -> int:
-    if threads == 0:
-        # Decode is one row per launch; four warps split K across the same
-        # output pack and lift occupancy from one to four waves per block.
-        # Prefill keeps the 32-thread schedule measured for its row-batched
-        # shapes.
-        if int(rows) == 1 and int(in_features) >= 1024:
-            return 128
-        return 32
-    return threads
+    # Wider reductions are explicit registered schedules, never the reference.
+    return threads or 32
 
 
 def _validate_selected(

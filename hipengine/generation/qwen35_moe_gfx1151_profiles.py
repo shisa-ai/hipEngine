@@ -113,10 +113,20 @@ def _selection(
     )
 
 
+def _pack8_selection(*, production: bool) -> VariantSelection:
+    reference = "pack8_bf16_bf16_out"
+    return _selection(
+        layer="linear", scope="q4_pack8_c1", registry_quant="gguf_q4_k",
+        selected_variant="pack8_t128_bf16_bf16_out" if production else reference,
+        strict_fallback_variant=reference,
+    )
+
+
 def _strict_selections() -> tuple[VariantSelection, ...]:
     """Fully-exact/unfused baseline: base F32 router, exact decode, no rowtile."""
 
     return (
+        _pack8_selection(production=False),
         _selection(
             layer="router_logits",
             scope="c1_router",
@@ -157,6 +167,7 @@ def _production_selections() -> tuple[VariantSelection, ...]:
     attn_strict = strict[("paged_attn_decode", "decode")]
     gdn_strict = strict[("linear_attn_chain_conv_decode", "gdn_chain")]
     return (
+        _pack8_selection(production=True),
         _selection(
             layer=router_strict.layer,
             scope=router_strict.scope,
@@ -211,7 +222,11 @@ def _binder(
         generator, str(resolved.manifest["backend"]), resolved.profile.value,
         arithmetic=PhysicalTargetArithmeticPlan(True, True, True),
     )
-    generator.launch_decision_owner = LaunchDecisionOwner()
+    generator.launch_decision_owner = LaunchDecisionOwner(
+        pack8_c1=(QWEN36_GGUF_BACKEND, _pack8_selection(production=True).selected_variant)
+        if resolved.profile is ExecutionProfile.PRODUCTION and not resolved.fell_back_to_strict
+        else None,
+    )
     generator.use_pack8_moe_prefill = resolved.profile is ExecutionProfile.PRODUCTION
     _apply_profile_policy(
         generator, cooperative=cooperative, rowtile_floor=rowtile_floor

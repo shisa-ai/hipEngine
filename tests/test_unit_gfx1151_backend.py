@@ -464,6 +464,7 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
             "hip_gfx1151", "linear", "gguf_q4_k_t16_v1",
             "t16_wmma_prefill_shared_b3w8r3_bf16_bf16_out",
         ),
+        KernelKey("hip_gfx1151", "linear", "gguf_q4_k", "pack8_t128_bf16_bf16_out"),
         KernelKey(
             "hip_gfx1151", "linear_pair", "gguf_q4_k",
             "pack8_dual_decode_bf16_bf16_out",

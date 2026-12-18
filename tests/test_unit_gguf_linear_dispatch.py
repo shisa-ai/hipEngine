@@ -8782,10 +8782,10 @@ def test_iq4nl_nl_same_quant_pair_silu_route_rows1_and_declines() -> None:
     del args
 
 
-def test_q4_pack8_decode_threads_default_to_four_warps_only_for_single_row_k() -> None:
+def test_q4_pack8_shared_wrapper_retains_local32_reference() -> None:
     from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_gemv import _pack8_threads
 
-    assert _pack8_threads(2048, 0, rows=1) == 128
+    assert _pack8_threads(2048, 0, rows=1) == 32
     assert _pack8_threads(512, 0, rows=1) == 32
     assert _pack8_threads(2048, 0, rows=2) == 32
     assert _pack8_threads(2048, 32, rows=1) == 32

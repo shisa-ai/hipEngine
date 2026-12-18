@@ -18,7 +18,10 @@ class LaunchDecisionOwner:
     resource availability before submitting a resource-free frozen decision.
     """
 
-    def __init__(self, *, capacity: int = 256) -> None:
+    def __init__(
+        self, *, capacity: int = 256, pack8_c1: tuple[str, str] | None = None
+    ) -> None:
+        self.pack8_c1 = pack8_c1
         if capacity <= 0:
             raise ValueError('launch decision capacity must be positive')
         self._capacity = int(capacity)
@@ -60,6 +63,15 @@ def launch_decision_session(owner: LaunchDecisionOwner | None) -> Iterator[None]
         yield
     finally:
         _owner.reset(token)
+
+
+def pack8_c1_variant(backend: str, rows: int, in_features: int) -> str | None:
+    """Resolve the bound single-row pack8 schedule, never a process default."""
+    owner = _owner.get()
+    if rows != 1 or in_features < 1024 or owner is None or owner.pack8_c1 is None:
+        return None
+    target, variant = owner.pack8_c1
+    return variant if target == backend else None
 
 
 def own_launch_decision(decision: _Decision) -> _Decision:

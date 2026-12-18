@@ -39,6 +39,7 @@ from hipengine.kernels.hip_gfx1100.runtime import (
     record_f32_row_indexed,
     record_i64_scalar_indexed,
 )
+from hipengine.runtime.gguf_launch_policy import launch_decision_session
 from hipengine.runtime.gguf_linear import gemv_decode_session
 from hipengine.runtime.qwen35_gguf_graph_lifetime import graph_lifetime_of
 
@@ -433,8 +434,11 @@ def capture_qwen35_gguf_decode_graph(
             # the local32 decode owner (GGUF_IQ_DENSE_DECODE_POLICY) is admitted
             # per dispatch, and a graph captured without it bakes in the strict
             # GEMV for every replay.
-            with gemv_decode_session(session.use_gemv_decode), \
-                    session._iq_dense_mmq_context():
+            with (
+                launch_decision_session(getattr(session, "launch_decision_owner", None)),
+                gemv_decode_session(session.use_gemv_decode),
+                session._iq_dense_mmq_context(),
+            ):
                 for offset in range(int(steps_per_replay)):
                     _enqueue_decode_step(
                         session,
