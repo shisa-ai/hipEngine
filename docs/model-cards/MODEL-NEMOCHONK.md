@@ -76,7 +76,7 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 95 passed
+  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 99 passed
   (spec, loader, tokenizer, reference, MXFP4/E4M3 quantization, FP8
   indexer/KV/MTP paths, GDP, sparse indexer, MXFP4 grouped and sorted experts,
   paged `KVLiveSpans` sparse MQA/indexer, shared prefix pages and copy-on-write,
@@ -246,7 +246,14 @@ libraries, 2026-12-18) against the pinned snapshot above:
   explicit-only. Radix prefix reuse works for speculative rows as well:
   AR-only entries are skipped when no hidden prefix exists, and a speculative
   entry replaces/extends the prefix with hidden rows and MTP KV for later MTP
-  requests.
+  requests. Capacity-8 resident MTP edge coverage now includes sampled and
+  processed-argmax modes (temperature/top-p/top-k/min-p and repetition,
+  presence and frequency penalties/suppression), stop token/EOS termination,
+  context-boundary prompts and over-limit refusal, forced draft rejection with
+  per-slot GDP rollback, and eight concurrent rows sharing a 512-token prefix
+  with divergent suffixes. The real-checkpoint edge smoke
+  (`scripts/nemochonk_mtp_edge_smoke.py`) passed eight concurrent mixed-mode
+  rows with token-for-token AR parity.
 - HTTP serving qualification on `gfx1151` with `hipengine serve
   --max-context-tokens 2048` (eager load, default startup chat and MTP smoke):
   `/health`, `/v1/models`, non-streaming and streaming
@@ -383,8 +390,9 @@ elementwise/normalization glue.
   1-8) measured adaptive MTP 1.20-1.99x AR on all-accepted prompts but
   0.81-1.03x AR on mixed-acceptance distinct prompts at widths 3-8 (five of six
   below AR; width 8 60.0 vs 74.5 tok/s at 84% acceptance). MTP is a
-  single-layer sequential drafter; sampled MTP has only short real-checkpoint
-  and tiny-fixture coverage.
+  single-layer sequential drafter; sampled and processed-argmax MTP is covered
+  by capacity-8 tiny-fixture tests and the short-generation real-checkpoint
+  edge smoke, while long-context sampled MTP remains unmeasured.
 - **Quality and comparison gates.** Gold-text NLL, long-retrieval and the
   committed 18-prompt task battery pass with no W8 regression against strict
   (16/18 both; code 5/6 both). Structured-output/tool-schema task coverage and

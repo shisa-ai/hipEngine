@@ -3350,3 +3350,327 @@ def test_generator_resident_mtp_variable_budgets_match_ar(tmp_path: Path):
         finally:
             adapter.close()
             gen.close()
+
+
+def test_generator_resident_mtp_sampled_processed_stops_and_context(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    gen = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    adapter = SubmitPollTextGenerator(
+        gen,
+        capacity=8,
+        config=EngineLoopConfig(
+            max_active_requests=8,
+            max_prefill_chunk_tokens=5,
+            prefill_decode_policy="protect_ttft",
+        ),
+    )
+
+    try:
+        prompts = [
+            tuple(range(5 + row * 10, 17 + row * 10)) for row in range(7)
+        ]
+        context_prompt = tuple(range(5, 129))  # 124 tokens, context 128
+
+        def base_request(prompt, **kwargs):
+            return GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=kwargs.pop("max_tokens", 10),
+                temperature=kwargs.pop("temperature", 0.0),
+                top_p=kwargs.pop("top_p", 1.0),
+                ignore_eos=kwargs.pop("ignore_eos", True),
+                **kwargs,
+            )
+
+        stop_base = adapter.generate_detailed(base_request(prompts[5]))[0]
+        stop_token = int(stop_base.generated_token_ids[2])
+        eos_base = adapter.generate_detailed(base_request(prompts[6]))[0]
+        eos_token = int(eos_base.generated_token_ids[2])
+        requests = [
+            base_request(prompts[0]),
+            base_request(
+                prompts[1], temperature=0.8, top_p=0.95, seed=123
+            ),
+            base_request(
+                prompts[2],
+                temperature=0.7,
+                top_p=0.9,
+                top_k=20,
+                min_p=0.05,
+                seed=7,
+            ),
+            base_request(
+                prompts[3],
+                repetition_penalty=1.15,
+                presence_penalty=0.2,
+                frequency_penalty=0.1,
+            ),
+            base_request(prompts[4], suppress_token_ids=(9,)),
+            base_request(prompts[5], stop_token_ids=(stop_token,)),
+            base_request(
+                prompts[6], eos_token_id=eos_token, ignore_eos=False
+            ),
+            base_request(context_prompt, max_tokens=4),
+        ]
+        expected = [
+            adapter.generate_detailed(request)[0] for request in requests
+        ]
+        submissions = [
+            adapter.submit_speculative_detailed(request) for request in requests
+        ]
+        ticks = 0
+        while not all(adapter.generation_complete(s) for s in submissions):
+            adapter.poll(max_ticks=1)
+            ticks += 1
+            if ticks > 800:
+                raise RuntimeError("resident MTP edge-case batch stalled")
+        actual = [adapter.take_result(s)[0] for s in submissions]
+        for index, (want, got) in enumerate(zip(expected, actual, strict=True)):
+            assert got.generated_token_ids == want.generated_token_ids
+            assert got.text == want.text
+            spec = got.telemetry.diagnostics["specdec2_mtp2"]
+            assert spec["cycles"] >= 1
+            if index in (1, 2):
+                assert got.telemetry.decode_state.sampler_mode != "greedy"
+            else:
+                assert got.telemetry.decode_state.sampler_mode == "greedy"
+        assert actual[5].finish_details.reason == "stop"
+        assert actual[6].finish_details.reason == "stop"
+        assert len(actual[7].generated_token_ids) == 4
+        with pytest.raises(ValueError):
+            gen.generate_detailed(
+                base_request(context_prompt, max_tokens=5)
+            )
+    finally:
+        adapter.close()
+        gen.close()
+
+
+def test_generator_resident_mtp_forced_rejections_rollback_capacity8(
+    tmp_path: Path, monkeypatch
+):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    gen = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    adapter = SubmitPollTextGenerator(
+        gen,
+        capacity=8,
+        config=EngineLoopConfig(
+            max_active_requests=8,
+            max_prefill_chunk_tokens=5,
+            prefill_decode_policy="protect_ttft",
+        ),
+    )
+    try:
+        prompts = [
+            tuple(range(5 + row * 10, 17 + row * 10)) for row in range(8)
+        ]
+        requests = [
+            GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=8,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            for prompt in prompts
+        ]
+        expected = [
+            adapter.generate_detailed(request)[0] for request in requests
+        ]
+        mtp_runner = gen._ensure_mtp_runner(state_slots=8)
+        original_forward_device = mtp_runner.forward_device
+        original_argmax = mtp_runner.argmax_logits
+        prime_slots: list[int] = []
+        forced_slots = {0, 3, 7}
+
+        def recording_forward_device(token_ids, *args, **kwargs):
+            result = original_forward_device(token_ids, *args, **kwargs)
+            if (
+                len(token_ids) == 1
+                and kwargs.get("compute_logits")
+                and kwargs.get("return_hidden")
+            ):
+                prime_slots.append(int(kwargs.get("slot", 0)))
+            return result
+
+        def patched_argmax(logits_ptr, rows):
+            tokens = original_argmax(logits_ptr, rows)
+            if rows == 1 and prime_slots:
+                slot = prime_slots.pop(0)
+                if slot in forced_slots:
+                    return [(int(tokens[0]) + 1) % params["vocab_size"]]
+            return tokens
+
+        monkeypatch.setattr(
+            mtp_runner, "forward_device", recording_forward_device
+        )
+        monkeypatch.setattr(mtp_runner, "argmax_logits", patched_argmax)
+        submissions = [
+            adapter.submit_speculative_detailed(request) for request in requests
+        ]
+        ticks = 0
+        while not all(adapter.generation_complete(s) for s in submissions):
+            adapter.poll(max_ticks=1)
+            ticks += 1
+            if ticks > 800:
+                raise RuntimeError("resident MTP forced-rejection batch stalled")
+        actual = [adapter.take_result(s)[0] for s in submissions]
+        accepted = 0
+        drafted = 0
+        for want, got in zip(expected, actual, strict=True):
+            assert got.generated_token_ids == want.generated_token_ids
+            assert got.text == want.text
+            spec = got.telemetry.diagnostics["specdec2_mtp2"]
+            assert spec["cycles"] >= 1
+            accepted += int(spec["accepted_draft_tokens"])
+            drafted += int(spec["generated_draft_tokens"])
+        assert drafted > accepted
+    finally:
+        adapter.close()
+        gen.close()
+
+
+def test_generator_resident_mtp_prefix_reuse_capacity8(
+    tmp_path: Path, monkeypatch
+):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    base_prompt = tuple((offset * 7 + offset * 3) % 200 + 1 for offset in range(512))
+    prompts = tuple(
+        base_prompt
+        + tuple((row * 13 + offset * 5) % 200 + 1 for offset in range(8))
+        for row in range(8)
+    )
+    original_mtp_forward = NemochonkMTPDeviceRunner.forward_device
+    mtp_forward_tokens: list[int] = []
+
+    def recording_mtp_forward(self, token_ids, *args, **kwargs):
+        mtp_forward_tokens.append(len(token_ids))
+        return original_mtp_forward(self, token_ids, *args, **kwargs)
+
+    monkeypatch.setattr(
+        NemochonkMTPDeviceRunner, "forward_device", recording_mtp_forward
+    )
+    gen = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=1024,
+    )
+    adapter = SubmitPollTextGenerator(
+        gen,
+        capacity=8,
+        config=EngineLoopConfig(
+            max_active_requests=8,
+            max_prefill_chunk_tokens=64,
+            prefill_decode_policy="protect_ttft",
+        ),
+    )
+    try:
+        requests = [
+            GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            for prompt in prompts
+        ]
+        warm = adapter.submit_speculative_detailed(requests[0])
+        ticks = 0
+        while not adapter.generation_complete(warm):
+            adapter.poll(max_ticks=1)
+            ticks += 1
+            if ticks > 800:
+                raise RuntimeError("resident MTP prefix warmup stalled")
+        adapter.take_result(warm)
+        expected = [
+            adapter.generate_detailed(request)[0] for request in requests
+        ]
+        resident = gen._resident_model_runner
+        assert resident is not None and resident._device_runner is not None
+        obs = resident._device_runner.prefix_cache_observability()
+        assert obs["entries"] == 1
+        assert obs["hidden_entries"] == 1
+        assert obs["mtp_entries"] == 1
+        mtp_forward_tokens.clear()
+        submissions = [
+            adapter.submit_speculative_detailed(request) for request in requests
+        ]
+        ticks = 0
+        while not all(adapter.generation_complete(s) for s in submissions):
+            adapter.poll(max_ticks=1)
+            ticks += 1
+            if ticks > 800:
+                raise RuntimeError("resident MTP prefix batch stalled")
+        actual = [adapter.take_result(s)[0] for s in submissions]
+        assert sum(mtp_forward_tokens) == 8 * (len(prompts[0]) - 511)
+        for want, got in zip(expected, actual, strict=True):
+            assert got.generated_token_ids == want.generated_token_ids
+            assert got.text == want.text
+            prefix = got.telemetry.diagnostics["prefix_cache"]
+            assert prefix["reused_tokens"] == 512
+            assert prefix["prefilled_tokens"] == len(prompts[0]) - 512
+        obs = resident._device_runner.prefix_cache_observability()
+        assert obs["entries"] == 1
+        assert obs["hidden_entries"] == 1
+        assert obs["mtp_entries"] == 1
+        assert obs["hits"] >= 9
+    finally:
+        adapter.close()
+        gen.close()

@@ -1934,7 +1934,7 @@ class NemochonkDeviceRunner:
                 )
                 if preserve:
                     existing.last_used = time.monotonic()
-                    continue
+                    return existing
                 self._release_prefix_entry(existing)
         while len(self._prefix_entries) >= self.max_prefix_entries:
             victim = min(self._prefix_entries, key=lambda item: item.last_used)
