@@ -1601,6 +1601,7 @@ class NemochonkDeviceRunner:
     GDP_PREFILL_MIN_TOKENS = 32
     GDP_PREFILL_MAX_HOUSEHOLDER = 6
     MQA_FLASH_MIN_TOKENS = 16
+    MQA_WMMA_MIN_TOKENS = 16
 
     def __init__(
         self,
@@ -2603,6 +2604,106 @@ class NemochonkDeviceRunner:
             )
         return indices_ptr
 
+    def _run_mqa_attention(
+        self,
+        block: int,
+        q_ptr: int,
+        out_ptr: int,
+        start_pos: int,
+        tokens: int,
+        *,
+        slot: int = 0,
+        normed_ptr: int,
+    ) -> None:
+        spec = self.spec
+        layer = self.kv_store.layer(block)
+        spans = self.kv_store.spans(int(slot))
+        block_shift = self.kv_store.block_shift
+        max_pages = self.kv_store.max_pages_per_slot
+        k_cache = layer.k_cache
+        v_cache = layer.v_cache
+        k_scales = layer.k_scales
+        v_scales = layer.v_scales
+        scale = float(spec.head_dim ** -0.5)
+        use_flash = tokens >= self.MQA_FLASH_MIN_TOKENS and spec.head_dim % 8 == 0
+        use_wmma = (
+            use_flash
+            and self.fp8_kv_cache
+            and not self._exact_arithmetic
+            and tokens >= self.MQA_WMMA_MIN_TOKENS
+            and spec.num_attention_heads == 16
+            and spec.head_dim == 256
+        )
+        dense_limit = min(spec.index_topk, 2048)
+        sparse_topk = spec.index_topk
+        if start_pos + tokens <= dense_limit:
+            if use_wmma:
+                self.glue.mqa_wmma_attention_fp8_paged(
+                    q_ptr, k_cache, v_cache, k_scales, v_scales, 0, out_ptr,
+                    tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                    0, scale, 0, spans, block_shift, max_pages,
+                )
+            elif use_flash:
+                if self.fp8_kv_cache:
+                    self.glue.mqa_flash_attention_fp8_paged(
+                        q_ptr, k_cache, v_cache, k_scales, v_scales, 0, out_ptr,
+                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                        0, scale, 0, spans, block_shift, max_pages,
+                    )
+                else:
+                    self.glue.mqa_flash_attention_paged(
+                        q_ptr, k_cache, v_cache, 0, out_ptr, tokens, start_pos,
+                        spec.num_attention_heads, spec.head_dim, 0, scale, 0,
+                        spans, block_shift, max_pages,
+                    )
+            elif self.fp8_kv_cache:
+                self.glue.mqa_dense_attention_fp8_paged(
+                    q_ptr, k_cache, v_cache, k_scales, v_scales, out_ptr, tokens,
+                    start_pos, spec.num_attention_heads, spec.head_dim, scale,
+                    spans, block_shift, max_pages,
+                )
+            else:
+                self.glue.mqa_dense_attention_paged(
+                    q_ptr, k_cache, v_cache, out_ptr, tokens, start_pos,
+                    spec.num_attention_heads, spec.head_dim, scale, spans,
+                    block_shift, max_pages,
+                )
+        else:
+            indices = self._select_indices(
+                block, normed_ptr, start_pos, tokens, slot=slot
+            )
+            if use_wmma:
+                self.glue.mqa_wmma_attention_fp8_paged(
+                    q_ptr, k_cache, v_cache, k_scales, v_scales, indices, out_ptr,
+                    tokens, 0, spec.num_attention_heads, spec.head_dim, sparse_topk,
+                    scale, 1, spans, block_shift, max_pages,
+                )
+            elif use_flash:
+                if self.fp8_kv_cache:
+                    self.glue.mqa_flash_attention_fp8_paged(
+                        q_ptr, k_cache, v_cache, k_scales, v_scales, indices, out_ptr,
+                        tokens, 0, spec.num_attention_heads, spec.head_dim,
+                        sparse_topk, scale, 1, spans, block_shift, max_pages,
+                    )
+                else:
+                    self.glue.mqa_flash_attention_paged(
+                        q_ptr, k_cache, v_cache, indices, out_ptr, tokens, 0,
+                        spec.num_attention_heads, spec.head_dim, sparse_topk, scale,
+                        1, spans, block_shift, max_pages,
+                    )
+            elif self.fp8_kv_cache:
+                self.glue.mqa_sparse_attention_fp8_paged(
+                    q_ptr, k_cache, v_cache, k_scales, v_scales, indices, out_ptr,
+                    tokens, spec.num_attention_heads, spec.head_dim, sparse_topk,
+                    scale, spans, block_shift, max_pages,
+                )
+            else:
+                self.glue.mqa_sparse_attention_paged(
+                    q_ptr, k_cache, v_cache, indices, out_ptr, tokens,
+                    spec.num_attention_heads, spec.head_dim, sparse_topk, scale,
+                    spans, block_shift, max_pages,
+                )
+
     # -- forward -----------------------------------------------------------
     def forward(
         self,
@@ -3059,71 +3160,10 @@ class NemochonkDeviceRunner:
                     )
                 if block.has_indexer:
                     self._prepare_indexer_k(b, self.ws["normed"], start_pos, tokens)
-                scale = float(spec.head_dim ** -0.5)
-                use_flash = (
-                    tokens >= self.MQA_FLASH_MIN_TOKENS
-                    and spec.head_dim % 8 == 0
+                self._run_mqa_attention(
+                    b, self.ws["q"], self.ws["attn_out"], start_pos, tokens,
+                    slot=0, normed_ptr=self.ws["normed"],
                 )
-                if start_pos + tokens <= min(spec.index_topk, 2048):
-                    if use_flash:
-                        if self.fp8_kv_cache:
-                            self.glue.mqa_flash_attention_fp8_paged(
-                                self.ws["q"], k_cache, v_cache, k_scales, v_scales,
-                                0, self.ws["attn_out"], tokens, start_pos,
-                                spec.num_attention_heads, spec.head_dim, 0, scale, 0,
-                                spans, block_shift, max_pages,
-                            )
-                        else:
-                            self.glue.mqa_flash_attention_paged(
-                                self.ws["q"], k_cache, v_cache, 0, self.ws["attn_out"],
-                                tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                                0, scale, 0, spans, block_shift, max_pages,
-                            )
-                    else:
-                        if self.fp8_kv_cache:
-                            self.glue.mqa_dense_attention_fp8_paged(
-                                self.ws["q"], k_cache, v_cache, k_scales, v_scales,
-                                self.ws["attn_out"], tokens, start_pos,
-                                spec.num_attention_heads, spec.head_dim, scale,
-                                spans, block_shift, max_pages,
-                            )
-                        else:
-                            self.glue.mqa_dense_attention_paged(
-                                self.ws["q"], k_cache, v_cache, self.ws["attn_out"],
-                                tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                                scale, spans, block_shift, max_pages,
-                            )
-                else:
-                    indices = self._select_indices(b, self.ws["normed"], start_pos, tokens)
-                    if use_flash:
-                        if self.fp8_kv_cache:
-                            self.glue.mqa_flash_attention_fp8_paged(
-                                self.ws["q"], k_cache, v_cache, k_scales, v_scales,
-                                indices, self.ws["attn_out"], tokens, 0,
-                                spec.num_attention_heads, spec.head_dim,
-                                spec.index_topk, scale, 1,
-                                spans, block_shift, max_pages,
-                            )
-                        else:
-                            self.glue.mqa_flash_attention_paged(
-                                self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
-                                tokens, 0, spec.num_attention_heads, spec.head_dim,
-                                spec.index_topk, scale, 1, spans, block_shift, max_pages,
-                            )
-                    else:
-                        if self.fp8_kv_cache:
-                            self.glue.mqa_sparse_attention_fp8_paged(
-                                self.ws["q"], k_cache, v_cache, k_scales, v_scales,
-                                indices, self.ws["attn_out"], tokens,
-                                spec.num_attention_heads, spec.head_dim,
-                                spec.index_topk, scale, spans, block_shift, max_pages,
-                            )
-                        else:
-                            self.glue.mqa_sparse_attention_paged(
-                                self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
-                                tokens, spec.num_attention_heads, spec.head_dim,
-                                spec.index_topk, scale, spans, block_shift, max_pages,
-                            )
                 self._gemm_bf16(
                     self.ws["attn_out"], w.ptr(f"b{b}.attn_o_proj"),
                     self.ws["update"], tokens, q_width, hidden,
@@ -3827,7 +3867,6 @@ class NemochonkDeviceRunner:
                     self.ws["qkv"], qkv_rows, self.ws["v"], kv_width,
                     total_tokens, kv_width, q_width + kv_width,
                 )
-                scale = float(spec.head_dim ** -0.5)
                 spans_cache = {}
                 for slot, _ids, start_pos, rows, row_offset in parsed:
                     layer = self.kv_store.layer(b)
@@ -3870,72 +3909,10 @@ class NemochonkDeviceRunner:
                         self._prepare_indexer_k(
                             b, normed_ptr, start_pos, rows, slot=slot
                         )
-                    use_flash = (
-                        rows >= self.MQA_FLASH_MIN_TOKENS
-                        and spec.head_dim % 8 == 0
+                    self._run_mqa_attention(
+                        b, q_ptr, out_ptr, start_pos, rows,
+                        slot=slot, normed_ptr=normed_ptr,
                     )
-                    if start_pos + rows <= min(spec.index_topk, 2048):
-                        if use_flash:
-                            if self.fp8_kv_cache:
-                                self.glue.mqa_flash_attention_fp8_paged(
-                                    q_ptr, k_cache, v_cache, k_scales, v_scales,
-                                    0, out_ptr, rows, start_pos,
-                                    spec.num_attention_heads, spec.head_dim, 0, scale, 0,
-                                    spans, block_shift, max_pages,
-                                )
-                            else:
-                                self.glue.mqa_flash_attention_paged(
-                                    q_ptr, k_cache, v_cache, 0, out_ptr,
-                                    rows, start_pos, spec.num_attention_heads, spec.head_dim,
-                                    0, scale, 0, spans, block_shift, max_pages,
-                                )
-                        else:
-                            if self.fp8_kv_cache:
-                                self.glue.mqa_dense_attention_fp8_paged(
-                                    q_ptr, k_cache, v_cache, k_scales, v_scales,
-                                    out_ptr, rows, start_pos,
-                                    spec.num_attention_heads, spec.head_dim, scale,
-                                    spans, block_shift, max_pages,
-                                )
-                            else:
-                                self.glue.mqa_dense_attention_paged(
-                                    q_ptr, k_cache, v_cache, out_ptr,
-                                    rows, start_pos, spec.num_attention_heads, spec.head_dim,
-                                    scale, spans, block_shift, max_pages,
-                                )
-                    else:
-                        indices = self._select_indices(
-                            b, normed_ptr, start_pos, rows, slot=slot
-                        )
-                        if use_flash:
-                            if self.fp8_kv_cache:
-                                self.glue.mqa_flash_attention_fp8_paged(
-                                    q_ptr, k_cache, v_cache, k_scales, v_scales,
-                                    indices, out_ptr, rows, 0,
-                                    spec.num_attention_heads, spec.head_dim,
-                                    spec.index_topk, scale, 1,
-                                    spans, block_shift, max_pages,
-                                )
-                            else:
-                                self.glue.mqa_flash_attention_paged(
-                                    q_ptr, k_cache, v_cache, indices, out_ptr,
-                                    rows, 0, spec.num_attention_heads, spec.head_dim,
-                                    spec.index_topk, scale, 1, spans, block_shift, max_pages,
-                                )
-                        else:
-                            if self.fp8_kv_cache:
-                                self.glue.mqa_sparse_attention_fp8_paged(
-                                    q_ptr, k_cache, v_cache, k_scales, v_scales,
-                                    indices, out_ptr, rows,
-                                    spec.num_attention_heads, spec.head_dim,
-                                    spec.index_topk, scale, spans, block_shift, max_pages,
-                                )
-                            else:
-                                self.glue.mqa_sparse_attention_paged(
-                                    q_ptr, k_cache, v_cache, indices, out_ptr,
-                                    rows, spec.num_attention_heads, spec.head_dim,
-                                    spec.index_topk, scale, spans, block_shift, max_pages,
-                                )
                 self._gemm_bf16(
                     self.ws["attn_out"], w.ptr(f"b{b}.attn_o_proj"),
                     self.ws["update"], total_tokens, q_width, hidden,
@@ -4250,6 +4227,7 @@ class NemochonkMTPDeviceRunner:
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
     GROUPED_MAX_TOKENS = 64
     MQA_FLASH_MIN_TOKENS = 16
+    MQA_WMMA_MIN_TOKENS = 16
 
     def __init__(
         self,
@@ -4769,6 +4747,106 @@ class NemochonkMTPDeviceRunner:
             )
         return indices_ptr
 
+    def _run_mqa_attention(
+        self,
+        q_ptr: int,
+        out_ptr: int,
+        start_pos: int,
+        tokens: int,
+        *,
+        slot: int = 0,
+        normed_ptr: int,
+    ) -> None:
+        spec = self.spec
+        mtp = spec.mtp
+        assert mtp is not None
+        layer = self.kv_store.layer(0)
+        spans = self.kv_store.spans(int(slot))
+        block_shift = self.kv_store.block_shift
+        max_pages = self.kv_store.max_pages_per_slot
+        k_cache = layer.k_cache
+        v_cache = layer.v_cache
+        k_scales = layer.k_scales
+        v_scales = layer.v_scales
+        scale = float(spec.head_dim ** -0.5)
+        use_flash = tokens >= self.MQA_FLASH_MIN_TOKENS and spec.head_dim % 8 == 0
+        use_wmma = (
+            use_flash
+            and self.fp8_kv_cache
+            and tokens >= self.MQA_WMMA_MIN_TOKENS
+            and spec.num_attention_heads == 16
+            and spec.head_dim == 256
+        )
+        dense_limit = min(mtp.dsa_topk, 2048)
+        sparse_topk = mtp.dsa_topk
+        if start_pos + tokens <= dense_limit:
+            if use_wmma:
+                self.glue.mqa_wmma_attention_fp8_paged(
+                    q_ptr, k_cache, v_cache, k_scales, v_scales, 0, out_ptr,
+                    tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                    0, scale, 0, spans, block_shift, max_pages,
+                )
+            elif use_flash:
+                if self.fp8_kv_cache:
+                    self.glue.mqa_flash_attention_fp8_paged(
+                        q_ptr, k_cache, v_cache, k_scales, v_scales, 0, out_ptr,
+                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
+                        0, scale, 0, spans, block_shift, max_pages,
+                    )
+                else:
+                    self.glue.mqa_flash_attention_paged(
+                        q_ptr, k_cache, v_cache, 0, out_ptr, tokens, start_pos,
+                        spec.num_attention_heads, spec.head_dim, 0, scale, 0,
+                        spans, block_shift, max_pages,
+                    )
+            elif self.fp8_kv_cache:
+                self.glue.mqa_dense_attention_fp8_paged(
+                    q_ptr, k_cache, v_cache, k_scales, v_scales, out_ptr, tokens,
+                    start_pos, spec.num_attention_heads, spec.head_dim, scale,
+                    spans, block_shift, max_pages,
+                )
+            else:
+                self.glue.mqa_dense_attention_paged(
+                    q_ptr, k_cache, v_cache, out_ptr, tokens, start_pos,
+                    spec.num_attention_heads, spec.head_dim, scale, spans,
+                    block_shift, max_pages,
+                )
+        else:
+            indices = self._select_indices(
+                normed_ptr, start_pos, tokens, slot=slot
+            )
+            if use_wmma:
+                self.glue.mqa_wmma_attention_fp8_paged(
+                    q_ptr, k_cache, v_cache, k_scales, v_scales, indices, out_ptr,
+                    tokens, 0, spec.num_attention_heads, spec.head_dim, sparse_topk,
+                    scale, 1, spans, block_shift, max_pages,
+                )
+            elif use_flash:
+                if self.fp8_kv_cache:
+                    self.glue.mqa_flash_attention_fp8_paged(
+                        q_ptr, k_cache, v_cache, k_scales, v_scales, indices, out_ptr,
+                        tokens, 0, spec.num_attention_heads, spec.head_dim,
+                        sparse_topk, scale, 1, spans, block_shift, max_pages,
+                    )
+                else:
+                    self.glue.mqa_flash_attention_paged(
+                        q_ptr, k_cache, v_cache, indices, out_ptr, tokens, 0,
+                        spec.num_attention_heads, spec.head_dim, sparse_topk, scale,
+                        1, spans, block_shift, max_pages,
+                    )
+            elif self.fp8_kv_cache:
+                self.glue.mqa_sparse_attention_fp8_paged(
+                    q_ptr, k_cache, v_cache, k_scales, v_scales, indices, out_ptr,
+                    tokens, spec.num_attention_heads, spec.head_dim, sparse_topk,
+                    scale, spans, block_shift, max_pages,
+                )
+            else:
+                self.glue.mqa_sparse_attention_paged(
+                    q_ptr, k_cache, v_cache, indices, out_ptr, tokens,
+                    spec.num_attention_heads, spec.head_dim, sparse_topk, scale,
+                    spans, block_shift, max_pages,
+                )
+
     def forward(
         self,
         token_ids: Sequence[int],
@@ -5071,7 +5149,6 @@ class NemochonkMTPDeviceRunner:
             layer = self.kv_store.layer(0)
             block_shift = self.kv_store.block_shift
             max_pages = self.kv_store.max_pages_per_slot
-            scale = float(spec.head_dim ** -0.5)
             for slot, _ids, start_pos, rows, row_offset, _thp in parsed:
                 spans = self.kv_store.spans(slot)
                 k_ptr = self.ws["k"] + row_offset * kv_width * 2
@@ -5112,161 +5189,10 @@ class NemochonkMTPDeviceRunner:
                 self._prepare_indexer_k(
                     normed_ptr, start_pos, rows, slot=slot
                 )
-                use_flash = (
-                    rows >= self.MQA_FLASH_MIN_TOKENS
-                    and spec.head_dim % 8 == 0
+                self._run_mqa_attention(
+                    q_ptr, out_ptr, start_pos, rows,
+                    slot=slot, normed_ptr=normed_ptr,
                 )
-                if start_pos + rows <= min(mtp.dsa_topk, 2048):
-                    if use_flash:
-                        if self.fp8_kv_cache:
-                            self.glue.mqa_flash_attention_fp8_paged(
-                                q_ptr,
-                                layer.k_cache,
-                                layer.v_cache,
-                                layer.k_scales,
-                                layer.v_scales,
-                                0,
-                                out_ptr,
-                                rows,
-                                start_pos,
-                                spec.num_attention_heads,
-                                spec.head_dim,
-                                0,
-                                scale,
-                                0,
-                                spans,
-                                block_shift,
-                                max_pages,
-                            )
-                        else:
-                            self.glue.mqa_flash_attention_paged(
-                                q_ptr,
-                                layer.k_cache,
-                                layer.v_cache,
-                                0,
-                                out_ptr,
-                                rows,
-                                start_pos,
-                                spec.num_attention_heads,
-                                spec.head_dim,
-                                0,
-                                scale,
-                                0,
-                                spans,
-                                block_shift,
-                                max_pages,
-                            )
-                    else:
-                        if self.fp8_kv_cache:
-                            self.glue.mqa_dense_attention_fp8_paged(
-                                q_ptr,
-                                layer.k_cache,
-                                layer.v_cache,
-                                layer.k_scales,
-                                layer.v_scales,
-                                out_ptr,
-                                rows,
-                                start_pos,
-                                spec.num_attention_heads,
-                                spec.head_dim,
-                                scale,
-                                spans,
-                                block_shift,
-                                max_pages,
-                            )
-                        else:
-                            self.glue.mqa_dense_attention_paged(
-                                q_ptr,
-                                layer.k_cache,
-                                layer.v_cache,
-                                out_ptr,
-                                rows,
-                                start_pos,
-                                spec.num_attention_heads,
-                                spec.head_dim,
-                                scale,
-                                spans,
-                                block_shift,
-                                max_pages,
-                            )
-                else:
-                    indices = self._select_indices(
-                        normed_ptr, start_pos, rows, slot=slot
-                    )
-                    if use_flash:
-                        if self.fp8_kv_cache:
-                            self.glue.mqa_flash_attention_fp8_paged(
-                                q_ptr,
-                                layer.k_cache,
-                                layer.v_cache,
-                                layer.k_scales,
-                                layer.v_scales,
-                                indices,
-                                out_ptr,
-                                rows,
-                                0,
-                                spec.num_attention_heads,
-                                spec.head_dim,
-                                mtp.dsa_topk,
-                                scale,
-                                1,
-                                spans,
-                                block_shift,
-                                max_pages,
-                            )
-                        else:
-                            self.glue.mqa_flash_attention_paged(
-                                q_ptr,
-                                layer.k_cache,
-                                layer.v_cache,
-                                indices,
-                                out_ptr,
-                                rows,
-                                0,
-                                spec.num_attention_heads,
-                                spec.head_dim,
-                                mtp.dsa_topk,
-                                scale,
-                                1,
-                                spans,
-                                block_shift,
-                                max_pages,
-                            )
-                    else:
-                        if self.fp8_kv_cache:
-                            self.glue.mqa_sparse_attention_fp8_paged(
-                                q_ptr,
-                                layer.k_cache,
-                                layer.v_cache,
-                                layer.k_scales,
-                                layer.v_scales,
-                                indices,
-                                out_ptr,
-                                rows,
-                                spec.num_attention_heads,
-                                spec.head_dim,
-                                mtp.dsa_topk,
-                                scale,
-                                spans,
-                                block_shift,
-                                max_pages,
-                            )
-                        else:
-                            self.glue.mqa_sparse_attention_paged(
-                                q_ptr,
-                                layer.k_cache,
-                                layer.v_cache,
-                                indices,
-                                out_ptr,
-                                rows,
-                                spec.num_attention_heads,
-                                spec.head_dim,
-                                mtp.dsa_topk,
-                                scale,
-                                spans,
-                                block_shift,
-                                max_pages,
-                            )
             self._gemm_bf16(
                 self.ws["attn_out"],
                 w.ptr("mtp.o_proj"),
@@ -5696,67 +5622,10 @@ class NemochonkMTPDeviceRunner:
                 spans, start_pos, tokens, kv_width, block_shift, max_pages,
             )
         self._prepare_indexer_k(self.ws["normed"], start_pos, tokens, slot=slot)
-        scale = float(spec.head_dim ** -0.5)
-        use_flash = tokens >= self.MQA_FLASH_MIN_TOKENS and spec.head_dim % 8 == 0
-        if start_pos + tokens <= min(mtp.dsa_topk, 2048):
-            if use_flash:
-                if self.fp8_kv_cache:
-                    self.glue.mqa_flash_attention_fp8_paged(
-                        self.ws["q"], layer.k_cache, layer.v_cache,
-                        layer.k_scales, layer.v_scales, 0, self.ws["attn_out"],
-                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                        0, scale, 0, spans, block_shift, max_pages,
-                    )
-                else:
-                    self.glue.mqa_flash_attention_paged(
-                        self.ws["q"], layer.k_cache, layer.v_cache, 0, self.ws["attn_out"],
-                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                        0, scale, 0, spans, block_shift, max_pages,
-                    )
-            else:
-                if self.fp8_kv_cache:
-                    self.glue.mqa_dense_attention_fp8_paged(
-                        self.ws["q"], layer.k_cache, layer.v_cache,
-                        layer.k_scales, layer.v_scales, self.ws["attn_out"],
-                        tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                        scale, spans, block_shift, max_pages,
-                    )
-                else:
-                    self.glue.mqa_dense_attention_paged(
-                        self.ws["q"], layer.k_cache, layer.v_cache, self.ws["attn_out"],
-                        tokens, start_pos, spec.num_attention_heads, spec.head_dim, scale,
-                        spans, block_shift, max_pages,
-                    )
-        else:
-            indices = self._select_indices(self.ws["normed"], start_pos, tokens, slot=slot)
-            if use_flash:
-                if self.fp8_kv_cache:
-                    self.glue.mqa_flash_attention_fp8_paged(
-                        self.ws["q"], layer.k_cache, layer.v_cache,
-                        layer.k_scales, layer.v_scales, indices, self.ws["attn_out"],
-                        tokens, 0, spec.num_attention_heads, spec.head_dim,
-                        mtp.dsa_topk, scale, 1, spans, block_shift, max_pages,
-                    )
-                else:
-                    self.glue.mqa_flash_attention_paged(
-                        self.ws["q"], layer.k_cache, layer.v_cache, indices,
-                        self.ws["attn_out"], tokens, 0, spec.num_attention_heads,
-                        spec.head_dim, mtp.dsa_topk, scale, 1, spans, block_shift, max_pages,
-                    )
-            else:
-                if self.fp8_kv_cache:
-                    self.glue.mqa_sparse_attention_fp8_paged(
-                        self.ws["q"], layer.k_cache, layer.v_cache,
-                        layer.k_scales, layer.v_scales, indices,
-                        self.ws["attn_out"], tokens, spec.num_attention_heads,
-                        spec.head_dim, mtp.dsa_topk, scale, spans, block_shift, max_pages,
-                    )
-                else:
-                    self.glue.mqa_sparse_attention_paged(
-                        self.ws["q"], layer.k_cache, layer.v_cache, indices,
-                        self.ws["attn_out"], tokens, spec.num_attention_heads,
-                        spec.head_dim, mtp.dsa_topk, scale, spans, block_shift, max_pages,
-                    )
+        self._run_mqa_attention(
+            self.ws["q"], self.ws["attn_out"], start_pos, tokens,
+            slot=slot, normed_ptr=self.ws["normed"],
+        )
         self._gemm_bf16(
             self.ws["attn_out"], w.ptr("mtp.o_proj"), self.ws["attn_update"], tokens,
             q_width, spec.hidden_size,

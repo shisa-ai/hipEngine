@@ -548,6 +548,19 @@ class NemochonkGlue:
              block_shift, max_blocks),
         )
 
+    def mqa_wmma_attention_fp8_paged(self, q, k_cache, v_cache, k_scales, v_scales,
+                                     indices, out, tokens, start_pos, num_heads,
+                                     head_dim, topk, scale, sparse, spans,
+                                     block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_wmma_attention_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _I, _V, _V, _I, _I),
+            (q, k_cache, v_cache, k_scales, v_scales, indices, out, tokens,
+             start_pos, num_heads, head_dim, topk, scale, sparse, block_table,
+             live_counts, block_shift, max_blocks),
+        )
+
     def mqa_dense_attention_paged(self, q, k_cache, v_cache, out, tokens, start_pos,
                                   num_heads, head_dim, scale, spans, block_shift,
                                   max_blocks):

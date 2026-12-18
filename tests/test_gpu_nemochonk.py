@@ -289,6 +289,126 @@ def test_device_flash_dense_mqa_matches_reference(tmp_path: Path):
         weights.free()
 
 
+def test_mqa_wmma_attention_fp8_matches_flash_dense_and_sparse():
+    from hipengine.core.device import Device
+    from hipengine.core.dtype import DType
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.core.tensor import Tensor
+    from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue
+    from hipengine.kvcache.spans import KVLiveSpans
+    from hipengine.loading.nemochonk import float32_to_bf16_bits, round_bf16
+    from hipengine.quant.mxfp import quantize_e4m3_blocks
+    from hipengine.runtime.nemochonk_device import DeviceAllocator
+
+    runtime = get_hip_runtime()
+    allocator = DeviceAllocator(runtime)
+    glue = NemochonkGlue("gfx1151", runtime=runtime)
+
+    def upload(array: np.ndarray) -> int:
+        array = np.ascontiguousarray(array)
+        ptr = allocator.alloc(array.nbytes)
+        runtime.memcpy(
+            ptr, array.ctypes.data, array.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+        )
+        return ptr
+
+    def download_bf16(ptr: int, shape: tuple[int, ...]) -> np.ndarray:
+        bits = np.zeros(shape, dtype=np.uint16)
+        runtime.memcpy(
+            bits.ctypes.data, ptr, bits.nbytes, HipMemcpyKind.DEVICE_TO_HOST
+        )
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+
+    try:
+        rng = np.random.default_rng(17)
+        heads, dim, page = 16, 256, 16
+        max_pages = 8
+        live = 58
+        tokens, start_pos = 37, 21
+        physical_tokens = max_pages * page
+        q = round_bf16(
+            (rng.standard_normal((tokens, heads, dim)) * 0.5).astype(np.float32)
+        )
+        k_raw = round_bf16(
+            (rng.standard_normal((physical_tokens, dim)) * 0.7).astype(np.float32)
+        )
+        v_raw = round_bf16(
+            (rng.standard_normal((physical_tokens, dim)) * 0.9).astype(np.float32)
+        )
+        k_codes, k_scales = quantize_e4m3_blocks(k_raw, 128)
+        v_codes, v_scales = quantize_e4m3_blocks(v_raw, 128)
+        block_table = rng.permutation(max_pages).astype(np.int32)
+        block_table_dev = upload(block_table)
+        live_dev = upload(np.array([live], dtype=np.int64))
+        device = Device("hip", 0)
+        spans = KVLiveSpans.paged_uniform(
+            block_table=Tensor.from_handle(
+                block_table_dev, (max_pages,), DType.INT32, device
+            ),
+            live_counts=Tensor.from_handle(
+                live_dev, (1,), DType.INT64, device
+            ),
+            max_live_count=live,
+            storage_dtype=DType.INT8,
+        )
+        q_dev = upload(float32_to_bf16_bits(q))
+        k_cache = upload(k_codes)
+        v_cache = upload(v_codes)
+        k_scale_dev = upload(k_scales.astype(np.float32))
+        v_scale_dev = upload(v_scales.astype(np.float32))
+        scale = float(dim ** -0.5)
+        block_shift = page.bit_length() - 1
+
+        def compare_attention(
+            q_ptr: int,
+            indices_ptr: int,
+            out_tokens: int,
+            out_start: int,
+            topk: int,
+            sparse: int,
+        ) -> np.ndarray:
+            flash_ptr = allocator.alloc(out_tokens * heads * dim * 2, zero=True)
+            wmma_ptr = allocator.alloc(out_tokens * heads * dim * 2, zero=True)
+            glue.mqa_flash_attention_fp8_paged(
+                q_ptr, k_cache, v_cache, k_scale_dev, v_scale_dev,
+                indices_ptr, flash_ptr, out_tokens, out_start, heads, dim,
+                topk, scale, sparse, spans, block_shift, max_pages,
+            )
+            glue.mqa_wmma_attention_fp8_paged(
+                q_ptr, k_cache, v_cache, k_scale_dev, v_scale_dev,
+                indices_ptr, wmma_ptr, out_tokens, out_start, heads, dim,
+                topk, scale, sparse, spans, block_shift, max_pages,
+            )
+            runtime.stream_synchronize(0)
+            flash = download_bf16(flash_ptr, (out_tokens, heads, dim))
+            wmma = download_bf16(wmma_ptr, (out_tokens, heads, dim))
+            diff = np.abs(flash - wmma)
+            assert float(diff.max()) <= 0.02
+            assert float(diff.mean()) <= 2e-4
+            return wmma
+
+        # Dense causal path with a non-zero prefix position and shuffled pages.
+        compare_attention(q_dev, 0, tokens, start_pos, 0, 0)
+
+        # Sparse path with a non-multiple-of-16 topk, -1 padding, and an
+        # all-invalid row that must produce zeros rather than NaN.
+        sparse_tokens, topk = 19, 37
+        indices = np.full((sparse_tokens, topk), -1, dtype=np.int32)
+        for row in range(1, sparse_tokens):
+            count = min(live, 5 + row)
+            indices[row, :count] = rng.choice(
+                live, size=count, replace=False
+            ).astype(np.int32)
+        indices_dev = upload(indices)
+        wmma_sparse = compare_attention(
+            q_dev, indices_dev, sparse_tokens, 0, topk, 1
+        )
+        assert np.all(wmma_sparse[0] == 0.0)
+        assert np.isfinite(wmma_sparse).all()
+    finally:
+        allocator.free_all()
+
+
 def test_device_indexer_topk_stable_ties_and_prefix(tmp_path: Path):
     from hipengine.core.hip import HipMemcpyKind
     from hipengine.loading.nemochonk import load_nemochonk_spec

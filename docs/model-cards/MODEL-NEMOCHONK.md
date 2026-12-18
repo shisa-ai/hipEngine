@@ -57,7 +57,7 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering with tools/tool results and image marker expansion |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
 | `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, paged `KVLiveSpans` KV store and shared prefix entries, batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped and sorted MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
-| `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, paged and flat sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped/sorted experts, router top-k |
+| `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, paged and flat sparse MQA/indexer (BF16 and FP8), WMMA sparse/dense MQA prefill attention, FP8 E4M3/UE8M0 quantization, MXFP4 grouped/sorted experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
 | `hipengine/kernels/hip_gfx1100/quant/w8a16_linear.hip` + `.py` | W8A16 dense-trunk lowp GEMV and bitwise-matching four/eight/sixteen-row row-tile linear |
 | `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR/MTP resident runner, shared radix prefix cache, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver, grammar masks and tokenizer-aware JSON close forcing |
@@ -69,7 +69,11 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 The device runner keeps all trunk weights, expert banks, paged KV storage, GDP
 state and MTP weights resident. Sparse MQA uses dense attention while the
 visible context is within `min(index_topk, 2048)` and the indexer-selected
-sparse path afterward. MTP verification batches the root token and up to three
+sparse path afterward. On the production FP8 KV path, multi-token dense and
+sparse MQA prefill at the 16-head x 256-dim geometry use the WMMA attention
+kernel; the strict flash and scalar kernels remain the fallback for other
+geometries, BF16 KV caches and exact-arithmetic verification. MTP verification
+batches the root token and up to three
 drafts per active row in one target forward using the row-exact GEMV reduction
 order, with GDP snapshots for rollback. Target and MTP KV caches share the
 paged pool; retained prefix pages are reference-counted and copy-on-write when
@@ -93,6 +97,20 @@ libraries, 2026-12-18) against the pinned snapshot above:
   batched-versus-serial resident AR/MTP generation and radix prefix reuse).
   `tests/test_gpu_w8a16_rowtile4.py` covers bitwise rowtile8/16 versus one-row
   lowp and wide-tile row bounds.
+- Sparse/dense MQA prefill WMMA (`gfx1151`, pinned snapshot): direct parity
+  against strict flash for dense and sparse paths with shuffled paged KV, a
+  non-zero prefix position, a non-multiple-of-16 top-k, `-1` padding and an
+  all-masked row (`tests/test_gpu_nemochonk.py`, `max_abs <= 0.02`,
+  `mean_abs <= 2e-4`). Real-checkpoint stage profile at a 4096-token prompt:
+  attention 720.54 -> 134.99 ms and total wall 5210.56 -> 4612.78 ms.
+  `scripts/nemochonk_bench.py --prefill-lengths 512,1024,4096 --repeats 3`
+  medians: 512 650.3 -> 635.4 ms (787.3 -> 805.8 tok/s), 1024 1174.4 ->
+  1127.3 ms (872.0 -> 908.4 tok/s), 4096 5316.0 -> 4698.8 ms (770.5 ->
+  871.7 tok/s, -11.6%). Quality/retrieval gate rerun over the full gold and
+  long-retrieval corpora (strict BF16 reference vs W8/FP8 default): PASS,
+  combined ΔNLL -0.00176 over 3,267 tokens (limits +0.005 mean / +0.02
+  category), retrieval 16/16 on both arms, top-1 agreement 0.9783
+  (diagnostic).
 - W8A16 four-row operator gate (`tests/test_gpu_w8a16_rowtile4.py`): rows
   1-4 match the one-row lowp kernel bitwise on ragged and aligned shapes and
   stay within the BF16-operand relative-L2 bound (`<= 8e-3`) against the
