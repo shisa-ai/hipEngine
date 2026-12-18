@@ -166,6 +166,26 @@ def _server_plain_ar_capacity(
     return default
 
 
+def _apply_single_request_prefill_chunk_default(
+    config: Any,
+    generator: Any,
+    *,
+    resident_capacity: int | None,
+    environ: Mapping[str, str] | None = None,
+):
+    """Use a generator's single-request chunk size when no peer is resident."""
+
+    if resident_capacity != 1:
+        return config
+    value = getattr(generator, "single_request_max_prefill_chunk_tokens", None)
+    if value is None or int(value) <= 0:
+        return config
+    env = os.environ if environ is None else environ
+    if str(env.get("HIPENGINE_MAX_PREFILL_CHUNK_TOKENS", "")).strip():
+        return config
+    return replace(config, max_prefill_chunk_tokens=int(value))
+
+
 def _engine_loop_config_with_generator_defaults(
     config: Any,
     generator: Any,
@@ -1816,6 +1836,11 @@ class LLM:
                 loop_config,
                 max_active_requests=resident_capacity,
             )
+        loop_config = _apply_single_request_prefill_chunk_default(
+            loop_config,
+            generator,
+            resident_capacity=resident_capacity,
+        )
         resident_driver = SubmitPollTextGenerator(
             generator,
             config=loop_config,

@@ -526,7 +526,9 @@ def test_gfx1151_backend_admits_dense_q6_qmicro_planar_exact_routes() -> None:
         (),
     ) == ("attn_qkv",)
     assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_MIN_ROWS") == 96
-    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES") == frozenset({(5_120, 10_240)})
+    assert _capability("GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES") == frozenset(
+        {(5_120, 10_240), (2_048, 8_192)}
+    )
     assert _capability("GGUF_Q6_PLANAR_PREFILL_SHARED4_MIN_ROWS") == 256
     assert (
         _capability("GGUF_Q6_PLANAR_PREFILL_SHARED4_SHAPES")
@@ -903,6 +905,10 @@ def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
     fn(1, 2, 3, 95, 5_120, 10_240, stream=9)
     fn(1, 2, 3, 49, 5_120, 10_240, stream=12)
     fn(1, 2, 3, 1_024, 5_120, 5_120, stream=10)
+    fn(1, 2, 3, 512, 2_048, 8_192, stream=21)
+    fn(1, 2, 3, 1_024, 2_048, 8_192, stream=22)
+    fn(1, 2, 3, 96, 2_048, 8_192, stream=23)
+    fn(1, 2, 3, 95, 2_048, 8_192, stream=24)
 
     assert calls == [
         ("shared8r3", (1, 2, 3, 512, 5_120, 10_240), {"stream": 7}),
@@ -914,6 +920,10 @@ def test_gfx1151_q6_standard_prefill_shared4_is_qkv_shape_only(
         ("shared6r1", (1, 2, 3, 95, 5_120, 10_240), {"stream": 9}),
         ("shared6r1", (1, 2, 3, 49, 5_120, 10_240), {"stream": 12}),
         ("retained", (1, 2, 3, 1_024, 5_120, 5_120), {"stream": 10}),
+        ("shared8r3", (1, 2, 3, 512, 2_048, 8_192), {"stream": 21}),
+        ("shared8r3", (1, 2, 3, 1_024, 2_048, 8_192), {"stream": 22}),
+        ("shared4", (1, 2, 3, 96, 2_048, 8_192), {"stream": 23}),
+        ("retained", (1, 2, 3, 95, 2_048, 8_192), {"stream": 24}),
     ]
 
 
@@ -3686,6 +3696,7 @@ def test_qwen35_gguf_gfx1151_generation_factory_sets_backend(monkeypatch) -> Non
         "max_prefill_chunk_tokens": 256,
         "fair_prefill_burst_chunks": 2,
     }
+    assert generator.single_request_max_prefill_chunk_tokens == 1024
     assert generator.server_plain_ar_max_active_requests == 8
 
     for quant in ("gguf_q4_k_s", "gguf_q8_0"):
@@ -3730,8 +3741,12 @@ def test_raw_q5_prefill_row_reuse_and_owner_rollback(monkeypatch) -> None:
     assert selected(223)
     with linear.pack8_moe_prefill_session(True):
         assert selected(256, wmma=True)
+        assert selected(512, wmma=True)
+        assert selected(1024, wmma=True)
         assert selected(256)
-        for rows in (33, 255, 257):
+        for rows in (128, 129, 255, 257, 1025):
+            assert selected(rows, wmma=True)
+        for rows in (33, 127):
             assert not selected(rows, wmma=True)
         assert not selected(256, k=2048, wmma=True)
         assert not selected(256, n=1024, wmma=True)

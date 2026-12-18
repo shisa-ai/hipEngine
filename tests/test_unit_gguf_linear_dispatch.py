@@ -1961,7 +1961,7 @@ def test_gfx1151_pack8_exact_chunk_reuse(monkeypatch, rows, k, n) -> None:
         with gguf_linear_module.pack8_moe_prefill_session(enabled):
             launch_gguf_linear(weight, 100, 200, rows, k, n, backend="hip_gfx1151",
                                runtime="stub", use_wmma_prefill=True, use_gemv_decode=False)
-        expected = wmma if enabled and rows == 256 and k != 1024 else calls[0]
+        expected = wmma if enabled and rows >= 128 and k != 1024 else calls[0]
         assert calls[-1] is expected
 
 

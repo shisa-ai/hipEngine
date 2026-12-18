@@ -42,6 +42,14 @@ GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS = 48
 GGUF_Q4_PACK8_MOE_WMMA_SHAPES = frozenset({
     (256, 2048, 4096), (256, 4096, 2048), (256, 2048, 8192),
 })
+# The resident pack8 WMMA body handles arbitrary row counts; use it for
+# partial and larger prefill chunks instead of dropping to the scalar tile8x8
+# fallback. The minimum matches the exact prefill row floor.
+GGUF_Q4_PACK8_MOE_WMMA_MIN_ROWS_BY_SHAPE = {
+    (2048, 4096): 128,
+    (4096, 2048): 128,
+    (2048, 8192): 128,
+}
 GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES = frozenset(
     {
         (512, 1_024, 512),
@@ -1138,7 +1146,7 @@ GGUF_Q6_PLANAR_PREFILL_SHARED3R1_SHAPES = frozenset(
     {(5_120, 1_024), (17_408, 5_120)}
 )
 GGUF_Q6_STANDARD_PREFILL_SHARED4_MIN_ROWS = 96
-GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES = frozenset({(5_120, 10_240)})
+GGUF_Q6_STANDARD_PREFILL_SHARED4_SHAPES = frozenset({(5_120, 10_240), (2_048, 8_192)})
 GGUF_Q6_STANDARD_PREFILL_SHARED8R3_MIN_ROWS = 256
 GGUF_Q6_STANDARD_PREFILL_SHARED8R3_MAX_ROWS = 384
 GGUF_Q6_STANDARD_PREFILL_SHARED8R3_HIGH_MIN_ROWS = 385
@@ -1320,6 +1328,10 @@ GGUF_SPECDEC2_NATIVE_TARGET_MAX_CONTEXT = 65544
 # prior engine-loop defaults until independently gated.
 GGUF_Q4_K_M_PREFILL_DECODE_POLICY = "fair"
 GGUF_Q4_K_M_MAX_PREFILL_CHUNK_TOKENS = 256
+# A single resident request has no peer decode to protect, and larger chunks
+# amortize expert grouping and matrix-core launches. Keep the concurrent fair
+# path on 256 tokens; LLM applies this only when resident capacity is one.
+GGUF_Q4_K_M_SINGLE_REQUEST_MAX_PREFILL_CHUNK_TOKENS = 1024
 # Bound fair scheduling to two consecutive 256-token chunks so one p512 row
 # becomes decode-ready per interruption instead of paying two partial-width
 # decode ticks. The package selector keeps other quants/backends at one chunk.
@@ -1380,8 +1392,15 @@ GGUF_RAW_K_PREFILL_ROWBATCH_SUPPORTED = False
 # Single-request MoE prefill uses BF16 matrix cores on full chunks.
 # Strict and partial chunks retain their existing exact paths.
 GGUF_RAW_K_MOE_WMMA_VARIANTS = {
-    ("linear", "gguf_q5_k", "prefill_bf16_bf16_out", 256, 4096, 2048): "wmma128_bf16_bf16_out",
+    ("linear", "gguf_q5_k", "prefill_bf16_bf16_out", rows, 4096, 2048): "wmma128_bf16_bf16_out"
+    for rows in (256, 512, 1024)
 }
+# Arbitrary prefill chunk tails keep the same matrix-core body above the
+# measured row floor; exact keys remain for existing diagnostic pins.
+GGUF_RAW_K_MOE_WMMA_SHAPE_VARIANTS = {
+    ("linear", "gguf_q5_k", "prefill_bf16_bf16_out", 4096, 2048): "wmma128_bf16_bf16_out",
+}
+GGUF_RAW_K_MOE_WMMA_MIN_ROWS = 128
 GGUF_RAW_K_EXACT_PREFILL_VARIANTS = {
     ("linear", "gguf_q5_k", "prefill_bf16_bf16_out", 4096, 2048): "rowbatch8_bf16_bf16_out",
 }
@@ -1532,6 +1551,7 @@ __all__ = [
     "GGUF_Q4_DUAL_SILU_PREFILL_ROW48_MAX_ROWS",
     "GGUF_Q4_K_M_FAIR_PREFILL_BURST_CHUNKS",
     "GGUF_Q4_K_M_MAX_PREFILL_CHUNK_TOKENS",
+    "GGUF_Q4_K_M_SINGLE_REQUEST_MAX_PREFILL_CHUNK_TOKENS",
     "GGUF_Q4_K_M_PREFILL_DECODE_POLICY",
     "GGUF_Q4_K_M_SERVER_PLAIN_AR_MAX_ACTIVE_REQUESTS",
     "GGUF_Q4_PACK8_DUAL_WMMA_SILU_PREFILL",
@@ -1541,6 +1561,7 @@ __all__ = [
     "GGUF_Q4_PACK8_WMMA_BULK_PREFILL",
     "GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES",
     "GGUF_Q4_PACK8_MOE_WMMA_SHAPES",
+    "GGUF_Q4_PACK8_MOE_WMMA_MIN_ROWS_BY_SHAPE",
     "GGUF_Q4_T16_DENSE_LOWM_MAX_ROWS",
     "GGUF_Q4_T16_DENSE_LOWM_SHAPES",
     "GGUF_Q4_T16_DENSE_LOWVGPR128_MAX_ROWS",
@@ -1658,6 +1679,8 @@ __all__ = [
     "GGUF_Q8_T16_SINGLE_ROWTILE_VARIANTS_BY_SHAPE",
     "GGUF_RAW_K_EXACT_PREFILL_VARIANTS",
     "GGUF_RAW_K_MOE_WMMA_VARIANTS",
+    "GGUF_RAW_K_MOE_WMMA_SHAPE_VARIANTS",
+    "GGUF_RAW_K_MOE_WMMA_MIN_ROWS",
     "GGUF_RAW_K_PREFILL_COLTILE2_SHAPES",
     "GGUF_RAW_K_PREFILL_COLTILE_SUPPORTED",
     "GGUF_RAW_K_PREFILL_ROWBATCH",

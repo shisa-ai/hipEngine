@@ -92,6 +92,9 @@ def test_gguf_q4_k_m_factory_defaults_to_scoped_fair_policy(
     }
     # The registry-owned plain-AR route cap is unchanged by the policy default.
     assert generator.server_plain_ar_max_active_requests == capacity
+    assert generator.single_request_max_prefill_chunk_tokens == (
+        1024 if backend == "hip_gfx1151" else None
+    )
 
     # The explicit env pin must still override the scoped default.
     pinned = _engine_loop_config_with_generator_defaults(
@@ -112,6 +115,31 @@ def test_gguf_q4_k_m_factory_defaults_to_scoped_fair_policy(
         model_plugin=object(),
     )
     assert other.engine_loop_config_defaults == {}
+
+
+def test_single_request_chunk_override_respects_capacity_and_env() -> None:
+    from hipengine.generation import EngineLoopConfig
+    from hipengine.llm import _apply_single_request_prefill_chunk_default
+
+    generator = SimpleNamespace(single_request_max_prefill_chunk_tokens=1024)
+    base = EngineLoopConfig(
+        prefill_decode_policy="fair",
+        max_prefill_chunk_tokens=256,
+        fair_prefill_burst_chunks=2,
+    )
+    single = _apply_single_request_prefill_chunk_default(
+        base, generator, resident_capacity=1, environ={}
+    )
+    assert single.max_prefill_chunk_tokens == 1024
+    assert _apply_single_request_prefill_chunk_default(
+        base, generator, resident_capacity=2, environ={}
+    ) == base
+    assert _apply_single_request_prefill_chunk_default(
+        base,
+        generator,
+        resident_capacity=1,
+        environ={"HIPENGINE_MAX_PREFILL_CHUNK_TOKENS": "512"},
+    ) == base
 
 
 def test_llm_generate_dispatches_through_generation_registry(monkeypatch) -> None:

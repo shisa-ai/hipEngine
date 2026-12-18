@@ -1450,6 +1450,9 @@ class Qwen35GGUFBringupGenerator:
     # None selects the profile default; an empty string disables the cache.
     mtp_hot_vocab: str | None = None
     engine_loop_config_defaults: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    # Optional single-request chunk override; concurrent serving keeps the
+    # engine-loop defaults above.
+    single_request_max_prefill_chunk_tokens: int | None = None
     server_plain_ar_max_active_requests: int | None = None
     server_plain_ar_max_active_requests_by_max_sequence_length: Mapping[int, int] = field(
         default_factory=dict,
@@ -14274,6 +14277,13 @@ def make_qwen35_gguf_q4_k_m_generator_gfx1151(
                 )
             ),
         },
+        single_request_max_prefill_chunk_tokens=int(
+            backend_package_capability(
+                backend,
+                "GGUF_Q4_K_M_SINGLE_REQUEST_MAX_PREFILL_CHUNK_TOKENS",
+                0,
+            )
+        ) or None,
         server_plain_ar_max_active_requests=int(
             backend_package_capability(
                 backend,

@@ -3203,6 +3203,21 @@ def _backend_prefill_shape_is_qualified(
     return (int(rows), int(in_features), int(out_features)) in shapes
 
 
+def _backend_prefill_shape_range_is_qualified(
+    backend: str,
+    capability: str,
+    *,
+    rows: int,
+    in_features: int,
+    out_features: int,
+) -> bool:
+    """Admit a shape from an (in_features, out_features) -> min_rows table."""
+
+    floors = backend_package_capability(backend, capability, {})
+    minimum = floors.get((int(in_features), int(out_features)))
+    return minimum is not None and int(rows) >= int(minimum)
+
+
 def _dense_bf16_wmma_dispatch(
     dispatch: GGUFLinearDispatch,
     *,
@@ -4033,6 +4048,18 @@ def _raw_k_prefill_default(
     if use_wmma and _pack8_moe_prefill.get():
         tiles = backend_package_capability(key.backend, "GGUF_RAW_K_MOE_WMMA_VARIANTS", {})
         tile = tiles.get((key.layer, key.quant, key.variant, rows, in_features, out_features))
+        if tile is None:
+            shape_tiles = backend_package_capability(
+                key.backend, "GGUF_RAW_K_MOE_WMMA_SHAPE_VARIANTS", {}
+            )
+            candidate = shape_tiles.get(
+                (key.layer, key.quant, key.variant, in_features, out_features)
+            )
+            min_rows = int(
+                backend_package_capability(key.backend, "GGUF_RAW_K_MOE_WMMA_MIN_ROWS", 0) or 0
+            )
+            if candidate is not None and rows >= min_rows:
+                tile = candidate
         if tile is not None:
             return GGUFLinearDispatch(KernelKey(key.backend, key.layer, key.quant, tile), "raw")
     overrides = backend_package_capability(key.backend, "GGUF_RAW_K_EXACT_PREFILL_VARIANTS", {})
@@ -6160,9 +6187,15 @@ def _launch_gguf_linear_impl(
                             resolved_backend, "GGUF_Q4_PACK8_WMMA_BULK_PREFILL_SHAPES",
                             rows=rows, in_features=in_features, out_features=out_features,
                         )
-                        or (_pack8_moe_prefill.get() and _backend_prefill_shape_is_qualified(
-                            resolved_backend, "GGUF_Q4_PACK8_MOE_WMMA_SHAPES",
-                            rows=rows, in_features=in_features, out_features=out_features,
+                        or (_pack8_moe_prefill.get() and (
+                            _backend_prefill_shape_is_qualified(
+                                resolved_backend, "GGUF_Q4_PACK8_MOE_WMMA_SHAPES",
+                                rows=rows, in_features=in_features, out_features=out_features,
+                            )
+                            or _backend_prefill_shape_range_is_qualified(
+                                resolved_backend, "GGUF_Q4_PACK8_MOE_WMMA_MIN_ROWS_BY_SHAPE",
+                                rows=rows, in_features=in_features, out_features=out_features,
+                            )
                         ))
                     )
                 )
