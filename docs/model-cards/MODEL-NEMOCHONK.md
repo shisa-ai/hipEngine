@@ -143,10 +143,23 @@ libraries, 2026-12-18) against the pinned snapshot above:
   presence checks 11/12 on both arms (`heldout_general_ja_speculative` stayed
   in English reasoning). Combined task-battery result was 16/18 on both arms,
   with no W8 regression against strict.
-- Same-host external comparator baseline is unavailable: no llama.cpp, Gufo or
-  vLLM binary is installed, and the local `~/llama.cpp` and `~/gufo-src` trees
-  contain no NemoChonk / Mistral Large 5 support. The throughput table above
-  is therefore the hipEngine bring-up baseline, not a cross-engine result.
+- Retained production quality-gate artifact:
+  `benchmarks/results/2026-12-18-nemochonk-quality-gate.json`, produced by
+  `uv run python scripts/nemochonk_quality_gate.py --model <snapshot>
+  --repeats 1 --max-sequence-length 20480` on `gfx1151` (704 s). Gold NLL was
+  0.81551 strict versus 0.81718 W8 default over 3,176 tokens; combined over
+  3,267 tokens ΔNLL was +0.00163 (limits +0.005 mean / +0.02 category), with
+  16/16 retrieval on both arms and 98.56% top-1 agreement (diagnostic). All
+  four structured-output/tool-schema probes returned named refusals:
+  `json_object` close forcing, grammar-constrained decoding, tool-call
+  constraints and tool-call rendering. The candidate arm ran one repeat, so
+  determinism was not independently re-run.
+- Same-host external comparator baseline is unavailable: `llama-cli`,
+  `llama-server`, `vllm` and `gufo` binaries are not installed, no
+  `vllm`/`llama_cpp`/`gufo` Python module is present, and the local
+  `~/llama.cpp` and `~/gufo-src` trees contain no NemoChonk / Mistral Large 5
+  support. The throughput table above is therefore the hipEngine bring-up
+  baseline, not a cross-engine result.
 - BF16 strict real-checkpoint greedy generation: prompt `"The capital of
   France is"`, 24 tokens, `temperature=0.0`, `top_p=1.0`, `ignore_eos=True`
   produced `" Paris. The capital of Germany is Berlin. The capital of Italy is
@@ -455,10 +468,14 @@ elementwise/normalization glue.
   edge smoke, while long-context sampled MTP remains unmeasured.
 - **Quality and comparison gates.** Gold-text NLL, long-retrieval and the
   committed 18-prompt task battery pass with no W8 regression against strict
-  (16/18 both; code 5/6 both). Structured-output/tool-schema task coverage and
-  a same-host llama.cpp/vLLM/Gufo comparator remain open; no installed engine
-  supports the snapshot on this host. The measured numbers above are a
-  bring-up baseline, not a published cross-engine result.
+  (16/18 both; code 5/6 both). The retained quality-gate artifact
+  `benchmarks/results/2026-12-18-nemochonk-quality-gate.json` records strict
+  0.81551 versus W8 0.81718 gold NLL, combined ΔNLL +0.00163 over 3,267
+  tokens, 16/16 retrieval on both arms, and named refusals for the
+  structured-output/tool-schema probes; actual constrained tool/structured
+  generation remains unsupported. No installed llama.cpp, Gufo or vLLM engine
+  supports the snapshot on this host, so the measured throughput numbers above
+  are a hipEngine bring-up baseline, not a published cross-engine result.
 - **HTTP serve qualification.** HTTP serving is qualified on `gfx1151` for
   non-streaming, streaming, explicit MTP (including buffered streaming and
   eight concurrent requests), stateful and keyless radix prefix reuse,
