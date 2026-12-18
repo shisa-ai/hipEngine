@@ -182,7 +182,8 @@ libraries, 2026-12-18) against the pinned snapshot above:
   tokens and 87.5% MTP coverage). Buffered MTP streaming emits one content
   chunk and completes. Startup timing was 12.64 s total (7.96 s warmup, 0.17 s
   chat smoke, 2.74 s MTP smoke). Queue capacity is one, so concurrent requests
-  serialize.
+  serialize. A stateful HTTP session with `session.id` reused 512 tokens on its
+  second turn (`prompt_tokens` 616 -> 623, `cached_tokens` 0 -> 512).
 
 ### Measured throughput
 
@@ -269,8 +270,9 @@ elementwise/normalization glue.
   bring-up baseline, not a published cross-engine result.
 - **HTTP serve qualification.** Single-request HTTP serving is qualified on
   `gfx1151` for non-streaming, streaming, explicit MTP (including buffered
-  streaming) and serialized concurrent requests. True concurrent continuous
-  batching and paged KV remain open under the one-resident-request limit.
+  streaming), stateful session prefix reuse and serialized concurrent requests.
+  True concurrent continuous batching and paged KV remain open under the
+  one-resident-request limit.
 
 ## Usage
 
