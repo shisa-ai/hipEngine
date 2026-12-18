@@ -380,6 +380,26 @@ class NemochonkGlue:
              chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
         )
 
+    def sorted_mxfp4_wmma_relu2(self, routed_in, w, scale, sorted_tokens,
+                                chunk_expert, chunk_start, chunk_rows, chunk_count,
+                                pair_hidden, k, n, clamp_scale):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_wmma_relu2",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _F),
+            (routed_in, w, scale, sorted_tokens, chunk_expert, chunk_start,
+             chunk_rows, chunk_count, pair_hidden, k, n, clamp_scale),
+        )
+
+    def sorted_mxfp4_wmma_accum(self, pair_hidden, w, scale, sorted_orig,
+                                sorted_weights, chunk_expert, chunk_start,
+                                chunk_rows, chunk_count, pair_accum, k, n):
+        self._call(
+            "hipengine_nemochonk_sorted_mxfp4_wmma_accum",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _V, _V, _I, _I),
+            (pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+             chunk_start, chunk_rows, chunk_count, pair_accum, k, n),
+        )
+
     def grouped_reduce(self, accum, out, tokens, top_k, width):
         self._call(
             "hipengine_nemochonk_grouped_reduce_f32_to_bf16",

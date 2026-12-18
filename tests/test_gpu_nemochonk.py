@@ -111,12 +111,26 @@ def test_device_sorted_moe_matches_reference_above_64_tokens(
     try:
         ref = NemochonkReference(spec, host, capacity=128)
         tokens = list(range(10, 10 + length))
-        runner.reset()
-        device_logits = runner.forward(tokens, all_logits=True)
         reference_logits = ref.forward(tokens)
-        np.testing.assert_allclose(
-            device_logits, reference_logits, atol=3e-5, rtol=3e-5
+        # Exact verification arithmetic keeps the scalar sorted kernels and
+        # matches the reference tightly.
+        runner.reset()
+        exact_logits = runner.forward(
+            tokens, all_logits=True, exact_arithmetic=True
         )
+        np.testing.assert_allclose(
+            exact_logits, reference_logits, atol=3e-5, rtol=3e-5
+        )
+        # Production prefill uses the BF16 WMMA expert route; accumulation
+        # order differs within the BF16 precision class.
+        runner.reset()
+        wmma_logits = runner.forward(tokens, all_logits=True)
+        rel_l2 = float(
+            np.linalg.norm(wmma_logits - reference_logits)
+            / (np.linalg.norm(reference_logits) + 1e-8)
+        )
+        assert rel_l2 <= 8e-3, f"WMMA sorted MoE rel_l2={rel_l2}"
+        assert float(np.max(np.abs(wmma_logits - reference_logits))) <= 0.02
     finally:
         runner.close()
         weights.free()
@@ -131,12 +145,22 @@ def test_device_gdp_prefill_matches_reference_above_threshold(tmp_path: Path):
     try:
         ref = NemochonkReference(spec, host, capacity=128)
         tokens = list(range(10, 75))
-        runner.reset()
-        device_logits = runner.forward(tokens, all_logits=True)
         reference_logits = ref.forward(tokens)
-        np.testing.assert_allclose(
-            device_logits, reference_logits, atol=3e-5, rtol=3e-5
+        runner.reset()
+        exact_logits = runner.forward(
+            tokens, all_logits=True, exact_arithmetic=True
         )
+        np.testing.assert_allclose(
+            exact_logits, reference_logits, atol=3e-5, rtol=3e-5
+        )
+        runner.reset()
+        wmma_logits = runner.forward(tokens, all_logits=True)
+        rel_l2 = float(
+            np.linalg.norm(wmma_logits - reference_logits)
+            / (np.linalg.norm(reference_logits) + 1e-8)
+        )
+        assert rel_l2 <= 8e-3, f"GDP+WMMA MoE rel_l2={rel_l2}"
+        assert float(np.max(np.abs(wmma_logits - reference_logits))) <= 0.02
     finally:
         runner.close()
         weights.free()
@@ -549,8 +573,18 @@ def test_device_mtp_sorted_moe_matches_reference_above_64_tokens(tmp_path: Path)
         reference_logits, reference_hidden = ref.mtp_forward(
             tokens, hidden, return_hidden=True
         )
-        np.testing.assert_allclose(device_logits, reference_logits, atol=3e-5, rtol=3e-5)
-        np.testing.assert_allclose(device_hidden, reference_hidden, atol=3e-5, rtol=3e-5)
+        logits_rel_l2 = float(
+            np.linalg.norm(device_logits - reference_logits)
+            / (np.linalg.norm(reference_logits) + 1e-8)
+        )
+        hidden_rel_l2 = float(
+            np.linalg.norm(device_hidden - reference_hidden)
+            / (np.linalg.norm(reference_hidden) + 1e-8)
+        )
+        assert logits_rel_l2 <= 8e-3, f"MTP WMMA MoE logits rel_l2={logits_rel_l2}"
+        assert hidden_rel_l2 <= 8e-3, f"MTP WMMA MoE hidden rel_l2={hidden_rel_l2}"
+        assert float(np.max(np.abs(device_logits - reference_logits))) <= 0.02
+        assert float(np.max(np.abs(device_hidden - reference_hidden))) <= 0.02
     finally:
         mtp_runner.close()
         weights.free()

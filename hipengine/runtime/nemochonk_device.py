@@ -3214,34 +3214,64 @@ class NemochonkDeviceRunner:
                         self.ws["chunk_rows"],
                         self.ws["chunk_count"],
                     )
-                    self.glue.sorted_mxfp4_relu2(
-                        self.ws["routed_in"],
-                        bank_w1,
-                        bank_s1,
-                        self.ws["sorted_tokens"],
-                        self.ws["chunk_expert"],
-                        self.ws["chunk_start"],
-                        self.ws["chunk_rows"],
-                        self.ws["chunk_count"],
-                        self.ws["pair_hidden"],
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
-                    )
-                    self.glue.sorted_mxfp4_accum(
-                        self.ws["pair_hidden"],
-                        bank_w2,
-                        bank_s2,
-                        self.ws["sorted_orig"],
-                        self.ws["sorted_weights"],
-                        self.ws["chunk_expert"],
-                        self.ws["chunk_start"],
-                        self.ws["chunk_rows"],
-                        self.ws["chunk_count"],
-                        self.ws["pair_accum"],
-                        expert_hidden,
-                        latent,
-                    )
+                    if self._exact_arithmetic:
+                        self.glue.sorted_mxfp4_relu2(
+                            self.ws["routed_in"],
+                            bank_w1,
+                            bank_s1,
+                            self.ws["sorted_tokens"],
+                            self.ws["chunk_expert"],
+                            self.ws["chunk_start"],
+                            self.ws["chunk_rows"],
+                            self.ws["chunk_count"],
+                            self.ws["pair_hidden"],
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                        self.glue.sorted_mxfp4_accum(
+                            self.ws["pair_hidden"],
+                            bank_w2,
+                            bank_s2,
+                            self.ws["sorted_orig"],
+                            self.ws["sorted_weights"],
+                            self.ws["chunk_expert"],
+                            self.ws["chunk_start"],
+                            self.ws["chunk_rows"],
+                            self.ws["chunk_count"],
+                            self.ws["pair_accum"],
+                            expert_hidden,
+                            latent,
+                        )
+                    else:
+                        self.glue.sorted_mxfp4_wmma_relu2(
+                            self.ws["routed_in"],
+                            bank_w1,
+                            bank_s1,
+                            self.ws["sorted_tokens"],
+                            self.ws["chunk_expert"],
+                            self.ws["chunk_start"],
+                            self.ws["chunk_rows"],
+                            self.ws["chunk_count"],
+                            self.ws["pair_hidden"],
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                        self.glue.sorted_mxfp4_wmma_accum(
+                            self.ws["pair_hidden"],
+                            bank_w2,
+                            bank_s2,
+                            self.ws["sorted_orig"],
+                            self.ws["sorted_weights"],
+                            self.ws["chunk_expert"],
+                            self.ws["chunk_start"],
+                            self.ws["chunk_rows"],
+                            self.ws["chunk_count"],
+                            self.ws["pair_accum"],
+                            expert_hidden,
+                            latent,
+                        )
                     self.glue.grouped_reduce(
                         self.ws["pair_accum"],
                         self.ws["routed_latent"],
@@ -4002,34 +4032,64 @@ class NemochonkDeviceRunner:
                         self.ws["chunk_rows"],
                         self.ws["chunk_count"],
                     )
-                    self.glue.sorted_mxfp4_relu2(
-                        self.ws["routed_in"],
-                        bank_w1,
-                        bank_s1,
-                        self.ws["sorted_tokens"],
-                        self.ws["chunk_expert"],
-                        self.ws["chunk_start"],
-                        self.ws["chunk_rows"],
-                        self.ws["chunk_count"],
-                        self.ws["pair_hidden"],
-                        latent,
-                        expert_hidden,
-                        spec.activation_clamp_scale,
-                    )
-                    self.glue.sorted_mxfp4_accum(
-                        self.ws["pair_hidden"],
-                        bank_w2,
-                        bank_s2,
-                        self.ws["sorted_orig"],
-                        self.ws["sorted_weights"],
-                        self.ws["chunk_expert"],
-                        self.ws["chunk_start"],
-                        self.ws["chunk_rows"],
-                        self.ws["chunk_count"],
-                        self.ws["pair_accum"],
-                        expert_hidden,
-                        latent,
-                    )
+                    if self._exact_arithmetic:
+                        self.glue.sorted_mxfp4_relu2(
+                            self.ws["routed_in"],
+                            bank_w1,
+                            bank_s1,
+                            self.ws["sorted_tokens"],
+                            self.ws["chunk_expert"],
+                            self.ws["chunk_start"],
+                            self.ws["chunk_rows"],
+                            self.ws["chunk_count"],
+                            self.ws["pair_hidden"],
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                        self.glue.sorted_mxfp4_accum(
+                            self.ws["pair_hidden"],
+                            bank_w2,
+                            bank_s2,
+                            self.ws["sorted_orig"],
+                            self.ws["sorted_weights"],
+                            self.ws["chunk_expert"],
+                            self.ws["chunk_start"],
+                            self.ws["chunk_rows"],
+                            self.ws["chunk_count"],
+                            self.ws["pair_accum"],
+                            expert_hidden,
+                            latent,
+                        )
+                    else:
+                        self.glue.sorted_mxfp4_wmma_relu2(
+                            self.ws["routed_in"],
+                            bank_w1,
+                            bank_s1,
+                            self.ws["sorted_tokens"],
+                            self.ws["chunk_expert"],
+                            self.ws["chunk_start"],
+                            self.ws["chunk_rows"],
+                            self.ws["chunk_count"],
+                            self.ws["pair_hidden"],
+                            latent,
+                            expert_hidden,
+                            spec.activation_clamp_scale,
+                        )
+                        self.glue.sorted_mxfp4_wmma_accum(
+                            self.ws["pair_hidden"],
+                            bank_w2,
+                            bank_s2,
+                            self.ws["sorted_orig"],
+                            self.ws["sorted_weights"],
+                            self.ws["chunk_expert"],
+                            self.ws["chunk_start"],
+                            self.ws["chunk_rows"],
+                            self.ws["chunk_count"],
+                            self.ws["pair_accum"],
+                            expert_hidden,
+                            latent,
+                        )
                     self.glue.grouped_reduce(
                         self.ws["pair_accum"],
                         self.ws["routed_latent"],
@@ -5303,7 +5363,7 @@ class NemochonkMTPDeviceRunner:
                         self.ws["chunk_rows"],
                         self.ws["chunk_count"],
                     )
-                    self.glue.sorted_mxfp4_relu2(
+                    self.glue.sorted_mxfp4_wmma_relu2(
                         self.ws["routed_in"],
                         bank_w1,
                         bank_s1,
@@ -5317,7 +5377,7 @@ class NemochonkMTPDeviceRunner:
                         expert_hidden,
                         spec.activation_clamp_scale,
                     )
-                    self.glue.sorted_mxfp4_accum(
+                    self.glue.sorted_mxfp4_wmma_accum(
                         self.ws["pair_hidden"],
                         bank_w2,
                         bank_s2,
@@ -5768,7 +5828,7 @@ class NemochonkMTPDeviceRunner:
                     self.ws["chunk_rows"],
                     self.ws["chunk_count"],
                 )
-                self.glue.sorted_mxfp4_relu2(
+                self.glue.sorted_mxfp4_wmma_relu2(
                     self.ws["routed_in"],
                     bank_w1,
                     bank_s1,
@@ -5782,7 +5842,7 @@ class NemochonkMTPDeviceRunner:
                     expert_hidden,
                     spec.activation_clamp_scale,
                 )
-                self.glue.sorted_mxfp4_accum(
+                self.glue.sorted_mxfp4_wmma_accum(
                     self.ws["pair_hidden"],
                     bank_w2,
                     bank_s2,

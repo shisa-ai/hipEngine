@@ -2957,6 +2957,151 @@ __global__ void nemochonk_sorted_mxfp4_accum_kernel(
   }
 }
 
+
+// WMMA sorted-pair MXFP4 expert projections for multi-token prefill.
+// Each block stages a 16-row token chunk and 128 output columns, decoding
+// MXFP4 weights once per chunk into BF16 shared tiles and reusing them across
+// all rows of the chunk. Four waves each own 32 output columns (two 16x16
+// WMMA tiles) and accumulate in FP32.
+typedef uint16_t nemo_bf16x16_t __attribute__((ext_vector_type(16)));
+typedef float nemo_f32x8_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void nemochonk_decode_mxfp4_block32(
+    const uint8_t* __restrict__ src,
+    const uint8_t* __restrict__ scale_row,
+    int scale_index,
+    uint16_t* __restrict__ dst) {
+  const float sc = e8m0_value(scale_row[scale_index]);
+  const uint4 raw = *reinterpret_cast<const uint4*>(src);
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint32_t word = words[w];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t byte = (word >> (j * 8)) & 0xFFu;
+      dst[w * 8 + j * 2] = f32_to_bf16(e2m1_value(byte & 0x0Fu) * sc);
+      dst[w * 8 + j * 2 + 1] = f32_to_bf16(e2m1_value(byte >> 4) * sc);
+    }
+  }
+}
+
+template <bool kAccum, int BK>
+__launch_bounds__(128, 2)
+__global__ void nemochonk_sorted_mxfp4_wmma_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ scale,
+    const int32_t* __restrict__ sorted_rows,
+    const float* __restrict__ sorted_weights,
+    const int32_t* __restrict__ chunk_expert,
+    const int32_t* __restrict__ chunk_start,
+    const int32_t* __restrict__ chunk_rows,
+    const int32_t* __restrict__ chunk_count,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ out_f32,
+    int k,
+    int n,
+    float clamp_scale) {
+  constexpr int kBN = 128;
+  constexpr int kRows = 16;
+  constexpr int kStride = BK + 8;
+  __shared__ uint16_t sW[kBN][kStride];
+  __shared__ uint16_t sX[kRows][kStride];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int col0 = static_cast<int>(blockIdx.x) * kBN;
+  const int worker = static_cast<int>(blockIdx.y);
+  const int workers = static_cast<int>(gridDim.y);
+  const int half_bytes = k >> 1;
+  const int scale_row = k >> 5;
+  const int num_chunks = chunk_count[0];
+
+  for (int c = worker; c < num_chunks; c += workers) {
+    const int expert = chunk_expert[c];
+    const int start = chunk_start[c];
+    const int rows = chunk_rows[c];
+    const int64_t base = static_cast<int64_t>(expert) * n;
+    nemo_f32x8_t acc[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) acc[j][v] = 0.0f;
+    }
+    for (int k0 = 0; k0 < k; k0 += BK) {
+      __syncthreads();
+      const int col = col0 + tid;
+      if (col < n) {
+        const uint8_t* wrow = w + (base + col) * half_bytes + (k0 >> 1);
+        const uint8_t* srow = scale + (base + col) * scale_row;
+#pragma unroll
+        for (int blk = 0; blk < BK / 32; ++blk) {
+          nemochonk_decode_mxfp4_block32(
+              wrow + blk * 16, srow, (k0 >> 5) + blk, &sW[tid][blk * 32]);
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < BK; ++i) sW[tid][i] = 0;
+      }
+      for (int idx = tid; idx < kRows * BK; idx += 128) {
+        const int r = idx / BK;
+        const int kk = idx - r * BK;
+        uint16_t value = 0;
+        if (r < rows) {
+          int64_t row_index;
+          if constexpr (kAccum) {
+            row_index = start + r;
+          } else {
+            row_index = sorted_rows[start + r];
+          }
+          value = x[row_index * k + k0 + kk];
+        }
+        sX[r][kk] = value;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int kk = 0; kk < BK / 16; ++kk) {
+        nemo_bf16x16_t b_frag;
+        const int b_row = lane & 15;
+        __builtin_memcpy(&b_frag, &sX[b_row][kk * 16], sizeof(nemo_bf16x16_t));
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          nemo_bf16x16_t a_frag;
+          const int a_col = warp * 32 + j * 16 + (lane & 15);
+          __builtin_memcpy(&a_frag, &sW[a_col][kk * 16], sizeof(nemo_bf16x16_t));
+          acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a_frag, b_frag, acc[j]);
+        }
+      }
+    }
+    const int row = lane & 15;
+    if (row < rows) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          const int out_col = col0 + warp * 32 + j * 16 + v * 2 + (lane >> 4);
+          if (out_col < n) {
+            const float total = acc[j][v];
+            if constexpr (kAccum) {
+              const int orig = sorted_rows[start + row];
+              out_f32[static_cast<int64_t>(orig) * n + out_col] =
+                  sorted_weights[start + row] * bf16_round(total);
+            } else {
+              const float rounded = bf16_round(total);
+              const float clamped = clamp_scale * tanhf(rounded / clamp_scale);
+              const float relu = clamped > 0.f ? clamped : 0.f;
+              out_bf16[static_cast<int64_t>(start + row) * n + out_col] =
+                  f32_to_bf16(relu * relu);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 __global__ void nemochonk_grouped_reduce_f32_to_bf16_kernel(const float* accum, uint16_t* out,
                                                             int tokens, int top_k, int width) {
   const int t = blockIdx.x;
@@ -3792,6 +3937,58 @@ extern "C" int hipengine_nemochonk_sorted_mxfp4_accum(
   nemochonk_sorted_mxfp4_accum_kernel<<<grid, block, 0, stream>>>(
       pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert, chunk_start,
       chunk_rows, chunk_count, pair_accum, k, n);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_sorted_mxfp4_wmma_relu2(
+    const uint16_t* routed_in, const uint8_t* w, const uint8_t* scale,
+    const int32_t* sorted_tokens, const int32_t* chunk_expert,
+    const int32_t* chunk_start, const int32_t* chunk_rows,
+    const int32_t* chunk_count, uint16_t* pair_hidden, int k, int n,
+    float clamp_scale, hipStream_t stream) {
+  if (k <= 0 || n <= 0 || (k % 32) != 0 || routed_in == nullptr || w == nullptr ||
+      scale == nullptr || sorted_tokens == nullptr || chunk_expert == nullptr ||
+      chunk_start == nullptr || chunk_rows == nullptr || chunk_count == nullptr ||
+      pair_hidden == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  dim3 grid((n + 127) / 128, 16, 1);
+  dim3 block(128, 1, 1);
+  if ((k % 64) == 0) {
+    nemochonk_sorted_mxfp4_wmma_kernel<false, 64><<<grid, block, 0, stream>>>(
+        routed_in, w, scale, sorted_tokens, nullptr, chunk_expert, chunk_start,
+        chunk_rows, chunk_count, pair_hidden, nullptr, k, n, clamp_scale);
+  } else {
+    nemochonk_sorted_mxfp4_wmma_kernel<false, 32><<<grid, block, 0, stream>>>(
+        routed_in, w, scale, sorted_tokens, nullptr, chunk_expert, chunk_start,
+        chunk_rows, chunk_count, pair_hidden, nullptr, k, n, clamp_scale);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_nemochonk_sorted_mxfp4_wmma_accum(
+    const uint16_t* pair_hidden, const uint8_t* w, const uint8_t* scale,
+    const int32_t* sorted_orig, const float* sorted_weights,
+    const int32_t* chunk_expert, const int32_t* chunk_start,
+    const int32_t* chunk_rows, const int32_t* chunk_count,
+    float* pair_accum, int k, int n, hipStream_t stream) {
+  if (k <= 0 || n <= 0 || (k % 32) != 0 || pair_hidden == nullptr || w == nullptr ||
+      scale == nullptr || sorted_orig == nullptr || sorted_weights == nullptr ||
+      chunk_expert == nullptr || chunk_start == nullptr || chunk_rows == nullptr ||
+      chunk_count == nullptr || pair_accum == nullptr) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  dim3 grid((n + 127) / 128, 64, 1);
+  dim3 block(128, 1, 1);
+  if ((k % 64) == 0) {
+    nemochonk_sorted_mxfp4_wmma_kernel<true, 64><<<grid, block, 0, stream>>>(
+        pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+        chunk_start, chunk_rows, chunk_count, nullptr, pair_accum, k, n, 0.0f);
+  } else {
+    nemochonk_sorted_mxfp4_wmma_kernel<true, 32><<<grid, block, 0, stream>>>(
+        pair_hidden, w, scale, sorted_orig, sorted_weights, chunk_expert,
+        chunk_start, chunk_rows, chunk_count, nullptr, pair_accum, k, n, 0.0f);
+  }
   return static_cast<int>(hipGetLastError());
 }
 
