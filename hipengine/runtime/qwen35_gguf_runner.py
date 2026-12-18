@@ -242,6 +242,7 @@ from hipengine.kernels.hip_gfx1100.fused.paro_combine import (
     weighted_sum_shared_gate_combine_residual_out_bf16_f32w,
     weighted_sum_shared_gate_combine_residual_out_f32_accum_f32w,
     weighted_sum_shared_gate_combine_residual_out_f32_f32w,
+    weighted_sum_shared_gate_combine_residual_rmsnorm_gguf_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.linear.dense_gemv import dense_gemv_out_bf16
 from hipengine.kernels.hip_gfx1100.quant.gguf_q6_k_t16_gemv import (
