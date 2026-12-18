@@ -1072,6 +1072,7 @@ def _inherit_lane_decisions(generator: Any, runner: Any) -> Any:
     runner.q51_exact_grouped_down = bool(
         getattr(generator, "q51_exact_grouped_down", True))
     runner.loom_q8_enabled = getattr(generator, 'loom_q8_enabled', False)
+    runner.loom_gdn_enabled = getattr(generator, 'loom_gdn_enabled', False)
     runner.routed_f16_enabled = bool(
         getattr(generator, "routed_f16_enabled", False))
     runner.q51_wmma_down = bool(

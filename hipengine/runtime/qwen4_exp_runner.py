@@ -112,6 +112,7 @@ from hipengine.kernels.hip_gfx1100.attention.qwen4_exp_qsa_wmma import (
     qwen4_exp_qsa_wmma_gather_kv_f16,
     qwen4_exp_qsa_wmma_selection_mask,
 )
+from hipengine.kernels.hip_gfx1100.linear_attn import loom_gdn
 from hipengine.kernels.hip_gfx1100.quant.loom_experts import (
     LoomExperts, TASK_BYTES, VARIANT as LOOM_EXPERT_VARIANT,
 )
@@ -10597,6 +10598,20 @@ def run_qwen4_exp_gdn_token_mixer(
                     # commits read snapshots in commit_target_block_rows.
                     state_rows_kwargs["prefixes_only"] = True
                     captured.add("recurrence")
+                owner = _LOOM_PREFILL.get()
+                if (getattr(owner, 'loom_gdn_enabled', False) and not state_rows_capture
+                        and tile16_variant == 'qwen4exp_gdn_rowsplit_prefill'
+                        and loom_gdn.supports(rows, num_k_heads, num_v_heads, head_dim)):
+                    key = KernelKey(weights['attn_qkv'].backend, 'gdn_recurrence_norm_gate',
+                                    'f32_state', loom_gdn.VARIANT)
+                    if is_registered(key):
+                        workspace = getattr(owner, '_loom_gdn', None)
+                        if workspace is None:
+                            workspace = owner._loom_gdn = loom_gdn.LoomGDN(
+                                backend=key.backend, runtime=active_runtime)
+                        core_image_kwargs['workspace'] = workspace
+                        tile16 = resolve(backend=key.backend, layer=key.layer,
+                                         quant=key.quant, variant=key.variant)
                 tile16(
                     scratch.conv.ptr,
                     scratch.gate.ptr,
@@ -10617,7 +10632,7 @@ def run_qwen4_exp_gdn_token_mixer(
                     **core_image_kwargs,
                     **state_rows_kwargs,
                 )
-                if core_image_kwargs:
+                if 'core_f16_ptr' in core_image_kwargs:
                     declare_f16_mirror(
                         scratch.core.ptr, core_count, image_workspace.ptr
                     )
@@ -13655,6 +13670,9 @@ class Qwen4ExpGGUFResidentModelRunner:
         self._verify_rows_buffers = {}
         self._verify_rows_capacity = 0
         self._pending_verify_block = None
+        if getattr(self, '_loom_gdn', None) is not None:
+            self._loom_gdn.close()
+            self._loom_gdn = None
         if getattr(self, '_loom_experts', None) is not None:
             self._loom_experts.close()
             self._loom_experts = None

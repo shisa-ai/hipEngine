@@ -178,6 +178,21 @@ a unit because the intermediate is FP16, not the BF16 expected by native
 down projections. HIP still computes the weighted sum. The verifier and
 unsupported layouts retain their native routes.
 
+### Chunked recurrent prefill on gfx1100
+
+With `loom-compile` available, the `fast` Qwen4 profile uses `loom_gdn_card_bf16`
+for 512–4096 rows with 16 key heads, 32 value heads and head dimension 128.
+Look for `gdn_prep_card` and `gdn_split_card` in the launch census. The two
+kernels share private tiles and process complete groups of 32 tokens. HIP
+transposes the FP32 state back to the runner's layout before processing any
+remaining tokens with the native recurrence. No padding advances the state.
+
+The Loom path rounds convolution and gate inputs and the gated output to
+BF16. It does not promise identical logits to the FP32 recurrence. Short
+prompts, other head layouts, verification with per-token state snapshots and
+both `production` and `strict` execution keep their native recurrence. The
+chunked route missed the served code-test threshold at 512 output tokens.
+
 ### DFlash2 draft projections on gfx1100
 
 `DFlash2NativeDrafter` uses `dflash_linear_q8_wmma_le8` when the compiler is

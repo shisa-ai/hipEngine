@@ -107,6 +107,8 @@ def test_qwen4_35b_gfx1100_public_registration(profile, monkeypatch, compiler):
     plan.binder(bound, plan)
     assert bound.runner.loom_q8_enabled == bound.loom_q8_enabled == (
         bool(compiler) and profile != 'strict')
+    assert bound.runner.loom_gdn_enabled == bound.loom_gdn_enabled == (
+        bool(compiler) and profile == 'fast')
     assert bound.runner.qsa_wmma_enabled is (profile != 'strict')
     assert bound.runner.verify_gr_decode_rows is (profile == 'production')
     assert bound.mtp_adaptive_depth is (profile == 'production')
