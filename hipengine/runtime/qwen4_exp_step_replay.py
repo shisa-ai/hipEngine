@@ -13,6 +13,7 @@ from hipengine.core.pm4.transport import (
 )
 
 
+AR_CAPTURE = ContextVar('qwen4_ar_capture', default=False)
 VERIFY_CAPTURE = ContextVar('qwen4_verify_capture', default=False)
 
 
@@ -96,11 +97,13 @@ class StepReplay:
             graph = None
             try:
                 self.runtime.stream_begin_capture(self.stream, 2)
+                token = AR_CAPTURE.set(bool(indices))
                 try:
                     for ix in indices:
                         ix.capture_step = True
                     output = execute(self.stream)
                 finally:
+                    AR_CAPTURE.reset(token)
                     for ix in indices:
                         ix.capture_step = False
                     graph = self.runtime.stream_end_capture(self.stream)

@@ -79,7 +79,10 @@ from hipengine.runtime.gguf_linear import (
     launch_gguf_linear,
 )
 from hipengine.runtime.gguf_weight import GGUFDeviceWeight
-from hipengine.runtime.qwen4_exp_runner import Qwen4ExpGDNScratch, try_qwen4_exp_gdn_coeff_pair
+from hipengine.runtime.qwen4_exp_runner import (
+    Qwen4ExpGDNScratch, _gdn_verify_inputs_kernel, try_qwen4_exp_gdn_coeff_pair,
+)
+from hipengine.runtime.qwen4_exp_step_replay import AR_CAPTURE
 
 # The indexed recurrence owner is compiled for this head geometry only; the
 # conv owner has no such bound but is always paired with it here.
@@ -444,6 +447,19 @@ def run_qwen4_exp_batch_gdn_input_projections(
 ) -> None:
     """Project ``qkv``/``gate``/``alpha``/``beta`` for every row (stateless)."""
 
+    if AR_CAPTURE.get():
+        fused = _gdn_verify_inputs_kernel(
+            weights, plan.rows, hidden, plan.qkv_width, plan.core_width,
+            state.num_v_heads, single_decode=True)
+        if fused is not None:
+            fused(mixed_ptr, weights['attn_qkv'].allocation('raw').tensor.ptr,
+                  weights['attn_gate'].allocation('raw').tensor.ptr,
+                  scratch.qkv.ptr, scratch.gate.ptr,
+                  weights['ssm_alpha'].allocation().tensor.ptr,
+                  weights['ssm_beta'].allocation().tensor.ptr,
+                  scratch.alpha.ptr, scratch.beta.ptr, plan.rows,
+                  stream=stream, runtime=plan.runtime)
+            return
     for slot, output, out_features in (
         ("attn_qkv", scratch.qkv, plan.qkv_width),
         ("attn_gate", scratch.gate, plan.core_width),

@@ -53,10 +53,11 @@ def test_replay_publishes_cursors_once_and_retires_children_first(monkeypatch):
     ix = index(14, 3)
 
     def capture(stream):
-        assert stream == 7 and ix.capture_step
+        assert stream == 7 and ix.capture_step and replay.AR_CAPTURE.get()
         ix.cursor_host[0] += 1
 
     owner.run([ix], 14, True, (), capture)
+    assert not replay.AR_CAPTURE.get()
     assert not ix.capture_step and ix.cursor_host == [15]
     owner.run([ix], 15, True, (), capture)
     assert ix.cursor_host == [16] and ix.pooled_count_host == [4]

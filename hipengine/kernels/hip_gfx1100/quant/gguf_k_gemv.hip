@@ -2805,11 +2805,13 @@ __global__ void q8_gdn_verify_inputs_kernel(
 // The narrow shared expert uses the same K traversal and wave sum order as
 // pack8 above. Pair two gate columns with their up columns before SiLU.
 template <int ROWS>
-__global__ __launch_bounds__(128, 2) void q8_shared_verify_gate_kernel(
+__global__ __launch_bounds__((ROWS == 1 ? 256 : 128), 2) void q8_shared_verify_gate_kernel(
     const float* __restrict__ x, const uint8_t* __restrict__ gate,
     const uint8_t* __restrict__ up, float* __restrict__ output,
     const float* __restrict__ scalar, float* __restrict__ logits) {
   constexpr int K = 2048, N = 512;
+  // Match the single-row pack8 reduction tree, not the narrower verifier's.
+  constexpr int threads = ROWS == 1 ? 256 : 128;
   if (blockIdx.x >= N / 2) {
     // Reproduce the 256-thread dense projection's first reduction level
     // locally, then use its tree order for the remaining 128 partials.
@@ -2820,12 +2822,13 @@ __global__ __launch_bounds__(128, 2) void q8_shared_verify_gate_kernel(
     for (int j = 0; j < 8; ++j) {
       const int k = tid * 8 + j;
       lo = fmaf(x[row * K + k], scalar[k], lo);
-      hi = fmaf(x[row * K + k + K / 2], scalar[k + K / 2], hi);
+      if constexpr (threads == 128)
+        hi = fmaf(x[row * K + k + K / 2], scalar[k + K / 2], hi);
     }
-    __shared__ float partial[128];
-    partial[tid] = lo + hi;
+    __shared__ float partial[threads];
+    partial[tid] = threads == 128 ? lo + hi : lo;
     __syncthreads();
-    for (int stride = 64; stride; stride >>= 1) {
+    for (int stride = threads / 2; stride; stride >>= 1) {
       if (tid < stride) partial[tid] += partial[tid + stride];
       __syncthreads();
     }
@@ -2835,7 +2838,7 @@ __global__ __launch_bounds__(128, 2) void q8_shared_verify_gate_kernel(
   constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
   const int tid = threadIdx.x, col = blockIdx.x * 2;
   float acc[ROWS][4] = {};
-  for (int k = tid; k < K; k += 128) {
+  for (int k = tid; k < K; k += threads) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const auto* w = (j < 2 ? gate : up) + (col + j % 2) * row_bytes;
@@ -2845,7 +2848,7 @@ __global__ __launch_bounds__(128, 2) void q8_shared_verify_gate_kernel(
     }
   }
   h7c_reduce_wave_accumulators_dpp<ROWS, 4>(acc);
-  __shared__ float sums[4][ROWS][4];
+  __shared__ float sums[threads / 32][ROWS][4];
   if ((tid & 31) == 0) {
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
@@ -2858,7 +2861,7 @@ __global__ __launch_bounds__(128, 2) void q8_shared_verify_gate_kernel(
     const int r = tid / 2, c = tid % 2;
     float a = 0.0f, b = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < threads / 32; ++i) {
       a += sums[i][r][c];
       b += sums[i][r][2 + c];
     }
@@ -8055,6 +8058,7 @@ extern "C" int hipengine_qwen4_exp_gdn_verify_inputs(
   case R: q8_gdn_verify_inputs_kernel<R><<<GDN_INPUT_PACKS + 64 * R, 128, 0, stream>>>( \
       x, qkv, gate, qkv_out, gate_out, alpha, beta, alpha_out, beta_out); break
   switch (rows) {
+    GDN_INPUT_CASE(1);
     GDN_INPUT_CASE(2);
     GDN_INPUT_CASE(3);
     GDN_INPUT_CASE(4);
@@ -8070,6 +8074,7 @@ extern "C" int hipengine_qwen4_exp_shared_verify_gate(
   if (!x || !gate || !up || !output || bool(scalar) != bool(logits)) return hipErrorInvalidValue;
   const int blocks = 256 + (scalar ? rows : 0);
   switch (rows) {
+    case 1: q8_shared_verify_gate_kernel<1><<<blocks, 256, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     case 2: q8_shared_verify_gate_kernel<2><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     case 3: q8_shared_verify_gate_kernel<3><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;
     case 4: q8_shared_verify_gate_kernel<4><<<blocks, 128, 0, stream>>>(x, gate, up, output, scalar, logits); break;

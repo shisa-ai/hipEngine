@@ -1966,8 +1966,8 @@ def qwen4_exp_gdn_verify_inputs(
     runtime: HipRuntime | None = None,
 ) -> None:
     """Project K=2048 into raw Q8 QKV/gate and two 32-head F32 coefficients."""
-    if not 2 <= rows <= 4:
-        raise ValueError("GDN verifier inputs require 2..4 rows")
+    if not 1 <= rows <= 4:
+        raise ValueError("GDN input projections require 1..4 rows")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, "hipengine_qwen4_exp_gdn_verify_inputs",
@@ -1987,8 +1987,8 @@ def qwen4_exp_shared_verify_gate(
     """Apply Q8_0 SiLU(gate) * up and optionally project a dense F32 gate vector."""
     if bool(scalar_ptr) != bool(logits_ptr):
         raise ValueError('shared scalar weight and logits must be supplied together')
-    if not 2 <= rows <= 4:
-        raise ValueError("shared verifier gate requires 2..4 rows")
+    if not 1 <= rows <= 4:
+        raise ValueError("shared gate requires 1..4 rows")
     library = library or build_gguf_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
     fn = _cached_fn(library, "hipengine_qwen4_exp_shared_verify_gate",

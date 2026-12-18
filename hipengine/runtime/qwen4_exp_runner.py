@@ -19,7 +19,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from hipengine.runtime.qwen4_exp_step_replay import VERIFY_CAPTURE, StepReplay, verify_replay_plan
+from hipengine.runtime.qwen4_exp_step_replay import AR_CAPTURE, VERIFY_CAPTURE, StepReplay, verify_replay_plan
 from hipengine.core.device import Device
 from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind, HipRuntime, get_hip_runtime
@@ -349,8 +349,9 @@ def _launch_qwen4_exp_dense_pair(
                 stream=stream, runtime=runtime)
 
 
-def _gdn_verify_inputs_kernel(weights, rows, hidden, qkv_width, core_width, heads):
-    if not 2 <= rows <= 4 or (hidden, qkv_width, core_width, heads) != (2048, 8192, 4096, 32):
+def _gdn_verify_inputs_kernel(weights, rows, hidden, qkv_width, core_width, heads, *, single_decode=False):
+    supported = rows == 1 if single_decode else 2 <= rows <= 4
+    if not supported or (hidden, qkv_width, core_width, heads) != (2048, 8192, 4096, 32):
         return None
     qkv, gate = weights['attn_qkv'], weights['attn_gate']
     if qkv.spec.quant_key != gate.spec.quant_key:
@@ -7149,9 +7150,9 @@ def routed_f16_enabled(runner: Any, enabled: bool | None = None):
 
 
 def _shared_verify_gate_kernel(gate, up, rows: int, hidden: int, ffn: int):
-    if not 2 <= rows <= 4 or (hidden, ffn) != (2048, 512):
-        return None
-    if _GDN_STATE_ROWS_CAPTURE.get() is None:
+    supported = (rows == 1 and AR_CAPTURE.get()) or (
+        2 <= rows <= 4 and _GDN_STATE_ROWS_CAPTURE.get() is not None)
+    if not supported or (hidden, ffn) != (2048, 512):
         return None
     if gate.backend != up.backend or gate.spec.quant_key != up.spec.quant_key:
         return None

@@ -25,6 +25,7 @@ def test_gdn_verify_inputs_admission(monkeypatch, rows):
     assert select(*args) is None
     monkeypatch.setattr(runner, 'is_registered', lambda key: key.quant == 'gguf_q8_0')
     assert select(*args) is (kernel if 2 <= rows <= 4 else None)
+    assert select(*args, single_decode=True) is (kernel if rows == 1 else None)
     assert select(weights, rows, 2048, 4096, 4096, 32) is None
     for owner, attr, value in ((weights['attn_gate'].spec, 'quant_key', 'gguf_q5_k'),
                                (weights['attn_qkv'].spec, 'layout', 'packed'),

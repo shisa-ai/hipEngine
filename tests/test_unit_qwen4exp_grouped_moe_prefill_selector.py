@@ -60,6 +60,13 @@ def test_shared_gate_requires_matching_raw_weights_and_narrow_verification():
     select = runner._shared_verify_gate_kernel
     gate = weight()
     assert select(gate, gate, 3, 2048, 512) is None
+    assert select(gate, gate, 1, 2048, 512) is None
+    token = runner.AR_CAPTURE.set(True)
+    try:
+        assert callable(select(gate, gate, 1, 2048, 512))
+        assert select(gate, gate, 2, 2048, 512) is None
+    finally:
+        runner.AR_CAPTURE.reset(token)
     scope = runner._GDN_STATE_ROWS_CAPTURE
     token = scope.set({})
     try:
