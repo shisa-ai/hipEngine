@@ -618,7 +618,9 @@ class Qwen4ExpPLEMMapTable:
         started = time.perf_counter_ns() if self._telemetry is not None else 0
         before_faults = resource.getrusage(resource.RUSAGE_SELF) if started else None
         selected = np.asarray(self._raw[indices])
-        values = dequantize_gguf_data(selected, self.tensor.ggml_type).astype(np.float32)
+        # Advanced indexing already owns the selected rows; the decoder
+        # returns float32. Do not copy the whole prompt again before staging.
+        values = dequantize_gguf_data(selected, self.tensor.ggml_type)
         values = values.reshape(indices.size, self.row_width)
         self.rows_gathered += int(indices.size)
         if self._telemetry is not None:

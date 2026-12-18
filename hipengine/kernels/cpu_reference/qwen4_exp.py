@@ -266,6 +266,34 @@ def ple_hash_rows(
 
     eos = int(eos_token_id)
     output_states = {int(key): value for key, value in states.items()}
+    # Long, single-sequence prompt chunks can hash each history distance in
+    # parallel. Keep the scalar path for mixed requests and small decode calls.
+    if (tokens.size >= 32 and np.all(seq == seq[0]) and np.all(np.diff(pos) == 1)
+            and 0 <= eos <= _UINT64_MASK and max(sizes) <= _UINT64_MASK
+            and all(0 <= off <= (1 << 63) - size for off, size in zip(offsets, sizes))):
+        sequence, start = int(seq[0]), int(pos[0])
+        state = output_states.get(sequence)
+        if state is not None and len(state.tokens) != ngram - 1:
+            raise ValueError("PLEHashState tokens must have ngram_size - 1 entries")
+        history = state.tokens if state is not None and state.next_position == start else (eos,) * (ngram - 1)
+        padded = np.empty(tokens.size + ngram - 1, dtype=np.uint64)
+        padded[:ngram - 1] = [int(t) & _UINT64_MASK for t in history]
+        padded[:max(0, ngram - 1 - start)] = eos
+        padded[ngram - 1:] = tokens
+        mixed = padded[ngram - 1:] * np.uint64(multipliers[0] & _UINT64_MASK)
+        cut = np.zeros(tokens.size, dtype=bool)
+        rows = np.empty((tokens.size, head_count), dtype=np.int64)
+        for distance in range(1, ngram):
+            first = ngram - 1 - distance
+            previous = padded[first:first + tokens.size]
+            cut |= previous == eos
+            mixed ^= np.where(cut, np.uint64(eos), previous) * np.uint64(multipliers[distance] & _UINT64_MASK)
+            for head in range((distance - 1) * per_ngram, distance * per_ngram):
+                rows[:, head] = mixed % np.uint64(sizes[head]) + np.uint64(offsets[head])
+        tail = (*history, *tokens[-(ngram - 1):].tolist())[-(ngram - 1):]
+        output_states[sequence] = PLEHashState(tuple(map(int, tail)), int(pos[-1]) + 1)
+        return rows, output_states
+
     snapshots: dict[int, PLEHashState] = {}
     first_positions: dict[int, int] = {}
     seen_positions: dict[int, list[int]] = {}

@@ -681,15 +681,23 @@ def _dequant_q6_k_blocks(blocks: np.ndarray) -> np.ndarray:
     return (d * q).reshape((n_blocks, QK_K))
 
 
+# One entry per possible packed byte. The two nibbles occupy separate halves
+# of a decoded block, not adjacent columns.
+_IQ4_NL_LOW = np.array(_IQ4_NL_KVALUES * 16, dtype=np.float32)
+_IQ4_NL_HIGH = np.repeat(np.array(_IQ4_NL_KVALUES, dtype=np.float32), 16)
+
+
 def _dequant_iq4_nl_blocks(blocks: np.ndarray) -> np.ndarray:
-    n_blocks = blocks.shape[0]
-    d, qs = _split(blocks, [2])
-    d = d.view(np.float16).astype(np.float32)
-    qs = qs.reshape((n_blocks, -1, 1, 16)) >> np.array([0, 4], dtype=np.uint8).reshape((1, 1, 2, 1))
-    qs = (qs & np.uint8(0x0F)).reshape((n_blocks, -1, 1))
-    kvalues = np.array(_IQ4_NL_KVALUES, dtype=np.int8).reshape(1, 1, 16)
-    qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1))
-    return d * qs
+    out = np.empty((len(blocks), 32), dtype=np.float32)
+    # Bound temporary index arrays on large sparse embedding gathers.
+    for start in range(0, len(blocks), 8192):
+        chunk = blocks[start:start + 8192]
+        dst = out[start:start + 8192]
+        codes = chunk[:, 2:]
+        dst[:, :16] = _IQ4_NL_LOW.take(codes, mode='clip')
+        dst[:, 16:] = _IQ4_NL_HIGH.take(codes, mode='clip')
+        dst *= chunk[:, :2].view(np.float16).astype(np.float32)
+    return out
 
 
 def _dequant_iq2_xs_blocks(blocks: np.ndarray) -> np.ndarray:

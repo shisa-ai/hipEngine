@@ -132,6 +132,30 @@ def test_ple_hash_rows_preserve_uint64_overflow_eos_cut_and_all_heads() -> None:
     assert states[7] == PLEHashState(tokens=(PLE_EOS, 30), next_position=4)
 
 
+@pytest.mark.parametrize('count', [31, 32, 33, 4096])
+@pytest.mark.parametrize('ngram', [2, 3, 5])
+def test_ple_prompt_matches_scalar_history_and_eos(count, ngram):
+    rng = np.random.default_rng(218)
+    tokens = rng.integers(0, 250000, count)
+    tokens[1::17] = PLE_EOS
+    options = dict(eos_token_id=PLE_EOS, layer_multipliers=[-3, 2**63 + 1, 7, 13, 17],
+                   head_offsets=PLE_HEAD_OFFSETS[:2 * (ngram - 1)],
+                   head_vocab_sizes=PLE_HEAD_SIZES[:2 * (ngram - 1)],
+                   heads_per_ngram=2, ngram_size=ngram)
+    initial = {7: PLEHashState(tuple(range(ngram - 1)), 1), 8: PLEHashState((2,), 9)}
+    rows, states = ple_hash_rows(tokens, positions=np.arange(1, count + 1), sequence_ids=[7] * count,
+                                states=initial, **options)
+    expected = []
+    state = initial
+    for start in range(0, count, 7):
+        chunk = tokens[start:start + 7]
+        part, state = ple_hash_rows(chunk, positions=np.arange(len(chunk)) + start + 1,
+                                   sequence_ids=[7] * len(chunk), states=state, **options)
+        expected.append(part)
+    np.testing.assert_array_equal(rows, np.concatenate(expected))
+    assert states == state
+
+
 def test_ple_hash_rows_are_chunk_invariant_and_request_local() -> None:
     kwargs = {
         "eos_token_id": PLE_EOS,

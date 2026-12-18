@@ -37,6 +37,16 @@ def test_ud_codec_exact_f32_and_row_boundaries(name):
     np.testing.assert_array_equal(actual.view(np.uint32), expected.reshape(actual.shape).view(np.uint32))
 
 
+def test_iq4_nl_large_noncontiguous_rows_match_reference_bits():
+    with np.load(FIXTURES / 'synthetic.npz') as fixture:
+        raw, expected = fixture['IQ4_NL_raw'], fixture['IQ4_NL_f32']
+    indices = np.arange(16401) % len(raw)
+    blocks = np.zeros((len(indices), 20), dtype=np.uint8)
+    blocks[:, 1:19] = raw[indices]
+    actual = dequantize_gguf_data(blocks[:, 1:19], GGMLQuantizationType.IQ4_NL)
+    np.testing.assert_array_equal(actual.view('u4'), expected.reshape(-1, 32)[indices].view('u4'))
+
+
 def test_ud_fixture_exercises_all_new_codebooks_signs_and_high_bits():
     with np.load(FIXTURES / 'synthetic.npz') as fixture:
         iq2, iq3 = fixture['IQ2_S_raw'], fixture['IQ3_S_raw']
