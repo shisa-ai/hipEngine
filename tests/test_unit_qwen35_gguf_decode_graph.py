@@ -23,6 +23,22 @@ from hipengine.runtime.qwen35_gguf_graph_lifetime import (
 from hipengine.runtime.qwen35_gguf_runner import Qwen35GGUFResidentSession
 
 
+def test_gfx1151_moe_pm4_crossover_and_fallbacks() -> None:
+    def route(steps: int, **kwargs) -> str:
+        return gguf_runner._resolve_gguf_decode_graph_submission_transport(
+            "hip_gfx1151", geometry=QWEN35_MOE_H2048_E256_GEOMETRY,
+            file_type_name="MOSTLY_Q4_K_M", replay_steps=steps, env={}, **kwargs,
+        )
+
+    assert route(47) == "hipgraph"
+    assert route(48) == "pm4"
+    assert route(127) == "pm4"
+    assert route(127, physical_rows=2) == "hipgraph"
+    assert route(127, steps_per_replay=2) == "hipgraph"
+    assert route(127, artifact_preset_key="other") == "hipgraph"
+    assert route(127, requested="hipgraph") == "hipgraph"
+
+
 def test_decode_graph_submission_transport_uses_backend_default_with_explicit_precedence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
