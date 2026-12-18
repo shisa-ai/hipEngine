@@ -666,4 +666,72 @@ def test_reference_router_bias_variants(tmp_path: Path):
     assert not np.allclose(base, other)
 
 
+def test_mtp_telemetry_publishes_server_accounting_block():
+    from hipengine.generation.nemochonk import NemochonkGenerator
+
+    stats = {
+        "iterations": 2,
+        "drafts_drafted": 5,
+        "drafts_accepted": 3,
+        "requested_budget": 3,
+        "candidate_budget": 3,
+        "depth_histogram": {"3": 1, "2": 1},
+    }
+    telemetry = NemochonkGenerator._mtp_telemetry(
+        stats,
+        prompt_tokens=7,
+        generated_tokens=6,
+        sampler_mode="greedy",
+        execution_path="nemochonk_mtp_device_resident",
+    )
+    assert telemetry.decode_state.execution_path == "nemochonk_mtp_device_resident"
+    assert telemetry.decode_state.generated_tokens == 6
+    block = telemetry.diagnostics["specdec2_mtp2"]
+    assert block["cycles"] == 2
+    assert block["generated_draft_tokens"] == 5
+    assert block["accepted_draft_tokens"] == 3
+    assert block["mtp_output_tokens"] == 5
+    assert block["ar_output_tokens_in_cycles"] == 0
+    assert block["selected_depth_histogram"] == {"2": 1, "3": 1}
+    assert block["provider_readiness"] == "ready"
+    assert block["plan_group_rows"] == 1
+    assert "output_spans" not in block
+
+
+def test_mtp_streaming_hook_buffers_blocking_output():
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import (
+        DecodeState,
+        FinishDetails,
+        GenerationOutput,
+        GenerationStreamChunk,
+        GenerationTelemetry,
+    )
+
+    class FakeGenerator:
+        def generate_speculative_mtp_detailed(self, request):
+            return (
+                GenerationOutput(
+                    text="OK",
+                    generated_token_ids=(1, 2),
+                    prompt_tokens=3,
+                    finish_details=FinishDetails(reason="length", length_limit=2),
+                    telemetry=GenerationTelemetry(
+                        decode_state=DecodeState(
+                            prompt_tokens=3,
+                            generated_tokens=2,
+                            execution_path="nemochonk_mtp_device_resident",
+                        )
+                    ),
+                ),
+            )
+
+    chunks = NemochonkGenerator.stream_speculative_mtp_detailed(FakeGenerator(), object())
+    assert len(chunks) == 1
+    assert isinstance(chunks[0], GenerationStreamChunk)
+    assert chunks[0].text == "OK"
+    assert chunks[0].generated_token_ids == (1, 2)
+    assert chunks[0].finish_details.reason == "length"
+
+
 __all__ = []

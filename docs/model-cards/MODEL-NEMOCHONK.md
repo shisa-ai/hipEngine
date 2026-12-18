@@ -165,6 +165,17 @@ libraries, 2026-12-18) against the pinned snapshot above:
   max_sequence_length=4096)`: `LLM.generate(...)` returned the continuation
   above and `LLM.generate(..., SamplingParams(..., speculative_mtp=True))`
   took the model-owned MTP route (`nemochonk_device_prefill_then_decode`).
+- HTTP serving qualification on `gfx1151` with `hipengine serve
+  --max-context-tokens 2048` (eager load, default startup chat and MTP smoke):
+  `/health`, `/v1/models`, non-streaming and streaming
+  `/v1/chat/completions`, greedy and sampled explicit `speculative_mtp`
+  requests, and two concurrent requests all succeeded. Explicit MTP responses
+  publish reconciled `specdec2_mtp2` accounting (`used: true`; the 8-token
+  greedy smoke drafted 6, accepted 5 in 2 cycles, with 7 MTP / 1 AR output
+  tokens and 87.5% MTP coverage). Buffered MTP streaming emits one content
+  chunk and completes. Startup timing was 12.64 s total (7.96 s warmup, 0.17 s
+  chat smoke, 2.74 s MTP smoke). Queue capacity is one, so concurrent requests
+  serialize.
 
 ### Measured throughput
 
@@ -246,9 +257,10 @@ elementwise/normalization glue.
   a same-host llama.cpp/vLLM/Gufo comparator remain open; no installed engine
   supports the snapshot on this host. The measured numbers above are a
   bring-up baseline, not a published cross-engine result.
-- **HTTP serve qualification.** `LLM.generate()` and the MTP route were
-  exercised directly; the OpenAI HTTP server path has not been qualified for
-  this model.
+- **HTTP serve qualification.** Single-request HTTP serving is qualified on
+  `gfx1151` for non-streaming, streaming, explicit MTP (including buffered
+  streaming) and serialized concurrent requests. True concurrent continuous
+  batching and paged KV remain open under the one-resident-request limit.
 
 ## Usage
 

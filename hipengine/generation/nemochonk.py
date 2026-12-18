@@ -13,9 +13,12 @@ import numpy as np
 
 from hipengine.generation.deadline import raise_if_generation_deadline_expired
 from hipengine.generation.registry import (
+    DecodeState,
     FinishDetails,
     GenerationOutput,
     GenerationRequest,
+    GenerationStreamChunk,
+    GenerationTelemetry,
     register_text_generator,
 )
 from hipengine.generation.sampling import (
@@ -516,6 +519,7 @@ class NemochonkGenerator:
             "verification_rows": 0,
             "mtp_forwards": 0,
             "emitted_tokens": 0,
+            "depth_histogram": {},
         }
         self.last_mtp_stats = None
         hidden = spec.hidden_size
@@ -594,6 +598,8 @@ class NemochonkGenerator:
                 if draft_logits_ptr == 0:
                     raise RuntimeError("MTP prefill returned no draft logits")
                 depth_controller = _mtp_depth_controller(self, mtp)
+                stats["requested_budget"] = depth_controller.max_depth
+                stats["candidate_budget"] = depth_controller.max_depth
                 while True:
                     raise_if_generation_deadline_expired(request)
                     stats["iterations"] += 1
@@ -601,6 +607,8 @@ class NemochonkGenerator:
                     remaining = request.max_tokens - len(generated)
                     budget = max(1, min(depth_controller.depth, remaining))
                     stats["drafts_drafted"] += budget
+                    depths = stats["depth_histogram"]
+                    depths[str(budget)] = depths.get(str(budget), 0) + 1
                     candidates: list[int] = []
                     cur_logits_ptr = draft_logits_ptr
                     cur_hidden_ptr = draft_hidden_ptr
@@ -706,6 +714,13 @@ class NemochonkGenerator:
             text=text,
             generated_token_ids=tuple(generated),
             prompt_tokens=len(prompt_ids),
+            telemetry=self._mtp_telemetry(
+                stats,
+                prompt_tokens=len(prompt_ids),
+                generated_tokens=len(generated),
+                sampler_mode=sampler_mode,
+                execution_path="nemochonk_mtp_device_resident",
+            ),
             finish_details=FinishDetails(
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
@@ -742,6 +757,7 @@ class NemochonkGenerator:
             "verification_rows": 0,
             "mtp_forwards": 0,
             "emitted_tokens": 0,
+            "depth_histogram": {},
         }
         self.last_mtp_stats = None
         row_logits, target_hidden = self._prefill_with_hidden(runner, prompt_ids)
@@ -821,6 +837,8 @@ class NemochonkGenerator:
             if draft_logits is None or draft_hidden is None:
                 raise RuntimeError("MTP prefill returned no draft logits")
             depth_controller = _mtp_depth_controller(self, mtp)
+            stats["requested_budget"] = depth_controller.max_depth
+            stats["candidate_budget"] = depth_controller.max_depth
             while True:
                 raise_if_generation_deadline_expired(request)
                 stats["iterations"] += 1
@@ -828,6 +846,8 @@ class NemochonkGenerator:
                 remaining = request.max_tokens - len(generated)
                 budget = max(1, min(depth_controller.depth, remaining))
                 stats["drafts_drafted"] += budget
+                depths = stats["depth_histogram"]
+                depths[str(budget)] = depths.get(str(budget), 0) + 1
                 candidates: list[int] = []
                 cur_logits = draft_logits
                 cur_hidden = draft_hidden
@@ -939,6 +959,13 @@ class NemochonkGenerator:
             text=text,
             generated_token_ids=tuple(generated),
             prompt_tokens=len(prompt_ids),
+            telemetry=self._mtp_telemetry(
+                stats,
+                prompt_tokens=len(prompt_ids),
+                generated_tokens=len(generated),
+                sampler_mode=sampler_mode,
+                execution_path="nemochonk_mtp_host_sampled",
+            ),
             finish_details=FinishDetails(
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
@@ -1109,6 +1136,84 @@ class NemochonkGenerator:
                 phase="decode",
             ),
         )
+
+    @staticmethod
+    def _mtp_telemetry(
+        stats: dict[str, Any],
+        *,
+        prompt_tokens: int,
+        generated_tokens: int,
+        sampler_mode: str,
+        execution_path: str,
+    ) -> GenerationTelemetry:
+        cycles = max(0, int(stats.get("iterations", 0)))
+        accepted = max(0, int(stats.get("drafts_accepted", 0)))
+        drafted = max(0, int(stats.get("drafts_drafted", 0)))
+        # The prompt-root token is emitted before the first speculative cycle;
+        # every later token comes from a committed verify cycle.
+        mtp_output_tokens = max(0, int(generated_tokens) - 1) if cycles > 0 else 0
+        histogram = {
+            str(int(depth)): int(count)
+            for depth, count in (stats.get("depth_histogram") or {}).items()
+            if int(count) > 0
+        }
+        accounting = {
+            "requested_budget": max(1, int(stats.get("requested_budget", 1))),
+            "candidate_budget": max(1, int(stats.get("candidate_budget", 1))),
+            "prompt_streaming": False,
+            "prompt_fallback_reason": None,
+            "activation_reason": None,
+            "provider_readiness": "ready",
+            "provider_decline_reason": None,
+            "provider_state_present": True,
+            "plan_group_rows": 1,
+            "plan_ar_only": False,
+            "plan_reason": "implemented_nemochonk_mtp_bf16_c1_chain",
+            "cycles": cycles,
+            "generated_draft_tokens": drafted,
+            "accepted_draft_tokens": accepted,
+            "selected_depth_histogram": histogram,
+            "mtp_output_tokens": mtp_output_tokens,
+            "ar_output_tokens_in_cycles": 0,
+            "first_fallback_position": None,
+            "ar_step_reason_counts": {},
+            "recoverable_failures": 0,
+            "failure_reason_counts": {},
+            "failure_reasons": [],
+        }
+        return GenerationTelemetry(
+            decode_state=DecodeState(
+                prompt_tokens=prompt_tokens,
+                generated_tokens=generated_tokens,
+                step_index=cycles,
+                sampler_mode=sampler_mode,
+                execution_path=execution_path,
+            ),
+            event="generation_complete",
+            diagnostics={"specdec2_mtp2": accounting},
+        )
+
+    def stream_speculative_mtp_detailed(
+        self, request: GenerationRequest
+    ) -> Sequence[GenerationStreamChunk]:
+        """Buffer one MTP request into a streaming chunk.
+
+        The sequential MTP loop commits a verify cycle at a time; exposing the
+        blocking result as one stream chunk lets the HTTP MTP route work
+        instead of refusing for a missing streaming hook.
+        """
+
+        chunks: list[GenerationStreamChunk] = []
+        for output in self.generate_speculative_mtp_detailed(request):
+            chunks.append(
+                GenerationStreamChunk(
+                    text=output.text,
+                    finish_details=output.finish_details,
+                    telemetry=output.telemetry,
+                    generated_token_ids=output.generated_token_ids,
+                )
+            )
+        return chunks
 
     # -- refusals ----------------------------------------------------------
     def _validate_request(self, request: GenerationRequest, *, speculative: bool = False) -> None:
