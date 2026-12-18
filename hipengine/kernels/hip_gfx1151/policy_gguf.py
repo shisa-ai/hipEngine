@@ -115,10 +115,14 @@ GGUF_BF16_C1_GRAPH_MIN_REPLAY_STEPS_BY_POLICY = {
 # Declaring nothing keeps BF16, tail4_hadamard_group32, and the INT8 production
 # layout on the same 128-transition gate.
 GGUF_DECODE_GRAPH_MIN_REPLAY_STEPS_BY_KV_STORAGE = {}
-# gfx1100 PM4 evidence does not admit architecture-specific packets on gfx1151.
+# Native PM4 works on gfx1151 for the Ornith Q4_K_M decode graph: direct
+# LLM.generate max_tokens=128 measured 2.832 s vs 2.995 s for hipgraph, with
+# bit-identical output, while max_tokens=16 lost to the ~52 ms instantiate and
+# max_tokens=32 was flat. Admit it from 48 replay steps.
 GGUF_DECODE_GRAPH_SUBMISSION_POLICIES = {
     (QWEN35_MOE_H2048_E256_GEOMETRY, "MOSTLY_Q4_K_M"): {
-        "transport": "hipgraph"
+        "transport": "pm4",
+        "min_replay_steps_by_physical_rows": {1: 48},
     },
 }
 # Qwen3.8 dense Q4_K packed C2 has 880 eager launches per transition. The exact

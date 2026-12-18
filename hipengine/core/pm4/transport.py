@@ -155,12 +155,13 @@ def register_builtin_submission_transports() -> None:
             SubmissionTransportKey(backend, "hipgraph"),
             _create_hipgraph_submission,
         )
-    for name in sorted(_NATIVE_TRANSPORTS):
-        _register_builtin_if_missing(
-            SubmissionTransportKey("hip_gfx1100", name),
-            _create_gfx1100_native_submission,
-            _create_gfx1100_submission_context,
-        )
+    for backend in ("hip_gfx1100", "hip_gfx1151"):
+        for name in sorted(_NATIVE_TRANSPORTS):
+            _register_builtin_if_missing(
+                SubmissionTransportKey(backend, name),
+                _create_native_submission,
+                _create_native_submission_context,
+            )
     _BUILTINS_REGISTERED = True
 
 
@@ -302,7 +303,7 @@ class HipGraphSubmission:
 
 @dataclass(slots=True)
 class NativeGraphSubmission:
-    """Retained direct-AQL or gfx1100 PM4 executable and queue owner."""
+    """Retained direct-AQL or PM4 executable and queue owner."""
 
     request: GraphSubmissionRequest
     name: str
@@ -399,7 +400,7 @@ class NativeGraphSubmission:
 
 @dataclass(slots=True)
 class NativeGraphSubmissionContext:
-    """One persistent gfx1100 ROCr queue shared by graph generations."""
+    """One persistent ROCr queue shared by graph generations."""
 
     backend: str
     gfx_arch: str
@@ -531,7 +532,14 @@ def _create_hipgraph_submission(
     return HipGraphSubmission(request=request, graph_exec=graph_exec)
 
 
-def _create_gfx1100_submission_context(
+def _native_arch_admitted(backend: str, gfx_arch: str) -> bool:
+    return (backend, gfx_arch) in {
+        ("hip_gfx1100", "gfx1100"),
+        ("hip_gfx1151", "gfx1151"),
+    }
+
+
+def _create_native_submission_context(
     backend: str,
     gfx_arch: str,
     runtime: Any,
@@ -539,9 +547,10 @@ def _create_gfx1100_submission_context(
 ) -> NativeGraphSubmissionContext:
     if selected not in _NATIVE_TRANSPORTS:
         raise ValueError("native submission context requires aql or pm4")
-    if backend != "hip_gfx1100" or gfx_arch != "gfx1100":
+    if not _native_arch_admitted(backend, gfx_arch):
         raise RuntimeError(
-            "in-tree native graph submission is admitted only for hip_gfx1100/gfx1100"
+            "in-tree native graph submission is admitted only for "
+            "hip_gfx1100/gfx1100 and hip_gfx1151/gfx1151"
         )
     stateful_registers = selected == "pm4"
     local_cache_dependencies = selected == "pm4"
@@ -563,15 +572,16 @@ def _create_gfx1100_submission_context(
     )
 
 
-def _create_gfx1100_native_submission(
+def _create_native_submission(
     request: GraphSubmissionRequest,
     selected: str,
 ) -> NativeGraphSubmission:
     if selected not in _NATIVE_TRANSPORTS:
         raise ValueError("native graph factory requires aql or pm4")
-    if request.backend != "hip_gfx1100" or request.gfx_arch != "gfx1100":
+    if not _native_arch_admitted(request.backend, request.gfx_arch):
         raise RuntimeError(
-            "in-tree native graph submission is admitted only for hip_gfx1100/gfx1100"
+            "in-tree native graph submission is admitted only for "
+            "hip_gfx1100/gfx1100 and hip_gfx1151/gfx1151"
         )
     manifest = inspect_hip_graph(
         request.runtime,

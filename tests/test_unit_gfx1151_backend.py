@@ -3331,7 +3331,8 @@ def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
         "GGUF_DECODE_GRAPH_SUBMISSION_POLICIES",
     ) == {
         (QWEN35_MOE_H2048_E256_GEOMETRY, "MOSTLY_Q4_K_M"): {
-            "transport": "hipgraph"
+            "transport": "pm4",
+            "min_replay_steps_by_physical_rows": {1: 48},
         }
     }
     assert (

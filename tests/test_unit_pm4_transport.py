@@ -33,15 +33,16 @@ def test_submission_transport_selection_is_default_hipgraph_and_environment_is_e
         select_submission_transport("   ", env={})
 
 
-def test_builtin_transport_registry_admits_native_only_on_exact_gfx1100_backend() -> None:
+def test_builtin_transport_registry_admits_native_only_on_exact_gfx1100_and_gfx1151_backends() -> None:
     register_builtin_submission_transports()
 
     assert callable(resolve_submission_transport_factory("hip_gfx1100", "hipgraph"))
     assert callable(resolve_submission_transport_factory("hip_gfx1151", "hipgraph"))
-    assert callable(resolve_submission_transport_factory("hip_gfx1100", "aql"))
-    assert callable(resolve_submission_transport_factory("hip_gfx1100", "pm4"))
-    with pytest.raises(MissingSubmissionTransportError, match="hip_gfx1151.*pm4"):
-        resolve_submission_transport_factory("hip_gfx1151", "pm4")
+    for backend in ("hip_gfx1100", "hip_gfx1151"):
+        assert callable(resolve_submission_transport_factory(backend, "aql"))
+        assert callable(resolve_submission_transport_factory(backend, "pm4"))
+    with pytest.raises(MissingSubmissionTransportError, match="hip_cuda.*pm4"):
+        resolve_submission_transport_factory("hip_cuda", "pm4")
 
 
 def test_hipgraph_submission_preserves_native_launch_and_checked_close() -> None:

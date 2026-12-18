@@ -8,7 +8,7 @@
 // redline-rocr/{pm4_gfx10.rs,packet.rs,runtime.rs}. The vendor packet matches
 // ROCm/rocm-systems@c0430a50286200ab0562f4733445cdee6e48d416
 // aqlprofile/src/core/amd_aql_pm4_ib_packet.h. This file deliberately supports
-// only exact gfx1100, zero-scratch wave32 kernels and fails closed otherwise.
+// only exact gfx1100/gfx1151, zero-scratch wave32 kernels and fails closed otherwise.
 
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -354,6 +354,8 @@ void queue_error_callback(hsa_status_t status, hsa_queue_t*, void* data) {
                                                std::memory_order_relaxed);
 }
 
+struct Module;
+
 struct Context {
   bool runtime_lease = false;
   hsa_agent_t gpu{0};
@@ -379,35 +381,9 @@ struct Context {
   uint32_t unretired_submissions = 0;
   bool usable = true;
   bool queue_active = false;
+  std::vector<std::unique_ptr<Module>> module_cache;
 
-  ~Context() noexcept {
-    // Construction-failure cleanup only. Explicit destruction performs the
-    // checked path first and clears these handles. If queue destruction fails,
-    // leak callback/runtime ownership rather than permit a callback UAF.
-    if (queue != nullptr) {
-      if (queue_active) (void)hsa_queue_inactivate(queue);
-      const hsa_status_t status = hsa_queue_destroy(queue);
-      if (status != HSA_STATUS_SUCCESS) {
-        (void)fault.release();
-        runtime_lease = false;
-        return;
-      }
-      queue = nullptr;
-      queue_active = false;
-    }
-    if (completion.handle != 0) {
-      (void)hsa_signal_destroy(completion);
-      completion.handle = 0;
-    }
-    fault.reset();
-    if (runtime_lease) {
-      try {
-        release_runtime();
-      } catch (...) {
-      }
-      runtime_lease = false;
-    }
-  }
+  ~Context() noexcept;
 };
 
 void close_context_resources(Context* context) {
@@ -488,6 +464,36 @@ struct Module {
     reader.handle = 0;
   }
 };
+
+Context::~Context() noexcept {
+  // Construction-failure cleanup only. Explicit destruction performs the
+  // checked path first and clears these handles. If queue destruction fails,
+  // leak callback/runtime ownership rather than permit a callback UAF.
+  module_cache.clear();
+  if (queue != nullptr) {
+    if (queue_active) (void)hsa_queue_inactivate(queue);
+    const hsa_status_t status = hsa_queue_destroy(queue);
+    if (status != HSA_STATUS_SUCCESS) {
+      (void)fault.release();
+      runtime_lease = false;
+      return;
+    }
+    queue = nullptr;
+    queue_active = false;
+  }
+  if (completion.handle != 0) {
+    (void)hsa_signal_destroy(completion);
+    completion.handle = 0;
+  }
+  fault.reset();
+  if (runtime_lease) {
+    try {
+      release_runtime();
+    } catch (...) {
+    }
+    runtime_lease = false;
+  }
+}
 
 uint16_t read_u16(const std::vector<uint8_t>& bytes, size_t offset) {
   if (offset > bytes.size() || bytes.size() - offset < 2) throw Error("truncated HSACO u16");
@@ -836,7 +842,7 @@ uint16_t kernel_header() {
 
 struct Executable {
   Context* context = nullptr;
-  std::vector<Module> modules;
+  std::vector<Module*> modules;
   std::vector<Dispatch> dispatches;
   std::vector<hsa_kernel_dispatch_packet_t> aql_packets;
   std::vector<uint32_t> pm4_words;
@@ -1167,7 +1173,7 @@ std::string executable_json(Executable* executable) {
       << ",\"module_records\":[";
   for (size_t index = 0; index < executable->modules.size(); ++index) {
     if (index != 0) out << ',';
-    const Module& module = executable->modules[index];
+    const Module& module = *executable->modules[index];
     out << "{\"index\":" << index << ",\"reader_handle\":" << module.reader.handle
         << ",\"executable_handle\":" << module.executable.handle
         << ",\"hsaco_bytes\":" << module.bytes.size() << '}';
@@ -1247,8 +1253,9 @@ int he_pm4_context_create(const char* pci_bdf, const char* gfx_target,
   return guarded(error, error_size, [&] {
     if (output == nullptr) throw Error("context output pointer is null");
     *output = nullptr;
-    if (gfx_target == nullptr || std::string(gfx_target) != "gfx1100")
-      throw Error("native PM4 core currently admits exact gfx1100 only");
+    if (gfx_target == nullptr ||
+        (std::string(gfx_target) != "gfx1100" && std::string(gfx_target) != "gfx1151"))
+      throw Error("native PM4 core currently admits exact gfx1100/gfx1151 only");
     std::unique_ptr<he_pm4_context> owner(new he_pm4_context());
     Context* context = &owner->value;
     acquire_runtime();
@@ -1340,6 +1347,10 @@ int he_pm4_context_destroy(he_pm4_context* opaque, char* error, size_t error_siz
       std::lock_guard<std::mutex> lock(context->mutex);
       if (context->children != 0)
         throw Error("cannot destroy PM4 context with live executables or buffers");
+      for (auto& module : context->module_cache) {
+        if (module) module->release_checked();
+      }
+      context->module_cache.clear();
       close_context_resources(context);
     }
     delete opaque;
@@ -1453,7 +1464,7 @@ int he_pm4_executable_create_ex(he_pm4_context* context_opaque, const he_pm4_nod
         throw Error("graph node has missing HSACO or symbol");
       size_t module_index = executable->modules.size();
       for (size_t candidate = 0; candidate < executable->modules.size(); ++candidate) {
-        const auto& bytes = executable->modules[candidate].bytes;
+        const auto& bytes = executable->modules[candidate]->bytes;
         if (bytes.size() == source.hsaco_size &&
             std::memcmp(bytes.data(), source.hsaco, source.hsaco_size) == 0) {
           module_index = candidate;
@@ -1461,11 +1472,26 @@ int he_pm4_executable_create_ex(he_pm4_context* context_opaque, const he_pm4_nod
         }
       }
       if (module_index == executable->modules.size()) {
-        const auto module_load_start = SteadyClock::now();
-        executable->modules.push_back(load_module(context, source.hsaco, source.hsaco_size));
-        executable->module_load_ns += elapsed_ns(module_load_start);
+        Module* cached = nullptr;
+        for (const auto& candidate : context->module_cache) {
+          const auto& bytes = candidate->bytes;
+          if (bytes.size() == source.hsaco_size &&
+              std::memcmp(bytes.data(), source.hsaco, source.hsaco_size) == 0) {
+            cached = candidate.get();
+            break;
+          }
+        }
+        if (cached == nullptr) {
+          const auto module_load_start = SteadyClock::now();
+          auto loaded = std::make_unique<Module>();
+          *loaded = load_module(context, source.hsaco, source.hsaco_size);
+          cached = loaded.get();
+          context->module_cache.push_back(std::move(loaded));
+          executable->module_load_ns += elapsed_ns(module_load_start);
+        }
+        executable->modules.push_back(cached);
       }
-      Module* module = &executable->modules[module_index];
+      Module* module = executable->modules[module_index];
       const auto kernel_resolve_start = SteadyClock::now();
       KernelInfo kernel = load_kernel(context, module, source.symbol);
       executable->kernel_resolve_ns += elapsed_ns(kernel_resolve_start);
@@ -1647,7 +1673,7 @@ int he_pm4_executable_destroy(he_pm4_executable* opaque, char* error, size_t err
     executable->timestamps.release_checked();
     executable->packet_images.release_checked();
     executable->kernargs.release_checked();
-    for (auto& module : executable->modules) module.release_checked();
+    executable->modules.clear();
     --context->children;
     delete opaque;
   });

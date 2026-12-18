@@ -1,4 +1,4 @@
-"""Guarded exact HIP/direct-AQL/retained-PM4 smoke on one gfx1100 HSACO."""
+"""Guarded exact HIP/direct-AQL/retained-PM4 smoke on one gfx1100/gfx1151 HSACO."""
 
 from __future__ import annotations
 
@@ -26,8 +26,10 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_same_hsaco_native_graph_direct_aql_and_pm4_are_bit_exact() -> None:
-    if "gfx1100" not in detect_hip_target_arches():
-        pytest.skip("initial native PM4 gate requires physical gfx1100")
+    arches = detect_hip_target_arches()
+    arch = "gfx1151" if "gfx1151" in arches else "gfx1100" if "gfx1100" in arches else None
+    if arch is None:
+        pytest.skip("native PM4 gate requires physical gfx1100 or gfx1151")
 
     from hipengine.core.hip import get_hip_runtime
     from hipengine.core.memory import (
@@ -71,10 +73,10 @@ def test_same_hsaco_native_graph_direct_aql_and_pm4_are_bit_exact() -> None:
             runtime=runtime,
         )
         graph = runtime.stream_end_capture(stream)
-        manifest = inspect_hip_graph(runtime, graph, gfx_arch="gfx1100", stream=stream)
+        manifest = inspect_hip_graph(runtime, graph, gfx_arch=arch, stream=stream)
         graph_exec = runtime.graph_instantiate(graph)
 
-        context = NativePm4Context.create(pci_bdf=runtime.device_pci_bus_id(), gfx_arch="gfx1100")
+        context = NativePm4Context.create(pci_bdf=runtime.device_pci_bus_id(), gfx_arch=arch)
         executable = context.instantiate(manifest, timestamps=True)
         with pytest.raises(NativePm4Error, match="live executables"):
             context.close()
@@ -111,7 +113,10 @@ def test_same_hsaco_native_graph_direct_aql_and_pm4_are_bit_exact() -> None:
         assert provenance["pm4_dwords"] > 0
         assert provenance["timestamp_address"] != 0
         assert provenance["timestamp_bytes"] == 16
-        assert provenance["timestamp_frequency"] == 100_000_000
+        if arch == "gfx1100":
+            assert provenance["timestamp_frequency"] == 100_000_000
+        else:
+            assert provenance["timestamp_frequency"] > 0
         assert provenance["timestamp_begin"] > 0
         assert provenance["timestamp_end"] >= provenance["timestamp_begin"]
         assert provenance["timestamp_ticks"] > 0
@@ -158,6 +163,21 @@ def test_same_hsaco_native_graph_direct_aql_and_pm4_are_bit_exact() -> None:
         assert context_provenance["submissions"] == 4
         assert context_provenance["callback_status"] == 0
         assert context_provenance["usable"] is True
+
+        second = context.instantiate(manifest, timestamps=True)
+        try:
+            second_provenance = second.provenance()
+            assert second_provenance["module_load_ns"] == 0
+            assert (
+                second_provenance["module_records"][0]["reader_handle"]
+                == provenance["module_records"][0]["reader_handle"]
+            )
+            assert (
+                second_provenance["module_records"][0]["executable_handle"]
+                == provenance["module_records"][0]["executable_handle"]
+            )
+        finally:
+            second.close()
     finally:
         if executable is not None:
             executable.close()
