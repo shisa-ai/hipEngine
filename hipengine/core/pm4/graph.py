@@ -17,6 +17,7 @@ from hipengine.core.hip import (
     HipDim3,
     HipKernelNodeParams,
 )
+from hipengine.core.module_kernels import module_kernel
 from hipengine.core.pm4.elf import extract_elf_section, select_amdgpu_code_object
 from hipengine.core.pm4.errors import Pm4InspectionError
 from hipengine.core.pm4.kernarg import LaunchContext, pack_kernel_node_params
@@ -321,6 +322,7 @@ def inspect_hip_graph(
     order = topological_order(handles, edges)
 
     dso_cache: dict[Path, _DsoImage] = {}
+    module_cache: dict[tuple[Path, str], tuple[str, Path, _DsoImage, AmdgpuKernelMetadata]] = {}
     function_cache: dict[int, tuple[str, Path, _DsoImage, AmdgpuKernelMetadata]] = {}
     metadata_by_handle: dict[int, AmdgpuKernelMetadata] = {}
     manifests: list[KernelNodeManifest] = []
@@ -338,33 +340,65 @@ def inspect_hip_graph(
             raise Pm4InspectionError(f"HIP kernel node {handle:#x} has a null function")
         resolved = function_cache.get(function)
         if resolved is None:
-            try:
+            module = module_kernel(function)
+            if module is not None:
+                root, module_path = module
+                try:
+                    path = Path(module_path).expanduser().resolve(strict=True)
+                except (OSError, TypeError) as exc:
+                    raise Pm4InspectionError(
+                        f"cannot resolve module kernel artifact for {root!r}"
+                    ) from exc
+                key = (path, root)
+                cached = module_cache.get(key)
+                if cached is None:
+                    phase_start_ns = time.perf_counter_ns()
+                    data = _read_stable(path)
+                    kernels = parse_amdgpu_kernels(data)
+                    metadata = resolve_kernel_metadata(kernels, root)
+                    digest = hashlib.sha256(data).hexdigest()
+                    image = _DsoImage(
+                        path=path,
+                        sha256=digest,
+                        fatbin_sha256=digest,
+                        target_id=f"amdgcn-amd-amdhsa--{gfx_arch}",
+                        hsaco=data,
+                        hsaco_sha256=digest,
+                        kernels=kernels,
+                    )
+                    cached = (metadata.name, path, image, metadata)
+                    module_cache[key] = cached
+                    metadata_resolution_ns += time.perf_counter_ns() - phase_start_ns
+                resolved = cached
+                function_cache[function] = resolved
+            else:
+                try:
+                    phase_start_ns = time.perf_counter_ns()
+                    name = runtime.kernel_name_ref_by_ptr(function, stream)
+                    function_resolution_ns += time.perf_counter_ns() - phase_start_ns
+                except Exception as exc:
+                    raise Pm4InspectionError(
+                        f"cannot resolve HIP kernel node {handle:#x} name"
+                    ) from exc
+                if not name or "\0" in name:
+                    raise Pm4InspectionError("HIP returned an invalid kernel name")
+                try:
+                    phase_start_ns = time.perf_counter_ns()
+                    path = Path(dso_resolver(function)).expanduser().resolve(strict=True)
+                    dso_resolution_ns += time.perf_counter_ns() - phase_start_ns
+                except (OSError, TypeError) as exc:
+                    raise Pm4InspectionError(f"cannot resolve DSO for kernel {name!r}") from exc
+                dso = dso_cache.get(path)
+                if dso is None:
+                    phase_start_ns = time.perf_counter_ns()
+                    dso = _load_dso(path, gfx_arch)
+                    dso_load_ns += time.perf_counter_ns() - phase_start_ns
+                    dso_cache[path] = dso
                 phase_start_ns = time.perf_counter_ns()
-                name = runtime.kernel_name_ref_by_ptr(function, stream)
-                function_resolution_ns += time.perf_counter_ns() - phase_start_ns
-            except Exception as exc:
-                raise Pm4InspectionError(
-                    f"cannot resolve HIP kernel node {handle:#x} name"
-                ) from exc
-            if not name or "\0" in name:
-                raise Pm4InspectionError("HIP returned an invalid kernel name")
-            try:
-                phase_start_ns = time.perf_counter_ns()
-                path = Path(dso_resolver(function)).expanduser().resolve(strict=True)
-                dso_resolution_ns += time.perf_counter_ns() - phase_start_ns
-            except (OSError, TypeError) as exc:
-                raise Pm4InspectionError(f"cannot resolve DSO for kernel {name!r}") from exc
-            dso = dso_cache.get(path)
-            if dso is None:
-                phase_start_ns = time.perf_counter_ns()
-                dso = _load_dso(path, gfx_arch)
-                dso_load_ns += time.perf_counter_ns() - phase_start_ns
-                dso_cache[path] = dso
-            phase_start_ns = time.perf_counter_ns()
-            metadata = resolve_kernel_metadata(dso.kernels, name)
-            metadata_resolution_ns += time.perf_counter_ns() - phase_start_ns
-            resolved = (name, path, dso, metadata)
-            function_cache[function] = resolved
+                metadata = resolve_kernel_metadata(dso.kernels, name)
+                metadata_resolution_ns += time.perf_counter_ns() - phase_start_ns
+                resolved = (name, path, dso, metadata)
+                function_cache[function] = resolved
         name, path, dso, metadata = resolved
         metadata_by_handle[handle] = metadata
 
