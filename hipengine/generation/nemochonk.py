@@ -1566,6 +1566,8 @@ class NemochonkResidentModelRunner:
             raise ValueError(
                 f"NemoChonk resident capacity must be within [1, {self.MAX_CAPACITY}]"
             )
+        self._prefill_chunk_size = 512
+        self._packed_prefill_override: int | None = None
         self._device_runner: NemochonkDeviceRunner | None = None
         self._mtp_runner: NemochonkMTPDeviceRunner | None = None
         self._rows: dict[int, _NemochonkResidentRow] = {}
@@ -1607,12 +1609,61 @@ class NemochonkResidentModelRunner:
         configure = getattr(self.generator, "configure_engine_loop", None)
         if callable(configure):
             configure(config)
+        self._prefill_chunk_size = max(
+            1, int(getattr(config, "max_prefill_chunk_tokens", 512))
+        )
         if getattr(self.generator, "_prefix_cache_mode", "off") == "off":
             self._prefix_checkpoint_key = None
             self._prefix_checkpoint_tokens = ()
             self._prefix_checkpoint_at = None
             if self._device_runner is not None:
                 self._device_runner.clear_prefix_checkpoint()
+
+    @property
+    def packed_prefill_max_rows(self) -> int:
+        """Pack only rows whose next chunks fit one device prefill call.
+
+        Longer prompts keep one row per work item so ``protect_ttft`` does not
+        hold an early completed row behind a multi-row long-prompt work item.
+        """
+
+        if self._packed_prefill_override is not None:
+            return max(1, min(int(self._packed_prefill_override), self.capacity))
+        if self._device_runner is None:
+            return 1
+        budget = int(self._device_runner.max_tokens)
+        chunk_size = max(1, int(self._prefill_chunk_size))
+        rows = [
+            row
+            for row in self._rows.values()
+            if row.prefill_tokens_seen < len(row.prompt_ids)
+        ]
+        if len(rows) <= 1:
+            return 1
+        total = 0
+        selected = 0
+        for row in rows:
+            remaining = len(row.prompt_ids) - int(row.prefill_tokens_seen)
+            if remaining <= 0:
+                continue
+            next_chunk = min(remaining, chunk_size, budget)
+            if total + next_chunk > budget:
+                break
+            total += next_chunk
+            selected += 1
+            if selected >= self.capacity:
+                break
+        return max(1, selected)
+
+    @packed_prefill_max_rows.setter
+    def packed_prefill_max_rows(self, value: int | None) -> None:
+        if value is None:
+            self._packed_prefill_override = None
+            return
+        resolved = int(value)
+        if resolved <= 0:
+            raise ValueError("packed_prefill_max_rows override must be positive")
+        self._packed_prefill_override = resolved
 
     def prompt_tokens(self, prompt: Any) -> tuple[int, ...]:
         if isinstance(prompt, str):
@@ -1860,15 +1911,22 @@ class NemochonkResidentModelRunner:
         self,
         row: _NemochonkResidentRow,
         logits_ptr: int,
+        *,
+        row_index: int = 0,
+        row_count: int = 1,
     ) -> int:
         device = self._require_device_runner()
         request = row.request
+        index = int(row_index)
+        if index < 0 or index >= int(row_count):
+            raise ValueError("logits row index is outside the selected rows")
         if _greedy_device_path_allowed(request):
-            token_id = int(device.argmax_logits(logits_ptr, 1)[0])
+            row_ptr = logits_ptr + index * self.generator.spec.vocab_size * 4
+            token_id = int(device.argmax_logits(row_ptr, 1)[0])
             row.sampling.observe(token_id)
             row.sampler_mode = "greedy"
         else:
-            logits = device.copy_logits_row(logits_ptr, 0, 1)
+            logits = device.copy_logits_row(logits_ptr, index, int(row_count))
             selection = select_token(
                 logits,
                 request,
@@ -2381,6 +2439,7 @@ class NemochonkResidentModelRunner:
         if not commit:
             raise ValueError("NemoChonk resident prefill requires commit=True")
         device = self._require_device_runner()
+        active_rows: list[_NemochonkResidentRow] = []
         for request_id, token_row in zip(
             work.request_ids, work.token_rows, strict=True
         ):
@@ -2415,83 +2474,97 @@ class NemochonkResidentModelRunner:
             row.prefill_tokens_seen += len(chunk)
             if int(row.request.max_tokens) == 0:
                 continue
-            prompt_complete = row.prefill_tokens_seen == len(row.prompt_ids)
-            if prompt_complete:
-                while row.position < row.prefill_tokens_seen:
-                    take = min(
-                        device.max_tokens,
-                        row.prefill_tokens_seen - row.position,
+            active_rows.append(row)
+        if not active_rows:
+            return
+        hidden = device.spec.hidden_size
+        while True:
+            batch_entries: list[tuple[_NemochonkResidentRow, tuple[int, ...], bool, int]] = []
+            total_tokens = 0
+            for row in active_rows:
+                deadline_request = row.lifetime or row.request
+                raise_if_generation_deadline_expired(deadline_request)
+                prompt_complete = row.prefill_tokens_seen == len(row.prompt_ids)
+                if prompt_complete:
+                    remaining = row.prefill_tokens_seen - row.position
+                    if remaining <= 0:
+                        continue
+                    take = min(device.max_tokens, remaining)
+                    is_last = row.position + take == row.prefill_tokens_seen
+                else:
+                    # Buffer scheduler prefill chunks until a full device chunk
+                    # is available so W8/BF16 route selection matches serial
+                    # prefill regardless of the scheduler chunk size.
+                    if row.prefill_tokens_seen - row.position < device.max_tokens:
+                        continue
+                    take = device.max_tokens
+                    is_last = False
+                if batch_entries and total_tokens + take > device.max_tokens:
+                    continue
+                part = row.prompt_ids[row.position : row.position + take]
+                hidden_dst = (
+                    row.prompt_hidden_ptr + int(row.position) * hidden * 2
+                    if row.speculative
+                    else 0
+                )
+                batch_entries.append((row, part, is_last, hidden_dst))
+                total_tokens += take
+                if total_tokens >= device.max_tokens:
+                    break
+            if not batch_entries:
+                break
+            segments = [
+                NemochonkBatchSegment(
+                    slot=int(row.slot),
+                    token_ids=part,
+                    start_pos=int(row.position),
+                )
+                for row, part, _is_last, _hidden_dst in batch_entries
+            ]
+            selected_indices = tuple(
+                index
+                for index, (_row, _part, is_last, _hidden_dst) in enumerate(
+                    batch_entries
+                )
+                if is_last
+            )
+            logits_ptr, _ = device.forward_batch(
+                segments,
+                all_logits=False,
+                compute_logits=bool(selected_indices),
+                segment_hidden_dsts=tuple(
+                    hidden_dst for _row, _part, _is_last, hidden_dst in batch_entries
+                ),
+                logit_segment_indices=(
+                    selected_indices if selected_indices else None
+                ),
+            )
+            selected_output_index = {
+                batch_index: output_index
+                for output_index, batch_index in enumerate(selected_indices)
+            }
+            for batch_index, (row, part, is_last, _hidden_dst) in enumerate(
+                batch_entries
+            ):
+                row.position += len(part)
+                self._advance_speculative_mtp_prefill(
+                    row, device, up_to=row.position
+                )
+                self._maybe_save_prefix_checkpoint(row, row.position)
+                if is_last:
+                    if logits_ptr == 0:
+                        raise RuntimeError(
+                            "NemoChonk prompt pass returned no logits"
+                        )
+                    root_token = self._select_next_single(
+                        row,
+                        logits_ptr,
+                        row_index=selected_output_index[batch_index],
+                        row_count=len(selected_indices),
                     )
-                    part = row.prompt_ids[
-                        row.position : row.position + take
-                    ]
-                    is_last = row.position + len(part) == row.prefill_tokens_seen
-                    hidden_dst = (
-                        row.prompt_hidden_ptr
-                        + int(row.position) * device.spec.hidden_size * 2
-                        if row.speculative
-                        else 0
-                    )
-                    logits_ptr, _ = device.forward_batch(
-                        [
-                            NemochonkBatchSegment(
-                                slot=int(row.slot),
-                                token_ids=part,
-                                start_pos=int(row.position),
-                            )
-                        ],
-                        all_logits=False,
-                        compute_logits=is_last,
-                        hidden_dst=hidden_dst,
-                    )
-                    row.position += len(part)
-                    self._advance_speculative_mtp_prefill(
-                        row, device, up_to=row.position
-                    )
-                    self._maybe_save_prefix_checkpoint(row, row.position)
-                    if is_last:
-                        if logits_ptr == 0:
-                            raise RuntimeError(
-                                "NemoChonk prompt pass returned no logits"
-                            )
-                        root_token = self._select_next_single(row, logits_ptr)
-                        if row.speculative:
-                            self._prime_speculative_row(row, device, root_token)
-            else:
-                # Buffer scheduler prefill chunks until a full device chunk is
-                # available so W8/BF16 route selection matches serial prefill
-                # regardless of the scheduler chunk size.
-                while (
-                    row.prefill_tokens_seen - row.position
-                    >= device.max_tokens
-                ):
-                    part = row.prompt_ids[
-                        row.position : row.position + device.max_tokens
-                    ]
-                    hidden_dst = (
-                        row.prompt_hidden_ptr
-                        + int(row.position) * device.spec.hidden_size * 2
-                        if row.speculative
-                        else 0
-                    )
-                    device.forward_batch(
-                        [
-                            NemochonkBatchSegment(
-                                slot=int(row.slot),
-                                token_ids=part,
-                                start_pos=int(row.position),
-                            )
-                        ],
-                        all_logits=False,
-                        compute_logits=False,
-                        hidden_dst=hidden_dst,
-                    )
-                    row.position += len(part)
-                    self._advance_speculative_mtp_prefill(
-                        row, device, up_to=row.position
-                    )
-                    self._maybe_save_prefix_checkpoint(row, row.position)
-            raise_if_generation_deadline_expired(deadline_request)
+                    if row.speculative:
+                        self._prime_speculative_row(row, device, root_token)
+                raise_if_generation_deadline_expired(row.lifetime or row.request)
 
     def decode_batch(
         self,

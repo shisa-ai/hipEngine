@@ -2758,6 +2758,225 @@ def test_generator_resident_prefix_ttl_expires(tmp_path: Path):
         fresh.close()
 
 
+def test_device_forward_batch_selected_logits_and_segment_hidden(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkBatchSegment,
+        NemochonkDeviceRunner,
+    )
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path,
+        "*",
+        context_length=64,
+        state_slots=2,
+        kv_page_size=16,
+        kv_pool_pages=8,
+        index_topk=8,
+    )
+    try:
+        hidden = int(spec.hidden_size)
+        prompts = (tuple(range(10, 22)), tuple(range(30, 42)))
+        serial_logits = []
+        serial_hidden = []
+        for slot, prompt in enumerate(prompts):
+            buffer_ptr = runner.allocator.alloc(len(prompt) * hidden * 2)
+            logits_ptr, _ = runner.forward_batch(
+                [NemochonkBatchSegment(slot, prompt, 0)],
+                compute_logits=True,
+                hidden_dst=buffer_ptr,
+            )
+            serial_logits.append(runner.copy_logits_row(logits_ptr, 0, 1).copy())
+            host = np.empty(len(prompt) * hidden, dtype=np.uint16)
+            runner.runtime.memcpy(
+                host.ctypes.data,
+                buffer_ptr,
+                host.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            serial_hidden.append(host)
+            runner.allocator.free(buffer_ptr)
+            runner.reset_slot(slot)
+
+        batch_hidden_ptrs = [
+            runner.allocator.alloc(len(prompt) * hidden * 2)
+            for prompt in prompts
+        ]
+        try:
+            batch_logits, _ = runner.forward_batch(
+                [
+                    NemochonkBatchSegment(slot, prompt, 0)
+                    for slot, prompt in enumerate(prompts)
+                ],
+                compute_logits=True,
+                segment_hidden_dsts=tuple(batch_hidden_ptrs),
+                logit_segment_indices=(0, 1),
+            )
+            for index, prompt in enumerate(prompts):
+                got_logits = runner.copy_logits_row(batch_logits, index, 2)
+                np.testing.assert_allclose(
+                    got_logits, serial_logits[index], atol=2e-5, rtol=2e-5
+                )
+                assert int(np.argmax(got_logits)) == int(
+                    np.argmax(serial_logits[index])
+                )
+                host = np.empty(len(prompt) * hidden, dtype=np.uint16)
+                runner.runtime.memcpy(
+                    host.ctypes.data,
+                    batch_hidden_ptrs[index],
+                    host.nbytes,
+                    HipMemcpyKind.DEVICE_TO_HOST,
+                )
+                np.testing.assert_array_equal(host, serial_hidden[index])
+        finally:
+            for pointer in batch_hidden_ptrs:
+                runner.allocator.free(pointer)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_generator_resident_prefill_batches_short_rows(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    prompts = tuple(
+        tuple((row * 11 + offset * 7) % 200 + 1 for offset in range(64))
+        for row in range(8)
+    )
+
+    def make_generator():
+        return NemochonkGenerator(
+            model_path=path,
+            weight_index=index,
+            model_plugin=NEMOCHONK,
+            backend="hip_gfx1151",
+            context_length=1024,
+        )
+
+    packed_gen = make_generator()
+    serial_gen = make_generator()
+    packed_adapter = SubmitPollTextGenerator(
+        packed_gen,
+        capacity=8,
+        config=EngineLoopConfig(
+            max_active_requests=8,
+            max_prefill_chunk_tokens=512,
+            prefill_decode_policy="protect_ttft",
+            prefix_cache="off",
+        ),
+    )
+    serial_adapter = SubmitPollTextGenerator(
+        serial_gen,
+        capacity=8,
+        config=EngineLoopConfig(
+            max_active_requests=8,
+            max_prefill_chunk_tokens=512,
+            prefill_decode_policy="protect_ttft",
+            prefix_cache="off",
+        ),
+    )
+    serial_adapter._runner.packed_prefill_max_rows = 1
+    prefill_calls: list[tuple[int, int]] = []
+    original_forward_batch = NemochonkDeviceRunner.forward_batch
+
+    def recording_forward_batch(self, segments, *args, **kwargs):
+        if kwargs.get("logit_segment_indices") is not None:
+            prefill_calls.append(
+                (
+                    len(segments),
+                    sum(len(segment.token_ids) for segment in segments),
+                )
+            )
+        return original_forward_batch(self, segments, *args, **kwargs)
+
+    NemochonkDeviceRunner.forward_batch = recording_forward_batch
+    try:
+        requests = [
+            GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            for prompt in prompts
+        ]
+        submissions = [
+            packed_adapter.submit_detailed(request) for request in requests
+        ]
+        assert packed_adapter._runner.packed_prefill_max_rows == 8
+        ticks = 0
+        while not all(
+            packed_adapter.generation_complete(submission)
+            for submission in submissions
+        ):
+            packed_adapter.poll(max_ticks=1)
+            ticks += 1
+            if ticks > 800:
+                raise RuntimeError("packed resident prefill stalled")
+        packed = [
+            packed_adapter.take_result(submission)[0]
+            for submission in submissions
+        ]
+        expected = [
+            serial_adapter.generate_detailed(request)[0] for request in requests
+        ]
+        for want, got in zip(expected, packed, strict=True):
+            assert got.generated_token_ids == want.generated_token_ids
+            assert got.text == want.text
+        assert (8, 512) in prefill_calls
+    finally:
+        NemochonkDeviceRunner.forward_batch = original_forward_batch
+        packed_adapter.close()
+        serial_adapter.close()
+        packed_gen.close()
+        serial_gen.close()
+
+    long_gen = make_generator()
+    long_adapter = SubmitPollTextGenerator(
+        long_gen,
+        capacity=8,
+        config=EngineLoopConfig(
+            max_active_requests=8,
+            max_prefill_chunk_tokens=512,
+            prefill_decode_policy="protect_ttft",
+            prefix_cache="off",
+        ),
+    )
+    try:
+        long_prompt = tuple(
+            (offset * 7 + offset * 3) % 200 + 1 for offset in range(512)
+        )
+        for _ in range(2):
+            long_adapter.submit_detailed(
+                GenerationRequest(
+                    prompts=(long_prompt,),
+                    max_tokens=1,
+                    temperature=0.0,
+                    top_p=1.0,
+                    ignore_eos=True,
+                )
+            )
+        assert long_adapter._runner.packed_prefill_max_rows == 1
+    finally:
+        long_adapter.close()
+        long_gen.close()
+
+
 def test_generator_resident_radix_prefix_reuses_without_session_key(tmp_path: Path):
     from hipengine.generation.engine_loop import (
         EngineLoopConfig,

@@ -96,7 +96,14 @@ def run_chunk_equivalence(
     original = device.forward_batch
     state: dict[str, Any] = {"prompt_len": 0, "schedule": [], "logits": []}
 
-    def wrapped(segments, *, all_logits=False, compute_logits=True, hidden_dst=0):
+    def wrapped(
+        segments,
+        *,
+        all_logits=False,
+        compute_logits=True,
+        hidden_dst=0,
+        **kwargs,
+    ):
         prompt_len = int(state["prompt_len"])
         call = [
             (int(segment.slot), int(segment.start_pos), len(segment.token_ids))
@@ -108,6 +115,7 @@ def run_chunk_equivalence(
             all_logits=all_logits,
             compute_logits=compute_logits,
             hidden_dst=hidden_dst,
+            **kwargs,
         )
         if prefill_call:
             state["schedule"].extend(call)

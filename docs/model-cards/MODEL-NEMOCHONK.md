@@ -76,7 +76,7 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 101 passed
+  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 103 passed
   (spec, loader, tokenizer, reference, MXFP4/E4M3 quantization, FP8
   indexer/KV/MTP paths, GDP, sparse indexer, MXFP4 grouped and sorted experts,
   paged `KVLiveSpans` sparse MQA/indexer, shared prefix pages and copy-on-write,
@@ -322,9 +322,19 @@ accepted on this repeated prompt:
 | 4 | 2.293 | 2.040 | 62.74 tok/s | 15.69 tok/s | 2.385 | 1.419 | 90.21 tok/s |
 | 8 | 4.572 | 3.150 | 81.26 tok/s | 10.16 tok/s | 4.767 | 2.647 | 96.71 tok/s |
 
-The prefill column is sequential per request in the resident runner. Decode
-gains come from sharing dense projection and LM-head weight reads; routed
-expert banks, GDP recurrence and per-slot attention still scale with the
+The table's prefill column predates multi-request prefill batching (sequential
+per request in the resident runner). With batching, the runner packs resident
+rows whose next scheduler chunks fit one 512-token device prefill call and
+keeps longer rows one per work item to preserve TTFT. Same-host A/B on eight
+distinct 64-token prompts with 32 decode tokens (median of two runs):
+serial vs packed prefill/TTFT was AR 4.605 vs 2.182 s and MTP 4.809 vs
+2.398 s; full run was AR 8.049 vs 5.656 s and MTP 9.083 vs 6.794 s. Decode
+aggregate was unchanged within noise (AR 74.33 vs 73.70 tok/s, MTP 59.89 vs
+58.23 tok/s) and AR/MTP outputs were token-identical between arms. For eight
+512-token prompts the dynamic packing policy kept one row per work item
+(AR prefill 17.111 vs 17.063 s, MTP 17.585 vs 17.574 s; outputs identical).
+Decode gains come from sharing dense projection and LM-head weight reads;
+routed expert banks, GDP recurrence and per-slot attention still scale with the
 number of active rows. With eight distinct 64-token prompts (same 32 decode
 tokens), adaptive MTP accepted 179 of 213 drafts (84.0%) and measured 59.8
 tok/s aggregate decode against 74.3 tok/s AR on the same host.
@@ -391,7 +401,10 @@ elementwise/normalization glue.
   prompts up to 14,150 tokens with explicit 16,384 context. Boundary,
   dispatch, sparse-index validity, product AR/MTP parity, memory scaling,
   3000-token AR/MTP generation, scheduler chunk-size equivalence, and paged
-  pool pressure/eviction/TTL at 8192 and 16384 are validated. Long-context
+  pool pressure/eviction/TTL at 8192 and 16384 are validated. Multi-request
+  prefill batching (short chunks packed into one device call, long chunks
+  one row per work item) is validated with serial-vs-packed token parity and
+  selected-logits/segment-hidden parity. Long-context
   sampled MTP, generation beyond 3000 tokens, and capacity-8 simultaneous
   full-context pool saturation remain unmeasured; paged pressure was measured
   with one active slot against the minimum legal pool.

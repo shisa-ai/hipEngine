@@ -1708,6 +1708,7 @@ class NemochonkDeviceRunner:
         self._alloc_bf16("ffn_update", t * hidden)
         self._alloc_bf16("routed_update", t * hidden)
         self._alloc_bf16("final_hidden", t * hidden)
+        self._alloc_bf16("lm_rows", self.MAX_LOGIT_ROWS * hidden)
         self._alloc_bf16("gdp_in", t * gdp_in)
         self._alloc_bf16("gdp_conv", t * gdp_conv)
         self._alloc_bf16("gdp_gate", t * gdp_out)
@@ -3339,6 +3340,8 @@ class NemochonkDeviceRunner:
         compute_logits: bool = True,
         return_hidden: bool = False,
         hidden_dst: int = 0,
+        segment_hidden_dsts: Sequence[int] | None = None,
+        logit_segment_indices: Sequence[int] | None = None,
         exact_arithmetic: bool = False,
         save_snapshots: bool = False,
     ) -> tuple[int, int]:
@@ -3368,6 +3371,8 @@ class NemochonkDeviceRunner:
                 return_hidden=return_hidden,
                 device_outputs=True,
                 hidden_dst=int(hidden_dst),
+                segment_hidden_dsts=segment_hidden_dsts,
+                logit_segment_indices=logit_segment_indices,
                 save_snapshots=save_snapshots,
             )
         finally:
@@ -3384,6 +3389,8 @@ class NemochonkDeviceRunner:
         return_hidden: bool = False,
         device_outputs: bool = True,
         hidden_dst: int = 0,
+        segment_hidden_dsts: Sequence[int] | None = None,
+        logit_segment_indices: Sequence[int] | None = None,
         save_snapshots: bool = False,
     ) -> Any:
         spec = self.spec
@@ -3425,6 +3432,42 @@ class NemochonkDeviceRunner:
                 "device all_logits supports at most "
                 f"{self.MAX_LOGIT_ROWS} rows"
             )
+        resolved_segment_hidden: tuple[int, ...] | None = None
+        if segment_hidden_dsts is not None:
+            if hidden_dst:
+                raise ValueError(
+                    "forward_batch cannot combine hidden_dst and segment_hidden_dsts"
+                )
+            resolved_segment_hidden = tuple(int(value) for value in segment_hidden_dsts)
+            if len(resolved_segment_hidden) != len(parsed):
+                raise ValueError(
+                    "segment_hidden_dsts must have one entry per segment"
+                )
+            if any(value < 0 for value in resolved_segment_hidden):
+                raise ValueError("segment_hidden_dsts entries must be non-negative")
+        resolved_logit_indices: tuple[int, ...] | None = None
+        if logit_segment_indices is not None:
+            if all_logits:
+                raise ValueError(
+                    "forward_batch cannot combine all_logits and logit_segment_indices"
+                )
+            resolved_logit_indices = tuple(int(value) for value in logit_segment_indices)
+            if not resolved_logit_indices:
+                raise ValueError("logit_segment_indices must not be empty")
+            if len(set(resolved_logit_indices)) != len(resolved_logit_indices):
+                raise ValueError("logit_segment_indices entries must be unique")
+            if any(
+                value < 0 or value >= len(parsed)
+                for value in resolved_logit_indices
+            ):
+                raise ValueError(
+                    "logit_segment_indices entries must index a segment"
+                )
+            if len(resolved_logit_indices) > self.MAX_LOGIT_ROWS:
+                raise ValueError(
+                    "logit_segment_indices supports at most "
+                    f"{self.MAX_LOGIT_ROWS} rows"
+                )
         if self.kv_store.layers:
             for slot, _ids, start_pos, rows, _row_offset in parsed:
                 self._prepare_kv_write(slot, start_pos, rows)
@@ -3976,7 +4019,22 @@ class NemochonkDeviceRunner:
                 )
             streams, next_streams = next_streams, streams
         hidden_ptr = 0
-        if hidden_dst:
+        if resolved_segment_hidden is not None:
+            for (_slot, _ids, _start_pos, rows, row_offset), dst in zip(
+                parsed, resolved_segment_hidden, strict=True
+            ):
+                if not dst:
+                    continue
+                _memcpy_async_or_sync(
+                    self.runtime,
+                    int(dst),
+                    self.ws["final_hidden"] + row_offset * hidden * 2,
+                    rows * hidden * 2,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+            if return_hidden:
+                hidden_ptr = self.ws["final_hidden"]
+        elif hidden_dst:
             if hidden_dst != self.ws["final_hidden"]:
                 _memcpy_async_or_sync(
                     self.runtime,
@@ -3998,6 +4056,26 @@ class NemochonkDeviceRunner:
                     lm_head,
                     self.ws["logits"],
                     total_tokens,
+                    hidden,
+                    spec.vocab_size,
+                )
+            elif resolved_logit_indices is not None:
+                lm_rows = self.ws["lm_rows"]
+                for out_index, segment_index in enumerate(resolved_logit_indices):
+                    _slot, _ids, _start_pos, rows, row_offset = parsed[segment_index]
+                    _memcpy_async_or_sync(
+                        self.runtime,
+                        lm_rows + out_index * hidden * 2,
+                        self.ws["final_hidden"]
+                        + (row_offset + rows - 1) * hidden * 2,
+                        hidden * 2,
+                        HipMemcpyKind.DEVICE_TO_DEVICE,
+                    )
+                self._gemm_f32(
+                    lm_rows,
+                    lm_head,
+                    self.ws["logits"],
+                    len(resolved_logit_indices),
                     hidden,
                     spec.vocab_size,
                 )
