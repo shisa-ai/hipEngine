@@ -14,7 +14,19 @@
 #include <cfloat>
 #include <stdint.h>
 #include <type_traits>
+// The packer always launches 128 threads. Tell the compiler so gfx1100
+// retains the activation planes in registers for scratch-free PM4 replay.
+#define GGUF_K_PACK_BOUNDS __launch_bounds__(128, 1)
 #include "gguf_k_token_activation.h"
+
+static __global__ void clear_q5_counters(int* counters, int n) {
+  for (int i = threadIdx.x; i < n; i += blockDim.x) counters[i] = 0;
+}
+
+extern "C" int hipengine_clear_q5_counters(int* counters, int n, hipStream_t stream) {
+  hipLaunchKernelGGL(clear_q5_counters, dim3(1), dim3(256), 0, stream, counters, n);
+  return hipGetLastError();
+}
 
 #ifndef HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS
 #define HIPENGINE_SELECTED_WMMA_LAUNCH_BOUNDS 2

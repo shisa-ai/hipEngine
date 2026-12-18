@@ -16,6 +16,18 @@ from hipengine.loading.qwen4_dflash2 import load_qwen4_dflash2
 from hipengine.speculative.registry import SpeculativeProviderKey, register_speculative_provider
 
 
+class MixedTaps(dict):
+    """Stable destinations for one draft lifetime, including across resets."""
+
+    def __init__(self, callbacks, captured):
+        super().__init__(callbacks)
+        self.captured = captured
+        self.replay_key = object()
+
+    def publish_replay(self, rows):
+        self.captured.update(dict.fromkeys(self, rows))
+
+
 class Qwen4DFlash2Draft:
     """KV is append-only: speculative rows stay in tap scratch until trim."""
 
@@ -30,7 +42,7 @@ class Qwen4DFlash2Draft:
         self.max_sequence_length = target.max_sequence_length
         self.capacity = max(8, min(target.prefill_chunk_size, self.max_sequence_length))
         self.captured = {}
-        self.taps = {layer: partial(self.capture, layer) for layer in self.layers}
+        self.taps = MixedTaps({layer: partial(self.capture, layer) for layer in self.layers}, self.captured)
         self.positions = np.arange(self.max_sequence_length + 8, dtype=np.int32)
         self.tokens = np.full(8, cfg.mask_token_id, dtype=np.int64)
         rt = self.runtime = target.runtime
@@ -82,8 +94,16 @@ class Qwen4DFlash2Draft:
     def capture(self, layer, ptr, rows, stream):
         if not 0 < rows <= self.capacity or layer in self.captured:
             raise RuntimeError('invalid or repeated DFlash2 mixed capture')
-        self.runtime.memcpy_async(self.buffers[layer].ptr, ptr, rows * 2048 * 4,
-                                  HipMemcpyKind.DEVICE_TO_DEVICE, stream)
+        from hipengine.runtime.qwen4_exp_step_replay import VERIFY_CAPTURE
+        if VERIFY_CAPTURE.get():
+            # Retained PM4 requires kernel nodes. Copy both 16-bit words of
+            # each FP32 feature verbatim; no floating-point conversion.
+            from hipengine.kernels.hip_gfx1100.convert.cast import bf16_copy_strided_rows
+            bf16_copy_strided_rows(ptr, self.buffers[layer].ptr, rows, 4096, 4096, 0,
+                                   stream=stream, runtime=self.runtime)
+        else:
+            self.runtime.memcpy_async(self.buffers[layer].ptr, ptr, rows * 2048 * 4,
+                                      HipMemcpyKind.DEVICE_TO_DEVICE, stream)
         self.captured[layer] = rows
 
     def _append(self, rows):

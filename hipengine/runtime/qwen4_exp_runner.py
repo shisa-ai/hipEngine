@@ -2305,6 +2305,7 @@ class Qwen4ExpMoEScratch:
     closed: bool = False
     group_risk_count: DeviceBuffer | None = None
     group_risk_indices: DeviceBuffer | None = None
+    risk_generation: int = 0
 
     @classmethod
     def allocate(
@@ -2428,6 +2429,7 @@ class Qwen4ExpMoEScratch:
                 free(self.group_risk_indices, runtime=self.runtime)
             if self.group_risk_count is not None:
                 free(self.group_risk_count, runtime=self.runtime)
+            self.risk_generation += 1
             self.group_risk_count = malloc(
                 DType.INT32.itemsize, runtime=self.runtime)
             self.group_risk_indices = malloc(
@@ -8129,6 +8131,13 @@ def run_qwen4_exp_moe(
     loom_routed = (routed_f16 and verify_map is None and verify_combine is None
                    and _try_loom_experts(weights, scratch, rows, hidden, ffn, experts, top_k,
                                          stream, active_runtime))
+    def clear_counters(buffer):
+        if VERIFY_CAPTURE.get():
+            from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import clear_q5_counters
+            clear_q5_counters(buffer.ptr, buffer.nbytes // 4, stream=stream, runtime=active_runtime)
+        else:
+            active_runtime.memset_async(buffer.ptr, 0, buffer.nbytes, stream)
+
     if verify_map is not None:
         verify_map(
             scratch.selected.ptr, scratch.routing.ptr, scratch.group_expert_start.ptr,
@@ -8137,9 +8146,7 @@ def run_qwen4_exp_moe(
             scratch.group_wmma_total.ptr, compact, stream=stream, runtime=active_runtime,
         )
     elif grouped_prefill and not loom_routed:
-        active_runtime.memset_async(
-            scratch.group_counts.ptr, 0, scratch.group_counts.nbytes, stream
-        )
+        clear_counters(scratch.group_counts)
         qwen35_moe_group_count(
             scratch.selected.ptr,
             scratch.group_counts.ptr,
@@ -8158,12 +8165,7 @@ def run_qwen4_exp_moe(
             stream=stream,
             runtime=active_runtime,
         )
-        active_runtime.memset_async(
-            scratch.group_scatter_offsets.ptr,
-            0,
-            scratch.group_scatter_offsets.nbytes,
-            stream,
-        )
+        clear_counters(scratch.group_scatter_offsets)
         # Routed gate/up reads token rows through the lane map. Other grouped
         # kernels still require the gathered BF16 activation copy.
         if routed_f16:
@@ -8538,13 +8540,11 @@ def run_qwen4_exp_moe(
             risk_count, risk_indices = scratch.ensure_group_risk_buffers(
                 compact_rows=compact, out_features_total=2 * ffn
             )
-            active_runtime.memset_async(
-                risk_count.ptr, 0, DType.INT32.itemsize, stream
-            )
-            risk_capacity = compact * 2 * ffn
             from hipengine.kernels.hip_gfx1100.quant.gguf_q5_k_q8_1_selected_prefill import (
                 Q5K_RISK_TOKEN_PACKED_VARIANT,
             )
+            clear_counters(risk_count)
+            risk_capacity = compact * 2 * ffn
             risk_key = _qwen4_exp_q5k_prefill_key(
                 backend, rows=rows, hidden=hidden, ffn=ffn, experts=experts, top_k=top_k,
             )
@@ -13060,7 +13060,8 @@ class Qwen4ExpGGUFResidentModelRunner:
 
         plan = None
         if (not yield_layers and defer_decode_position and rope_positions_ptr is None
-                and _GDN_STATE_ROWS_CAPTURE.get() is not None and _VERIFY_Q5K_GATE.get()):
+                and _GDN_STATE_ROWS_CAPTURE.get() is not None
+                and (_VERIFY_Q5K_GATE.get() or (self.verify_q5k_gate and self.mixed_taps))):
             plan = verify_replay_plan(self, start, count)
         if plan is None:
             residual_ptr = yield from layers(0)
@@ -13073,6 +13074,11 @@ class Qwen4ExpGGUFResidentModelRunner:
                 owner = self._verify_replay = StepReplay(self.runtime, self.backend, transport)
             policy = (self.prefill_residual.ptr, _VERIFY_GR_DECODE_ROWS.get(), q4_dp4a_decision,
                       self.qsa_flash_prefill_policy)
+            if self.mixed_taps:
+                # Wider prefill can replace the exact-repair queues between
+                # requests. Never replay a graph that captured older storage.
+                policy += (self.gdn_prefill_scratch.moe.risk_generation,
+                           self.qsa_prefill_scratch.moe.risk_generation)
             residual_ptr = owner.verify(self, start, count, sparse, policy, layers)
         if yield_layers:
             # Final hidden readback and head projection run outside the last layer window.

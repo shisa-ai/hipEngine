@@ -96,6 +96,14 @@ def build_gguf_q5_k_q8_1_selected_prefill(
     )
 
 
+def clear_q5_counters(ptr: int, count: int, *, stream: int, runtime: HipRuntime) -> None:
+    """Clear grouping or repair counters as a kernel node for retained replay."""
+    fn = build_gguf_q5_k_q8_1_selected_prefill().hipengine_clear_q5_counters
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    fn.restype = ctypes.c_int
+    runtime.check(fn(ptr, count, stream))
+
+
 def _check_positive(value: int, name: str) -> None:
     if int(value) <= 0:
         raise ValueError(f"{name} must be positive")

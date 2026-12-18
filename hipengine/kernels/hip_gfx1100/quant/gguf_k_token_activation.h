@@ -14,7 +14,10 @@ struct alignas(16) KTokenActivation {
 };
 static_assert(sizeof(KTokenActivation) == 128);
 
-__global__ void gguf_k_pack_token_iu8(
+#ifndef GGUF_K_PACK_BOUNDS
+#define GGUF_K_PACK_BOUNDS
+#endif
+__global__ GGUF_K_PACK_BOUNDS void gguf_k_pack_token_iu8(
     const uint16_t* __restrict__ x, KTokenActivation* __restrict__ packed, int count) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;

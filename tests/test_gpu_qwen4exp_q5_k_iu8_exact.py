@@ -319,8 +319,8 @@ def _run_parent(fixture, runtime, library, allocs):
 def test_token_packed_risk_and_repair_match_checked_and_row4():
     from hipengine.kernels.backends import selected_device_arches
 
-    if "gfx1151" not in selected_device_arches():
-        pytest.skip("native token-pack variant targets gfx1151")
+    if not {'gfx1100', 'gfx1151'}.intersection(selected_device_arches()):
+        pytest.skip('native token-pack variant targets gfx1100 and gfx1151')
     runtime = get_hip_runtime()
     library = build_gguf_q5_k_q8_1_selected_prefill(load=True)
     counts = [5] * 4 + [0] + [3] * 4

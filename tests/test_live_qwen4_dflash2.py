@@ -7,7 +7,7 @@ import pytest
 from hipengine import LLM, SamplingParams
 
 
-def test_dflash2_owner_reuse(hip_test_target_arch):
+def test_dflash2_owner_reuse(hip_test_target_arch, monkeypatch):
     target = os.getenv('QWEN4_TEST_TARGET')
     sidecar = os.getenv('QWEN4_TEST_DFLASH2')
     if hip_test_target_arch != 'gfx1100' or not target or not sidecar:
@@ -29,7 +29,12 @@ def test_dflash2_owner_reuse(hip_test_target_arch):
             assert sum(c['accepted'] for c in diag['cycles']) == diag['accepted_draft_tokens'] > 0
             return last.generated_token_ids, ''.join(chunk.text for chunk in chunks)
 
+        monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'hipgraph')
         first = run()
+        monkeypatch.setenv('HIPENGINE_SUBMISSION_TRANSPORT', 'pm4')
+        assert run() == first
+        replay = llm._get_text_generator().runner._verify_replay
+        assert replay.replays > 0
         with closing(llm.stream_speculative_mtp_detailed('Explain solar energy.', params)) as stream:
             for _ in range(5):
                 next(stream)

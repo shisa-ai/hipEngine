@@ -40,6 +40,33 @@ def test_transport_policy(monkeypatch, slots, injected, override, expected):
     assert (owner.options['transport'] if owner else None) == expected
 
 
+def test_verify_replay_tracks_tap_owner_and_publishes_only_after_launch(monkeypatch):
+    sub, rt = Mock(), Mock()
+    monkeypatch.setattr(replay, 'create_graph_submission_context', lambda **kw: Mock())
+    monkeypatch.setattr(replay, 'create_graph_submission', lambda **kw: sub)
+    owner = replay.StepReplay(rt, 'hip_gfx1100', 'pm4')
+    runner = SimpleNamespace(qsa_prefill_metadata=Mock(), index_states=[])
+
+    def layers(stream):
+        runner.mixed_taps.captured[7] = 4
+        yield from ()
+        return 42
+
+    from hipengine.generation.qwen4_dflash2 import MixedTaps
+    for _ in range(2):
+        taps = runner.mixed_taps = MixedTaps({7: Mock()}, {})
+        for pos in (0, 4):
+            assert owner.verify(runner, pos, 4, False, (), layers) == 42
+            assert taps.captured == {7: 4}
+            taps.captured.clear()
+    assert (owner.captures, owner.replays) == (2, 2)
+    sub.launch.side_effect = RuntimeError('failed')
+    with pytest.raises(RuntimeError, match='failed'):
+        owner.verify(runner, 8, 4, False, (), layers)
+    assert not taps.captured
+    owner.close()
+
+
 def test_replay_publishes_cursors_once_and_retires_children_first(monkeypatch):
     events = []
     context, sub, rt = Mock(), Mock(), Mock()

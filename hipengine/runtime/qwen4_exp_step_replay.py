@@ -20,7 +20,9 @@ VERIFY_CAPTURE = ContextVar('qwen4_verify_capture', default=False)
 def verify_replay_plan(runner, start, rows):
     """Require a fixed layer schedule, contiguous appends and no pooling backlog."""
     policy = runner.qsa_flash_prefill_policy
-    if (rows not in (3, 4) or runner.mixed_taps or not runner.qsa_batched_selection
+    if runner.mixed_taps and not hasattr(runner.mixed_taps, 'replay_key'):
+        return None
+    if (rows not in (3, 4) or not runner.qsa_batched_selection
             or not getattr(policy, 'split_sparse', False) or not runner.index_states
             or runner.config.attention_head_count != 16):
         return None
@@ -86,6 +88,7 @@ class StepReplay:
         self.entries = {}
         self.outputs = {}
         self.captures = self.replays = 0
+        self.tap_key = None
 
     def run(self, indices, position, sparse, policy, execute):
         key = sparse, policy
@@ -146,7 +149,19 @@ class StepReplay:
             finally:
                 VERIFY_CAPTURE.reset(token)
 
+        taps = runner.mixed_taps
+        key = taps.replay_key if taps else None
+        if key is not self.tap_key:
+            # Captured destinations are owned by the draft, not the target.
+            # Never reuse stale addresses or retain the previous draft itself.
+            self.close()
+            self.tap_key = key
+        if taps and taps.captured:
+            raise RuntimeError('uncommitted mixed taps before verification')
+        before = self.replays
         result = self.run((), start, sparse, (rows, policy), execute)
+        if taps and self.replays != before:
+            taps.publish_replay(rows)
         for ix in runner.index_states:
             ix.count = start + rows
             if sparse:
