@@ -187,7 +187,10 @@ libraries, 2026-12-18) against the pinned snapshot above:
   27.10 / 20.25 / 14.92 / 9.57 tok/s. The four-row F32-output tile removed the
   slow generic multirow LM/router GEMV (four-row LM head 25.0 to 7.7 ms), and
   the eight-row F32-output tile plus W8 rowtile8 raised capacity-8 aggregate
-  decode from 71.05 to 76.57 tok/s. Prefill remained sequential per request
+  decode from 71.05 to 76.57 tok/s. W8 rowtile8/16 and F32 rowtile8 are
+  decode-batch-only routes: multi-token prefill rows above four keep the BF16
+  trunk and generic multirow order, preserving serial prefill outputs. Prefill
+  remained sequential per request
   (0.57 / 1.13 / 2.25 / 4.51 s for the 1/2/4/8-prompt batches). The tiny GPU
   fixture covers batched versus serial greedy and sampled outputs, capacity
   declaration bounds, eight-slot W8 decode parity and native prefix-checkpoint

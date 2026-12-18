@@ -1259,6 +1259,8 @@ class NemochonkDeviceRunner:
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
         self._exact_arithmetic = False
+        self._w8_max_rows = 4
+        self._decode_batch_active = False
         self._prefix_checkpoint_entries: list[tuple[int, int]] | None = None
         self.prefix_checkpoint_position = 0
         self._allocate_workspace()
@@ -1669,7 +1671,7 @@ class NemochonkDeviceRunner:
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         w8 = self.weights.w8_for(weight)
-        if w8 is not None and rows <= 16:
+        if w8 is not None and rows <= self._w8_max_rows:
             _gemm_bf16_w8(
                 self.runtime,
                 x,
@@ -1729,30 +1731,45 @@ class NemochonkDeviceRunner:
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
             )
             return
-        # The 4-row tile keeps each row's K traversal and reduction order
-        # identical to the single-row kernel while reading the weight once per
-        # tile; it is both faster and bit-compatible with c1 decode.
-        if rows == 8 and in_features % 8 == 0:
-            dense_gemv_bf16_f32_out_rowtile8_full(
-                x, weight, out, in_features, out_features, runtime=self.runtime
-            )
+        if self._exact_arithmetic or self._decode_batch_active:
+            # Row tiles keep each row's K traversal and reduction order
+            # identical to the single-row kernel while reading the weight once
+            # per tile; this is both faster and bit-compatible with c1 decode.
+            if rows == 8 and in_features % 8 == 0:
+                dense_gemv_bf16_f32_out_rowtile8_full(
+                    x, weight, out, in_features, out_features, runtime=self.runtime
+                )
+                return
+            for offset in range(0, rows, 4):
+                part = min(4, rows - offset)
+                xo = x + offset * in_features * 2
+                oo = out + offset * out_features * 4
+                if part == 1:
+                    dense_gemv_bf16_f32_out(
+                        xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
+                    )
+                elif part == 4 and in_features % 8 == 0:
+                    dense_gemv_bf16_f32_out_rowtile4_full(
+                        xo, weight, oo, in_features, out_features, runtime=self.runtime
+                    )
+                else:
+                    dense_gemv_bf16_f32_out_rowtile4(
+                        xo, weight, oo, part, in_features, out_features, runtime=self.runtime
+                    )
             return
-        for offset in range(0, rows, 4):
-            part = min(4, rows - offset)
-            xo = x + offset * in_features * 2
-            oo = out + offset * out_features * 4
-            if part == 1:
-                dense_gemv_bf16_f32_out(
-                    xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
-                )
-            elif part == 4 and in_features % 8 == 0:
-                dense_gemv_bf16_f32_out_rowtile4_full(
-                    xo, weight, oo, in_features, out_features, runtime=self.runtime
-                )
-            else:
-                dense_gemv_bf16_f32_out_rowtile4(
-                    xo, weight, oo, part, in_features, out_features, runtime=self.runtime
-                )
+        # Prefill rows above one keep the established generic multirow order so
+        # prefill chunking does not change router/projection arithmetic.
+        chunk = 8
+        for offset in range(0, rows, chunk):
+            part = min(chunk, rows - offset)
+            self.glue.gemv_bf16_f32_multirow(
+                x + offset * in_features * 2,
+                weight,
+                out + offset * out_features * 4,
+                part,
+                in_features,
+                out_features,
+            )
 
     def _copy_rows(self, src: int, src_stride: int, dst: int, dst_stride: int, tokens: int,
                    width: int, src_offset: int = 0) -> None:
@@ -2698,7 +2715,16 @@ class NemochonkDeviceRunner:
         """
 
         previous_exact = self._exact_arithmetic
+        previous_w8_max_rows = self._w8_max_rows
+        previous_decode_batch = self._decode_batch_active
         self._exact_arithmetic = bool(exact_arithmetic)
+        # W8 rowtile8/16 and F32 rowtile8 are decode-batch routes; multi-token
+        # prefill rows keep the original BF16-trunk / multirow route so prefill
+        # chunking cannot change the arithmetic path.
+        decode_like = all(len(segment.token_ids) == 1 for segment in segments)
+        if decode_like:
+            self._w8_max_rows = 16
+            self._decode_batch_active = True
         try:
             return self._forward_batch_impl(
                 segments,
@@ -2710,6 +2736,8 @@ class NemochonkDeviceRunner:
             )
         finally:
             self._exact_arithmetic = previous_exact
+            self._w8_max_rows = previous_w8_max_rows
+            self._decode_batch_active = previous_decode_batch
 
     def _forward_batch_impl(
         self,
