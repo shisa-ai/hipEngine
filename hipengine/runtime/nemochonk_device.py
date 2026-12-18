@@ -2016,10 +2016,17 @@ class NemochonkDeviceRunner:
         *,
         require_hidden: bool = False,
         require_mtp: bool = False,
+        ttl_seconds: float | None = None,
+        now: float | None = None,
     ) -> _NemochonkPrefixEntry | None:
         prompt = tuple(int(token) for token in prompt_tokens)
+        current = time.monotonic() if now is None else float(now)
         best: _NemochonkPrefixEntry | None = None
-        for entry in self._prefix_entries:
+        stale: list[_NemochonkPrefixEntry] = []
+        for entry in list(self._prefix_entries):
+            if ttl_seconds is not None and current - entry.last_used > float(ttl_seconds):
+                stale.append(entry)
+                continue
             if not entry.tokens or len(entry.tokens) >= len(prompt):
                 continue
             if require_hidden and not entry.hidden_ptr:
@@ -2030,8 +2037,10 @@ class NemochonkDeviceRunner:
                 continue
             if best is None or len(entry.tokens) > len(best.tokens):
                 best = entry
+        for entry in stale:
+            self._release_prefix_entry(entry)
         if best is not None:
-            best.last_used = time.monotonic()
+            best.last_used = current
             self.kv_store.hits += 1
         else:
             self.kv_store.misses += 1

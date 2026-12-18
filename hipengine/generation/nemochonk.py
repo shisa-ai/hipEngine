@@ -1898,10 +1898,9 @@ class NemochonkResidentModelRunner:
             row.prompt_ids,
             require_hidden=speculative,
             require_mtp=speculative,
+            ttl_seconds=_NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS,
         )
         if entry is None:
-            return 0
-        if time.monotonic() - entry.last_used > _NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS:
             return 0
         assert row.slot is not None
         if not device.restore_prefix_entry(

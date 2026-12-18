@@ -76,7 +76,7 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 99 passed
+  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 101 passed
   (spec, loader, tokenizer, reference, MXFP4/E4M3 quantization, FP8
   indexer/KV/MTP paths, GDP, sparse indexer, MXFP4 grouped and sorted experts,
   paged `KVLiveSpans` sparse MQA/indexer, shared prefix pages and copy-on-write,
@@ -114,6 +114,18 @@ libraries, 2026-12-18) against the pinned snapshot above:
   (dense flash versus sparse flash with padding, and W8 rows 1-4 versus BF16
   rows 5+) change logits numerically; the production path uses fixed 512-row
   chunks and quality/retrieval gates pass.
+  Very-long-generation qualification on the real checkpoint: 3000 greedy
+  tokens from a 20-token prompt at context 8192 matched AR and depth-3 MTP
+  token-for-token; AR 126.68 s (23.68 tok/s), MTP 72.23 s (41.53 tok/s, 81.9%
+  draft acceptance, 868 target forwards). Scheduler prefill chunk sizes
+  512/300/256/128 produced bitwise-identical prefill root logits (max diff
+  0.0), identical device call schedules and identical 4-token greedy outputs
+  for 2048- and 4096-token prompts (512 vs 300 for 8184 tokens) at context
+  8192. Paged KV pool pressure at the minimum legal pool (512 pages at 8192,
+  1024 at 16384; page size 16) evicted a retained 512-token prefix entry on
+  full-context prefill, left zero free pages at full occupancy and freed all
+  pages on reset. Prefix TTL expiry skipped reuse (`reused_tokens` 0, output
+  matched fresh) at both contexts.
 - W8 trunk model-quality likelihood check against BF16 strict on the pinned
   snapshot: over the committed 10-item `quality-gate-gold-v1` corpus (3176
   gold tokens), mean NLL was 0.81718 versus 0.81551, ΔNLL +0.00168 (limit
@@ -377,9 +389,12 @@ elementwise/normalization glue.
   `min(max_position_embeddings, 8192)` and was exercised at the 2047/2048/2049
   dense-to-sparse boundary, 4096, 8180+12 to the 8192 limit, and long-retrieval
   prompts up to 14,150 tokens with explicit 16,384 context. Boundary,
-  dispatch, sparse-index validity, product AR/MTP parity, and memory scaling
-  are validated; very long generation (thousands of output tokens) and
-  alternate chunk-size numerical equivalence remain open.
+  dispatch, sparse-index validity, product AR/MTP parity, memory scaling,
+  3000-token AR/MTP generation, scheduler chunk-size equivalence, and paged
+  pool pressure/eviction/TTL at 8192 and 16384 are validated. Long-context
+  sampled MTP, generation beyond 3000 tokens, and capacity-8 simultaneous
+  full-context pool saturation remain unmeasured; paged pressure was measured
+  with one active slot against the minimum legal pool.
 - **MTP admission.** Explicit requests are admitted by the model capability
   declaration on `gfx1151` (`bf16` KV, FP8 indexer per checkpoint, up to eight
   rows, depth ≤3, greedy and sampled modes). Greedy MTP uses the

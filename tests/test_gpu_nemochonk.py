@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import time
 from pathlib import Path
 
 import numpy as np
@@ -2614,6 +2615,147 @@ def test_device_paged_pool_evicts_prefix_entries_on_pressure(tmp_path: Path):
         serial.close()
         runner.close()
         weights.free()
+
+
+def test_device_prefix_match_ttl_prunes_stale_entry(tmp_path: Path):
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkBatchSegment,
+    )
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path,
+        "*",
+        context_length=64,
+        state_slots=1,
+        kv_page_size=16,
+        kv_pool_pages=4,
+        index_topk=8,
+    )
+    try:
+        short = tuple(range(10, 18))
+        runner.forward_batch(
+            [NemochonkBatchSegment(0, short, 0)],
+            compute_logits=False,
+        )
+        entry = runner.save_prefix_tokens(short, len(short), slot=0)
+        assert entry is not None
+        runner.reset_slot(0)
+        assert runner.kv_store.used_pages == 1
+        entry.last_used = time.monotonic() - 100.0
+        assert (
+            runner.match_prefix_entry(short + (99,), ttl_seconds=10.0) is None
+        )
+        assert runner.prefix_cache_observability()["entries"] == 0
+        assert runner.kv_store.used_pages == 0
+        assert runner.kv_store.free_page_count == 4
+
+        runner.forward_batch(
+            [NemochonkBatchSegment(0, short, 0)],
+            compute_logits=False,
+        )
+        fresh = runner.save_prefix_tokens(short, len(short), slot=0)
+        assert fresh is not None
+        matched = runner.match_prefix_entry(short + (99,), ttl_seconds=10.0)
+        assert matched is fresh
+        assert matched.last_used > time.monotonic() - 5.0
+        assert runner.kv_store.hits >= 1
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_generator_resident_prefix_ttl_expires(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    base_prompt = tuple((offset * 7 + offset * 3) % 200 + 1 for offset in range(528))
+    first_prompt = base_prompt[:520]
+    later_prompt = base_prompt[:528]
+
+    def make_generator():
+        return NemochonkGenerator(
+            model_path=path,
+            weight_index=index,
+            model_plugin=NEMOCHONK,
+            backend="hip_gfx1151",
+            context_length=1024,
+        )
+
+    gen = make_generator()
+    fresh = make_generator()
+    adapter = SubmitPollTextGenerator(
+        gen,
+        capacity=1,
+        config=EngineLoopConfig(
+            max_active_requests=1,
+            max_prefill_chunk_tokens=64,
+            prefill_decode_policy="protect_ttft",
+        ),
+    )
+    fresh_adapter = SubmitPollTextGenerator(
+        fresh,
+        capacity=1,
+        config=EngineLoopConfig(
+            max_active_requests=1,
+            max_prefill_chunk_tokens=64,
+            prefill_decode_policy="protect_ttft",
+        ),
+    )
+    try:
+        first = adapter.generate_detailed(
+            GenerationRequest(
+                prompts=(first_prompt,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+        )[0]
+        assert first.generated_token_ids
+        resident = gen._resident_model_runner
+        assert resident is not None and resident._device_runner is not None
+        entries = resident._device_runner._prefix_entries
+        assert len(entries) == 1
+        entries[0].last_used = time.monotonic() - 10_000.0
+        expired = adapter.generate_detailed(
+            GenerationRequest(
+                prompts=(later_prompt,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+        )[0]
+        expected = fresh_adapter.generate_detailed(
+            GenerationRequest(
+                prompts=(later_prompt,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+        )[0]
+        assert expired.generated_token_ids == expected.generated_token_ids
+        cache = expired.telemetry.diagnostics["prefix_cache"]
+        assert cache["reused_tokens"] == 0
+        assert cache["prefilled_tokens"] == len(later_prompt)
+    finally:
+        adapter.close()
+        fresh_adapter.close()
+        gen.close()
+        fresh.close()
 
 
 def test_generator_resident_radix_prefix_reuses_without_session_key(tmp_path: Path):
