@@ -12,6 +12,14 @@ def test_retired_q4_environment_preserves_shape_policy(monkeypatch, value):
     assert kernels._default_q4_pack8_tiles(17, 256, 80) == (64, 16)
 
 
+@pytest.mark.parametrize("k,n", [(2048, 4096), (4096, 2048), (2048, 8192)])
+def test_full_chunk_pack8_reuses_weights_over_32_rows(k, n):
+    assert kernels._default_q4_pack8_tiles(1024, k, n) == (64, 32)
+    for rows in (256, 1023, 1025):
+        assert kernels._default_q4_pack8_tiles(rows, k, n) == (64, 16)
+    assert kernels._default_q4_pack8_tiles(1024, k, n + 16) == (64, 16)
+
+
 def test_diagnostic_scope_restores_policy_on_exception():
     original = kernels._default_q4_pack8_tiles
     with pytest.raises(RuntimeError):

@@ -101,7 +101,13 @@ def _default_q4_pack8_tiles(
     """Return the measured gfx1151 pack8 tile for a dense Q4 shape."""
 
     shape = int(rows), int(in_features), int(out_features)
-    if shape == (512, 1024, 3072):
+    # On full gfx1151 prefill chunks, reuse each weight over two row tiles.
+    if shape in {
+        (512, 1024, 3072),
+        (1024, 2048, 4096),
+        (1024, 4096, 2048),
+        (1024, 2048, 8192),
+    }:
         return 64, 32
     if shape == (512, 3072, 12288):
         return 32, 32
