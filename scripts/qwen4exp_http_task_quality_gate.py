@@ -5,7 +5,9 @@ Quality is not a numeric gate: the answers have to do what the prompt asked.
 This script runs the full mtp-bench category suite and the category heldouts
 through the live server and writes one artifact with every prompt, answer,
 finish reason, and token count. A reviewer then judges each answer against its
-prompt; the artifact is the evidence the review is recorded against.
+prompt. A length cutoff fails collection even for HTTP 200. Keep the partial
+answer for diagnosis and rerun all arms with the same larger output budget
+and enough server context for both prompt and completion.
 
 Never judge quality from a single prompt: the suite covers code, general_en,
 general_ja, and mixed_ja_en, and the heldouts cover the same categories with
@@ -44,7 +46,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--model", default="qwen38fn-capon")
     parser.add_argument("--suite", type=Path, default=DEFAULT_SUITE)
     parser.add_argument("--heldouts", type=Path, default=DEFAULT_HELDOUTS)
-    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument(
+        "--max-tokens", type=int, default=4096,
+        help="Output budget per answer (default: 4096). A length cutoff fails the run.",
+    )
     parser.add_argument("--timeout", type=float, default=1800.0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
@@ -67,6 +72,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(f"unknown case ids: {sorted(missing)}")
     results: list[dict[str, Any]] = []
     failures = 0
+    truncated = 0
     with httpx.Client(timeout=args.timeout) as client:
         for origin, row in cases:
             started = time.perf_counter()
@@ -98,12 +104,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             choice = (body.get("choices") or [{}])[0]
             message = choice.get("message") or {}
             answer = message.get("content") or ""
+            error = None
+            if choice.get("finish_reason") == "length":
+                error = "truncated"
+                truncated += 1
+            elif not answer.strip():
+                error = "empty answer"
+            elif choice.get("finish_reason") != "stop":
+                error = "unexpected finish reason"
+            if error:
+                failures += 1
             results.append(
                 {
                     "id": row["id"],
                     "category": row["category"],
                     "origin": origin,
                     "status": 200,
+                    **({"error": error} if error else {}),
                     "prompt": row["messages"][-1]["content"],
                     "answer": answer,
                     "reasoning_content": message.get("reasoning_content"),
@@ -130,12 +147,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cases": results,
         "case_count": len(results),
         "error_count": failures,
+        "truncated_count": truncated,
         "review": {"status": "pending", "reviewer": None, "verdicts": []},
     }
     args.output.write_text(
         json.dumps(summary, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    print(json.dumps({"cases": len(results), "errors": failures, "artifact": str(args.output)}))
+    print(json.dumps({"cases": len(results), "errors": failures,
+                      "truncated": truncated, "artifact": str(args.output)}))
     return 0 if failures == 0 else 1
 
 

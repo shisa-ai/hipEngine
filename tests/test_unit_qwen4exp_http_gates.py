@@ -4,7 +4,7 @@ import json
 import httpx
 
 from scripts.qwen4exp_http_isolation_gate import _chat, _check, _concurrent
-from scripts.qwen4exp_http_task_quality_gate import _load
+from scripts.qwen4exp_http_task_quality_gate import _load, main as task_gate
 
 
 def test_check_records_failure_with_detail():
@@ -84,3 +84,28 @@ def test_task_quality_loader_skips_blank_lines(tmp_path):
     )
     rows = _load(path)
     assert [row["id"] for row in rows] == ["a", "b"]
+
+
+def test_task_gate_rejects_truncation_even_with_http_success(tmp_path, monkeypatch):
+    budgets = []
+    reasons = iter(['length', 'stop', 'stop', 'stop'])
+
+    def post(self, url, *, json):
+        budgets.append(json['max_tokens'])
+        return httpx.Response(200, json={'choices': [{
+            'finish_reason': next(reasons), 'message': {'content': 'answer'}}]})
+
+    monkeypatch.setattr(httpx.Client, 'post', post)
+    path = tmp_path / 'report.json'
+    args = ['--output', str(path), '--ids', 'code_merge_intervals,code_topological_sort']
+    assert task_gate([*args, '--max-tokens', '512']) == 1
+    report = json.loads(path.read_text())
+    assert report['error_count'] == report['truncated_count'] == 1
+    assert report['cases'][0]['answer'] == 'answer'
+    assert report['cases'][0]['error'] == 'truncated'
+    assert report['cases'][1]['finish_reason'] == 'stop'
+    assert task_gate(args) == 0
+    assert budgets == [512, 512, 4096, 4096]
+    report = json.loads(path.read_text())
+    assert report['truncated_count'] == report['error_count'] == 0
+    assert report['review']['status'] == 'pending'
