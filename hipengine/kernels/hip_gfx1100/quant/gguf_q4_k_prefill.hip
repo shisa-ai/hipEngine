@@ -572,6 +572,49 @@ __global__ void gguf_q4_k_pack8_prefill_wmma_kernel(
 // 256-row x 128-column tile. Each weight is decoded once into LDS and reused
 // across 256 activation rows, matching the row reuse of the gfx1151 Loom
 // matrix tiles without changing the resident pack8 layout or adding casts.
+__device__ inline uint32_t bf16_pair_to_f16_pair(uint32_t pair) {
+  uint32_t res, hi;
+  asm(
+      "v_lshlrev_b32 %0, 16, %2\n\t"
+      "v_and_b32 %1, 0xffff0000, %2\n\t"
+      "v_cvt_f16_f32_e64 %0.l, %0\n\t"
+      "v_cvt_f16_f32_e64 %0.h, %1"
+      : "=&v"(res), "=&v"(hi)
+      : "v"(pair));
+  return res;
+}
+
+__device__ inline uint4 bf16x8_to_f16x8(uint4 in) {
+  uint4 out;
+  out.x = bf16_pair_to_f16_pair(in.x);
+  out.y = bf16_pair_to_f16_pair(in.y);
+  out.z = bf16_pair_to_f16_pair(in.z);
+  out.w = bf16_pair_to_f16_pair(in.w);
+  return out;
+}
+
+__device__ inline void stage_bf16_256x64_row(
+    const uint16_t* __restrict__ x,
+    half_t* __restrict__ xs,
+    int row,
+    int dst_row,
+    int dst_col,
+    int k_col,
+    int in_features) {
+  const uint4* __restrict__ src = reinterpret_cast<const uint4*>(
+      x + static_cast<int64_t>(row) * in_features + k_col);
+  uint4* __restrict__ dst = reinterpret_cast<uint4*>(
+      xs + static_cast<int64_t>(dst_row) * 72 + dst_col);
+  const uint4 v0 = src[0];
+  const uint4 v1 = src[1];
+  const uint4 v2 = src[2];
+  const uint4 v3 = src[3];
+  dst[0] = bf16x8_to_f16x8(v0);
+  dst[1] = bf16x8_to_f16x8(v1);
+  dst[2] = bf16x8_to_f16x8(v2);
+  dst[3] = bf16x8_to_f16x8(v3);
+}
+
 __device__ inline void stage_bf16_256x64(
     const uint16_t* __restrict__ x,
     half_t* __restrict__ xs,
@@ -587,19 +630,10 @@ __device__ inline void stage_bf16_256x64(
   const int row1 = row0 + 128;
   const int safe0 = row0 < rows ? row0 : 0;
   const int safe1 = row1 < rows ? row1 : 0;
-  const half16_t a0 = load_act_half16<uint16_t>(
-      x + static_cast<int64_t>(safe0) * in_features + k_col);
-  const half16_t a1 = load_act_half16<uint16_t>(
-      x + static_cast<int64_t>(safe0) * in_features + k_col + 16);
-  const half16_t b0 = load_act_half16<uint16_t>(
-      x + static_cast<int64_t>(safe1) * in_features + k_col);
-  const half16_t b1 = load_act_half16<uint16_t>(
-      x + static_cast<int64_t>(safe1) * in_features + k_col + 16);
-  const int stride = 72;
-  __builtin_memcpy(&xs[local_row * stride + k_half * 32], &a0, 32);
-  __builtin_memcpy(&xs[local_row * stride + k_half * 32 + 16], &a1, 32);
-  __builtin_memcpy(&xs[(local_row + 128) * stride + k_half * 32], &b0, 32);
-  __builtin_memcpy(&xs[(local_row + 128) * stride + k_half * 32 + 16], &b1, 32);
+  stage_bf16_256x64_row(
+      x, xs, safe0, local_row, k_half * 32, k_col, in_features);
+  stage_bf16_256x64_row(
+      x, xs, safe1, local_row + 128, k_half * 32, k_col, in_features);
 }
 
 __device__ inline void wmma_large_256x128(
