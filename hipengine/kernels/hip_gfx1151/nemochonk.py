@@ -8,6 +8,7 @@ from pathlib import Path
 from hipengine.core.build import build_hip
 from hipengine.core.ctypes_cache import signed_kernel_fn
 from hipengine.core.hip import get_hip_runtime
+from hipengine.kvcache import KVLiveSpans
 
 _V = ctypes.c_void_p
 _I = ctypes.c_int
@@ -407,5 +408,168 @@ class NemochonkGlue:
             (x, w, scale, accum, weight, k, n),
         )
 
+
+    # -- paged sparse MQA (KVLiveSpans block-table ABI) --------------------
+    def _span_ptrs(self, spans: KVLiveSpans) -> tuple[int, int]:
+        if not isinstance(spans, KVLiveSpans):
+            raise TypeError("paged NemoChonk kernels require KVLiveSpans")
+        if spans.base_offsets.dtype.value != "int32":
+            raise ValueError("KVLiveSpans base_offsets must be int32")
+        if spans.live_counts.dtype.value != "int64":
+            raise ValueError("KVLiveSpans live_counts must be int64")
+        if spans.base_offsets.numel <= 0 or spans.live_counts.numel != 1:
+            raise ValueError("KVLiveSpans paged tables need a non-empty block table and one count")
+        return int(spans.base_offsets.ptr), int(spans.live_counts.ptr)
+
+    def set_live_count(self, spans: KVLiveSpans, value: int) -> None:
+        _, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_set_live_i64",
+            (_V, _I64),
+            (live_counts, int(value)),
+        )
+
+    def mqa_kv_append_paged(self, k, v, k_cache, v_cache, spans, start_pos, tokens, width,
+                            block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_kv_append_bf16_paged",
+            (_V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I),
+            (k, v, k_cache, v_cache, block_table, live_counts, start_pos, tokens, width,
+             block_shift, max_blocks),
+        )
+
+    def mqa_kv_append_fp8_paged(self, k, v, k_cache, v_cache, k_scales, v_scales, spans,
+                                start_pos, tokens, width, blocks, scale_floor,
+                                block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_kv_append_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _F, _I, _I),
+            (k, v, k_cache, v_cache, k_scales, v_scales, block_table, live_counts,
+             start_pos, tokens, width, blocks, scale_floor, block_shift, max_blocks),
+        )
+
+    def indexer_k_append_paged(self, k, cache, spans, start_pos, tokens, width,
+                               block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_indexer_k_append_bf16_paged",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _I),
+            (k, cache, block_table, live_counts, start_pos, tokens, width,
+             block_shift, max_blocks),
+        )
+
+    def indexer_k_append_fp8_paged(self, k, cache, scales, spans, start_pos, tokens,
+                                   width, amax_floor, block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_indexer_k_append_fp8_paged",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _F, _I, _I),
+            (k, cache, scales, block_table, live_counts, start_pos, tokens, width,
+             amax_floor, block_shift, max_blocks),
+        )
+
+    def indexer_k_norm_append_fp8_paged(self, raw, norm_weight, norm_bias, cache, scales,
+                                        spans, start_pos, tokens, width, eps, amax_floor,
+                                        block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_indexer_k_norm_append_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _F, _F, _I, _I),
+            (raw, norm_weight, norm_bias, cache, scales, block_table, live_counts,
+             start_pos, tokens, width, eps, amax_floor, block_shift, max_blocks),
+        )
+
+    def indexer_score_paged(self, q, k_cache, weights, out, tokens, start_pos, n_heads,
+                            head_dim, capacity, weights_scale, spans, block_shift,
+                            max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_indexer_score_bf16_paged",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _V, _V, _I, _I),
+            (q, k_cache, weights, out, tokens, start_pos, n_heads, head_dim, capacity,
+             weights_scale, block_table, live_counts, block_shift, max_blocks),
+        )
+
+    def indexer_score_fp8_paged(self, q, k_cache, k_scales, weights, out, tokens, start_pos,
+                                n_heads, head_dim, capacity, weights_scale, amax_floor,
+                                spans, block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_indexer_score_fp8_paged",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _F, _V, _V, _I, _I),
+            (q, k_cache, k_scales, weights, out, tokens, start_pos, n_heads, head_dim,
+             capacity, weights_scale, amax_floor, block_table, live_counts,
+             block_shift, max_blocks),
+        )
+
+    def mqa_flash_attention_paged(self, q, k_cache, v_cache, indices, out, tokens, start_pos,
+                                  num_heads, head_dim, topk, scale, sparse, spans,
+                                  block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_flash_attention_bf16_paged",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _I, _V, _V, _I, _I),
+            (q, k_cache, v_cache, indices, out, tokens, start_pos, num_heads, head_dim,
+             topk, scale, sparse, block_table, live_counts, block_shift, max_blocks),
+        )
+
+    def mqa_flash_attention_fp8_paged(self, q, k_cache, v_cache, k_scales, v_scales,
+                                      indices, out, tokens, start_pos, num_heads,
+                                      head_dim, topk, scale, sparse, spans,
+                                      block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_flash_attention_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _I, _F, _I, _V, _V, _I, _I),
+            (q, k_cache, v_cache, k_scales, v_scales, indices, out, tokens, start_pos,
+             num_heads, head_dim, topk, scale, sparse, block_table, live_counts,
+             block_shift, max_blocks),
+        )
+
+    def mqa_dense_attention_paged(self, q, k_cache, v_cache, out, tokens, start_pos,
+                                  num_heads, head_dim, scale, spans, block_shift,
+                                  max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_dense_attention_bf16_paged",
+            (_V, _V, _V, _V, _I, _I, _I, _I, _F, _V, _V, _I, _I),
+            (q, k_cache, v_cache, out, tokens, start_pos, num_heads, head_dim, scale,
+             block_table, live_counts, block_shift, max_blocks),
+        )
+
+    def mqa_dense_attention_fp8_paged(self, q, k_cache, v_cache, k_scales, v_scales,
+                                      out, tokens, start_pos, num_heads, head_dim, scale,
+                                      spans, block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_dense_attention_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _F, _V, _V, _I, _I),
+            (q, k_cache, v_cache, k_scales, v_scales, out, tokens, start_pos, num_heads,
+             head_dim, scale, block_table, live_counts, block_shift, max_blocks),
+        )
+
+    def mqa_sparse_attention_paged(self, q, k_cache, v_cache, indices, out, tokens,
+                                   num_heads, head_dim, topk, scale, spans,
+                                   block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_sparse_attention_bf16_paged",
+            (_V, _V, _V, _V, _V, _I, _I, _I, _I, _F, _V, _V, _I, _I),
+            (q, k_cache, v_cache, indices, out, tokens, num_heads, head_dim, topk,
+             scale, block_table, live_counts, block_shift, max_blocks),
+        )
+
+    def mqa_sparse_attention_fp8_paged(self, q, k_cache, v_cache, k_scales, v_scales,
+                                       indices, out, tokens, num_heads, head_dim, topk,
+                                       scale, spans, block_shift, max_blocks):
+        block_table, live_counts = self._span_ptrs(spans)
+        self._call(
+            "hipengine_nemochonk_mqa_sparse_attention_fp8_paged",
+            (_V, _V, _V, _V, _V, _V, _V, _I, _I, _I, _I, _F, _V, _V, _I, _I),
+            (q, k_cache, v_cache, k_scales, v_scales, indices, out, tokens, num_heads,
+             head_dim, topk, scale, block_table, live_counts, block_shift, max_blocks),
+        )
 
 __all__ = ["NemochonkGlue", "build_nemochonk_glue"]

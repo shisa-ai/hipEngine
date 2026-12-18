@@ -625,19 +625,20 @@ class NemochonkModel:
     mtp_supported: bool = True
     mtp_scope: str = "single-layer sequential MTP drafter"
     generation_surfaces: tuple[str, ...] = ("text",)
-    # One resident row, BF16 KV, and the checkpoint's depth-3 sequential
-    # drafter. No retained evidence rows exist yet, so explicit requests admit
-    # on this capability declaration and automatic serving stays off.
+    # Resident capacity 1-8, BF16 KV, and the checkpoint's depth-3 drafter
+    # with per-slot MTP state and batched draft/verify passes. No retained
+    # automatic-promotion evidence exists yet, so explicit requests admit on
+    # this capability declaration and automatic serving stays off.
     speculative_mtp_serving_implementations: tuple[
         SpeculativeMTPServingImplementation, ...
     ] = (
         SpeculativeMTPServingImplementation(
-            name="nemochonk_mtp_bf16_c1_chain",
+            name="nemochonk_mtp_bf16_batched_chain",
             kv_storage="bf16",
             backends=(("hip_gfx1151", "gfx1151"),),
             max_candidate_count=3,
-            max_group_rows=1,
-            group_rejection_reason="nemochonk_mtp_group_above_one_row",
+            max_group_rows=8,
+            group_rejection_reason="nemochonk_mtp_group_above_capacity",
             sampling_modes=("greedy_fast", "processed_argmax", "sampled"),
             automatic_eligible=False,
         ),

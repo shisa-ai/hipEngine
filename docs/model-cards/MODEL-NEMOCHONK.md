@@ -12,12 +12,15 @@ text decoder and checkpoint MTP head from the original safetensors layout:
 BF16 trunk weights plus MXFP4 routed-expert banks, with no GGUF conversion and
 no torch import on the generation path. The default generator additionally
 keeps per-output-channel symmetric INT8 copies of the dense BF16 projections
-(target and MTP; embed, LM head and router gate stay BF16) for one-to-four-row
-decode, while prefill above four rows and the direct-generator `strict`
+(target and MTP; embed, LM head and router gate stay BF16) for decode-batch and
+exact-verification rows (rowtile4/8/16, with 16-row chunks above sixteen rows),
+while multi-token prefill above four rows and the direct-generator `strict`
 profile use the BF16 trunk. The default serving runner owns up to eight
-contiguous per-request GDP/MQA state slots (default capacity eight) and batches
-independent AR decode rows through one shared weight pass. MTP draft candidates use a W8A16 copy of the LM
-head for fused argmax; target verification keeps the BF16 LM head. The checkpoint declares FP8 for its
+per-request GDP/MQA state slots backed by a shared paged KV pool with
+`KVLiveSpans` block tables, copy-on-write pages and retained shared prefixes
+(default capacity eight); it batches independent AR and MTP rows through shared
+weight passes. MTP draft candidates use a W8A16 copy of the LM head for fused
+argmax; target verification keeps the BF16 LM-head weights. The checkpoint declares FP8 for its
 sparse indexer (trunk and MTP) and trunk KV cache; `HIPENGINE_NEMOCHONK_FP8=auto`
 follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
 attention. `HIPENGINE_NEMOCHONK_FP8=off` selects the BF16 diagnostic path, and
@@ -52,18 +55,20 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/loading/nemochonk.py` | safetensors source planning, BF16 trunk upload, MXFP4 expert-bank packing, MTP tensor planning |
 | `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
-| `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
-| `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped experts, router top-k |
+| `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, paged `KVLiveSpans` KV store and shared prefix entries, batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped and sorted MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
+| `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, paged and flat sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped/sorted experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
 | `hipengine/kernels/hip_gfx1100/quant/w8a16_linear.hip` + `.py` | W8A16 dense-trunk lowp GEMV and bitwise-matching four/eight/sixteen-row row-tile linear |
-| `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR resident runner, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver |
+| `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR/MTP resident runner, shared radix prefix cache, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver |
 
-The device runner keeps all trunk weights, expert banks, KV caches, GDP state
-and MTP weights resident. Sparse MQA uses dense attention while the visible
-context is within `min(index_topk, 2048)` and the indexer-selected sparse path
-afterward. MTP verification batches the root token and up to three drafts in
-one target forward using the row-exact GEMV reduction order, with GDP snapshots
-for rollback.
+The device runner keeps all trunk weights, expert banks, paged KV storage, GDP
+state and MTP weights resident. Sparse MQA uses dense attention while the
+visible context is within `min(index_topk, 2048)` and the indexer-selected
+sparse path afterward. MTP verification batches the root token and up to three
+drafts per active row in one target forward using the row-exact GEMV reduction
+order, with GDP snapshots for rollback. Target and MTP KV caches share the
+paged pool; retained prefix pages are reference-counted and copy-on-write when
+a slot diverges.
 
 ## Validation evidence
 
@@ -71,16 +76,18 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py`: 80 passed (spec, loader, tokenizer, reference,
-  MXFP4/E4M3 quantization, FP8 indexer/KV/MTP paths, GDP, sparse indexer,
-  MXFP4 experts, MTP, device argmax/hidden handoff, adaptive depth, small-row
-  rowtile dispatch and bitwise parity, greedy AR device path, exact
-  verification and snapshot restore, W8 trunk exact verification and
+  tests/test_gpu_nemochonk.py tests/test_gpu_w8a16_rowtile4.py`: 94 passed
+  (spec, loader, tokenizer, reference, MXFP4/E4M3 quantization, FP8
+  indexer/KV/MTP paths, GDP, sparse indexer, MXFP4 grouped and sorted experts,
+  paged `KVLiveSpans` sparse MQA/indexer, shared prefix pages and copy-on-write,
+  MTP, batched draft/verify across slots, device argmax/hidden handoff, adaptive
+  depth, small-row rowtile dispatch and bitwise parity, greedy AR device path,
+  exact verification and snapshot restore, W8 trunk exact verification and
   default/strict profile selection, sparse-boundary reference parity and
   context-limit refusal, per-slot batched segments at capacity 2 and 8,
-  batched-versus-serial resident generation and native prefix-checkpoint
-  reuse). `tests/test_gpu_w8a16_rowtile4.py`: 5 passed including bitwise
-  rowtile8/16 versus one-row lowp and wide-tile row bounds.
+  batched-versus-serial resident AR/MTP generation and radix prefix reuse).
+  `tests/test_gpu_w8a16_rowtile4.py` covers bitwise rowtile8/16 versus one-row
+  lowp and wide-tile row bounds.
 - W8A16 four-row operator gate (`tests/test_gpu_w8a16_rowtile4.py`): rows
   1-4 match the one-row lowp kernel bitwise on ragged and aligned shapes and
   stay within the BF16-operand relative-L2 bound (`<= 8e-3`) against the
@@ -181,20 +188,48 @@ libraries, 2026-12-18) against the pinned snapshot above:
   64-token prompts, 32 decode tokens, context 4096, persistent generator):
   per-slot state matched single-row device decode within 2e-5, and chunked
   scheduler prefill matched serial W8/BF16 route selection regardless of
-  prefill chunk size. Aggregate decode throughput measured 27.10 tok/s at
-  capacity 1, 40.49 tok/s at capacity 2 (1.49x), 59.68 tok/s at capacity 4
-  (2.20x) and 76.57 tok/s at capacity 8 (2.83x); per-row decode was
-  27.10 / 20.25 / 14.92 / 9.57 tok/s. The four-row F32-output tile removed the
-  slow generic multirow LM/router GEMV (four-row LM head 25.0 to 7.7 ms), and
-  the eight-row F32-output tile plus W8 rowtile8 raised capacity-8 aggregate
-  decode from 71.05 to 76.57 tok/s. W8 rowtile8/16 and F32 rowtile8 are
-  decode-batch-only routes: multi-token prefill rows above four keep the BF16
-  trunk and generic multirow order, preserving serial prefill outputs. Prefill
-  remained sequential per request
-  (0.57 / 1.13 / 2.25 / 4.51 s for the 1/2/4/8-prompt batches). The tiny GPU
+  prefill chunk size. In the latest single-run measurement after paged KV,
+  aggregate AR decode was 26.99 tok/s at capacity 1, 41.28 at capacity 2
+  (1.53x), 62.74 at capacity 4 (2.32x) and 81.26 at capacity 8 (3.01x);
+  per-row decode was 26.99 / 20.64 / 15.69 / 10.16 tok/s. The earlier
+  median-of-three pre-paged baseline was 27.10 / 40.49 / 59.68 / 76.57 tok/s,
+  so capacity 1 was flat and single-run capacity 4/8 were higher. The
+  four-row F32-output tile removed the slow generic multirow LM/router GEMV
+  (four-row LM head 25.0 to 7.7 ms), and the eight-row F32-output tile plus W8
+  rowtile8 raised capacity-8 aggregate decode from 71.05 to 76.57 tok/s. W8
+  rowtile8/16 and F32 rowtile8 are decode-batch routes: multi-token prefill
+  rows above four keep the BF16 trunk and generic multirow order, preserving
+  serial prefill outputs. Prefill remained sequential per request
+  (0.57 / 1.14 / 2.29 / 4.57 s for the 1/2/4/8-prompt batches). The tiny GPU
   fixture covers batched versus serial greedy and sampled outputs, capacity
   declaration bounds, eight-slot W8 decode parity and native prefix-checkpoint
   reuse across scheduler prefill chunks.
+- `KVLiveSpans` paged sparse MQA qualification on `gfx1151` (real checkpoint,
+  W8/FP8 default): target and MTP KV/indexer writes, indexer scoring and
+  dense/sparse attention use paged block tables over a shared physical pool;
+  per-slot segments matched single-row decode and the flat reference, and the
+  tiny GPU fixture covers shared prefix page refcounts, copy-on-write after a
+  divergent slot, pool-pressure eviction and retained-prefix reuse. A 520-token
+  prompt through the resident scheduler prefilled fresh in 2.241 s and reused
+  512 tokens in 0.139 s on a second identical request (16.1x), with identical
+  greedy token ids and text. Paged storage did not regress the 64-token
+  throughput baseline (AR 0.940 s, fixed-depth-3 MTP 0.911 s, adaptive MTP
+  0.854 s).
+- Batched MTP qualification on `gfx1151` (real checkpoint, W8/FP8 default,
+  per-request MTP state slots and paged KV): batched draft, batched all-accepted
+  update and batched target verification matched AR token-for-token across
+  capacities 1-8 and variable candidate budgets. Target verification uses the
+  sorted MXFP4 expert path for exact batches of eight or more tokens (a
+  real-checkpoint 32-row exact-verify batch matched grouped logits bitwise,
+  max abs diff 0.0), 16-row chunks of the W8 dense linear for exact batches
+  above sixteen rows, and the F32-output rowtile8 LM head; on the real
+  checkpoint the four-row verify pass was 77.5 ms. With 64-token prompts and
+  32 decode tokens (all drafts accepted), aggregate decode measured 53.1 tok/s
+  at capacity 1, 73.2 at capacity 2, 90.2 at capacity 4 and 96.7 at capacity 8
+  (AR: 27.0 / 41.3 / 63.1 / 80.8 tok/s). With eight distinct 64-token prompts
+  and 32 decode tokens, adaptive MTP acceptance was 179/213 drafts (84.0%) and
+  aggregate MTP decode was 59.8 tok/s against 74.3 tok/s AR, so MTP remains an
+  explicit request path rather than an automatic default.
 - HTTP serving qualification on `gfx1151` with `hipengine serve
   --max-context-tokens 2048` (eager load, default startup chat and MTP smoke):
   `/health`, `/v1/models`, non-streaming and streaming
@@ -213,11 +248,15 @@ libraries, 2026-12-18) against the pinned snapshot above:
   `--max-active-requests 4` and `--max-active-requests 8` (eager load, startup
   scratch probe at width 4 and width 8, startup chat and MTP smokes):
   `/v1/models`, non-streaming and streaming `/v1/chat/completions`, four and
-  eight concurrent chat requests respectively, and an explicit
-  `speculative_mtp` request all succeeded; startup took 12.92 s at width 4 and
-  13.00 s at width 8. The startup scratch probe validates width and context
-  against the fixed resident slots, and explicit MTP keeps its single-row
-  legacy path while AR requests use the batched runner.
+  eight concurrent chat requests respectively, concurrent explicit
+  `speculative_mtp` requests at width 8 (token-for-token equal to AR), and a
+  sampled explicit MTP request all succeeded; startup took 12.92 s at width 4
+  and 13.00 s at width 8. The startup scratch probe validates width and context
+  against the fixed resident slots; `/v1/models` reports
+  `implemented_nemochonk_mtp_bf16_batched_chain` with candidate budget 3 and
+  the static eligibility ceiling at eight rows. A stateful HTTP session reused
+  512 tokens on its second turn (`prompt_tokens` 562, `cached_tokens` 512),
+  and the radix cache also reuses matching prefixes without a session key.
 
 ### Measured throughput
 
@@ -232,22 +271,25 @@ in a persistent process after load, prompt `"The capital of France is"`,
 | Speculative MTP (depth 3) | 0.910 s | 26.4 tok/s |
 | Speculative MTP (adaptive depth) | 0.853 s | 28.1 tok/s |
 
-Batched AR decode was measured separately through `SubmitPollTextGenerator`
-with a persistent generator, four 64-token prompts and 32 generated tokens
-(`max_tokens=33` minus `max_tokens=1` prefill median, median of three runs,
-context 4096):
+Batched AR and MTP decode were measured through `SubmitPollTextGenerator`
+with a persistent generator, 64-token prompts and 32 generated tokens
+(`max_tokens=33` minus `max_tokens=1` prefill, context 4096). The table is the
+latest single run after paged KV; MTP rows use adaptive depth with all drafts
+accepted on this repeated prompt:
 
-| Resident capacity | Prefill (s) | Decode 32 steps (s) | Aggregate decode | Per-row decode |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.565 | 1.181 | 27.10 tok/s | 27.10 tok/s |
-| 2 | 1.128 | 1.581 | 40.49 tok/s | 20.25 tok/s |
-| 4 | 2.249 | 2.145 | 59.68 tok/s | 14.92 tok/s |
-| 8 | 4.508 | 3.343 | 76.57 tok/s | 9.57 tok/s |
+| Resident capacity | AR prefill (s) | AR decode 32 steps (s) | AR aggregate | AR per-row | MTP prefill (s) | MTP decode 32 steps (s) | MTP aggregate |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.572 | 1.186 | 26.99 tok/s | 26.99 tok/s | 0.598 | 0.603 | 53.07 tok/s |
+| 2 | 1.140 | 1.550 | 41.28 tok/s | 20.64 tok/s | 1.191 | 0.875 | 73.17 tok/s |
+| 4 | 2.293 | 2.040 | 62.74 tok/s | 15.69 tok/s | 2.385 | 1.419 | 90.21 tok/s |
+| 8 | 4.572 | 3.150 | 81.26 tok/s | 10.16 tok/s | 4.767 | 2.647 | 96.71 tok/s |
 
 The prefill column is sequential per request in the resident runner. Decode
 gains come from sharing dense projection and LM-head weight reads; routed
 expert banks, GDP recurrence and per-slot attention still scale with the
-number of active rows.
+number of active rows. With eight distinct 64-token prompts (same 32 decode
+tokens), adaptive MTP accepted 179 of 213 drafts (84.0%) and measured 59.8
+tok/s aggregate decode against 74.3 tok/s AR on the same host.
 
 Before the W8 trunk route, the same host measured 1.321 s AR (18.2 tok/s) and
 0.799 s adaptive MTP (30.1 tok/s) with the draft-only W8 LM head. The W8 trunk
@@ -292,18 +334,18 @@ elementwise/normalization glue.
 - **Backend coverage.** `gfx1151` is validated. A `gfx1100` generator factory
   is registered, but the path has not been exercised or measured there, and the
   MTP serving declaration admits `gfx1151` only.
-- **Resident capacity up to eight.** The scheduler-owned AR runner keeps one
-  contiguous GDP/MQA state slot per active request (up to eight, default
-  capacity eight; `max_active_requests` / `declare_serving_capacity` selects
-  1-8) and batches decode rows with W8 rowtile4/8/16 and F32-output rowtile4/8
-  projection tiles. MTP remains single-row, batched MTP verification is not
-  implemented, and KVLiveSpans paged sparse MQA / shared paged KV are not
-  implemented. One resident-session prefix checkpoint (512-token prefill
-  boundaries) is shared across the slots; multi-slot prefix caching and
-  cross-session KV sharing remain open. Compact DMS, stream-many, logprobs,
-  grammar/tool constraints, multi-token stops, forced-token queues and
-  thinking budgets are refused with a named `NotImplementedError` by request
-  validation.
+- **Resident capacity up to eight.** The scheduler-owned runner keeps one
+  GDP state slot and paged `KVLiveSpans` block table per active request (up to
+  eight, default capacity eight; `max_active_requests` /
+  `declare_serving_capacity` selects 1-8) and batches AR and MTP decode rows
+  with W8 rowtile4/8/16 and F32-output rowtile4/8 projection tiles. Target and
+  MTP KV caches share a paged pool with copy-on-write pages; retained
+  512-token prefix entries are shared across slots and sessions for AR
+  requests. Speculative MTP rows currently prefill fresh because their hidden
+  and MTP KV prefix is not checkpointed; MTP prefix reuse remains open. Compact
+  DMS, stream-many, logprobs, grammar/tool constraints, multi-token stops,
+  forced-token queues and thinking budgets are refused with a named
+  `NotImplementedError` by request validation.
 - **Context qualification.** The resident context defaults to
   `min(max_position_embeddings, 8192)` and was exercised at the 2047/2048/2049
   dense-to-sparse boundary, 4096, 8180+12 to the 8192 limit, and long-retrieval
@@ -312,12 +354,14 @@ elementwise/normalization glue.
   are validated; very long generation (thousands of output tokens) and
   alternate chunk-size numerical equivalence remain open.
 - **MTP admission.** Explicit requests are admitted by the model capability
-  declaration on `gfx1151` (`bf16` KV, FP8 indexer per checkpoint, one row,
-  depth ≤3, greedy and sampled modes). Greedy MTP uses the device-resident
-  path and adaptive depth; sampled/processed-argmax MTP keeps host logits for
-  its sampler. Automatic MTP is off because there are no retained
-  serving-evidence rows. MTP is a single-layer sequential drafter; sampled MTP
-  has only short real-checkpoint and tiny-fixture coverage.
+  declaration on `gfx1151` (`bf16` KV, FP8 indexer per checkpoint, up to eight
+  rows, depth ≤3, greedy and sampled modes). Greedy MTP uses the
+  device-resident batched draft/verify path and adaptive depth;
+  sampled/processed-argmax MTP keeps host logits for its sampler. Automatic MTP
+  is off because there are no retained serving-evidence rows. MTP is a
+  single-layer sequential drafter; sampled MTP has only short real-checkpoint
+  and tiny-fixture coverage, and explicit batched MTP can trail AR when draft
+  acceptance is low at width eight.
 - **Quality and comparison gates.** Gold-text NLL, long-retrieval and the
   committed 18-prompt task battery pass with no W8 regression against strict
   (16/18 both; code 5/6 both). Structured-output/tool-schema task coverage and
@@ -325,9 +369,9 @@ elementwise/normalization glue.
   supports the snapshot on this host. The measured numbers above are a
   bring-up baseline, not a published cross-engine result.
 - **HTTP serve qualification.** HTTP serving is qualified on `gfx1151` for
-  non-streaming, streaming, explicit MTP (including buffered streaming),
-  stateful session prefix reuse and four/eight concurrent AR requests through
-  the batched resident runner. Paged KV and batched MTP remain open.
+  non-streaming, streaming, explicit MTP (including buffered streaming and
+  eight concurrent requests), stateful and keyless radix prefix reuse, and
+  four/eight concurrent AR requests through the batched resident runner.
 
 ## Usage
 

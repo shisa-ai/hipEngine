@@ -27,6 +27,8 @@ def _build_runner(
     use_w8_trunk: bool = False,
     context_length: int = 128,
     state_slots: int = 1,
+    kv_page_size: int = 16,
+    kv_pool_pages: int | None = None,
     **params_overrides,
 ):
     from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
@@ -46,7 +48,12 @@ def _build_runner(
         spec, index, target_arch="gfx1151", use_w8_trunk=use_w8_trunk
     )
     runner = NemochonkDeviceRunner(
-        spec, device_weights, context_length=context_length, state_slots=state_slots
+        spec,
+        device_weights,
+        context_length=context_length,
+        state_slots=state_slots,
+        kv_page_size=kv_page_size,
+        kv_pool_pages=kv_pool_pages,
     )
     return spec, host, device_weights, runner
 
@@ -2191,3 +2198,994 @@ def test_device_batch_eight_slots_w8_match_serial(tmp_path: Path):
         serial.close()
         runner.close()
         weights.free()
+
+
+def test_device_paged_kv_spans_share_prefix_pages_and_cow(tmp_path: Path):
+    from hipengine.kvcache.spans import KVLiveSpans
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkBatchSegment,
+        NemochonkDeviceRunner,
+    )
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path,
+        "*",
+        context_length=64,
+        state_slots=2,
+        kv_page_size=16,
+        kv_pool_pages=4,
+        index_topk=8,
+    )
+    serial = NemochonkDeviceRunner(
+        spec,
+        weights,
+        context_length=64,
+        state_slots=1,
+        kv_page_size=16,
+        kv_pool_pages=4,
+    )
+    cow_runner = NemochonkDeviceRunner(
+        spec,
+        weights,
+        context_length=64,
+        state_slots=2,
+        kv_page_size=16,
+        kv_pool_pages=4,
+    )
+    try:
+        spans = runner.kv_store.spans(0)
+        assert isinstance(spans, KVLiveSpans)
+        assert spans.spans_mode == "uniform"
+        assert spans.base_offsets.shape == (4,)
+        assert spans.live_counts.shape == (1,)
+
+        prompt = tuple(range(10, 42))
+        runner.forward_batch(
+            [NemochonkBatchSegment(0, prompt, 0)],
+            compute_logits=False,
+        )
+        assert runner.kv_store.used_pages == 2
+        entry = runner.save_prefix_tokens(prompt, len(prompt), slot=0)
+        assert entry is not None
+        assert runner.kv_store.used_pages == 2
+        assert runner.restore_prefix_entry(entry, slot=1)
+        assert runner.kv_store.used_pages == 2
+        shared_page = runner.kv_store.block_table(0)[0]
+        assert runner.kv_store.refcount(shared_page) == 3
+
+        logits, _ = runner.forward_batch(
+            [
+                NemochonkBatchSegment(0, (50,), len(prompt)),
+                NemochonkBatchSegment(1, (60,), len(prompt)),
+            ],
+            all_logits=True,
+        )
+        assert runner.kv_store.used_pages == 4
+        for slot, token in ((0, 50), (1, 60)):
+            serial.reset()
+            serial.forward_batch(
+                [NemochonkBatchSegment(0, prompt, 0)],
+                compute_logits=False,
+            )
+            expected_logits, _ = serial.forward_batch(
+                [NemochonkBatchSegment(0, (token,), len(prompt))],
+                all_logits=False,
+            )
+            np.testing.assert_allclose(
+                runner.copy_logits_row(logits, slot, 2),
+                serial.copy_logits_row(expected_logits, 0, 1),
+                atol=2e-5,
+                rtol=2e-5,
+            )
+
+        short = tuple(range(10, 18))
+        cow_runner.forward_batch(
+            [NemochonkBatchSegment(0, short, 0)],
+            compute_logits=False,
+        )
+        assert cow_runner.kv_store.used_pages == 1
+        cow_entry = cow_runner.save_prefix_tokens(short, len(short), slot=0)
+        assert cow_entry is not None
+        assert cow_runner.restore_prefix_entry(cow_entry, slot=1)
+        page0 = cow_runner.kv_store.block_table(0)[0]
+        assert cow_runner.kv_store.refcount(page0) == 3
+        cow_logits, _ = cow_runner.forward_batch(
+            [
+                NemochonkBatchSegment(0, (20,), len(short)),
+                NemochonkBatchSegment(1, (30,), len(short)),
+            ],
+            all_logits=True,
+        )
+        assert cow_runner.kv_store.used_pages == 3
+        assert cow_runner.kv_store.block_table(0)[0] != page0
+        assert cow_runner.kv_store.block_table(1)[0] != page0
+        assert cow_runner.kv_store.refcount(page0) == 1
+        for slot, token in ((0, 20), (1, 30)):
+            serial.reset()
+            serial.forward_batch(
+                [NemochonkBatchSegment(0, short, 0)],
+                compute_logits=False,
+            )
+            expected_logits, _ = serial.forward_batch(
+                [NemochonkBatchSegment(0, (token,), len(short))],
+                all_logits=False,
+            )
+            np.testing.assert_allclose(
+                cow_runner.copy_logits_row(cow_logits, slot, 2),
+                serial.copy_logits_row(expected_logits, 0, 1),
+                atol=2e-5,
+                rtol=2e-5,
+            )
+    finally:
+        cow_runner.close()
+        serial.close()
+        runner.close()
+        weights.free()
+
+
+def test_device_mtp_paged_state_slots_match_single_slot(tmp_path: Path):
+    from hipengine.runtime.nemochonk_device import NemochonkMTPDeviceRunner
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path,
+        "M-M*E",
+        with_mtp=True,
+        context_length=64,
+        state_slots=2,
+        kv_page_size=16,
+        kv_pool_pages=8,
+        index_topk=8,
+    )
+    multi = NemochonkMTPDeviceRunner(
+        spec,
+        weights,
+        context_length=64,
+        state_slots=2,
+        kv_page_size=16,
+        kv_pool_pages=8,
+    )
+    single = NemochonkMTPDeviceRunner(
+        spec,
+        weights,
+        context_length=64,
+        state_slots=1,
+        kv_page_size=16,
+        kv_pool_pages=8,
+    )
+    try:
+        rng = np.random.default_rng(17)
+        hidden = spec.hidden_size
+        prompts = (
+            tuple(range(5, 21)),
+            tuple(range(40, 56)),
+        )
+        hidden_rows = [
+            rng.standard_normal((len(prompt), hidden)).astype(np.float32)
+            for prompt in prompts
+        ]
+        next_tokens = (123, 124)
+        next_hidden = [
+            rng.standard_normal((1, hidden)).astype(np.float32)
+            for _ in prompts
+        ]
+        first_logits = []
+        next_logits = []
+        for slot in range(2):
+            logits = multi.forward(
+                prompts[slot],
+                hidden_rows[slot],
+                start_pos=0,
+                all_logits=True,
+                slot=slot,
+            )
+            first_logits.append(logits[-1].copy())
+            follow = multi.forward(
+                (next_tokens[slot],),
+                next_hidden[slot],
+                start_pos=len(prompts[slot]),
+                all_logits=True,
+                slot=slot,
+            )
+            next_logits.append(follow[-1].copy())
+        for slot in range(2):
+            single.reset()
+            expected_first = single.forward(
+                prompts[slot],
+                hidden_rows[slot],
+                start_pos=0,
+                all_logits=True,
+                slot=0,
+            )
+            expected_next = single.forward(
+                (next_tokens[slot],),
+                next_hidden[slot],
+                start_pos=len(prompts[slot]),
+                all_logits=True,
+                slot=0,
+            )
+            np.testing.assert_allclose(
+                first_logits[slot], expected_first[-1], atol=2e-5, rtol=2e-5
+            )
+            np.testing.assert_allclose(
+                next_logits[slot], expected_next[-1], atol=2e-5, rtol=2e-5
+            )
+    finally:
+        single.close()
+        multi.close()
+        runner.close()
+        weights.free()
+
+
+def test_generator_resident_mtp_batch_matches_ar(tmp_path: Path, monkeypatch):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from hipengine.runtime.nemochonk_device import NemochonkDeviceRunner
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    gen = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    gen.speculative_candidate_budget = 3
+    original_forward_batch = NemochonkDeviceRunner.forward_batch
+    verification_widths: list[int] = []
+
+    def recording_forward_batch(self, segments, *args, **kwargs):
+        if kwargs.get("exact_arithmetic") and kwargs.get("return_hidden"):
+            verification_widths.append(
+                sum(len(segment.token_ids) for segment in segments)
+            )
+        return original_forward_batch(self, segments, *args, **kwargs)
+
+    monkeypatch.setattr(
+        NemochonkDeviceRunner, "forward_batch", recording_forward_batch
+    )
+    try:
+        adapter = SubmitPollTextGenerator(
+            gen,
+            capacity=4,
+            config=EngineLoopConfig(
+                max_active_requests=4,
+                max_prefill_chunk_tokens=5,
+                prefill_decode_policy="protect_ttft",
+            ),
+        )
+        try:
+            prompts = (
+                tuple(range(5, 17)),
+                tuple(range(20, 32)),
+                tuple(range(40, 52)),
+                tuple(range(60, 72)),
+            )
+            for temperature, seed in ((0.0, None), (0.8, 123)):
+                requests = [
+                    GenerationRequest(
+                        prompts=(prompt,),
+                        max_tokens=9,
+                        temperature=temperature,
+                        top_p=0.95,
+                        seed=seed,
+                        ignore_eos=True,
+                    )
+                    for prompt in prompts
+                ]
+                ar = [adapter.generate_detailed(request)[0] for request in requests]
+                submissions = [
+                    adapter.submit_speculative_detailed(request)
+                    for request in requests
+                ]
+                ticks = 0
+                while not all(
+                    adapter.generation_complete(submission)
+                    for submission in submissions
+                ):
+                    adapter.poll(max_ticks=1)
+                    ticks += 1
+                    if ticks > 400:
+                        raise RuntimeError("resident MTP batch stalled")
+                outputs = [
+                    adapter.take_result(submission)[0]
+                    for submission in submissions
+                ]
+                for expected, actual in zip(ar, outputs, strict=True):
+                    assert actual.generated_token_ids == expected.generated_token_ids
+                    assert actual.text == expected.text
+                    spec = actual.telemetry.diagnostics["specdec2_mtp2"]
+                    assert spec["cycles"] >= 1
+                    assert spec["mtp_output_tokens"] == len(
+                        actual.generated_token_ids
+                    ) - 1
+                assert max(verification_widths) == 16
+            # Mixed AR and MTP rows share one resident batch without crossing
+            # state or sampler streams.
+            requests = [
+                GenerationRequest(
+                    prompts=(prompts[index],),
+                    max_tokens=8,
+                    temperature=0.0,
+                    top_p=1.0,
+                    ignore_eos=True,
+                )
+                for index in (0, 1)
+            ]
+            expected = [
+                adapter.generate_detailed(request)[0] for request in requests
+            ]
+            mtp_submission = adapter.submit_speculative_detailed(requests[0])
+            ar_submission = adapter.submit_detailed(requests[1])
+            ticks = 0
+            while not (
+                adapter.generation_complete(mtp_submission)
+                and adapter.generation_complete(ar_submission)
+            ):
+                adapter.poll(max_ticks=1)
+                ticks += 1
+                if ticks > 400:
+                    raise RuntimeError("mixed AR/MTP resident batch stalled")
+            actual = [
+                adapter.take_result(mtp_submission)[0],
+                adapter.take_result(ar_submission)[0],
+            ]
+            for want, got in zip(expected, actual, strict=True):
+                assert got.generated_token_ids == want.generated_token_ids
+                assert got.text == want.text
+        finally:
+            adapter.close()
+    finally:
+        gen.close()
+
+
+def test_device_paged_pool_evicts_prefix_entries_on_pressure(tmp_path: Path):
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkBatchSegment,
+        NemochonkDeviceRunner,
+    )
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path,
+        "*",
+        context_length=64,
+        state_slots=1,
+        kv_page_size=16,
+        kv_pool_pages=4,
+        index_topk=8,
+    )
+    serial = NemochonkDeviceRunner(
+        spec,
+        weights,
+        context_length=64,
+        state_slots=1,
+        kv_page_size=16,
+        kv_pool_pages=4,
+    )
+    try:
+        short = tuple(range(10, 18))
+        runner.forward_batch(
+            [NemochonkBatchSegment(0, short, 0)],
+            compute_logits=False,
+        )
+        entry = runner.save_prefix_tokens(short, len(short), slot=0)
+        assert entry is not None
+        runner.reset_slot(0)
+        assert runner.kv_store.used_pages == 1
+        assert runner.prefix_cache_observability()["entries"] == 1
+        long_prompt = tuple(range(20, 80))
+        runner.forward_batch(
+            [NemochonkBatchSegment(0, long_prompt, 0)],
+            compute_logits=False,
+        )
+        assert runner.kv_store.used_pages == 4
+        assert runner.prefix_cache_observability()["entries"] == 0
+        tail = (99, 98, 97, 96)
+        logits, _ = runner.forward_batch(
+            [NemochonkBatchSegment(0, tail, len(long_prompt))],
+            all_logits=True,
+        )
+        serial.reset()
+        serial.forward_batch(
+            [NemochonkBatchSegment(0, long_prompt, 0)],
+            compute_logits=False,
+        )
+        expected, _ = serial.forward_batch(
+            [NemochonkBatchSegment(0, tail, len(long_prompt))],
+            all_logits=True,
+        )
+        np.testing.assert_allclose(
+            runner.copy_logits_row(logits, 3, 4),
+            serial.copy_logits_row(expected, 3, 4),
+            atol=2e-5,
+            rtol=2e-5,
+        )
+    finally:
+        serial.close()
+        runner.close()
+        weights.free()
+
+
+def test_generator_resident_radix_prefix_reuses_without_session_key(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    prompt = tuple((offset * 7 + offset * 3) % 200 + 1 for offset in range(520))
+
+    def make_generator():
+        return NemochonkGenerator(
+            model_path=path,
+            weight_index=index,
+            model_plugin=NEMOCHONK,
+            backend="hip_gfx1151",
+            context_length=1024,
+        )
+
+    gen = make_generator()
+    fresh = make_generator()
+    try:
+        request = GenerationRequest(
+            prompts=(prompt,),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        adapter = SubmitPollTextGenerator(
+            gen,
+            capacity=2,
+            config=EngineLoopConfig(
+                max_active_requests=2,
+                max_prefill_chunk_tokens=64,
+                prefill_decode_policy="protect_ttft",
+            ),
+        )
+        fresh_adapter = SubmitPollTextGenerator(
+            fresh,
+            capacity=1,
+            config=EngineLoopConfig(
+                max_active_requests=1,
+                max_prefill_chunk_tokens=64,
+                prefill_decode_policy="protect_ttft",
+            ),
+        )
+        try:
+            first = adapter.generate_detailed(request)[0]
+            second = adapter.generate_detailed(request)[0]
+            expected = fresh_adapter.generate_detailed(request)[0]
+            assert first.generated_token_ids == expected.generated_token_ids
+            assert second.generated_token_ids == expected.generated_token_ids
+            assert first.text == expected.text
+            assert second.text == expected.text
+            first_prefix = first.telemetry.diagnostics["prefix_cache"]
+            second_prefix = second.telemetry.diagnostics["prefix_cache"]
+            assert first_prefix["reused_tokens"] == 0
+            assert second_prefix["reused_tokens"] == 512
+            assert second_prefix["prefilled_tokens"] == len(prompt) - 512
+            resident = gen._resident_model_runner
+            assert resident is not None and resident._device_runner is not None
+            obs = resident._device_runner.prefix_cache_observability()
+            assert obs["hits"] >= 1
+            assert obs["entries"] >= 1
+        finally:
+            fresh_adapter.close()
+            adapter.close()
+    finally:
+        fresh.close()
+        gen.close()
+
+
+def test_device_mtp_batch_forward_matches_single_slot(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkMTPBatchSegment,
+        NemochonkMTPDeviceRunner,
+    )
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path,
+        "M-M*E",
+        with_mtp=True,
+        context_length=64,
+        state_slots=3,
+        kv_page_size=16,
+        kv_pool_pages=12,
+        index_topk=8,
+    )
+    multi = NemochonkMTPDeviceRunner(
+        spec,
+        weights,
+        context_length=64,
+        state_slots=3,
+        kv_page_size=16,
+        kv_pool_pages=12,
+    )
+    singles = [
+        NemochonkMTPDeviceRunner(
+            spec,
+            weights,
+            context_length=64,
+            state_slots=1,
+            kv_page_size=16,
+            kv_pool_pages=4,
+        )
+        for _ in range(3)
+    ]
+    try:
+        rng = np.random.default_rng(29)
+        hidden = spec.hidden_size
+        prompts = [
+            tuple(range(5 + slot * 7, 13 + slot * 7))
+            for slot in range(3)
+        ]
+        prompt_hidden = [
+            rng.standard_normal((len(prompt), hidden)).astype(np.float32)
+            for prompt in prompts
+        ]
+        for slot in range(3):
+            expected = singles[slot].forward(
+                prompts[slot],
+                prompt_hidden[slot],
+                start_pos=0,
+                all_logits=True,
+                slot=0,
+            )
+            actual = multi.forward(
+                prompts[slot],
+                prompt_hidden[slot],
+                start_pos=0,
+                all_logits=True,
+                slot=slot,
+            )
+            np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5)
+        next_tokens = [101, 102, 103]
+        next_hidden = [
+            rng.standard_normal((1, hidden)).astype(np.float32)
+            for _ in range(3)
+        ]
+        hidden_ptrs = []
+        for row in next_hidden:
+            bits = float32_to_bf16_bits(row.reshape(-1))
+            ptr = multi.allocator.alloc(bits.nbytes)
+            multi.runtime.memcpy(
+                ptr, bits.ctypes.data, bits.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+            )
+            hidden_ptrs.append(ptr)
+        single_logits = []
+        single_hidden = []
+        for slot in range(3):
+            logits_ptr, hidden_ptr = singles[slot].forward_device(
+                (next_tokens[slot],),
+                target_hidden_ptr=hidden_ptrs[slot],
+                start_pos=len(prompts[slot]),
+                compute_logits=True,
+                return_hidden=True,
+                slot=0,
+                force_logits=True,
+            )
+            single_logits.append(
+                singles[slot].copy_logits_row(int(logits_ptr), 0, 1)
+            )
+            host_bits = np.empty((1, hidden), dtype=np.uint16)
+            singles[slot].runtime.memcpy(
+                host_bits.ctypes.data,
+                int(hidden_ptr),
+                host_bits.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            single_hidden.append(host_bits)
+        batch_logits, batch_hidden = multi.forward_batch_device(
+            [
+                NemochonkMTPBatchSegment(
+                    slot=slot,
+                    token_ids=(next_tokens[slot],),
+                    target_hidden_ptr=hidden_ptrs[slot],
+                    start_pos=len(prompts[slot]),
+                )
+                for slot in range(3)
+            ],
+            compute_logits=True,
+            return_hidden=True,
+            force_logits=True,
+        )
+        for slot in range(3):
+            actual_logits = multi.copy_logits_row(
+                int(batch_logits), slot, 3
+            )
+            np.testing.assert_allclose(
+                actual_logits, single_logits[slot], atol=2e-5, rtol=2e-5
+            )
+            host_bits = np.empty((1, hidden), dtype=np.uint16)
+            multi.runtime.memcpy(
+                host_bits.ctypes.data,
+                int(batch_hidden) + slot * hidden * 2,
+                host_bits.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            np.testing.assert_array_equal(host_bits, single_hidden[slot])
+        # Two-token segments (bonus update shape) keep per-slot parity too.
+        two_tokens = [(111, 112), (121, 122), (131, 132)]
+        two_hidden = [
+            rng.standard_normal((2, hidden)).astype(np.float32)
+            for _ in range(3)
+        ]
+        two_ptrs = []
+        for row in two_hidden:
+            bits = float32_to_bf16_bits(row.reshape(-1))
+            ptr = multi.allocator.alloc(bits.nbytes)
+            multi.runtime.memcpy(
+                ptr, bits.ctypes.data, bits.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+            )
+            two_ptrs.append(ptr)
+        single_two_logits = []
+        single_two_hidden = []
+        for slot in range(3):
+            logits_ptr, hidden_ptr = singles[slot].forward_device(
+                two_tokens[slot],
+                target_hidden_ptr=two_ptrs[slot],
+                start_pos=len(prompts[slot]) + 1,
+                compute_logits=True,
+                return_hidden=True,
+                slot=0,
+                force_logits=True,
+            )
+            single_two_logits.append(
+                singles[slot].copy_logits_row(int(logits_ptr), 0, 1)
+            )
+            host_bits = np.empty((2, hidden), dtype=np.uint16)
+            singles[slot].runtime.memcpy(
+                host_bits.ctypes.data,
+                int(hidden_ptr),
+                host_bits.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            single_two_hidden.append(host_bits)
+        batch_two_logits, batch_two_hidden = multi.forward_batch_device(
+            [
+                NemochonkMTPBatchSegment(
+                    slot=slot,
+                    token_ids=two_tokens[slot],
+                    target_hidden_ptr=two_ptrs[slot],
+                    start_pos=len(prompts[slot]) + 1,
+                )
+                for slot in range(3)
+            ],
+            compute_logits=True,
+            return_hidden=True,
+            force_logits=True,
+        )
+        row_offset = 0
+        for slot in range(3):
+            actual_logits = multi.copy_logits_row(
+                int(batch_two_logits), slot, 3
+            )
+            np.testing.assert_allclose(
+                actual_logits, single_two_logits[slot], atol=2e-5, rtol=2e-5
+            )
+            host_bits = np.empty((2, hidden), dtype=np.uint16)
+            multi.runtime.memcpy(
+                host_bits.ctypes.data,
+                int(batch_two_hidden) + row_offset * hidden * 2,
+                host_bits.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            np.testing.assert_array_equal(host_bits, single_two_hidden[slot])
+            row_offset += 2
+        for ptr in hidden_ptrs + two_ptrs:
+            multi.allocator.free(ptr)
+    finally:
+        for single in singles:
+            single.close()
+        multi.close()
+        runner.close()
+        weights.free()
+
+
+def test_dense_gemv_f32_rowtile8_chunks_match_single_row_bitwise():
+    from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+    from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
+        dense_gemv_bf16_f32_out,
+        dense_gemv_bf16_f32_out_rowtile8_full,
+    )
+
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(31)
+    hidden, out_features = 768, 256
+    for rows in (16, 32):
+        x = rng.standard_normal(rows * hidden).astype(np.float32)
+        w = rng.standard_normal(hidden * out_features).astype(np.float32)
+        xb = (x.view(np.uint32) >> 16).astype(np.uint16)
+        wb = (w.view(np.uint32) >> 16).astype(np.uint16)
+        x_ptr = runtime.malloc(xb.nbytes)
+        w_ptr = runtime.malloc(wb.nbytes)
+        single_ptr = runtime.malloc(rows * out_features * 4)
+        chunked_ptr = runtime.malloc(rows * out_features * 4)
+        try:
+            runtime.memcpy(
+                x_ptr, xb.ctypes.data, xb.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+            )
+            runtime.memcpy(
+                w_ptr, wb.ctypes.data, wb.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+            )
+            for row in range(rows):
+                dense_gemv_bf16_f32_out(
+                    x_ptr + row * hidden * 2,
+                    w_ptr,
+                    single_ptr + row * out_features * 4,
+                    1,
+                    hidden,
+                    out_features,
+                    runtime=runtime,
+                )
+            for offset in range(0, rows, 8):
+                dense_gemv_bf16_f32_out_rowtile8_full(
+                    x_ptr + offset * hidden * 2,
+                    w_ptr,
+                    chunked_ptr + offset * out_features * 4,
+                    hidden,
+                    out_features,
+                    runtime=runtime,
+                )
+            runtime.stream_synchronize(0)
+            single = np.empty((rows, out_features), dtype=np.float32)
+            chunked = np.empty_like(single)
+            runtime.memcpy(
+                single.ctypes.data,
+                single_ptr,
+                single.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            runtime.memcpy(
+                chunked.ctypes.data,
+                chunked_ptr,
+                chunked.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            np.testing.assert_array_equal(chunked, single)
+        finally:
+            for ptr in (x_ptr, w_ptr, single_ptr, chunked_ptr):
+                runtime.free(ptr)
+
+
+def test_device_mtp_batch_w8_draft_head_matches_single_slot(tmp_path: Path):
+    from hipengine.core.hip import HipMemcpyKind
+    from hipengine.loading.nemochonk import float32_to_bf16_bits
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkMTPBatchSegment,
+        NemochonkMTPDeviceRunner,
+    )
+
+    spec, _host, weights, runner = _build_runner(
+        tmp_path,
+        "M-M*E",
+        with_mtp=True,
+        use_w8_trunk=True,
+        context_length=64,
+        state_slots=3,
+        kv_page_size=16,
+        kv_pool_pages=12,
+        index_topk=8,
+    )
+    w8_weight, w8_scale = weights.ensure_w8_lm_head()
+    multi = NemochonkMTPDeviceRunner(
+        spec,
+        weights,
+        context_length=64,
+        state_slots=3,
+        kv_page_size=16,
+        kv_pool_pages=12,
+    )
+    singles = [
+        NemochonkMTPDeviceRunner(
+            spec,
+            weights,
+            context_length=64,
+            state_slots=1,
+            kv_page_size=16,
+            kv_pool_pages=4,
+        )
+        for _ in range(3)
+    ]
+    multi.enable_w8_lm_head(w8_weight, w8_scale)
+    for single in singles:
+        single.enable_w8_lm_head(w8_weight, w8_scale)
+    try:
+        rng = np.random.default_rng(37)
+        hidden = spec.hidden_size
+        prompts = [
+            tuple(range(5 + slot * 7, 13 + slot * 7))
+            for slot in range(3)
+        ]
+        prompt_hidden = [
+            rng.standard_normal((len(prompt), hidden)).astype(np.float32)
+            for prompt in prompts
+        ]
+        for slot in range(3):
+            singles[slot].forward(
+                prompts[slot],
+                prompt_hidden[slot],
+                start_pos=0,
+                all_logits=False,
+                slot=0,
+            )
+            multi.forward(
+                prompts[slot],
+                prompt_hidden[slot],
+                start_pos=0,
+                all_logits=False,
+                slot=slot,
+            )
+        next_tokens = [101, 102, 103]
+        next_hidden = [
+            rng.standard_normal((1, hidden)).astype(np.float32)
+            for _ in range(3)
+        ]
+        hidden_ptrs = []
+        for row in next_hidden:
+            bits = float32_to_bf16_bits(row.reshape(-1))
+            ptr = multi.allocator.alloc(bits.nbytes)
+            multi.runtime.memcpy(
+                ptr, bits.ctypes.data, bits.nbytes, HipMemcpyKind.HOST_TO_DEVICE
+            )
+            hidden_ptrs.append(ptr)
+        single_tokens = []
+        single_hidden = []
+        for slot in range(3):
+            logits_ptr, hidden_ptr = singles[slot].forward_device(
+                (next_tokens[slot],),
+                target_hidden_ptr=hidden_ptrs[slot],
+                start_pos=len(prompts[slot]),
+                compute_logits=True,
+                return_hidden=True,
+                slot=0,
+            )
+            single_tokens.append(
+                singles[slot].argmax_logits(int(logits_ptr), 1)[0]
+            )
+            host_bits = np.empty((1, hidden), dtype=np.uint16)
+            singles[slot].runtime.memcpy(
+                host_bits.ctypes.data,
+                int(hidden_ptr),
+                host_bits.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            single_hidden.append(host_bits)
+        batch_logits, batch_hidden = multi.forward_batch_device(
+            [
+                NemochonkMTPBatchSegment(
+                    slot=slot,
+                    token_ids=(next_tokens[slot],),
+                    target_hidden_ptr=hidden_ptrs[slot],
+                    start_pos=len(prompts[slot]),
+                )
+                for slot in range(3)
+            ],
+            compute_logits=True,
+            return_hidden=True,
+        )
+        batch_tokens = multi.argmax_logits(int(batch_logits), 3)
+        assert batch_tokens == single_tokens
+        for slot in range(3):
+            host_bits = np.empty((1, hidden), dtype=np.uint16)
+            multi.runtime.memcpy(
+                host_bits.ctypes.data,
+                int(batch_hidden) + slot * hidden * 2,
+                host_bits.nbytes,
+                HipMemcpyKind.DEVICE_TO_HOST,
+            )
+            np.testing.assert_array_equal(host_bits, single_hidden[slot])
+        for ptr in hidden_ptrs:
+            multi.allocator.free(ptr)
+    finally:
+        for single in singles:
+            single.close()
+        multi.close()
+        runner.close()
+        weights.free()
+
+
+def test_generator_resident_mtp_variable_budgets_match_ar(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    for budget in (None, 3):
+        gen = NemochonkGenerator(
+            model_path=path,
+            weight_index=index,
+            model_plugin=NEMOCHONK,
+            backend="hip_gfx1151",
+            context_length=128,
+        )
+        if budget is not None:
+            gen.speculative_candidate_budget = budget
+        adapter = SubmitPollTextGenerator(
+            gen,
+            capacity=4,
+            config=EngineLoopConfig(
+                max_active_requests=4,
+                max_prefill_chunk_tokens=5,
+                prefill_decode_policy="protect_ttft",
+            ),
+        )
+        try:
+            prompts = [
+                tuple(range(5 + row * 10, 17 + row * 10))
+                for row in range(4)
+            ]
+            requests = [
+                GenerationRequest(
+                    prompts=(prompts[row],),
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=0.95,
+                    seed=seed,
+                    ignore_eos=True,
+                )
+                for row, (max_tokens, temperature, seed) in enumerate(
+                    ((3, 0.0, None), (5, 0.8, 123), (9, 0.0, None), (4, 0.9, 7))
+                )
+            ]
+            expected = [
+                adapter.generate_detailed(request)[0]
+                for request in requests
+            ]
+            submissions = [
+                adapter.submit_speculative_detailed(request)
+                for request in requests
+            ]
+            ticks = 0
+            while not all(
+                adapter.generation_complete(submission)
+                for submission in submissions
+            ):
+                adapter.poll(max_ticks=1)
+                ticks += 1
+                if ticks > 500:
+                    raise RuntimeError("variable-budget resident MTP stalled")
+            actual = [
+                adapter.take_result(submission)[0]
+                for submission in submissions
+            ]
+            for want, got in zip(expected, actual, strict=True):
+                assert got.generated_token_ids == want.generated_token_ids
+                assert got.text == want.text
+                spec = got.telemetry.diagnostics["specdec2_mtp2"]
+                assert spec["cycles"] >= 1
+        finally:
+            adapter.close()
+            gen.close()

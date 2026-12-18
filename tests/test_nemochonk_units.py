@@ -327,8 +327,21 @@ def test_generator_mtp_serving_plan_capability(tmp_path: Path):
             sampling_mode="greedy_fast",
             request_mode="explicit",
         )
-        assert not group.admitted
-        assert group.reason == "nemochonk_mtp_group_above_one_row"
+        assert group.admitted
+        assert group.selected_candidate_count == 3
+        wide = generator.resolve_speculative_mtp_serving_plan(
+            realized_group_rows=8,
+            sampling_mode="greedy_fast",
+            request_mode="explicit",
+        )
+        assert wide.admitted
+        over = generator.resolve_speculative_mtp_serving_plan(
+            realized_group_rows=9,
+            sampling_mode="greedy_fast",
+            request_mode="explicit",
+        )
+        assert not over.admitted
+        assert over.reason == "nemochonk_mtp_group_above_capacity"
         depth = generator.resolve_speculative_mtp_serving_plan(
             realized_group_rows=1,
             sampling_mode="greedy_fast",

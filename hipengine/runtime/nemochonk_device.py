@@ -21,7 +21,10 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from hipengine.core.device import Device
+from hipengine.core.dtype import DType
 from hipengine.core.hip import HipMemcpyKind, get_hip_runtime
+from hipengine.core.tensor import Tensor
 from hipengine.kernels.hip_gfx1100.linear.lm_head import (
     lm_head_argmax_stage1_blocks,
     w8a16_lm_head_argmax_rows_bf16,
@@ -46,6 +49,7 @@ from hipengine.kernels.hip_gfx1100.linear.dense_gemv import (
     dense_prefill_bf16_wmma_out_bf16_m64,
 )
 from hipengine.kernels.hip_gfx1151.nemochonk import NemochonkGlue, build_nemochonk_glue
+from hipengine.kvcache.spans import KVLiveSpans
 from hipengine.loading.nemochonk import (
     NemochonkWeightError,
     bf16_bits_to_float32,
@@ -348,6 +352,15 @@ class DeviceAllocator:
     @property
     def total_bytes(self) -> int:
         return sum(size for _, size in self._allocations)
+
+    def free(self, ptr: int) -> None:
+        ptr = int(ptr)
+        for index, (candidate, _size) in enumerate(self._allocations):
+            if candidate == ptr:
+                self._allocations.pop(index)
+                self.runtime.free(ptr)
+                return
+        raise KeyError(f"pointer {ptr} is not owned by this allocator")
 
     def free_all(self) -> None:
         for ptr, _ in reversed(self._allocations):
@@ -1191,6 +1204,364 @@ def _resolve_fp8_flags(
     return indexer, kv_cache
 
 
+
+@dataclass(slots=True)
+class _NemochonkPrefixEntry:
+    tokens: tuple[int, ...]
+    position: int
+    gdp_entries: list[tuple[int, int]]
+    pages: tuple[int, ...]
+    key: str | None = None
+    last_used: float = 0.0
+
+
+@dataclass(slots=True)
+class _PagedKVLayer:
+    key: int
+    kv_width: int
+    indexer_width: int
+    has_indexer: bool
+    fp8_kv: bool
+    fp8_indexer: bool
+    k_cache: int
+    v_cache: int
+    k_scales: int
+    v_scales: int
+    idx_cache: int
+    idx_scales: int
+
+
+class _NemochonkPagedKVStore:
+    """Shared fixed-page KV pool with per-slot KVLiveSpans block tables.
+
+    Every MQA layer (and indexer K cache) stores tokens in physical pages of
+    ``page_size`` tokens. Slots own block tables into the shared physical pool;
+    prefix pages can be retained and shared by multiple slots through page
+    reference counts, with copy-on-write on the first write to a shared page.
+    """
+
+    def __init__(
+        self,
+        allocator: "DeviceAllocator",
+        runtime: Any,
+        *,
+        context_length: int,
+        page_size: int,
+        max_pages_per_slot: int,
+        num_slots: int,
+        pool_pages: int,
+        storage_dtype: DType,
+        glue: NemochonkGlue,
+    ) -> None:
+        self.allocator = allocator
+        self.runtime = runtime
+        self.context_length = int(context_length)
+        self.page_size = int(page_size)
+        if self.page_size <= 0 or self.page_size & (self.page_size - 1):
+            raise ValueError("KV page size must be a positive power of two")
+        self.block_shift = self.page_size.bit_length() - 1
+        self.max_pages_per_slot = int(max_pages_per_slot)
+        self.num_slots = int(num_slots)
+        self.pool_pages = int(pool_pages)
+        if self.pool_pages < self.max_pages_per_slot:
+            raise ValueError(
+                "KV pool pages must cover at least one slot's maximum page table"
+            )
+        self.storage_dtype = DType.parse(storage_dtype)
+        self.glue = glue
+        self.layers: dict[int, _PagedKVLayer] = {}
+        self._free_pages: list[int] = list(reversed(range(self.pool_pages)))
+        self._refcounts: list[int] = [0] * self.pool_pages
+        self._block_tables: list[list[int]] = [
+            [-1] * self.max_pages_per_slot for _ in range(self.num_slots)
+        ]
+        self._block_table_ptrs: list[int] = []
+        self._live_count_ptrs: list[int] = []
+        for _slot in range(self.num_slots):
+            self._block_table_ptrs.append(
+                self.allocator.alloc(self.max_pages_per_slot * 4)
+            )
+            self._live_count_ptrs.append(self.allocator.alloc(8, zero=True))
+        self._device = Device("hip", 0)
+        self._spans: list[KVLiveSpans] = []
+        for slot in range(self.num_slots):
+            block_tensor = Tensor.from_handle(
+                self._block_table_ptrs[slot],
+                (self.max_pages_per_slot,),
+                DType.INT32,
+                self._device,
+            )
+            live_tensor = Tensor.from_handle(
+                self._live_count_ptrs[slot], (1,), DType.INT64, self._device
+            )
+            self._spans.append(
+                KVLiveSpans.paged_uniform(
+                    block_table=block_tensor,
+                    live_counts=live_tensor,
+                    max_live_count=self.context_length,
+                    storage_dtype=self.storage_dtype,
+                )
+            )
+        for slot in range(self.num_slots):
+            self._upload_block_table(slot)
+        self.hits = 0
+        self.misses = 0
+
+    @property
+    def used_pages(self) -> int:
+        return self.pool_pages - len(self._free_pages)
+
+    @property
+    def free_page_count(self) -> int:
+        return len(self._free_pages)
+
+    def add_layer(
+        self,
+        key: int,
+        *,
+        kv_width: int,
+        fp8_kv: bool,
+        has_indexer: bool,
+        indexer_width: int,
+        fp8_indexer: bool,
+    ) -> None:
+        if key in self.layers:
+            raise ValueError(f"duplicate paged KV layer {key}")
+        page_tokens = self.pool_pages * self.page_size
+        kv_itemsize = 1 if fp8_kv else 2
+        idx_itemsize = 1 if fp8_indexer else 2
+        kv_blocks = _fp8_kv_block_count(kv_width)
+        layer = _PagedKVLayer(
+            key=int(key),
+            kv_width=int(kv_width),
+            indexer_width=int(indexer_width),
+            has_indexer=bool(has_indexer),
+            fp8_kv=bool(fp8_kv),
+            fp8_indexer=bool(fp8_indexer),
+            k_cache=self.allocator.alloc(page_tokens * kv_width * kv_itemsize, zero=True),
+            v_cache=self.allocator.alloc(page_tokens * kv_width * kv_itemsize, zero=True),
+            k_scales=(
+                self.allocator.alloc(page_tokens * kv_blocks * 4, zero=True)
+                if fp8_kv
+                else 0
+            ),
+            v_scales=(
+                self.allocator.alloc(page_tokens * kv_blocks * 4, zero=True)
+                if fp8_kv
+                else 0
+            ),
+            idx_cache=(
+                self.allocator.alloc(
+                    page_tokens * indexer_width * idx_itemsize, zero=True
+                )
+                if has_indexer
+                else 0
+            ),
+            idx_scales=(
+                self.allocator.alloc(page_tokens * 4, zero=True)
+                if has_indexer and fp8_indexer
+                else 0
+            ),
+        )
+        self.layers[layer.key] = layer
+
+    def layer(self, key: int) -> _PagedKVLayer:
+        return self.layers[int(key)]
+
+    def spans(self, slot: int) -> KVLiveSpans:
+        return self._spans[int(slot)]
+
+    def block_table(self, slot: int) -> tuple[int, ...]:
+        return tuple(self._block_tables[int(slot)])
+
+    def set_live_count(self, slot: int, value: int) -> None:
+        self.glue.set_live_count(self._spans[int(slot)], int(value))
+
+    def _upload_block_table(self, slot: int) -> None:
+        host = np.asarray(self._block_tables[slot], dtype=np.int32)
+        self.runtime.memcpy(
+            self._block_table_ptrs[slot],
+            host.ctypes.data,
+            host.nbytes,
+            HipMemcpyKind.HOST_TO_DEVICE,
+        )
+
+    def _new_page(self) -> int:
+        if not self._free_pages:
+            raise MemoryError(
+                f"NemoChonk paged KV pool exhausted ({self.pool_pages} pages)"
+            )
+        page = self._free_pages.pop()
+        self._refcounts[page] = 0
+        return page
+
+    def _copy_page(self, old_page: int, new_page: int) -> None:
+        ps = self.page_size
+        old_tok = old_page * ps
+        new_tok = new_page * ps
+        for layer in self.layers.values():
+            kv_itemsize = 1 if layer.fp8_kv else 2
+            kv_bytes = ps * layer.kv_width * kv_itemsize
+            _memcpy_async_or_sync(
+                self.runtime,
+                layer.k_cache + new_tok * layer.kv_width * kv_itemsize,
+                layer.k_cache + old_tok * layer.kv_width * kv_itemsize,
+                kv_bytes,
+                HipMemcpyKind.DEVICE_TO_DEVICE,
+            )
+            _memcpy_async_or_sync(
+                self.runtime,
+                layer.v_cache + new_tok * layer.kv_width * kv_itemsize,
+                layer.v_cache + old_tok * layer.kv_width * kv_itemsize,
+                kv_bytes,
+                HipMemcpyKind.DEVICE_TO_DEVICE,
+            )
+            if layer.fp8_kv:
+                blocks = _fp8_kv_block_count(layer.kv_width)
+                scale_bytes = ps * blocks * 4
+                _memcpy_async_or_sync(
+                    self.runtime,
+                    layer.k_scales + new_tok * blocks * 4,
+                    layer.k_scales + old_tok * blocks * 4,
+                    scale_bytes,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+                _memcpy_async_or_sync(
+                    self.runtime,
+                    layer.v_scales + new_tok * blocks * 4,
+                    layer.v_scales + old_tok * blocks * 4,
+                    scale_bytes,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+            if layer.has_indexer:
+                idx_itemsize = 1 if layer.fp8_indexer else 2
+                idx_bytes = ps * layer.indexer_width * idx_itemsize
+                _memcpy_async_or_sync(
+                    self.runtime,
+                    layer.idx_cache + new_tok * layer.indexer_width * idx_itemsize,
+                    layer.idx_cache + old_tok * layer.indexer_width * idx_itemsize,
+                    idx_bytes,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+                if layer.fp8_indexer:
+                    _memcpy_async_or_sync(
+                        self.runtime,
+                        layer.idx_scales + new_tok * 4,
+                        layer.idx_scales + old_tok * 4,
+                        ps * 4,
+                        HipMemcpyKind.DEVICE_TO_DEVICE,
+                    )
+
+    def ensure_pages(self, slot: int, upto_position: int) -> None:
+        slot = int(slot)
+        upto = int(upto_position)
+        if upto <= 0:
+            return
+        if upto > self.context_length:
+            raise ValueError(
+                f"KV position {upto} exceeds context length {self.context_length}"
+            )
+        needed = (upto + self.page_size - 1) // self.page_size
+        table = self._block_tables[slot]
+        changed = False
+        for logical in range(needed):
+            if table[logical] >= 0:
+                continue
+            page = self._new_page()
+            self._refcounts[page] = 1
+            table[logical] = page
+            changed = True
+        if changed:
+            self._upload_block_table(slot)
+
+    def prepare_write(self, slot: int, start_pos: int, tokens: int) -> None:
+        slot = int(slot)
+        start = int(start_pos)
+        count = int(tokens)
+        if count <= 0:
+            return
+        self.ensure_pages(slot, start + count)
+        table = self._block_tables[slot]
+        first_page = start // self.page_size
+        last_page = (start + count - 1) // self.page_size
+        changed = False
+        for logical in range(first_page, last_page + 1):
+            page = table[logical]
+            if self._refcounts[page] <= 1:
+                continue
+            new_page = self._new_page()
+            self._copy_page(page, new_page)
+            self._refcounts[page] -= 1
+            self._refcounts[new_page] = 1
+            table[logical] = new_page
+            changed = True
+        if changed:
+            self._upload_block_table(slot)
+
+    def clear_slot(self, slot: int) -> None:
+        slot = int(slot)
+        table = self._block_tables[slot]
+        changed = False
+        for logical, page in enumerate(table):
+            if page < 0:
+                continue
+            self._refcounts[page] -= 1
+            if self._refcounts[page] == 0:
+                self._free_pages.append(page)
+            table[logical] = -1
+            changed = True
+        if changed:
+            self._upload_block_table(slot)
+
+    def reset_slot(self, slot: int) -> None:
+        self.clear_slot(slot)
+        self.set_live_count(slot, 0)
+
+    def retain_prefix(self, slot: int, position: int) -> tuple[int, ...]:
+        position = int(position)
+        if position <= 0:
+            return ()
+        if position > self.context_length:
+            raise ValueError("prefix position exceeds context length")
+        pages_needed = (position + self.page_size - 1) // self.page_size
+        table = self._block_tables[int(slot)]
+        pages = tuple(table[:pages_needed])
+        if any(page < 0 for page in pages):
+            raise RuntimeError("prefix pages are not resident in the slot")
+        for page in pages:
+            self._refcounts[page] += 1
+        return pages
+
+    def release_pages(self, pages: Sequence[int]) -> None:
+        for page in pages:
+            page = int(page)
+            if self._refcounts[page] <= 0:
+                raise RuntimeError("releasing an unreferenced KV page")
+            self._refcounts[page] -= 1
+            if self._refcounts[page] == 0:
+                self._free_pages.append(page)
+
+    def restore_prefix(self, slot: int, pages: Sequence[int]) -> bool:
+        slot = int(slot)
+        page_tuple = tuple(int(page) for page in pages)
+        if len(page_tuple) > self.max_pages_per_slot:
+            return False
+        if any(page < 0 or page >= self.pool_pages or self._refcounts[page] <= 0 for page in page_tuple):
+            return False
+        self.clear_slot(slot)
+        table = self._block_tables[slot]
+        for logical, page in enumerate(page_tuple):
+            self._refcounts[page] += 1
+            table[logical] = page
+        self._upload_block_table(slot)
+        return True
+
+    def refcount(self, page: int) -> int:
+        return self._refcounts[int(page)]
+
+    def prefix_pages_for_position(self, position: int) -> int:
+        return (int(position) + self.page_size - 1) // self.page_size
+
 @dataclass(frozen=True)
 class NemochonkBatchSegment:
     """One request's contiguous token slice in a batched resident forward."""
@@ -1200,8 +1571,20 @@ class NemochonkBatchSegment:
     start_pos: int
 
 
+@dataclass(frozen=True)
+class NemochonkMTPBatchSegment:
+    """One slot's MTP draft slice and its device target-hidden rows."""
+
+    slot: int
+    token_ids: tuple[int, ...]
+    target_hidden_ptr: int
+    start_pos: int
+
+
 class NemochonkDeviceRunner:
     """Single-sequence device runner for the NemoChonk text model."""
+
+    MAX_LOGIT_ROWS = 32
 
     MAX_PREFILL_TOKENS = 512
     SCORE_BUFFER_BYTES = 64 * 1024 * 1024
@@ -1220,6 +1603,8 @@ class NemochonkDeviceRunner:
         fp8_indexer: bool | None = None,
         fp8_kv_cache: bool | None = None,
         state_slots: int = 1,
+        kv_page_size: int = 16,
+        kv_pool_pages: int | None = None,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -1228,6 +1613,10 @@ class NemochonkDeviceRunner:
             spec.dsa_fp8_indexer, spec.dsa_fp8_kv_cache, fp8_indexer, fp8_kv_cache
         )
         self.state_slots = int(state_slots)
+        self.kv_page_size = int(kv_page_size)
+        if self.kv_page_size <= 0 or self.kv_page_size & (self.kv_page_size - 1):
+            raise ValueError("kv_page_size must be a positive power of two")
+        self.kv_pool_pages = None if kv_pool_pages is None else int(kv_pool_pages)
         if self.state_slots < 1 or self.state_slots > 8:
             raise ValueError("state_slots must be in 1..8")
         if spec.index_topk > 2048:
@@ -1261,7 +1650,8 @@ class NemochonkDeviceRunner:
         self._exact_arithmetic = False
         self._w8_max_rows = 4
         self._decode_batch_active = False
-        self._prefix_checkpoint_entries: list[tuple[int, int]] | None = None
+        self.max_prefix_entries = 4
+        self._prefix_entries: list[_NemochonkPrefixEntry] = []
         self.prefix_checkpoint_position = 0
         self._allocate_workspace()
         self._allocate_state()
@@ -1357,100 +1747,85 @@ class NemochonkDeviceRunner:
         self._alloc_bf16("idx_k", t * spec.index_head_dim)
         self._alloc_bf16("idx_weights", t * spec.index_n_heads)
         self._alloc_i32("indices", t * spec.index_topk)
-        self._alloc_f32("logits", 8 * spec.vocab_size)
+        logit_rows = self.MAX_LOGIT_ROWS
+        self._alloc_f32("logits", logit_rows * spec.vocab_size)
         max_score_rows = max(
             1,
             min(t, self.SCORE_BUFFER_BYTES // max(1, 4 * self.context_length)),
         )
         self.sparse_score_rows = max_score_rows
         self._alloc_f32("scores", max_score_rows * self.context_length)
-        self._alloc_i32("argmax_ids", 8)
-        self._alloc_f32("argmax_values", 8 * 16)
-        self._alloc_i32("argmax_indices", 8 * 16)
+        self._alloc_i32("argmax_ids", logit_rows)
+        self._alloc_f32("argmax_values", logit_rows * 16)
+        self._alloc_i32("argmax_indices", logit_rows * 16)
 
         self._ids_host = np.zeros(t, dtype=np.int32)
         self._logits_host = np.zeros((spec.vocab_size,), dtype=np.float32)
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
-        self._argmax_host = np.zeros(8, dtype=np.int32)
+        self._argmax_host = np.zeros(logit_rows, dtype=np.int32)
 
     def _allocate_state_slot(self) -> dict[str, Any]:
         spec = self.spec
         state: dict[str, Any] = {"gdp": {}, "mqa": {}}
         for block in spec.blocks:
-            if block.is_gdp:
-                conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
-                state_bytes = (
-                    spec.gdp_v_heads
-                    * spec.gdp_v_head_dim
-                    * spec.gdp_qk_head_dim
-                    * 4
-                )
-                conv_history = self.allocator.alloc(conv_bytes, zero=True)
-                gdp_state = self.allocator.alloc(state_bytes, zero=True)
-                conv_snap = self.allocator.alloc(
-                    self.max_snapshot_tokens * conv_bytes, zero=True
-                )
-                state_snap = self.allocator.alloc(
-                    self.max_snapshot_tokens * state_bytes, zero=True
-                )
-                state["gdp"][block.index] = (
-                    conv_history,
-                    gdp_state,
-                    conv_snap,
-                    state_snap,
-                )
-            else:
-                kv_blocks = _fp8_kv_block_count(spec.kv_width)
-                if self.fp8_kv_cache:
-                    k_cache = self.allocator.alloc(
-                        self.context_length * spec.kv_width, zero=True
-                    )
-                    v_cache = self.allocator.alloc(
-                        self.context_length * spec.kv_width, zero=True
-                    )
-                    k_scales = self.allocator.alloc(
-                        self.context_length * kv_blocks * 4, zero=True
-                    )
-                    v_scales = self.allocator.alloc(
-                        self.context_length * kv_blocks * 4, zero=True
-                    )
-                else:
-                    k_cache = self.allocator.alloc(
-                        self.context_length * spec.kv_width * 2, zero=True
-                    )
-                    v_cache = self.allocator.alloc(
-                        self.context_length * spec.kv_width * 2, zero=True
-                    )
-                    k_scales = 0
-                    v_scales = 0
-                if block.has_indexer:
-                    if self.fp8_indexer:
-                        idx_cache = self.allocator.alloc(
-                            self.context_length * spec.index_head_dim, zero=True
-                        )
-                        idx_scales = self.allocator.alloc(
-                            self.context_length * 4, zero=True
-                        )
-                    else:
-                        idx_cache = self.allocator.alloc(
-                            self.context_length * spec.index_head_dim * 2, zero=True
-                        )
-                        idx_scales = 0
-                else:
-                    idx_cache = 0
-                    idx_scales = 0
-                state["mqa"][block.index] = (
-                    k_cache,
-                    v_cache,
-                    idx_cache,
-                    k_scales,
-                    v_scales,
-                    idx_scales,
-                )
+            if not block.is_gdp:
+                state["mqa"][block.index] = block.index
+                continue
+            conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
+            state_bytes = (
+                spec.gdp_v_heads
+                * spec.gdp_v_head_dim
+                * spec.gdp_qk_head_dim
+                * 4
+            )
+            conv_history = self.allocator.alloc(conv_bytes, zero=True)
+            gdp_state = self.allocator.alloc(state_bytes, zero=True)
+            conv_snap = self.allocator.alloc(
+                self.max_snapshot_tokens * conv_bytes, zero=True
+            )
+            state_snap = self.allocator.alloc(
+                self.max_snapshot_tokens * state_bytes, zero=True
+            )
+            state["gdp"][block.index] = (
+                conv_history,
+                gdp_state,
+                conv_snap,
+                state_snap,
+            )
         return state
 
     def _allocate_state(self) -> None:
         self.max_snapshot_tokens = 8
+        max_pages = (
+            self.context_length + self.kv_page_size - 1
+        ) // self.kv_page_size
+        pool_pages = (
+            self.state_slots * max_pages
+            if self.kv_pool_pages is None
+            else self.kv_pool_pages
+        )
+        self.kv_store = _NemochonkPagedKVStore(
+            self.allocator,
+            self.runtime,
+            context_length=self.context_length,
+            page_size=self.kv_page_size,
+            max_pages_per_slot=max_pages,
+            num_slots=self.state_slots,
+            pool_pages=pool_pages,
+            storage_dtype=DType.INT8 if self.fp8_kv_cache else DType.BF16,
+            glue=self.glue,
+        )
+        for block in self.spec.blocks:
+            if block.is_gdp:
+                continue
+            self.kv_store.add_layer(
+                block.index,
+                kv_width=self.spec.kv_width,
+                fp8_kv=self.fp8_kv_cache,
+                has_indexer=block.has_indexer,
+                indexer_width=self.spec.index_head_dim,
+                fp8_indexer=self.fp8_indexer,
+            )
         self._state_slots = [self._allocate_state_slot() for _ in range(self.state_slots)]
         self.state = self._state_slots[0]
 
@@ -1468,59 +1843,70 @@ class NemochonkDeviceRunner:
         for conv_history, gdp_state, _conv_snap, _state_snap in state["gdp"].values():
             entries.append((conv_history, conv_bytes))
             entries.append((gdp_state, state_bytes))
-        kv_blocks = _fp8_kv_block_count(spec.kv_width)
-        kv_bytes = self.context_length * spec.kv_width * (
-            1 if self.fp8_kv_cache else 2
-        )
-        scale_bytes = self.context_length * kv_blocks * 4
-        idx_bytes = self.context_length * spec.index_head_dim * (
-            1 if self.fp8_indexer else 2
-        )
-        idx_scale_bytes = self.context_length * 4
-        for (
-            k_cache,
-            v_cache,
-            idx_cache,
-            k_scales,
-            v_scales,
-            idx_scales,
-        ) in state["mqa"].values():
-            entries.append((k_cache, kv_bytes))
-            entries.append((v_cache, kv_bytes))
-            if idx_cache:
-                entries.append((idx_cache, idx_bytes))
-            if k_scales:
-                entries.append((k_scales, scale_bytes))
-            if v_scales:
-                entries.append((v_scales, scale_bytes))
-            if idx_scales:
-                entries.append((idx_scales, idx_scale_bytes))
         return entries
 
-    def _ensure_prefix_checkpoint(self) -> list[tuple[int, int]]:
-        if self._prefix_checkpoint_entries is not None:
-            return self._prefix_checkpoint_entries
-        entries = [
+    def _alloc_prefix_gdp_snapshot(self, slot: int) -> list[tuple[int, int]]:
+        return [
             (self.allocator.alloc(nbytes, zero=True), nbytes)
-            for _live, nbytes in self._state_entries_for_slot(0)
+            for _live, nbytes in self._state_entries_for_slot(slot)
         ]
-        self._prefix_checkpoint_entries = entries
-        return entries
 
-    def save_prefix_checkpoint(self, position: int, *, slot: int = 0) -> None:
-        """Save the full resident GDP/KV state of one slot at a boundary."""
+    def _release_prefix_entry(self, entry: _NemochonkPrefixEntry) -> None:
+        if entry.pages:
+            self.kv_store.release_pages(entry.pages)
+            entry.pages = ()
+        for ptr, _nbytes in entry.gdp_entries:
+            if ptr:
+                try:
+                    self.allocator.free(ptr)
+                except KeyError:
+                    pass
+        entry.gdp_entries = []
+        try:
+            self._prefix_entries.remove(entry)
+        except ValueError:
+            pass
 
+    def _prepare_kv_write(self, slot: int, start_pos: int, tokens: int) -> None:
+        while True:
+            try:
+                self.kv_store.prepare_write(slot, start_pos, tokens)
+                return
+            except MemoryError:
+                if not self._prefix_entries:
+                    raise
+                victim = min(
+                    self._prefix_entries, key=lambda entry: entry.last_used
+                )
+                self._release_prefix_entry(victim)
+
+    def _save_prefix_entry(
+        self,
+        tokens: Sequence[int] | None,
+        position: int,
+        *,
+        slot: int = 0,
+        key: str | None = None,
+    ) -> _NemochonkPrefixEntry:
         position = int(position)
         if position <= 0 or position > self.context_length:
             raise ValueError(
                 f"prefix checkpoint position {position} is outside 1..{self.context_length}"
             )
-        saved_entries = self._ensure_prefix_checkpoint()
+        token_tuple = () if tokens is None else tuple(int(token) for token in tokens)
+        if token_tuple and len(token_tuple) != position:
+            raise ValueError("prefix entry tokens must match its position")
+        # Replace an identical token entry, and evict LRU entries beyond the cap.
+        for existing in list(self._prefix_entries):
+            if token_tuple and existing.tokens == token_tuple:
+                self._release_prefix_entry(existing)
+        while len(self._prefix_entries) >= self.max_prefix_entries:
+            victim = min(self._prefix_entries, key=lambda item: item.last_used)
+            self._release_prefix_entry(victim)
+        gdp_entries = self._alloc_prefix_gdp_snapshot(slot)
         live_entries = self._state_entries_for_slot(slot)
-        if len(saved_entries) != len(live_entries):
-            raise RuntimeError("prefix checkpoint state layout changed")
         for (live, live_bytes), (saved, saved_bytes) in zip(
-            live_entries, saved_entries, strict=True
+            live_entries, gdp_entries, strict=True
         ):
             if live_bytes != saved_bytes:
                 raise RuntimeError("prefix checkpoint state size changed")
@@ -1531,24 +1917,63 @@ class NemochonkDeviceRunner:
                 live_bytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
+        pages = self.kv_store.retain_prefix(slot, position)
+        entry = _NemochonkPrefixEntry(
+            tokens=token_tuple,
+            position=position,
+            gdp_entries=gdp_entries,
+            pages=pages,
+            key=key,
+            last_used=time.monotonic(),
+        )
+        self._prefix_entries.append(entry)
         self.prefix_checkpoint_position = position
+        return entry
 
-    def restore_prefix_checkpoint(self, position: int, *, slot: int = 0) -> bool:
-        """Restore a saved state into one slot; returns False when unavailable."""
+    def save_prefix_checkpoint(self, position: int, *, slot: int = 0) -> None:
+        """Save the resident GDP state and retain the slot's paged KV prefix."""
 
-        position = int(position)
-        if (
-            self._prefix_checkpoint_entries is None
-            or position <= 0
-            or position != self.prefix_checkpoint_position
-        ):
+        self._save_prefix_entry(None, position, slot=slot)
+
+    def save_prefix_tokens(
+        self,
+        tokens: Sequence[int],
+        position: int,
+        *,
+        slot: int = 0,
+        key: str | None = None,
+    ) -> _NemochonkPrefixEntry:
+        return self._save_prefix_entry(tokens, position, slot=slot, key=key)
+
+    def match_prefix_entry(
+        self, prompt_tokens: Sequence[int]
+    ) -> _NemochonkPrefixEntry | None:
+        prompt = tuple(int(token) for token in prompt_tokens)
+        best: _NemochonkPrefixEntry | None = None
+        for entry in self._prefix_entries:
+            if not entry.tokens or len(entry.tokens) >= len(prompt):
+                continue
+            if prompt[: len(entry.tokens)] != entry.tokens:
+                continue
+            if best is None or len(entry.tokens) > len(best.tokens):
+                best = entry
+        if best is not None:
+            best.last_used = time.monotonic()
+            self.kv_store.hits += 1
+        else:
+            self.kv_store.misses += 1
+        return best
+
+    def _restore_prefix_entry(self, entry: _NemochonkPrefixEntry, slot: int = 0) -> bool:
+        if entry not in self._prefix_entries:
             return False
-        saved_entries = self._prefix_checkpoint_entries
+        if not self.kv_store.restore_prefix(slot, entry.pages):
+            return False
         live_entries = self._state_entries_for_slot(slot)
-        if len(saved_entries) != len(live_entries):
+        if len(live_entries) != len(entry.gdp_entries):
             return False
         for (live, live_bytes), (saved, saved_bytes) in zip(
-            live_entries, saved_entries, strict=True
+            live_entries, entry.gdp_entries, strict=True
         ):
             if live_bytes != saved_bytes:
                 return False
@@ -1559,12 +1984,46 @@ class NemochonkDeviceRunner:
                 live_bytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
+        self.kv_store.set_live_count(slot, entry.position)
+        entry.last_used = time.monotonic()
         if int(slot) == 0:
-            self.position = position
+            self.position = entry.position
         return True
 
+    def restore_prefix_entry(
+        self, entry: _NemochonkPrefixEntry, *, slot: int = 0
+    ) -> bool:
+        return self._restore_prefix_entry(entry, int(slot))
+
+    def restore_prefix_checkpoint(self, position: int, *, slot: int = 0) -> bool:
+        """Restore a saved state into one slot; returns False when unavailable."""
+
+        position = int(position)
+        if position <= 0:
+            return False
+        candidates = [
+            entry for entry in self._prefix_entries if entry.position == position
+        ]
+        if not candidates:
+            return False
+        entry = max(candidates, key=lambda item: item.last_used)
+        return self._restore_prefix_entry(entry, int(slot))
+
     def clear_prefix_checkpoint(self) -> None:
+        for entry in list(self._prefix_entries):
+            self._release_prefix_entry(entry)
         self.prefix_checkpoint_position = 0
+
+    def prefix_cache_observability(self) -> dict[str, Any]:
+        return {
+            "entries": len(self._prefix_entries),
+            "hits": int(self.kv_store.hits),
+            "misses": int(self.kv_store.misses),
+            "used_pages": self.kv_store.used_pages,
+            "free_pages": self.kv_store.free_page_count,
+            "pool_pages": self.kv_store.pool_pages,
+            "page_size": self.kv_store.page_size,
+        }
 
     # -- lifecycle ---------------------------------------------------------
     def reset_slot(self, slot: int = 0) -> None:
@@ -1581,43 +2040,19 @@ class NemochonkDeviceRunner:
                 * self.spec.gdp_qk_head_dim
                 * 4,
             )
-        kv_blocks = _fp8_kv_block_count(self.spec.kv_width)
-        kv_bytes = self.context_length * self.spec.kv_width * (
-            1 if self.fp8_kv_cache else 2
-        )
-        scale_bytes = self.context_length * kv_blocks * 4
-        idx_bytes = self.context_length * self.spec.index_head_dim * (
-            1 if self.fp8_indexer else 2
-        )
-        for (
-            k_cache,
-            v_cache,
-            idx_cache,
-            k_scales,
-            v_scales,
-            idx_scales,
-        ) in state["mqa"].values():
-            self.runtime.memset(k_cache, 0, kv_bytes)
-            self.runtime.memset(v_cache, 0, kv_bytes)
-            if k_scales:
-                self.runtime.memset(k_scales, 0, scale_bytes)
-            if v_scales:
-                self.runtime.memset(v_scales, 0, scale_bytes)
-            if idx_cache:
-                self.runtime.memset(idx_cache, 0, idx_bytes)
-            if idx_scales:
-                self.runtime.memset(idx_scales, 0, self.context_length * 4)
+        self.kv_store.reset_slot(int(slot))
 
     def reset(self) -> None:
         self.position = 0
         for slot in range(self.state_slots):
             self.reset_slot(slot)
 
-    def restore_gdp_snapshot(self, accepted_tokens: int) -> None:
+    def restore_gdp_snapshot(self, accepted_tokens: int, *, slot: int = 0) -> None:
         """Restore GDP conv/recurrence state to after ``accepted_tokens`` rows."""
 
         spec = self.spec
         accepted = int(accepted_tokens)
+        state = self._state_slots[int(slot)]
         conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
         state_bytes = (
             spec.gdp_v_heads
@@ -1625,7 +2060,7 @@ class NemochonkDeviceRunner:
             * spec.gdp_qk_head_dim
             * 4
         )
-        for conv_history, gdp_state, conv_snap, state_snap in self.state["gdp"].values():
+        for conv_history, gdp_state, conv_snap, state_snap in state["gdp"].values():
             if accepted <= 0:
                 self.runtime.memset(conv_history, 0, conv_bytes)
                 self.runtime.memset(gdp_state, 0, state_bytes)
@@ -1683,6 +2118,27 @@ class NemochonkDeviceRunner:
                 out_features,
             )
             return
+        if (
+            w8 is not None
+            and self._exact_arithmetic
+            and self._w8_max_rows >= 16
+        ):
+            # Exact verification batches wider than the 16-row W8 tile keep
+            # the single-token W8 arithmetic and stream the quantized weight
+            # once per 16-row chunk instead of falling back to BF16 weights.
+            for offset in range(0, rows, 16):
+                part = min(16, rows - offset)
+                _gemm_bf16_w8(
+                    self.runtime,
+                    x + offset * in_features * 2,
+                    w8[0],
+                    w8[1],
+                    out + offset * out_features * 2,
+                    part,
+                    in_features,
+                    out_features,
+                )
+            return
         if rows == 1:
             dense_gemv_out_bf16(
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
@@ -1692,7 +2148,7 @@ class NemochonkDeviceRunner:
             # Verification batches must reproduce the single-token decode
             # kernels' reduction order so greedy speculative decoding agrees
             # token-for-token with autoregressive decoding.
-            if rows <= 24:
+            if rows <= 32:
                 _gemm_bf16_rowtile_small(
                     self.runtime, x, weight, out, rows, in_features, out_features
                 )
@@ -1735,10 +2191,16 @@ class NemochonkDeviceRunner:
             # Row tiles keep each row's K traversal and reduction order
             # identical to the single-row kernel while reading the weight once
             # per tile; this is both faster and bit-compatible with c1 decode.
-            if rows == 8 and in_features % 8 == 0:
-                dense_gemv_bf16_f32_out_rowtile8_full(
-                    x, weight, out, in_features, out_features, runtime=self.runtime
-                )
+            if rows >= 8 and rows % 8 == 0 and in_features % 8 == 0:
+                for offset in range(0, rows, 8):
+                    dense_gemv_bf16_f32_out_rowtile8_full(
+                        x + offset * in_features * 2,
+                        weight,
+                        out + offset * out_features * 4,
+                        in_features,
+                        out_features,
+                        runtime=self.runtime,
+                    )
                 return
             for offset in range(0, rows, 4):
                 part = min(4, rows - offset)
@@ -1806,22 +2268,26 @@ class NemochonkDeviceRunner:
             spec.index_head_dim,
             0,
         )
-        state = self._state_slots[int(slot)]
-        idx_k_cache = state["mqa"][b][2]
-        idx_k_scales = state["mqa"][b][5]
+        layer = self.kv_store.layer(b)
+        spans = self.kv_store.spans(int(slot))
+        block_shift = self.kv_store.block_shift
+        max_pages = self.kv_store.max_pages_per_slot
         if self.fp8_indexer:
             if spec.index_head_dim <= 256:
-                self.glue.indexer_k_norm_append_fp8(
+                self.glue.indexer_k_norm_append_fp8_paged(
                     self.ws["idx_k_raw"],
                     w.ptr(f"b{b}.idx_k_norm_w"),
                     w.ptr(f"b{b}.idx_k_norm_b"),
-                    idx_k_cache,
-                    idx_k_scales,
+                    layer.idx_cache,
+                    layer.idx_scales,
+                    spans,
                     start_pos,
                     tokens,
                     spec.index_head_dim,
                     spec.indexer_norm_eps,
                     spec.dsa_fp8_indexer_k_amax_floor,
+                    block_shift,
+                    max_pages,
                 )
             else:
                 self.glue.layer_norm(
@@ -1833,14 +2299,17 @@ class NemochonkDeviceRunner:
                     spec.index_head_dim,
                     spec.indexer_norm_eps,
                 )
-                self.glue.indexer_k_append_fp8(
+                self.glue.indexer_k_append_fp8_paged(
                     self.ws["idx_k"],
-                    idx_k_cache,
-                    idx_k_scales,
+                    layer.idx_cache,
+                    layer.idx_scales,
+                    spans,
                     start_pos,
                     tokens,
                     spec.index_head_dim,
                     spec.dsa_fp8_indexer_k_amax_floor,
+                    block_shift,
+                    max_pages,
                 )
         else:
             self.glue.layer_norm(
@@ -1852,8 +2321,15 @@ class NemochonkDeviceRunner:
                 spec.index_head_dim,
                 spec.indexer_norm_eps,
             )
-            self.glue.indexer_k_append(
-                self.ws["idx_k"], idx_k_cache, start_pos, tokens, spec.index_head_dim
+            self.glue.indexer_k_append_paged(
+                self.ws["idx_k"],
+                layer.idx_cache,
+                spans,
+                start_pos,
+                tokens,
+                spec.index_head_dim,
+                block_shift,
+                max_pages,
             )
 
     def _select_indices(
@@ -1878,9 +2354,10 @@ class NemochonkDeviceRunner:
         w = self.weights
         b = block_spec.index
         idx_wq_b = w.ptr(f"b{b}.idx_wq_b")
-        state = self._state_slots[int(slot)]
-        idx_k_cache = state["mqa"][b][2]
-        idx_k_scales = state["mqa"][b][5]
+        layer = self.kv_store.layer(b)
+        spans = self.kv_store.spans(int(slot))
+        block_shift = self.kv_store.block_shift
+        max_pages = self.kv_store.max_pages_per_slot
         idx_width = spec.index_n_heads * spec.index_head_dim
         idx_wk_width = spec.index_head_dim + spec.index_n_heads
         weights_scale = float(
@@ -1909,10 +2386,10 @@ class NemochonkDeviceRunner:
                 spec.hidden_size, idx_width,
             )
             if self.fp8_indexer:
-                self.glue.indexer_score_fp8(
+                self.glue.indexer_score_fp8_paged(
                     self.ws["idx_q"],
-                    idx_k_cache,
-                    idx_k_scales,
+                    layer.idx_cache,
+                    layer.idx_scales,
                     self.ws["idx_weights"] + offset * spec.index_n_heads * 2,
                     self.ws["scores"],
                     rows,
@@ -1922,11 +2399,14 @@ class NemochonkDeviceRunner:
                     self.context_length,
                     weights_scale,
                     spec.dsa_fp8_indexer_q_amax_floor,
+                    spans,
+                    block_shift,
+                    max_pages,
                 )
             else:
-                self.glue.indexer_score(
+                self.glue.indexer_score_paged(
                     self.ws["idx_q"],
-                    idx_k_cache,
+                    layer.idx_cache,
                     self.ws["idx_weights"] + offset * spec.index_n_heads * 2,
                     self.ws["scores"],
                     rows,
@@ -1935,6 +2415,9 @@ class NemochonkDeviceRunner:
                     spec.index_head_dim,
                     self.context_length,
                     weights_scale,
+                    spans,
+                    block_shift,
+                    max_pages,
                 )
             self.glue.indexer_topk(
                 self.ws["scores"],
@@ -2016,8 +2499,10 @@ class NemochonkDeviceRunner:
     def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
         if rows <= 0:
             return []
-        if rows > 8:
-            raise ValueError("argmax_logits supports at most eight rows")
+        if rows > self.MAX_LOGIT_ROWS:
+            raise ValueError(
+                f"argmax_logits supports at most {self.MAX_LOGIT_ROWS} rows"
+            )
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
         splits = 16 if self.spec.vocab_size >= 4096 else 4
@@ -2074,6 +2559,9 @@ class NemochonkDeviceRunner:
                 f"save_snapshots supports at most {self.max_snapshot_tokens} tokens"
             )
         ids = _validate_token_ids(token_ids, spec.vocab_size)
+        if self.kv_store.layers:
+            self._prepare_kv_write(0, start_pos, tokens)
+            self.kv_store.set_live_count(0, start_pos + tokens)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         self.glue.embed(
             w.ptr("embed"), self.ws["ids"], self.ws["embed"], tokens, spec.hidden_size
@@ -2311,32 +2799,35 @@ class NemochonkDeviceRunner:
                     self.ws["qkv"], qkv_rows, self.ws["v"], kv_width,
                     tokens, kv_width, q_width + kv_width,
                 )
-                (
-                    k_cache,
-                    v_cache,
-                    _idx_cache,
-                    k_scales,
-                    v_scales,
-                    _idx_scales,
-                ) = self.state["mqa"][b]
+                layer = self.kv_store.layer(b)
+                spans = self.kv_store.spans(0)
+                block_shift = self.kv_store.block_shift
+                max_pages = self.kv_store.max_pages_per_slot
+                k_cache = layer.k_cache
+                v_cache = layer.v_cache
+                k_scales = layer.k_scales
+                v_scales = layer.v_scales
                 if self.fp8_kv_cache:
-                    self.glue.mqa_kv_append_fp8(
+                    self.glue.mqa_kv_append_fp8_paged(
                         self.ws["k"],
                         self.ws["v"],
                         k_cache,
                         v_cache,
                         k_scales,
                         v_scales,
+                        spans,
                         start_pos,
                         tokens,
                         kv_width,
                         _fp8_kv_block_count(kv_width),
                         spec.dsa_fp8_kv_cache_scale_floor,
+                        block_shift,
+                        max_pages,
                     )
                 else:
-                    self.glue.mqa_kv_append(
+                    self.glue.mqa_kv_append_paged(
                         self.ws["k"], self.ws["v"], k_cache, v_cache,
-                        start_pos, tokens, kv_width,
+                        spans, start_pos, tokens, kv_width, block_shift, max_pages,
                     )
                 if block.has_indexer:
                     self._prepare_indexer_k(b, self.ws["normed"], start_pos, tokens)
@@ -2348,59 +2839,62 @@ class NemochonkDeviceRunner:
                 if start_pos + tokens <= min(spec.index_topk, 2048):
                     if use_flash:
                         if self.fp8_kv_cache:
-                            self.glue.mqa_flash_attention_fp8(
+                            self.glue.mqa_flash_attention_fp8_paged(
                                 self.ws["q"], k_cache, v_cache, k_scales, v_scales,
                                 0, self.ws["attn_out"], tokens, start_pos,
                                 spec.num_attention_heads, spec.head_dim, 0, scale, 0,
+                                spans, block_shift, max_pages,
                             )
                         else:
-                            self.glue.mqa_flash_attention(
+                            self.glue.mqa_flash_attention_paged(
                                 self.ws["q"], k_cache, v_cache, 0, self.ws["attn_out"],
                                 tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                                0, scale, 0,
+                                0, scale, 0, spans, block_shift, max_pages,
                             )
                     else:
                         if self.fp8_kv_cache:
-                            self.glue.mqa_dense_attention_fp8(
+                            self.glue.mqa_dense_attention_fp8_paged(
                                 self.ws["q"], k_cache, v_cache, k_scales, v_scales,
                                 self.ws["attn_out"], tokens, start_pos,
                                 spec.num_attention_heads, spec.head_dim, scale,
+                                spans, block_shift, max_pages,
                             )
                         else:
-                            self.glue.mqa_dense_attention(
+                            self.glue.mqa_dense_attention_paged(
                                 self.ws["q"], k_cache, v_cache, self.ws["attn_out"],
                                 tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                                scale,
+                                scale, spans, block_shift, max_pages,
                             )
                 else:
                     indices = self._select_indices(b, self.ws["normed"], start_pos, tokens)
                     if use_flash:
                         if self.fp8_kv_cache:
-                            self.glue.mqa_flash_attention_fp8(
+                            self.glue.mqa_flash_attention_fp8_paged(
                                 self.ws["q"], k_cache, v_cache, k_scales, v_scales,
                                 indices, self.ws["attn_out"], tokens, 0,
                                 spec.num_attention_heads, spec.head_dim,
                                 spec.index_topk, scale, 1,
+                                spans, block_shift, max_pages,
                             )
                         else:
-                            self.glue.mqa_flash_attention(
+                            self.glue.mqa_flash_attention_paged(
                                 self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
                                 tokens, 0, spec.num_attention_heads, spec.head_dim,
-                                spec.index_topk, scale, 1,
+                                spec.index_topk, scale, 1, spans, block_shift, max_pages,
                             )
                     else:
                         if self.fp8_kv_cache:
-                            self.glue.mqa_sparse_attention_fp8(
+                            self.glue.mqa_sparse_attention_fp8_paged(
                                 self.ws["q"], k_cache, v_cache, k_scales, v_scales,
                                 indices, self.ws["attn_out"], tokens,
                                 spec.num_attention_heads, spec.head_dim,
-                                spec.index_topk, scale,
+                                spec.index_topk, scale, spans, block_shift, max_pages,
                             )
                         else:
-                            self.glue.mqa_sparse_attention(
+                            self.glue.mqa_sparse_attention_paged(
                                 self.ws["q"], k_cache, v_cache, indices, self.ws["attn_out"],
                                 tokens, spec.num_attention_heads, spec.head_dim,
-                                spec.index_topk, scale,
+                                spec.index_topk, scale, spans, block_shift, max_pages,
                             )
                 self._gemm_bf16(
                     self.ws["attn_out"], w.ptr(f"b{b}.attn_o_proj"),
@@ -2618,8 +3112,11 @@ class NemochonkDeviceRunner:
                 return 0, hidden_ptr
             lm_head = w.ptr("lm_head")
             if all_logits:
-                if tokens > 8:
-                    raise ValueError("device all_logits supports at most eight rows")
+                if tokens > self.MAX_LOGIT_ROWS:
+                    raise ValueError(
+                        "device all_logits supports at most "
+                        f"{self.MAX_LOGIT_ROWS} rows"
+                    )
                 self._gemm_f32(
                     self.ws["final_hidden"],
                     lm_head,
@@ -2706,6 +3203,7 @@ class NemochonkDeviceRunner:
         return_hidden: bool = False,
         hidden_dst: int = 0,
         exact_arithmetic: bool = False,
+        save_snapshots: bool = False,
     ) -> tuple[int, int]:
         """Run one batched resident forward over per-slot token segments.
 
@@ -2722,7 +3220,7 @@ class NemochonkDeviceRunner:
         # prefill rows keep the original BF16-trunk / multirow route so prefill
         # chunking cannot change the arithmetic path.
         decode_like = all(len(segment.token_ids) == 1 for segment in segments)
-        if decode_like:
+        if decode_like or self._exact_arithmetic:
             self._w8_max_rows = 16
             self._decode_batch_active = True
         try:
@@ -2733,6 +3231,7 @@ class NemochonkDeviceRunner:
                 return_hidden=return_hidden,
                 device_outputs=True,
                 hidden_dst=int(hidden_dst),
+                save_snapshots=save_snapshots,
             )
         finally:
             self._exact_arithmetic = previous_exact
@@ -2748,6 +3247,7 @@ class NemochonkDeviceRunner:
         return_hidden: bool = False,
         device_outputs: bool = True,
         hidden_dst: int = 0,
+        save_snapshots: bool = False,
     ) -> Any:
         spec = self.spec
         w = self.weights
@@ -2771,14 +3271,27 @@ class NemochonkDeviceRunner:
                     f"positions {start_pos}..{start_pos + rows - 1} exceed context "
                     f"{self.context_length}"
                 )
+            if save_snapshots and rows > self.max_snapshot_tokens:
+                raise ValueError(
+                    f"save_snapshots supports at most {self.max_snapshot_tokens} tokens per segment"
+                )
             parsed.append((slot, ids, start_pos, rows, total_tokens))
             total_tokens += rows
+        if len({item[0] for item in parsed}) != len(parsed):
+            raise ValueError("forward_batch requires one segment per state slot")
         if total_tokens > self.max_tokens:
             raise ValueError(
                 f"forward_batch accepts at most {self.max_tokens} tokens per call, got {total_tokens}"
             )
-        if all_logits and total_tokens > 8:
-            raise ValueError("device all_logits supports at most eight rows")
+        if all_logits and total_tokens > self.MAX_LOGIT_ROWS:
+            raise ValueError(
+                "device all_logits supports at most "
+                f"{self.MAX_LOGIT_ROWS} rows"
+            )
+        if self.kv_store.layers:
+            for slot, _ids, start_pos, rows, _row_offset in parsed:
+                self._prepare_kv_write(slot, start_pos, rows)
+                self.kv_store.set_live_count(slot, start_pos + rows)
         if len(parsed) == 1:
             all_ids = parsed[0][1]
         else:
@@ -2930,7 +3443,7 @@ class NemochonkDeviceRunner:
                 )
                 for slot, _ids, start_pos, rows, row_offset in parsed:
                     state = self._state_slots[slot]
-                    conv_history, gdp_state, _conv_snap, _state_snap = state["gdp"][b]
+                    conv_history, gdp_state, conv_snap, state_snap = state["gdp"][b]
                     self.glue.gdp_conv(
                         self.ws["gdp_in"] + row_offset * in_rows * 2,
                         w.ptr(f"b{b}.gdp_conv_w"),
@@ -2940,8 +3453,8 @@ class NemochonkDeviceRunner:
                         spec.gdp_conv_dim,
                         spec.gdp_conv_kernel,
                         in_rows,
-                        0,
-                        0,
+                        conv_snap if save_snapshots else 0,
+                        rows if save_snapshots else 0,
                     )
                     decay_ptr = self.ws["decay_beta"] + row_offset * decay_beta_rows * 2
                     recurrence_args = (
@@ -2959,8 +3472,8 @@ class NemochonkDeviceRunner:
                         spec.gdp_num_householder,
                         decay_beta_rows,
                         decay_beta_rows,
-                        0,
-                        0,
+                        state_snap if save_snapshots else 0,
+                        rows if save_snapshots else 0,
                     )
                     if (
                         rows >= self.GDP_PREFILL_MIN_TOKENS
@@ -3015,39 +3528,43 @@ class NemochonkDeviceRunner:
                     total_tokens, kv_width, q_width + kv_width,
                 )
                 scale = float(spec.head_dim ** -0.5)
+                spans_cache = {}
                 for slot, _ids, start_pos, rows, row_offset in parsed:
-                    state = self._state_slots[slot]
-                    (
-                        k_cache,
-                        v_cache,
-                        _idx_cache,
-                        k_scales,
-                        v_scales,
-                        _idx_scales,
-                    ) = state["mqa"][b]
+                    layer = self.kv_store.layer(b)
+                    spans = self.kv_store.spans(slot)
+                    spans_cache[slot] = spans
+                    block_shift = self.kv_store.block_shift
+                    max_pages = self.kv_store.max_pages_per_slot
+                    k_cache = layer.k_cache
+                    v_cache = layer.v_cache
+                    k_scales = layer.k_scales
+                    v_scales = layer.v_scales
                     k_ptr = self.ws["k"] + row_offset * kv_width * 2
                     v_ptr = self.ws["v"] + row_offset * kv_width * 2
                     q_ptr = self.ws["q"] + row_offset * q_width * 2
                     out_ptr = self.ws["attn_out"] + row_offset * q_width * 2
                     normed_ptr = self.ws["normed"] + row_offset * hidden * 2
                     if self.fp8_kv_cache:
-                        self.glue.mqa_kv_append_fp8(
+                        self.glue.mqa_kv_append_fp8_paged(
                             k_ptr,
                             v_ptr,
                             k_cache,
                             v_cache,
                             k_scales,
                             v_scales,
+                            spans,
                             start_pos,
                             rows,
                             kv_width,
                             _fp8_kv_block_count(kv_width),
                             spec.dsa_fp8_kv_cache_scale_floor,
+                            block_shift,
+                            max_pages,
                         )
                     else:
-                        self.glue.mqa_kv_append(
+                        self.glue.mqa_kv_append_paged(
                             k_ptr, v_ptr, k_cache, v_cache,
-                            start_pos, rows, kv_width,
+                            spans, start_pos, rows, kv_width, block_shift, max_pages,
                         )
                     if block.has_indexer:
                         self._prepare_indexer_k(
@@ -3060,29 +3577,31 @@ class NemochonkDeviceRunner:
                     if start_pos + rows <= min(spec.index_topk, 2048):
                         if use_flash:
                             if self.fp8_kv_cache:
-                                self.glue.mqa_flash_attention_fp8(
+                                self.glue.mqa_flash_attention_fp8_paged(
                                     q_ptr, k_cache, v_cache, k_scales, v_scales,
                                     0, out_ptr, rows, start_pos,
                                     spec.num_attention_heads, spec.head_dim, 0, scale, 0,
+                                    spans, block_shift, max_pages,
                                 )
                             else:
-                                self.glue.mqa_flash_attention(
+                                self.glue.mqa_flash_attention_paged(
                                     q_ptr, k_cache, v_cache, 0, out_ptr,
                                     rows, start_pos, spec.num_attention_heads, spec.head_dim,
-                                    0, scale, 0,
+                                    0, scale, 0, spans, block_shift, max_pages,
                                 )
                         else:
                             if self.fp8_kv_cache:
-                                self.glue.mqa_dense_attention_fp8(
+                                self.glue.mqa_dense_attention_fp8_paged(
                                     q_ptr, k_cache, v_cache, k_scales, v_scales,
                                     out_ptr, rows, start_pos,
                                     spec.num_attention_heads, spec.head_dim, scale,
+                                    spans, block_shift, max_pages,
                                 )
                             else:
-                                self.glue.mqa_dense_attention(
+                                self.glue.mqa_dense_attention_paged(
                                     q_ptr, k_cache, v_cache, out_ptr,
                                     rows, start_pos, spec.num_attention_heads, spec.head_dim,
-                                    scale,
+                                    scale, spans, block_shift, max_pages,
                                 )
                     else:
                         indices = self._select_indices(
@@ -3090,31 +3609,32 @@ class NemochonkDeviceRunner:
                         )
                         if use_flash:
                             if self.fp8_kv_cache:
-                                self.glue.mqa_flash_attention_fp8(
+                                self.glue.mqa_flash_attention_fp8_paged(
                                     q_ptr, k_cache, v_cache, k_scales, v_scales,
                                     indices, out_ptr, rows, 0,
                                     spec.num_attention_heads, spec.head_dim,
                                     spec.index_topk, scale, 1,
+                                    spans, block_shift, max_pages,
                                 )
                             else:
-                                self.glue.mqa_flash_attention(
+                                self.glue.mqa_flash_attention_paged(
                                     q_ptr, k_cache, v_cache, indices, out_ptr,
                                     rows, 0, spec.num_attention_heads, spec.head_dim,
-                                    spec.index_topk, scale, 1,
+                                    spec.index_topk, scale, 1, spans, block_shift, max_pages,
                                 )
                         else:
                             if self.fp8_kv_cache:
-                                self.glue.mqa_sparse_attention_fp8(
+                                self.glue.mqa_sparse_attention_fp8_paged(
                                     q_ptr, k_cache, v_cache, k_scales, v_scales,
                                     indices, out_ptr, rows,
                                     spec.num_attention_heads, spec.head_dim,
-                                    spec.index_topk, scale,
+                                    spec.index_topk, scale, spans, block_shift, max_pages,
                                 )
                             else:
-                                self.glue.mqa_sparse_attention(
+                                self.glue.mqa_sparse_attention_paged(
                                     q_ptr, k_cache, v_cache, indices, out_ptr,
                                     rows, spec.num_attention_heads, spec.head_dim,
-                                    spec.index_topk, scale,
+                                    spec.index_topk, scale, spans, block_shift, max_pages,
                                 )
                 self._gemm_bf16(
                     self.ws["attn_out"], w.ptr(f"b{b}.attn_o_proj"),
@@ -3192,7 +3712,13 @@ class NemochonkDeviceRunner:
                     1 if spec.router_bias_space == "logit" else 0,
                     spec.routed_scale,
                 )
-                if total_tokens <= self.GROUPED_MAX_TOKENS:
+                use_grouped_moe = total_tokens <= self.GROUPED_MAX_TOKENS
+                if self._exact_arithmetic and total_tokens >= 8:
+                    # Verification batches reuse expert weights better through
+                    # the sorted path; its per-pair accumulation is bitwise
+                    # equal to grouped MoE.
+                    use_grouped_moe = False
+                if use_grouped_moe:
                     self.glue.mxfp4_grouped_relu2(
                         self.ws["routed_in"],
                         bank_w1,
@@ -3369,6 +3895,9 @@ class NemochonkMTPDeviceRunner:
         glue: NemochonkGlue | None = None,
         fp8_indexer: bool | None = None,
         fp8_kv_cache: bool | None = None,
+        state_slots: int = 1,
+        kv_page_size: int = 16,
+        kv_pool_pages: int | None = None,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -3395,9 +3924,18 @@ class NemochonkMTPDeviceRunner:
         self.max_tokens = min(self.MAX_PREFILL_TOKENS, self.context_length)
         self.glue = glue or NemochonkGlue(weights.target_arch, runtime=self.runtime)
         self.allocator = DeviceAllocator(self.runtime)
+        self.state_slots = int(state_slots)
+        if self.state_slots < 1 or self.state_slots > 8:
+            raise ValueError("MTP state_slots must be in 1..8")
+        self.kv_page_size = int(kv_page_size)
+        if self.kv_page_size <= 0 or self.kv_page_size & (self.kv_page_size - 1):
+            raise ValueError("kv_page_size must be a positive power of two")
+        self.kv_pool_pages = None if kv_pool_pages is None else int(kv_pool_pages)
         self.position = 0
+        self._positions = [0] * self.state_slots
         self.ws: dict[str, int] = {}
         self.draft_w8_head: tuple[int, int, int] | None = None
+        self._batch_draft_active = False
         self._allocate_workspace()
         self._allocate_state()
 
@@ -3428,8 +3966,13 @@ class NemochonkMTPDeviceRunner:
         blocks = lm_head_argmax_stage1_blocks(
             self.spec.vocab_size, threads=threads
         )
-        self.ws["draft_block_values"] = self.allocator.alloc(blocks * 4)
-        self.ws["draft_block_indices"] = self.allocator.alloc(blocks * 4)
+        scratch_rows = max(1, int(self.state_slots))
+        self.ws["draft_block_values"] = self.allocator.alloc(
+            blocks * scratch_rows * 4
+        )
+        self.ws["draft_block_indices"] = self.allocator.alloc(
+            blocks * scratch_rows * 4
+        )
         self.draft_w8_head = (int(weight_ptr), int(scale_ptr), int(threads))
 
     def _allocate_workspace(self) -> None:
@@ -3520,70 +4063,59 @@ class NemochonkMTPDeviceRunner:
         spec = self.spec
         mtp = spec.mtp
         assert mtp is not None
-        kv_blocks = _fp8_kv_block_count(spec.kv_width)
-        if self.fp8_kv_cache:
-            self.k_cache = self.allocator.alloc(
-                self.context_length * spec.kv_width, zero=True
-            )
-            self.v_cache = self.allocator.alloc(
-                self.context_length * spec.kv_width, zero=True
-            )
-            self.k_scales = self.allocator.alloc(
-                self.context_length * kv_blocks * 4, zero=True
-            )
-            self.v_scales = self.allocator.alloc(
-                self.context_length * kv_blocks * 4, zero=True
-            )
-        else:
-            self.k_cache = self.allocator.alloc(
-                self.context_length * spec.kv_width * 2, zero=True
-            )
-            self.v_cache = self.allocator.alloc(
-                self.context_length * spec.kv_width * 2, zero=True
-            )
-            self.k_scales = 0
-            self.v_scales = 0
-        if self.fp8_indexer:
-            self.idx_k_cache = self.allocator.alloc(
-                self.context_length * mtp.dsa_head_dim, zero=True
-            )
-            self.idx_k_scales = self.allocator.alloc(
-                self.context_length * 4, zero=True
-            )
-        else:
-            self.idx_k_cache = self.allocator.alloc(
-                self.context_length * mtp.dsa_head_dim * 2, zero=True
-            )
-            self.idx_k_scales = 0
+        max_pages = (
+            self.context_length + self.kv_page_size - 1
+        ) // self.kv_page_size
+        pool_pages = (
+            self.state_slots * max_pages
+            if self.kv_pool_pages is None
+            else self.kv_pool_pages
+        )
+        self.kv_store = _NemochonkPagedKVStore(
+            self.allocator,
+            self.runtime,
+            context_length=self.context_length,
+            page_size=self.kv_page_size,
+            max_pages_per_slot=max_pages,
+            num_slots=self.state_slots,
+            pool_pages=pool_pages,
+            storage_dtype=DType.INT8 if self.fp8_kv_cache else DType.BF16,
+            glue=self.glue,
+        )
+        self.kv_store.add_layer(
+            0,
+            kv_width=spec.kv_width,
+            fp8_kv=self.fp8_kv_cache,
+            has_indexer=True,
+            indexer_width=mtp.dsa_head_dim,
+            fp8_indexer=self.fp8_indexer,
+        )
+
+    def reset_slot(self, slot: int) -> None:
+        slot = int(slot)
+        if slot < 0 or slot >= self.state_slots:
+            raise ValueError(f"MTP state slot {slot} is outside 0..{self.state_slots - 1}")
+        self.kv_store.reset_slot(slot)
+        self._positions[slot] = 0
+        if slot == 0:
+            self.position = 0
 
     def reset(self) -> None:
-        self.position = 0
-        spec = self.spec
-        mtp = spec.mtp
-        assert mtp is not None
-        kv_bytes = self.context_length * spec.kv_width * (
-            1 if self.fp8_kv_cache else 2
-        )
-        self.runtime.memset(self.k_cache, 0, kv_bytes)
-        self.runtime.memset(self.v_cache, 0, kv_bytes)
-        if self.fp8_kv_cache:
-            scale_bytes = (
-                self.context_length * _fp8_kv_block_count(spec.kv_width) * 4
-            )
-            self.runtime.memset(self.k_scales, 0, scale_bytes)
-            self.runtime.memset(self.v_scales, 0, scale_bytes)
-        self.runtime.memset(
-            self.idx_k_cache,
-            0,
-            self.context_length
-            * mtp.dsa_head_dim
-            * (1 if self.fp8_indexer else 2),
-        )
-        if self.fp8_indexer:
-            self.runtime.memset(self.idx_k_scales, 0, self.context_length * 4)
+        for slot in range(self.state_slots):
+            self.reset_slot(slot)
 
-    def trim(self, position: int) -> None:
-        self.position = max(0, min(int(position), self.context_length))
+    def position_for(self, slot: int = 0) -> int:
+        return int(self._positions[int(slot)])
+
+    def set_position(self, position: int, *, slot: int = 0) -> None:
+        slot = int(slot)
+        value = max(0, min(int(position), self.context_length))
+        self._positions[slot] = value
+        if slot == 0:
+            self.position = value
+
+    def trim(self, position: int, *, slot: int = 0) -> None:
+        self.set_position(position, slot=slot)
 
     def close(self) -> None:
         self.allocator.free_all()
@@ -3604,7 +4136,9 @@ class NemochonkMTPDeviceRunner:
 
     def _gemm_bf16(self, x: int, weight: int, out: int, rows: int, in_features: int, out_features: int) -> None:
         w8 = self.weights.w8_for(weight)
-        if w8 is not None and rows <= 4:
+        if w8 is not None and (
+            rows <= 4 or (self._batch_draft_active and rows <= 16)
+        ):
             _gemm_bf16_w8(
                 self.runtime,
                 x,
@@ -3667,7 +4201,9 @@ class NemochonkMTPDeviceRunner:
                    width: int, src_offset: int = 0) -> None:
         self.glue.copy_rows(src, src_stride, dst, dst_stride, tokens, width, src_offset)
 
-    def _prepare_indexer_k(self, normed_ptr: int, start_pos: int, tokens: int) -> None:
+    def _prepare_indexer_k(
+        self, normed_ptr: int, start_pos: int, tokens: int, *, slot: int = 0
+    ) -> None:
         spec = self.spec
         mtp = spec.mtp
         assert mtp is not None
@@ -3690,19 +4226,26 @@ class NemochonkMTPDeviceRunner:
             mtp.dsa_head_dim,
             0,
         )
+        layer = self.kv_store.layer(0)
+        spans = self.kv_store.spans(int(slot))
+        block_shift = self.kv_store.block_shift
+        max_pages = self.kv_store.max_pages_per_slot
         if self.fp8_indexer:
             if mtp.dsa_head_dim <= 256:
-                self.glue.indexer_k_norm_append_fp8(
+                self.glue.indexer_k_norm_append_fp8_paged(
                     self.ws["idx_k_raw"],
                     w.ptr("mtp.idx_k_norm_w"),
                     w.ptr("mtp.idx_k_norm_b"),
-                    self.idx_k_cache,
-                    self.idx_k_scales,
+                    layer.idx_cache,
+                    layer.idx_scales,
+                    spans,
                     start_pos,
                     tokens,
                     mtp.dsa_head_dim,
                     mtp.dsa_norm_eps,
                     mtp.dsa_k_amax_floor,
+                    block_shift,
+                    max_pages,
                 )
             else:
                 self.glue.layer_norm(
@@ -3714,14 +4257,17 @@ class NemochonkMTPDeviceRunner:
                     mtp.dsa_head_dim,
                     mtp.dsa_norm_eps,
                 )
-                self.glue.indexer_k_append_fp8(
+                self.glue.indexer_k_append_fp8_paged(
                     self.ws["idx_k"],
-                    self.idx_k_cache,
-                    self.idx_k_scales,
+                    layer.idx_cache,
+                    layer.idx_scales,
+                    spans,
                     start_pos,
                     tokens,
                     mtp.dsa_head_dim,
                     mtp.dsa_k_amax_floor,
+                    block_shift,
+                    max_pages,
                 )
         else:
             self.glue.layer_norm(
@@ -3733,16 +4279,29 @@ class NemochonkMTPDeviceRunner:
                 mtp.dsa_head_dim,
                 mtp.dsa_norm_eps,
             )
-            self.glue.indexer_k_append(
-                self.ws["idx_k"], self.idx_k_cache, start_pos, tokens, mtp.dsa_head_dim
+            self.glue.indexer_k_append_paged(
+                self.ws["idx_k"],
+                layer.idx_cache,
+                spans,
+                start_pos,
+                tokens,
+                mtp.dsa_head_dim,
+                block_shift,
+                max_pages,
             )
 
-    def _select_indices(self, normed_ptr: int, start_pos: int, tokens: int) -> int:
+    def _select_indices(
+        self, normed_ptr: int, start_pos: int, tokens: int, *, slot: int = 0
+    ) -> int:
         spec = self.spec
         mtp = spec.mtp
         assert mtp is not None
         w = self.weights
         indices_ptr = self.ws["indices"]
+        layer = self.kv_store.layer(0)
+        spans = self.kv_store.spans(int(slot))
+        block_shift = self.kv_store.block_shift
+        max_pages = self.kv_store.max_pages_per_slot
         idx_width = mtp.dsa_n_heads * mtp.dsa_head_dim
         idx_wk_width = mtp.dsa_head_dim + mtp.dsa_n_heads
         weights_scale = float(
@@ -3771,10 +4330,10 @@ class NemochonkMTPDeviceRunner:
                 spec.hidden_size, idx_width,
             )
             if self.fp8_indexer:
-                self.glue.indexer_score_fp8(
+                self.glue.indexer_score_fp8_paged(
                     self.ws["idx_q"],
-                    self.idx_k_cache,
-                    self.idx_k_scales,
+                    layer.idx_cache,
+                    layer.idx_scales,
                     self.ws["idx_weights"] + offset * mtp.dsa_n_heads * 2,
                     self.ws["scores"],
                     rows,
@@ -3784,11 +4343,14 @@ class NemochonkMTPDeviceRunner:
                     self.context_length,
                     weights_scale,
                     mtp.dsa_q_amax_floor,
+                    spans,
+                    block_shift,
+                    max_pages,
                 )
             else:
-                self.glue.indexer_score(
+                self.glue.indexer_score_paged(
                     self.ws["idx_q"],
-                    self.idx_k_cache,
+                    layer.idx_cache,
                     self.ws["idx_weights"] + offset * mtp.dsa_n_heads * 2,
                     self.ws["scores"],
                     rows,
@@ -3797,6 +4359,9 @@ class NemochonkMTPDeviceRunner:
                     mtp.dsa_head_dim,
                     self.context_length,
                     weights_scale,
+                    spans,
+                    block_shift,
+                    max_pages,
                 )
             self.glue.indexer_topk(
                 self.ws["scores"],
@@ -3818,6 +4383,7 @@ class NemochonkMTPDeviceRunner:
         all_logits: bool = False,
         compute_logits: bool = True,
         return_hidden: bool = False,
+        slot: int = 0,
     ) -> Any:
         return self._forward_impl(
             token_ids,
@@ -3828,6 +4394,7 @@ class NemochonkMTPDeviceRunner:
             compute_logits=compute_logits,
             return_hidden=return_hidden,
             device_outputs=False,
+            slot=int(slot),
         )
 
     def forward_device(
@@ -3840,6 +4407,8 @@ class NemochonkMTPDeviceRunner:
         update_position: bool = True,
         compute_logits: bool = True,
         return_hidden: bool = False,
+        slot: int = 0,
+        force_logits: bool = False,
     ) -> tuple[int, int]:
         """Run MTP while keeping hidden rows and logits on the device."""
 
@@ -3853,6 +4422,27 @@ class NemochonkMTPDeviceRunner:
             compute_logits=compute_logits,
             return_hidden=return_hidden,
             device_outputs=True,
+            slot=int(slot),
+            force_logits=bool(force_logits),
+        )
+
+    def copy_hidden_row(
+        self,
+        dst_ptr: int,
+        src_ptr: int,
+        *,
+        rows: int = 1,
+    ) -> None:
+        """Copy ``rows`` BF16 hidden rows between device buffers."""
+
+        if rows <= 0:
+            return
+        _memcpy_async_or_sync(
+            self.runtime,
+            int(dst_ptr),
+            int(src_ptr),
+            int(rows) * self.spec.hidden_size * 2,
+            HipMemcpyKind.DEVICE_TO_DEVICE,
         )
 
     def argmax_logits(self, logits_ptr: int, rows: int) -> list[int]:
@@ -3863,15 +4453,14 @@ class NemochonkMTPDeviceRunner:
         if not logits_ptr:
             raise ValueError("argmax_logits needs a device logits pointer")
         if logits_ptr == self.ws["argmax_ids"]:
-            if rows != 1:
-                raise ValueError("W8A16 draft argmax supports one row")
+            host = self._argmax_host[:rows]
             self.runtime.memcpy(
-                self._argmax_host.ctypes.data,
+                host.ctypes.data,
                 logits_ptr,
                 rows * 4,
                 HipMemcpyKind.DEVICE_TO_HOST,
             )
-            return [int(self._argmax_host[0])]
+            return [int(value) for value in host]
         splits = 16 if self.spec.vocab_size >= 4096 else 4
         self.glue.argmax_f32(
             logits_ptr,
@@ -3891,6 +4480,694 @@ class NemochonkMTPDeviceRunner:
         )
         return [int(value) for value in host]
 
+    def copy_logits_row(self, logits_ptr: int, row_index: int, rows: int) -> np.ndarray:
+        if row_index < 0 or row_index >= rows:
+            raise ValueError("logits row index out of range")
+        if not logits_ptr:
+            raise ValueError("copy_logits_row needs a device logits pointer")
+        host = np.empty((self.spec.vocab_size,), dtype=np.float32)
+        self.runtime.memcpy(
+            host.ctypes.data,
+            int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4,
+            host.nbytes,
+            HipMemcpyKind.DEVICE_TO_HOST,
+        )
+        return host
+
+    def forward_batch_device(
+        self,
+        segments: Sequence[NemochonkMTPBatchSegment],
+        *,
+        compute_logits: bool = True,
+        return_hidden: bool = False,
+        force_logits: bool = False,
+    ) -> tuple[int, int]:
+        """Run MTP for independent resident slots in one weight pass.
+
+        Each segment owns a contiguous token slice and target-hidden rows in its
+        state slot. Only the last hidden row of each segment contributes a draft
+        token; ``argmax_ids``/``logits`` holds one row per segment.
+        """
+
+        spec = self.spec
+        mtp = spec.mtp
+        assert mtp is not None
+        w = self.weights
+        if not segments:
+            raise ValueError("MTP batch forward needs at least one segment")
+        parsed: list[tuple[int, np.ndarray, int, int, int, int]] = []
+        total_tokens = 0
+        seen_slots: set[int] = set()
+        for segment in segments:
+            slot = int(segment.slot)
+            if slot < 0 or slot >= self.state_slots:
+                raise ValueError(
+                    f"MTP state slot {slot} is outside 0..{self.state_slots - 1}"
+                )
+            if slot in seen_slots:
+                raise ValueError("MTP batch forward requires one segment per slot")
+            seen_slots.add(slot)
+            ids = _validate_token_ids(segment.token_ids, spec.vocab_size)
+            rows = len(ids)
+            if rows <= 0:
+                raise ValueError("MTP batch segments need at least one token")
+            start_pos = int(segment.start_pos)
+            if start_pos < 0 or start_pos + rows > self.context_length:
+                raise ValueError(
+                    f"MTP positions {start_pos}..{start_pos + rows - 1} exceed "
+                    f"context {self.context_length}"
+                )
+            target_hidden_ptr = int(segment.target_hidden_ptr)
+            if target_hidden_ptr <= 0:
+                raise ValueError(
+                    "MTP batch segments need a target-hidden device pointer"
+                )
+            parsed.append(
+                (slot, ids, start_pos, rows, total_tokens, target_hidden_ptr)
+            )
+            total_tokens += rows
+        if total_tokens > self.max_tokens:
+            raise ValueError(
+                f"MTP batch forward accepts at most {self.max_tokens} tokens per call"
+            )
+        previous_batch = self._batch_draft_active
+        self._batch_draft_active = True
+        try:
+            if self.kv_store.layers:
+                for slot, _ids, start_pos, rows, _off, _thp in parsed:
+                    self.kv_store.prepare_write(slot, start_pos, rows)
+                    self.kv_store.set_live_count(slot, start_pos + rows)
+            hidden = spec.hidden_size
+            for _slot, _ids, _start, rows, row_offset, target_hidden_ptr in parsed:
+                _memcpy_async_or_sync(
+                    self.runtime,
+                    self.ws["target_hidden"] + row_offset * hidden * 2,
+                    target_hidden_ptr,
+                    rows * hidden * 2,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+            all_ids = np.concatenate([item[1] for item in parsed])
+            _upload_token_ids(
+                self.runtime, self.ws["ids"], self._ids_host, all_ids
+            )
+            self.glue.embed(
+                w.ptr("embed"),
+                self.ws["ids"],
+                self.ws["embed"],
+                total_tokens,
+                hidden,
+            )
+            if mtp.norm_strategy == "megatron":
+                self.glue.rms_norm(
+                    self.ws["embed"],
+                    w.ptr("mtp.norm_e"),
+                    self.ws["norm_e"],
+                    total_tokens,
+                    hidden,
+                    spec.rms_norm_eps,
+                )
+                self.glue.rms_norm(
+                    self.ws["target_hidden"],
+                    w.ptr("mtp.norm_h"),
+                    self.ws["norm_h"],
+                    total_tokens,
+                    hidden,
+                    spec.rms_norm_eps,
+                )
+            else:
+                self._copy_rows(
+                    self.ws["embed"],
+                    hidden,
+                    self.ws["norm_e"],
+                    hidden,
+                    total_tokens,
+                    hidden,
+                )
+                self._copy_rows(
+                    self.ws["target_hidden"],
+                    hidden,
+                    self.ws["norm_h"],
+                    hidden,
+                    total_tokens,
+                    hidden,
+                )
+            self.glue.concat_two(
+                self.ws["norm_e"],
+                self.ws["norm_h"],
+                self.ws["concat"],
+                total_tokens,
+                hidden,
+            )
+            self._gemm_bf16(
+                self.ws["concat"],
+                w.ptr("mtp.linear"),
+                self.ws["x"],
+                total_tokens,
+                2 * hidden,
+                hidden,
+            )
+            self.glue.rms_norm(
+                self.ws["x"],
+                w.ptr("mtp.attn_norm"),
+                self.ws["normed"],
+                total_tokens,
+                hidden,
+                spec.rms_norm_eps,
+            )
+            q_width = spec.q_width
+            kv_width = spec.kv_width
+            qkv_rows = q_width + 2 * kv_width
+            self._gemm_bf16(
+                self.ws["normed"],
+                w.ptr("mtp.qkv"),
+                self.ws["qkv"],
+                total_tokens,
+                hidden,
+                qkv_rows,
+            )
+            self._copy_rows(
+                self.ws["qkv"],
+                qkv_rows,
+                self.ws["q"],
+                q_width,
+                total_tokens,
+                q_width,
+                0,
+            )
+            self._copy_rows(
+                self.ws["qkv"],
+                qkv_rows,
+                self.ws["k"],
+                kv_width,
+                total_tokens,
+                kv_width,
+                q_width,
+            )
+            self._copy_rows(
+                self.ws["qkv"],
+                qkv_rows,
+                self.ws["v"],
+                kv_width,
+                total_tokens,
+                kv_width,
+                q_width + kv_width,
+            )
+            layer = self.kv_store.layer(0)
+            block_shift = self.kv_store.block_shift
+            max_pages = self.kv_store.max_pages_per_slot
+            scale = float(spec.head_dim ** -0.5)
+            for slot, _ids, start_pos, rows, row_offset, _thp in parsed:
+                spans = self.kv_store.spans(slot)
+                k_ptr = self.ws["k"] + row_offset * kv_width * 2
+                v_ptr = self.ws["v"] + row_offset * kv_width * 2
+                q_ptr = self.ws["q"] + row_offset * q_width * 2
+                out_ptr = self.ws["attn_out"] + row_offset * q_width * 2
+                normed_ptr = self.ws["normed"] + row_offset * hidden * 2
+                if self.fp8_kv_cache:
+                    self.glue.mqa_kv_append_fp8_paged(
+                        k_ptr,
+                        v_ptr,
+                        layer.k_cache,
+                        layer.v_cache,
+                        layer.k_scales,
+                        layer.v_scales,
+                        spans,
+                        start_pos,
+                        rows,
+                        kv_width,
+                        _fp8_kv_block_count(kv_width),
+                        mtp.dsa_fp8_kv_cache_scale_floor,
+                        block_shift,
+                        max_pages,
+                    )
+                else:
+                    self.glue.mqa_kv_append_paged(
+                        k_ptr,
+                        v_ptr,
+                        layer.k_cache,
+                        layer.v_cache,
+                        spans,
+                        start_pos,
+                        rows,
+                        kv_width,
+                        block_shift,
+                        max_pages,
+                    )
+                self._prepare_indexer_k(
+                    normed_ptr, start_pos, rows, slot=slot
+                )
+                use_flash = (
+                    rows >= self.MQA_FLASH_MIN_TOKENS
+                    and spec.head_dim % 8 == 0
+                )
+                if start_pos + rows <= min(mtp.dsa_topk, 2048):
+                    if use_flash:
+                        if self.fp8_kv_cache:
+                            self.glue.mqa_flash_attention_fp8_paged(
+                                q_ptr,
+                                layer.k_cache,
+                                layer.v_cache,
+                                layer.k_scales,
+                                layer.v_scales,
+                                0,
+                                out_ptr,
+                                rows,
+                                start_pos,
+                                spec.num_attention_heads,
+                                spec.head_dim,
+                                0,
+                                scale,
+                                0,
+                                spans,
+                                block_shift,
+                                max_pages,
+                            )
+                        else:
+                            self.glue.mqa_flash_attention_paged(
+                                q_ptr,
+                                layer.k_cache,
+                                layer.v_cache,
+                                0,
+                                out_ptr,
+                                rows,
+                                start_pos,
+                                spec.num_attention_heads,
+                                spec.head_dim,
+                                0,
+                                scale,
+                                0,
+                                spans,
+                                block_shift,
+                                max_pages,
+                            )
+                    else:
+                        if self.fp8_kv_cache:
+                            self.glue.mqa_dense_attention_fp8_paged(
+                                q_ptr,
+                                layer.k_cache,
+                                layer.v_cache,
+                                layer.k_scales,
+                                layer.v_scales,
+                                out_ptr,
+                                rows,
+                                start_pos,
+                                spec.num_attention_heads,
+                                spec.head_dim,
+                                scale,
+                                spans,
+                                block_shift,
+                                max_pages,
+                            )
+                        else:
+                            self.glue.mqa_dense_attention_paged(
+                                q_ptr,
+                                layer.k_cache,
+                                layer.v_cache,
+                                out_ptr,
+                                rows,
+                                start_pos,
+                                spec.num_attention_heads,
+                                spec.head_dim,
+                                scale,
+                                spans,
+                                block_shift,
+                                max_pages,
+                            )
+                else:
+                    indices = self._select_indices(
+                        normed_ptr, start_pos, rows, slot=slot
+                    )
+                    if use_flash:
+                        if self.fp8_kv_cache:
+                            self.glue.mqa_flash_attention_fp8_paged(
+                                q_ptr,
+                                layer.k_cache,
+                                layer.v_cache,
+                                layer.k_scales,
+                                layer.v_scales,
+                                indices,
+                                out_ptr,
+                                rows,
+                                0,
+                                spec.num_attention_heads,
+                                spec.head_dim,
+                                mtp.dsa_topk,
+                                scale,
+                                1,
+                                spans,
+                                block_shift,
+                                max_pages,
+                            )
+                        else:
+                            self.glue.mqa_flash_attention_paged(
+                                q_ptr,
+                                layer.k_cache,
+                                layer.v_cache,
+                                indices,
+                                out_ptr,
+                                rows,
+                                0,
+                                spec.num_attention_heads,
+                                spec.head_dim,
+                                mtp.dsa_topk,
+                                scale,
+                                1,
+                                spans,
+                                block_shift,
+                                max_pages,
+                            )
+                    else:
+                        if self.fp8_kv_cache:
+                            self.glue.mqa_sparse_attention_fp8_paged(
+                                q_ptr,
+                                layer.k_cache,
+                                layer.v_cache,
+                                layer.k_scales,
+                                layer.v_scales,
+                                indices,
+                                out_ptr,
+                                rows,
+                                spec.num_attention_heads,
+                                spec.head_dim,
+                                mtp.dsa_topk,
+                                scale,
+                                spans,
+                                block_shift,
+                                max_pages,
+                            )
+                        else:
+                            self.glue.mqa_sparse_attention_paged(
+                                q_ptr,
+                                layer.k_cache,
+                                layer.v_cache,
+                                indices,
+                                out_ptr,
+                                rows,
+                                spec.num_attention_heads,
+                                spec.head_dim,
+                                mtp.dsa_topk,
+                                scale,
+                                spans,
+                                block_shift,
+                                max_pages,
+                            )
+            self._gemm_bf16(
+                self.ws["attn_out"],
+                w.ptr("mtp.o_proj"),
+                self.ws["attn_update"],
+                total_tokens,
+                q_width,
+                hidden,
+            )
+            self.glue.add_bf16(
+                self.ws["x"],
+                self.ws["attn_update"],
+                self.ws["residual"],
+                total_tokens * hidden,
+            )
+            self.glue.rms_norm(
+                self.ws["residual"],
+                w.ptr("mtp.ffn_norm"),
+                self.ws["normed_ffn"],
+                total_tokens,
+                hidden,
+                spec.rms_norm_eps,
+            )
+            if mtp.is_moe:
+                if mtp.shortcut_moe:
+                    self.glue.rms_norm(
+                        self.ws["x"],
+                        w.ptr("mtp.shortcut_norm"),
+                        self.ws["shortcut_normed"],
+                        total_tokens,
+                        hidden,
+                        spec.rms_norm_eps,
+                    )
+                else:
+                    self._copy_rows(
+                        self.ws["normed_ffn"],
+                        hidden,
+                        self.ws["shortcut_normed"],
+                        hidden,
+                        total_tokens,
+                        hidden,
+                    )
+                latent = spec.expert_latent_dim
+                self._gemm_bf16(
+                    self.ws["shortcut_normed"],
+                    w.ptr("mtp.routed_down"),
+                    self.ws["routed_in"],
+                    total_tokens,
+                    hidden,
+                    latent,
+                )
+                self._gemm_f32(
+                    self.ws["shortcut_normed"],
+                    w.ptr("mtp.gate_w"),
+                    self.ws["router_logits"],
+                    total_tokens,
+                    hidden,
+                    spec.num_experts,
+                )
+                top_k = spec.num_experts_per_tok
+                expert_hidden = spec.expert_hidden_dim
+                bank_w1 = w.ptr("mtp.expert_w1")
+                bank_s1 = w.ptr("mtp.expert_w1_scale")
+                bank_w2 = w.ptr("mtp.expert_w2")
+                bank_s2 = w.ptr("mtp.expert_w2_scale")
+                bias_ptr = (
+                    w.ptr("mtp.router_bias")
+                    if spec.use_load_balancing_bias
+                    else 0
+                )
+                self.glue.router_topk(
+                    self.ws["router_logits"],
+                    bias_ptr,
+                    self.ws["router_ids"],
+                    self.ws["router_weights"],
+                    total_tokens,
+                    spec.num_experts,
+                    top_k,
+                    1 if spec.scoring_func == "softmax" else 0,
+                    1 if spec.use_load_balancing_bias else 0,
+                    1 if spec.router_bias_space == "logit" else 0,
+                    spec.routed_scale,
+                )
+                if total_tokens <= self.GROUPED_MAX_TOKENS:
+                    self.glue.mxfp4_grouped_relu2(
+                        self.ws["routed_in"],
+                        bank_w1,
+                        bank_s1,
+                        self.ws["router_ids"],
+                        self.ws["grouped_hidden"],
+                        total_tokens,
+                        top_k,
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                    self.glue.mxfp4_grouped_accum(
+                        self.ws["grouped_hidden"],
+                        bank_w2,
+                        bank_s2,
+                        self.ws["router_ids"],
+                        self.ws["router_weights"],
+                        self.ws["grouped_accum"],
+                        total_tokens,
+                        top_k,
+                        expert_hidden,
+                        latent,
+                    )
+                    self.glue.grouped_reduce(
+                        self.ws["grouped_accum"],
+                        self.ws["routed_latent"],
+                        total_tokens,
+                        top_k,
+                        latent,
+                    )
+                else:
+                    pairs = total_tokens * top_k
+                    self.glue.sort_pairs_by_expert(
+                        self.ws["router_ids"],
+                        self.ws["router_weights"],
+                        pairs,
+                        spec.num_experts,
+                        top_k,
+                        self.ws["expert_offsets"],
+                        self.ws["sorted_tokens"],
+                        self.ws["sorted_weights"],
+                        self.ws["sorted_orig"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                    )
+                    self.glue.sorted_mxfp4_relu2(
+                        self.ws["routed_in"],
+                        bank_w1,
+                        bank_s1,
+                        self.ws["sorted_tokens"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                        self.ws["pair_hidden"],
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                    self.glue.sorted_mxfp4_accum(
+                        self.ws["pair_hidden"],
+                        bank_w2,
+                        bank_s2,
+                        self.ws["sorted_orig"],
+                        self.ws["sorted_weights"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                        self.ws["pair_accum"],
+                        expert_hidden,
+                        latent,
+                    )
+                    self.glue.grouped_reduce(
+                        self.ws["pair_accum"],
+                        self.ws["routed_latent"],
+                        total_tokens,
+                        top_k,
+                        latent,
+                    )
+                self.glue.rms_norm(
+                    self.ws["routed_latent"],
+                    w.ptr("mtp.routed_norm"),
+                    self.ws["routed_latent_norm"],
+                    total_tokens,
+                    latent,
+                    spec.rms_norm_eps,
+                )
+                self._gemm_bf16(
+                    self.ws["routed_latent_norm"],
+                    w.ptr("mtp.routed_up"),
+                    self.ws["routed_update"],
+                    total_tokens,
+                    latent,
+                    hidden,
+                )
+                shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
+                self._gemm_bf16(
+                    self.ws["normed_ffn"],
+                    w.ptr("mtp.shared_w1"),
+                    self.ws["ffn_hidden"],
+                    total_tokens,
+                    hidden,
+                    shared_inter,
+                )
+                self.glue.clamped_relu2(
+                    self.ws["ffn_hidden"],
+                    self.ws["ffn_hidden"],
+                    total_tokens * shared_inter,
+                    spec.activation_clamp_scale,
+                )
+                self._gemm_bf16(
+                    self.ws["ffn_hidden"],
+                    w.ptr("mtp.shared_w2"),
+                    self.ws["shared_update"],
+                    total_tokens,
+                    shared_inter,
+                    hidden,
+                )
+                self.glue.add_bf16(
+                    self.ws["routed_update"],
+                    self.ws["shared_update"],
+                    self.ws["ffn_out"],
+                    total_tokens * hidden,
+                )
+            else:
+                inter = spec.intermediate_size
+                self._gemm_bf16(
+                    self.ws["normed_ffn"],
+                    w.ptr("mtp.ffn_w1"),
+                    self.ws["ffn_hidden"],
+                    total_tokens,
+                    hidden,
+                    inter,
+                )
+                self.glue.clamped_relu2(
+                    self.ws["ffn_hidden"],
+                    self.ws["ffn_hidden"],
+                    total_tokens * inter,
+                    spec.activation_clamp_scale,
+                )
+                self._gemm_bf16(
+                    self.ws["ffn_hidden"],
+                    w.ptr("mtp.ffn_w2"),
+                    self.ws["ffn_out"],
+                    total_tokens,
+                    inter,
+                    hidden,
+                )
+            self.glue.add_bf16(
+                self.ws["ffn_out"],
+                self.ws["residual"],
+                self.ws["residual"],
+                total_tokens * hidden,
+            )
+            self.glue.rms_norm(
+                self.ws["residual"],
+                w.ptr("mtp.norm"),
+                self.ws["final_hidden"],
+                total_tokens,
+                hidden,
+                spec.rms_norm_eps,
+            )
+            for slot, _ids, start_pos, rows, _off, _thp in parsed:
+                self._positions[slot] = start_pos + rows
+                if slot == 0:
+                    self.position = start_pos + rows
+            hidden_ptr = self.ws["final_hidden"] if return_hidden else 0
+            if not compute_logits:
+                return 0, hidden_ptr
+            for index, (_slot, _ids, _start, rows, row_offset, _thp) in enumerate(
+                parsed
+            ):
+                _memcpy_async_or_sync(
+                    self.runtime,
+                    self.ws["target_hidden"] + index * hidden * 2,
+                    self.ws["final_hidden"]
+                    + (row_offset + rows - 1) * hidden * 2,
+                    hidden * 2,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+            if self.draft_w8_head is not None and not force_logits:
+                weight_ptr, scale_ptr, threads = self.draft_w8_head
+                w8a16_lm_head_argmax_rows_bf16(
+                    self.ws["target_hidden"],
+                    weight_ptr,
+                    scale_ptr,
+                    self.ws["draft_block_values"],
+                    self.ws["draft_block_indices"],
+                    self.ws["argmax_ids"],
+                    None,
+                    len(parsed),
+                    hidden,
+                    spec.vocab_size,
+                    threads=threads,
+                    runtime=self.runtime,
+                )
+                return self.ws["argmax_ids"], hidden_ptr
+            lm_head = w.ptr("lm_head")
+            self._gemm_f32(
+                self.ws["target_hidden"],
+                lm_head,
+                self.ws["logits"],
+                len(parsed),
+                hidden,
+                spec.vocab_size,
+            )
+            return self.ws["logits"], hidden_ptr
+        finally:
+            self._batch_draft_active = previous_batch
+
     def _forward_impl(
         self,
         token_ids: Sequence[int],
@@ -3903,6 +5180,8 @@ class NemochonkMTPDeviceRunner:
         compute_logits: bool = True,
         return_hidden: bool = False,
         device_outputs: bool = False,
+        slot: int = 0,
+        force_logits: bool = False,
     ) -> Any:
         spec = self.spec
         mtp = spec.mtp
@@ -3928,14 +5207,22 @@ class NemochonkMTPDeviceRunner:
             if not target_hidden_ptr:
                 raise ValueError("MTP forward needs target_hidden or target_hidden_ptr")
             hidden_src = int(target_hidden_ptr)
+        slot = int(slot)
+        if slot < 0 or slot >= self.state_slots:
+            raise ValueError(
+                f"MTP state slot {slot} is outside 0..{self.state_slots - 1}"
+            )
         if start_pos is None:
-            start_pos = self.position
+            start_pos = self._positions[slot]
         start_pos = int(start_pos)
         if start_pos < 0 or start_pos + tokens > self.context_length:
             raise ValueError(
                 f"MTP positions {start_pos}..{start_pos + tokens - 1} exceed context "
                 f"{self.context_length}"
             )
+        if self.kv_store.layers:
+            self.kv_store.prepare_write(slot, start_pos, tokens)
+            self.kv_store.set_live_count(slot, start_pos + tokens)
         ids = _validate_token_ids(token_ids, spec.vocab_size)
         _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, ids)
         self.glue.embed(
@@ -3986,85 +5273,93 @@ class NemochonkMTPDeviceRunner:
             self.ws["qkv"], qkv_rows, self.ws["v"], kv_width, tokens, kv_width,
             q_width + kv_width,
         )
+        layer = self.kv_store.layer(0)
+        spans = self.kv_store.spans(slot)
+        block_shift = self.kv_store.block_shift
+        max_pages = self.kv_store.max_pages_per_slot
         if self.fp8_kv_cache:
-            self.glue.mqa_kv_append_fp8(
+            self.glue.mqa_kv_append_fp8_paged(
                 self.ws["k"],
                 self.ws["v"],
-                self.k_cache,
-                self.v_cache,
-                self.k_scales,
-                self.v_scales,
+                layer.k_cache,
+                layer.v_cache,
+                layer.k_scales,
+                layer.v_scales,
+                spans,
                 start_pos,
                 tokens,
                 kv_width,
                 _fp8_kv_block_count(kv_width),
                 mtp.dsa_fp8_kv_cache_scale_floor,
+                block_shift,
+                max_pages,
             )
         else:
-            self.glue.mqa_kv_append(
-                self.ws["k"], self.ws["v"], self.k_cache, self.v_cache,
-                start_pos, tokens, kv_width,
+            self.glue.mqa_kv_append_paged(
+                self.ws["k"], self.ws["v"], layer.k_cache, layer.v_cache,
+                spans, start_pos, tokens, kv_width, block_shift, max_pages,
             )
-        self._prepare_indexer_k(self.ws["normed"], start_pos, tokens)
+        self._prepare_indexer_k(self.ws["normed"], start_pos, tokens, slot=slot)
         scale = float(spec.head_dim ** -0.5)
         use_flash = tokens >= self.MQA_FLASH_MIN_TOKENS and spec.head_dim % 8 == 0
         if start_pos + tokens <= min(mtp.dsa_topk, 2048):
             if use_flash:
                 if self.fp8_kv_cache:
-                    self.glue.mqa_flash_attention_fp8(
-                        self.ws["q"], self.k_cache, self.v_cache,
-                        self.k_scales, self.v_scales, 0, self.ws["attn_out"],
+                    self.glue.mqa_flash_attention_fp8_paged(
+                        self.ws["q"], layer.k_cache, layer.v_cache,
+                        layer.k_scales, layer.v_scales, 0, self.ws["attn_out"],
                         tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                        0, scale, 0,
+                        0, scale, 0, spans, block_shift, max_pages,
                     )
                 else:
-                    self.glue.mqa_flash_attention(
-                        self.ws["q"], self.k_cache, self.v_cache, 0, self.ws["attn_out"],
+                    self.glue.mqa_flash_attention_paged(
+                        self.ws["q"], layer.k_cache, layer.v_cache, 0, self.ws["attn_out"],
                         tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                        0, scale, 0,
+                        0, scale, 0, spans, block_shift, max_pages,
                     )
             else:
                 if self.fp8_kv_cache:
-                    self.glue.mqa_dense_attention_fp8(
-                        self.ws["q"], self.k_cache, self.v_cache,
-                        self.k_scales, self.v_scales, self.ws["attn_out"],
+                    self.glue.mqa_dense_attention_fp8_paged(
+                        self.ws["q"], layer.k_cache, layer.v_cache,
+                        layer.k_scales, layer.v_scales, self.ws["attn_out"],
                         tokens, start_pos, spec.num_attention_heads, spec.head_dim,
-                        scale,
+                        scale, spans, block_shift, max_pages,
                     )
                 else:
-                    self.glue.mqa_dense_attention(
-                        self.ws["q"], self.k_cache, self.v_cache, self.ws["attn_out"],
+                    self.glue.mqa_dense_attention_paged(
+                        self.ws["q"], layer.k_cache, layer.v_cache, self.ws["attn_out"],
                         tokens, start_pos, spec.num_attention_heads, spec.head_dim, scale,
+                        spans, block_shift, max_pages,
                     )
         else:
-            indices = self._select_indices(self.ws["normed"], start_pos, tokens)
+            indices = self._select_indices(self.ws["normed"], start_pos, tokens, slot=slot)
             if use_flash:
                 if self.fp8_kv_cache:
-                    self.glue.mqa_flash_attention_fp8(
-                        self.ws["q"], self.k_cache, self.v_cache,
-                        self.k_scales, self.v_scales, indices, self.ws["attn_out"],
+                    self.glue.mqa_flash_attention_fp8_paged(
+                        self.ws["q"], layer.k_cache, layer.v_cache,
+                        layer.k_scales, layer.v_scales, indices, self.ws["attn_out"],
                         tokens, 0, spec.num_attention_heads, spec.head_dim,
-                        mtp.dsa_topk, scale, 1,
+                        mtp.dsa_topk, scale, 1, spans, block_shift, max_pages,
                     )
                 else:
-                    self.glue.mqa_flash_attention(
-                        self.ws["q"], self.k_cache, self.v_cache, indices,
+                    self.glue.mqa_flash_attention_paged(
+                        self.ws["q"], layer.k_cache, layer.v_cache, indices,
                         self.ws["attn_out"], tokens, 0, spec.num_attention_heads,
-                        spec.head_dim, mtp.dsa_topk, scale, 1,
+                        spec.head_dim, mtp.dsa_topk, scale, 1, spans, block_shift, max_pages,
                     )
             else:
                 if self.fp8_kv_cache:
-                    self.glue.mqa_sparse_attention_fp8(
-                        self.ws["q"], self.k_cache, self.v_cache,
-                        self.k_scales, self.v_scales, indices,
+                    self.glue.mqa_sparse_attention_fp8_paged(
+                        self.ws["q"], layer.k_cache, layer.v_cache,
+                        layer.k_scales, layer.v_scales, indices,
                         self.ws["attn_out"], tokens, spec.num_attention_heads,
-                        spec.head_dim, mtp.dsa_topk, scale,
+                        spec.head_dim, mtp.dsa_topk, scale, spans, block_shift, max_pages,
                     )
                 else:
-                    self.glue.mqa_sparse_attention(
-                        self.ws["q"], self.k_cache, self.v_cache, indices,
+                    self.glue.mqa_sparse_attention_paged(
+                        self.ws["q"], layer.k_cache, layer.v_cache, indices,
                         self.ws["attn_out"], tokens, spec.num_attention_heads,
-                        spec.head_dim, mtp.dsa_topk, scale,
+                        spec.head_dim, mtp.dsa_topk, scale, spans, block_shift, max_pages,
                     )
         self._gemm_bf16(
             self.ws["attn_out"], w.ptr("mtp.o_proj"), self.ws["attn_update"], tokens,
@@ -4255,12 +5550,14 @@ class NemochonkMTPDeviceRunner:
             tokens, spec.hidden_size, spec.rms_norm_eps,
         )
         if update_position:
-            self.position = start_pos + tokens
+            self._positions[slot] = start_pos + tokens
+            if slot == 0:
+                self.position = start_pos + tokens
         hidden_ptr = self.ws["final_hidden"] if return_hidden else 0
         if device_outputs:
             if not compute_logits:
                 return 0, hidden_ptr
-            if self.draft_w8_head is not None:
+            if self.draft_w8_head is not None and not force_logits:
                 weight_ptr, scale_ptr, threads = self.draft_w8_head
                 w8a16_lm_head_argmax_rows_bf16(
                     self.ws["final_hidden"] + (tokens - 1) * spec.hidden_size * 2,
