@@ -1592,6 +1592,107 @@ __global__ void dense_prefill_bf16_wmma_out_kernel(
   }
 }
 
+
+// 128-row x 64-column BF16 prefill tile adapted from the Ornith/Loom
+// q5_k_wmma128 layout: 128 threads (4 waves), each wave owns 64 token rows x
+// 32 output columns as 8 independent WMMA accumulators. Fragment loads are
+// vectorized 32-byte copies from the BK=32 shared tiles.
+__launch_bounds__(128, 2)
+__global__ void dense_prefill_bf16_wmma128_out_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    uint16_t* __restrict__ out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features) {
+  constexpr int kTileRows = 128;
+  constexpr int kTileCols = 64;
+  constexpr int kTileK = 32;
+  constexpr int kStride = kTileK + 8;
+  __shared__ uint16_t sX[kTileRows][kStride];
+  __shared__ uint16_t sW[kTileCols][kStride];
+  const int tid = threadIdx.x;
+  const int lane = tid & 15;
+  const int m0 = static_cast<int>(blockIdx.y) * kTileRows;
+  const int n0 = static_cast<int>(blockIdx.x) * kTileCols;
+  const int wm = (tid >> 6) * 64;
+  const int wn = ((tid >> 5) & 1) * 32;
+  const int xrow = m0 + tid;
+  const int wcol = n0 + (tid >> 1);
+  const int whalf = (tid & 1) * 16;
+
+  float8_t acc[4][2];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      acc[i][j] = dense_wmma_zero_acc();
+    }
+  }
+
+  for (int base = 0; base < in_features; base += kTileK) {
+    __syncthreads();
+    if (xrow < rows) {
+      const uint16_t* src = x + static_cast<int64_t>(xrow) * in_features + base;
+#pragma unroll
+      for (int j = 0; j < kTileK; ++j) sX[tid][j] = src[j];
+    } else {
+#pragma unroll
+      for (int j = 0; j < kTileK; ++j) sX[tid][j] = 0;
+    }
+    if (wcol < out_features) {
+      const uint16_t* src =
+          weight + static_cast<int64_t>(wcol) * in_features + base + whalf;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) sW[tid >> 1][whalf + j] = src[j];
+    } else {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) sW[tid >> 1][whalf + j] = 0;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int offset = 0; offset < kTileK; offset += 16) {
+      bf16x16_t a[2];
+      bf16x16_t b[4];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        __builtin_memcpy(
+            &a[j], &sW[wn + j * 16 + lane][offset], sizeof(bf16x16_t));
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        __builtin_memcpy(
+            &b[i], &sX[wm + i * 16 + lane][offset], sizeof(bf16x16_t));
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a[j], b[i], acc[i][j]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = m0 + wm + i * 16 + lane;
+    if (row >= rows) continue;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const int col = n0 + wn + j * 16 + v * 2 + ((tid >> 4) & 1);
+        if (col < out_features) {
+          out[static_cast<int64_t>(row) * out_features + col] =
+              float_to_bf16_bits(acc[i][j][v]);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int hipengine_dense_gemv_out_bf16(
@@ -2646,18 +2747,16 @@ extern "C" int hipengine_dense_prefill_bf16_wmma_out_bf16(
     int64_t in_features,
     int64_t out_features,
     hipStream_t stream) {
-  constexpr int BM = 128;
-  constexpr int BN = 64;
-  constexpr int BK = 32;
-  if (rows <= 0 || in_features <= 0 || out_features <= 0 || (in_features % BK) != 0) {
+  constexpr int kTileK = 32;
+  if (rows <= 0 || in_features <= 0 || out_features <= 0 || (in_features % kTileK) != 0) {
     return static_cast<int>(hipErrorInvalidValue);
   }
   hipLaunchKernelGGL(
-      (dense_prefill_bf16_wmma_out_kernel<BM, BN, BK>),
+      dense_prefill_bf16_wmma128_out_kernel,
       dim3(
-          static_cast<unsigned int>((out_features + BM - 1) / BM),
-          static_cast<unsigned int>((rows + BN - 1) / BN)),
-      dim3(256),
+          static_cast<unsigned int>((out_features + 63) / 64),
+          static_cast<unsigned int>((rows + 127) / 128)),
+      dim3(128),
       0,
       stream,
       x,
