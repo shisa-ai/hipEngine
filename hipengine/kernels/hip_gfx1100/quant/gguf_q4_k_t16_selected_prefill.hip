@@ -758,7 +758,9 @@ __global__ void gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_kernel(
   // decodes from the clamped ``sel`` base above; the store loop drops it.
   const int q_shift = (lane16 & 1) * 4;
 
-  __shared__ half16_t activation_tile[TN * 16];
+  constexpr int STAGE_ROWS = TN * 16;
+  constexpr int STAGE_K_TILES = K_TILES_PER_SUBBLOCK;
+  __shared__ half16_t activation_tile[STAGE_K_TILES * STAGE_ROWS];
 
   float8_t acc[TM][TN];
 #pragma unroll
@@ -773,32 +775,36 @@ __global__ void gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_kernel(
     const int32_t g_k_base = blk * QK_K;
 #pragma unroll
     for (int sb = 0; sb < Q4_SUBBLOCKS; ++sb) {
+      // Stage one 64-K activation slab for all 32 rows, using every wave.
+#pragma unroll
+      for (int stage = tid; stage < STAGE_ROWS * STAGE_K_TILES;
+           stage += blockDim.x) {
+        const int kt_s = stage & (STAGE_K_TILES - 1);
+        const int row_s = stage / STAGE_K_TILES;
+        const int tn_s = row_s >> 4;
+        const int lr = row_s & 15;
+        const bool ok =
+            (tile_row_in_expert[tn_s] + lr) < expert_count[tn_s];
+        const int32_t crow = ok
+            ? (compact_base[tn_s] + tile_row_in_expert[tn_s] + lr)
+            : 0;
+        activation_tile[kt_s * STAGE_ROWS + row_s] =
+            load_compact_row_half16<scalar_t>(
+                x,
+                crow,
+                in_features,
+                g_k_base + sb * Q4_SUBBLOCK + kt_s * K_TILE,
+                ok);
+      }
+      __syncthreads();
 #pragma unroll
       for (int kt = 0; kt < K_TILES_PER_SUBBLOCK; ++kt) {
-        const int k_off = sb * Q4_SUBBLOCK + kt * K_TILE;
-        const int32_t k_base = g_k_base + k_off;
-
-        // One wave stages the whole 32-row activation tile for the block.
         half16_t a_reg[TN];
-        {
-          if (wave == 0) {
-            const int tn_s = wave_lane >> 4;
-            const int lr = wave_lane & 15;
-            const bool ok = (tile_row_in_expert[tn_s] + lr) < expert_count[tn_s];
-            const int32_t crow =
-                ok ? (compact_base[tn_s] + tile_row_in_expert[tn_s] + lr) : 0;
-            activation_tile[wave_lane] =
-                load_compact_row_half16<scalar_t>(x, crow, in_features, k_base, ok);
-          }
-          __syncthreads();
 #pragma unroll
-          for (int tn = 0; tn < TN; ++tn) {
-            a_reg[tn] = activation_tile[tn * 16 + lane16];
-          }
-          // Every wave has copied the shared tile before wave 0 may overwrite it.
-          __syncthreads();
+        for (int tn = 0; tn < TN; ++tn) {
+          a_reg[tn] =
+              activation_tile[kt * STAGE_ROWS + tn * 16 + lane16];
         }
-
 #pragma unroll
         for (int tm = 0; tm < TM; ++tm) {
           half16_t b_reg;
@@ -814,6 +820,7 @@ __global__ void gguf_q4_k_t16_selected_dual_wmma_prefill_pair32_nwave_kernel(
           }
         }
       }
+      __syncthreads();
     }
   }
 

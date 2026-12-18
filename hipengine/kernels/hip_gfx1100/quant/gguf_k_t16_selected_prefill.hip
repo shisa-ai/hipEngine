@@ -608,7 +608,9 @@ __global__ void gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel(
                     blocks_per_row * tile_bytes
       : tiles;
 
-  __shared__ half16_t activation_tile[TN * 16];
+  constexpr int STAGE_ROWS = TN * 16;
+  constexpr int STAGE_K_TILES = 4;
+  __shared__ half16_t activation_tile[STAGE_K_TILES * STAGE_ROWS];
 
   float8_t acc[TN];
 #pragma unroll
@@ -651,26 +653,33 @@ __global__ void gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel(
         const float scale_f = d_f * static_cast<float>(scale);
         const float min_f = dmin_f * static_cast<float>(minv);
 #pragma unroll
-        for (int kt = 0; kt < K_TILES_PER_SUBBLOCK; ++kt) {
-          const int k_off = sb * Q4_SUBBLOCK + kt * K_TILE;
-          const int32_t k_base = g_k_base + k_off;
-          half16_t a_reg[TN];
-          {
-            if (wave == 0) {
-              const int tn_s = wave_lane >> 4;
-              const int lr = wave_lane & 15;
-              const bool ok = (tile_row_in_expert[tn_s] + lr) < expert_count[tn_s];
-              const int32_t crow =
-                  ok ? (compact_base[tn_s] + tile_row_in_expert[tn_s] + lr) : 0;
-              activation_tile[wave_lane] =
-                  load_compact_row_half16<scalar_t>(x, crow, in_features, k_base, ok);
-            }
-            __syncthreads();
+        for (int stage = tid; stage < STAGE_ROWS * STAGE_K_TILES;
+             stage += blockDim.x) {
+          const int kt_s = stage & (STAGE_K_TILES - 1);
+          const int row_s = stage / STAGE_K_TILES;
+          const int tn_s = row_s >> 4;
+          const int lr = row_s & 15;
+          const bool ok =
+              (tile_row_in_expert[tn_s] + lr) < expert_count[tn_s];
+          const int32_t crow = ok
+              ? (compact_base[tn_s] + tile_row_in_expert[tn_s] + lr)
+              : 0;
+          activation_tile[kt_s * STAGE_ROWS + row_s] =
+              load_compact_row_half16<scalar_t>(
+                  x,
+                  crow,
+                  in_features,
+                  g_k_base + sb * Q4_SUBBLOCK + kt_s * K_TILE,
+                  ok);
+        }
+        __syncthreads();
 #pragma unroll
-            for (int tn = 0; tn < TN; ++tn) {
-              a_reg[tn] = activation_tile[tn * 16 + lane16];
-            }
-            __syncthreads();
+        for (int kt = 0; kt < K_TILES_PER_SUBBLOCK; ++kt) {
+          half16_t a_reg[TN];
+#pragma unroll
+          for (int tn = 0; tn < TN; ++tn) {
+            a_reg[tn] =
+                activation_tile[kt * STAGE_ROWS + tn * 16 + lane16];
           }
           half16_t b_reg;
 #pragma unroll
@@ -719,6 +728,7 @@ __global__ void gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel(
                 __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[1], b_reg1, acc[1]);
           }
         }
+        __syncthreads();
       }
     } else {  // qtype == 6
       const float d_f = valid_col ? fp16_bytes_to_float(tile0 + Q6_T16_D_OFFSET + col_in_slab * 2) : 0.0f;
@@ -729,60 +739,73 @@ __global__ void gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel(
 #else
 #pragma unroll
 #endif
-      for (int kt = 0; kt < K_TILES_PER_BLOCK; ++kt) {
-        const int k_off = kt * K_TILE;
-        const int32_t k_base = g_k_base + k_off;
-        half16_t a_reg[TN];
-        {
-          if (wave == 0) {
-            const int tn_s = wave_lane >> 4;
-            const int lr = wave_lane & 15;
-            const bool ok = (tile_row_in_expert[tn_s] + lr) < expert_count[tn_s];
-            const int32_t crow =
-                ok ? (compact_base[tn_s] + tile_row_in_expert[tn_s] + lr) : 0;
-            activation_tile[wave_lane] =
-                load_compact_row_half16<scalar_t>(x, crow, in_features, k_base, ok);
-          }
-          __syncthreads();
+      for (int group = 0; group < K_TILES_PER_BLOCK / STAGE_K_TILES; ++group) {
+#pragma unroll
+        for (int stage = tid; stage < STAGE_ROWS * STAGE_K_TILES;
+             stage += blockDim.x) {
+          const int kt_s = stage & (STAGE_K_TILES - 1);
+          const int row_s = stage / STAGE_K_TILES;
+          const int tn_s = row_s >> 4;
+          const int lr = row_s & 15;
+          const bool ok =
+              (tile_row_in_expert[tn_s] + lr) < expert_count[tn_s];
+          const int32_t crow = ok
+              ? (compact_base[tn_s] + tile_row_in_expert[tn_s] + lr)
+              : 0;
+          activation_tile[kt_s * STAGE_ROWS + row_s] =
+              load_compact_row_half16<scalar_t>(
+                  x,
+                  crow,
+                  in_features,
+                  g_k_base + (group * STAGE_K_TILES + kt_s) * K_TILE,
+                  ok);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kt_s = 0; kt_s < STAGE_K_TILES; ++kt_s) {
+          const int kt = group * STAGE_K_TILES + kt_s;
+          const int k_off = kt * K_TILE;
+          half16_t a_reg[TN];
 #pragma unroll
           for (int tn = 0; tn < TN; ++tn) {
-            a_reg[tn] = activation_tile[tn * 16 + lane16];
+            a_reg[tn] =
+                activation_tile[kt_s * STAGE_ROWS + tn * 16 + lane16];
           }
-          __syncthreads();
-        }
-        const int g16 = k_off >> 4;
-        const float scale_f =
-            valid_col ? d_f * static_cast<float>(scales[g16 * T16_COLS + col_in_slab]) : 0.0f;
-        half16_t b_reg;
+          const int g16 = k_off >> 4;
+          const float scale_f =
+              valid_col ? d_f * static_cast<float>(scales[g16 * T16_COLS + col_in_slab]) : 0.0f;
+          half16_t b_reg;
 #pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-          const int k_in_block = k_off + kk;
-          const int q = q6_t16_quant(tile0, k_in_block, col_in_slab);
-          b_reg[kk] = static_cast<half_t>(scale_f * static_cast<float>(q));
-        }
-        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[0], b_reg, acc[0]);
-        if (same_expert) {
-          acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[1], b_reg, acc[1]);
-        } else {
-          half16_t b_reg1;
-          if (valid_col && expert1_valid) {
-            const int8_t* __restrict__ scales1 =
-                reinterpret_cast<const int8_t*>(tile1 + Q6_T16_SCALE_OFFSET);
-            const float d1_f = fp16_bytes_to_float(tile1 + Q6_T16_D_OFFSET + col_in_slab * 2);
-            const float scale_f1 =
-                d1_f * static_cast<float>(scales1[g16 * T16_COLS + col_in_slab]);
-#pragma unroll
-            for (int kk = 0; kk < 16; ++kk) {
-              const int k_in_block = k_off + kk;
-              const int q = q6_t16_quant(tile1, k_in_block, col_in_slab);
-              b_reg1[kk] = static_cast<half_t>(scale_f1 * static_cast<float>(q));
-            }
+          for (int kk = 0; kk < 16; ++kk) {
+            const int k_in_block = k_off + kk;
+            const int q = q6_t16_quant(tile0, k_in_block, col_in_slab);
+            b_reg[kk] = static_cast<half_t>(scale_f * static_cast<float>(q));
+          }
+          acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[0], b_reg, acc[0]);
+          if (same_expert) {
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[1], b_reg, acc[1]);
           } else {
+            half16_t b_reg1;
+            if (valid_col && expert1_valid) {
+              const int8_t* __restrict__ scales1 =
+                  reinterpret_cast<const int8_t*>(tile1 + Q6_T16_SCALE_OFFSET);
+              const float d1_f = fp16_bytes_to_float(tile1 + Q6_T16_D_OFFSET + col_in_slab * 2);
+              const float scale_f1 =
+                  d1_f * static_cast<float>(scales1[g16 * T16_COLS + col_in_slab]);
 #pragma unroll
-            for (int kk = 0; kk < 16; ++kk) b_reg1[kk] = static_cast<half_t>(0.0f);
+              for (int kk = 0; kk < 16; ++kk) {
+                const int k_in_block = k_off + kk;
+                const int q = q6_t16_quant(tile1, k_in_block, col_in_slab);
+                b_reg1[kk] = static_cast<half_t>(scale_f1 * static_cast<float>(q));
+              }
+            } else {
+#pragma unroll
+              for (int kk = 0; kk < 16; ++kk) b_reg1[kk] = static_cast<half_t>(0.0f);
+            }
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[1], b_reg1, acc[1]);
           }
-          acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[1], b_reg1, acc[1]);
         }
+        __syncthreads();
       }
     }
   }
