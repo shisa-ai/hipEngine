@@ -815,7 +815,7 @@ def test_gfx1151_q6_shared3r1_is_scoped_to_rows33_48(
     )
     monkeypatch.setattr(
         gfx1151_backend,
-        "gguf_q6_k_t16_wmma_prefill_shared3r1_bf16_bf16_out",
+        "gguf_q6_k_t16_wmma_prefill_shared_loom4x4_bf16_bf16_out",
         shared3r1,
     )
     monkeypatch.setattr(
@@ -837,13 +837,15 @@ def test_gfx1151_q6_shared3r1_is_scoped_to_rows33_48(
     planar = gfx1151_backend.gguf_q6_k_t16_qmicro_planar_wmma_prefill_gfx1151_bf16_bf16_out
     standard(1, 2, 3, 35, 5_120, 10_240, stream=7)
     standard(1, 2, 3, 32, 5_120, 10_240, stream=8)
+    standard(1, 2, 3, 10, 5_120, 10_240, stream=12)
     planar(1, 2, 3, 48, 17_408, 5_120, stream=9)
     planar(1, 2, 3, 49, 17_408, 5_120, stream=10)
     planar(1, 2, 3, 35, 5_120, 1_024, stream=11)
 
     assert calls == [
         ("shared3r1", (1, 2, 3, 35, 5_120, 10_240), {"stream": 7}),
-        ("retained", (1, 2, 3, 32, 5_120, 10_240), {"stream": 8}),
+        ("shared3r1", (1, 2, 3, 32, 5_120, 10_240), {"stream": 8}),
+        ("retained", (1, 2, 3, 10, 5_120, 10_240), {"stream": 12}),
         ("shared3r1", (1, 2, 3, 48, 17_408, 5_120), {"stream": 9}),
         ("retained", (1, 2, 3, 49, 17_408, 5_120), {"stream": 10}),
         ("shared3r1", (1, 2, 3, 35, 5_120, 1_024), {"stream": 11}),
