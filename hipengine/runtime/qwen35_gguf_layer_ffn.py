@@ -83,7 +83,6 @@ from hipengine.kernels.hip_gfx1100.fused.paro_combine import (
     weighted_sum_f32_shared_gate_combine_residual_out_f32_accum_f32w,
     weighted_sum_shared_gate_combine_residual_batch_out_bf16_f32w,
     weighted_sum_shared_gate_combine_residual_out_bf16_f32w,
-    weighted_sum_shared_gate_combine_residual_rmsnorm_gguf_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.moe.router import qwen35_router_select
 from hipengine.loading.gguf_selected_contract import selected_ffn_modes
@@ -181,9 +180,6 @@ class FfnKernels:
     )
     weighted_sum_shared_gate_combine_residual_out_bf16_f32w: Fn = (
         weighted_sum_shared_gate_combine_residual_out_bf16_f32w
-    )
-    weighted_sum_shared_gate_combine_residual_rmsnorm_gguf_bf16_out: Fn = (
-        weighted_sum_shared_gate_combine_residual_rmsnorm_gguf_bf16_out
     )
     weighted_sum_f32_shared_f32_gate_combine_residual_batch_out_f32_accum_f32w: Fn = (
         weighted_sum_f32_shared_f32_gate_combine_residual_batch_out_f32_accum_f32w
@@ -1108,33 +1104,25 @@ def run_post_attention_moe_c1(
                     runtime=runtime,
                 )
         else:
-            if next_norm_weight_ptr is None:
-                kernels.weighted_sum_shared_gate_combine_residual_out_bf16_f32w(
-                    scratch.moe_down_out.ptr,
-                    scratch.moe_routing_weights.ptr,
-                    scratch.moe_shared_out.ptr,
-                    scratch.moe_router_logits.ptr + cfg.expert_count * 4,
-                    scratch.residual.ptr,
+            kernels.weighted_sum_shared_gate_combine_residual_out_bf16_f32w(
+                scratch.moe_down_out.ptr,
+                scratch.moe_routing_weights.ptr,
+                scratch.moe_shared_out.ptr,
+                scratch.moe_router_logits.ptr + cfg.expert_count * 4,
+                scratch.residual.ptr,
+                out_ptr,
+                top_k,
+                geometry.hidden_size,
+                stream=stream,
+                runtime=runtime,
+            )
+            if next_norm_weight_ptr is not None:
+                kernels.gguf_rmsnorm_bf16_f32_weight(
                     out_ptr,
-                    top_k,
-                    geometry.hidden_size,
-                    stream=stream,
-                    runtime=runtime,
-                )
-            else:
-                kernels.weighted_sum_shared_gate_combine_residual_rmsnorm_gguf_bf16_out(
-                    scratch.moe_down_out.ptr,
-                    scratch.moe_routing_weights.ptr,
-                    scratch.moe_shared_out.ptr,
-                    scratch.moe_router_logits.ptr + cfg.expert_count * 4,
-                    scratch.residual.ptr,
                     next_norm_weight_ptr,
                     next_norm_out_ptr,
-                    out_ptr,
-                    1,
-                    top_k,
-                    geometry.hidden_size,
-                    1,
+                    rows=1,
+                    hidden_size=geometry.hidden_size,
                     eps=cfg.rms_norm_eps,
                     stream=stream,
                     runtime=runtime,
