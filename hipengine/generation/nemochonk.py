@@ -25,6 +25,7 @@ from hipengine.generation.registry import (
     GenerationRequest,
     GenerationStreamChunk,
     GenerationTelemetry,
+    TokenLogprob,
     register_text_generator,
 )
 from hipengine.generation.sampling import (
@@ -104,12 +105,47 @@ def _mtp_depth_controller(generator: Any, mtp: Any) -> _AdaptiveMTPDepth:
 def _greedy_device_path_allowed(request: GenerationRequest) -> bool:
     """Greedy GPU argmax is exact for every blocker except non-greedy ones.
 
-    ``stop_token_ids`` only controls when decoding stops; the next-token
-    selection is still a pure argmax, so the device path handles it.
+    Stop token ids and multi-token stop sequences only control when decoding
+    stops; next-token selection is still a pure argmax, so the device path
+    handles them.
     """
 
     blockers = set(sampler_fast_path_blockers(request))
-    return not (blockers - {"stop_token_ids"})
+    return not (blockers - {"stop_token_ids", "stop_token_sequences"})
+
+
+def _matched_stop_sequence(
+    generated_ids: Sequence[int],
+    stop_sequences: Sequence[Sequence[int]],
+) -> tuple[int, ...]:
+    for sequence in stop_sequences:
+        width = len(sequence)
+        if width and len(generated_ids) >= width and tuple(
+            int(token) for token in generated_ids[-width:]
+        ) == tuple(int(token) for token in sequence):
+            return tuple(int(token) for token in sequence)
+    return ()
+
+
+def _token_logprob(
+    tokenizer: Any,
+    token_id: int,
+    logprob: float | None,
+    top_logprobs: Sequence[tuple[int, float]],
+) -> TokenLogprob:
+    return TokenLogprob(
+        token_id=int(token_id),
+        token_text=tokenizer.decode_token(int(token_id)),
+        logprob=None if logprob is None else float(logprob),
+        top_logprobs=tuple(
+            (
+                int(top_id),
+                tokenizer.decode_token(int(top_id)),
+                float(top_logprob),
+            )
+            for top_id, top_logprob in top_logprobs
+        ),
+    )
 
 
 class _RenderedChatPrompt(str):
@@ -194,7 +230,7 @@ class NemochonkGenerator:
     supports_speculative_mtp = False
     supports_stream_many = False
     supports_resident_session_kv = True
-    supports_stream_logprobs = False
+    supports_stream_logprobs = True
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
     chat_template_family = "mistral_v15"
@@ -750,6 +786,7 @@ class NemochonkGenerator:
         generated: list[int] = []
         finish_reason = "length"
         eos_token_id: int | None = None
+        stop_sequence: tuple[int, ...] = ()
         stop_ids = set(request.stop_token_ids)
         configured_eos = (
             self.tokenizer.eos_id
@@ -759,7 +796,7 @@ class NemochonkGenerator:
         sampler_mode = "greedy"
 
         def emit(token_id: int) -> bool:
-            nonlocal finish_reason, eos_token_id
+            nonlocal finish_reason, eos_token_id, stop_sequence
             generated.append(token_id)
             if token_id in stop_ids:
                 finish_reason = "stop"
@@ -768,6 +805,11 @@ class NemochonkGenerator:
             if not request.ignore_eos and token_id == configured_eos:
                 finish_reason = "stop"
                 eos_token_id = token_id
+                return True
+            matched = _matched_stop_sequence(generated, request.stop_token_sequences)
+            if matched:
+                finish_reason = "stop"
+                stop_sequence = matched
                 return True
             if len(generated) >= request.max_tokens:
                 finish_reason = "length"
@@ -944,6 +986,7 @@ class NemochonkGenerator:
             finish_details=FinishDetails(
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
+                stop_sequence=stop_sequence,
                 length_limit=request.max_tokens if finish_reason == "length" else None,
                 sampler_mode=sampler_mode,
                 phase="decode",
@@ -989,6 +1032,7 @@ class NemochonkGenerator:
         generated: list[int] = []
         finish_reason = "length"
         eos_token_id: int | None = None
+        stop_sequence: tuple[int, ...] = ()
         stop_ids = set(request.stop_token_ids)
         configured_eos = (
             self.tokenizer.eos_id
@@ -1011,7 +1055,7 @@ class NemochonkGenerator:
             return int(selection.token_id)
 
         def emit(token_id: int) -> bool:
-            nonlocal finish_reason, eos_token_id
+            nonlocal finish_reason, eos_token_id, stop_sequence
             generated.append(token_id)
             if token_id in stop_ids:
                 finish_reason = "stop"
@@ -1020,6 +1064,11 @@ class NemochonkGenerator:
             if not request.ignore_eos and token_id == configured_eos:
                 finish_reason = "stop"
                 eos_token_id = token_id
+                return True
+            matched = _matched_stop_sequence(generated, request.stop_token_sequences)
+            if matched:
+                finish_reason = "stop"
+                stop_sequence = matched
                 return True
             if len(generated) >= request.max_tokens:
                 finish_reason = "length"
@@ -1190,6 +1239,7 @@ class NemochonkGenerator:
             finish_details=FinishDetails(
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
+                stop_sequence=stop_sequence,
                 length_limit=request.max_tokens if finish_reason == "length" else None,
                 sampler_mode=sampler_mode,
                 phase="decode",
@@ -1263,6 +1313,7 @@ class NemochonkGenerator:
         generated: list[int] = []
         finish_reason = "length"
         eos_token_id: int | None = None
+        stop_sequence: tuple[int, ...] = ()
         stop_ids = set(request.stop_token_ids)
         configured_eos = (
             self.tokenizer.eos_id
@@ -1281,6 +1332,11 @@ class NemochonkGenerator:
             if not request.ignore_eos and token_id == configured_eos:
                 finish_reason = "stop"
                 eos_token_id = token_id
+                break
+            matched = _matched_stop_sequence(generated, request.stop_token_sequences)
+            if matched:
+                finish_reason = "stop"
+                stop_sequence = matched
                 break
             if step + 1 >= request.max_tokens:
                 break
@@ -1301,6 +1357,7 @@ class NemochonkGenerator:
             finish_details=FinishDetails(
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
+                stop_sequence=stop_sequence,
                 length_limit=request.max_tokens if finish_reason == "length" else None,
                 sampler_mode="greedy",
                 phase="decode",
@@ -1339,6 +1396,7 @@ class NemochonkGenerator:
         generated: list[int] = []
         finish_reason = "length"
         eos_token_id: int | None = None
+        stop_sequence: tuple[int, ...] = ()
         stop_ids = set(request.stop_token_ids)
         configured_eos = (
             self.tokenizer.eos_id
@@ -1346,6 +1404,8 @@ class NemochonkGenerator:
             else int(request.eos_token_id)
         )
         sampler_mode = "greedy"
+        wants_logprobs = bool(request.logprobs or int(request.top_logprobs) > 0)
+        token_logprobs: list[TokenLogprob] = []
         for step in range(request.max_tokens):
             raise_if_generation_deadline_expired(request)
             selection = select_token(
@@ -1356,6 +1416,15 @@ class NemochonkGenerator:
             )
             sampler_mode = "greedy" if request.temperature <= 0.0 else str(selection.mode.value)
             token_id = int(selection.token_id)
+            if wants_logprobs:
+                token_logprobs.append(
+                    _token_logprob(
+                        self.tokenizer,
+                        token_id,
+                        selection.logprob,
+                        selection.top_logprobs,
+                    )
+                )
             generated.append(token_id)
             if token_id in stop_ids:
                 finish_reason = "stop"
@@ -1365,6 +1434,11 @@ class NemochonkGenerator:
                 finish_reason = "stop"
                 eos_token_id = token_id
                 break
+            matched = _matched_stop_sequence(generated, request.stop_token_sequences)
+            if matched:
+                finish_reason = "stop"
+                stop_sequence = matched
+                break
             if step + 1 >= request.max_tokens:
                 break
             next_logits = runner.forward([token_id])
@@ -1373,6 +1447,7 @@ class NemochonkGenerator:
         self.last_generation_seconds = time.perf_counter() - started
         return GenerationOutput(
             text=text,
+            token_logprobs=tuple(token_logprobs) if wants_logprobs else (),
             generated_token_ids=tuple(generated),
             prompt_tokens=len(prompt_ids),
             telemetry=self._prefix_cache_telemetry(
@@ -1383,6 +1458,7 @@ class NemochonkGenerator:
             finish_details=FinishDetails(
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
+                stop_sequence=stop_sequence,
                 length_limit=request.max_tokens if finish_reason == "length" else None,
                 sampler_mode=sampler_mode,
                 phase="decode",
@@ -1488,16 +1564,18 @@ class NemochonkGenerator:
             blockers.append("tool-call constraints")
         if request.json_object_close_forcing:
             blockers.append("json_object close forcing")
-        if request.thinking_hard_token_cap is not None or request.thinking_close_token_ids:
+        if (
+            request.thinking_hard_token_cap is not None
+            or request.thinking_close_token_ids
+            or int(request.thinking_soft_close_window) > 0
+        ):
             blockers.append("thinking budgets")
         if request.forced_tokens_pending or request.post_thinking_forced_tokens_pending:
             blockers.append("forced-token queues")
-        if request.stop_token_sequences:
-            blockers.append("multi-token stop sequences")
         if request.force_sequence_completion_token_sequences:
             blockers.append("forced sequence completion")
-        if request.logprobs or request.top_logprobs:
-            blockers.append("logprobs")
+        if speculative and (request.logprobs or request.top_logprobs):
+            blockers.append("logprobs with speculative MTP")
         if request.resident_session_key is not None and len(request.prompts) > 1:
             blockers.append("resident session with multiple prompts")
         if (
@@ -1528,6 +1606,8 @@ class _NemochonkResidentRow:
     position: int = 0
     next_token: int | None = None
     generated_ids: list[int] = field(default_factory=list)
+    generated_logprobs: list[TokenLogprob] = field(default_factory=list)
+    next_token_logprob: TokenLogprob | None = None
     decoded_text: str = ""
     finish_details: FinishDetails | None = None
     sampler_mode: str = "greedy"
@@ -1733,6 +1813,7 @@ class NemochonkResidentModelRunner:
     ) -> None:
         del static_eligibility
         row = self._row(request_id)
+        self.generator._validate_request(row.request, speculative=True)
         mtp = self.generator.spec.mtp
         if mtp is None:
             raise NemochonkCapabilityMiss(
@@ -1898,6 +1979,16 @@ class NemochonkResidentModelRunner:
                 sampler_mode=row.sampler_mode,
                 phase="decode",
             )
+        matched = _matched_stop_sequence(
+            row.generated_ids, request.stop_token_sequences
+        )
+        if matched:
+            return FinishDetails(
+                reason="stop",
+                stop_sequence=matched,
+                sampler_mode=row.sampler_mode,
+                phase="decode",
+            )
         if len(row.generated_ids) >= int(request.max_tokens):
             return FinishDetails(
                 reason="length",
@@ -1920,6 +2011,7 @@ class NemochonkResidentModelRunner:
         index = int(row_index)
         if index < 0 or index >= int(row_count):
             raise ValueError("logits row index is outside the selected rows")
+        row.next_token_logprob = None
         if _greedy_device_path_allowed(request):
             row_ptr = logits_ptr + index * self.generator.spec.vocab_size * 4
             token_id = int(device.argmax_logits(row_ptr, 1)[0])
@@ -1939,6 +2031,13 @@ class NemochonkResidentModelRunner:
                 if request.temperature <= 0.0
                 else str(selection.mode.value)
             )
+            if request.logprobs or int(request.top_logprobs) > 0:
+                row.next_token_logprob = _token_logprob(
+                    self.generator.tokenizer,
+                    token_id,
+                    selection.logprob,
+                    selection.top_logprobs,
+                )
         row.next_token = token_id
         return token_id
 
@@ -2040,6 +2139,10 @@ class NemochonkResidentModelRunner:
         if token in stop_ids:
             return True
         if not request.ignore_eos and token == configured_eos:
+            return True
+        if _matched_stop_sequence(
+            (*row.generated_ids, *row.pending), request.stop_token_sequences
+        ):
             return True
         total = len(row.generated_ids) + len(row.pending)
         return total >= int(request.max_tokens)
@@ -2630,6 +2733,17 @@ class NemochonkResidentModelRunner:
                     raise RuntimeError("NemoChonk resident row has no next token")
                 token_id = int(row.next_token)
             row.generated_ids.append(token_id)
+            token_logprob: TokenLogprob | None = None
+            if not row.speculative and (
+                row.request.logprobs or int(row.request.top_logprobs) > 0
+            ):
+                token_logprob = row.next_token_logprob
+                if token_logprob is None or token_logprob.token_id != token_id:
+                    raise RuntimeError(
+                        "NemoChonk resident logprob is missing for the emitted token"
+                    )
+                row.generated_logprobs.append(token_logprob)
+                row.next_token_logprob = None
             finish = self._finish_details_for(row, token_id)
             full_text = self.generator.tokenizer.decode(
                 row.generated_ids, skip_special=False
@@ -2651,6 +2765,9 @@ class NemochonkResidentModelRunner:
                     finished=finish is not None,
                     stream_chunk=GenerationStreamChunk(
                         text=piece,
+                        token_logprobs=(
+                            (token_logprob,) if token_logprob is not None else ()
+                        ),
                         finish_details=finish,
                         generated_token_ids=(
                             tuple(row.generated_ids)
@@ -2684,6 +2801,7 @@ class NemochonkResidentModelRunner:
             if any(greedy_allowed):
                 argmax_tokens = device.argmax_logits(logits_ptr, len(advancing))
             for index, (row, _token_id) in enumerate(advancing):
+                row.next_token_logprob = None
                 if greedy_allowed[index]:
                     assert argmax_tokens is not None
                     next_token = int(argmax_tokens[index])
@@ -2705,6 +2823,13 @@ class NemochonkResidentModelRunner:
                         if row.request.temperature <= 0.0
                         else str(selection.mode.value)
                     )
+                    if row.request.logprobs or int(row.request.top_logprobs) > 0:
+                        row.next_token_logprob = _token_logprob(
+                            self.generator.tokenizer,
+                            next_token,
+                            selection.logprob,
+                            selection.top_logprobs,
+                        )
                 row.next_token = next_token
                 deadline_request = row.lifetime or row.request
                 raise_if_generation_deadline_expired(deadline_request)
@@ -2746,6 +2871,11 @@ class NemochonkResidentModelRunner:
             )
         self._outputs[request_id] = GenerationOutput(
             text=self.generator.tokenizer.decode(generated, skip_special=False),
+            token_logprobs=(
+                ()
+                if row.speculative
+                else tuple(row.generated_logprobs)
+            ),
             generated_token_ids=generated,
             prompt_tokens=len(row.prompt_ids),
             telemetry=telemetry,

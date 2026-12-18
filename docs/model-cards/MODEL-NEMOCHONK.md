@@ -295,6 +295,16 @@ libraries, 2026-12-18) against the pinned snapshot above:
   and the radix cache also reuses matching prefixes without a session key. A
   repeated 548-token explicit MTP request reused 512 tokens (2.801 s to
   0.650 s, identical output; `cached_tokens` 512).
+- Stop-string, logprobs and refusal qualification on `gfx1151` with
+  `hipengine serve --max-context-tokens 1024 --max-active-requests 4
+  --prefix-cache radix`: a non-streaming completion stopped at
+  `" Paris is a city"` with `text=" Paris."` and `finish_reason="stop"`, and
+  streaming suppressed the stop suffix; completion `logprobs=3` and chat
+  `logprobs=true` with `top_logprobs=3` returned token and alternative
+  logprobs in both non-streaming and streaming responses; `n=2` streaming
+  emitted interleaved choices; tools, `response_format=json_object`, hard
+  thinking caps and explicit-MTP logprobs returned named HTTP 400
+  `unsupported_parameter` refusals.
 
 ### Measured throughput
 
@@ -391,10 +401,20 @@ elementwise/normalization glue.
   512-token prefix entries are shared across slots and sessions for AR and MTP
   requests. MTP prefix reuse restores target state, saved target hidden rows
   and MTP KV pages/position, so the drafter resumes from the shared prefix.
-  Compact DMS, stream-many, logprobs, grammar/tool constraints,
-  multi-token stops,
-  forced-token queues and thinking budgets are refused with a named
-  `NotImplementedError` by request validation.
+  Multi-token stop sequences and AR logprobs/top_logprobs are supported in
+  resident serial and batched paths, including streaming logprob chunks;
+  speculative MTP refuses logprobs with a named `NotImplementedError`.
+  Controlled multi-row streaming is supported through the resident service
+  (`/v1/hipengine/capabilities` reports `live_many_chunks.available=true`).
+  Compact DMS is refused at `LLM` construction with named
+  `NotImplementedError`/`ValueError` ("no DMS sidecar implementation" /
+  "no compact DMS serving adapter"). Grammar-constrained decoding, tool-call
+  constraints/rendering, `json_object`/root-object schema close forcing,
+  forced-token queues, forced sequence completion and thinking budgets are
+  refused with named `NotImplementedError`s by request validation (HTTP 400
+  `unsupported_parameter`); guided regex/choice/non-object JSON requests use
+  server post-generation result validation rather than grammar enforcement,
+  and tool-schema task coverage remains open.
 - **Context qualification.** The resident context defaults to
   `min(max_position_embeddings, 8192)` and was exercised at the 2047/2048/2049
   dense-to-sparse boundary, 4096, 8180+12 to the 8192 limit, and long-retrieval
@@ -429,8 +449,11 @@ elementwise/normalization glue.
   bring-up baseline, not a published cross-engine result.
 - **HTTP serve qualification.** HTTP serving is qualified on `gfx1151` for
   non-streaming, streaming, explicit MTP (including buffered streaming and
-  eight concurrent requests), stateful and keyless radix prefix reuse, and
-  four/eight concurrent AR requests through the batched resident runner.
+  eight concurrent requests), stateful and keyless radix prefix reuse,
+  four/eight concurrent AR requests through the batched resident runner,
+  multi-token stop strings, AR logprobs/top_logprobs, and `n=2` live-many
+  streaming. Named HTTP 400 refusals cover tools, JSON-object close forcing,
+  thinking budgets and speculative-MTP logprobs.
 
 ## Usage
 

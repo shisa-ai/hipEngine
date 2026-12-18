@@ -2617,6 +2617,294 @@ def test_device_paged_pool_evicts_prefix_entries_on_pressure(tmp_path: Path):
         weights.free()
 
 
+def test_generator_named_serving_feature_refusals(tmp_path: Path):
+    from hipengine.generation.constraints import ToolCallConstraintSpec
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        base = dict(
+            prompts=((5, 6, 7, 8),),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        cases = (
+            (dict(grammar={"format": "json_object"}), "grammar-constrained decoding"),
+            (
+                dict(
+                    tool_call_constraint=ToolCallConstraintSpec(
+                        tool_names=("search",)
+                    )
+                ),
+                "tool-call constraints",
+            ),
+            (dict(json_object_close_forcing=True), "json_object close forcing"),
+            (
+                dict(
+                    thinking_hard_token_cap=2,
+                    thinking_close_token_ids=(1,),
+                ),
+                "thinking budgets",
+            ),
+            (dict(thinking_soft_close_window=1), "thinking budgets"),
+            (dict(forced_tokens_pending=(1,)), "forced-token queues"),
+            (
+                dict(
+                    thinking_hard_token_cap=2,
+                    thinking_close_token_ids=(1,),
+                    post_thinking_forced_tokens_pending=(1,),
+                ),
+                "forced-token queues",
+            ),
+            (
+                dict(force_sequence_completion_token_sequences=((1, 2),)),
+                "forced sequence completion",
+            ),
+        )
+        for overrides, expected in cases:
+            request = GenerationRequest(**base, **overrides)
+            with pytest.raises(NotImplementedError, match=expected):
+                generator._validate_request(request)
+        from hipengine.generation.nemochonk import render_nemochonk_chat_prompt
+
+        with pytest.raises(NotImplementedError, match="tool-call rendering"):
+            render_nemochonk_chat_prompt(
+                ({"role": "user", "content": "hi"},),
+                generator.tokenizer,
+                tools=({"type": "function", "function": {"name": "search"}},),
+            )
+    finally:
+        generator.close()
+
+
+def test_generator_stop_token_sequences_match_across_paths(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    adapter = SubmitPollTextGenerator(
+        generator,
+        capacity=4,
+        config=EngineLoopConfig(
+            max_active_requests=4,
+            max_prefill_chunk_tokens=64,
+            prefill_decode_policy="protect_ttft",
+            prefix_cache="off",
+        ),
+    )
+    try:
+        prompt = tuple(range(5, 17))
+        for temperature, seed in ((0.0, None), (0.8, 123)):
+            base_request = GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=8,
+                temperature=temperature,
+                top_p=1.0,
+                ignore_eos=True,
+                seed=seed,
+            )
+            baseline = generator.generate_detailed(base_request)[0]
+            sequence = tuple(baseline.generated_token_ids[2:4])
+            assert len(sequence) == 2
+            request = GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=8,
+                temperature=temperature,
+                top_p=1.0,
+                ignore_eos=True,
+                seed=seed,
+                stop_token_sequences=(sequence,),
+            )
+            ar = generator.generate_detailed(request)[0]
+            assert ar.generated_token_ids == baseline.generated_token_ids[:4]
+            assert ar.finish_details.reason == "stop"
+            assert ar.finish_details.stop_sequence == sequence
+            mtp = generator.generate_speculative_mtp_detailed(request)[0]
+            assert mtp.generated_token_ids == ar.generated_token_ids
+            assert mtp.finish_details.stop_sequence == sequence
+            resident_requests = [
+                GenerationRequest(
+                    prompts=(prompt,),
+                    max_tokens=8,
+                    temperature=temperature,
+                    top_p=1.0,
+                    ignore_eos=True,
+                    seed=seed,
+                    stop_token_sequences=(sequence,),
+                )
+                for _ in range(4)
+            ]
+            resident = [
+                adapter.generate_detailed(item)[0]
+                for item in resident_requests
+            ]
+            for got in resident:
+                assert got.generated_token_ids == ar.generated_token_ids
+                assert got.finish_details.reason == "stop"
+                assert got.finish_details.stop_sequence == sequence
+            submissions = [
+                adapter.submit_speculative_detailed(item)
+                for item in resident_requests
+            ]
+            ticks = 0
+            while not all(
+                adapter.generation_complete(submission)
+                for submission in submissions
+            ):
+                adapter.poll(max_ticks=1)
+                ticks += 1
+                if ticks > 800:
+                    raise RuntimeError("resident stop-sequence MTP stalled")
+            for submission in submissions:
+                got = adapter.take_result(submission)[0]
+                assert got.generated_token_ids == ar.generated_token_ids
+                assert got.finish_details.reason == "stop"
+                assert got.finish_details.stop_sequence == sequence
+    finally:
+        adapter.close()
+        generator.close()
+
+
+def test_generator_ar_logprobs_and_mtp_refusal(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    adapter = SubmitPollTextGenerator(
+        generator,
+        capacity=4,
+        config=EngineLoopConfig(
+            max_active_requests=4,
+            max_prefill_chunk_tokens=64,
+            prefill_decode_policy="protect_ttft",
+            prefix_cache="off",
+        ),
+    )
+    try:
+        prompt = tuple(range(5, 17))
+        for temperature, seed in ((0.0, None), (0.8, 123)):
+            plain = GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=6,
+                temperature=temperature,
+                top_p=1.0,
+                ignore_eos=True,
+                seed=seed,
+            )
+            plain_output = generator.generate_detailed(plain)[0]
+            request = GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=6,
+                temperature=temperature,
+                top_p=1.0,
+                ignore_eos=True,
+                seed=seed,
+                logprobs=True,
+                top_logprobs=3,
+            )
+            output = generator.generate_detailed(request)[0]
+            assert output.generated_token_ids == plain_output.generated_token_ids
+            assert len(output.token_logprobs) == len(output.generated_token_ids)
+            for token_id, record in zip(
+                output.generated_token_ids, output.token_logprobs, strict=True
+            ):
+                assert record.token_id == token_id
+                assert record.logprob is not None
+                assert record.logprob <= 0.0
+                assert len(record.top_logprobs) == 3
+            resident = adapter.generate_detailed(request)[0]
+            assert resident.generated_token_ids == output.generated_token_ids
+            assert len(resident.token_logprobs) == len(output.token_logprobs)
+            for want, got in zip(
+                output.token_logprobs, resident.token_logprobs, strict=True
+            ):
+                assert got.token_id == want.token_id
+                assert got.logprob == pytest.approx(want.logprob)
+                assert [
+                    (item[0], item[2]) for item in got.top_logprobs
+                ] == pytest.approx(
+                    [(item[0], item[2]) for item in want.top_logprobs]
+                )
+            stream_chunks = list(adapter.stream_detailed(request))
+            stream_records = [
+                record
+                for chunk in stream_chunks
+                for record in chunk.token_logprobs
+            ]
+            assert [record.token_id for record in stream_records] == list(
+                output.generated_token_ids
+            )
+        speculative_request = GenerationRequest(
+            prompts=(prompt,),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+            logprobs=True,
+            top_logprobs=2,
+        )
+        with pytest.raises(NotImplementedError, match="logprobs with speculative MTP"):
+            generator.generate_speculative_mtp_detailed(speculative_request)
+        with pytest.raises(NotImplementedError, match="logprobs with speculative MTP"):
+            adapter.submit_speculative_detailed(speculative_request)
+    finally:
+        adapter.close()
+        generator.close()
+
+
 def test_device_prefix_match_ttl_prunes_stale_entry(tmp_path: Path):
     from hipengine.runtime.nemochonk_device import (
         NemochonkBatchSegment,
