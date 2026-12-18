@@ -810,6 +810,258 @@ __global__ void nemochonk_gdp_recurrence_prefill_bf16_kernel(
   }
 }
 
+
+__device__ inline float4 gdp_rs_scale4(float4 v, float s) {
+  return make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
+}
+
+__device__ inline float gdp_rs_dot4(float4 a, float4 b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+__device__ inline float4 gdp_rs_load_bf16x4(const uint16_t* p) {
+  const uint2 bits = *reinterpret_cast<const uint2*>(p);
+  return make_float4(
+      bf16_to_f32(static_cast<uint16_t>(bits.x & 0xFFFFu)),
+      bf16_to_f32(static_cast<uint16_t>(bits.x >> 16)),
+      bf16_to_f32(static_cast<uint16_t>(bits.y & 0xFFFFu)),
+      bf16_to_f32(static_cast<uint16_t>(bits.y >> 16)));
+}
+
+__device__ inline float gdp_rs_group4_sum(float value) {
+  value += __shfl_xor_sync(0xffffffffffffffffULL, value, 1);
+  value += __shfl_xor_sync(0xffffffffffffffffULL, value, 2);
+  return value;
+}
+
+template <int HOUSEHOLDER>
+struct GdpRowsplitWindow {
+  float4 q;
+  float4 k[HOUSEHOLDER];
+  float v[HOUSEHOLDER];
+  float decay_logit;
+  float beta_logits[HOUSEHOLDER];
+};
+
+// Row-split GDP prefill recurrence adapted from the Ornith/Qwen4 gfx1151
+// layout: four lanes own one value column (32 keys each as eight float4
+// vectors), four waves cover 32 columns per block, and a double-buffered
+// four-token LDS window hides the global q/k/v/decay/beta loads. The state
+// stays in the checkpoint's row-major [head][v][qk] layout; output and
+// snapshot writes keep the same layout as the column-warp prefill kernel.
+template <int HOUSEHOLDER>
+__launch_bounds__(128, 2)
+__global__ void nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel(
+    const uint16_t* __restrict__ convolved,
+    const uint16_t* __restrict__ decay_logits,
+    const uint16_t* __restrict__ beta_logits,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ state,
+    uint16_t* __restrict__ out,
+    int tokens,
+    int v_heads,
+    int qk_dim,
+    int v_dim,
+    int decay_stride,
+    int beta_stride,
+    float* __restrict__ state_snapshots,
+    int snapshot_tokens) {
+  constexpr int kQK = 128;
+  constexpr int kLanesPerRow = 4;
+  constexpr int kKeysPerLane = kQK / kLanesPerRow;
+  constexpr int kVec = kKeysPerLane / 4;  // eight float4 per lane
+  constexpr int kWaves = 4;
+  constexpr int kRowsPerWave = 32 / kLanesPerRow;
+  constexpr int kRowsPerBlock = kRowsPerWave * kWaves;  // 32 columns
+  constexpr int kW = 4;
+  constexpr int kAhead = 3;
+  const int head = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int segment = lane & (kLanesPerRow - 1);
+  const int row_local = warp * kRowsPerWave + (lane >> 2);
+  const int row = blockIdx.y * kRowsPerBlock + row_local;
+  const int qk_slot = (lane % kVec) * kLanesPerRow + (lane / kVec);
+  const bool row_valid = row < v_dim;
+  const int conv_dim =
+      v_heads * qk_dim + v_heads * HOUSEHOLDER * (qk_dim + v_dim);
+  const int q_base = head * qk_dim;
+  const int k_base = v_heads * qk_dim + head * HOUSEHOLDER * qk_dim;
+  const int v_base = v_heads * qk_dim +
+      v_heads * HOUSEHOLDER * qk_dim + head * HOUSEHOLDER * v_dim;
+  const int out_dim = v_heads * v_dim;
+  const int64_t state_head_base =
+      static_cast<int64_t>(head) * v_dim * qk_dim;
+  const int64_t total_state =
+      static_cast<int64_t>(v_heads) * v_dim * qk_dim;
+  const float a = -expf(a_log[head]);
+  const float dtb = dt_bias[head];
+  const float qk_scale = rsqrtf(static_cast<float>(qk_dim));
+
+  __shared__ float4 s_qk[2][kW][1 + HOUSEHOLDER][32];
+  __shared__ float s_v[2][kW][HOUSEHOLDER][32];
+  __shared__ float s_decay[2][kW];
+  __shared__ float s_beta[2][kW][HOUSEHOLDER];
+
+  float4 s[kVec];
+  if (row_valid) {
+    const float* state_col =
+        state + state_head_base + static_cast<int64_t>(row) * qk_dim +
+        segment * kKeysPerLane;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      s[i] = *reinterpret_cast<const float4*>(state_col + i * 4);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) s[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+  }
+
+  GdpRowsplitWindow<HOUSEHOLDER> r0;
+  GdpRowsplitWindow<HOUSEHOLDER> r1;
+  GdpRowsplitWindow<HOUSEHOLDER> r2;
+  const int last_token = tokens - 1;
+  const int v_col = blockIdx.y * kRowsPerBlock + lane;
+
+  const auto load_window = [&](int w, GdpRowsplitWindow<HOUSEHOLDER>& r) {
+    const int t = min(w * kW + warp, last_token);
+    const int64_t conv_row = static_cast<int64_t>(t) * conv_dim;
+    r.q = gdp_rs_load_bf16x4(convolved + conv_row + q_base + lane * 4);
+#pragma unroll
+    for (int h = 0; h < HOUSEHOLDER; ++h) {
+      r.k[h] = gdp_rs_load_bf16x4(
+          convolved + conv_row + k_base + h * qk_dim + lane * 4);
+      r.v[h] = v_col < v_dim
+          ? bf16_to_f32(convolved[conv_row + v_base + h * v_dim + v_col])
+          : 0.0f;
+    }
+    if (lane == 0) {
+      r.decay_logit =
+          bf16_to_f32(decay_logits[static_cast<int64_t>(t) * decay_stride + head]);
+#pragma unroll
+      for (int h = 0; h < HOUSEHOLDER; ++h) {
+        r.beta_logits[h] = bf16_to_f32(
+            beta_logits[static_cast<int64_t>(t) * beta_stride +
+                        head * HOUSEHOLDER + h]);
+      }
+    } else {
+      r.decay_logit = 0.0f;
+#pragma unroll
+      for (int h = 0; h < HOUSEHOLDER; ++h) r.beta_logits[h] = 0.0f;
+    }
+  };
+
+  const auto commit_window = [&](const GdpRowsplitWindow<HOUSEHOLDER>& r,
+                                 int lds) {
+    float qsum = gdp_rs_dot4(r.q, r.q);
+    qsum = warp_sum(qsum);
+    s_qk[lds][warp][0][qk_slot] =
+        gdp_rs_scale4(r.q, rsqrtf(qsum + 1e-6f) * qk_scale);
+#pragma unroll
+    for (int h = 0; h < HOUSEHOLDER; ++h) {
+      float ksum = gdp_rs_dot4(r.k[h], r.k[h]);
+      ksum = warp_sum(ksum);
+      s_qk[lds][warp][1 + h][qk_slot] =
+          gdp_rs_scale4(r.k[h], rsqrtf(ksum + 1e-6f));
+      s_v[lds][warp][h][lane] = r.v[h];
+    }
+    if (lane == 0) {
+      s_decay[lds][warp] = expf(a * softplusf_n(r.decay_logit + dtb));
+#pragma unroll
+      for (int h = 0; h < HOUSEHOLDER; ++h) {
+        s_beta[lds][warp][h] = sigmoidf_n(r.beta_logits[h]);
+      }
+    }
+  };
+
+  const int n_windows = (tokens + kW - 1) / kW;
+  load_window(0, r0);
+  if (n_windows > 1) load_window(1, r1);
+  if (n_windows > 2) load_window(2, r2);
+  commit_window(r0, 0);
+  __syncthreads();
+
+  const auto run_window = [&](int w, GdpRowsplitWindow<HOUSEHOLDER>& cur,
+                              const GdpRowsplitWindow<HOUSEHOLDER>& next) {
+    if (w >= n_windows) return;
+    const int lds = w & 1;
+    if (w + kAhead < n_windows) load_window(w + kAhead, cur);
+    const int t_end = min(kW, tokens - w * kW);
+    for (int tl = 0; tl < t_end; ++tl) {
+      const float decay = s_decay[lds][tl];
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        s[i].x *= decay;
+        s[i].y *= decay;
+        s[i].z *= decay;
+        s[i].w *= decay;
+      }
+#pragma unroll
+      for (int h = 0; h < HOUSEHOLDER; ++h) {
+        float4 kc[kVec];
+        float mem = 0.0f;
+        const float4* k4 = s_qk[lds][tl][1 + h];
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          kc[i] = k4[i * kLanesPerRow + segment];
+          mem += gdp_rs_dot4(s[i], kc[i]);
+        }
+        mem = gdp_rs_group4_sum(mem);
+        const float value = s_v[lds][tl][h][row_local];
+        const float delta = (value - mem) * s_beta[lds][tl][h];
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          s[i].x += delta * kc[i].x;
+          s[i].y += delta * kc[i].y;
+          s[i].z += delta * kc[i].z;
+          s[i].w += delta * kc[i].w;
+        }
+      }
+      const float4* q4 = s_qk[lds][tl][0];
+      float core = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        core += gdp_rs_dot4(s[i], q4[i * kLanesPerRow + segment]);
+      }
+      core = gdp_rs_group4_sum(core);
+      const int t = w * kW + tl;
+      if (segment == 0 && row_valid) {
+        out[static_cast<int64_t>(t) * out_dim + head * v_dim + row] =
+            f32_to_bf16(core);
+      }
+      if (state_snapshots != nullptr && t < snapshot_tokens && row_valid) {
+        float* snap_col = state_snapshots +
+            static_cast<int64_t>(t) * total_state + state_head_base +
+            static_cast<int64_t>(row) * qk_dim + segment * kKeysPerLane;
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          *reinterpret_cast<float4*>(snap_col + i * 4) = s[i];
+        }
+      }
+    }
+    if (w + 1 < n_windows) commit_window(next, lds ^ 1);
+    __syncthreads();
+  };
+
+  for (int w = 0; w < n_windows; w += kAhead) {
+    run_window(w, r0, r1);
+    run_window(w + 1, r1, r2);
+    run_window(w + 2, r2, r0);
+  }
+
+  if (row_valid) {
+    float* state_col =
+        state + state_head_base + static_cast<int64_t>(row) * qk_dim +
+        segment * kKeysPerLane;
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      *reinterpret_cast<float4*>(state_col + i * 4) = s[i];
+    }
+  }
+}
+
 __global__ void nemochonk_mqa_kv_append_bf16_kernel(const uint16_t* k, const uint16_t* v, uint16_t* k_cache,
                                                     uint16_t* v_cache, int start_pos, int tokens, int width) {
   const int t = blockIdx.x;
@@ -3295,6 +3547,28 @@ extern "C" int hipengine_nemochonk_gdp_recurrence_prefill_bf16(
       decay_logits == nullptr || beta_logits == nullptr || a_log == nullptr ||
       dt_bias == nullptr || state == nullptr || out == nullptr) {
     return static_cast<int>(hipErrorInvalidValue);
+  }
+  if (qk_dim == 128 && householder >= 1 && householder <= 6) {
+    const int gy = (v_dim + 31) / 32;
+#define NEMO_LAUNCH_GDP_ROWSPLIT(H)                                                \
+  do {                                                                             \
+    hipLaunchKernelGGL(                                                            \
+        (nemochonk_gdp_recurrence_prefill_rowsplit_bf16_kernel<H>),                \
+        dim3(static_cast<unsigned>(v_heads), static_cast<unsigned>(gy)),           \
+        dim3(128), 0, stream, convolved, decay_logits, beta_logits, a_log,         \
+        dt_bias, state, out, tokens, v_heads, qk_dim, v_dim, decay_stride,         \
+        beta_stride, state_snapshots, snapshot_tokens);                            \
+    return static_cast<int>(hipGetLastError());                                    \
+  } while (0)
+    switch (householder) {
+      case 1: NEMO_LAUNCH_GDP_ROWSPLIT(1);
+      case 2: NEMO_LAUNCH_GDP_ROWSPLIT(2);
+      case 3: NEMO_LAUNCH_GDP_ROWSPLIT(3);
+      case 4: NEMO_LAUNCH_GDP_ROWSPLIT(4);
+      case 5: NEMO_LAUNCH_GDP_ROWSPLIT(5);
+      case 6: NEMO_LAUNCH_GDP_ROWSPLIT(6);
+    }
+#undef NEMO_LAUNCH_GDP_ROWSPLIT
   }
   const int v_groups = (v_dim + NEMO_GDP_PREFILL_WARPS - 1) / NEMO_GDP_PREFILL_WARPS;
   const int elems = (qk_dim + 31) >> 5;
