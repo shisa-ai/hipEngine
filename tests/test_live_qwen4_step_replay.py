@@ -22,6 +22,18 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
         owner = batch._step_replay
         assert owner.options['transport'] == 'pm4'
 
+        from hipengine.runtime import qwen4_exp_batch_runner as layers
+        original = layers.run_qwen4_exp_gr_read
+        deferred = []
+
+        def record_read(*args, **kwargs):
+            pending = kwargs.get('pending_write')
+            if pending and pending[3]:
+                deferred.append(args[0])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(layers, 'run_qwen4_exp_gr_read', record_read)
+
         def run(prompt):
             chunks = list(llm.stream_detailed(prompt, params))
             assert len(chunks[-1].generated_token_ids) == params.max_tokens
@@ -40,4 +52,8 @@ def test_qwen4_step_replay(hip_test_target_arch, monkeypatch):
             assert run(prompt) == reference
         assert llm.generate([prompt], params)[0] == reference[1]
         assert owner.captures == 2 and owner.replays > 0
+        # Each PLE stage needs a materialized residual. The head can consume
+        # the last layer's deferred result just like another attention read.
+        expected = sum(i + 1 not in batch._ple_layers for i in range(len(batch.config.layer_types)))
+        assert len(deferred) == owner.captures * expected > 0
     assert not owner.entries and owner.context is None

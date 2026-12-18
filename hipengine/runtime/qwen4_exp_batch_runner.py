@@ -450,6 +450,8 @@ def run_qwen4_exp_batch_gdn_layer(
     residual_ptr: int,
     weights: Qwen4ExpGDNLayerDeviceWeights,
     *,
+    pending_write: tuple[int, int, int, bool] | None = None,
+    defer_write: list[tuple[int, int, int, bool]] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),
@@ -553,7 +555,7 @@ def run_qwen4_exp_batch_gdn_layer(
             weights.attention_gr.inject,
             scratch.attention_gr,
             rows=rows, branches=branches, hidden=hidden, low_rank=low_rank,
-            stream=segment_stream, runtime=active_runtime,
+            stream=segment_stream, runtime=active_runtime, pending_write=pending_write,
         )
         run_qwen4_exp_batch_gdn_input_projections(
             plan,
@@ -578,6 +580,7 @@ def run_qwen4_exp_batch_gdn_layer(
             mixer_output.ptr,
             weights,
             scratch,
+            defer_write=defer_write,
             expert_grid_policy=expert_grid_policy,
             moe_decode_warp=moe_decode_warp,
             selected_down_decode_pack8=selected_down_decode_pack8,
@@ -707,6 +710,7 @@ def _run_layer_ffn(
     weights: object,
     scratch: object,
     *,
+    defer_write: list[tuple[int, int, int, bool]] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),
@@ -841,6 +845,10 @@ def _run_layer_ffn(
         q51_iu8_exact_enabled=q51_iu8_exact_enabled,
         q5k_iu8_exact_enabled=q5k_iu8_exact_enabled,
     )
+    if defer_write is not None:
+        defer_write.append((scratch.after_attention.ptr, moe_output.output.ptr,
+                            ffn_read.inject_logits.ptr, True))
+        return
     qwen4_exp_gr_write_bf16_bf16(
         scratch.after_attention.ptr,
         moe_output.output.ptr,
@@ -858,6 +866,8 @@ def run_qwen4_exp_batch_qsa_layer(
     residual_ptr: int,
     weights: Qwen4ExpQSALayerDeviceWeights,
     *,
+    pending_write: tuple[int, int, int, bool] | None = None,
+    defer_write: list[tuple[int, int, int, bool]] | None = None,
     expert_grid_policy: ExpertGridPolicy | None = None,
     moe_decode_warp: frozenset[str] = frozenset(),
     selected_down_decode_pack8: frozenset[str] = frozenset(),
@@ -971,7 +981,7 @@ def run_qwen4_exp_batch_qsa_layer(
             weights.attention_gr.inject,
             scratch.attention_gr,
             rows=rows, branches=branches, hidden=hidden, low_rank=low_rank,
-            stream=segment_stream, runtime=active_runtime,
+            stream=segment_stream, runtime=active_runtime, pending_write=pending_write,
         )
         run_qwen4_exp_batch_qsa_input_projections(
             plan,
@@ -996,6 +1006,7 @@ def run_qwen4_exp_batch_qsa_layer(
             mixer_output.ptr,
             weights,
             scratch,
+            defer_write=defer_write,
             expert_grid_policy=expert_grid_policy,
             moe_decode_warp=moe_decode_warp,
             selected_down_decode_pack8=selected_down_decode_pack8,
@@ -2458,10 +2469,11 @@ class Qwen4ExpGGUFBatchRunner:
                       self._q4_dp4a_policy(rows), self._production_moe_policy(rows),
                       self.router_producer_variant, self.selection.split_sparse)
             replay.run(self.index_states, int(position_host[0]), mode, policy,
-                       lambda stream: self._execute_layers(rows, stream, None))
+                       lambda stream: self._execute_layers(rows, stream, None, chain_residuals=True))
         return self._finish_step(plan, position_host, capture_logits)
 
-    def _execute_layers(self, rows: int, stream: int, segments: MoeGraphCache | None) -> None:
+    def _execute_layers(self, rows: int, stream: int, segments: MoeGraphCache | None,
+                        *, chain_residuals: bool = False) -> None:
         cfg = self.config
         attention_states = self._require_attention_states()
         selection = self.selection
@@ -2470,7 +2482,12 @@ class Qwen4ExpGGUFBatchRunner:
         ple_scratch = self.ple_scratch
         head_scratch = self.head_scratch
         residual_ptr = self.residual.ptr
+        # Only whole-stack capture guarantees the next read runs before any
+        # scratch reuse. A PLE stage needs the previous output materialized.
+        deferred = []
         for layer, kind in enumerate(cfg.layer_types):
+            pending = deferred.pop() if deferred else None
+            defer = deferred if chain_residuals and layer + 1 not in self._ple_layers else None
             if layer in self._ple_layers:
                 layer_prefix = f"layers.{layer}."
                 residual_ptr = run_qwen4_exp_batch_ple_stage(
@@ -2507,6 +2524,7 @@ class Qwen4ExpGGUFBatchRunner:
                 residual_ptr = run_qwen4_exp_batch_gdn_layer(
                     residual_ptr,
                     gdn_binding,
+                    pending_write=pending, defer_write=defer,
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     selected_down_decode_pack8=self.selected_down_decode_pack8,
@@ -2571,6 +2589,7 @@ class Qwen4ExpGGUFBatchRunner:
                 residual_ptr = run_qwen4_exp_batch_qsa_layer(
                     residual_ptr,
                     qsa_binding,
+                    pending_write=pending, defer_write=defer,
                     expert_grid_policy=self.expert_grid_policy,
                     moe_decode_warp=self.moe_decode_warp,
                     selected_down_decode_pack8=self.selected_down_decode_pack8,
@@ -2653,6 +2672,7 @@ class Qwen4ExpGGUFBatchRunner:
                 head_up,
                 None,
                 head_scratch,
+                pending_write=deferred.pop() if deferred else None,
                 rows=rows,
                 branches=cfg.residual_branch_count,
                 hidden=cfg.hidden_size,
