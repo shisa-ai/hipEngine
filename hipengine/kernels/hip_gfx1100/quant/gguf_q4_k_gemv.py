@@ -387,7 +387,7 @@ def gguf_q4_k_pack8_prefill_bf16_residual_bf16_out(
 ) -> None:
     """Run resident-pack8 Q4_K plus an exact rounded-BF16 residual."""
 
-    launch_threads = _pack8_threads(in_features, threads)
+    launch_threads = _pack8_threads(in_features, threads, rows=rows)
     _validate(rows, in_features, out_features, launch_threads, require_pack8=True)
     library = library or build_gguf_q4_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
@@ -732,7 +732,7 @@ def _launch_pack8(
     library: ctypes.CDLL | None,
     runtime: HipRuntime | None,
 ) -> None:
-    launch_threads = _pack8_threads(in_features, threads)
+    launch_threads = _pack8_threads(in_features, threads, rows=rows)
     _validate(rows, in_features, out_features, launch_threads, require_pack8=True)
     library = library or build_gguf_q4_k_gemv(load=True)
     runtime = runtime or get_hip_runtime()
@@ -884,8 +884,14 @@ def gguf_q4_k_pack8_dual_silu_bf16_bf16_out(
         runtime.check(int(err))
 
 
-def _pack8_threads(in_features: int, threads: int) -> int:
+def _pack8_threads(in_features: int, threads: int, *, rows: int = 0) -> int:
     if threads == 0:
+        # Decode is one row per launch; four warps split K across the same
+        # output pack and lift occupancy from one to four waves per block.
+        # Prefill keeps the 32-thread schedule measured for its row-batched
+        # shapes.
+        if int(rows) == 1 and int(in_features) >= 1024:
+            return 128
         return 32
     return threads
 
