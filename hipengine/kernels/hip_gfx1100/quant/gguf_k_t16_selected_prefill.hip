@@ -731,9 +731,29 @@ __global__ void gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel(
         __syncthreads();
       }
     } else {  // qtype == 6
-      const float d_f = valid_col ? fp16_bytes_to_float(tile0 + Q6_T16_D_OFFSET + col_in_slab * 2) : 0.0f;
+      constexpr int Q6_GROUP_KTILES = STAGE_K_TILES;
+      constexpr int Q6_QL_TILE_BYTES = Q6_GROUP_KTILES * K_TILE * (T16_COLS / 2);
+      constexpr int Q6_QH_TILE_BYTES = Q6_GROUP_KTILES * K_TILE * (T16_COLS / 4);
+      constexpr int Q6_QL_KTILE_BYTES = K_TILE * (T16_COLS / 2);
+      constexpr int Q6_QH_KTILE_BYTES = K_TILE * (T16_COLS / 4);
+      __shared__ uint8_t q6_ql_stage[NUM_WAVES * 2 * Q6_QL_TILE_BYTES];
+      __shared__ uint8_t q6_qh_stage[NUM_WAVES * 2 * Q6_QH_TILE_BYTES];
+      uint8_t* const wave_ql = q6_ql_stage + wave * (2 * Q6_QL_TILE_BYTES);
+      uint8_t* const wave_qh = q6_qh_stage + wave * (2 * Q6_QH_TILE_BYTES);
+      const bool col0_valid = valid_col && expert0_valid;
+      const bool col1_valid = valid_col && expert1_valid;
+      const float d_f = col0_valid
+          ? fp16_bytes_to_float(tile0 + Q6_T16_D_OFFSET + col_in_slab * 2)
+          : 0.0f;
+      const float d1_f = (!same_expert && col1_valid)
+          ? fp16_bytes_to_float(tile1 + Q6_T16_D_OFFSET + col_in_slab * 2)
+          : 0.0f;
       const int8_t* __restrict__ scales =
           reinterpret_cast<const int8_t*>(tile0 + Q6_T16_SCALE_OFFSET);
+      const int8_t* __restrict__ scales1 =
+          reinterpret_cast<const int8_t*>(tile1 + Q6_T16_SCALE_OFFSET);
+      const int q_shift = (col_in_slab & 1) * 4;
+      const int qh_shift = (col_in_slab & 3) * 2;
 #if defined(__gfx1100__)
 #pragma unroll 1
 #else
@@ -760,25 +780,78 @@ __global__ void gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel(
                   g_k_base + (group * STAGE_K_TILES + kt_s) * K_TILE,
                   ok);
         }
+        // Stage this 64-K group's Q6 low/high bytes in K-major LDS order.
+        // Lanes 0-15 cover expert 0's tile and lanes 16-31 expert 1's tile.
+        if (!same_expert || wave_lane < 16) {
+          const int half = wave_lane >> 4;
+          const int lane_chunk = wave_lane & 15;
+          const uint8_t* __restrict__ src_tile = half ? tile1 : tile0;
+          const uint8_t* __restrict__ ql_src = src_tile + Q6_T16_QL_OFFSET +
+              group * (Q6_GROUP_KTILES * K_TILE * (T16_COLS / 2)) +
+              lane_chunk * 32;
+          const uint4 ql0 = *reinterpret_cast<const uint4*>(ql_src);
+          const uint4 ql1 = *reinterpret_cast<const uint4*>(ql_src + 16);
+          const uint8_t* qb0 = reinterpret_cast<const uint8_t*>(&ql0);
+          const uint8_t* qb1 = reinterpret_cast<const uint8_t*>(&ql1);
+          const int k0 = lane_chunk * 4;
+          const int kt_s = k0 >> 4;
+          const int kin = k0 & 15;
+          uint8_t* __restrict__ dst_ql = wave_ql +
+              half * Q6_QL_TILE_BYTES + kt_s * Q6_QL_KTILE_BYTES + kin;
+#pragma unroll
+          for (int b = 0; b < T16_COLS / 2; ++b) {
+            const uint32_t word = static_cast<uint32_t>(qb0[b]) |
+                                  (static_cast<uint32_t>(qb0[8 + b]) << 8) |
+                                  (static_cast<uint32_t>(qb1[b]) << 16) |
+                                  (static_cast<uint32_t>(qb1[8 + b]) << 24);
+            *reinterpret_cast<uint32_t*>(dst_ql + b * K_TILE) = word;
+          }
+          const uint8_t* __restrict__ qh_src = src_tile + Q6_T16_QH_OFFSET +
+              group * (Q6_GROUP_KTILES * K_TILE * (T16_COLS / 4)) +
+              lane_chunk * 16;
+          const uint4 qh0 = *reinterpret_cast<const uint4*>(qh_src);
+          const uint8_t* qhb = reinterpret_cast<const uint8_t*>(&qh0);
+          uint8_t* __restrict__ dst_qh = wave_qh +
+              half * Q6_QH_TILE_BYTES + kt_s * Q6_QH_KTILE_BYTES + kin;
+#pragma unroll
+          for (int b = 0; b < T16_COLS / 4; ++b) {
+            const uint32_t word = static_cast<uint32_t>(qhb[b]) |
+                                  (static_cast<uint32_t>(qhb[4 + b]) << 8) |
+                                  (static_cast<uint32_t>(qhb[8 + b]) << 16) |
+                                  (static_cast<uint32_t>(qhb[12 + b]) << 24);
+            *reinterpret_cast<uint32_t*>(dst_qh + b * K_TILE) = word;
+          }
+        }
         __syncthreads();
 #pragma unroll
         for (int kt_s = 0; kt_s < STAGE_K_TILES; ++kt_s) {
           const int kt = group * STAGE_K_TILES + kt_s;
-          const int k_off = kt * K_TILE;
+          const int g16 = kt;
           half16_t a_reg[TN];
 #pragma unroll
           for (int tn = 0; tn < TN; ++tn) {
             a_reg[tn] =
                 activation_tile[kt_s * STAGE_ROWS + tn * 16 + lane16];
           }
-          const int g16 = k_off >> 4;
-          const float scale_f =
-              valid_col ? d_f * static_cast<float>(scales[g16 * T16_COLS + col_in_slab]) : 0.0f;
+          const float scale_f = col0_valid
+              ? d_f * static_cast<float>(scales[g16 * T16_COLS + col_in_slab])
+              : 0.0f;
+          const uint8_t* __restrict__ ql_tile = wave_ql +
+              kt_s * Q6_QL_KTILE_BYTES + (col_in_slab >> 1) * K_TILE;
+          const uint8_t* __restrict__ qh_tile = wave_qh +
+              kt_s * Q6_QH_KTILE_BYTES + (col_in_slab >> 2) * K_TILE;
+          const uint4 qlv = *reinterpret_cast<const uint4*>(ql_tile);
+          const uint4 qhv = *reinterpret_cast<const uint4*>(qh_tile);
+          const uint32_t qlw[4] = {qlv.x, qlv.y, qlv.z, qlv.w};
+          const uint32_t qhw[4] = {qhv.x, qhv.y, qhv.z, qhv.w};
           half16_t b_reg;
 #pragma unroll
           for (int kk = 0; kk < 16; ++kk) {
-            const int k_in_block = k_off + kk;
-            const int q = q6_t16_quant(tile0, k_in_block, col_in_slab);
+            const uint32_t low =
+                (qlw[kk >> 2] >> (((kk & 3) * 8) + q_shift)) & 0x0Fu;
+            const uint32_t high =
+                (qhw[kk >> 2] >> (((kk & 3) * 8) + qh_shift)) & 0x03u;
+            const int q = static_cast<int>(low | (high << 4)) - 32;
             b_reg[kk] = static_cast<half_t>(scale_f * static_cast<float>(q));
           }
           acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[0], b_reg, acc[0]);
@@ -786,16 +859,26 @@ __global__ void gguf_k_t16_selected_wmma_prefill_pair32_nwave_kernel(
             acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg[1], b_reg, acc[1]);
           } else {
             half16_t b_reg1;
-            if (valid_col && expert1_valid) {
-              const int8_t* __restrict__ scales1 =
-                  reinterpret_cast<const int8_t*>(tile1 + Q6_T16_SCALE_OFFSET);
-              const float d1_f = fp16_bytes_to_float(tile1 + Q6_T16_D_OFFSET + col_in_slab * 2);
+            if (col1_valid) {
               const float scale_f1 =
                   d1_f * static_cast<float>(scales1[g16 * T16_COLS + col_in_slab]);
+              const uint8_t* __restrict__ ql_tile1 = wave_ql +
+                  Q6_QL_TILE_BYTES + kt_s * Q6_QL_KTILE_BYTES +
+                  (col_in_slab >> 1) * K_TILE;
+              const uint8_t* __restrict__ qh_tile1 = wave_qh +
+                  Q6_QH_TILE_BYTES + kt_s * Q6_QH_KTILE_BYTES +
+                  (col_in_slab >> 2) * K_TILE;
+              const uint4 qlv1 = *reinterpret_cast<const uint4*>(ql_tile1);
+              const uint4 qhv1 = *reinterpret_cast<const uint4*>(qh_tile1);
+              const uint32_t qlw1[4] = {qlv1.x, qlv1.y, qlv1.z, qlv1.w};
+              const uint32_t qhw1[4] = {qhv1.x, qhv1.y, qhv1.z, qhv1.w};
 #pragma unroll
               for (int kk = 0; kk < 16; ++kk) {
-                const int k_in_block = k_off + kk;
-                const int q = q6_t16_quant(tile1, k_in_block, col_in_slab);
+                const uint32_t low =
+                    (qlw1[kk >> 2] >> (((kk & 3) * 8) + q_shift)) & 0x0Fu;
+                const uint32_t high =
+                    (qhw1[kk >> 2] >> (((kk & 3) * 8) + qh_shift)) & 0x03u;
+                const int q = static_cast<int>(low | (high << 4)) - 32;
                 b_reg1[kk] = static_cast<half_t>(scale_f1 * static_cast<float>(q));
               }
             } else {
