@@ -262,7 +262,9 @@ libraries, 2026-12-18) against the pinned snapshot above:
   `implemented_nemochonk_mtp_bf16_batched_chain` with candidate budget 3 and
   the static eligibility ceiling at eight rows. A stateful HTTP session reused
   512 tokens on its second turn (`prompt_tokens` 562, `cached_tokens` 512),
-  and the radix cache also reuses matching prefixes without a session key.
+  and the radix cache also reuses matching prefixes without a session key. A
+  repeated 548-token explicit MTP request reused 512 tokens (2.801 s to
+  0.650 s, identical output; `cached_tokens` 512).
 
 ### Measured throughput
 
@@ -350,8 +352,8 @@ elementwise/normalization glue.
   requests. MTP prefix reuse restores target state and saved target hidden
   rows, then re-primes the drafter over the shared prefix; the MTP KV cache
   itself is not checkpointed, so reused MTP prefill still pays the drafter
-  pass. Compact
-  DMS, stream-many, logprobs, grammar/tool constraints, multi-token stops,
+  pass. Compact DMS, stream-many, logprobs, grammar/tool constraints,
+  multi-token stops,
   forced-token queues and thinking budgets are refused with a named
   `NotImplementedError` by request validation.
 - **Context qualification.** The resident context defaults to
