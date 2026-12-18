@@ -247,6 +247,12 @@ class NemochonkGenerator:
     supports_stream_logprobs = True
     resident_capacity = 8
     server_plain_ar_max_active_requests = 8
+    # A single resident request uses 1024-token prefill chunks to amortize
+    # expert grouping and matrix-core launches; concurrent fair serving keeps
+    # the 512-token chunk that matches the prior production path. LLM applies
+    # the single-request override only when resident capacity is one.
+    engine_loop_config_defaults = {"max_prefill_chunk_tokens": 512}
+    single_request_max_prefill_chunk_tokens = 1024
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
     vision_media_input = "items"
@@ -1989,6 +1995,19 @@ class NemochonkResidentModelRunner:
             if self._device_runner is not None:
                 self._device_runner.clear_prefix_checkpoint()
 
+    def _device_prefill_budget(self, device: NemochonkDeviceRunner) -> int:
+        """Effective per-call prefill token budget.
+
+        Concurrent fair serving keeps the prior 512-token device chunk even
+        when the scheduler hands out smaller slices, so route selection and
+        parity stay unchanged. Only the single-request 1024-token policy (or
+        an explicit larger chunk) widens the device call.
+        """
+
+        configured = int(self._prefill_chunk_size)
+        effective = 512 if configured <= 512 else configured
+        return max(1, min(int(device.max_tokens), effective))
+
     @property
     def packed_prefill_max_rows(self) -> int:
         """Pack only rows whose next chunks fit one device prefill call.
@@ -2001,7 +2020,7 @@ class NemochonkResidentModelRunner:
             return max(1, min(int(self._packed_prefill_override), self.capacity))
         if self._device_runner is None:
             return 1
-        budget = int(self._device_runner.max_tokens)
+        budget = self._device_prefill_budget(self._device_runner)
         chunk_size = max(1, int(self._prefill_chunk_size))
         rows = [
             row
@@ -2378,7 +2397,7 @@ class NemochonkResidentModelRunner:
         ):
             return
         device = self._require_device_runner()
-        if position <= 0 or position % device.max_tokens != 0:
+        if position <= 0 or position % self._device_prefill_budget(device) != 0:
             return
         if position > len(row.prompt_ids) or row.slot is None:
             return
@@ -2869,6 +2888,7 @@ class NemochonkResidentModelRunner:
         if not active_rows:
             return
         hidden = device.spec.hidden_size
+        chunk_budget = self._device_prefill_budget(device)
         while True:
             batch_entries: list[tuple[_NemochonkResidentRow, tuple[int, ...], bool, int]] = []
             total_tokens = 0
@@ -2880,17 +2900,17 @@ class NemochonkResidentModelRunner:
                     remaining = row.prefill_tokens_seen - row.position
                     if remaining <= 0:
                         continue
-                    take = min(device.max_tokens, remaining)
+                    take = min(chunk_budget, remaining)
                     is_last = row.position + take == row.prefill_tokens_seen
                 else:
-                    # Buffer scheduler prefill chunks until a full device chunk
-                    # is available so W8/BF16 route selection matches serial
-                    # prefill regardless of the scheduler chunk size.
-                    if row.prefill_tokens_seen - row.position < device.max_tokens:
+                    # Buffer scheduler prefill chunks until a full effective
+                    # device chunk is available so W8/BF16 route selection
+                    # matches serial prefill regardless of scheduler chunk size.
+                    if row.prefill_tokens_seen - row.position < chunk_budget:
                         continue
-                    take = device.max_tokens
+                    take = chunk_budget
                     is_last = False
-                if batch_entries and total_tokens + take > device.max_tokens:
+                if batch_entries and total_tokens + take > chunk_budget:
                     continue
                 part = row.prompt_ids[row.position : row.position + take]
                 hidden_dst = (
@@ -2900,7 +2920,7 @@ class NemochonkResidentModelRunner:
                 )
                 batch_entries.append((row, part, is_last, hidden_dst))
                 total_tokens += take
-                if total_tokens >= device.max_tokens:
+                if total_tokens >= chunk_budget:
                     break
             if not batch_entries:
                 break

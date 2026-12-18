@@ -1139,3 +1139,64 @@ def test_generator_allows_ar_grammar_and_refuses_speculative_grammar(tmp_path: P
         assert not _greedy_device_path_allowed(forcing_request)
     finally:
         generator.close()
+
+
+def test_nemochonk_prefill_chunk_policy_defaults_and_override(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from hipengine.generation import EngineLoopConfig
+    from hipengine.generation.nemochonk import (
+        NemochonkGenerator,
+        NemochonkResidentModelRunner,
+    )
+    from hipengine.llm import (
+        _apply_single_request_prefill_chunk_default,
+        _engine_loop_config_with_generator_defaults,
+    )
+    from hipengine.models.nemochonk import NEMOCHONK
+
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(tmp_path / "model")
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=load_weight_index(path),
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        assert generator.engine_loop_config_defaults == {
+            "max_prefill_chunk_tokens": 512
+        }
+        assert generator.single_request_max_prefill_chunk_tokens == 1024
+        base = EngineLoopConfig()
+        concurrent = _engine_loop_config_with_generator_defaults(base, generator)
+        assert concurrent.max_prefill_chunk_tokens == 512
+        single = _apply_single_request_prefill_chunk_default(
+            concurrent, generator, resident_capacity=1
+        )
+        assert single.max_prefill_chunk_tokens == 1024
+        assert (
+            _apply_single_request_prefill_chunk_default(
+                concurrent, generator, resident_capacity=2
+            )
+            == concurrent
+        )
+        pinned = _apply_single_request_prefill_chunk_default(
+            concurrent,
+            generator,
+            resident_capacity=1,
+            environ={"HIPENGINE_MAX_PREFILL_CHUNK_TOKENS": "256"},
+        )
+        assert pinned.max_prefill_chunk_tokens == 512
+    finally:
+        generator.close()
+
+    resident = object.__new__(NemochonkResidentModelRunner)
+    resident._prefill_chunk_size = 512
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 512
+    resident._prefill_chunk_size = 1024
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=1024)) == 1024
+    resident._prefill_chunk_size = 5
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=128)) == 128
+    resident._prefill_chunk_size = 1024
+    assert resident._device_prefill_budget(SimpleNamespace(max_tokens=256)) == 256
