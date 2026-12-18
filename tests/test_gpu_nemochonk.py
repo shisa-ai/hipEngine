@@ -739,6 +739,48 @@ def test_generator_resident_session_reuses_prefill_checkpoint(tmp_path: Path):
         generator.close()
 
 
+def test_generator_serializes_concurrent_requests(tmp_path: Path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        prompts = (tuple(range(5, 17)), tuple(range(20, 32)))
+        requests = tuple(
+            GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            for prompt in prompts
+        )
+        expected = [generator.generate_detailed(req)[0].generated_token_ids for req in requests]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda req: generator.generate_detailed(req)[0], requests))
+        assert [result.generated_token_ids for result in results] == expected
+        assert all(result.finish_details.reason == "length" for result in results)
+    finally:
+        generator.close()
+
+
 def test_generator_w8_trunk_default_and_strict_profile(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.loading.safetensors import load_weight_index
