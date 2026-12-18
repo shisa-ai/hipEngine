@@ -387,8 +387,17 @@ elementwise/normalization glue.
 
 ## Open limits
 
-- **Text only.** The checkpoint's Pixtral vision tower is not implemented; no
-  image/video input surface exists.
+- **Text only (vision deferred).** The checkpoint declares a Pixtral-style
+  `vision_encoder` in `params.json`: 30 layers, hidden 2048, 16 attention
+  heads, intermediate 6144, patch 14, spatial merge 2, image size 1540,
+  image/break/end token ids 10/12/13, and a `patch_merge` projector with
+  pre-projector LayerNorm, GELU-tanh approximation and no adapter bias. No
+  vision tower, image preprocessing, multimodal projector, multimodal chat
+  rendering or HTTP image/video surface is implemented; multimodal inputs are
+  not accepted. Implementing it would require a Pixtral vision encoder and
+  patch-merge projector, image-token expansion through chat rendering and the
+  prefix cache, and multimodal HTTP validation; deferred until there is
+  product demand for image input.
 - **Backend coverage.** `gfx1151` is the only registered and validated
   NemoChonk backend. `hip_gfx1100` has no NemoChonk generator registration or
   device kernels; direct generator construction fails with
