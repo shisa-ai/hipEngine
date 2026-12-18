@@ -1221,6 +1221,8 @@ class NemochonkDeviceRunner:
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
         self._exact_arithmetic = False
+        self._prefix_checkpoint_entries: list[tuple[int, int, int]] | None = None
+        self.prefix_checkpoint_position = 0
         self._allocate_workspace()
         self._allocate_state()
 
@@ -1406,6 +1408,96 @@ class NemochonkDeviceRunner:
                     v_scales,
                     idx_scales,
                 )
+
+    def _ensure_prefix_checkpoint(self) -> list[tuple[int, int, int]]:
+        if self._prefix_checkpoint_entries is not None:
+            return self._prefix_checkpoint_entries
+        spec = self.spec
+        entries: list[tuple[int, int, int]] = []
+        conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
+        state_bytes = (
+            spec.gdp_v_heads
+            * spec.gdp_v_head_dim
+            * spec.gdp_qk_head_dim
+            * 4
+        )
+        for conv_history, gdp_state, _conv_snap, _state_snap in self.state["gdp"].values():
+            entries.append((conv_history, self.allocator.alloc(conv_bytes, zero=True), conv_bytes))
+            entries.append((gdp_state, self.allocator.alloc(state_bytes, zero=True), state_bytes))
+        kv_blocks = _fp8_kv_block_count(spec.kv_width)
+        kv_bytes = self.context_length * spec.kv_width * (
+            1 if self.fp8_kv_cache else 2
+        )
+        scale_bytes = self.context_length * kv_blocks * 4
+        idx_bytes = self.context_length * spec.index_head_dim * (
+            1 if self.fp8_indexer else 2
+        )
+        idx_scale_bytes = self.context_length * 4
+        for (
+            k_cache,
+            v_cache,
+            idx_cache,
+            k_scales,
+            v_scales,
+            idx_scales,
+        ) in self.state["mqa"].values():
+            entries.append((k_cache, self.allocator.alloc(kv_bytes, zero=True), kv_bytes))
+            entries.append((v_cache, self.allocator.alloc(kv_bytes, zero=True), kv_bytes))
+            if idx_cache:
+                entries.append((idx_cache, self.allocator.alloc(idx_bytes, zero=True), idx_bytes))
+            if k_scales:
+                entries.append((k_scales, self.allocator.alloc(scale_bytes, zero=True), scale_bytes))
+            if v_scales:
+                entries.append((v_scales, self.allocator.alloc(scale_bytes, zero=True), scale_bytes))
+            if idx_scales:
+                entries.append(
+                    (idx_scales, self.allocator.alloc(idx_scale_bytes, zero=True), idx_scale_bytes)
+                )
+        self._prefix_checkpoint_entries = entries
+        return entries
+
+    def save_prefix_checkpoint(self, position: int) -> None:
+        """Save the full resident GDP/KV state at a prefill chunk boundary."""
+
+        position = int(position)
+        if position <= 0 or position > self.context_length:
+            raise ValueError(
+                f"prefix checkpoint position {position} is outside 1..{self.context_length}"
+            )
+        entries = self._ensure_prefix_checkpoint()
+        for live, saved, nbytes in entries:
+            _memcpy_async_or_sync(
+                self.runtime,
+                saved,
+                live,
+                nbytes,
+                HipMemcpyKind.DEVICE_TO_DEVICE,
+            )
+        self.prefix_checkpoint_position = position
+
+    def restore_prefix_checkpoint(self, position: int) -> bool:
+        """Restore a saved state and position; returns False when unavailable."""
+
+        position = int(position)
+        if (
+            self._prefix_checkpoint_entries is None
+            or position <= 0
+            or position != self.prefix_checkpoint_position
+        ):
+            return False
+        for live, saved, nbytes in self._prefix_checkpoint_entries:
+            _memcpy_async_or_sync(
+                self.runtime,
+                live,
+                saved,
+                nbytes,
+                HipMemcpyKind.DEVICE_TO_DEVICE,
+            )
+        self.position = position
+        return True
+
+    def clear_prefix_checkpoint(self) -> None:
+        self.prefix_checkpoint_position = 0
 
     # -- lifecycle ---------------------------------------------------------
     def reset(self) -> None:

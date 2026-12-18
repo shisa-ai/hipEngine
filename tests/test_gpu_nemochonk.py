@@ -646,6 +646,99 @@ def test_generator_mtp_matches_ar(tmp_path: Path):
         generator.close()
 
 
+def test_device_prefix_checkpoint_restore_matches_prefix(tmp_path: Path):
+    spec, _host, weights, runner = _build_runner(tmp_path, "M-M*E", context_length=32)
+    try:
+        tokens = list(range(5, 17))
+        runner.reset()
+        runner.forward(tokens[:8], compute_logits=True)
+        runner.save_prefix_checkpoint(8)
+        expected = runner.forward(tokens[8:12], compute_logits=True)
+        assert runner.prefix_checkpoint_position == 8
+        assert runner.restore_prefix_checkpoint(8)
+        assert runner.position == 8
+        restored = runner.forward(tokens[8:12], compute_logits=True)
+        np.testing.assert_array_equal(restored, expected)
+        assert not runner.restore_prefix_checkpoint(4)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_generator_resident_session_reuses_prefill_checkpoint(tmp_path: Path):
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        assert generator.supports_resident_session_kv
+        runner = generator._ensure_runner()
+        runner.max_tokens = 8
+        prompt_a = tuple(range(5, 25))
+        prompt_b = prompt_a[:16] + (70, 71, 72, 73)
+        request_a = GenerationRequest(
+            prompts=(prompt_a,),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+            resident_session_key="session-a",
+            resident_session_cache_action="append_all",
+        )
+        first = generator.generate_detailed(request_a)[0]
+        assert first.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+        assert generator._prefix_checkpoint_tokens == prompt_a[:16]
+        request_b = GenerationRequest(
+            prompts=(prompt_b,),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+            resident_session_key="session-a",
+            resident_session_cache_action="append_all",
+        )
+        reused = generator.generate_detailed(request_b)[0]
+        assert reused.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 16
+        assert reused.telemetry.diagnostics["prefix_cache"]["prefilled_tokens"] == 4
+        fresh_request = GenerationRequest(
+            prompts=(prompt_b,),
+            max_tokens=4,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+        )
+        fresh = generator.generate_detailed(fresh_request)[0]
+        assert reused.generated_token_ids == fresh.generated_token_ids
+        assert reused.text == fresh.text
+        mismatched = GenerationRequest(
+            prompts=((1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20),),
+            max_tokens=2,
+            temperature=0.0,
+            top_p=1.0,
+            ignore_eos=True,
+            resident_session_key="session-a",
+            resident_session_cache_action="append_all",
+        )
+        no_reuse = generator.generate_detailed(mismatched)[0]
+        assert no_reuse.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+    finally:
+        generator.close()
+
+
 def test_generator_w8_trunk_default_and_strict_profile(tmp_path: Path):
     from hipengine.generation.nemochonk import NemochonkGenerator
     from hipengine.loading.safetensors import load_weight_index

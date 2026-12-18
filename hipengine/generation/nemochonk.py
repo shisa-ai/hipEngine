@@ -29,6 +29,7 @@ from hipengine.generation.sampling import (
 )
 from hipengine.kernels.backends import hip_target_arch_for_backend, resolve_backend
 from hipengine.loading.nemochonk import load_nemochonk_spec
+from hipengine.kvcache.radix import resolve_prefix_cache_mode
 from hipengine.loading.safetensors import WeightIndex
 from hipengine.models.nemochonk import (
     NEMOCHONK,
@@ -44,6 +45,8 @@ from hipengine.runtime.nemochonk_device import (
 from hipengine.tokenization.nemochonk import TekkenTokenizer
 
 _NEMOCHONK_RESIDENT_PATH = "nemochonk_device_prefill_then_decode"
+_NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS = 600.0
+_SAFE_RESIDENT_CACHE_ACTIONS = frozenset(("append_visible_only", "append_all"))
 
 
 class _AdaptiveMTPDepth:
@@ -168,10 +171,20 @@ class NemochonkGenerator:
     _load_seconds: float | None = field(default=None, init=False, repr=False)
     last_generation_seconds: float | None = field(default=None, init=False, repr=False)
     last_mtp_stats: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _prefix_cache_mode: str = field(
+        default_factory=lambda: resolve_prefix_cache_mode(None),
+        init=False,
+        repr=False,
+    )
+    _prefix_checkpoint_tokens: tuple[int, ...] = field(
+        default_factory=tuple, init=False, repr=False
+    )
+    _prefix_checkpoint_key: str | None = field(default=None, init=False, repr=False)
+    _prefix_checkpoint_at: float | None = field(default=None, init=False, repr=False)
 
     supports_speculative_mtp = False
     supports_stream_many = False
-    supports_resident_session_kv = False
+    supports_resident_session_kv = True
     supports_stream_logprobs = False
     resident_capacity = 1
     server_plain_ar_max_active_requests = 1
@@ -228,6 +241,23 @@ class NemochonkGenerator:
                 f"the NemoChonk path serves 1 resident request, not {int(capacity)}; "
                 "batched decode needs paged attention"
             )
+
+    @property
+    def prefix_cache_mode(self) -> str:
+        return self._prefix_cache_mode
+
+    def configure_engine_loop(self, config: Any) -> None:
+        """Bind the serving prefix-cache mode (``--prefix-cache``)."""
+
+        self._prefix_cache_mode = resolve_prefix_cache_mode(
+            getattr(config, "prefix_cache", None)
+        )
+        if self._prefix_cache_mode == "off":
+            self._prefix_checkpoint_tokens = ()
+            self._prefix_checkpoint_key = None
+            self._prefix_checkpoint_at = None
+            if self._runner is not None:
+                self._runner.clear_prefix_checkpoint()
 
     # -- text --------------------------------------------------------------
     def tokenize(self, text: str) -> tuple[int, ...]:
@@ -425,8 +455,17 @@ class NemochonkGenerator:
             outputs: list[GenerationOutput] = []
             for row_index in range(len(request.prompts)):
                 raise_if_generation_deadline_expired(request)
+                reuse_tokens = self._prefix_reuse_tokens(
+                    runner, request, prompt_ids[row_index]
+                )
                 outputs.append(
-                    self._generate_row(runner, request, row_index, prompt_ids[row_index])
+                    self._generate_row(
+                        runner,
+                        request,
+                        row_index,
+                        prompt_ids[row_index],
+                        reuse_tokens=reuse_tokens,
+                    )
                 )
             return tuple(outputs)
 
@@ -448,17 +487,111 @@ class NemochonkGenerator:
                 f"tokens exceeds the {self.context_length}-token context"
             )
 
-    def _prefill(self, runner: NemochonkDeviceRunner, prompt_ids: Sequence[int]) -> np.ndarray:
-        runner.reset()
+    def _prefix_cache_telemetry(
+        self,
+        *,
+        prompt_tokens: int,
+        generated_tokens: int,
+        reused_tokens: int,
+    ) -> GenerationTelemetry:
+        return GenerationTelemetry(
+            decode_state=DecodeState(
+                prompt_tokens=int(prompt_tokens),
+                generated_tokens=int(generated_tokens),
+                step_index=int(generated_tokens),
+                execution_path=self.execution_path,
+            ),
+            event="generation_complete",
+            diagnostics={
+                "prefix_cache": {
+                    "mode": self._prefix_cache_mode,
+                    "lookup": self._prefix_cache_mode != "off",
+                    "matched_tokens": int(reused_tokens),
+                    "reused_tokens": int(reused_tokens),
+                    "prefilled_tokens": int(prompt_tokens) - int(reused_tokens),
+                    "source_kind": "resident_session",
+                }
+            },
+        )
+
+    def _prefix_reuse_tokens(
+        self,
+        runner: NemochonkDeviceRunner,
+        request: GenerationRequest,
+        prompt_ids: Sequence[int],
+    ) -> int:
+        if self._prefix_cache_mode == "off":
+            return 0
+        key = request.resident_session_key
+        tokens = self._prefix_checkpoint_tokens
+        if (
+            key is None
+            or self._prefix_checkpoint_key != str(key)
+            or not tokens
+            or self._prefix_checkpoint_at is None
+            or time.monotonic() - self._prefix_checkpoint_at
+            > _NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS
+        ):
+            return 0
+        if len(prompt_ids) <= len(tokens):
+            return 0
+        if tuple(int(token) for token in prompt_ids[: len(tokens)]) != tokens:
+            return 0
+        if not runner.restore_prefix_checkpoint(len(tokens)):
+            return 0
+        return len(tokens)
+
+    def _maybe_save_prefix_checkpoint(
+        self,
+        runner: NemochonkDeviceRunner,
+        request: GenerationRequest,
+        prompt_ids: Sequence[int],
+    ) -> None:
+        key = request.resident_session_key
+        if (
+            self._prefix_cache_mode == "off"
+            or key is None
+            or request.resident_session_cache_action
+            not in _SAFE_RESIDENT_CACHE_ACTIONS
+        ):
+            return
+        position = int(runner.position)
+        if position <= 0 or position % runner.max_tokens != 0:
+            return
+        prompt_tuple = tuple(int(token) for token in prompt_ids)
+        if position > len(prompt_tuple):
+            return
+        tokens = prompt_tuple[:position]
+        runner.save_prefix_checkpoint(position)
+        self._prefix_checkpoint_tokens = tokens
+        self._prefix_checkpoint_key = str(key)
+        self._prefix_checkpoint_at = time.monotonic()
+
+    def _prefill(
+        self,
+        runner: NemochonkDeviceRunner,
+        prompt_ids: Sequence[int],
+        *,
+        reuse_tokens: int = 0,
+        request: GenerationRequest | None = None,
+    ) -> np.ndarray:
+        start = int(reuse_tokens)
+        if start:
+            if start >= len(prompt_ids) or runner.position != start:
+                raise ValueError("prefix reuse start does not match the restored position")
+        else:
+            runner.reset()
         chunk = runner.max_tokens
         logits: np.ndarray | None = None
-        for offset in range(0, len(prompt_ids), chunk):
+        for offset in range(start, len(prompt_ids), chunk):
             part = prompt_ids[offset : offset + chunk]
             last = offset + len(part) >= len(prompt_ids)
             result = runner.forward(
                 part,
                 compute_logits=last,
             )
+            if request is not None:
+                self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
             if last:
                 logits = result
         if logits is None:
@@ -1013,17 +1146,25 @@ class NemochonkGenerator:
         request: GenerationRequest,
         row_index: int,
         prompt_ids: Sequence[int],
+        *,
+        reuse_tokens: int = 0,
     ) -> GenerationOutput:
         """Pure greedy AR path keeping logits on device for GPU argmax."""
 
         started = time.perf_counter()
-        runner.reset()
+        start = int(reuse_tokens)
+        if start:
+            if start >= len(prompt_ids) or runner.position != start:
+                raise ValueError("prefix reuse start does not match the restored position")
+        else:
+            runner.reset()
         chunk = runner.max_tokens
         logits_ptr = 0
-        for offset in range(0, len(prompt_ids), chunk):
+        for offset in range(start, len(prompt_ids), chunk):
             part = prompt_ids[offset : offset + chunk]
             last = offset + len(part) >= len(prompt_ids)
             logits_ptr, _ = runner.forward_device(part, compute_logits=last)
+            self._maybe_save_prefix_checkpoint(runner, request, prompt_ids)
         if logits_ptr == 0:
             raise RuntimeError("the NemoChonk prompt pass returned no logits")
         state = RowSamplingState(
@@ -1064,6 +1205,11 @@ class NemochonkGenerator:
             text=text,
             generated_token_ids=tuple(generated),
             prompt_tokens=len(prompt_ids),
+            telemetry=self._prefix_cache_telemetry(
+                prompt_tokens=len(prompt_ids),
+                generated_tokens=len(generated),
+                reused_tokens=reuse_tokens,
+            ),
             finish_details=FinishDetails(
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
@@ -1079,11 +1225,24 @@ class NemochonkGenerator:
         request: GenerationRequest,
         row_index: int,
         prompt_ids: Sequence[int],
+        *,
+        reuse_tokens: int = 0,
     ) -> GenerationOutput:
         if _greedy_device_path_allowed(request):
-            return self._generate_row_greedy_gpu(runner, request, row_index, prompt_ids)
+            return self._generate_row_greedy_gpu(
+                runner,
+                request,
+                row_index,
+                prompt_ids,
+                reuse_tokens=reuse_tokens,
+            )
         started = time.perf_counter()
-        row_logits = self._prefill(runner, prompt_ids)
+        row_logits = self._prefill(
+            runner,
+            prompt_ids,
+            reuse_tokens=reuse_tokens,
+            request=request,
+        )
         state = RowSamplingState(
             prompt_tokens=prompt_ids,
             seed=row_seed_for_index(request, row_index),
@@ -1128,6 +1287,11 @@ class NemochonkGenerator:
             text=text,
             generated_token_ids=tuple(generated),
             prompt_tokens=len(prompt_ids),
+            telemetry=self._prefix_cache_telemetry(
+                prompt_tokens=len(prompt_ids),
+                generated_tokens=len(generated),
+                reused_tokens=reuse_tokens,
+            ),
             finish_details=FinishDetails(
                 reason=finish_reason,
                 eos_token_id=eos_token_id,
@@ -1234,8 +1398,8 @@ class NemochonkGenerator:
             blockers.append("forced sequence completion")
         if request.logprobs or request.top_logprobs:
             blockers.append("logprobs")
-        if request.resident_session_key is not None:
-            blockers.append("resident session KV")
+        if request.resident_session_key is not None and len(request.prompts) > 1:
+            blockers.append("resident session with multiple prompts")
         if (
             not speculative
             and (

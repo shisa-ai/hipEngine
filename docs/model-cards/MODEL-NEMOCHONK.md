@@ -165,6 +165,13 @@ libraries, 2026-12-18) against the pinned snapshot above:
   max_sequence_length=4096)`: `LLM.generate(...)` returned the continuation
   above and `LLM.generate(..., SamplingParams(..., speculative_mtp=True))`
   took the model-owned MTP route (`nemochonk_device_prefill_then_decode`).
+- Resident-session prefix checkpoints reuse the full resident GDP/KV state at
+  512-token prefill chunk boundaries for a matching `resident_session_key`.
+  On the real checkpoint, a 519-token prompt sharing 512 cached tokens
+  reproduced the fresh prefill's 2 greedy token ids and text exactly while
+  reusing 512 tokens; cached prefill was 0.152 s against 2.261 s fresh on
+  `gfx1151`. The tiny GPU fixture verifies bitwise checkpoint restore and
+  session reuse, including a mismatched-prefix miss.
 - HTTP serving qualification on `gfx1151` with `hipengine serve
   --max-context-tokens 2048` (eager load, default startup chat and MTP smoke):
   `/health`, `/v1/models`, non-streaming and streaming
@@ -233,10 +240,13 @@ elementwise/normalization glue.
 - **Backend coverage.** `gfx1151` is validated. A `gfx1100` generator factory
   is registered, but the path has not been exercised or measured there, and the
   MTP serving declaration admits `gfx1151` only.
-- **One resident request.** Batched decode needs paged attention. Prefix cache,
-  resident session KV, compact DMS, stream-many, logprobs, grammar/tool
-  constraints, multi-token stops, forced-token queues and thinking budgets are
-  refused with a named `NotImplementedError` by request validation.
+- **One resident request.** Batched decode needs paged attention. One
+  resident-session slot with 512-token prefill-boundary checkpoints is
+  supported (`resident_session_key`); multi-slot/paged prefix caching and true
+  concurrent decode need paged attention. Compact DMS, stream-many, logprobs,
+  grammar/tool constraints, multi-token stops, forced-token queues and
+  thinking budgets are refused with a named `NotImplementedError` by request
+  validation.
 - **Context qualification.** The resident context defaults to
   `min(max_position_embeddings, 8192)` and was exercised at the 2047/2048/2049
   dense-to-sparse boundary, 4096, 8180+12 to the 8192 limit, and long-retrieval
