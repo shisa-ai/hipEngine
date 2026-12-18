@@ -1094,6 +1094,8 @@ _SOURCE_BACKEND = "hip_gfx1100"
 # independent gfx1151 parity gate; the proposal graph remains unadmitted here.
 _GFX1151_ALIAS_EXCLUSIONS = frozenset(
     {
+        # Packed Q8 retains CU placement here; WGP won on discrete gfx1100.
+        ('linear', 'gguf_q8_0', 'dense_wide128x128_wgp_f16in_f32_f32_out_packed'),
         # The gfx1100 verifier grid is a discrete launch policy. Keep the
         # gfx1151 rowtile owner independent of backend registration order.
         ("linear", "gguf_q6_k", "vocab_verify_pair_dpp_f32_f32_out"),

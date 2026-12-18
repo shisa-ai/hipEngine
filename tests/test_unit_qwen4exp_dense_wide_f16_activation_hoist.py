@@ -118,7 +118,7 @@ def test_transient_pack_requires_long_rows_and_disjoint_capacity(monkeypatch, ro
     from hipengine.runtime import gguf_linear as linear
 
     key = KernelKey(BACKEND, LAYER, QUANT, TARGET)
-    monkeypatch.setattr(linear, 'is_registered', lambda key: True)
+    monkeypatch.setattr(linear, 'is_registered', lambda key: '_wgp_' not in key.variant)
     size = 2048 * 8192 // 32 * 34
     ptr = 0x10000000
     for capacity in (0, size - 16, size):
@@ -136,11 +136,31 @@ def test_transient_pack_requires_long_rows_and_disjoint_capacity(monkeypatch, ro
         assert wide_f16_activation_workspace() is None
 
 
+@pytest.mark.parametrize('rows', [2047, 2048, 3072, 4096, 4097])
+@pytest.mark.parametrize('parent', [TARGET, 'dense_wide128x128_wgp_f16in_f32_f32_out'])
+def test_discrete_packed_tile_is_backend_local(rows, parent):
+    from hipengine.runtime import gguf_linear as linear
+    from hipengine.kernels.backends import load_backend_kernel_package
+
+    with wide_f16_activation_session(workspace_ptr=0x10000000, workspace_nbytes=2**26,
+                                     pack_nbytes=17 << 20):
+        for backend in ('hip_gfx1100', 'hip_gfx1151'):
+            load_backend_kernel_package(backend)
+            key = KernelKey(backend, LAYER, QUANT, parent)
+            actual = linear._wide_packed_key(key, rows, 2048, 8192, {})
+            if not 2048 <= rows <= 4096:
+                assert actual == key
+            elif backend == 'hip_gfx1100':
+                assert actual.variant == 'dense_wide128x128_wgp_f16in_f32_f32_out_packed'
+            else:
+                assert actual.variant == parent.replace('_wgp', '') + '_packed'
+
+
 def test_packed_long_k_uses_aligned_128_tile(monkeypatch):
     from hipengine.runtime import gguf_linear as linear
 
     key = KernelKey(BACKEND, LAYER, QUANT, linear._DENSE_WIDE_LONG_K_VARIANT)
-    monkeypatch.setattr(linear, 'is_registered', lambda key: True)
+    monkeypatch.setattr(linear, 'is_registered', lambda key: '_wgp_' not in key.variant)
     with wide_f16_activation_session(workspace_ptr=0x10000000, workspace_nbytes=2**26,
                                      pack_nbytes=17 << 20):
         chosen = linear._wide_packed_key(key, 4096, 4096, 2048, {})

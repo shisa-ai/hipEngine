@@ -389,7 +389,7 @@ _WRAPPERS = {
 }
 
 
-def _packed_wrapper(tile: int):
+def _packed_wrapper(tile: int, profile: ProfileName = 'decode'):
     def packed(x_ptr, qweight_ptr, out_ptr, rows, in_features, out_features, *,
                scratch_ptr, scratch_nbytes, stream=0, library=None, runtime=None,
                threads=256):
@@ -403,7 +403,7 @@ def _packed_wrapper(tile: int):
         for ptr, count in ((x_ptr, rows * k * 2), (qweight_ptr, size), (out_ptr, rows * n * 4)):
             if ptr <= 0 or (ptr < scratch_ptr + size and scratch_ptr < ptr + count):
                 raise ValueError("packed Q8 requires valid operands disjoint from scratch")
-        library = library or build_gguf_q8_0_dense_wide(load=True)
+        library = library or build_gguf_q8_0_dense_wide(load=True, profile=profile)
         runtime = runtime or get_hip_runtime()
         symbol = 'hipengine_gguf_q8_0_pack_wide'
         pack = getattr(library, symbol)
@@ -429,6 +429,7 @@ _WRAPPERS['dense_wide128x128_f16in_f32_f32_out_packed'] = _packed_wrapper(128)
 # tile. At K=2560 the builds tie, and at K=10240, N=320 CU mode wins (1.44
 # against 1.88 ms), so this is a long-K variant, not a default.
 LONG_K_F16_VARIANT = "dense_wide128x128_wgp_f16in_f32_f32_out"
+_WRAPPERS[LONG_K_F16_VARIANT + '_packed'] = _packed_wrapper(128, 'prefill')
 _WRAPPERS[LONG_K_F16_VARIANT] = _make_wrapper(
     _VARIANTS["dense_wide128x128_f16in_f32_f32_out"], LONG_K_F16_VARIANT,
     build_profile="prefill",

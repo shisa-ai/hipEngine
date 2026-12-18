@@ -1053,6 +1053,10 @@ def _wide_packed_key(key, rows, k, n, kwargs):
     variant = ('dense_wide128x128_f16in_f32_f32_out'
                if key.variant == _DENSE_WIDE_LONG_K_VARIANT else key.variant)
     packed = KernelKey(key.backend, key.layer, key.quant, variant + '_packed')
+    if variant in (_DENSE_WIDE_LONG_K_PARENT, 'dense_wide128x128_f16in_f32_f32_out'):
+        wgp = KernelKey(key.backend, key.layer, key.quant, _DENSE_WIDE_LONG_K_VARIANT + '_packed')
+        if is_registered(wgp):
+            packed = wgp
     if not is_registered(packed):
         return key
     kwargs.update(scratch_ptr=workspace.ptr + workspace.nbytes,
