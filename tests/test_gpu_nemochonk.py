@@ -21,7 +21,12 @@ pytestmark = pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not
 
 
 def _build_runner(
-    tmp_path: Path, pattern: str, *, use_w8_trunk: bool = False, **params_overrides
+    tmp_path: Path,
+    pattern: str,
+    *,
+    use_w8_trunk: bool = False,
+    context_length: int = 128,
+    **params_overrides,
 ):
     from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
     from hipengine.loading.safetensors import load_weight_index
@@ -39,7 +44,9 @@ def _build_runner(
     device_weights = NemochonkDeviceWeights(
         spec, index, target_arch="gfx1151", use_w8_trunk=use_w8_trunk
     )
-    runner = NemochonkDeviceRunner(spec, device_weights, context_length=128)
+    runner = NemochonkDeviceRunner(
+        spec, device_weights, context_length=context_length
+    )
     return spec, host, device_weights, runner
 
 
@@ -330,6 +337,45 @@ def test_device_sparse_indexer_chunked_and_incremental(tmp_path: Path):
             device_row = runner.forward([token], all_logits=True)
             reference_row = ref.forward([token])
             np.testing.assert_allclose(device_row, reference_row, atol=3e-5, rtol=3e-5)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_sparse_boundary_chunked_and_flash_matches_reference(tmp_path: Path):
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(tmp_path, "M-M*E", index_topk=8)
+    try:
+        ref = NemochonkReference(spec, host, capacity=64)
+        tokens = list(range(10, 35))
+        runner.reset()
+        device = runner.forward(tokens, all_logits=True)
+        reference = ref.forward(tokens)
+        np.testing.assert_allclose(device, reference, atol=3e-5, rtol=3e-5)
+
+        runner.reset()
+        ref.reset()
+        first = runner.forward(tokens[:8], all_logits=True)
+        second = runner.forward(tokens[8:], all_logits=True)
+        ref_first = ref.forward(tokens[:8])
+        ref_second = ref.forward(tokens[8:])
+        np.testing.assert_allclose(first, ref_first, atol=3e-5, rtol=3e-5)
+        np.testing.assert_allclose(second, ref_second, atol=3e-5, rtol=3e-5)
+    finally:
+        runner.close()
+        weights.free()
+
+
+def test_device_context_limit_refuses_next_token(tmp_path: Path):
+    spec, host, weights, runner = _build_runner(
+        tmp_path, "M-M*E", context_length=16
+    )
+    try:
+        runner.reset()
+        runner.forward(list(range(16)), compute_logits=False)
+        with pytest.raises(ValueError, match="exceed context 16"):
+            runner.forward([1])
     finally:
         runner.close()
         weights.free()

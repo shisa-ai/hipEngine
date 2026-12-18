@@ -69,12 +69,13 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py`: 68 passed (spec, loader, tokenizer, reference,
+  tests/test_gpu_nemochonk.py`: 70 passed (spec, loader, tokenizer, reference,
   MXFP4/E4M3 quantization, FP8 indexer/KV/MTP paths, GDP, sparse indexer,
   MXFP4 experts, MTP, device argmax/hidden handoff, adaptive depth, small-row
   rowtile dispatch and bitwise parity, greedy AR device path, exact
   verification and snapshot restore, W8 trunk exact verification and
-  default/strict profile selection).
+  default/strict profile selection, sparse-boundary reference parity and
+  context-limit refusal).
 - W8A16 four-row operator gate (`tests/test_gpu_w8a16_rowtile4.py`): rows
   1-4 match the one-row lowp kernel bitwise on ragged and aligned shapes and
   stay within the BF16-operand relative-L2 bound (`<= 8e-3`) against the
@@ -84,6 +85,23 @@ libraries, 2026-12-18) against the pinned snapshot above:
   double-buffered pinned staging reader with `pread`/async H2D, file-order
   expert upload, and 16-thread W8 quantization (2.7 s). Full `LLM` load warm
   measured 10.3 s including runner construction.
+- Long-context qualification (real checkpoint, default W8/FP8 path):
+  prefill/decode at 2047/2048/2049/4096/8180 tokens dispatched dense flash
+  attention only through position 2048 and sparse attention from 2049; sparse
+  index rows at 2049/4096/8180 had `min(2048, row+1)` sorted unique valid
+  indices in range with `-1` padding. Repeated 2049 prefill was bitwise
+  identical, and dense chunk 512 versus 300 at 2048 was bitwise identical.
+  At 8180 prompt + 12 decode tokens reached exactly 8192 and the next token
+  raised `positions 8192..8192 exceed context 8192`. Product `LLM.generate`
+  AR and MTP matched at 2049 and 4096 tokens. FP8 auto and `off` produced the
+  same top-1 and 8-token greedy continuations at every tested length; prefill
+  was 194-237 tok/s (2047-2049), 210 tok/s (4096), and 219 tok/s (8180);
+  single-token decode was 22.0/21.8/21.8/20.8/19.1 tok/s. Runner workspace
+  plus state grew from 467 MB at 2048 to 482/512/572 MB at 4096/8192/16384;
+  FP8 off used 553 MB at 8192 (40.6 MB more). Cross-chunk arithmetic paths
+  (dense flash versus sparse flash with padding, and W8 rows 1-4 versus BF16
+  rows 5+) change logits numerically; the production path uses fixed 512-row
+  chunks and quality/retrieval gates pass.
 - W8 trunk model-quality likelihood check against BF16 strict on the pinned
   snapshot: over the committed 10-item `quality-gate-gold-v1` corpus (3176
   gold tokens), mean NLL was 0.81718 versus 0.81551, ΔNLL +0.00168 (limit
@@ -196,11 +214,12 @@ elementwise/normalization glue.
   constraints, multi-token stops, forced-token queues and thinking budgets are
   refused with a named `NotImplementedError` by request validation.
 - **Context qualification.** The resident context defaults to
-  `min(max_position_embeddings, 8192)` and was exercised at 4096 tokens. The
-  sparse attention path beyond the dense threshold is covered by tiny GPU
-  fixtures, a real-checkpoint 2560-token prefill plus 8-token greedy AR/MTP
-  run, and long-retrieval prompts up to 14,150 tokens (explicit 16,384
-  context); boundary and long-generation qualification remain open.
+  `min(max_position_embeddings, 8192)` and was exercised at the 2047/2048/2049
+  dense-to-sparse boundary, 4096, 8180+12 to the 8192 limit, and long-retrieval
+  prompts up to 14,150 tokens with explicit 16,384 context. Boundary,
+  dispatch, sparse-index validity, product AR/MTP parity, and memory scaling
+  are validated; very long generation (thousands of output tokens) and
+  alternate chunk-size numerical equivalence remain open.
 - **MTP admission.** Explicit requests are admitted by the model capability
   declaration on `gfx1151` (`bf16` KV, FP8 indexer per checkpoint, one row,
   depth ≤3, greedy and sampled modes). Greedy MTP uses the device-resident
