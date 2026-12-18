@@ -14,6 +14,7 @@ not output identity. Exact rewrites still have to meet their declared contract.
 
 | Date | Model / host | Stage | Mechanism | Measured | Gate | Decision | Ref |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-19 | Ornith Q4_K_M / zbook gfx1151 | Slot-weighted MoE tail | Fuse combine and next RMSNorm | Three warm HTTP pairs: TG20 45.81 → 44.89, TG128 50.75 → 50.17 tok/s | Exact GPU parity and matching responses | rejected (speed) | `a8fa7d87b` vs `3710b2647`, `~/halo1216-results/review/paired28.py fusion29 head 29 29 head head 29` |
 | 2026-12-19 | Ornith Q4_K_M / zbook gfx1151 | Q4_K pack8 decode | Profile-owned 128 threads for single-row BF16 K≥1024, local32 reference | Prior direct two-run screen 2.731/2.690 → 2.627/2.564 s; combined PM4 + Q4 HTTP TG128 median 44.23 → 50.91 tok/s (3 per arm, not isolated) | FP64 relative L2 ≤0.00179, max abs 1.854 or less; full ΔNLL −0.00536, retrieval 15→15, 3 stable repeats; outputs differ across arms | kept (production) | `3710b2647`, `a8fa7d87b`, `~/halo1216-results/review/paired28.py baseline28 28 head head 28 28 head`, `quality27.json` |
 | 2026-12-18 | Ornith Q4_K_M / zbook gfx1151 | GDN prefill | Four lanes per value column, cap at 8192 rows after a longer retrieval miss | HTTP PP4096 918.3 → 1006.7 tok/s | FP32 round-off, repeatable, capped ΔNLL +0.00184 | kept (production) | `ebf6721ff` |
 | 2026-12-18 | Ornith Q4_K_M / zbook gfx1151 | Shared Q6 prefill | Loom-shaped row bands with two accumulators per wave | Wide 256-row kernel 2.5× vs s8r3 | Exact GPU parity | kept (production) | `fc18cbfbc` |
