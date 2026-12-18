@@ -14,7 +14,9 @@ no torch import on the generation path. The default generator additionally
 keeps per-output-channel symmetric INT8 copies of the dense BF16 projections
 (target and MTP; embed, LM head and router gate stay BF16) for one-to-four-row
 decode, while prefill above four rows and the direct-generator `strict`
-profile use the BF16 trunk. MTP draft candidates use a W8A16 copy of the LM
+profile use the BF16 trunk. The default serving runner owns up to four
+contiguous per-request GDP/MQA state slots and batches independent AR decode
+rows through one shared weight pass. MTP draft candidates use a W8A16 copy of the LM
 head for fused argmax; target verification keeps the BF16 LM head. The checkpoint declares FP8 for its
 sparse indexer (trunk and MTP) and trunk KV cache; `HIPENGINE_NEMOCHONK_FP8=auto`
 follows those flags, storing E4M3FN codes with UE8M0 scales and dequantizing for
@@ -50,11 +52,11 @@ decoder block; MTP tensors are mapped separately from the `mtp_*` prefix.
 | `hipengine/loading/nemochonk.py` | safetensors source planning, BF16 trunk upload, MXFP4 expert-bank packing, MTP tensor planning |
 | `hipengine/tokenization/nemochonk.py` | Tekken v15 tokenizer, special tokens, Mistral v15 chat rendering |
 | `hipengine/runtime/nemochonk_reference.py` | NumPy reference for GDP, wide residuals, sparse attention, MoE and MTP |
-| `hipengine/runtime/nemochonk_device.py` | resident device runner, GDP state/snapshots, sparse MQA/indexer, grouped MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
+| `hipengine/runtime/nemochonk_device.py` | resident device runner with per-slot GDP/MQA state, batched row-sliced forward, GDP snapshots, sparse MQA/indexer, grouped MoE, dense projections, MTP runner, staged pread loader and parallel W8 quantization |
 | `hipengine/kernels/hip_gfx1151/nemochonk.hip` + `.py` | HIP glue kernels: normalization, wide residuals, GDP convolution/recurrence, sparse MQA/indexer (BF16 and FP8), FP8 E4M3/UE8M0 quantization, MXFP4 grouped experts, router top-k |
 | `hipengine/kernels/hip_gfx1100/linear/dense_gemv.hip` + `.py` | shared BF16 GEMV, row-tile and WMMA prefill kernels used by NemoChonk |
 | `hipengine/kernels/hip_gfx1100/quant/w8a16_linear.hip` + `.py` | W8A16 dense-trunk lowp GEMV and bitwise-matching four-row row-tile linear |
-| `hipengine/generation/nemochonk.py` | generator, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver |
+| `hipengine/generation/nemochonk.py` | generator, scheduler-owned batched AR resident runner, chat rendering, AR/MTP loops, sampling, stops, serving-plan resolver |
 
 The device runner keeps all trunk weights, expert banks, KV caches, GDP state
 and MTP weights resident. Sparse MQA uses dense attention while the visible
@@ -69,13 +71,14 @@ Run on a Strix Halo `gfx1151` host (125 GiB unified memory, TheRock ROCm
 libraries, 2026-12-18) against the pinned snapshot above:
 
 - `pytest tests/test_nemochonk_units.py tests/test_nemochonk_mistral_parity.py
-  tests/test_gpu_nemochonk.py`: 70 passed (spec, loader, tokenizer, reference,
+  tests/test_gpu_nemochonk.py`: 78 passed (spec, loader, tokenizer, reference,
   MXFP4/E4M3 quantization, FP8 indexer/KV/MTP paths, GDP, sparse indexer,
   MXFP4 experts, MTP, device argmax/hidden handoff, adaptive depth, small-row
   rowtile dispatch and bitwise parity, greedy AR device path, exact
   verification and snapshot restore, W8 trunk exact verification and
   default/strict profile selection, sparse-boundary reference parity and
-  context-limit refusal).
+  context-limit refusal, per-slot batched segments, batched-versus-serial
+  resident generation and native prefix-checkpoint reuse).
 - W8A16 four-row operator gate (`tests/test_gpu_w8a16_rowtile4.py`): rows
   1-4 match the one-row lowp kernel bitwise on ragged and aligned shapes and
   stay within the BF16-operand relative-L2 bound (`<= 8e-3`) against the
@@ -172,6 +175,20 @@ libraries, 2026-12-18) against the pinned snapshot above:
   reusing 512 tokens; cached prefill was 0.152 s against 2.261 s fresh on
   `gfx1151`. The tiny GPU fixture verifies bitwise checkpoint restore and
   session reuse, including a mismatched-prefix miss.
+- Batched AR resident serving on `gfx1151` (real checkpoint, W8/FP8 default,
+  64-token prompts, 32 decode tokens, context 4096, persistent generator):
+  per-slot state matched single-row device decode within 2e-5, and chunked
+  scheduler prefill matched
+  serial W8/BF16 route selection regardless of prefill chunk size. Aggregate
+  decode throughput measured 27.01 tok/s at capacity 1, 40.36 tok/s at
+  capacity 2 (1.49x) and 60.03 tok/s at capacity 4 (2.22x); per-row decode was
+  27.01 / 20.18 / 15.01 tok/s. The four-row LM-head projection now uses the
+  bitwise-compatible four-row F32-output tile (7.7 ms versus 7.5 ms at one
+  row), removing the slow generic multirow GEMV. Prefill remained sequential
+  per request (0.56 / 1.13 / 2.25 s for the four-prompt batch). The tiny GPU
+  fixture covers batched versus serial greedy and sampled outputs, capacity
+  declaration bounds and native prefix-checkpoint reuse across scheduler
+  prefill chunks.
 - HTTP serving qualification on `gfx1151` with `hipengine serve
   --max-context-tokens 2048` (eager load, default startup chat and MTP smoke):
   `/health`, `/v1/models`, non-streaming and streaming
@@ -181,9 +198,18 @@ libraries, 2026-12-18) against the pinned snapshot above:
   greedy smoke drafted 6, accepted 5 in 2 cycles, with 7 MTP / 1 AR output
   tokens and 87.5% MTP coverage). Buffered MTP streaming emits one content
   chunk and completes. Startup timing was 12.64 s total (7.96 s warmup, 0.17 s
-  chat smoke, 2.74 s MTP smoke). Queue capacity is one, so concurrent requests
-  serialize. A stateful HTTP session with `session.id` reused 512 tokens on its
-  second turn (`prompt_tokens` 616 -> 623, `cached_tokens` 0 -> 512).
+  chat smoke, 2.74 s MTP smoke). That qualification ran at capacity one, so
+  concurrent requests serialized. A stateful HTTP session with `session.id`
+  reused 512 tokens on its second turn (`prompt_tokens` 616 -> 623,
+  `cached_tokens` 0 -> 512).
+- Batched HTTP serving qualification on `gfx1151` with `hipengine serve
+  --max-context-tokens 1024 --max-active-requests 4 --prefix-cache radix`
+  (eager load, startup scratch probe at width 4, startup chat and MTP smokes):
+  `/v1/models`, non-streaming and streaming `/v1/chat/completions`, four
+  concurrent chat requests and an explicit `speculative_mtp` request all
+  succeeded; startup took 12.92 s. The startup scratch probe validates width
+  and context against the four fixed resident slots, and explicit MTP keeps
+  its single-row legacy path while AR requests use the batched runner.
 
 ### Measured throughput
 
@@ -197,6 +223,22 @@ in a persistent process after load, prompt `"The capital of France is"`,
 | Autoregressive | 0.941 s | 25.5 tok/s |
 | Speculative MTP (depth 3) | 0.910 s | 26.4 tok/s |
 | Speculative MTP (adaptive depth) | 0.853 s | 28.1 tok/s |
+
+Batched AR decode was measured separately through `SubmitPollTextGenerator`
+with a persistent generator, four 64-token prompts and 32 generated tokens
+(`max_tokens=33` minus `max_tokens=1` prefill median, median of three runs,
+context 4096):
+
+| Resident capacity | Prefill (s) | Decode 32 steps (s) | Aggregate decode | Per-row decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.564 | 1.185 | 27.01 tok/s | 27.01 tok/s |
+| 2 | 1.128 | 1.586 | 40.36 tok/s | 20.18 tok/s |
+| 4 | 2.253 | 2.132 | 60.03 tok/s | 15.01 tok/s |
+
+The prefill column is sequential per request in the resident runner. Decode
+gains come from sharing dense projection and LM-head weight reads; routed
+expert banks, GDP recurrence and per-slot attention still scale with the
+number of active rows.
 
 Before the W8 trunk route, the same host measured 1.321 s AR (18.2 tok/s) and
 0.799 s adaptive MTP (30.1 tok/s) with the draft-only W8 LM head. The W8 trunk
@@ -241,13 +283,17 @@ elementwise/normalization glue.
 - **Backend coverage.** `gfx1151` is validated. A `gfx1100` generator factory
   is registered, but the path has not been exercised or measured there, and the
   MTP serving declaration admits `gfx1151` only.
-- **One resident request.** Batched decode needs paged attention. One
-  resident-session slot with 512-token prefill-boundary checkpoints is
-  supported (`resident_session_key`); multi-slot/paged prefix caching and true
-  concurrent decode need paged attention. Compact DMS, stream-many, logprobs,
-  grammar/tool constraints, multi-token stops, forced-token queues and
-  thinking budgets are refused with a named `NotImplementedError` by request
-  validation.
+- **Resident capacity up to four.** The scheduler-owned AR runner keeps one
+  contiguous GDP/MQA state slot per active request (up to four, default
+  capacity four; `max_active_requests` / `declare_serving_capacity` selects
+  1-4) and batches decode rows. MTP remains single-row, wider batches need
+  rowtile8/16 W8 kernels, and KVLiveSpans paged sparse MQA / shared paged KV
+  are not implemented. One resident-session prefix checkpoint (512-token
+  prefill boundaries) is shared across the slots; multi-slot prefix caching
+  and cross-session KV sharing remain open. Compact DMS, stream-many,
+  logprobs, grammar/tool constraints, multi-token stops, forced-token queues
+  and thinking budgets are refused with a named `NotImplementedError` by
+  request validation.
 - **Context qualification.** The resident context defaults to
   `min(max_position_embeddings, 8192)` and was exercised at the 2047/2048/2049
   dense-to-sparse boundary, 4096, 8180+12 to the 8192 limit, and long-retrieval
@@ -268,11 +314,10 @@ elementwise/normalization glue.
   a same-host llama.cpp/vLLM/Gufo comparator remain open; no installed engine
   supports the snapshot on this host. The measured numbers above are a
   bring-up baseline, not a published cross-engine result.
-- **HTTP serve qualification.** Single-request HTTP serving is qualified on
-  `gfx1151` for non-streaming, streaming, explicit MTP (including buffered
-  streaming), stateful session prefix reuse and serialized concurrent requests.
-  True concurrent continuous batching and paged KV remain open under the
-  one-resident-request limit.
+- **HTTP serve qualification.** HTTP serving is qualified on `gfx1151` for
+  non-streaming, streaming, explicit MTP (including buffered streaming),
+  stateful session prefix reuse and four concurrent AR requests through the
+  batched resident runner. Paged KV and batched MTP remain open.
 
 ## Usage
 

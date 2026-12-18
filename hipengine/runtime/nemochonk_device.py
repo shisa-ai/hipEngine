@@ -1166,6 +1166,15 @@ def _resolve_fp8_flags(
     return indexer, kv_cache
 
 
+@dataclass(frozen=True)
+class NemochonkBatchSegment:
+    """One request's contiguous token slice in a batched resident forward."""
+
+    slot: int
+    token_ids: tuple[int, ...]
+    start_pos: int
+
+
 class NemochonkDeviceRunner:
     """Single-sequence device runner for the NemoChonk text model."""
 
@@ -1185,6 +1194,7 @@ class NemochonkDeviceRunner:
         glue: NemochonkGlue | None = None,
         fp8_indexer: bool | None = None,
         fp8_kv_cache: bool | None = None,
+        state_slots: int = 1,
     ) -> None:
         self.spec = spec
         self.weights = weights
@@ -1192,6 +1202,9 @@ class NemochonkDeviceRunner:
         self.fp8_indexer, self.fp8_kv_cache = _resolve_fp8_flags(
             spec.dsa_fp8_indexer, spec.dsa_fp8_kv_cache, fp8_indexer, fp8_kv_cache
         )
+        self.state_slots = int(state_slots)
+        if self.state_slots < 1 or self.state_slots > 8:
+            raise ValueError("state_slots must be in 1..8")
         if spec.index_topk > 2048:
             raise NemochonkCapabilityMiss(
                 f"index_topk={spec.index_topk} exceeds the 2048-key attention tile"
@@ -1221,7 +1234,7 @@ class NemochonkDeviceRunner:
         self.allocator = DeviceAllocator(self.runtime)
         self.position = 0
         self._exact_arithmetic = False
-        self._prefix_checkpoint_entries: list[tuple[int, int, int]] | None = None
+        self._prefix_checkpoint_entries: list[tuple[int, int]] | None = None
         self.prefix_checkpoint_position = 0
         self._allocate_workspace()
         self._allocate_state()
@@ -1333,10 +1346,9 @@ class NemochonkDeviceRunner:
         self._logits_multi_host = np.zeros((8, spec.vocab_size), dtype=np.float32)
         self._argmax_host = np.zeros(8, dtype=np.int32)
 
-    def _allocate_state(self) -> None:
+    def _allocate_state_slot(self) -> dict[str, Any]:
         spec = self.spec
-        self.state: dict[str, Any] = {"gdp": {}, "mqa": {}}
-        self.max_snapshot_tokens = 8
+        state: dict[str, Any] = {"gdp": {}, "mqa": {}}
         for block in spec.blocks:
             if block.is_gdp:
                 conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
@@ -1354,7 +1366,7 @@ class NemochonkDeviceRunner:
                 state_snap = self.allocator.alloc(
                     self.max_snapshot_tokens * state_bytes, zero=True
                 )
-                self.state["gdp"][block.index] = (
+                state["gdp"][block.index] = (
                     conv_history,
                     gdp_state,
                     conv_snap,
@@ -1400,7 +1412,7 @@ class NemochonkDeviceRunner:
                 else:
                     idx_cache = 0
                     idx_scales = 0
-                self.state["mqa"][block.index] = (
+                state["mqa"][block.index] = (
                     k_cache,
                     v_cache,
                     idx_cache,
@@ -1408,12 +1420,17 @@ class NemochonkDeviceRunner:
                     v_scales,
                     idx_scales,
                 )
+        return state
 
-    def _ensure_prefix_checkpoint(self) -> list[tuple[int, int, int]]:
-        if self._prefix_checkpoint_entries is not None:
-            return self._prefix_checkpoint_entries
+    def _allocate_state(self) -> None:
+        self.max_snapshot_tokens = 8
+        self._state_slots = [self._allocate_state_slot() for _ in range(self.state_slots)]
+        self.state = self._state_slots[0]
+
+    def _state_entries_for_slot(self, slot: int) -> list[tuple[int, int]]:
         spec = self.spec
-        entries: list[tuple[int, int, int]] = []
+        state = self._state_slots[int(slot)]
+        entries: list[tuple[int, int]] = []
         conv_bytes = (spec.gdp_conv_kernel - 1) * spec.gdp_conv_dim * 2
         state_bytes = (
             spec.gdp_v_heads
@@ -1421,9 +1438,9 @@ class NemochonkDeviceRunner:
             * spec.gdp_qk_head_dim
             * 4
         )
-        for conv_history, gdp_state, _conv_snap, _state_snap in self.state["gdp"].values():
-            entries.append((conv_history, self.allocator.alloc(conv_bytes, zero=True), conv_bytes))
-            entries.append((gdp_state, self.allocator.alloc(state_bytes, zero=True), state_bytes))
+        for conv_history, gdp_state, _conv_snap, _state_snap in state["gdp"].values():
+            entries.append((conv_history, conv_bytes))
+            entries.append((gdp_state, state_bytes))
         kv_blocks = _fp8_kv_block_count(spec.kv_width)
         kv_bytes = self.context_length * spec.kv_width * (
             1 if self.fp8_kv_cache else 2
@@ -1440,43 +1457,57 @@ class NemochonkDeviceRunner:
             k_scales,
             v_scales,
             idx_scales,
-        ) in self.state["mqa"].values():
-            entries.append((k_cache, self.allocator.alloc(kv_bytes, zero=True), kv_bytes))
-            entries.append((v_cache, self.allocator.alloc(kv_bytes, zero=True), kv_bytes))
+        ) in state["mqa"].values():
+            entries.append((k_cache, kv_bytes))
+            entries.append((v_cache, kv_bytes))
             if idx_cache:
-                entries.append((idx_cache, self.allocator.alloc(idx_bytes, zero=True), idx_bytes))
+                entries.append((idx_cache, idx_bytes))
             if k_scales:
-                entries.append((k_scales, self.allocator.alloc(scale_bytes, zero=True), scale_bytes))
+                entries.append((k_scales, scale_bytes))
             if v_scales:
-                entries.append((v_scales, self.allocator.alloc(scale_bytes, zero=True), scale_bytes))
+                entries.append((v_scales, scale_bytes))
             if idx_scales:
-                entries.append(
-                    (idx_scales, self.allocator.alloc(idx_scale_bytes, zero=True), idx_scale_bytes)
-                )
+                entries.append((idx_scales, idx_scale_bytes))
+        return entries
+
+    def _ensure_prefix_checkpoint(self) -> list[tuple[int, int]]:
+        if self._prefix_checkpoint_entries is not None:
+            return self._prefix_checkpoint_entries
+        entries = [
+            (self.allocator.alloc(nbytes, zero=True), nbytes)
+            for _live, nbytes in self._state_entries_for_slot(0)
+        ]
         self._prefix_checkpoint_entries = entries
         return entries
 
-    def save_prefix_checkpoint(self, position: int) -> None:
-        """Save the full resident GDP/KV state at a prefill chunk boundary."""
+    def save_prefix_checkpoint(self, position: int, *, slot: int = 0) -> None:
+        """Save the full resident GDP/KV state of one slot at a boundary."""
 
         position = int(position)
         if position <= 0 or position > self.context_length:
             raise ValueError(
                 f"prefix checkpoint position {position} is outside 1..{self.context_length}"
             )
-        entries = self._ensure_prefix_checkpoint()
-        for live, saved, nbytes in entries:
+        saved_entries = self._ensure_prefix_checkpoint()
+        live_entries = self._state_entries_for_slot(slot)
+        if len(saved_entries) != len(live_entries):
+            raise RuntimeError("prefix checkpoint state layout changed")
+        for (live, live_bytes), (saved, saved_bytes) in zip(
+            live_entries, saved_entries, strict=True
+        ):
+            if live_bytes != saved_bytes:
+                raise RuntimeError("prefix checkpoint state size changed")
             _memcpy_async_or_sync(
                 self.runtime,
                 saved,
                 live,
-                nbytes,
+                live_bytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
         self.prefix_checkpoint_position = position
 
-    def restore_prefix_checkpoint(self, position: int) -> bool:
-        """Restore a saved state and position; returns False when unavailable."""
+    def restore_prefix_checkpoint(self, position: int, *, slot: int = 0) -> bool:
+        """Restore a saved state into one slot; returns False when unavailable."""
 
         position = int(position)
         if (
@@ -1485,24 +1516,33 @@ class NemochonkDeviceRunner:
             or position != self.prefix_checkpoint_position
         ):
             return False
-        for live, saved, nbytes in self._prefix_checkpoint_entries:
+        saved_entries = self._prefix_checkpoint_entries
+        live_entries = self._state_entries_for_slot(slot)
+        if len(saved_entries) != len(live_entries):
+            return False
+        for (live, live_bytes), (saved, saved_bytes) in zip(
+            live_entries, saved_entries, strict=True
+        ):
+            if live_bytes != saved_bytes:
+                return False
             _memcpy_async_or_sync(
                 self.runtime,
                 live,
                 saved,
-                nbytes,
+                live_bytes,
                 HipMemcpyKind.DEVICE_TO_DEVICE,
             )
-        self.position = position
+        if int(slot) == 0:
+            self.position = position
         return True
 
     def clear_prefix_checkpoint(self) -> None:
         self.prefix_checkpoint_position = 0
 
     # -- lifecycle ---------------------------------------------------------
-    def reset(self) -> None:
-        self.position = 0
-        for conv_history, gdp_state, _conv_snap, _state_snap in self.state["gdp"].values():
+    def reset_slot(self, slot: int = 0) -> None:
+        state = self._state_slots[int(slot)]
+        for conv_history, gdp_state, _conv_snap, _state_snap in state["gdp"].values():
             self.runtime.memset(
                 conv_history, 0, (self.spec.gdp_conv_kernel - 1) * self.spec.gdp_conv_dim * 2
             )
@@ -1529,7 +1569,7 @@ class NemochonkDeviceRunner:
             k_scales,
             v_scales,
             idx_scales,
-        ) in self.state["mqa"].values():
+        ) in state["mqa"].values():
             self.runtime.memset(k_cache, 0, kv_bytes)
             self.runtime.memset(v_cache, 0, kv_bytes)
             if k_scales:
@@ -1540,6 +1580,11 @@ class NemochonkDeviceRunner:
                 self.runtime.memset(idx_cache, 0, idx_bytes)
             if idx_scales:
                 self.runtime.memset(idx_scales, 0, self.context_length * 4)
+
+    def reset(self) -> None:
+        self.position = 0
+        for slot in range(self.state_slots):
+            self.reset_slot(slot)
 
     def restore_gdp_snapshot(self, accepted_tokens: int) -> None:
         """Restore GDP conv/recurrence state to after ``accepted_tokens`` rows."""
@@ -1659,35 +1704,25 @@ class NemochonkDeviceRunner:
                 x, weight, out, 1, in_features, out_features, runtime=self.runtime
             )
             return
-        if self._exact_arithmetic:
-            for offset in range(0, rows, 4):
-                part = min(4, rows - offset)
-                xo = x + offset * in_features * 2
-                oo = out + offset * out_features * 4
-                if part == 1:
-                    dense_gemv_bf16_f32_out(
-                        xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
-                    )
-                elif part == 4 and in_features % 8 == 0:
-                    dense_gemv_bf16_f32_out_rowtile4_full(
-                        xo, weight, oo, in_features, out_features, runtime=self.runtime
-                    )
-                else:
-                    dense_gemv_bf16_f32_out_rowtile4(
-                        xo, weight, oo, part, in_features, out_features, runtime=self.runtime
-                    )
-            return
-        chunk = 8
-        for offset in range(0, rows, chunk):
-            part = min(chunk, rows - offset)
-            self.glue.gemv_bf16_f32_multirow(
-                x + offset * in_features * 2,
-                weight,
-                out + offset * out_features * 4,
-                part,
-                in_features,
-                out_features,
-            )
+        # The 4-row tile keeps each row's K traversal and reduction order
+        # identical to the single-row kernel while reading the weight once per
+        # tile; it is both faster and bit-compatible with c1 decode.
+        for offset in range(0, rows, 4):
+            part = min(4, rows - offset)
+            xo = x + offset * in_features * 2
+            oo = out + offset * out_features * 4
+            if part == 1:
+                dense_gemv_bf16_f32_out(
+                    xo, weight, oo, 1, in_features, out_features, runtime=self.runtime
+                )
+            elif part == 4 and in_features % 8 == 0:
+                dense_gemv_bf16_f32_out_rowtile4_full(
+                    xo, weight, oo, in_features, out_features, runtime=self.runtime
+                )
+            else:
+                dense_gemv_bf16_f32_out_rowtile4(
+                    xo, weight, oo, part, in_features, out_features, runtime=self.runtime
+                )
 
     def _copy_rows(self, src: int, src_stride: int, dst: int, dst_stride: int, tokens: int,
                    width: int, src_offset: int = 0) -> None:
@@ -1700,6 +1735,8 @@ class NemochonkDeviceRunner:
         normed_ptr: int,
         start_pos: int,
         tokens: int,
+        *,
+        slot: int = 0,
     ) -> None:
         spec = self.spec
         w = self.weights
@@ -1722,8 +1759,9 @@ class NemochonkDeviceRunner:
             spec.index_head_dim,
             0,
         )
-        idx_k_cache = self.state["mqa"][b][2]
-        idx_k_scales = self.state["mqa"][b][5]
+        state = self._state_slots[int(slot)]
+        idx_k_cache = state["mqa"][b][2]
+        idx_k_scales = state["mqa"][b][5]
         if self.fp8_indexer:
             if spec.index_head_dim <= 256:
                 self.glue.indexer_k_norm_append_fp8(
@@ -1777,6 +1815,8 @@ class NemochonkDeviceRunner:
         normed_ptr: int,
         start_pos: int,
         tokens: int,
+        *,
+        slot: int = 0,
     ) -> int:
         spec = self.spec
         block_spec = spec.blocks[block]
@@ -1791,8 +1831,9 @@ class NemochonkDeviceRunner:
         w = self.weights
         b = block_spec.index
         idx_wq_b = w.ptr(f"b{b}.idx_wq_b")
-        idx_k_cache = self.state["mqa"][b][2]
-        idx_k_scales = self.state["mqa"][b][5]
+        state = self._state_slots[int(slot)]
+        idx_k_cache = state["mqa"][b][2]
+        idx_k_scales = state["mqa"][b][5]
         idx_width = spec.index_n_heads * spec.index_head_dim
         idx_wk_width = spec.index_head_dim + spec.index_n_heads
         weights_scale = float(
@@ -2592,6 +2633,664 @@ class NemochonkDeviceRunner:
             hidden_f32 = bf16_bits_to_float32(hidden_out.reshape(-1)).reshape(tokens, hidden)
             return logits, hidden_f32
         return logits
+
+
+
+    def copy_logits_row(self, logits_ptr: int, row_index: int, rows: int) -> np.ndarray:
+        if row_index < 0 or row_index >= rows:
+            raise ValueError("logits row index out of range")
+        if not logits_ptr:
+            raise ValueError("copy_logits_row needs a device logits pointer")
+        host = np.empty((self.spec.vocab_size,), dtype=np.float32)
+        self.runtime.memcpy(
+            host.ctypes.data,
+            int(logits_ptr) + int(row_index) * self.spec.vocab_size * 4,
+            host.nbytes,
+            HipMemcpyKind.DEVICE_TO_HOST,
+        )
+        return host
+
+    def forward_batch(
+        self,
+        segments: Sequence[NemochonkBatchSegment],
+        *,
+        all_logits: bool = False,
+        compute_logits: bool = True,
+        return_hidden: bool = False,
+        hidden_dst: int = 0,
+        exact_arithmetic: bool = False,
+    ) -> tuple[int, int]:
+        """Run one batched resident forward over per-slot token segments.
+
+        Each segment carries its own state slot and start position, so decode
+        rows for independent requests share every weight read while keeping
+        GDP/MQA state isolated.
+        """
+
+        previous_exact = self._exact_arithmetic
+        self._exact_arithmetic = bool(exact_arithmetic)
+        try:
+            return self._forward_batch_impl(
+                segments,
+                all_logits=all_logits,
+                compute_logits=compute_logits,
+                return_hidden=return_hidden,
+                device_outputs=True,
+                hidden_dst=int(hidden_dst),
+            )
+        finally:
+            self._exact_arithmetic = previous_exact
+
+    def _forward_batch_impl(
+        self,
+        segments: Sequence[NemochonkBatchSegment],
+        *,
+        all_logits: bool = False,
+        compute_logits: bool = True,
+        return_hidden: bool = False,
+        device_outputs: bool = True,
+        hidden_dst: int = 0,
+    ) -> Any:
+        spec = self.spec
+        w = self.weights
+        if not segments:
+            raise ValueError("forward_batch needs at least one segment")
+        parsed: list[tuple[int, np.ndarray, int, int, int]] = []
+        total_tokens = 0
+        for segment in segments:
+            slot = int(segment.slot)
+            if slot < 0 or slot >= self.state_slots:
+                raise ValueError(
+                    f"state slot {slot} is outside 0..{self.state_slots - 1}"
+                )
+            ids = _validate_token_ids(segment.token_ids, spec.vocab_size)
+            rows = len(ids)
+            if rows <= 0:
+                raise ValueError("forward_batch segments need at least one token")
+            start_pos = int(segment.start_pos)
+            if start_pos < 0 or start_pos + rows > self.context_length:
+                raise ValueError(
+                    f"positions {start_pos}..{start_pos + rows - 1} exceed context "
+                    f"{self.context_length}"
+                )
+            parsed.append((slot, ids, start_pos, rows, total_tokens))
+            total_tokens += rows
+        if total_tokens > self.max_tokens:
+            raise ValueError(
+                f"forward_batch accepts at most {self.max_tokens} tokens per call, got {total_tokens}"
+            )
+        if all_logits and total_tokens > 8:
+            raise ValueError("device all_logits supports at most eight rows")
+        if len(parsed) == 1:
+            all_ids = parsed[0][1]
+        else:
+            all_ids = np.concatenate([item[1] for item in parsed])
+        _upload_token_ids(self.runtime, self.ws["ids"], self._ids_host, all_ids)
+        self.glue.embed(
+            w.ptr("embed"), self.ws["ids"], self.ws["embed"], total_tokens, spec.hidden_size
+        )
+        self.glue.repeat_streams(
+            self.ws["embed"],
+            self.ws["streams_a"],
+            total_tokens,
+            spec.hidden_size,
+            spec.num_residual_streams,
+        )
+        streams = self.ws["streams_a"]
+        next_streams = self.ws["streams_b"]
+        hidden = spec.hidden_size
+        streams_count = spec.num_residual_streams
+        blocks = spec.blocks
+
+        def next_read_target(block_pos: int, for_ffn: bool):
+            block = blocks[block_pos]
+            if not for_ffn and block.has_ffn:
+                b = block.index
+                return (
+                    self.ws["ffn_input"],
+                    w.ptr(f"b{b}.ffn_read"),
+                    w.ptr(f"b{b}.post_norm"),
+                    0,
+                    0,
+                    0,
+                )
+            if block_pos + 1 < len(blocks):
+                nb = blocks[block_pos + 1]
+                nbi = nb.index
+                if nb.is_moe:
+                    return (
+                        self.ws["normed"],
+                        w.ptr(f"b{nbi}.attn_read"),
+                        w.ptr(f"b{nbi}.input_norm"),
+                        w.ptr(f"b{nbi}.shortcut_read"),
+                        w.ptr(f"b{nbi}.shortcut_norm"),
+                        self.ws["shortcut_normed"],
+                    )
+                return (
+                    self.ws["normed"],
+                    w.ptr(f"b{nbi}.attn_read"),
+                    w.ptr(f"b{nbi}.input_norm"),
+                    0,
+                    0,
+                    0,
+                )
+            return (
+                self.ws["final_hidden"],
+                w.ptr("final_read"),
+                w.ptr("final_norm"),
+                0,
+                0,
+                0,
+            )
+
+        def wide_write_fused(
+            streams_in, update, extra_update, write_logit, retention_logit, out,
+            has_extra, target,
+        ):
+            next_out, next_logit, next_norm, next_slogit, next_snorm, next_sout = target
+            self.glue.wide_write(
+                streams_in,
+                update,
+                extra_update,
+                write_logit,
+                retention_logit,
+                spec.wide_residual_max_forget,
+                out,
+                total_tokens,
+                hidden,
+                streams_count,
+                has_extra,
+                next_logit,
+                next_norm,
+                next_out,
+                next_slogit,
+                next_snorm,
+                next_sout,
+                spec.rms_norm_eps,
+            )
+
+        if blocks:
+            first = blocks[0]
+            fb = first.index
+            if first.is_moe:
+                self.glue.wide_read(
+                    streams,
+                    w.ptr(f"b{fb}.attn_read"),
+                    w.ptr(f"b{fb}.input_norm"),
+                    self.ws["normed"],
+                    total_tokens,
+                    hidden,
+                    streams_count,
+                    spec.rms_norm_eps,
+                    w.ptr(f"b{fb}.shortcut_read"),
+                    w.ptr(f"b{fb}.shortcut_norm"),
+                    self.ws["shortcut_normed"],
+                )
+            else:
+                self.glue.wide_read(
+                    streams,
+                    w.ptr(f"b{fb}.attn_read"),
+                    w.ptr(f"b{fb}.input_norm"),
+                    self.ws["normed"],
+                    total_tokens,
+                    hidden,
+                    streams_count,
+                    spec.rms_norm_eps,
+                )
+        else:
+            self.glue.wide_read(
+                streams,
+                w.ptr("final_read"),
+                w.ptr("final_norm"),
+                self.ws["final_hidden"],
+                total_tokens,
+                hidden,
+                streams_count,
+                spec.rms_norm_eps,
+            )
+
+        for block_pos, block in enumerate(blocks):
+            b = block.index
+            mixer_next = next_read_target(block_pos, False)
+            if block.is_gdp:
+                in_rows = spec.gdp_conv_dim + spec.gdp_output_dim
+                self._gemm_bf16(
+                    self.ws["normed"], w.ptr(f"b{b}.gdp_in_proj"), self.ws["gdp_in"],
+                    total_tokens, hidden, in_rows,
+                )
+                decay_beta_rows = (
+                    spec.gdp_v_heads + spec.gdp_v_heads * spec.gdp_num_householder
+                )
+                self._gemm_bf16(
+                    self.ws["normed"], w.ptr(f"b{b}.gdp_decay_beta"),
+                    self.ws["decay_beta"], total_tokens, hidden, decay_beta_rows,
+                )
+                self._copy_rows(
+                    self.ws["gdp_in"], in_rows, self.ws["gdp_gate"],
+                    spec.gdp_output_dim, total_tokens, spec.gdp_output_dim,
+                    spec.gdp_conv_dim,
+                )
+                for slot, _ids, start_pos, rows, row_offset in parsed:
+                    state = self._state_slots[slot]
+                    conv_history, gdp_state, _conv_snap, _state_snap = state["gdp"][b]
+                    self.glue.gdp_conv(
+                        self.ws["gdp_in"] + row_offset * in_rows * 2,
+                        w.ptr(f"b{b}.gdp_conv_w"),
+                        conv_history,
+                        self.ws["gdp_conv"] + row_offset * spec.gdp_conv_dim * 2,
+                        rows,
+                        spec.gdp_conv_dim,
+                        spec.gdp_conv_kernel,
+                        in_rows,
+                        0,
+                        0,
+                    )
+                    decay_ptr = self.ws["decay_beta"] + row_offset * decay_beta_rows * 2
+                    recurrence_args = (
+                        self.ws["gdp_conv"] + row_offset * spec.gdp_conv_dim * 2,
+                        decay_ptr,
+                        decay_ptr + spec.gdp_v_heads * 2,
+                        w.ptr(f"b{b}.gdp_a_log"),
+                        w.ptr(f"b{b}.gdp_dt_bias"),
+                        gdp_state,
+                        self.ws["gdp_core"] + row_offset * spec.gdp_output_dim * 2,
+                        rows,
+                        spec.gdp_v_heads,
+                        spec.gdp_qk_head_dim,
+                        spec.gdp_v_head_dim,
+                        spec.gdp_num_householder,
+                        decay_beta_rows,
+                        decay_beta_rows,
+                        0,
+                        0,
+                    )
+                    if (
+                        rows >= self.GDP_PREFILL_MIN_TOKENS
+                        and not self._exact_arithmetic
+                        and spec.gdp_num_householder <= self.GDP_PREFILL_MAX_HOUSEHOLDER
+                    ):
+                        self.glue.gdp_recurrence_prefill(*recurrence_args)
+                    else:
+                        self.glue.gdp_recurrence(*recurrence_args)
+                self.glue.group_rms_norm_gated(
+                    self.ws["gdp_core"],
+                    self.ws["gdp_gate"],
+                    w.ptr(f"b{b}.gdp_o_norm"),
+                    self.ws["gdp_gated"],
+                    total_tokens,
+                    spec.gdp_v_heads,
+                    spec.gdp_v_head_dim,
+                    spec.rms_norm_eps,
+                )
+                self._gemm_bf16(
+                    self.ws["gdp_gated"], w.ptr(f"b{b}.gdp_o_proj"),
+                    self.ws["update"], total_tokens, spec.gdp_output_dim, hidden,
+                )
+                wide_write_fused(
+                    streams,
+                    self.ws["update"],
+                    0,
+                    w.ptr(f"b{b}.attn_write"),
+                    w.ptr(f"b{b}.attn_ret"),
+                    next_streams,
+                    0,
+                    mixer_next,
+                )
+            else:
+                q_width = spec.q_width
+                kv_width = spec.kv_width
+                qkv_rows = q_width + 2 * kv_width
+                self._gemm_bf16(
+                    self.ws["normed"], w.ptr(f"b{b}.qkv"), self.ws["qkv"],
+                    total_tokens, hidden, qkv_rows,
+                )
+                self._copy_rows(
+                    self.ws["qkv"], qkv_rows, self.ws["q"], q_width,
+                    total_tokens, q_width, 0,
+                )
+                self._copy_rows(
+                    self.ws["qkv"], qkv_rows, self.ws["k"], kv_width,
+                    total_tokens, kv_width, q_width,
+                )
+                self._copy_rows(
+                    self.ws["qkv"], qkv_rows, self.ws["v"], kv_width,
+                    total_tokens, kv_width, q_width + kv_width,
+                )
+                scale = float(spec.head_dim ** -0.5)
+                for slot, _ids, start_pos, rows, row_offset in parsed:
+                    state = self._state_slots[slot]
+                    (
+                        k_cache,
+                        v_cache,
+                        _idx_cache,
+                        k_scales,
+                        v_scales,
+                        _idx_scales,
+                    ) = state["mqa"][b]
+                    k_ptr = self.ws["k"] + row_offset * kv_width * 2
+                    v_ptr = self.ws["v"] + row_offset * kv_width * 2
+                    q_ptr = self.ws["q"] + row_offset * q_width * 2
+                    out_ptr = self.ws["attn_out"] + row_offset * q_width * 2
+                    normed_ptr = self.ws["normed"] + row_offset * hidden * 2
+                    if self.fp8_kv_cache:
+                        self.glue.mqa_kv_append_fp8(
+                            k_ptr,
+                            v_ptr,
+                            k_cache,
+                            v_cache,
+                            k_scales,
+                            v_scales,
+                            start_pos,
+                            rows,
+                            kv_width,
+                            _fp8_kv_block_count(kv_width),
+                            spec.dsa_fp8_kv_cache_scale_floor,
+                        )
+                    else:
+                        self.glue.mqa_kv_append(
+                            k_ptr, v_ptr, k_cache, v_cache,
+                            start_pos, rows, kv_width,
+                        )
+                    if block.has_indexer:
+                        self._prepare_indexer_k(
+                            b, normed_ptr, start_pos, rows, slot=slot
+                        )
+                    use_flash = (
+                        rows >= self.MQA_FLASH_MIN_TOKENS
+                        and spec.head_dim % 8 == 0
+                    )
+                    if start_pos + rows <= min(spec.index_topk, 2048):
+                        if use_flash:
+                            if self.fp8_kv_cache:
+                                self.glue.mqa_flash_attention_fp8(
+                                    q_ptr, k_cache, v_cache, k_scales, v_scales,
+                                    0, out_ptr, rows, start_pos,
+                                    spec.num_attention_heads, spec.head_dim, 0, scale, 0,
+                                )
+                            else:
+                                self.glue.mqa_flash_attention(
+                                    q_ptr, k_cache, v_cache, 0, out_ptr,
+                                    rows, start_pos, spec.num_attention_heads, spec.head_dim,
+                                    0, scale, 0,
+                                )
+                        else:
+                            if self.fp8_kv_cache:
+                                self.glue.mqa_dense_attention_fp8(
+                                    q_ptr, k_cache, v_cache, k_scales, v_scales,
+                                    out_ptr, rows, start_pos,
+                                    spec.num_attention_heads, spec.head_dim, scale,
+                                )
+                            else:
+                                self.glue.mqa_dense_attention(
+                                    q_ptr, k_cache, v_cache, out_ptr,
+                                    rows, start_pos, spec.num_attention_heads, spec.head_dim,
+                                    scale,
+                                )
+                    else:
+                        indices = self._select_indices(
+                            b, normed_ptr, start_pos, rows, slot=slot
+                        )
+                        if use_flash:
+                            if self.fp8_kv_cache:
+                                self.glue.mqa_flash_attention_fp8(
+                                    q_ptr, k_cache, v_cache, k_scales, v_scales,
+                                    indices, out_ptr, rows, 0,
+                                    spec.num_attention_heads, spec.head_dim,
+                                    spec.index_topk, scale, 1,
+                                )
+                            else:
+                                self.glue.mqa_flash_attention(
+                                    q_ptr, k_cache, v_cache, indices, out_ptr,
+                                    rows, 0, spec.num_attention_heads, spec.head_dim,
+                                    spec.index_topk, scale, 1,
+                                )
+                        else:
+                            if self.fp8_kv_cache:
+                                self.glue.mqa_sparse_attention_fp8(
+                                    q_ptr, k_cache, v_cache, k_scales, v_scales,
+                                    indices, out_ptr, rows,
+                                    spec.num_attention_heads, spec.head_dim,
+                                    spec.index_topk, scale,
+                                )
+                            else:
+                                self.glue.mqa_sparse_attention(
+                                    q_ptr, k_cache, v_cache, indices, out_ptr,
+                                    rows, spec.num_attention_heads, spec.head_dim,
+                                    spec.index_topk, scale,
+                                )
+                self._gemm_bf16(
+                    self.ws["attn_out"], w.ptr(f"b{b}.attn_o_proj"),
+                    self.ws["update"], total_tokens, q_width, hidden,
+                )
+                wide_write_fused(
+                    streams,
+                    self.ws["update"],
+                    0,
+                    w.ptr(f"b{b}.attn_write"),
+                    w.ptr(f"b{b}.attn_ret"),
+                    next_streams,
+                    0,
+                    mixer_next,
+                )
+            streams, next_streams = next_streams, streams
+            if not block.has_ffn:
+                continue
+            ffn_next = next_read_target(block_pos, True)
+            if block.ffn == "dense":
+                inter = spec.intermediate_size
+                self._gemm_bf16(
+                    self.ws["ffn_input"], w.ptr(f"b{b}.ffn_w1"), self.ws["ffn_hidden"],
+                    total_tokens, hidden, inter,
+                )
+                self.glue.clamped_relu2(
+                    self.ws["ffn_hidden"], self.ws["ffn_hidden"],
+                    total_tokens * inter, spec.activation_clamp_scale,
+                )
+                self._gemm_bf16(
+                    self.ws["ffn_hidden"], w.ptr(f"b{b}.ffn_w2"), self.ws["ffn_update"],
+                    total_tokens, inter, hidden,
+                )
+                wide_write_fused(
+                    streams,
+                    self.ws["ffn_update"],
+                    0,
+                    w.ptr(f"b{b}.ffn_write"),
+                    w.ptr(f"b{b}.ffn_ret"),
+                    next_streams,
+                    0,
+                    ffn_next,
+                )
+            else:
+                latent = spec.expert_latent_dim
+                self._gemm_bf16(
+                    self.ws["shortcut_normed"], w.ptr(f"b{b}.routed_down"),
+                    self.ws["routed_in"], total_tokens, hidden, latent,
+                )
+                self._gemm_f32(
+                    self.ws["shortcut_normed"], w.ptr(f"b{b}.gate_w"),
+                    self.ws["router_logits"], total_tokens, hidden, spec.num_experts,
+                )
+                top_k = spec.num_experts_per_tok
+                expert_hidden = spec.expert_hidden_dim
+                bank_w1 = w.ptr(f"b{b}.expert_w1")
+                bank_s1 = w.ptr(f"b{b}.expert_w1_scale")
+                bank_w2 = w.ptr(f"b{b}.expert_w2")
+                bank_s2 = w.ptr(f"b{b}.expert_w2_scale")
+                bias_ptr = (
+                    w.ptr(f"b{b}.router_bias")
+                    if spec.use_load_balancing_bias
+                    else 0
+                )
+                self.glue.router_topk(
+                    self.ws["router_logits"],
+                    bias_ptr,
+                    self.ws["router_ids"],
+                    self.ws["router_weights"],
+                    total_tokens,
+                    spec.num_experts,
+                    top_k,
+                    1 if spec.scoring_func == "softmax" else 0,
+                    1 if spec.use_load_balancing_bias else 0,
+                    1 if spec.router_bias_space == "logit" else 0,
+                    spec.routed_scale,
+                )
+                if total_tokens <= self.GROUPED_MAX_TOKENS:
+                    self.glue.mxfp4_grouped_relu2(
+                        self.ws["routed_in"],
+                        bank_w1,
+                        bank_s1,
+                        self.ws["router_ids"],
+                        self.ws["grouped_hidden"],
+                        total_tokens,
+                        top_k,
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                    self.glue.mxfp4_grouped_accum(
+                        self.ws["grouped_hidden"],
+                        bank_w2,
+                        bank_s2,
+                        self.ws["router_ids"],
+                        self.ws["router_weights"],
+                        self.ws["grouped_accum"],
+                        total_tokens,
+                        top_k,
+                        expert_hidden,
+                        latent,
+                    )
+                    self.glue.grouped_reduce(
+                        self.ws["grouped_accum"],
+                        self.ws["routed_latent"],
+                        total_tokens,
+                        top_k,
+                        latent,
+                    )
+                else:
+                    pairs = total_tokens * top_k
+                    self.glue.sort_pairs_by_expert(
+                        self.ws["router_ids"],
+                        self.ws["router_weights"],
+                        pairs,
+                        spec.num_experts,
+                        top_k,
+                        self.ws["expert_offsets"],
+                        self.ws["sorted_tokens"],
+                        self.ws["sorted_weights"],
+                        self.ws["sorted_orig"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                    )
+                    self.glue.sorted_mxfp4_relu2(
+                        self.ws["routed_in"],
+                        bank_w1,
+                        bank_s1,
+                        self.ws["sorted_tokens"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                        self.ws["pair_hidden"],
+                        latent,
+                        expert_hidden,
+                        spec.activation_clamp_scale,
+                    )
+                    self.glue.sorted_mxfp4_accum(
+                        self.ws["pair_hidden"],
+                        bank_w2,
+                        bank_s2,
+                        self.ws["sorted_orig"],
+                        self.ws["sorted_weights"],
+                        self.ws["chunk_expert"],
+                        self.ws["chunk_start"],
+                        self.ws["chunk_rows"],
+                        self.ws["chunk_count"],
+                        self.ws["pair_accum"],
+                        expert_hidden,
+                        latent,
+                    )
+                    self.glue.grouped_reduce(
+                        self.ws["pair_accum"],
+                        self.ws["routed_latent"],
+                        total_tokens,
+                        top_k,
+                        latent,
+                    )
+                self.glue.rms_norm(
+                    self.ws["routed_latent"],
+                    w.ptr(f"b{b}.routed_norm"),
+                    self.ws["routed_latent_norm"],
+                    total_tokens,
+                    latent,
+                    spec.rms_norm_eps,
+                )
+                self._gemm_bf16(
+                    self.ws["routed_latent_norm"], w.ptr(f"b{b}.routed_up"),
+                    self.ws["routed_update"], total_tokens, latent, hidden,
+                )
+                shared_inter = spec.expert_hidden_dim * spec.num_shared_experts
+                self._gemm_bf16(
+                    self.ws["ffn_input"], w.ptr(f"b{b}.shared_w1"),
+                    self.ws["ffn_hidden"], total_tokens, hidden, shared_inter,
+                )
+                self.glue.clamped_relu2(
+                    self.ws["ffn_hidden"], self.ws["ffn_hidden"],
+                    total_tokens * shared_inter, spec.activation_clamp_scale,
+                )
+                self._gemm_bf16(
+                    self.ws["ffn_hidden"], w.ptr(f"b{b}.shared_w2"),
+                    self.ws["ffn_update"], total_tokens, shared_inter, hidden,
+                )
+                wide_write_fused(
+                    streams,
+                    self.ws["routed_update"],
+                    self.ws["ffn_update"],
+                    w.ptr(f"b{b}.ffn_write"),
+                    w.ptr(f"b{b}.ffn_ret"),
+                    next_streams,
+                    1,
+                    ffn_next,
+                )
+            streams, next_streams = next_streams, streams
+        hidden_ptr = 0
+        if hidden_dst:
+            if hidden_dst != self.ws["final_hidden"]:
+                _memcpy_async_or_sync(
+                    self.runtime,
+                    int(hidden_dst),
+                    self.ws["final_hidden"],
+                    total_tokens * hidden * 2,
+                    HipMemcpyKind.DEVICE_TO_DEVICE,
+                )
+            hidden_ptr = int(hidden_dst)
+        elif return_hidden:
+            hidden_ptr = self.ws["final_hidden"]
+        if device_outputs:
+            if not compute_logits:
+                return 0, hidden_ptr
+            lm_head = w.ptr("lm_head")
+            if all_logits:
+                self._gemm_f32(
+                    self.ws["final_hidden"],
+                    lm_head,
+                    self.ws["logits"],
+                    total_tokens,
+                    hidden,
+                    spec.vocab_size,
+                )
+            else:
+                self._gemm_f32(
+                    self.ws["final_hidden"] + (total_tokens - 1) * hidden * 2,
+                    lm_head,
+                    self.ws["logits"],
+                    1,
+                    hidden,
+                    spec.vocab_size,
+                )
+            return self.ws["logits"], hidden_ptr
+        raise NotImplementedError("forward_batch host outputs are not supported")
 
 
 

@@ -26,6 +26,7 @@ def _build_runner(
     *,
     use_w8_trunk: bool = False,
     context_length: int = 128,
+    state_slots: int = 1,
     **params_overrides,
 ):
     from hipengine.loading.nemochonk import NemochonkHostWeights, load_nemochonk_spec
@@ -45,7 +46,7 @@ def _build_runner(
         spec, index, target_arch="gfx1151", use_w8_trunk=use_w8_trunk
     )
     runner = NemochonkDeviceRunner(
-        spec, device_weights, context_length=context_length
+        spec, device_weights, context_length=context_length, state_slots=state_slots
     )
     return spec, host, device_weights, runner
 
@@ -1859,3 +1860,226 @@ def test_device_runners_reject_out_of_range_token_ids(tmp_path: Path):
     finally:
         runner.close()
         weights.free()
+
+
+@pytest.mark.parametrize("use_w8_trunk", [False, True])
+def test_device_batch_segments_keep_per_slot_state(
+    tmp_path: Path, use_w8_trunk: bool
+):
+    from hipengine.runtime.nemochonk_device import (
+        NemochonkBatchSegment,
+        NemochonkDeviceRunner,
+    )
+    from hipengine.runtime.nemochonk_reference import NemochonkReference
+
+    spec, host, weights, runner = _build_runner(
+        tmp_path,
+        "M-M*E",
+        use_w8_trunk=use_w8_trunk,
+        state_slots=2,
+        context_length=128,
+        index_topk=8,
+    )
+    serial = NemochonkDeviceRunner(spec, weights, context_length=128)
+    try:
+        prompts = (tuple(range(5, 17)), tuple(range(20, 32)))
+        first_tokens = []
+        for slot, prompt in enumerate(prompts):
+            device_logits, _ = runner.forward_batch(
+                [NemochonkBatchSegment(slot, prompt, 0)], all_logits=False
+            )
+            first_tokens.append(int(runner.argmax_logits(device_logits, 1)[0]))
+        # Two decode steps batched across both slots must match each sequence
+        # advanced alone through the single-row device path.
+        generated = [[first_tokens[slot]] for slot in range(2)]
+        for step in range(2):
+            device_logits, _ = runner.forward_batch(
+                [
+                    NemochonkBatchSegment(
+                        slot,
+                        (generated[slot][-1],),
+                        len(prompt) + step,
+                    )
+                    for slot, prompt in enumerate(prompts)
+                ],
+                all_logits=True,
+            )
+            expected = []
+            for slot, prompt in enumerate(prompts):
+                serial.reset()
+                serial.forward_batch(
+                    [NemochonkBatchSegment(0, prompt, 0)],
+                    all_logits=False,
+                    compute_logits=False,
+                )
+                for index, token in enumerate(generated[slot][:-1]):
+                    serial.forward_batch(
+                        [
+                            NemochonkBatchSegment(
+                                0,
+                                (token,),
+                                len(prompt) + index,
+                            )
+                        ],
+                        all_logits=False,
+                        compute_logits=False,
+                    )
+                serial_logits, _ = serial.forward_batch(
+                    [
+                        NemochonkBatchSegment(
+                            0,
+                            (generated[slot][-1],),
+                            len(prompt) + len(generated[slot]) - 1,
+                        )
+                    ],
+                    all_logits=False,
+                )
+                expected_logits = serial.copy_logits_row(serial_logits, 0, 1)
+                row = runner.copy_logits_row(device_logits, slot, 2)
+                np.testing.assert_allclose(
+                    row, expected_logits, atol=2e-5, rtol=2e-5
+                )
+                if not use_w8_trunk:
+                    reference_logits = NemochonkReference(spec, host).forward(
+                        prompt + tuple(generated[slot])
+                    )[-1]
+                    np.testing.assert_allclose(
+                        row, reference_logits, atol=2e-5, rtol=2e-5
+                    )
+                expected.append(int(expected_logits.argmax()))
+            assert runner.argmax_logits(device_logits, 2) == expected
+            for slot in range(2):
+                generated[slot].append(expected[slot])
+    finally:
+        serial.close()
+        runner.close()
+        weights.free()
+
+
+def test_generator_resident_batch_matches_serial_and_prefix_reuse(tmp_path: Path):
+    from hipengine.generation.engine_loop import (
+        EngineLoopConfig,
+        SubmitPollTextGenerator,
+    )
+    from hipengine.generation.nemochonk import NemochonkGenerator
+    from hipengine.generation.registry import GenerationRequest
+    from hipengine.loading.safetensors import load_weight_index
+    from hipengine.models.nemochonk import NEMOCHONK
+    from tests._nemochonk_tiny import tiny_params, write_tiny_nemochonk_checkpoint
+
+    params = tiny_params(pattern="M-M*E", with_mtp=True, index_topk=8)
+    path, _params, _weights = write_tiny_nemochonk_checkpoint(
+        tmp_path / "model", params=params
+    )
+    index = load_weight_index(path)
+    generator = NemochonkGenerator(
+        model_path=path,
+        weight_index=index,
+        model_plugin=NEMOCHONK,
+        backend="hip_gfx1151",
+        context_length=128,
+    )
+    try:
+        assert generator.resident_capacity == 4
+        generator.declare_serving_capacity(2)
+        assert generator.resident_capacity == 2
+        with pytest.raises(NotImplementedError):
+            generator.declare_serving_capacity(5)
+        generator.declare_serving_capacity(2)
+        prompts = (tuple(range(5, 17)), tuple(range(20, 32)))
+        requests = tuple(
+            GenerationRequest(
+                prompts=(prompt,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            for prompt in prompts
+        )
+        serial = [generator.generate_detailed(req)[0] for req in requests]
+        adapter = SubmitPollTextGenerator(
+            generator,
+            capacity=2,
+            config=EngineLoopConfig(
+                max_active_requests=2,
+                max_prefill_chunk_tokens=5,
+                prefill_decode_policy="protect_ttft",
+            ),
+        )
+        try:
+            batched = adapter.generate_detailed(
+                GenerationRequest(
+                    prompts=prompts,
+                    max_tokens=4,
+                    temperature=0.0,
+                    top_p=1.0,
+                    ignore_eos=True,
+                )
+            )
+            assert [item.generated_token_ids for item in batched] == [
+                item.generated_token_ids for item in serial
+            ]
+            assert [item.text for item in batched] == [item.text for item in serial]
+            metadata = generator.last_batch_generation
+            assert metadata["path"] == "nemochonk_resident_batch"
+            assert metadata["batch_size"] == 2
+            assert metadata["physical_batch_rows"] == 2
+
+            sampled_request = GenerationRequest(
+                prompts=(prompts[0],),
+                max_tokens=4,
+                temperature=0.8,
+                top_p=0.9,
+                seed=123,
+                ignore_eos=True,
+            )
+            serial_sampled = generator.generate_detailed(sampled_request)[0]
+            batched_sampled = adapter.generate_detailed(sampled_request)[0]
+            assert (
+                batched_sampled.generated_token_ids
+                == serial_sampled.generated_token_ids
+            )
+
+            runner = adapter._runner
+            runner._device_runner.max_tokens = 8
+            prompt_a = tuple(range(5, 25))
+            prompt_b = prompt_a[:16] + (70, 71, 72, 73)
+            request_a = GenerationRequest(
+                prompts=(prompt_a,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+                resident_session_key="session-a",
+                resident_session_cache_action="append_all",
+            )
+            first = adapter.generate_detailed(request_a)[0]
+            assert first.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 0
+            assert runner._prefix_checkpoint_tokens == prompt_a[:16]
+            request_b = GenerationRequest(
+                prompts=(prompt_b,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+                resident_session_key="session-a",
+                resident_session_cache_action="append_all",
+            )
+            reused = adapter.generate_detailed(request_b)[0]
+            assert reused.telemetry.diagnostics["prefix_cache"]["reused_tokens"] == 16
+            assert reused.telemetry.diagnostics["prefix_cache"]["prefilled_tokens"] == 4
+            fresh_request = GenerationRequest(
+                prompts=(prompt_b,),
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                ignore_eos=True,
+            )
+            fresh = adapter.generate_detailed(fresh_request)[0]
+            assert reused.generated_token_ids == fresh.generated_token_ids
+            assert reused.text == fresh.text
+        finally:
+            adapter.close()
+    finally:
+        generator.close()

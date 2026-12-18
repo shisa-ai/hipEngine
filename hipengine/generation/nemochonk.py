@@ -11,7 +11,12 @@ from typing import Any
 
 import numpy as np
 
-from hipengine.generation.deadline import raise_if_generation_deadline_expired
+from hipengine.dispatch import RequestState, SlotMove, WorkItem
+from hipengine.generation.batch_scheduler import CompletedRequest, GeneratedToken
+from hipengine.generation.deadline import (
+    generation_deadline_expired,
+    raise_if_generation_deadline_expired,
+)
 from hipengine.generation.registry import (
     DecodeState,
     FinishDetails,
@@ -38,6 +43,7 @@ from hipengine.models.nemochonk import (
     NemochonkSpec,
 )
 from hipengine.runtime.nemochonk_device import (
+    NemochonkBatchSegment,
     NemochonkDeviceRunner,
     NemochonkDeviceWeights,
     NemochonkMTPDeviceRunner,
@@ -166,6 +172,7 @@ class NemochonkGenerator:
     _weights: NemochonkDeviceWeights | None = field(default=None, init=False, repr=False)
     _runner: NemochonkDeviceRunner | None = field(default=None, init=False, repr=False)
     _mtp_runner: NemochonkMTPDeviceRunner | None = field(default=None, init=False, repr=False)
+    _resident_model_runner: Any | None = field(default=None, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _load_seconds: float | None = field(default=None, init=False, repr=False)
@@ -186,8 +193,8 @@ class NemochonkGenerator:
     supports_stream_many = False
     supports_resident_session_kv = True
     supports_stream_logprobs = False
-    resident_capacity = 1
-    server_plain_ar_max_active_requests = 1
+    resident_capacity = 4
+    server_plain_ar_max_active_requests = 4
     chat_template_family = "mistral_v15"
     execution_path = _NEMOCHONK_RESIDENT_PATH
 
@@ -236,11 +243,64 @@ class NemochonkGenerator:
         self.max_prompt_tokens = requested
 
     def declare_serving_capacity(self, capacity: int | None) -> None:
-        if capacity is not None and int(capacity) > 1:
+        if capacity is None:
+            resolved = 4
+        else:
+            resolved = int(capacity)
+        if resolved <= 0:
+            raise ValueError("NemoChonk serving capacity must be positive")
+        if resolved > 4:
             raise NotImplementedError(
-                f"the NemoChonk path serves 1 resident request, not {int(capacity)}; "
-                "batched decode needs paged attention"
+                f"the NemoChonk path serves at most 4 resident requests, not {resolved}; "
+                "wider decode needs rowtile8/16 W8 kernels"
             )
+        self.resident_capacity = resolved
+        self.server_plain_ar_max_active_requests = resolved
+
+    def prepare_request_scratch(
+        self,
+        *,
+        max_prompt_tokens: int,
+        max_new_tokens: int = 0,
+        sampling_params: Any | None = None,
+        max_batch_size: int = 1,
+        release_after_probe: bool = True,
+    ) -> dict[str, Any]:
+        """Validate a server startup probe against the fixed resident slots."""
+
+        del sampling_params, release_after_probe
+        batch = int(max_batch_size)
+        if batch <= 0:
+            raise ValueError("max_batch_size must be positive")
+        if batch > int(self.resident_capacity):
+            raise NotImplementedError(
+                f"the NemoChonk path serves at most {self.resident_capacity} "
+                f"resident requests, not {batch}"
+            )
+        required = int(max_prompt_tokens) + max(0, int(max_new_tokens) - 1)
+        if required <= 0 or required > self.context_length:
+            raise ValueError(
+                f"scratch probe length {required} exceeds context {self.context_length}"
+            )
+        return {
+            "mode": "resident_fixed_slots",
+            "batch_size": batch,
+            "max_prompt_tokens": int(max_prompt_tokens),
+            "context_length": int(self.context_length),
+        }
+
+    def create_resident_model_runner(self, *, capacity: int | None = None):
+        """Create the per-slot scheduler-owned batched AR resident runner."""
+
+        existing = getattr(self, "_resident_model_runner", None)
+        if existing is not None:
+            raise RuntimeError("NemoChonk resident model runner already exists")
+        resolved = (
+            int(self.resident_capacity) if capacity is None else int(capacity)
+        )
+        runner = NemochonkResidentModelRunner(self, capacity=resolved)
+        self._resident_model_runner = runner
+        return runner
 
     @property
     def prefix_cache_mode(self) -> str:
@@ -423,6 +483,13 @@ class NemochonkGenerator:
             if self._closed:
                 return
             self._closed = True
+            if self._resident_model_runner is not None:
+                runner = self._resident_model_runner
+                self._resident_model_runner = None
+                try:
+                    runner.close()
+                except Exception:
+                    pass
             if self._mtp_runner is not None:
                 self._mtp_runner.close()
                 self._mtp_runner = None
@@ -1415,6 +1482,635 @@ class NemochonkGenerator:
                 "the NemoChonk path does not implement: " + ", ".join(blockers)
             )
 
+
+@dataclass(slots=True)
+class _NemochonkResidentRow:
+    request_id: int
+    request: GenerationRequest
+    prompt_ids: tuple[int, ...]
+    row_index: int
+    sampling: RowSamplingState
+    slot: int | None = None
+    prefill_tokens_seen: int = 0
+    position: int = 0
+    next_token: int | None = None
+    generated_ids: list[int] = field(default_factory=list)
+    decoded_text: str = ""
+    finish_details: FinishDetails | None = None
+    sampler_mode: str = "greedy"
+    lifetime: GenerationRequest | None = None
+    reused_tokens: int = 0
+
+
+class NemochonkResidentModelRunner:
+    """Scheduler-owned per-slot batched AR runner for NemoChonk.
+
+    Each resident request owns a contiguous GDP/MQA state slot and an explicit
+    token position. Decode forwards batch independent rows through one weight
+    pass while attention and GDP recurrence stay per slot.
+    """
+
+    MAX_CAPACITY = 4
+    EXECUTION_PATH = "nemochonk_resident_batch"
+
+    def __init__(self, generator: NemochonkGenerator, *, capacity: int) -> None:
+        self.generator = generator
+        self.capacity = int(capacity)
+        if self.capacity <= 0 or self.capacity > self.MAX_CAPACITY:
+            raise ValueError(
+                f"NemoChonk resident capacity must be within [1, {self.MAX_CAPACITY}]"
+            )
+        self._device_runner: NemochonkDeviceRunner | None = None
+        self._rows: dict[int, _NemochonkResidentRow] = {}
+        self._outputs: dict[int, GenerationOutput] = {}
+        self._free_slots: list[int] = list(range(self.capacity))
+        self._prepared = False
+        self._closed = False
+        self._prefix_checkpoint_key: str | None = None
+        self._prefix_checkpoint_tokens: tuple[int, ...] = ()
+        self._prefix_checkpoint_at: float | None = None
+
+    @property
+    def active_request_ids(self) -> tuple[int, ...]:
+        return tuple(self._rows)
+
+    def prepare(self, *, max_sequence_length: int | None = None) -> None:
+        if max_sequence_length is not None:
+            required = int(max_sequence_length)
+            if required <= 0 or required > self.generator.context_length:
+                raise ValueError(
+                    "NemoChonk resident max_sequence_length exceeds public context"
+                )
+        if self._prepared:
+            return
+        with self.generator._lock:
+            if self._closed or self.generator._closed:
+                raise RuntimeError("NemoChonk resident runner is closed")
+            shared = self.generator._ensure_runner()
+            assert self.generator._weights is not None
+            self._device_runner = NemochonkDeviceRunner(
+                self.generator.spec,
+                self.generator._weights,
+                context_length=self.generator.context_length,
+                state_slots=self.capacity,
+            )
+            self._prepared = True
+
+    def configure_engine_loop(self, config: Any) -> None:
+        configure = getattr(self.generator, "configure_engine_loop", None)
+        if callable(configure):
+            configure(config)
+        if getattr(self.generator, "_prefix_cache_mode", "off") == "off":
+            self._prefix_checkpoint_key = None
+            self._prefix_checkpoint_tokens = ()
+            self._prefix_checkpoint_at = None
+            if self._device_runner is not None:
+                self._device_runner.clear_prefix_checkpoint()
+
+    def prompt_tokens(self, prompt: Any) -> tuple[int, ...]:
+        if isinstance(prompt, str):
+            tokens = self.generator.tokenize(prompt)
+        else:
+            tokens = tuple(int(token) for token in prompt)
+        if not tokens:
+            raise ValueError("NemoChonk prompt produced no token IDs")
+        return tokens
+
+    def scheduler_max_new_tokens(self, request: GenerationRequest) -> int:
+        return max(1, int(request.max_tokens))
+
+    def register_batch(
+        self,
+        request_ids: Sequence[int],
+        request: GenerationRequest,
+        *,
+        prompt_rows: Sequence[Sequence[int]],
+    ) -> None:
+        self.prepare()
+        self.generator._validate_request(request)
+        ids = tuple(int(request_id) for request_id in request_ids)
+        prompts = tuple(tuple(int(token) for token in row) for row in prompt_rows)
+        if len(ids) != len(request.prompts) or len(prompts) != len(ids):
+            raise ValueError(
+                "NemoChonk request_ids, prompts, and prompt_rows must align"
+            )
+        for row_index, (request_id, prompt_ids) in enumerate(
+            zip(ids, prompts, strict=True)
+        ):
+            if request_id in self._rows or request_id in self._outputs:
+                raise ValueError(f"request_id {request_id} is already registered")
+            if not prompt_ids:
+                raise ValueError("NemoChonk prompt produced no token IDs")
+            self.generator._validate_prompt_length(
+                len(prompt_ids), int(request.max_tokens)
+            )
+            self._rows[request_id] = _NemochonkResidentRow(
+                request_id=request_id,
+                request=request,
+                prompt_ids=prompt_ids,
+                row_index=row_index,
+                sampling=RowSamplingState(
+                    prompt_tokens=prompt_ids,
+                    seed=row_seed_for_index(request, row_index),
+                    row_index=row_index,
+                ),
+            )
+
+    def bind_request_lifetime(
+        self,
+        request_ids: Sequence[int],
+        request: GenerationRequest,
+    ) -> None:
+        for request_id in request_ids:
+            row = self._rows.get(int(request_id))
+            if row is not None:
+                row.lifetime = request
+
+    def request_cancel_reason(self, request_id: int) -> str | None:
+        row = self._rows.get(int(request_id))
+        if row is None or row.lifetime is None:
+            return None
+        token = row.lifetime.cancellation_token
+        if token is not None and (
+            getattr(token, "cancel_requested", False)
+            or getattr(token, "cancelled", False)
+        ):
+            details = getattr(token, "finish_details", None)
+            if details is not None and getattr(details, "deadline_exceeded", False):
+                return "timeout"
+            if details is not None and getattr(details, "reason", None) == "disconnect":
+                return "disconnect"
+            return "cancel"
+        if generation_deadline_expired(row.lifetime.deadline_at):
+            return "timeout"
+        return None
+
+    def _row(self, request_id: int) -> _NemochonkResidentRow:
+        row = self._rows.get(int(request_id))
+        if row is None:
+            raise KeyError(f"unknown NemoChonk resident request_id {request_id}")
+        return row
+
+    def _require_device_runner(self) -> NemochonkDeviceRunner:
+        if not self._prepared or self._device_runner is None:
+            raise RuntimeError("NemoChonk resident runner is not prepared")
+        return self._device_runner
+
+    def reserve_admission(self, request: RequestState) -> None:
+        row = self._row(request.request_id)
+        if row.slot is not None:
+            return
+        if not self._free_slots:
+            raise RuntimeError("NemoChonk resident runner has no free slot")
+        slot = self._free_slots.pop(0)
+        device = self._require_device_runner()
+        device.reset_slot(slot)
+        row.slot = slot
+        row.prefill_tokens_seen = 0
+        row.position = 0
+        row.next_token = None
+        row.generated_ids = []
+        row.decoded_text = ""
+        row.finish_details = None
+        row.sampler_mode = "greedy"
+        row.reused_tokens = 0
+        row.sampling = RowSamplingState(
+            prompt_tokens=row.prompt_ids,
+            seed=row_seed_for_index(row.request, row.row_index),
+            row_index=row.row_index,
+        )
+
+    def rollback_admission(self, request: RequestState) -> None:
+        row = self._rows.get(int(request.request_id))
+        if row is not None:
+            self._release_slot(row)
+
+    def _release_slot(self, row: _NemochonkResidentRow) -> None:
+        if row.slot is None:
+            return
+        slot = row.slot
+        row.slot = None
+        if slot not in self._free_slots:
+            self._free_slots.append(slot)
+            self._free_slots.sort()
+
+    def _finish_details_for(
+        self,
+        row: _NemochonkResidentRow,
+        token_id: int,
+    ) -> FinishDetails | None:
+        request = row.request
+        stop_ids = set(int(item) for item in request.stop_token_ids)
+        configured_eos = (
+            self.generator.tokenizer.eos_id
+            if request.eos_token_id is None
+            else int(request.eos_token_id)
+        )
+        if token_id in stop_ids:
+            return FinishDetails(
+                reason="stop",
+                eos_token_id=token_id,
+                sampler_mode=row.sampler_mode,
+                phase="decode",
+            )
+        if not request.ignore_eos and token_id == configured_eos:
+            return FinishDetails(
+                reason="stop",
+                eos_token_id=token_id,
+                sampler_mode=row.sampler_mode,
+                phase="decode",
+            )
+        if len(row.generated_ids) >= int(request.max_tokens):
+            return FinishDetails(
+                reason="length",
+                length_limit=int(request.max_tokens),
+                sampler_mode=row.sampler_mode,
+                phase="decode",
+            )
+        return None
+
+    def _select_next_single(
+        self,
+        row: _NemochonkResidentRow,
+        logits_ptr: int,
+    ) -> int:
+        device = self._require_device_runner()
+        request = row.request
+        if _greedy_device_path_allowed(request):
+            token_id = int(device.argmax_logits(logits_ptr, 1)[0])
+            row.sampling.observe(token_id)
+            row.sampler_mode = "greedy"
+        else:
+            logits = device.copy_logits_row(logits_ptr, 0, 1)
+            selection = select_token(
+                logits,
+                request,
+                row.sampling,
+                token_text_for_id=self.generator.tokenizer.decode_token,
+            )
+            token_id = int(selection.token_id)
+            row.sampler_mode = (
+                "greedy"
+                if request.temperature <= 0.0
+                else str(selection.mode.value)
+            )
+        row.next_token = token_id
+        return token_id
+
+    def _prefix_reuse_tokens(self, row: _NemochonkResidentRow) -> int:
+        if getattr(self.generator, "_prefix_cache_mode", "off") == "off":
+            return 0
+        key = row.request.resident_session_key
+        tokens = self._prefix_checkpoint_tokens
+        if (
+            key is None
+            or self._prefix_checkpoint_key != str(key)
+            or not tokens
+            or self._prefix_checkpoint_at is None
+            or time.monotonic() - self._prefix_checkpoint_at
+            > _NEMOCHONK_PREFIX_CHECKPOINT_TTL_SECONDS
+        ):
+            return 0
+        if len(row.prompt_ids) <= len(tokens):
+            return 0
+        if tuple(int(token) for token in row.prompt_ids[: len(tokens)]) != tokens:
+            return 0
+        device = self._require_device_runner()
+        assert row.slot is not None
+        if not device.restore_prefix_checkpoint(len(tokens), slot=row.slot):
+            return 0
+        return len(tokens)
+
+    def _maybe_save_prefix_checkpoint(
+        self,
+        row: _NemochonkResidentRow,
+        position: int,
+    ) -> None:
+        request = row.request
+        key = request.resident_session_key
+        if (
+            getattr(self.generator, "_prefix_cache_mode", "off") == "off"
+            or key is None
+            or request.resident_session_cache_action
+            not in _SAFE_RESIDENT_CACHE_ACTIONS
+        ):
+            return
+        device = self._require_device_runner()
+        if position <= 0 or position % device.max_tokens != 0:
+            return
+        if position > len(row.prompt_ids) or row.slot is None:
+            return
+        device.save_prefix_checkpoint(position, slot=int(row.slot))
+        self._prefix_checkpoint_tokens = tuple(
+            int(token) for token in row.prompt_ids[:position]
+        )
+        self._prefix_checkpoint_key = str(key)
+        self._prefix_checkpoint_at = time.monotonic()
+
+    def prefill_batch(self, work: WorkItem, *, commit: bool) -> None:
+        if not commit:
+            raise ValueError("NemoChonk resident prefill requires commit=True")
+        device = self._require_device_runner()
+        for request_id, token_row in zip(
+            work.request_ids, work.token_rows, strict=True
+        ):
+            row = self._row(request_id)
+            deadline_request = row.lifetime or row.request
+            raise_if_generation_deadline_expired(deadline_request)
+            chunk = tuple(int(token) for token in token_row)
+            start = row.prefill_tokens_seen
+            if chunk != row.prompt_ids[start : start + len(chunk)]:
+                raise RuntimeError(
+                    f"NemoChonk prefill chunk drift for request_id {request_id}"
+                )
+            if row.slot is None:
+                raise RuntimeError(
+                    f"NemoChonk request {request_id} has no reserved slot"
+                )
+            if not chunk:
+                continue
+            if row.prefill_tokens_seen == 0 and row.position == 0:
+                reuse = self._prefix_reuse_tokens(row)
+                if reuse:
+                    row.position = reuse
+                    row.reused_tokens = reuse
+            row.prefill_tokens_seen += len(chunk)
+            if int(row.request.max_tokens) == 0:
+                continue
+            prompt_complete = row.prefill_tokens_seen == len(row.prompt_ids)
+            if prompt_complete:
+                while row.position < row.prefill_tokens_seen:
+                    take = min(
+                        device.max_tokens,
+                        row.prefill_tokens_seen - row.position,
+                    )
+                    part = row.prompt_ids[
+                        row.position : row.position + take
+                    ]
+                    is_last = row.position + len(part) == row.prefill_tokens_seen
+                    logits_ptr, _ = device.forward_batch(
+                        [
+                            NemochonkBatchSegment(
+                                slot=int(row.slot),
+                                token_ids=part,
+                                start_pos=int(row.position),
+                            )
+                        ],
+                        all_logits=False,
+                        compute_logits=is_last,
+                    )
+                    row.position += len(part)
+                    self._maybe_save_prefix_checkpoint(row, row.position)
+                    if is_last:
+                        if logits_ptr == 0:
+                            raise RuntimeError(
+                                "NemoChonk prompt pass returned no logits"
+                            )
+                        self._select_next_single(row, logits_ptr)
+            else:
+                # Buffer scheduler prefill chunks until a full device chunk is
+                # available so W8/BF16 route selection matches serial prefill
+                # regardless of the scheduler chunk size.
+                while (
+                    row.prefill_tokens_seen - row.position
+                    >= device.max_tokens
+                ):
+                    part = row.prompt_ids[
+                        row.position : row.position + device.max_tokens
+                    ]
+                    device.forward_batch(
+                        [
+                            NemochonkBatchSegment(
+                                slot=int(row.slot),
+                                token_ids=part,
+                                start_pos=int(row.position),
+                            )
+                        ],
+                        all_logits=False,
+                        compute_logits=False,
+                    )
+                    row.position += len(part)
+                    self._maybe_save_prefix_checkpoint(row, row.position)
+            raise_if_generation_deadline_expired(deadline_request)
+
+    def decode_batch(
+        self,
+        work: WorkItem,
+        *,
+        commit: bool,
+    ) -> tuple[GeneratedToken, ...]:
+        if not commit:
+            raise ValueError("NemoChonk resident decode requires commit=True")
+        device = self._require_device_runner()
+        events: list[GeneratedToken] = []
+        advancing: list[tuple[_NemochonkResidentRow, int]] = []
+        for request_id in work.request_ids:
+            row = self._row(request_id)
+            deadline_request = row.lifetime or row.request
+            raise_if_generation_deadline_expired(deadline_request)
+            if int(row.request.max_tokens) == 0:
+                finish = FinishDetails(
+                    reason="length",
+                    length_limit=0,
+                    sampler_mode=row.sampler_mode,
+                    phase="decode",
+                )
+                events.append(
+                    GeneratedToken(
+                        int(request_id),
+                        0,
+                        finished=True,
+                        stream_chunk=GenerationStreamChunk(
+                            text="",
+                            finish_details=finish,
+                            generated_token_ids=(),
+                        ),
+                    )
+                )
+                continue
+            if row.prefill_tokens_seen != len(row.prompt_ids) or row.next_token is None:
+                raise RuntimeError("NemoChonk resident row is not fully prefilled")
+            token_id = int(row.next_token)
+            row.generated_ids.append(token_id)
+            finish = self._finish_details_for(row, token_id)
+            full_text = self.generator.tokenizer.decode(
+                row.generated_ids, skip_special=False
+            )
+            if not full_text.startswith(row.decoded_text):
+                raise RuntimeError(
+                    "NemoChonk incremental decode diverged from full decode"
+                )
+            piece = full_text[len(row.decoded_text) :]
+            row.decoded_text = full_text
+            if finish is not None:
+                row.finish_details = finish
+            else:
+                advancing.append((row, token_id))
+            events.append(
+                GeneratedToken(
+                    int(request_id),
+                    token_id,
+                    finished=finish is not None,
+                    stream_chunk=GenerationStreamChunk(
+                        text=piece,
+                        finish_details=finish,
+                        generated_token_ids=(
+                            tuple(row.generated_ids)
+                            if finish is not None
+                            else None
+                        ),
+                    ),
+                )
+            )
+        if advancing:
+            segments = [
+                NemochonkBatchSegment(
+                    slot=int(row.slot),
+                    token_ids=(int(token_id),),
+                    start_pos=int(row.position),
+                )
+                for row, token_id in advancing
+            ]
+            logits_ptr, _ = device.forward_batch(
+                segments,
+                all_logits=True,
+                compute_logits=True,
+            )
+            for row, _token_id in advancing:
+                row.position += 1
+            greedy_allowed = [
+                _greedy_device_path_allowed(row.request)
+                for row, _token_id in advancing
+            ]
+            argmax_tokens: list[int] | None = None
+            if any(greedy_allowed):
+                argmax_tokens = device.argmax_logits(logits_ptr, len(advancing))
+            for index, (row, _token_id) in enumerate(advancing):
+                if greedy_allowed[index]:
+                    assert argmax_tokens is not None
+                    next_token = int(argmax_tokens[index])
+                    row.sampling.observe(next_token)
+                    row.sampler_mode = "greedy"
+                else:
+                    logits = device.copy_logits_row(
+                        logits_ptr, index, len(advancing)
+                    )
+                    selection = select_token(
+                        logits,
+                        row.request,
+                        row.sampling,
+                        token_text_for_id=self.generator.tokenizer.decode_token,
+                    )
+                    next_token = int(selection.token_id)
+                    row.sampler_mode = (
+                        "greedy"
+                        if row.request.temperature <= 0.0
+                        else str(selection.mode.value)
+                    )
+                row.next_token = next_token
+                deadline_request = row.lifetime or row.request
+                raise_if_generation_deadline_expired(deadline_request)
+        return tuple(events)
+
+    def compact_batch(self, moves: Sequence[SlotMove]) -> None:
+        # State slots are owned independently of scheduler physical slots and
+        # keyed by request id, so scheduler compaction needs no state copy.
+        del moves
+
+    def reclaim(self, completed: CompletedRequest) -> None:
+        request_id = int(completed.request_id)
+        row = self._rows.pop(request_id, None)
+        if row is None:
+            return
+        finish = row.finish_details
+        if completed.finish_reason in {"cancel", "disconnect", "timeout"}:
+            finish = completed.finish_details
+        if finish is None:
+            finish = completed.finish_details
+        generated = tuple(int(token) for token in row.generated_ids)
+        self._outputs[request_id] = GenerationOutput(
+            text=self.generator.tokenizer.decode(generated, skip_special=False),
+            generated_token_ids=generated,
+            prompt_tokens=len(row.prompt_ids),
+            telemetry=self.generator._prefix_cache_telemetry(
+                prompt_tokens=len(row.prompt_ids),
+                generated_tokens=len(generated),
+                reused_tokens=row.reused_tokens,
+            ),
+            finish_details=finish,
+        )
+        self._release_slot(row)
+
+    def has_outputs(self, request_ids: Sequence[int]) -> bool:
+        return all(int(request_id) in self._outputs for request_id in request_ids)
+
+    def missing_outputs(self, request_ids: Sequence[int]) -> list[int]:
+        return [
+            int(request_id)
+            for request_id in request_ids
+            if int(request_id) not in self._outputs
+        ]
+
+    def take_outputs(
+        self, request_ids: Sequence[int]
+    ) -> list[GenerationOutput]:
+        return [self._outputs.pop(int(request_id)) for request_id in request_ids]
+
+    def discard(self, request_ids: Sequence[int]) -> None:
+        for request_id in request_ids:
+            rid = int(request_id)
+            row = self._rows.pop(rid, None)
+            if row is not None:
+                self._release_slot(row)
+            self._outputs.pop(rid, None)
+
+    def finalize_batch(
+        self,
+        request: GenerationRequest,
+        request_ids: Sequence[int],
+        outputs: Sequence[GenerationOutput],
+    ) -> None:
+        output_tuple = tuple(outputs)
+        self.generator.last_generation_outputs = output_tuple
+        self.generator.last_batch_generation = {
+            "path": self.EXECUTION_PATH,
+            "backend": self.generator.backend,
+            "quant": getattr(
+                self.generator.model_plugin,
+                "default_quant",
+                NEMOCHONK_DEFAULT_QUANT,
+            ),
+            "batch_size": len(output_tuple),
+            "group_rows": len(output_tuple),
+            "physical_batch_rows": self.capacity,
+            "request_ids": [int(request_id) for request_id in request_ids],
+            "prompt_lengths": [
+                len(request.prompt_token_ids(index, self.generator.tokenize))
+                for index in range(len(request.prompts))
+            ],
+            "generated_lengths": [
+                len(output.generated_token_ids or ()) for output in output_tuple
+            ],
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with self.generator._lock:
+            for row in tuple(self._rows.values()):
+                self._release_slot(row)
+            self._rows.clear()
+            self._outputs.clear()
+            if self._device_runner is not None:
+                self._device_runner.close()
+                self._device_runner = None
+            self._prefix_checkpoint_key = None
+            self._prefix_checkpoint_tokens = ()
+            self._prefix_checkpoint_at = None
+            if getattr(self.generator, "_resident_model_runner", None) is self:
+                self.generator._resident_model_runner = None
+            self._prepared = False
 
 def _make_generator(
     *,
