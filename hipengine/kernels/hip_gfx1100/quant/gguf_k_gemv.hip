@@ -3424,6 +3424,264 @@ __global__ __launch_bounds__(128, 2) void gr_up_mean_k256_shared_rows_kernel(
   }
 }
 
+// Fused GR decode: write+norm, down+inject, and up+gated-mean in one
+// persistent launch. Two software grid barriers separate the stages; the
+// caller supplies 256 zeroed bytes with the arrival counter at barrier[0] and
+// the generation word 64 bytes away at barrier[16]. The block helpers preserve
+// the standalone kernels' exact arithmetic: the 128-thread write+norm
+// reproduces the 256-thread reduction tree by combining logical lanes tid and
+// tid+128 first, matching its stride-128 addition. Inject logits are one
+// (row, branch) task per block so they hide under the down columns, and the
+// down loop uses unroll 4 with wave-scale loads to keep eight blocks per CU.
+template <typename BlockT>
+__device__ __forceinline__ void gr_fused_write_norm_group(
+    const uint16_t* __restrict__ residual, const BlockT* __restrict__ block,
+    const float* __restrict__ logits, uint16_t* __restrict__ next,
+    const float* __restrict__ weight, float* __restrict__ normalized,
+    float eps, int group, int tid) {
+  const int branch = group % 4;
+  const int row = group / 4;
+  const float scatter = 2.0f / (1.0f + expf(-logits[group] * 0.25f));
+  float sum0 = 0.0f, sum1 = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int col0 = tid + i * 256;
+    const int index0 = group * 2048 + col0;
+    const BlockT input0 = block[row * 2048 + col0];
+    float value0;
+    if constexpr (sizeof(BlockT) == 2) value0 = bf16_bits_to_float(input0);
+    else value0 = input0;
+    const uint16_t rounded0 = float_to_bf16_bits(
+        bf16_bits_to_float(residual[index0]) + scatter * value0);
+    next[index0] = rounded0;
+    const float stored0 = bf16_bits_to_float(rounded0);
+    sum0 += stored0 * stored0;
+
+    const int col1 = tid + 128 + i * 256;
+    const int index1 = group * 2048 + col1;
+    const BlockT input1 = block[row * 2048 + col1];
+    float value1;
+    if constexpr (sizeof(BlockT) == 2) value1 = bf16_bits_to_float(input1);
+    else value1 = input1;
+    const uint16_t rounded1 = float_to_bf16_bits(
+        bf16_bits_to_float(residual[index1]) + scatter * value1);
+    next[index1] = rounded1;
+    const float stored1 = bf16_bits_to_float(rounded1);
+    sum1 += stored1 * stored1;
+  }
+  __shared__ float partial[128];
+  partial[tid] = sum0 + sum1;
+  __syncthreads();
+  for (int stride = 64; stride; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float inv = rsqrtf(partial[0] / 2048.0f + eps);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int col0 = tid + i * 256;
+    const int index0 = group * 2048 + col0;
+    normalized[index0] = bf16_bits_to_float(next[index0]) * inv *
+        weight[branch * 2048 + col0];
+    const int col1 = tid + 128 + i * 256;
+    const int index1 = group * 2048 + col1;
+    normalized[index1] = bf16_bits_to_float(next[index1]) * inv *
+        weight[branch * 2048 + col1];
+  }
+  __syncthreads();
+}
+
+template <int ROWS>
+__device__ __forceinline__ void gr_fused_down_column(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    float* __restrict__ low_rank_out, int col, int tid) {
+  constexpr int K = 8192;
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  const auto* w = weight + col * row_bytes;
+  float acc[ROWS][2][1] = {};
+#pragma unroll 4
+  for (int base = 0; base < K; base += 256) {
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const int k = base + group * 128 + tid;
+      const float wv = q8_0_weight_wave_scale(w, k);
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) {
+        const float v = x[r * K + k];
+        acc[r][group][0] += v * wv;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    h7c_reduce_wave_accumulators_dpp<2, 1>(acc[r]);
+  }
+  __shared__ float wave[ROWS][8][1];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int group = 0; group < 2; ++group) {
+        wave[r][group * 4 + tid / 32][0] = acc[r][group][0];
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+      float total = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) total += wave[r][i][0];
+      const float v = total * 0.25f;
+      low_rank_out[r * 256 + col] = v / (1.0f + expf(-v));
+    }
+  }
+  __syncthreads();
+}
+
+template <int ROWS>
+__device__ __forceinline__ void gr_fused_inject_one(
+    const float* __restrict__ x, const float* __restrict__ inject_weight,
+    float* __restrict__ inject_out, int rb, int tid) {
+  constexpr int K = 8192;
+  __shared__ float partial[128];
+  const int r = rb >> 2;
+  const int b = rb & 3;
+  float acc0 = 0.0f, acc1 = 0.0f;
+  if (inject_weight) {
+    const float* __restrict__ xrow = x + r * K;
+    const float* __restrict__ w = inject_weight + b * K;
+    for (int base = tid * 8; base < K; base += 2048) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int k = base + j;
+        acc0 = fmaf(xrow[k], w[k], acc0);
+      }
+    }
+    for (int base = (tid + 128) * 8; base < K; base += 2048) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int k = base + j;
+        acc1 = fmaf(xrow[k], w[k], acc1);
+      }
+    }
+  }
+  partial[tid] = acc0 + acc1;
+  __syncthreads();
+  for (int stride = 64; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) inject_out[r * 4 + b] = partial[0];
+  __syncthreads();
+}
+
+template <int ROWS>
+__device__ __forceinline__ void gr_fused_up_tile(
+    const float* __restrict__ x, const uint8_t* __restrict__ weight,
+    const float* __restrict__ normalized, float* __restrict__ output,
+    int col, int tid) {
+  constexpr int K = 256, N = 2048;
+  constexpr int row_bytes = K / Q8_0_BLOCK * Q8_0_BLOCK_BYTES;
+  float acc[ROWS][8] = {};
+#pragma unroll
+  for (int k = tid; k < K; k += 128) {
+    float xv[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) xv[r] = x[r * K + k];
+#pragma unroll
+    for (int branch_col = 0; branch_col < 8; ++branch_col) {
+      const float w = q8_0_weight_wave_scale(
+          weight + (branch_col / 2 * N + col + branch_col % 2) * row_bytes, k);
+#pragma unroll
+      for (int r = 0; r < ROWS; ++r) acc[r][branch_col] += xv[r] * w;
+    }
+  }
+  h7c_reduce_wave_accumulators_dpp<ROWS, 8>(acc);
+  __shared__ float wave[4][ROWS][8];
+  if ((tid & 31) == 0) {
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) wave[tid / 32][r][j] = acc[r][j];
+    }
+  }
+  __syncthreads();
+  if (tid < ROWS * 2) {
+    const int r = tid / 2, c = tid % 2;
+    float sum = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      float total = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) total += wave[i][r][2 * b + c];
+      const float gate = 1.0f / (1.0f + expf(-total));
+      sum += normalized[(r * 4 + b) * N + col + c] * gate;
+    }
+    output[r * N + col + c] = sum / 4.0f;
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ void gr_fused_grid_barrier(
+    unsigned int* barrier, unsigned int& gen) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned int prior = __hip_atomic_fetch_add(
+        &barrier[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    if (prior + 1u == gridDim.x) {
+      __hip_atomic_store(&barrier[0], 0u, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(&barrier[16], gen + 1u, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_AGENT);
+    } else {
+      while (__hip_atomic_load(&barrier[16], __ATOMIC_ACQUIRE,
+                               __HIP_MEMORY_SCOPE_AGENT) == gen) {
+#if defined(__gfx1100__) || defined(__gfx1151__)
+        __builtin_amdgcn_s_sleep(1);
+#endif
+      }
+    }
+    gen += 1u;
+  }
+  __syncthreads();
+}
+
+template <int ROWS, typename BlockT>
+__global__ __launch_bounds__(128, 2)
+void qwen4_exp_gr_decode_fused_kernel(
+    const uint16_t* __restrict__ residual, const BlockT* __restrict__ block,
+    const float* __restrict__ logits, uint16_t* __restrict__ next,
+    const float* __restrict__ norm_weight, float* __restrict__ normalized,
+    float eps, const uint8_t* __restrict__ down_weight,
+    const float* __restrict__ inject_weight, float* __restrict__ low_rank_out,
+    float* __restrict__ inject_out, const uint8_t* __restrict__ up_weight,
+    float* __restrict__ mixed_out, unsigned int* __restrict__ barrier) {
+  const int tid = threadIdx.x;
+  unsigned int gen = 0;
+  if (tid == 0) gen = atomicAdd(&barrier[16], 0u);
+  for (int group = blockIdx.x; group < 4 * ROWS; group += gridDim.x) {
+    gr_fused_write_norm_group<BlockT>(
+        residual, block, logits, next, norm_weight, normalized, eps, group, tid);
+  }
+  gr_fused_grid_barrier(barrier, gen);
+  for (int task = blockIdx.x; task < 256 + ROWS * 4; task += gridDim.x) {
+    if (task < 256) {
+      gr_fused_down_column<ROWS>(
+          normalized, down_weight, low_rank_out, task, tid);
+    } else {
+      gr_fused_inject_one<ROWS>(
+          normalized, inject_weight, inject_out, task - 256, tid);
+    }
+  }
+  gr_fused_grid_barrier(barrier, gen);
+  for (int tile = blockIdx.x; tile < 1024; tile += gridDim.x) {
+    gr_fused_up_tile<ROWS>(
+        low_rank_out, up_weight, normalized, mixed_out, tile * 2, tid);
+  }
+}
+
 // Decode-only raw-Q6 projection pair. One flattened output-pack range covers
 // equal-width K/V and Laguna layer-47's unequal query/gate without idle blocks;
 // every workgroup preserves the established pack8 singleton's K traversal,
@@ -8458,6 +8716,72 @@ extern "C" int hipengine_qwen4_exp_gr_up_mean_k256_dpp_decode(
         low_rank_in, weight, normalized, mixed);
   }
   return hipGetLastError();
+}
+
+static int gr_fused_grid_for(
+    int rows, bool block_bf16, const void* kernel) {
+  static int cache[2][5] = {};
+  const int slot = block_bf16 ? 1 : 0;
+  if (rows >= 2 && rows <= 4 && cache[slot][rows] > 0) {
+    return cache[slot][rows];
+  }
+  int occ = 0, mp = 0;
+  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &occ, kernel, 128, 0) != hipSuccess || occ <= 0) {
+    return 0;
+  }
+  if (hipDeviceGetAttribute(
+          &mp, hipDeviceAttributeMultiprocessorCount, 0) != hipSuccess ||
+      mp <= 0) {
+    return 0;
+  }
+  int grid = occ * mp;
+  if (grid > 1024) grid = 1024;
+  if (grid < 1) grid = 1;
+  if (rows >= 2 && rows <= 4) cache[slot][rows] = grid;
+  return grid;
+}
+
+extern "C" int hipengine_qwen4_exp_gr_decode_fused(
+    const uint16_t* residual, const void* block, const float* logits,
+    uint16_t* next, const float* norm_weight, float* normalized, float eps,
+    const uint8_t* down_weight, const float* inject_weight,
+    float* low_rank_out, float* inject_out, const uint8_t* up_weight,
+    float* mixed_out, unsigned int* barrier, int64_t rows, int64_t block_bf16,
+    hipStream_t stream) {
+  if (!residual || !block || !logits || !next || !norm_weight || !normalized ||
+      !down_weight || !low_rank_out || !inject_out || !up_weight ||
+      !mixed_out || !barrier || rows < 2 || rows > 4 ||
+      (block_bf16 != 0 && block_bf16 != 1)) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+#define GR_FUSED_LAUNCH(R, B, BF)                                            \
+  do {                                                                       \
+    const int grid = gr_fused_grid_for(                                       \
+        R, BF, reinterpret_cast<const void*>(                                 \
+                   qwen4_exp_gr_decode_fused_kernel<R, B>));                  \
+    if (grid <= 0) return static_cast<int>(hipErrorInvalidValue);            \
+    qwen4_exp_gr_decode_fused_kernel<R, B><<<grid, 128, 0, stream>>>(        \
+        residual, static_cast<const B*>(block), logits, next, norm_weight,   \
+        normalized, eps, down_weight, inject_weight, low_rank_out,           \
+        inject_out, up_weight, mixed_out, barrier);                           \
+  } while (0)
+  switch (rows) {
+    case 2:
+      if (block_bf16) GR_FUSED_LAUNCH(2, uint16_t, true);
+      else GR_FUSED_LAUNCH(2, float, false);
+      break;
+    case 3:
+      if (block_bf16) GR_FUSED_LAUNCH(3, uint16_t, true);
+      else GR_FUSED_LAUNCH(3, float, false);
+      break;
+    default:
+      if (block_bf16) GR_FUSED_LAUNCH(4, uint16_t, true);
+      else GR_FUSED_LAUNCH(4, float, false);
+      break;
+  }
+#undef GR_FUSED_LAUNCH
+  return static_cast<int>(hipGetLastError());
 }
 
 // Decode-shaped hyper-connection read, last launch: mixed[rows, hidden].

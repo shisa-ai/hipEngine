@@ -2054,6 +2054,32 @@ def qwen4_exp_shared_verify_gate(
 
 GR_DOWN_K256_COL2_DPP_VARIANT = "gr_down_k256_col2_dpp_decode"
 GR_UP_K256_DPP_VARIANT = "gr_up_mean_k256_dpp_decode"
+GR_DECODE_FUSED_VARIANT = "gr_decode_fused_write_norm_down_up"
+
+
+def qwen4_exp_gr_decode_fused(
+    residual_ptr: int, block_ptr: int, logits_ptr: int, next_ptr: int,
+    norm_weight_ptr: int, normalized_ptr: int, eps: float,
+    down_q8_ptr: int, inject_weight_ptr: int, low_rank_ptr: int,
+    inject_ptr: int, up_q8_ptr: int, mixed_ptr: int, barrier_ptr: int,
+    rows: int, block_bf16: bool, *, stream: int = 0,
+    library: ctypes.CDLL | None = None, runtime: HipRuntime | None = None,
+) -> None:
+    """Fuse GR write+norm, rank-256 down+inject and up+gated-mean."""
+    if not 2 <= rows <= 4:
+        raise ValueError("fused GR decode requires 2..4 rows")
+    library = library or build_gguf_k_gemv(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = _cached_fn(
+        library, "hipengine_qwen4_exp_gr_decode_fused",
+        [_VOID] * 6 + [_F32] + [_VOID] * 7 + [_I64, _I64, _VOID],
+    )
+    _check_launch(runtime, fn(
+        residual_ptr, block_ptr, logits_ptr, next_ptr, norm_weight_ptr,
+        normalized_ptr, float(eps), down_q8_ptr, inject_weight_ptr or None,
+        low_rank_ptr, inject_ptr, up_q8_ptr, mixed_ptr, barrier_ptr,
+        rows, int(bool(block_bf16)), stream,
+    ))
 
 
 def qwen4_exp_gr_down_k256_col2_dpp_decode(

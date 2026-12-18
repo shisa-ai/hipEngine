@@ -133,6 +133,94 @@ def test_decode_read_is_bit_identical_to_the_chain(rows, hidden, low_rank, injec
     assert np.isfinite(out["mixed_c"].view(np.float32)).all()
 
 
+@pytest.mark.parametrize('rows', [2, 3, 4])
+@pytest.mark.parametrize('inject', [True, False])
+@pytest.mark.parametrize('block_bf16', [False, True])
+def test_fused_write_norm_down_up_matches_chain(rows, inject, block_bf16):
+    from hipengine.kernels.hip_gfx1100.fused.qwen4_exp_gr import (
+        qwen4_exp_gr_write_norm_decode,
+    )
+    from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+        qwen4_exp_gr_decode_fused,
+    )
+
+    runtime = get_hip_runtime()
+    rng = np.random.default_rng(rows * 17 + int(inject) * 3 + int(block_bf16))
+    hidden, low_rank = 2048, 256
+    width = 4 * hidden
+    residual = _bf16(rng.normal(0, 1.0, (rows, width)))
+    source = _bf16(rng.normal(0, 1.0, (rows, width)))
+    logits = rng.normal(0, 1.0, rows * 4).astype(np.float32)
+    norm_weight = rng.normal(1.0, 0.2, width).astype(np.float32)
+    down = make_q8_0_weight(low_rank, width)
+    up = make_q8_0_weight(width, low_rank)
+    inject_weight = rng.normal(0, 0.02, (4, width)).astype(np.float32)
+    block = (_bf16(rng.normal(0, 1.0, (rows, width))) if block_bf16
+             else rng.normal(0, 1.0, (rows, width)).astype(np.float32))
+    host_inputs = {
+        'residual': residual, 'source': source, 'logits': logits,
+        'norm_weight': norm_weight, 'down': down, 'up': up,
+        'inject_weight': inject_weight, 'block': block,
+    }
+    dev = {name: malloc(a.nbytes, runtime=runtime) for name, a in host_inputs.items()}
+    planes = {}
+    try:
+        for name, a in host_inputs.items():
+            copy_host_to_device(dev[name], host_array_ptr(a), runtime=runtime)
+        for prefix in ('chain', 'fused'):
+            planes[prefix] = {
+                'next': malloc(residual.nbytes, runtime=runtime),
+                'normalized': malloc(rows * width * 4, runtime=runtime),
+                'low_rank': malloc(rows * low_rank * 4, runtime=runtime),
+                'inject': malloc(rows * 4 * 4, runtime=runtime),
+                'mixed': malloc(rows * hidden * 4, runtime=runtime),
+            }
+        barrier = malloc(256, runtime=runtime)
+        runtime.memset(barrier.ptr, 0, 256)
+        qwen4_exp_gr_write_norm_decode(
+            dev['source'].ptr, dev['block'].ptr, dev['logits'].ptr,
+            planes['chain']['next'].ptr, dev['norm_weight'].ptr,
+            planes['chain']['normalized'].ptr, 1e-6, rows=rows,
+            block_bf16=block_bf16, runtime=runtime,
+        )
+        qwen4_exp_gr_down_k256_col2_dpp_decode(
+            planes['chain']['normalized'].ptr, dev['down'].ptr,
+            dev['inject_weight'].ptr if inject else 0,
+            planes['chain']['low_rank'].ptr, planes['chain']['inject'].ptr,
+            rows, width, low_rank, 0.25, runtime=runtime,
+        )
+        qwen4_exp_gr_up_mean_k256_dpp_decode(
+            planes['chain']['low_rank'].ptr, dev['up'].ptr,
+            planes['chain']['normalized'].ptr, planes['chain']['mixed'].ptr,
+            rows, 4, hidden, low_rank, runtime=runtime,
+        )
+        qwen4_exp_gr_decode_fused(
+            dev['source'].ptr, dev['block'].ptr, dev['logits'].ptr,
+            planes['fused']['next'].ptr, dev['norm_weight'].ptr,
+            planes['fused']['normalized'].ptr, 1e-6,
+            dev['down'].ptr, dev['inject_weight'].ptr if inject else 0,
+            planes['fused']['low_rank'].ptr, planes['fused']['inject'].ptr,
+            dev['up'].ptr, planes['fused']['mixed'].ptr, barrier.ptr,
+            rows, block_bf16, runtime=runtime,
+        )
+        runtime.device_synchronize()
+        for name in ('next', 'normalized', 'low_rank', 'inject', 'mixed'):
+            words = planes['chain'][name].nbytes // 4
+            a = np.empty(words, np.uint32)
+            b = np.empty_like(a)
+            copy_device_to_host(host_array_ptr(a), planes['chain'][name], runtime=runtime)
+            copy_device_to_host(host_array_ptr(b), planes['fused'][name], runtime=runtime)
+            np.testing.assert_array_equal(a, b)
+    finally:
+        for buf in dev.values():
+            free(buf, runtime=runtime)
+        for side in planes.values():
+            for buf in side.values():
+                free(buf, runtime=runtime)
+        if 'barrier' in locals():
+            free(barrier, runtime=runtime)
+
+
 @pytest.mark.parametrize('rows', [2, 3, 4, 5, 8, 17, 64])
 @pytest.mark.parametrize('inject', [True, False])
 def test_verifier_dpp_rows_match_the_chain(rows, inject):

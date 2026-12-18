@@ -32,6 +32,8 @@ def register_qwen4_exp_kernels(*, replace: bool = False) -> None:
          k.qwen4_exp_gr_down_k256_col2_dpp_decode),
         ('gr_decode', 'gguf_q8_0', k.GR_UP_K256_DPP_VARIANT,
          k.qwen4_exp_gr_up_mean_k256_dpp_decode),
+        ('gr_decode_fused', 'gguf_q8_0', k.GR_DECODE_FUSED_VARIANT,
+         k.qwen4_exp_gr_decode_fused),
         ('router_logits', 'f32', router.QWEN4_ROUTER_FIXED_VARIANT,
          router.qwen4_router_logits_f32_k2048_e256_vector_dpp_exact),
         ('dense_gemv', 'bf16', dense.DENSE_BF16_K2048_ROWTILE8_VARIANT,

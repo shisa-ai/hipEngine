@@ -7,7 +7,11 @@ from hipengine.runtime import qwen4_exp_runner as runner
 
 @pytest.mark.parametrize("rows", [1, 256, 257, 566, 4096])
 def test_scale_views_preserve_fallback_capacity_and_single_ownership(monkeypatch, rows):
-    allocated, freed = [], []
+    allocated, freed, memset_calls = [], [], []
+
+    class _Runtime:
+        def memset(self, ptr, value, nbytes):
+            memset_calls.append((ptr, value, nbytes))
 
     def malloc(nbytes, **kwargs):
         buffer = DeviceBuffer((len(allocated) + 1) << 32, nbytes)
@@ -17,13 +21,16 @@ def test_scale_views_preserve_fallback_capacity_and_single_ownership(monkeypatch
     monkeypatch.setattr(runner, "malloc", malloc)
     monkeypatch.setattr(runner, "free", lambda buffer, **kwargs: freed.append(buffer))
     scratch = runner.Qwen4ExpGRScratch.allocate(
-        rows=rows, branches=4, hidden=2560, low_rank=320, runtime=object())
+        rows=rows, branches=4, hidden=2560, low_rank=320, runtime=_Runtime())
     scale = scratch.inv_rms_view(rows=rows, branches=4)
     mirror = scratch.mixed_f16_view(rows=rows, hidden=2560)
     assert scale == DeviceBuffer(scratch.gate.ptr, rows * 4 * 4)
     assert mirror == DeviceBuffer(scratch.normalized.ptr, rows * 2560 * 2)
     assert scratch.gate.nbytes == scratch.normalized.nbytes == rows * 4 * 2560 * 4
-    assert len(allocated) == 5
+    assert len(allocated) == 6
+    assert scratch.barrier == allocated[-1]
+    assert scratch.barrier.nbytes == 256
+    assert memset_calls == [(scratch.barrier.ptr, 0, 256)]
     for kwargs in ({"rows": 0, "branches": 4}, {"rows": rows, "branches": -1},
                    {"rows": rows * 2560 + 1, "branches": 4}):
         with pytest.raises(ValueError):

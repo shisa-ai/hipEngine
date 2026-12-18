@@ -245,6 +245,7 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
     DOWN_K512_DECODE_BLOCK_VARIANT,
     GDN_VERIFY_INPUTS_CONV_VARIANT,
     GDN_VERIFY_INPUTS_VARIANT,
+    GR_DECODE_FUSED_VARIANT,
     GR_DOWN_K256_COL2_DPP_VARIANT,
     GR_UP_K256_DPP_VARIANT,
     SHARED_DOWN_COMBINE_VARIANT,
@@ -2465,6 +2466,7 @@ class Qwen4ExpGRScratch:
     mixed: DeviceBuffer
     runtime: HipRuntime
     closed: bool = False
+    barrier: DeviceBuffer | None = None
 
     @classmethod
     def allocate(
@@ -2480,6 +2482,7 @@ class Qwen4ExpGRScratch:
             raise ValueError("rows, branches, hidden, and low_rank must be positive")
         active_runtime = runtime or get_hip_runtime()
         buffers: list[DeviceBuffer] = []
+        barrier = None
         try:
             for elements in (
                 rows * branches * hidden,
@@ -2489,11 +2492,17 @@ class Qwen4ExpGRScratch:
                 rows * hidden,
             ):
                 buffers.append(malloc(elements * 4, runtime=active_runtime))
+            # Software grid barrier state: arrival counter at 0, generation
+            # word 64 bytes away, zeroed once per scratch lifetime.
+            barrier = malloc(256, runtime=active_runtime)
+            active_runtime.memset(barrier.ptr, 0, 256)
         except Exception:
+            if barrier is not None:
+                free(barrier, runtime=active_runtime)
             for buffer in reversed(buffers):
                 free(buffer, runtime=active_runtime)
             raise
-        return cls(*buffers, runtime=active_runtime)
+        return cls(*buffers, runtime=active_runtime, barrier=barrier)
 
     def _borrow(self, owner: DeviceBuffer, rows: int, width: int, itemsize: int) -> DeviceBuffer:
         if self.closed:
@@ -2521,9 +2530,11 @@ class Qwen4ExpGRScratch:
                 self.gate,
                 self.inject_logits,
                 self.mixed,
+                self.barrier,
             )
         ):
-            free(buffer, runtime=self.runtime)
+            if buffer is not None:
+                free(buffer, runtime=self.runtime)
         self.closed = True
 
 
@@ -4123,6 +4134,35 @@ def run_qwen4_exp_gr_read(
             if is_registered(key):
                 write_norm = resolve(backend=key.backend, layer=key.layer,
                                      quant=key.quant, variant=key.variant)
+        grid_k256 = (branches, hidden, low_rank) == (4, 2048, 256) and (
+            rows == 1 or _VERIFY_GR_DECODE_ROWS.get()
+        )
+        if (write_norm is not None and grid_k256 and 2 <= rows <= 4
+                and scratch.barrier is not None):
+            fused_key = KernelKey(
+                str(down_weight.backend), "gr_decode_fused",
+                down_weight.spec.quant_key, GR_DECODE_FUSED_VARIANT,
+            )
+            if is_registered(fused_key):
+                resolve(
+                    backend=fused_key.backend, layer=fused_key.layer,
+                    quant=fused_key.quant, variant=fused_key.variant,
+                )(
+                    pending_write[0], pending_write[1], pending_write[2],
+                    residual_ptr, norm_weight_ptr, scratch.normalized.ptr, eps,
+                    down_weight.allocation("raw").tensor.ptr,
+                    0 if inject_weight is None else inject_weight.allocation("raw").tensor.ptr,
+                    scratch.low_rank.ptr, scratch.inject_logits.ptr,
+                    up_weight.allocation("raw").tensor.ptr, scratch.mixed.ptr,
+                    scratch.barrier.ptr, rows, pending_write[3],
+                    stream=stream, runtime=active_runtime,
+                )
+                return Qwen4ExpGRReadDeviceResult(
+                    normalized=scratch.normalized,
+                    gate=scratch.gate,
+                    mixed=scratch.mixed,
+                    inject_logits=scratch.inject_logits,
+                )
         if write_norm is not None:
             write_norm(*pending_write[:3], residual_ptr, norm_weight_ptr, scratch.normalized.ptr,
                        eps, rows=rows, block_bf16=pending_write[3],
@@ -4136,9 +4176,6 @@ def run_qwen4_exp_gr_read(
                 residual_ptr, norm_weight_ptr, scratch.normalized.ptr, rows, branches,
                 hidden, eps, stream=stream, runtime=active_runtime,
             )
-        grid_k256 = (branches, hidden, low_rank) == (4, 2048, 256) and (
-            rows == 1 or _VERIFY_GR_DECODE_ROWS.get()
-        )
         down = qwen4_exp_gr_down_pack8_decode
         if grid_k256:
             key = KernelKey(str(down_weight.backend), "gr_decode", down_weight.spec.quant_key,
