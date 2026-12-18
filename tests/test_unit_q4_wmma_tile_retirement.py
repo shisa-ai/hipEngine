@@ -30,3 +30,29 @@ def test_diagnostic_scope_restores_policy_on_exception():
     with harness._select("selector_unset_q4_shape_policy"):
         assert kernels._default_q4_pack8_tiles is original
     assert kernels._default_q4_pack8_tiles is original
+
+
+def test_large_tile_wrappers_route_at_measured_row_thresholds(monkeypatch):
+    calls = []
+
+    monkeypatch.setattr(
+        kernels,
+        "gguf_q4_k_pack8_wmma_m256_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append(("q4new", args[5], args[6], args[7])),
+    )
+    monkeypatch.setattr(
+        kernels,
+        "_launch_pack8",
+        lambda *args, **kwargs: calls.append(("q4old", args[0])),
+    )
+    q4 = kernels.gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out
+    for rows, expected in ((255, "q4old"), (256, "q4new"), (1024, "q4new")):
+        calls.clear()
+        q4(1, 2, 3, 4, 5, rows, 2048, 4096, stream=0)
+        assert calls[-1][0] == expected
+    calls.clear()
+    q4(1, 2, 3, 4, 5, 1024, 1024, 1024, stream=0)
+    assert calls[-1][0] == "q4old"
+    calls.clear()
+    q4(1, 2, 3, 4, 5, 1024, 2048, 4096, tile_m=64, tile_n=16, stream=0)
+    assert calls[-1][0] == "q4old"

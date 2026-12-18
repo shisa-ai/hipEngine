@@ -6048,6 +6048,14 @@ def _launch_gguf_linear_impl(
             dispatch, weight=weight, rows=rows,
             in_features=in_features, out_features=out_features,
         )
+        dispatch = _large_prefill_m256_dispatch(
+            dispatch,
+            rows=rows,
+            in_features=in_features,
+            out_features=out_features,
+            threads=threads,
+            enabled=_pack8_moe_prefill.get(),
+        )
         dispatch = _q6_t16_f16_rocblas_prefill_dispatch(
             dispatch,
             rows=rows,
@@ -12666,6 +12674,72 @@ def _q8_t16_f16w_prefill_dispatch(
     if not is_registered(candidate):
         return dispatch
     return GGUFLinearDispatch(candidate, "t16_f16w")
+
+
+def _large_prefill_m256_dispatch(
+    dispatch: GGUFLinearDispatch,
+    *,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    threads: int,
+    enabled: bool,
+) -> GGUFLinearDispatch:
+    """Select production-only 256x128 dense prefill owners from backend policy.
+
+    Strict and partial prefill chunks keep the incumbent WMMA routes; only the
+    production prefill session binds the larger owner. The backend policy owns
+    the measured shape contract, and the registry owns whether the candidate is
+    actually built for this backend.
+    """
+
+    if not enabled:
+        return dispatch
+    policies = backend_package_capability(
+        dispatch.key.backend, "GGUF_LARGE_PREFILL_M256_POLICIES", {}
+    )
+    if not isinstance(policies, Mapping):
+        return dispatch
+    policy = policies.get(
+        (dispatch.key.layer, dispatch.key.quant, dispatch.key.variant)
+    )
+    if not isinstance(policy, Mapping):
+        return dispatch
+    if bool(policy.get("threads_must_be_zero", False)) and int(threads) != 0:
+        return dispatch
+    min_rows_by_shape = policy.get("min_rows_by_shape")
+    if isinstance(min_rows_by_shape, Mapping):
+        minimum = min_rows_by_shape.get((int(in_features), int(out_features)))
+        if minimum is None or int(rows) < int(minimum):
+            return dispatch
+    else:
+        minimum = int(policy.get("min_rows", 0) or 0)
+        if int(rows) < minimum:
+            return dispatch
+        in_align = int(policy.get("in_features_align", 0) or 0)
+        if in_align and int(in_features) % in_align:
+            return dispatch
+        out_align = int(policy.get("out_features_align", 0) or 0)
+        if out_align and int(out_features) % out_align:
+            return dispatch
+        bounds = policy.get("out_features_range")
+        if bounds is not None:
+            low, high = bounds
+            if not int(low) <= int(out_features) <= int(high):
+                return dispatch
+    variant = policy.get("variant")
+    if not isinstance(variant, str) or not variant:
+        return dispatch
+    candidate = KernelKey(
+        dispatch.key.backend,
+        dispatch.key.layer,
+        dispatch.key.quant,
+        variant,
+    )
+    _ensure_linear_kernel_registered(candidate)
+    if not is_registered(candidate):
+        return dispatch
+    return GGUFLinearDispatch(candidate, dispatch.abi)
 
 
 def _q8_t16_tiles_decode_dispatch(

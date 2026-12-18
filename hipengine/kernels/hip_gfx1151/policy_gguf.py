@@ -1435,6 +1435,28 @@ GGUF_Q8_T16_DUAL_WMMA_PREFILL_POLICIES = {
 # Same-commit production-protocol 128K A/B rejects predecessor two-wave
 # (382.041 vs 392.219 tok/s), so LCP-3 conservatively inherits its 64K ceiling.
 GGUF_Q8_T16_PREFILL_TWO_WAVE_MAX_TOKENS = 65536
+# Dense full-chunk 256x128 LDS-staged prefill owners. The production prefill
+# session binds these shapes; strict and partial chunks keep the incumbent
+# routes. Q6_K reuses each decoded weight over measured (K, N) shapes; Q8_0
+# T16 admits the narrow-output geometry validated against its four-wave owner.
+GGUF_LARGE_PREFILL_M256_POLICIES = {
+    ("linear", "gguf_q6_k", "wmma_prefill_bf16_bf16_out"): {
+        "variant": "wmma_m256_bf16_bf16_out",
+        "min_rows_by_shape": {
+            (512, 2048): 512,
+            (2048, 512): 512,
+            (2048, 8192): 512,
+        },
+    },
+    ("linear", "gguf_q8_0_t16_v1", "t16_wmma_prefill_bf16_bf16_out"): {
+        "variant": "t16_wmma_m256_bf16_bf16_out",
+        "min_rows": 1024,
+        "in_features_align": 32,
+        "out_features_align": 16,
+        "out_features_range": (128, 512),
+        "threads_must_be_zero": True,
+    },
+}
 # WPF-1/WPF-1T are W7900 raw-Q5/Q6 candidates. gfx1151 retains its
 # independently admitted Q4_K_M/T16 matrix schedules and must not inherit their
 # rowbatch or output-column selectors.
@@ -1576,6 +1598,7 @@ __all__ = [
     "GGUF_IQ_DENSE_PREFILL_POLICY",
     "GGUF_IQ_DENSE_PREFILL_STRICT_SLOTS",
     "GGUF_IQ_DENSE_VERIFY_POLICY",
+    "GGUF_LARGE_PREFILL_M256_POLICIES",
     "GGUF_LINEAR_ATTN_CONV_PREFILL_AUTO_MODE",
     "GGUF_LINEAR_RESIDUAL_MAX_ROWS_BY_QUANT",
     "GGUF_MAPPED_HOST_TOKEN_EMBEDDING_C1",

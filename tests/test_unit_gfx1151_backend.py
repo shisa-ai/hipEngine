@@ -55,6 +55,11 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
     gguf_q8_0_t16_wmma_prefill_auto_4wave_bf16_bf16_out,
     gguf_q8_0_t16_wmma_prefill_auto_4wave_f16w_bf16_bf16_out,
 )
+from hipengine.kernels.hip_gfx1151 import (
+    gguf_q5_k_wmma_prefill_gfx1151_bf16_bf16_out,
+    gguf_q6_k_wmma_m256_gfx1151_bf16_bf16_out,
+    gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out,
+)
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_prefill import (
     gguf_q4_k_pack8_wmma_prefill_bf16_bf16_out,
     gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out,
@@ -334,6 +339,8 @@ def test_gfx1151_backend_does_not_alias_unvalidated_native_spec_provider(
         KernelKey("hip_gfx1151", "qsa_dense_prefill", "bf16_kv", "h256_head_pair_initial_spans_exact"),
         KernelKey("hip_gfx1151", "linear_pair", "f32", "gdn_coeff_pair_k2048_n32_f32_out"),
         KernelKey("hip_gfx1151", "linear", "gguf_q5_k", "wmma128_bf16_bf16_out"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q6_k", "wmma_m256_bf16_bf16_out"),
+        KernelKey("hip_gfx1151", "linear", "gguf_q8_0_t16_v1", "t16_wmma_m256_bf16_bf16_out"),
         KernelKey("hip_gfx1151", "inkling2_router", "f32", "top8_128"),
         KernelKey("hip_gfx1151", "linear", "gguf_q8_0", "group5_pack8_f32_f32_out"),
         KernelKey("hip_gfx1151", "dense_gemv", "bf16", "k2048_rowtile8_f32_hidden_f32_out"),
@@ -3255,6 +3262,24 @@ def test_gfx1151_backend_aliases_gfx1100_kernel_keys() -> None:
         )
         is gguf_q8_0_t16_wmma_prefill_auto_4wave_bf16_bf16_out
     )
+    assert (
+        resolve(
+            backend="hip_gfx1151",
+            layer="linear",
+            quant="gguf_q8_0_t16_v1",
+            variant="t16_wmma_m256_bf16_bf16_out",
+        )
+        is gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out
+    )
+    assert (
+        resolve(
+            backend="hip_gfx1151",
+            layer="linear",
+            quant="gguf_q6_k",
+            variant="wmma_m256_bf16_bf16_out",
+        )
+        is gguf_q6_k_wmma_m256_gfx1151_bf16_bf16_out
+    )
     # The explicit two-operand form must keep the four-wave schedule here; the
     # gfx1100 two-wave default would be a silent route change on this backend.
     assert (
@@ -3790,6 +3815,11 @@ def test_raw_q5_prefill_row_reuse_and_owner_rollback(monkeypatch) -> None:
 
     calls = []
     monkeypatch.setattr(gguf_k_gemv, "_launch", lambda quant, symbol, *a, **kw: calls.append(symbol))
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q5_k_wmma_m256_bf16_bf16_out",
+        lambda *a, **kw: calls.append("hipengine_gguf_q5_k_wmma_m256_bf16_bf16_out"),
+    )
     raw = SimpleNamespace(tensor=SimpleNamespace(ptr=200))
 
     def selected(rows, k=4096, n=2048, quant="gguf_q5_k", output="bf16", *, wmma=False):
@@ -3800,7 +3830,7 @@ def test_raw_q5_prefill_row_reuse_and_owner_rollback(monkeypatch) -> None:
         )
         linear.launch_gguf_linear(weight, 100, 300, rows, k, n, output_dtype=output,
                                   use_wmma_prefill=wmma, runtime="stub")
-        return ("wmma128" if wmma else "rowbatch8") in calls.pop()
+        return ("wmma" if wmma else "rowbatch8") in calls.pop()
 
     linear.clear_gguf_linear_dispatch_cache()
     with linear.raw_k_prefill_rowbatch_session(0):
@@ -3829,6 +3859,97 @@ def test_raw_q5_prefill_row_reuse_and_owner_rollback(monkeypatch) -> None:
     assert not selected(256, output="f32")
     with linear.raw_k_prefill_rowbatch_session(0):
         assert not selected(256)
+
+
+def test_large_prefill_dispatchers_route_by_measured_geometry(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q5_k_wmma_m256_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append(("q5new", args[3], args[4], args[5])),
+    )
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q5_k_wmma128_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append(("q5old", args[3], args[4], args[5])),
+    )
+    q5 = gfx1151_backend.gguf_q5_k_wmma_prefill_gfx1151_bf16_bf16_out
+    for rows, in_features, out_features, expected in (
+        (1023, 4096, 2048, "q5old"),
+        (1024, 4096, 2048, "q5new"),
+        (2048, 4096, 2048, "q5new"),
+        (1024, 100, 2048, "q5old"),
+        (1024, 4096, 64, "q5old"),
+    ):
+        calls.clear()
+        q5(1, 2, 3, rows, in_features, out_features, threads=128)
+        assert calls[-1][0] == expected
+
+
+def test_large_prefill_m256_dispatch_is_production_scoped(monkeypatch) -> None:
+    from hipengine.kernels.hip_gfx1100.quant import gguf_q4_k_prefill as q6p
+    from hipengine.kernels.hip_gfx1100.quant import gguf_q8_0_t16_prefill as q8p
+    from hipengine.loading.qwen35_gguf_materialize import LAYOUT_RAW_GGUF
+    from hipengine.runtime import gguf_linear as linear
+
+    calls = []
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q6_k_wmma_m256_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("q6m256"),
+    )
+    monkeypatch.setattr(
+        gfx1151_backend,
+        "gguf_q8_0_t16_wmma_m256_bf16_bf16_out",
+        lambda *args, **kwargs: calls.append("q8m256"),
+    )
+    monkeypatch.setattr(
+        q6p,
+        "_launch",
+        lambda symbol, *args, **kwargs: calls.append("q6old"),
+    )
+    monkeypatch.setattr(
+        q8p,
+        "_launch",
+        lambda symbol, *args, **kwargs: calls.append("q8old"),
+    )
+    raw = SimpleNamespace(tensor=SimpleNamespace(ptr=200))
+    tiles = SimpleNamespace(tensor=SimpleNamespace(ptr=300))
+    q6_weight = SimpleNamespace(
+        backend="hip_gfx1151",
+        spec=SimpleNamespace(layout=LAYOUT_RAW_GGUF, quant_key="gguf_q6_k"),
+        allocation=lambda name: raw,
+    )
+    q8_weight = SimpleNamespace(
+        backend="hip_gfx1151",
+        spec=SimpleNamespace(layout=LAYOUT_RAW_GGUF, quant_key="gguf_q8_0"),
+        has_allocation=lambda name: name == "tiles",
+        allocation=lambda name: tiles if name == "tiles" else raw,
+    )
+
+    def launched(weight, rows, in_features, out_features, *, threads=0):
+        calls.clear()
+        linear.launch_gguf_linear(
+            weight, 100, 400, rows, in_features, out_features,
+            use_wmma_prefill=True, runtime="stub", threads=threads,
+        )
+        return calls[-1]
+
+    linear.clear_gguf_linear_dispatch_cache()
+    with linear.pack8_moe_prefill_session(False):
+        assert launched(q6_weight, 1024, 2048, 8192) == "q6old"
+        assert launched(q8_weight, 1024, 2048, 512) == "q8old"
+    with linear.pack8_moe_prefill_session(True):
+        assert launched(q6_weight, 511, 512, 2048) == "q6old"
+        assert launched(q6_weight, 512, 512, 2048) == "q6m256"
+        assert launched(q6_weight, 1024, 2048, 8192) == "q6m256"
+        assert launched(q6_weight, 1024, 1024, 1024) == "q6old"
+        assert launched(q8_weight, 1023, 2048, 512) == "q8old"
+        assert launched(q8_weight, 1024, 2048, 512) == "q8m256"
+        assert launched(q8_weight, 1024, 2048, 1024) == "q8old"
+        assert launched(q8_weight, 1024, 2048, 64) == "q8old"
+    assert launched(q6_weight, 1024, 2048, 8192) == "q6old"
+    assert launched(q8_weight, 1024, 2048, 512) == "q8old"
 
 
 def test_gguf_weight_backend_drives_embedding_and_linear_dispatch() -> None:

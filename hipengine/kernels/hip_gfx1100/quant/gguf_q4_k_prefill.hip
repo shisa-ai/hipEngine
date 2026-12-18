@@ -19,6 +19,8 @@ namespace {
 
 using half_t = _Float16;
 typedef half_t __attribute__((ext_vector_type(16))) half16_t;
+typedef uint16_t bf16_t;
+typedef bf16_t __attribute__((ext_vector_type(16))) bf16x16_t;
 typedef float __attribute__((ext_vector_type(8))) float8_t;
 
 constexpr int QK_K = 256;
@@ -27,7 +29,14 @@ constexpr int Q4_K_SCALE_BYTES = 12;
 constexpr int Q4_K_QS_OFFSET = 2 + 2 + Q4_K_SCALE_BYTES;
 constexpr int Q4_K_SUBBLOCK = 32;
 constexpr int Q4_K_SUBBLOCKS = QK_K / Q4_K_SUBBLOCK;  // == 8
+constexpr int Q5_K_BLOCK_BYTES = 176;
 constexpr int Q6_K_BLOCK_BYTES = 210;
+constexpr int Q8_0_QK = 32;
+constexpr int Q8_0_T16_COLS = 16;
+constexpr int Q8_0_T16_D_OFFSET = 0;
+constexpr int Q8_0_T16_Q_OFFSET = Q8_0_T16_D_OFFSET + Q8_0_T16_COLS * 2;
+constexpr int Q8_0_T16_BLOCK_BYTES =
+    Q8_0_T16_Q_OFFSET + Q8_0_QK * Q8_0_T16_COLS;
 constexpr int K_TILE = 16;                            // WMMA inner-K size
 constexpr int K_TILES_PER_SUBBLOCK = Q4_K_SUBBLOCK / K_TILE;  // == 2
 
@@ -144,6 +153,58 @@ __device__ inline int gguf_q6_k_quant(
   const uint8_t high =
       (qh[qh_base + lane] >> (2 * (group32 & 3))) & 0x03u;
   return static_cast<int>(low | (high << 4)) - 32;
+}
+
+__device__ inline uint8_t gguf_q5_k_quant(
+    const uint8_t* block,
+    int subblock,
+    int lane) {
+  const uint8_t* qh = block + 16;
+  const uint8_t* qs = block + 48;
+  const uint8_t packed = qs[(subblock >> 1) * 32 + lane];
+  const uint8_t ql = (subblock & 1) ? (packed >> 4) : (packed & 0x0Fu);
+  const uint8_t high = (qh[lane] >> subblock) & 0x01u;
+  return ql | (high << 4);
+}
+
+__device__ inline float gguf_q8_t16_repair(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ tiles,
+    int row,
+    int col,
+    int in_features) {
+  const int blocks = in_features / Q8_0_QK;
+  const uint16_t* x_row = x + static_cast<int64_t>(row) * in_features;
+  float sum = 0.0f;
+  for (int blk = 0; blk < blocks; ++blk) {
+    const uint8_t* tile =
+        tiles + (static_cast<int64_t>(col >> 4) * blocks + blk) *
+                    Q8_0_T16_BLOCK_BYTES;
+    const int lane = col & 15;
+    const float d = fp16_bytes_to_float(tile + lane * 2);
+    for (int k = 0; k < Q8_0_QK; ++k) {
+      const int8_t q = static_cast<int8_t>(
+          tile[Q8_0_T16_Q_OFFSET + k * Q8_0_T16_COLS + lane]);
+      sum = fmaf(
+          bf16_bits_to_float(x_row[blk * Q8_0_QK + k]),
+          d * static_cast<float>(q),
+          sum);
+    }
+  }
+  return sum;
+}
+
+__device__ inline float gguf_q8_t16_finite_or_repair(
+    float value,
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ tiles,
+    int row,
+    int col,
+    int in_features) {
+  if ((__float_as_uint(value) & 0x7f800000U) == 0x7f800000U) {
+    return gguf_q8_t16_repair(x, tiles, row, col, in_features);
+  }
+  return value;
 }
 
 __device__ inline int pack8_shift_for_lane(int lane) {
@@ -506,6 +567,470 @@ __global__ void gguf_q4_k_pack8_prefill_wmma_kernel(
   }
 }
 
+
+// Large-tile resident-pack8 Q4_K prefill: one 256-thread workgroup computes a
+// 256-row x 128-column tile. Each weight is decoded once into LDS and reused
+// across 256 activation rows, matching the row reuse of the gfx1151 Loom
+// matrix tiles without changing the resident pack8 layout or adding casts.
+__device__ inline void stage_bf16_256x64(
+    const uint16_t* __restrict__ x,
+    half_t* __restrict__ xs,
+    int row_origin,
+    int k_base,
+    int rows,
+    int in_features,
+    int tid) {
+  const int local_row = tid >> 1;
+  const int k_half = tid & 1;
+  const int k_col = k_base + k_half * 32;
+  const int row0 = row_origin + local_row;
+  const int row1 = row0 + 128;
+  const int safe0 = row0 < rows ? row0 : 0;
+  const int safe1 = row1 < rows ? row1 : 0;
+  const half16_t a0 = load_act_half16<uint16_t>(
+      x + static_cast<int64_t>(safe0) * in_features + k_col);
+  const half16_t a1 = load_act_half16<uint16_t>(
+      x + static_cast<int64_t>(safe0) * in_features + k_col + 16);
+  const half16_t b0 = load_act_half16<uint16_t>(
+      x + static_cast<int64_t>(safe1) * in_features + k_col);
+  const half16_t b1 = load_act_half16<uint16_t>(
+      x + static_cast<int64_t>(safe1) * in_features + k_col + 16);
+  const int stride = 72;
+  __builtin_memcpy(&xs[local_row * stride + k_half * 32], &a0, 32);
+  __builtin_memcpy(&xs[local_row * stride + k_half * 32 + 16], &a1, 32);
+  __builtin_memcpy(&xs[(local_row + 128) * stride + k_half * 32], &b0, 32);
+  __builtin_memcpy(&xs[(local_row + 128) * stride + k_half * 32 + 16], &b1, 32);
+}
+
+__device__ inline void wmma_large_256x128(
+    const half_t* __restrict__ xs,
+    const half_t* __restrict__ ws,
+    float8_t acc[4][4],
+    int wave_row,
+    int wave_col,
+    int lane16) {
+  constexpr int stride = 72;
+#pragma unroll
+  for (int kt = 0; kt < 4; ++kt) {
+    const int koff = kt * 16;
+    half16_t a_frag[4];
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      const int row = wave_row + tn * 16 + lane16;
+      __builtin_memcpy(&a_frag[tn], &xs[row * stride + koff], 32);
+    }
+    half16_t w_frag[4];
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+      const int col = wave_col + tm * 16 + lane16;
+      __builtin_memcpy(&w_frag[tm], &ws[col * stride + koff], 32);
+    }
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+      for (int tn = 0; tn < 4; ++tn) {
+        acc[tm][tn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            w_frag[tm], a_frag[tn], acc[tm][tn]);
+      }
+    }
+  }
+}
+
+__device__ inline void stage_bf16_256x64_bf16(
+    const uint16_t* __restrict__ x,
+    bf16_t* __restrict__ xs,
+    int row_origin,
+    int k_base,
+    int rows,
+    int in_features,
+    int tid) {
+  const int local_row = tid >> 1;
+  const int k_half = tid & 1;
+  const int k_col = k_base + k_half * 32;
+  const int row0 = row_origin + local_row;
+  const int row1 = row0 + 128;
+  const int safe0 = row0 < rows ? row0 : 0;
+  const int safe1 = row1 < rows ? row1 : 0;
+  const uint16_t* src0 =
+      x + static_cast<int64_t>(safe0) * in_features + k_col;
+  const uint16_t* src1 =
+      x + static_cast<int64_t>(safe1) * in_features + k_col;
+  const int stride = 72;
+  __builtin_memcpy(&xs[local_row * stride + k_half * 32], src0, 32);
+  __builtin_memcpy(&xs[local_row * stride + k_half * 32 + 16], src0 + 16, 32);
+  __builtin_memcpy(&xs[(local_row + 128) * stride + k_half * 32], src1, 32);
+  __builtin_memcpy(
+      &xs[(local_row + 128) * stride + k_half * 32 + 16], src1 + 16, 32);
+}
+
+__device__ inline void wmma_large_256x128_bf16(
+    const bf16_t* __restrict__ xs,
+    const bf16_t* __restrict__ ws,
+    float8_t acc[4][4],
+    int wave_row,
+    int wave_col,
+    int lane16) {
+  constexpr int stride = 72;
+#pragma unroll
+  for (int kt = 0; kt < 4; ++kt) {
+    const int koff = kt * 16;
+    bf16x16_t a_frag[4];
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      const int row = wave_row + tn * 16 + lane16;
+      __builtin_memcpy(&a_frag[tn], &xs[row * stride + koff], 32);
+    }
+    bf16x16_t w_frag[4];
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+      const int col = wave_col + tm * 16 + lane16;
+      __builtin_memcpy(&w_frag[tm], &ws[col * stride + koff], 32);
+    }
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+      for (int tn = 0; tn < 4; ++tn) {
+        acc[tm][tn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            w_frag[tm], a_frag[tn], acc[tm][tn]);
+      }
+    }
+  }
+}
+
+__launch_bounds__(256, 1)
+__global__ void gguf_q4_k_pack8_prefill_wmma_m256_kernel(
+    const uint16_t* __restrict__ x,
+    const int32_t* __restrict__ qweight,
+    const float* __restrict__ scales,
+    const float* __restrict__ mins,
+    uint16_t* __restrict__ out,
+    int rows,
+    int in_features,
+    int out_features) {
+  constexpr int stride = 72;
+  __shared__ half_t xs[256 * stride];
+  __shared__ half_t ws[128 * stride];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane16 = tid & 15;
+  const int half_id = (tid >> 4) & 1;
+  const int wave_row = (wave >> 1) * 64;
+  const int wave_col = (wave & 1) * 64;
+  const int out_origin = static_cast<int>(blockIdx.x) * 128;
+  const int row_origin = static_cast<int>(blockIdx.y) * 256;
+  if (out_origin >= out_features || row_origin >= rows) return;
+
+  float8_t acc[4][4];
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      acc[tm][tn] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+  }
+
+  for (int k_base = 0; k_base < in_features; k_base += 64) {
+    stage_bf16_256x64(x, xs, row_origin, k_base, rows, in_features, tid);
+
+    const int pack = tid >> 4;
+    const int lane_in_pack = tid & 15;
+    const int k_local = lane_in_pack * 4;
+    const int col0 = out_origin + pack * 8;
+    const bool pack_valid = col0 < out_features;
+    const int safe_col0 = pack_valid ? col0 : out_features - 8;
+    const int out_pack = safe_col0 >> 3;
+    const int group32 = (k_base + k_local) >> 5;
+    const int64_t scale_base =
+        static_cast<int64_t>(group32) * out_features + safe_col0;
+    float s[8];
+    float m[8];
+    int shifts[8];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      s[c] = scales[scale_base + c];
+      m[c] = mins[scale_base + c];
+      shifts[c] = pack8_shift_for_lane((safe_col0 + c) & 7);
+    }
+    const int64_t qbase =
+        static_cast<int64_t>(out_pack) * in_features + k_base + k_local;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      const uint32_t packed = static_cast<uint32_t>(qweight[qbase + kk]);
+      const int k = k_local + kk;
+#pragma unroll
+      for (int c = 0; c < 8; ++c) {
+        const float q = static_cast<float>((packed >> shifts[c]) & 0x0Fu);
+        ws[(pack * 8 + c) * stride + k] =
+            static_cast<half_t>(s[c] * q - m[c]);
+      }
+    }
+    __syncthreads();
+    wmma_large_256x128(xs, ws, acc, wave_row, wave_col, lane16);
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      const int out_row = row_origin + wave_row + tn * 16 + lane16;
+      if (out_row >= rows) continue;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col =
+            out_origin + wave_col + tm * 16 + 2 * j + half_id;
+        if (col < out_features) {
+          out[static_cast<int64_t>(out_row) * out_features + col] =
+              float_to_bf16_bits(acc[tm][tn][j]);
+        }
+      }
+    }
+  }
+}
+
+__launch_bounds__(256, 1)
+__global__ void gguf_q6_k_prefill_wmma_m256_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ qweight,
+    uint16_t* __restrict__ out,
+    int rows,
+    int in_features,
+    int out_features) {
+  constexpr int stride = 72;
+  __shared__ half_t xs[256 * stride];
+  __shared__ half_t ws[128 * stride];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane16 = tid & 15;
+  const int half_id = (tid >> 4) & 1;
+  const int wave_row = (wave >> 1) * 64;
+  const int wave_col = (wave & 1) * 64;
+  const int out_origin = static_cast<int>(blockIdx.x) * 128;
+  const int row_origin = static_cast<int>(blockIdx.y) * 256;
+  if (out_origin >= out_features || row_origin >= rows) return;
+
+  const int blocks_per_row = in_features / QK_K;
+  const int64_t row_bytes =
+      static_cast<int64_t>(blocks_per_row) * Q6_K_BLOCK_BYTES;
+  float8_t acc[4][4];
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      acc[tm][tn] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+  }
+
+  for (int k_base = 0; k_base < in_features; k_base += 64) {
+    stage_bf16_256x64(x, xs, row_origin, k_base, rows, in_features, tid);
+
+    const int col_local = tid >> 1;
+    const int k_half = tid & 1;
+    const int col = out_origin + col_local;
+    const int safe_col = col < out_features ? col : out_features - 1;
+    const int block_idx = k_base >> 8;
+    const int within_base = (k_base & 255) + k_half * 32;
+    const uint8_t* block =
+        qweight + static_cast<int64_t>(safe_col) * row_bytes +
+        static_cast<int64_t>(block_idx) * Q6_K_BLOCK_BYTES;
+    const float d = fp16_bytes_to_float(block + 208);
+    const int scale_idx = within_base >> 4;
+    const float sc0 =
+        d * static_cast<float>(static_cast<int8_t>(block[192 + scale_idx]));
+    const float sc1 =
+        d * static_cast<float>(static_cast<int8_t>(block[192 + scale_idx + 1]));
+#pragma unroll
+    for (int kk = 0; kk < 32; ++kk) {
+      const float q =
+          static_cast<float>(gguf_q6_k_quant(block, within_base + kk));
+      const float scale = kk < 16 ? sc0 : sc1;
+      ws[col_local * stride + k_half * 32 + kk] =
+          static_cast<half_t>(scale * q);
+    }
+    __syncthreads();
+    wmma_large_256x128(xs, ws, acc, wave_row, wave_col, lane16);
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      const int out_row = row_origin + wave_row + tn * 16 + lane16;
+      if (out_row >= rows) continue;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col =
+            out_origin + wave_col + tm * 16 + 2 * j + half_id;
+        if (col < out_features) {
+          out[static_cast<int64_t>(out_row) * out_features + col] =
+              float_to_bf16_bits(acc[tm][tn][j]);
+        }
+      }
+    }
+  }
+}
+
+__launch_bounds__(256, 1)
+__global__ void gguf_q5_k_prefill_wmma_m256_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ qweight,
+    uint16_t* __restrict__ out,
+    int rows,
+    int in_features,
+    int out_features) {
+  constexpr int stride = 72;
+  __shared__ bf16_t xs[256 * stride];
+  __shared__ bf16_t ws[128 * stride];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane16 = tid & 15;
+  const int half_id = (tid >> 4) & 1;
+  const int wave_row = (wave >> 1) * 64;
+  const int wave_col = (wave & 1) * 64;
+  const int out_origin = static_cast<int>(blockIdx.x) * 128;
+  const int row_origin = static_cast<int>(blockIdx.y) * 256;
+  if (out_origin >= out_features || row_origin >= rows) return;
+
+  const int blocks_per_row = in_features / QK_K;
+  const int64_t row_bytes =
+      static_cast<int64_t>(blocks_per_row) * Q5_K_BLOCK_BYTES;
+  float8_t acc[4][4];
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      acc[tm][tn] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+  }
+
+  for (int k_base = 0; k_base < in_features; k_base += 64) {
+    stage_bf16_256x64_bf16(x, xs, row_origin, k_base, rows, in_features, tid);
+
+    const int col_local = tid >> 1;
+    const int k_half = tid & 1;
+    const int col = out_origin + col_local;
+    const int safe_col = col < out_features ? col : out_features - 1;
+    const int block_idx = k_base >> 8;
+    const int within_base = (k_base & 255) + k_half * 32;
+    const uint8_t* block =
+        qweight + static_cast<int64_t>(safe_col) * row_bytes +
+        static_cast<int64_t>(block_idx) * Q5_K_BLOCK_BYTES;
+    const int group = within_base >> 5;
+    const float scale =
+        fp16_bytes_to_float(block) * gguf_q4_k_scale(block + 4, group);
+    const float bias =
+        fp16_bytes_to_float(block + 2) * gguf_q4_k_min(block + 4, group);
+#pragma unroll
+    for (int kk = 0; kk < 32; ++kk) {
+      const int q = gguf_q5_k_quant(block, group, kk);
+      ws[col_local * stride + k_half * 32 + kk] =
+          float_to_bf16_bits(scale * static_cast<float>(q) - bias);
+    }
+    __syncthreads();
+    wmma_large_256x128_bf16(xs, ws, acc, wave_row, wave_col, lane16);
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      const int out_row = row_origin + wave_row + tn * 16 + lane16;
+      if (out_row >= rows) continue;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col =
+            out_origin + wave_col + tm * 16 + 2 * j + half_id;
+        if (col < out_features) {
+          out[static_cast<int64_t>(out_row) * out_features + col] =
+              float_to_bf16_bits(acc[tm][tn][j]);
+        }
+      }
+    }
+  }
+}
+
+__launch_bounds__(256, 1)
+__global__ void gguf_q8_0_t16_prefill_wmma_m256_kernel(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ tiles,
+    uint16_t* __restrict__ out,
+    int rows,
+    int in_features,
+    int out_features) {
+  constexpr int stride = 72;
+  __shared__ half_t xs[256 * stride];
+  __shared__ half_t ws[128 * stride];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane16 = tid & 15;
+  const int half_id = (tid >> 4) & 1;
+  const int wave_row = (wave >> 1) * 64;
+  const int wave_col = (wave & 1) * 64;
+  const int out_origin = static_cast<int>(blockIdx.x) * 128;
+  const int row_origin = static_cast<int>(blockIdx.y) * 256;
+  if (out_origin >= out_features || row_origin >= rows) return;
+
+  const int blocks_per_row = in_features / Q8_0_QK;
+  float8_t acc[4][4];
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      acc[tm][tn] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+  }
+
+  for (int k_base = 0; k_base < in_features; k_base += 64) {
+    stage_bf16_256x64(x, xs, row_origin, k_base, rows, in_features, tid);
+
+    const int col_local = tid >> 1;
+    const int k_half = tid & 1;
+    const int col = out_origin + col_local;
+    const int safe_col = col < out_features ? col : out_features - 1;
+    const int col_tile = safe_col >> 4;
+    const int col_in_tile = safe_col & 15;
+    const int block_idx = (k_base >> 5) + k_half;
+    const uint8_t* tile =
+        tiles + (static_cast<int64_t>(col_tile) * blocks_per_row + block_idx) *
+                    Q8_0_T16_BLOCK_BYTES;
+    const half_t d_h = static_cast<half_t>(
+        fp16_bytes_to_float(tile + Q8_0_T16_D_OFFSET + col_in_tile * 2));
+    const int8_t* qs =
+        reinterpret_cast<const int8_t*>(tile + Q8_0_T16_Q_OFFSET);
+#pragma unroll
+    for (int kk = 0; kk < 32; ++kk) {
+      const int8_t q = qs[kk * Q8_0_T16_COLS + col_in_tile];
+      ws[col_local * stride + k_half * 32 + kk] =
+          d_h * static_cast<half_t>(static_cast<float>(q));
+    }
+    __syncthreads();
+    wmma_large_256x128(xs, ws, acc, wave_row, wave_col, lane16);
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int tm = 0; tm < 4; ++tm) {
+#pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      const int out_row = row_origin + wave_row + tn * 16 + lane16;
+      if (out_row >= rows) continue;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col =
+            out_origin + wave_col + tm * 16 + 2 * j + half_id;
+        if (col < out_features) {
+          const float value = gguf_q8_t16_finite_or_repair(
+              acc[tm][tn][j], x, tiles, out_row, col, in_features);
+          out[static_cast<int64_t>(out_row) * out_features + col] =
+              float_to_bf16_bits(value);
+        }
+      }
+    }
+  }
+}
+
 // Operation-complete resident-pack8 dense gate/up prefill. This is the
 // pack8-layout sibling of the retained Q4T16 dual-WMMA+SiLU owner: four waves
 // own one 32-column x 256-row tile, decode both weight matrices into one 32-KiB
@@ -802,6 +1327,145 @@ __global__ void gguf_q4_k_prefill_dual_wmma_kernel(
       }
     }
   }
+}
+
+
+extern "C" int hipengine_gguf_q4_k_pack8_wmma_m256_bf16_bf16_out(
+    const uint16_t* x,
+    const int32_t* qweight,
+    const float* scales,
+    const float* mins,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  if (x == nullptr || qweight == nullptr || scales == nullptr ||
+      mins == nullptr || out == nullptr || rows <= 0 || rows > INT32_MAX ||
+      in_features <= 0 || in_features > INT32_MAX ||
+      (in_features % QK_K) != 0 || out_features <= 0 ||
+      out_features > INT32_MAX || (out_features % 8) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 block(256);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + 127) / 128),
+      static_cast<unsigned int>((rows + 255) / 256));
+  hipLaunchKernelGGL(
+      gguf_q4_k_pack8_prefill_wmma_m256_kernel,
+      grid,
+      block,
+      0,
+      stream,
+      x,
+      qweight,
+      scales,
+      mins,
+      out,
+      static_cast<int>(rows),
+      static_cast<int>(in_features),
+      static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q6_k_wmma_m256_bf16_bf16_out(
+    const uint16_t* x,
+    const uint8_t* qweight,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  if (x == nullptr || qweight == nullptr || out == nullptr ||
+      rows <= 0 || rows > INT32_MAX || in_features <= 0 ||
+      in_features > INT32_MAX || (in_features % QK_K) != 0 ||
+      out_features <= 0 || out_features > INT32_MAX) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 block(256);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + 127) / 128),
+      static_cast<unsigned int>((rows + 255) / 256));
+  hipLaunchKernelGGL(
+      gguf_q6_k_prefill_wmma_m256_kernel,
+      grid,
+      block,
+      0,
+      stream,
+      x,
+      qweight,
+      out,
+      static_cast<int>(rows),
+      static_cast<int>(in_features),
+      static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q5_k_wmma_m256_bf16_bf16_out(
+    const uint16_t* x,
+    const uint8_t* qweight,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  if (x == nullptr || qweight == nullptr || out == nullptr ||
+      rows <= 0 || rows > INT32_MAX || in_features <= 0 ||
+      in_features > INT32_MAX || (in_features % QK_K) != 0 ||
+      out_features <= 0 || out_features > INT32_MAX) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 block(256);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + 127) / 128),
+      static_cast<unsigned int>((rows + 255) / 256));
+  hipLaunchKernelGGL(
+      gguf_q5_k_prefill_wmma_m256_kernel,
+      grid,
+      block,
+      0,
+      stream,
+      x,
+      qweight,
+      out,
+      static_cast<int>(rows),
+      static_cast<int>(in_features),
+      static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int hipengine_gguf_q8_0_t16_wmma_m256_bf16_bf16_out(
+    const uint16_t* x,
+    const uint8_t* tiles,
+    uint16_t* out,
+    int64_t rows,
+    int64_t in_features,
+    int64_t out_features,
+    hipStream_t stream) {
+  if (x == nullptr || tiles == nullptr || out == nullptr ||
+      rows <= 0 || rows > INT32_MAX || in_features <= 0 ||
+      in_features > INT32_MAX || (in_features % Q8_0_QK) != 0 ||
+      out_features <= 0 || out_features > INT32_MAX ||
+      (out_features % Q8_0_T16_COLS) != 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
+  const dim3 block(256);
+  const dim3 grid(
+      static_cast<unsigned int>((out_features + 127) / 128),
+      static_cast<unsigned int>((rows + 255) / 256));
+  hipLaunchKernelGGL(
+      gguf_q8_0_t16_prefill_wmma_m256_kernel,
+      grid,
+      block,
+      0,
+      stream,
+      x,
+      tiles,
+      out,
+      static_cast<int>(rows),
+      static_cast<int>(in_features),
+      static_cast<int>(out_features));
+  return static_cast<int>(hipGetLastError());
 }
 
 template <typename scalar_t, typename out_t>

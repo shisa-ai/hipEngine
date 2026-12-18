@@ -38,6 +38,16 @@ _ALLOWED_TILES = {
     (64, 32),
 }
 
+# Resident pack8 shapes where the 256-row x 128-column LDS-staged kernel
+# reuses each decoded weight across the full gfx1151 prefill chunk. Raw Q6_K
+# and Q8_0 T16 shapes live in the gfx1151 prefill dispatch policy.
+_Q4_LARGE_TILE_SHAPES = frozenset({
+    (2048, 4096),
+    (4096, 2048),
+    (2048, 8192),
+})
+_Q4_LARGE_TILE_MIN_ROWS = 256
+
 
 def plan_gguf_q4_k_prefill_build(
     *,
@@ -303,6 +313,232 @@ def _launch_pack8(
         runtime.check(int(err))
 
 
+def _launch_pack8_m256(
+    x_ptr: int,
+    qweight_ptr: int,
+    scales_ptr: int,
+    mins_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    _validate_shape(rows, in_features, out_features)
+    if out_features % 8:
+        raise ValueError("pack8 out_features must be divisible by 8")
+    library = library or build_gguf_q4_k_prefill(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _symbol("pack8_wmma_m256_bf16_bf16_out"))
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(x_ptr),
+        ctypes.c_void_p(qweight_ptr),
+        ctypes.c_void_p(scales_ptr),
+        ctypes.c_void_p(mins_ptr),
+        ctypes.c_void_p(out_ptr),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(in_features),
+        ctypes.c_int64(out_features),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def _launch_q6_m256(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    _validate_shape(rows, in_features, out_features)
+    library = library or build_gguf_q4_k_prefill(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, _q6_symbol("wmma_m256_bf16_bf16_out"))
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(x_ptr),
+        ctypes.c_void_p(qweight_ptr),
+        ctypes.c_void_p(out_ptr),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(in_features),
+        ctypes.c_int64(out_features),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def gguf_q4_k_pack8_wmma_m256_bf16_bf16_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    scales_ptr: int,
+    mins_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 256x128 LDS-staged resident-pack8 Q4_K prefill kernel."""
+
+    _launch_pack8_m256(
+        x_ptr,
+        qweight_ptr,
+        scales_ptr,
+        mins_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def gguf_q6_k_wmma_m256_bf16_bf16_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 256x128 LDS-staged raw Q6_K prefill kernel."""
+
+    _launch_q6_m256(
+        x_ptr,
+        qweight_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        stream=stream,
+        library=library,
+        runtime=runtime,
+    )
+
+
+def gguf_q5_k_wmma_m256_bf16_bf16_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 256x128 LDS-staged raw Q5_K prefill kernel."""
+
+    _validate_shape(rows, in_features, out_features)
+    library = library or build_gguf_q4_k_prefill(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, "hipengine_gguf_q5_k_wmma_m256_bf16_bf16_out")
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(x_ptr),
+        ctypes.c_void_p(qweight_ptr),
+        ctypes.c_void_p(out_ptr),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(in_features),
+        ctypes.c_int64(out_features),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
+def gguf_q8_0_t16_wmma_m256_bf16_bf16_out(
+    x_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    *,
+    stream: int = 0,
+    library: ctypes.CDLL | None = None,
+    runtime: HipRuntime | None = None,
+) -> None:
+    """Launch the 256x128 LDS-staged Q8_0 T16 prefill kernel."""
+
+    _validate_shape(rows, in_features, out_features)
+    library = library or build_gguf_q4_k_prefill(load=True)
+    runtime = runtime or get_hip_runtime()
+    fn = getattr(library, "hipengine_gguf_q8_0_t16_wmma_m256_bf16_bf16_out")
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    err = fn(
+        ctypes.c_void_p(x_ptr),
+        ctypes.c_void_p(tiles_ptr),
+        ctypes.c_void_p(out_ptr),
+        ctypes.c_int64(rows),
+        ctypes.c_int64(in_features),
+        ctypes.c_int64(out_features),
+        ctypes.c_void_p(stream),
+    )
+    if int(err) != HIP_SUCCESS:
+        runtime.check(int(err))
+
+
 def gguf_q4_k_pack8_dual_wmma_prefill_silu_bf16_bf16_out(
     x_ptr: int,
     qweight_a_ptr: int,
@@ -430,6 +666,27 @@ def _make_pack8_gfx1151_wrapper(variant: str):
         library: ctypes.CDLL | None = None,
         runtime: HipRuntime | None = None,
     ) -> None:
+        if (
+            tile_m is None
+            and tile_n is None
+            and threads == 0
+            and rows >= _Q4_LARGE_TILE_MIN_ROWS
+            and (int(in_features), int(out_features)) in _Q4_LARGE_TILE_SHAPES
+        ):
+            gguf_q4_k_pack8_wmma_m256_bf16_bf16_out(
+                x_ptr,
+                qweight_ptr,
+                scales_ptr,
+                mins_ptr,
+                out_ptr,
+                rows,
+                in_features,
+                out_features,
+                stream=stream,
+                library=library,
+                runtime=runtime,
+            )
+            return
         if tile_m is None and tile_n is None:
             tile_m, tile_n = _default_q4_pack8_tiles(
                 rows,
@@ -595,7 +852,11 @@ __all__ = [
     "gguf_q4_k_pack8_dual_wmma_prefill_silu_bf16_bf16_out",
     "gguf_q4_k_pack8_wmma_prefill_bf16_bf16_out",
     "gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out",
+    "gguf_q4_k_pack8_wmma_m256_bf16_bf16_out",
     "gguf_q4_k_wmma_prefill_dual_bf16_bf16_out",
     "gguf_q6_k_wmma_prefill_bf16_bf16_out",
     "gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out",
+    "gguf_q6_k_wmma_m256_bf16_bf16_out",
+    "gguf_q5_k_wmma_m256_bf16_bf16_out",
+    "gguf_q8_0_t16_wmma_m256_bf16_bf16_out",
 ]

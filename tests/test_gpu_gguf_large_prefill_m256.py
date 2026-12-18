@@ -1,0 +1,381 @@
+"""Correctness and operator-gate checks for the 256x128 dense GGUF prefill owners.
+
+The four kernels share one 256-row x 128-column LDS-staged schedule and are
+used by gfx1151 for full prefill chunks. Q4_K pack8, Q6_K raw and Q8_0 T16
+must stay bit-exact to their registered rollback kernels; Q5_K raw keeps the
+BF16 WMMA operand class and must stay bit-exact to its 128x64 owner.
+"""
+
+from __future__ import annotations
+
+import ctypes
+
+import numpy as np
+import pytest
+
+from hipengine.core.memory import (
+    copy_device_to_host,
+    copy_host_to_device,
+    free,
+    host_array_ptr,
+    malloc,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    build_gguf_k_gemv,
+    gguf_q5_k_wmma128_bf16_bf16_out,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_prefill import (
+    build_gguf_q4_k_prefill,
+    gguf_q4_k_pack8_wmma_m256_bf16_bf16_out,
+    gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out,
+    gguf_q5_k_wmma_m256_bf16_bf16_out,
+    gguf_q6_k_wmma_m256_bf16_bf16_out,
+    gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out,
+    gguf_q8_0_t16_wmma_m256_bf16_bf16_out,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
+    build_gguf_q8_0_t16_prefill,
+    gguf_q8_0_t16_wmma_prefill_auto_4wave_bf16_bf16_out,
+)
+from hipengine.quant.gguf import GGMLQuantizationType, dequantize_gguf_data
+from hipengine.quant.gguf_q4_k import repack_gguf_q4_k_pack8
+from hipengine.quant.gguf_t16 import repack_gguf_q8_0_tile16
+from tests._gguf_synthetic_weights import make_q6_k_weight
+from tests.test_gpu_gguf_k_gemv import make_q5_k_weight, make_q8_0_weight
+from tests.test_gpu_gguf_q4_k_gemv import make_q4_k_weight
+
+_ROWS = (1, 7, 33, 255, 256, 257, 1025)
+
+
+def _hip_available() -> bool:
+    try:
+        ctypes.CDLL("libamdhip64.so")
+    except OSError:
+        return False
+    return True
+
+
+def _bf16_bits(values: np.ndarray) -> np.ndarray:
+    u32 = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
+    u32 = u32 + 0x7FFF + ((u32 >> 16) & 1)
+    return (u32 >> 16).astype(np.uint16)
+
+
+def _bf16_to_f32(bits: np.ndarray) -> np.ndarray:
+    return (bits.astype(np.uint32) << 16).view(np.float32)
+
+
+def _activation(rows: int, in_features: int, *, seed: int, large_row: bool = False) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    values = rng.normal(0.0, 0.1, (rows, in_features)).astype(np.float32)
+    if large_row:
+        values[0] = 131072.0
+    return _bf16_bits(values)
+
+
+def _reference(
+    activation_bits: np.ndarray,
+    weight: np.ndarray,
+    quant: GGMLQuantizationType,
+    out_features: int,
+    in_features: int,
+) -> np.ndarray:
+    x = _bf16_to_f32(activation_bits).astype(np.float64)
+    w = dequantize_gguf_data(weight, quant).reshape(out_features, in_features)
+    return x @ w.astype(np.float64).T
+
+
+class _DeviceBuffers:
+    def __init__(self) -> None:
+        self._buffers = []
+        from hipengine.core.hip import get_hip_runtime
+
+        self.runtime = get_hip_runtime()
+
+    def upload(self, array: np.ndarray):
+        host = np.ascontiguousarray(array)
+        buffer = malloc(host.nbytes, runtime=self.runtime)
+        copy_host_to_device(
+            buffer,
+            host_array_ptr(host),
+            runtime=self.runtime,
+        )
+        self._buffers.append(buffer)
+        return buffer
+
+    def allocate(self, nbytes: int):
+        buffer = malloc(nbytes, runtime=self.runtime)
+        self._buffers.append(buffer)
+        return buffer
+
+    def download(self, buffer, shape: tuple[int, int], dtype=np.uint16) -> np.ndarray:
+        host = np.empty(shape, dtype=dtype)
+        copy_device_to_host(host_array_ptr(host), buffer, host.nbytes, runtime=self.runtime)
+        return host
+
+    def close(self) -> None:
+        for buffer in reversed(self._buffers):
+            free(buffer, runtime=self.runtime)
+        self._buffers.clear()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_gguf_q4_k_pack8_m256_is_exact_to_rollback_and_reference() -> None:
+    in_features, out_features = 512, 256
+    raw = make_q4_k_weight(out_features, in_features)
+    packed = repack_gguf_q4_k_pack8(raw)
+    library = build_gguf_q4_k_prefill(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        qweight = buffers.upload(packed.qweight)
+        scales = buffers.upload(packed.scales)
+        mins = buffers.upload(packed.mins)
+        out_dev = buffers.allocate(_ROWS[-1] * out_features * 2)
+        for rows in _ROWS:
+            x = _activation(rows, in_features, seed=rows)
+            x_dev = buffers.upload(x)
+            gguf_q4_k_pack8_wmma_m256_bf16_bf16_out(
+                x_dev.ptr,
+                qweight.ptr,
+                scales.ptr,
+                mins.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            candidate = buffers.download(out_dev, (rows, out_features))
+            gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out(
+                x_dev.ptr,
+                qweight.ptr,
+                scales.ptr,
+                mins.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                tile_m=64,
+                tile_n=16,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            rollback = buffers.download(out_dev, (rows, out_features))
+            np.testing.assert_array_equal(candidate, rollback)
+            reference = _reference(
+                x, raw, GGMLQuantizationType.Q4_K, out_features, in_features
+            )
+            diff = _bf16_to_f32(candidate).astype(np.float64) - reference
+            assert np.isfinite(diff).all()
+            rel_l2 = np.linalg.norm(diff) / np.linalg.norm(reference)
+            assert rel_l2 <= 2e-3
+    finally:
+        buffers.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_gguf_q5_k_m256_is_exact_to_rollback_and_reference() -> None:
+    in_features, out_features = 512, 71
+    raw = make_q5_k_weight(out_features, in_features)
+    library = build_gguf_q4_k_prefill(load=True)
+    rollback_library = build_gguf_k_gemv(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        weight_dev = buffers.upload(raw)
+        out_dev = buffers.allocate(_ROWS[-1] * out_features * 2)
+        for rows in _ROWS:
+            x = _activation(rows, in_features, seed=rows + 1)
+            x_dev = buffers.upload(x)
+            gguf_q5_k_wmma_m256_bf16_bf16_out(
+                x_dev.ptr,
+                weight_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            candidate = buffers.download(out_dev, (rows, out_features))
+            gguf_q5_k_wmma128_bf16_bf16_out(
+                x_dev.ptr,
+                weight_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                threads=128,
+                library=rollback_library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            rollback = buffers.download(out_dev, (rows, out_features))
+            np.testing.assert_array_equal(candidate, rollback)
+            reference = _reference(
+                x, raw, GGMLQuantizationType.Q5_K, out_features, in_features
+            )
+            diff = _bf16_to_f32(candidate).astype(np.float64) - reference
+            assert np.isfinite(diff).all()
+            rel_l2 = np.linalg.norm(diff) / np.linalg.norm(reference)
+            assert rel_l2 <= 8e-3
+    finally:
+        buffers.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_gguf_q5_k_m256_retains_bf16_exponent_range() -> None:
+    in_features, out_features, rows = 512, 71, 7
+    raw = make_q5_k_weight(out_features, in_features)
+    x = _activation(rows, in_features, seed=7, large_row=True)
+    library = build_gguf_q4_k_prefill(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        x_dev = buffers.upload(x)
+        weight_dev = buffers.upload(raw)
+        out_dev = buffers.allocate(rows * out_features * 2)
+        gguf_q5_k_wmma_m256_bf16_bf16_out(
+            x_dev.ptr,
+            weight_dev.ptr,
+            out_dev.ptr,
+            rows,
+            in_features,
+            out_features,
+            library=library,
+            runtime=buffers.runtime,
+        )
+        buffers.runtime.device_synchronize()
+        out = buffers.download(out_dev, (rows, out_features))
+        assert np.isfinite(_bf16_to_f32(out)).all()
+    finally:
+        buffers.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_gguf_q6_k_m256_is_exact_to_rollback_and_reference() -> None:
+    in_features, out_features = 512, 128
+    raw = make_q6_k_weight(out_features, in_features)
+    library = build_gguf_q4_k_prefill(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        weight_dev = buffers.upload(raw)
+        out_dev = buffers.allocate(_ROWS[-1] * out_features * 2)
+        for rows in _ROWS:
+            x = _activation(rows, in_features, seed=rows + 2)
+            x_dev = buffers.upload(x)
+            gguf_q6_k_wmma_m256_bf16_bf16_out(
+                x_dev.ptr,
+                weight_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            candidate = buffers.download(out_dev, (rows, out_features))
+            gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out(
+                x_dev.ptr,
+                weight_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            rollback = buffers.download(out_dev, (rows, out_features))
+            np.testing.assert_array_equal(candidate, rollback)
+            reference = _reference(
+                x, raw, GGMLQuantizationType.Q6_K, out_features, in_features
+            )
+            diff = _bf16_to_f32(candidate).astype(np.float64) - reference
+            assert np.isfinite(diff).all()
+            rel_l2 = np.linalg.norm(diff) / np.linalg.norm(reference)
+            assert rel_l2 <= 2e-3
+    finally:
+        buffers.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_gguf_q8_0_t16_m256_is_exact_to_rollback_and_reference() -> None:
+    in_features, out_features = 256, 128
+    raw = make_q8_0_weight(out_features, in_features)
+    packed = repack_gguf_q8_0_tile16(raw)
+    library = build_gguf_q4_k_prefill(load=True)
+    rollback_library = build_gguf_q8_0_t16_prefill(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        tiles_dev = buffers.upload(packed.tiles)
+        out_dev = buffers.allocate(_ROWS[-1] * out_features * 2)
+        for rows in _ROWS:
+            x = _activation(rows, in_features, seed=rows + 3)
+            x_dev = buffers.upload(x)
+            gguf_q8_0_t16_wmma_m256_bf16_bf16_out(
+                x_dev.ptr,
+                tiles_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            candidate = buffers.download(out_dev, (rows, out_features))
+            gguf_q8_0_t16_wmma_prefill_auto_4wave_bf16_bf16_out(
+                x_dev.ptr,
+                tiles_dev.ptr,
+                out_dev.ptr,
+                rows,
+                in_features,
+                out_features,
+                library=rollback_library,
+                runtime=buffers.runtime,
+            )
+            buffers.runtime.device_synchronize()
+            rollback = buffers.download(out_dev, (rows, out_features))
+            np.testing.assert_array_equal(candidate, rollback)
+            reference = _reference(
+                x, raw, GGMLQuantizationType.Q8_0, out_features, in_features
+            )
+            diff = _bf16_to_f32(candidate).astype(np.float64) - reference
+            assert np.isfinite(diff).all()
+            rel_l2 = np.linalg.norm(diff) / np.linalg.norm(reference)
+            assert rel_l2 <= 2e-3
+    finally:
+        buffers.close()
+
+
+@pytest.mark.skipif(not _hip_available(), reason="HIP runtime is not available")
+def test_gguf_q8_0_t16_m256_repairs_nonfinite_fp16_operands() -> None:
+    in_features, out_features, rows = 256, 128, 7
+    raw = make_q8_0_weight(out_features, in_features)
+    packed = repack_gguf_q8_0_tile16(raw)
+    x = _activation(rows, in_features, seed=9, large_row=True)
+    library = build_gguf_q4_k_prefill(load=True)
+    buffers = _DeviceBuffers()
+    try:
+        x_dev = buffers.upload(x)
+        tiles_dev = buffers.upload(packed.tiles)
+        out_dev = buffers.allocate(rows * out_features * 2)
+        gguf_q8_0_t16_wmma_m256_bf16_bf16_out(
+            x_dev.ptr,
+            tiles_dev.ptr,
+            out_dev.ptr,
+            rows,
+            in_features,
+            out_features,
+            library=library,
+            runtime=buffers.runtime,
+        )
+        buffers.runtime.device_synchronize()
+        out = buffers.download(out_dev, (rows, out_features))
+        assert np.isfinite(_bf16_to_f32(out)).all()
+    finally:
+        buffers.close()

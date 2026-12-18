@@ -57,7 +57,13 @@ from hipengine.kernels.hip_gfx1100.quant.gguf_q8_0_t16_prefill import (
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_prefill import (
     gguf_q4_k_pack8_wmma_prefill_gfx1151_bf16_bf16_out,
+    gguf_q5_k_wmma_m256_bf16_bf16_out,
+    gguf_q6_k_wmma_m256_bf16_bf16_out,
     gguf_q6_k_wmma_prefill_16x32_bf16_bf16_out,
+    gguf_q8_0_t16_wmma_m256_bf16_bf16_out,
+)
+from hipengine.kernels.hip_gfx1100.quant.gguf_k_gemv import (
+    gguf_q5_k_wmma128_bf16_bf16_out,
 )
 from hipengine.kernels.hip_gfx1100.quant.gguf_q4_k_q8_1_selected_prefill import (
     gguf_q6_k_t16_qmicro_planar_dense_q8_1_mmq64x64_bf16_bf16_out,
@@ -183,6 +189,90 @@ def _qwen35_08b_q4_pack8_dual_silu_t128(*args, **kwargs):
 
     kwargs["threads"] = 128
     return gguf_q4_k_pack8_dual_silu_bf16_bf16_out(*args, **kwargs)
+
+
+_LARGE_PREFILL_MIN_ROWS = 1024
+
+
+def gguf_q5_k_wmma_prefill_gfx1151_bf16_bf16_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    **kwargs,
+):
+    """Select the 256x128 raw-Q5 owner for full prefill chunks."""
+
+    if (
+        int(rows) >= _LARGE_PREFILL_MIN_ROWS
+        and int(in_features) % 256 == 0
+        and int(out_features) >= 128
+    ):
+        kwargs.pop("threads", None)
+        return gguf_q5_k_wmma_m256_bf16_bf16_out(
+            x_ptr,
+            qweight_ptr,
+            out_ptr,
+            rows,
+            in_features,
+            out_features,
+            **kwargs,
+        )
+    return gguf_q5_k_wmma128_bf16_bf16_out(
+        x_ptr,
+        qweight_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        **kwargs,
+    )
+
+
+def gguf_q6_k_wmma_m256_gfx1151_bf16_bf16_out(
+    x_ptr: int,
+    qweight_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    **kwargs,
+):
+    """Launch the production-only 256x128 raw-Q6 prefill owner."""
+
+    return gguf_q6_k_wmma_m256_bf16_bf16_out(
+        x_ptr,
+        qweight_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        **kwargs,
+    )
+
+
+def gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out(
+    x_ptr: int,
+    tiles_ptr: int,
+    out_ptr: int,
+    rows: int,
+    in_features: int,
+    out_features: int,
+    **kwargs,
+):
+    """Launch the production-only 256x128 Q8T16 prefill owner."""
+
+    return gguf_q8_0_t16_wmma_m256_bf16_bf16_out(
+        x_ptr,
+        tiles_ptr,
+        out_ptr,
+        rows,
+        in_features,
+        out_features,
+        **kwargs,
+    )
 
 
 def gguf_q4_k_t16_wmma_prefill_gfx1151_bf16_bf16_out(
@@ -2106,11 +2196,25 @@ def register_gfx1151_kernels(*, replace: bool = False) -> None:
         gguf_q8_0_head_fourrows_f32, gguf_q8_0_head_pairrows_f32,
         gguf_q8_0_pack8_gemv_fixed_dpp_f32_f32_out,
         gguf_q8_0_group5_pack8_f32_f32_out,
-        gguf_q5_k_wmma128_bf16_bf16_out,
     )
     q5_wmma = KernelKey(_capability("BACKEND"), "linear", "gguf_q5_k", "wmma128_bf16_bf16_out")
     if replace or not is_registered(q5_wmma):
-        register(q5_wmma, gguf_q5_k_wmma128_bf16_bf16_out, replace=replace)
+        register(q5_wmma, gguf_q5_k_wmma_prefill_gfx1151_bf16_bf16_out, replace=replace)
+    for quant, variant, fn in (
+        (
+            "gguf_q6_k",
+            "wmma_m256_bf16_bf16_out",
+            gguf_q6_k_wmma_m256_gfx1151_bf16_bf16_out,
+        ),
+        (
+            "gguf_q8_0_t16_v1",
+            "t16_wmma_m256_bf16_bf16_out",
+            gguf_q8_0_t16_wmma_m256_gfx1151_bf16_bf16_out,
+        ),
+    ):
+        key = KernelKey(_capability("BACKEND"), "linear", quant, variant)
+        if replace or not is_registered(key):
+            register(key, fn, replace=replace)
     from hipengine.kernels.hip_gfx1100.moe.inkling2_route_tiles import launch_decode_routes
     routes = KernelKey(_capability('BACKEND'), 'inkling2_router', 'f32', 'top8_128')
     if replace or not is_registered(routes):
